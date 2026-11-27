@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_stackless.h"
 
 #include <array>
 #include <atomic>
@@ -8,6 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #if defined(__APPLE__) || defined(__GLIBC__)
 static std::atomic<keel_os_thread_id_t> allocation_watch{};
@@ -320,7 +328,8 @@ void capture_virtual(void* arg) {
 
 using Wire = std::array<uint8_t, KEEL_CRASH_PACKET_WIRE_SIZE>;
 
-void replace_checksum(Wire& wire) {
+template <size_t Size>
+void replace_checksum(std::array<uint8_t, Size>& wire) {
     // Independent CRC reference, using the reversed polynomial one input bit at a time.
     uint32_t crc = UINT32_MAX;
     for (size_t i = 0; i < wire.size() - 4; ++i) {
@@ -364,6 +373,156 @@ void test_wire(const keel_crash_packet_t& packet) {
 }
 
 using WireV2 = std::array<uint8_t, KEEL_CRASH_PACKET_V2_WIRE_SIZE>;
+static_assert(WireV2{}.size() == 4740);
+
+void test_v2_golden_wire() {
+    keel_crash_packet_v2_t packet{};
+    packet.magic = KEEL_CRASH_PACKET_MAGIC;
+    packet.version = KEEL_CRASH_PACKET_V2_VERSION;
+    packet.domain_id = 0x0807060504030201;
+    packet.frame_count = 1;
+    packet.kind[0] = 'K';
+    packet.image_count = 1;
+    packet.images[0].image_id = 9;
+    packet.images[0].flags = KEEL_DEBUG_IMAGE_MAIN;
+    packet.images[0].base_addr = 0x0200;
+    packet.images[0].size = 0x100;
+    packet.images[0].name[0] = 'N';
+    packet.images[0].build_id[0] = 'a';
+    packet.frames[0] = {0x0223, 0x23, 9, 0};
+    packet.module_base = 0x0200;
+
+    WireV2 expected{};
+    std::memcpy(expected.data(), "KEEL\2\0\0\0", 8);
+    for (uint8_t i = 1; i <= 8; ++i) expected[7 + i] = i;
+    expected[36] = 1;
+    expected[48] = 'K';
+    expected[368] = 1;
+    expected[376] = 9;
+    expected[380] = 1;
+    expected[385] = 2;
+    expected[393] = 1;
+    expected[408] = 'N';
+    expected[536] = 'a';
+    expected[3960] = 0x23;
+    expected[3961] = 2;
+    expected[3968] = 0x23;
+    expected[3976] = 9;
+    expected[4729] = 2;
+    replace_checksum(expected);
+    WireV2 wire{};
+    require(keel_debug_packet_v2_encode(&packet, wire.data(), wire.size()) && wire == expected,
+            "v2 wire format changed");
+}
+
+#if !defined(_WIN32)
+template <size_t Size>
+int run_crash_child(void (*body)(const char*), std::array<uint8_t, Size>& wire) {
+    char path[] = "/tmp/keel-rt-debug-XXXXXX";
+    int fd = mkstemp(path);
+    require(fd >= 0 && close(fd) == 0, "could not create crash output");
+    pid_t child = fork();
+    require(child >= 0, "fork failed");
+    if (child == 0) {
+        rlimit limit{0, 0};
+        if (setrlimit(RLIMIT_CORE, &limit) != 0) _Exit(2);
+        body(path);
+        _Exit(3);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child, "waitpid failed");
+    FILE* file = std::fopen(path, "rb");
+    require(file != nullptr, "crash did not create a packet");
+    const auto bytes = std::fread(wire.data(), 1, wire.size(), file);
+    const auto trailing = std::fgetc(file);
+    std::fclose(file);
+    require(unlink(path) == 0, "could not remove crash packet");
+    require(bytes == wire.size() && trailing == EOF, "crash packet has the wrong size");
+    return status;
+}
+
+void* signal_in_active_async_frame(void*) {
+    keel_async_frame_hdr_t frame{};
+    keel_async_frame_push(&frame, "fault", 32);
+    constexpr auto invalid = uintptr_t{0xdeadbeef};
+    frame.parent = reinterpret_cast<keel_async_frame_hdr_t*>(invalid);
+    auto* carrier = keel_carrier_bound();
+    require(carrier != nullptr, "test needs a bound cleanup slot");
+    *keel_carrier_cleanup_slot(carrier) = reinterpret_cast<keel_cleanup_node_t*>(invalid);
+
+    require(raise(SIGSEGV) == 0, "raise failed");
+    return nullptr;
+}
+
+void signal_on_carrier(void* arg) {
+    require(keel_debug_install_crash_handlers(static_cast<const char*>(arg)),
+            "could not install crash handlers on worker");
+    stack_t stack{};
+    require(sigaltstack(nullptr, &stack) == 0 && !(stack.ss_flags & SS_DISABLE),
+            "crash worker has no alternate stack");
+    auto* scheduler = keel_sl_sched_create_local(1);
+    require(scheduler &&
+            keel_sl_sched_spawn(scheduler, signal_in_active_async_frame, nullptr) == KEEL_SPAWN_OK,
+            "could not start stackless fault fixture");
+    keel_sl_sched_wait_idle(scheduler, 0);
+}
+
+void run_signal_fixture(const char* path) {
+    auto* workers = keel_ws_sched_create(1, 1);
+    require(workers &&
+            keel_ws_sched_spawn(workers, signal_on_carrier, const_cast<char*>(path)) == KEEL_SPAWN_OK,
+            "could not start crash worker");
+    keel_ws_sched_wait_idle(workers, keel_monotonic_now_ns() + UINT64_C(5000000000));
+}
+
+void* trap_in_active_async_frame(void*) {
+    keel_async_frame_hdr_t frame{};
+    keel_async_frame_push(&frame, "trap", 32);
+    keel_async_frame_set_point(&frame, 17);
+    keel_cleanup_node_t defer{}, using_slot{};
+    keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, nullptr, nullptr);
+    keel_cleanup_push(&using_slot, KEEL_CLEANUP_KIND_USING, nullptr, nullptr);
+    keel_current_frame()->shared_write_lock_depth = 1;
+    keel_trap_with_kind(KEEL_TRAP_KIND_QUOTA_EXCEEDED, "fatal quota trap");
+    return nullptr;
+}
+
+void run_trap_fixture(const char* path) {
+    require(setenv("KEEL_CRASH_OUT", path, 1) == 0, "could not set crash output environment");
+    keel_rt_domain_boot();
+    auto* scheduler = keel_sl_sched_create_local(1);
+    require(scheduler &&
+            keel_sl_sched_spawn(scheduler, trap_in_active_async_frame, nullptr) == KEEL_SPAWN_OK,
+            "could not start controlled trap fixture");
+    keel_sl_sched_wait_idle(scheduler, 0);
+}
+
+void test_crash_handlers() {
+    WireV2 signal{};
+    int status = run_crash_child(run_signal_fixture, signal);
+    require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "original signal status was lost");
+    keel_crash_packet_v2_t crash{};
+    require(keel_debug_packet_v2_decode(&crash, signal.data(), signal.size()) &&
+            std::strcmp(crash.kind, "SIGSEGV") == 0 && crash.frame_count == 1 &&
+            crash.frames[0].pc && crash.image_count, "signal packet is invalid or incomplete");
+
+    std::array<uint8_t, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE> trap{};
+    status = run_crash_child(run_trap_fixture, trap);
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 101, "controlled trap exit status was lost");
+    auto reference = trap;
+    replace_checksum(reference);
+    keel_fatal_trap_packet_v1_t fatal{};
+    require(std::memcmp(trap.data(), "TRAP\1\0\0\0", 8) == 0 && trap == reference &&
+            keel_debug_fatal_trap_packet_decode(&fatal, trap.data(), trap.size()),
+            "controlled trap packet is invalid");
+    require(fatal.summary.trap_kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED &&
+            fatal.summary.cleanup_depth == 2 && fatal.summary.cleanup_top_kind == KEEL_CLEANUP_KIND_USING &&
+            fatal.summary.holding_shared_lock == 1 && fatal.summary.async_site_id == 17 &&
+            fatal.summary.flight_seq == 0 && fatal.crash.image_count && fatal.crash.frame_count &&
+            std::strcmp(fatal.crash.message, "fatal quota trap") == 0,
+            "controlled trap did not retain its pre-unwind state");
+}
+#endif
 
 void test_images_and_v2() {
     constexpr uint64_t kAlphaBase = UINT64_C(0x700000000000);
@@ -544,6 +703,10 @@ int main(int argc, char** argv) {
     test_wire(native);
     test_wire(virtual_packet);
     test_images_and_v2();
+    test_v2_golden_wire();
+#if !defined(_WIN32)
+    test_crash_handlers();
+#endif
     test_symbols(virtual_packet, argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
     std::puts("rt_debug PASS");
 }

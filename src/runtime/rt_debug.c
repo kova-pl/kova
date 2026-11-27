@@ -10,6 +10,11 @@
 
 #if defined(_WIN32)
 #include <intrin.h>
+#if !defined(KEEL_WASM_MINIMAL)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
 #else
 #include <dlfcn.h>
 #include <errno.h>
@@ -18,6 +23,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+#endif
+
+#if !defined(KEEL_WASM_MINIMAL)
+#include <stdlib.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
+#endif
 #endif
 
 #if defined(__APPLE__)
@@ -88,6 +107,10 @@ void keel_sim_chaos_observe(keel_sim_chaos_t* chaos, keel_sim_chaos_observation_
 /* The runtime's native root is initialized lazily. Only consult it after
  * explicit preparation, or when a virtual stack proves a carrier is bound. */
 static atomic_bool native_key_ready;
+#if !defined(KEEL_WASM_MINIMAL) && !defined(_WIN32)
+static atomic_int crash_fd = -1;
+static bool prepare_crash_altstack(void);
+#endif
 #if defined(_WIN32)
 static INIT_ONCE native_once = INIT_ONCE_STATIC_INIT;
 static DWORD native_key = TLS_OUT_OF_INDEXES;
@@ -118,6 +141,10 @@ bool keel_debug_prepare_thread(void) {
     return atomic_load_explicit(&native_key_ready, memory_order_acquire) &&
            TlsSetValue(native_key, current.carrier);
 #else
+#if !defined(KEEL_WASM_MINIMAL)
+    if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0 && !prepare_crash_altstack())
+        return false;
+#endif
     if (pthread_once(&native_once, init_native_key)) return false;
     return atomic_load_explicit(&native_key_ready, memory_order_acquire) &&
            pthread_setspecific(native_key, current.carrier) == 0;
@@ -501,27 +528,19 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
     }
 }
 
-void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
-                                  const char* message) {
-    if (!out) return;
-
-    /* Reuse the v1 capture so both formats share one frame-pointer walk. The
-     * image table is copied from published slots only; discovery, dladdr and
-     * heap allocation are deliberately absent from this path. */
-    keel_crash_packet_t base;
-    keel_debug_capture_packet(&base, kind, message);
-
+/* The image table is copied from published slots only. */
+static void make_packet_v2(keel_crash_packet_v2_t* out, const keel_crash_packet_t* base) {
     memset(out, 0, sizeof(*out));
     out->magic = KEEL_CRASH_PACKET_MAGIC;
     out->version = KEEL_CRASH_PACKET_V2_VERSION;
-    out->domain_id = base.domain_id;
-    out->task_id = base.task_id;
-    out->thread_id = base.thread_id;
-    out->carrier_kind = base.carrier_kind;
-    out->timestamp_ns = base.timestamp_ns;
-    out->module_base = base.module_base;
-    copy_text(out->kind, sizeof(out->kind), base.kind);
-    copy_text(out->message, sizeof(out->message), base.message);
+    out->domain_id = base->domain_id;
+    out->task_id = base->task_id;
+    out->thread_id = base->thread_id;
+    out->carrier_kind = base->carrier_kind;
+    out->timestamp_ns = base->timestamp_ns;
+    out->module_base = base->module_base;
+    copy_text(out->kind, sizeof(out->kind), base->kind);
+    copy_text(out->message, sizeof(out->message), base->message);
 
     uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
     if (published > KEEL_CRASH_MAX_IMAGES) published = KEEL_CRASH_MAX_IMAGES;
@@ -533,10 +552,9 @@ void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
     }
     out->image_count = images;
 
-    out->frame_count = base.frame_count > KEEL_CRASH_MAX_FRAMES ? KEEL_CRASH_MAX_FRAMES
-                                                               : base.frame_count;
+    out->frame_count = base->frame_count;
     for (uint32_t frame = 0; frame < out->frame_count; ++frame) {
-        const uint64_t pc = base.frames[frame];
+        const uint64_t pc = base->frames[frame];
         out->frames[frame].pc = pc;
         out->frames[frame].image_id = 0;
         out->frames[frame].rel_addr = 0;
@@ -549,6 +567,14 @@ void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
             break;
         }
     }
+}
+
+void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
+                                  const char* message) {
+    if (!out) return;
+    keel_crash_packet_t base;
+    keel_debug_capture_packet(&base, kind, message);
+    make_packet_v2(out, &base);
 }
 
 static bool valid_packet(const keel_crash_packet_t* packet) {
@@ -648,12 +674,11 @@ static void copy_wire_text(char* dst, size_t size, const uint8_t* src) {
     dst[size - 1] = '\0';
 }
 
-bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
-    if (!valid_packet_v2(packet) || !wire || size < KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
-    memset(wire, 0, KEEL_CRASH_PACKET_V2_WIRE_SIZE);
+static uint8_t* encode_v2_payload(const keel_crash_packet_v2_t* packet, uint8_t* wire,
+                                  uint32_t magic, uint32_t version) {
     uint8_t* cursor = wire;
-    write_le(&cursor, packet->magic, 4);
-    write_le(&cursor, packet->version, 4);
+    write_le(&cursor, magic, 4);
+    write_le(&cursor, version, 4);
     write_le(&cursor, packet->domain_id, 8);
     write_le(&cursor, packet->task_id, 8);
     write_le(&cursor, packet->thread_id, 8);
@@ -688,19 +713,25 @@ bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* 
         write_le(&cursor, frame ? frame->reserved : 0, 4);
     }
     write_le(&cursor, packet->module_base, 8);
+    return cursor;
+}
+
+bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
+    if (!valid_packet_v2(packet) || !wire || size < KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
+    memset(wire, 0, KEEL_CRASH_PACKET_V2_WIRE_SIZE);
+    uint8_t* cursor = encode_v2_payload(packet, wire, packet->magic, packet->version);
     write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
-bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
-    const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+static const uint8_t* decode_v2_payload(keel_crash_packet_v2_t* out, const uint8_t* wire,
+                                        uint32_t magic, uint32_t version) {
     const uint8_t* cursor = wire;
     keel_crash_packet_v2_t packet;
     memset(&packet, 0, sizeof(packet));
-    packet.magic = (uint32_t)read_le(&cursor, 4);
-    packet.version = (uint32_t)read_le(&cursor, 4);
+    if (read_le(&cursor, 4) != magic || read_le(&cursor, 4) != version) return NULL;
+    packet.magic = KEEL_CRASH_PACKET_MAGIC;
+    packet.version = KEEL_CRASH_PACKET_V2_VERSION;
     packet.domain_id = read_le(&cursor, 8);
     packet.task_id = read_le(&cursor, 8);
     packet.thread_id = read_le(&cursor, 8);
@@ -713,7 +744,7 @@ bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wir
     cursor += sizeof(packet.message);
     packet.image_count = (uint32_t)read_le(&cursor, 4);
     packet.reserved = (uint32_t)read_le(&cursor, 4);
-    if (!valid_packet_v2(&packet)) return false;
+    if (!valid_packet_v2(&packet)) return NULL;
     for (size_t index = 0; index < KEEL_CRASH_MAX_IMAGES; ++index) {
         keel_debug_image_record_t image;
         memset(&image, 0, sizeof(image));
@@ -738,8 +769,275 @@ bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wir
     }
     packet.module_base = read_le(&cursor, 8);
     *out = packet;
+    return cursor;
+}
+
+bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
+    if (!out || !wire || size != KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
+    const uint8_t* check = wire + size - 4;
+    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    return decode_v2_payload(out, wire, KEEL_CRASH_PACKET_MAGIC, KEEL_CRASH_PACKET_V2_VERSION)
+           != NULL;
+}
+
+#if !defined(KEEL_WASM_MINIMAL)
+bool keel_debug_fatal_trap_packet_encode(const keel_fatal_trap_packet_v1_t* packet,
+                                        uint8_t* wire, size_t size) {
+    if (!packet || !valid_packet_v2(&packet->crash) || !wire ||
+        size < KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
+    memset(wire, 0, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE);
+    uint8_t* cursor = encode_v2_payload(&packet->crash, wire, KEEL_FATAL_TRAP_MAGIC,
+                                        KEEL_FATAL_TRAP_VERSION);
+    const keel_fatal_trap_summary_t* summary = &packet->summary;
+    write_le(&cursor, summary->trap_kind, 4);
+    write_le(&cursor, summary->holding_shared_lock, 4);
+    write_le(&cursor, summary->cleanup_depth, 4);
+    write_le(&cursor, summary->cleanup_top_kind, 4);
+    write_le(&cursor, summary->async_site_id, 8);
+    write_le(&cursor, summary->flight_seq, 8);
+    write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
+
+bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
+                                        const uint8_t* wire, size_t size) {
+    if (!out || !wire || size != KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
+    const uint8_t* check = wire + size - 4;
+    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    keel_fatal_trap_packet_v1_t packet;
+    const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KEEL_FATAL_TRAP_MAGIC,
+                                               KEEL_FATAL_TRAP_VERSION);
+    if (!cursor) return false;
+    keel_fatal_trap_summary_t* summary = &packet.summary;
+    summary->trap_kind = (uint32_t)read_le(&cursor, 4);
+    summary->holding_shared_lock = (uint32_t)read_le(&cursor, 4);
+    summary->cleanup_depth = (uint32_t)read_le(&cursor, 4);
+    summary->cleanup_top_kind = (uint32_t)read_le(&cursor, 4);
+    summary->async_site_id = read_le(&cursor, 8);
+    summary->flight_seq = read_le(&cursor, 8);
+    if (summary->holding_shared_lock > 1 ||
+        summary->cleanup_depth > KEEL_FATAL_TRAP_MAX_CLEANUP_DEPTH) return false;
+    *out = packet;
+    return true;
+}
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal capture requires lock-free integer atomics");
+#if defined(_WIN32)
+static atomic_int crash_fd = -1;
+#endif
+static atomic_flag crash_claimed = ATOMIC_FLAG_INIT;
+/* Setup is serialized on the normal execution path only. */
+static atomic_flag crash_setup = ATOMIC_FLAG_INIT;
+
+static void close_crash_file(int fd) {
+#if defined(_WIN32)
+    (void)_close(fd);
+#else
+    (void)close(fd);
+#endif
+}
+
+static int open_crash_file(const char* path) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    return _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT,
+                 _S_IREAD | _S_IWRITE);
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat info;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && ftruncate(fd, 0) == 0) return fd;
+    close_crash_file(fd);
+    return -1;
+#endif
+}
+
+static void write_crash_file(int fd, const uint8_t* data, size_t size) {
+    while (size) {
+#if defined(_WIN32)
+        int written = _write(fd, data, (unsigned int)size);
+#else
+        ssize_t written = write(fd, data, size);
+        if (written < 0 && errno == EINTR) continue;
+#endif
+        if (written <= 0) return;
+        data += written;
+        size -= (size_t)written;
+    }
+}
+
+#if !defined(_WIN32)
+enum { CRASH_ALT_STACK_SIZE = 64 * 1024 };
+static pthread_once_t crash_altstack_once = PTHREAD_ONCE_INIT;
+static pthread_key_t crash_altstack_key;
+static bool crash_altstack_key_ready;
+
+static void release_crash_altstack(void* mem) {
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) return;
+    if (!(current.ss_flags & SS_DISABLE) && current.ss_sp == mem) {
+        stack_t disabled = {.ss_flags = SS_DISABLE};
+        if (sigaltstack(&disabled, NULL) != 0) return;
+    }
+    (void)munmap(mem, CRASH_ALT_STACK_SIZE);
+}
+
+static void create_crash_altstack_key(void) {
+    crash_altstack_key_ready = pthread_key_create(&crash_altstack_key, release_crash_altstack) == 0;
+}
+
+static bool prepare_crash_altstack(void) {
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) return false;
+    if (!(current.ss_flags & SS_DISABLE) && current.ss_size >= CRASH_ALT_STACK_SIZE) return true;
+    if (pthread_once(&crash_altstack_once, create_crash_altstack_key) || !crash_altstack_key_ready)
+        return false;
+    void* mem = pthread_getspecific(crash_altstack_key);
+    const bool fresh = mem == NULL;
+    if (fresh) {
+        mem = mmap(NULL, CRASH_ALT_STACK_SIZE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return false;
+        if (pthread_setspecific(crash_altstack_key, mem) != 0) {
+            (void)munmap(mem, CRASH_ALT_STACK_SIZE);
+            return false;
+        }
+    }
+    stack_t stack = {.ss_sp = mem, .ss_size = CRASH_ALT_STACK_SIZE};
+    /* On failure the thread key still owns the mapping and a retry can reuse it. */
+    return sigaltstack(&stack, NULL) == 0;
+}
+
+static uintptr_t interrupted_pc(const ucontext_t* context) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return (uintptr_t)__darwin_arm_thread_state64_get_pc(context->uc_mcontext->__ss);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return (uintptr_t)context->uc_mcontext->__ss.__rip;
+#elif defined(__linux__) && defined(__aarch64__)
+    return (uintptr_t)context->uc_mcontext.pc;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (uintptr_t)context->uc_mcontext.gregs[REG_RIP];
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
+static void capture_signal(int sig, siginfo_t* info, void* context) {
+    (void)info;
+    int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
+    if (fd >= 0 && !atomic_flag_test_and_set_explicit(&crash_claimed, memory_order_relaxed)) {
+        keel_crash_packet_t base = {0};
+        base.module_base = executable_base();
+        struct timespec time;
+        if (clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+            base.timestamp_ns = (uint64_t)time.tv_sec * UINT64_C(1000000000) + (uint64_t)time.tv_nsec;
+        /* Only trust the kernel-supplied register state. The interrupted
+         * stack, carrier, async frame and cleanup chain may all be corrupt. */
+        uintptr_t pc = interrupted_pc(context);
+        if (pc) base.frames[base.frame_count++] = pc;
+        const char* kind = sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" :
+                           sig == SIGILL ? "SIGILL" : "SIGABRT";
+        copy_text(base.kind, sizeof(base.kind), kind);
+        keel_crash_packet_v2_t packet;
+        uint8_t wire[KEEL_CRASH_PACKET_V2_WIRE_SIZE];
+        make_packet_v2(&packet, &base);
+        if (keel_debug_packet_v2_encode(&packet, wire, sizeof(wire)))
+            write_crash_file(fd, wire, sizeof(wire));
+    }
+
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigemptyset(&action.sa_mask);
+    /* The signal stays blocked until sigreturn, which delivers the re-raise
+     * to this thread with its default disposition (including core dumps). */
+    if (sigaction(sig, &action, NULL) != 0 || raise(sig) != 0) _Exit(128 + sig);
+}
+
+static bool install_signal_actions(void) {
+    static bool installed;
+    if (installed) return true;
+    const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT};
+    struct sigaction old[sizeof(signals) / sizeof(signals[0])];
+    struct sigaction action = {.sa_sigaction = capture_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigfillset(&action.sa_mask);
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        if (sigaction(signals[i], &action, &old[i]) != 0) {
+            while (i) {
+                --i;
+                (void)sigaction(signals[i], &old[i], NULL);
+            }
+            return false;
+        }
+    }
+    installed = true;
+    return true;
+}
+#endif
+
+bool keel_debug_install_crash_handlers(const char* out_path) {
+    if (!out_path) out_path = getenv("KEEL_CRASH_OUT");
+    if ((!out_path || !*out_path) && atomic_load_explicit(&crash_fd, memory_order_acquire) < 0)
+        return false;
+#if !defined(_WIN32)
+    if (!prepare_crash_altstack()) return false;
+#endif
+    ensure_images_discovered();
+    while (atomic_flag_test_and_set_explicit(&crash_setup, memory_order_acquire)) {}
+    int fd = atomic_load_explicit(&crash_fd, memory_order_relaxed);
+    if (fd < 0) {
+        fd = open_crash_file(out_path);
+        if (fd >= 0) atomic_store_explicit(&crash_fd, fd, memory_order_release);
+    }
+    bool ready = fd >= 0;
+#if !defined(_WIN32)
+    ready = ready && install_signal_actions();
+#endif
+    atomic_flag_clear_explicit(&crash_setup, memory_order_release);
+    return ready;
+}
+
+bool keel_debug_crash_output_requested(void) {
+    if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0) return true;
+    const char* path = getenv("KEEL_CRASH_OUT");
+    return path && *path;
+}
+
+/* Called only by the first controlled fatal-trap writer. */
+void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
+                               const keel_fatal_trap_summary_t* summary) {
+    int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
+    const char* path = fd < 0 ? getenv("KEEL_CRASH_OUT") : NULL;
+    if (fd < 0 && (!path || !*path)) return;
+    if (atomic_flag_test_and_set_explicit(&crash_claimed, memory_order_relaxed)) return;
+    const bool local = fd < 0;
+    if (local) {
+        fd = open_crash_file(path);
+        if (fd < 0) return;
+    }
+
+    keel_crash_packet_t base = {0};
+    if (fatal->pc_count == 0) {
+        keel_debug_capture_packet(&base, fatal->kind, fatal->message);
+    } else {
+        base.module_base = executable_base();
+        base.frame_count = fatal->pc_count;
+        for (uint32_t i = 0; i < fatal->pc_count; ++i) base.frames[i] = fatal->pcs[i];
+        copy_text(base.kind, sizeof(base.kind), fatal->kind);
+        copy_text(base.message, sizeof(base.message), fatal->message);
+    }
+    base.domain_id = fatal->domain_id;
+    base.task_id = fatal->task_id;
+    base.thread_id = fatal->thread_id;
+    base.timestamp_ns = fatal->timestamp_ns;
+    keel_fatal_trap_packet_v1_t packet;
+    make_packet_v2(&packet.crash, &base);
+    packet.summary = *summary;
+    uint8_t wire[KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE];
+    if (keel_debug_fatal_trap_packet_encode(&packet, wire, sizeof(wire)))
+        write_crash_file(fd, wire, sizeof(wire));
+    if (local) close_crash_file(fd);
+}
+#endif
 
 static const char* module_name(const char* path) {
     if (!path || !*path) return "<unknown>";

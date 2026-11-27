@@ -118,6 +118,44 @@ void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
 bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size);
 bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size);
 
+#if !defined(KEEL_WASM_MINIMAL)
+/* Configures one process-wide output file and prepares the calling thread's
+ * alternate signal stack on POSIX. A null path uses KEEL_CRASH_OUT. The
+ * first configured path wins. Call on each native thread that needs an
+ * alternate stack. Windows supports controlled traps through the same file. */
+bool keel_debug_install_crash_handlers(const char* out_path);
+#endif
+
+#define KEEL_FATAL_TRAP_MAGIC UINT32_C(0x50415254) /* TRAP on the wire */
+#define KEEL_FATAL_TRAP_VERSION 1
+#define KEEL_FATAL_TRAP_NO_CLEANUP UINT32_MAX
+#define KEEL_FATAL_TRAP_MAX_CLEANUP_DEPTH 1024
+
+typedef struct {
+    uint32_t trap_kind;
+    uint32_t holding_shared_lock;
+    uint32_t cleanup_depth; /* Saturates at KEEL_FATAL_TRAP_MAX_CLEANUP_DEPTH. */
+    uint32_t cleanup_top_kind;
+    uint64_t async_site_id; /* Current suspend point, zero when unavailable. */
+    uint64_t flight_seq;    /* Zero when no flight recorder is available. */
+} keel_fatal_trap_summary_t;
+
+#if !defined(KEEL_WASM_MINIMAL)
+typedef struct {
+    keel_crash_packet_v2_t crash; /* Common capture fields, including kind and message. */
+    keel_fatal_trap_summary_t summary;
+} keel_fatal_trap_packet_v1_t;
+
+/* Same field order as v2 up to module_base, with TRAP/version 1 in the
+ * header, then the summary in declaration order, then one IEEE CRC-32.
+ * The decoded crash member uses the regular v2 in-memory tag. */
+#define KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE (KEEL_CRASH_PACKET_V2_WIRE_SIZE + 32)
+bool keel_debug_fatal_trap_packet_encode(const keel_fatal_trap_packet_v1_t* packet,
+                                       uint8_t* wire, size_t size);
+bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
+                                       const uint8_t* wire, size_t size);
+#endif
+
 /* For offline formatting, supply the matching executable (or its DWARF
  * object) and the captured main image's mapped extent from module_base.
  * Frames outside that extent have only raw addresses in v1. With a null
