@@ -1,0 +1,387 @@
+package keelc_stage1
+
+import std.collections
+
+// IDs are local to a module, except for bindings, which are local to a
+// function. A negative slot denotes the absence of a node or a world.
+struct HirTypeId { slot: i64, }
+struct HirExprId { slot: i64, }
+struct HirStmtId { slot: i64, }
+struct HirBodyId { slot: i64, }
+struct HirFnId { slot: i64, }
+struct HirBindingId { slot: i64, }
+struct HirIslandId { slot: i64, }
+
+const HIR_TY_I64: i64 = 1
+const HIR_TY_I32: i64 = 2
+const HIR_TY_U64: i64 = 3
+const HIR_TY_U32: i64 = 4
+const HIR_TY_U8: i64 = 5
+const HIR_TY_F64: i64 = 6
+const HIR_TY_BOOL: i64 = 7
+const HIR_TY_VOID: i64 = 8
+const HIR_TY_STRING: i64 = 9
+const HIR_TY_BYTES: i64 = 10
+const HIR_TY_ANY_ERROR: i64 = 11
+const HIR_TY_STRUCT: i64 = 12
+const HIR_TY_ENUM: i64 = 13
+const HIR_TY_SLICE: i64 = 14
+const HIR_TY_UNIQUE: i64 = 15
+const HIR_TY_OPTION: i64 = 16
+const HIR_TY_RESULT: i64 = 17
+const HIR_TY_DYN_TRAIT: i64 = 18
+const HIR_TY_UNSAFE_CELL: i64 = 19
+const HIR_TY_CLOSURE: i64 = 20
+const HIR_TY_MUT_ISLAND: i64 = 21
+const HIR_TY_FROZEN_ISLAND: i64 = 22
+const HIR_TY_SLOT_MAP: i64 = 23
+const HIR_TY_HANDLE: i64 = 24
+const HIR_TY_VEC: i64 = 25
+
+const HIR_REF_NONE: i64 = 0
+const HIR_REF_MUT: i64 = 1
+const HIR_REF_FROZEN: i64 = 2
+const HIR_REF_ANY: i64 = 3
+const HIR_REF_TEMP_RO: i64 = 4
+
+const HIR_WORLD_LOCAL_MUT: i64 = 1
+const HIR_WORLD_FROZEN_RO: i64 = 2
+const HIR_WORLD_SYNC: i64 = 3
+const HIR_WORLD_SLOT_POOL: i64 = 4
+
+struct HirIsland {
+    parent: HirIslandId,
+    mode: i64,
+    span_pos: i64,
+}
+
+struct HirField {
+    name: String,
+    type_id: HirTypeId,
+    span_pos: i64,
+    is_pub: bool = false,
+    has_default: bool = false,
+}
+
+struct HirVariant {
+    name: String,
+    fields: Vec[HirField],
+}
+
+struct HirType {
+    kind: i64,
+    name: String,
+    ref_kind: i64 = HIR_REF_NONE,
+    // For qualified refs, element is the unqualified target. For generic
+    // values these slots hold the element/root/tag and error/value arguments.
+    element: HirTypeId = HirTypeId { slot: -1 },
+    second: HirTypeId = HirTypeId { slot: -1 },
+    slice_mut: bool = false,
+    is_mode_crossing: bool = false,
+    is_evacuable: bool = false,
+    is_unique: bool = false,
+    has_raw_slice_field: bool = false,
+    has_any_error_field: bool = false,
+    is_arena_allocated: bool = false,
+    fields: Vec[HirField],
+    variants: Vec[HirVariant],
+}
+
+struct HirTypeTable {
+    rows: Vec[HirType],
+}
+
+const HIR_EXPR_INT: i64 = 1
+const HIR_EXPR_FLOAT: i64 = 2
+const HIR_EXPR_BOOL: i64 = 3
+const HIR_EXPR_STR: i64 = 4
+const HIR_EXPR_VAR: i64 = 5
+const HIR_EXPR_FIELD: i64 = 6
+const HIR_EXPR_INDEX: i64 = 7
+const HIR_EXPR_UNARY: i64 = 8
+const HIR_EXPR_BINARY: i64 = 9
+const HIR_EXPR_CALL: i64 = 10
+const HIR_EXPR_METHOD_CALL: i64 = 11
+const HIR_EXPR_STRUCT: i64 = 12
+const HIR_EXPR_ENUM: i64 = 13
+const HIR_EXPR_NEW: i64 = 14
+const HIR_EXPR_MOVE: i64 = 15
+const HIR_EXPR_FREEZE: i64 = 16
+const HIR_EXPR_IMPORT_FROZEN: i64 = 17
+const HIR_EXPR_ADOPT: i64 = 18
+const HIR_EXPR_EVACUATE: i64 = 19
+const HIR_EXPR_CLOSURE: i64 = 20
+const HIR_EXPR_TRY: i64 = 21
+const HIR_EXPR_CAST: i64 = 22
+
+// Resolved intrinsics and effects are supplied by the frontend, including
+// effects of an indirect call. Ordinary methods named destroy/collect do
+// not acquire intrinsic semantics from their spelling.
+const HIR_INTRINSIC_NONE: i64 = 0
+const HIR_INTRINSIC_DESTROY: i64 = 1
+const HIR_INTRINSIC_COLLECT: i64 = 2
+const HIR_INTRINSIC_SPAWN: i64 = 3
+
+const HIR_PROJECTION_NONE: i64 = 0
+const HIR_PROJECTION_READ: i64 = 1
+const HIR_PROJECTION_MUT: i64 = 2
+
+struct HirExpr {
+    kind: i64,
+    type_id: HirTypeId,
+    span_pos: i64,
+    island_id: HirIslandId = HirIslandId { slot: -1 },
+    binding: HirBindingId = HirBindingId { slot: -1 },
+    // A receiver or unary operand precedes the right operand and args.
+    operand: HirExprId = HirExprId { slot: -1 },
+    right: HirExprId = HirExprId { slot: -1 },
+    callee: HirFnId = HirFnId { slot: -1 },
+    // Resolved KIR symbol, literal data, operator, or member name.
+    text: String = "",
+    number: i64 = 0,
+    args: Vec[HirExprId],
+    // Types of the arguments of an indirect/external call. The receiver
+    // has its own slot because it is evaluated before the explicit args.
+    param_types: Vec[HirTypeId],
+    receiver_type: HirTypeId = HirTypeId { slot: -1 },
+    intrinsic: i64 = HIR_INTRINSIC_NONE,
+    projection: i64 = HIR_PROJECTION_NONE,
+    may_trap: bool = false,
+    may_cancel: bool = false,
+}
+
+const HIR_STMT_LET: i64 = 1
+const HIR_STMT_USING: i64 = 2
+const HIR_STMT_ASSIGN: i64 = 3
+const HIR_STMT_FIELD_ASSIGN: i64 = 4
+const HIR_STMT_EXPR: i64 = 5
+const HIR_STMT_RETURN: i64 = 6
+const HIR_STMT_DEFER: i64 = 7
+const HIR_STMT_ERRDEFER: i64 = 8
+const HIR_STMT_WITH_SCOPE: i64 = 9
+const HIR_STMT_WITH_MUT: i64 = 10
+const HIR_STMT_WITH_REF: i64 = 11
+const HIR_STMT_ISOLATE: i64 = 12
+const HIR_STMT_IF: i64 = 13
+const HIR_STMT_WHILE: i64 = 14
+const HIR_STMT_MATCH: i64 = 15
+const HIR_STMT_BREAK: i64 = 16
+const HIR_STMT_CONTINUE: i64 = 17
+const HIR_STMT_TRAP: i64 = 18
+const HIR_STMT_CANCEL: i64 = 19
+
+struct HirMatchArm {
+    // -1 is the catch-all, otherwise an enum tag or scalar constant.
+    tag: i64,
+    body: HirBodyId,
+    // Optional local bound to the value-copied variant payload.
+    payload: HirBindingId = HirBindingId { slot: -1 },
+}
+
+struct HirStmt {
+    kind: i64,
+    span_pos: i64,
+    value: HirExprId = HirExprId { slot: -1 },
+    target: HirExprId = HirExprId { slot: -1 },
+    binding: HirBindingId = HirBindingId { slot: -1 },
+    body: HirBodyId = HirBodyId { slot: -1 },
+    else_body: HirBodyId = HirBodyId { slot: -1 },
+    arms: Vec[HirMatchArm],
+    copy_to_stack: bool = false,
+    // Modal statements carry their world, an optional root binder and the
+    // body result type. A Return in the body returns from that activation.
+    island_id: HirIslandId = HirIslandId { slot: -1 },
+    return_type: HirTypeId = HirTypeId { slot: -1 },
+    result_binding: HirBindingId = HirBindingId { slot: -1 },
+    is_task_scope: bool = false,
+    // Resolved destructor symbol for using, or context slot for with.
+    hook: String = "",
+    error_return: bool = false,
+}
+
+struct HirBinding {
+    name: String,
+    type_id: HirTypeId,
+    span_pos: i64,
+    island_id: HirIslandId = HirIslandId { slot: -1 },
+    is_param: bool = false,
+    is_mut: bool = false,
+    is_mut_self: bool = false,
+    is_borrowed: bool = false,
+}
+
+struct HirBody {
+    stmts: Vec[HirStmtId],
+}
+
+struct HirFn {
+    name: String,
+    return_type: HirTypeId,
+    body: HirBodyId,
+    bindings: Vec[HirBinding],
+}
+
+struct HirModule {
+    name: String,
+    types: HirTypeTable,
+    exprs: Vec[HirExpr],
+    stmts: Vec[HirStmt],
+    bodies: Vec[HirBody],
+    functions: Vec[HirFn],
+    islands: Vec[HirIsland],
+}
+
+struct HirDiagnostic {
+    code: String,
+    pos: i64,
+    message: String,
+    causal_trace: String,
+}
+
+fn hir_module(name: String) -> HirModule {
+    return HirModule {
+        name: name, types: HirTypeTable { rows: Vec[HirType].new() },
+        exprs: Vec[HirExpr].new(), stmts: Vec[HirStmt].new(),
+        bodies: Vec[HirBody].new(), functions: Vec[HirFn].new(),
+        islands: Vec[HirIsland].new(),
+    }
+}
+
+fn hir_type(kind: i64, name: String) -> HirType {
+    return HirType {
+        kind: kind, name: name,
+        fields: Vec[HirField].new(), variants: Vec[HirVariant].new(),
+    }
+}
+
+// Reserve a nominal type before inserting its fields so that the field types
+// may refer back to it. Vec headers are shared across copies of a table row.
+fn hir_add_type(table: HirTypeTable, ty: HirType) -> HirTypeId {
+    let id = HirTypeId { slot: table.rows.len() }
+    table.rows.push(ty)
+    return id
+}
+
+fn hir_get_type(table: HirTypeTable, id: HirTypeId) -> HirType {
+    return table.rows.index_get(id.slot)
+}
+
+fn hir_ref_type(table: HirTypeTable, target: HirTypeId, ref_kind: i64) -> HirTypeId {
+    let mut i = 0
+    while i < table.rows.len() {
+        let row = table.rows.index_get(i)
+        if row.ref_kind == ref_kind && row.element.slot == target.slot {
+            return HirTypeId { slot: i }
+        }
+        i += 1
+    }
+    let base = hir_get_type(table, target)
+    let mut ty = hir_type(base.kind, base.name)
+    ty.ref_kind = ref_kind
+    ty.element = target
+    return hir_add_type(table, ty)
+}
+
+fn hir_add_field(table: HirTypeTable, id: HirTypeId, field: HirField) {
+    let mut owner = hir_get_type(table, id)
+    let ty = hir_get_type(table, field.type_id)
+    owner.fields.push(field)
+    owner.has_raw_slice_field = owner.has_raw_slice_field || (ty.ref_kind == HIR_REF_NONE && ty.kind == HIR_TY_SLICE)
+    owner.has_any_error_field = owner.has_any_error_field || (ty.ref_kind == HIR_REF_NONE && ty.kind == HIR_TY_ANY_ERROR)
+    let _updated = table.rows.set(id.slot, owner)
+}
+
+fn hir_expr(kind: i64, ty: HirTypeId, pos: i64) -> HirExpr {
+    return HirExpr {
+        kind: kind, type_id: ty, span_pos: pos,
+        args: Vec[HirExprId].new(), param_types: Vec[HirTypeId].new(),
+    }
+}
+
+fn hir_add_expr(hir: HirModule, expr: HirExpr) -> HirExprId {
+    let id = HirExprId { slot: hir.exprs.len() }
+    hir.exprs.push(expr)
+    return id
+}
+
+fn hir_stmt(kind: i64, pos: i64) -> HirStmt {
+    return HirStmt { kind: kind, span_pos: pos, arms: Vec[HirMatchArm].new() }
+}
+
+fn hir_add_stmt(hir: HirModule, body: HirBodyId, stmt: HirStmt) -> HirStmtId {
+    let id = HirStmtId { slot: hir.stmts.len() }
+    hir.stmts.push(stmt)
+    let region = hir.bodies.index_get(body.slot)
+    region.stmts.push(id)
+    return id
+}
+
+fn hir_add_body(hir: HirModule) -> HirBodyId {
+    let id = HirBodyId { slot: hir.bodies.len() }
+    hir.bodies.push(HirBody { stmts: Vec[HirStmtId].new() })
+    return id
+}
+
+fn hir_add_fn(hir: HirModule, name: String, return_type: HirTypeId) -> HirFnId {
+    let id = HirFnId { slot: hir.functions.len() }
+    hir.functions.push(HirFn {
+        name: name, return_type: return_type, body: hir_add_body(hir),
+        bindings: Vec[HirBinding].new(),
+    })
+    return id
+}
+
+fn hir_add_binding(func: HirFn, binding: HirBinding) -> HirBindingId {
+    let id = HirBindingId { slot: func.bindings.len() }
+    func.bindings.push(binding)
+    return id
+}
+
+fn hir_add_island(hir: HirModule, island: HirIsland) -> HirIslandId {
+    let id = HirIslandId { slot: hir.islands.len() }
+    hir.islands.push(island)
+    return id
+}
+
+fn hir_var(hir: HirModule, func: HirFn, binding: HirBindingId, pos: i64) -> HirExprId {
+    let local = func.bindings.index_get(binding.slot)
+    let mut expr = hir_expr(HIR_EXPR_VAR, local.type_id, pos)
+    expr.binding = binding
+    expr.island_id = local.island_id
+    return hir_add_expr(hir, expr)
+}
+
+// Place roots are structural. An index has the same root as its container.
+fn hir_place_root(hir: HirModule, id: HirExprId) -> HirBindingId {
+    if id.slot >= 0 {
+        let expr = hir.exprs.index_get(id.slot)
+        if expr.kind == HIR_EXPR_VAR {
+            return expr.binding
+        }
+        if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
+            return hir_place_root(hir, expr.operand)
+        }
+    }
+    return HirBindingId { slot: -1 }
+}
+
+fn hir_is_linear(ty: HirType) -> bool {
+    return ty.ref_kind == HIR_REF_NONE && (ty.is_unique || ty.kind == HIR_TY_UNIQUE ||
+        ty.kind == HIR_TY_MUT_ISLAND || ty.kind == HIR_TY_FROZEN_ISLAND || ty.kind == HIR_TY_ANY_ERROR)
+}
+
+fn hir_is_activation(kind: i64) -> bool {
+    return kind == HIR_STMT_WITH_MUT || kind == HIR_STMT_WITH_REF || kind == HIR_STMT_ISOLATE
+}
+
+fn hir_diagnose(out: Vec[HirDiagnostic], code: String, pos: i64, message: String, trace: String) {
+    let mut i = 0
+    while i < out.len() {
+        let prior = out.index_get(i)
+        if prior.pos == pos && prior.code == code && prior.message == message && prior.causal_trace == trace {
+            return
+        }
+        i += 1
+    }
+    out.push(HirDiagnostic { code: code, pos: pos, message: message, causal_trace: trace })
+}
