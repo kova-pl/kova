@@ -360,6 +360,43 @@ fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> Strin
         ",\"view\":" ++ bmeta_bool(has_decl_flag(flags, 8))
 }
 
+fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
+    let annotations = annotations_at(st, subject)
+    if ivec_len(annotations) == 0 { return "" }
+    let records = svec_new()
+    let mut i = 0
+    while i < ivec_len(annotations) {
+        let entry = ivec_get(annotations, i)
+        let name = annotation_name(entry)
+        let encoded = str_eq(name, "pure") || str_eq(name, "no_alloc") ||
+            str_eq(name, "no_suspend") || str_eq(name, "effects_of") ||
+            str_eq(name, "deprecated") || str_eq(name, "must_use") ||
+            str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "annotation") ||
+            str_eq(name, "unique") || str_eq(name, "view")
+        if !encoded {
+            let args = svec_new()
+            let mut pos = ivec_get(entry, 1)
+            let mut end = ivec_get(entry, 2)
+            if end > pos && ivec_get(st.tok_kinds, end - 1) == TOK_COMMA { end -= 1 }
+            while pos < end {
+                let kind = ivec_get(st.tok_kinds, pos)
+                if kind != TOK_SEMI {
+                    let mut text = token_text(st, pos)
+                    if kind == TOK_STR { text = "\"" ++ text ++ "\"" }
+                    if kind == TOK_CHAR { text = source_char(const_decimal_bits(text)) }
+                    let _arg = svec_push(args, bmeta_quote(text))
+                }
+                pos += 1
+            }
+            let _record = svec_push(records, "{\"name\":" ++ bmeta_quote(name) ++
+                ",\"args\":[" ++ bmeta_join(args, ",") ++ "]}")
+        }
+        i += 1
+    }
+    if svec_len(records) == 0 { return "" }
+    return ",\"annotations\":[" ++ bmeta_join(records, ",") ++ "]"
+}
+
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
@@ -383,7 +420,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
                     bmeta_quote(bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2)))
             }
             let record = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++
-                ",\"type\":" ++ field_type ++ default_source ++ "}"
+                ",\"type\":" ++ field_type ++ default_source ++ bmeta_explicit_annotations(st, ivec_get(info, 0)) ++ "}"
             let _field = svec_push(fields, record)
         } else {
             has_private = true
@@ -399,7 +436,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         ",\"pub_fields\":[" ++ bmeta_join(fields, ",") ++ "]" ++
         bmeta_layout_annotations(st, entry) ++
         bmeta_policy(st, ivec_get(entry, 0) - 1) ++
-        bmeta_schema_extensions(st, entry, parameters) ++ "}"
+        bmeta_schema_extensions(st, entry, parameters) ++ bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) ++ "}"
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
@@ -427,7 +464,8 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"variants\":[" ++ bmeta_join(variants, ",") ++
         "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}" ++
-        bmeta_layout_annotations(st, entry) ++ bmeta_policy(st, ivec_get(entry, 0) - 1) ++ "}"
+        bmeta_layout_annotations(st, entry) ++ bmeta_policy(st, ivec_get(entry, 0) - 1) ++
+        bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) ++ "}"
 }
 
 fn bmeta_param_names(st: CompilerState, signature: i64) -> String {
@@ -497,7 +535,8 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         "],\"param_mut\":[" ++ bmeta_join(mutability, ",") ++
         "],\"param_move\":[" ++ bmeta_join(moves, ",") ++
         "],\"ret\":" ++ ret ++ abi ++ bmeta_policy(st, subject) ++ higher_order ++
-        bmeta_comptime_signature(st, signature, flags, implementation, str_eq(higher_order, "")) ++ "}"
+        bmeta_comptime_signature(st, signature, flags, implementation, str_eq(higher_order, "")) ++
+        bmeta_explicit_annotations(st, subject) ++ "}"
 }
 
 fn bmeta_trait(st: CompilerState, entry: i64) -> String {
@@ -539,7 +578,7 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     if svec_len(bounds_text) > 0 { supertraits = ",\"supertraits\":[" ++ bmeta_join(bounds_text, ",") ++ "]" }
     return "{\"name\":" ++ bmeta_quote(name) ++ ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
         ",\"associated_types\":[" ++ bmeta_join(associated, ",") ++
-        "],\"methods\":[" ++ bmeta_join(methods, ",") ++ "]" ++ supertraits ++ "}"
+        "],\"methods\":[" ++ bmeta_join(methods, ",") ++ "]" ++ supertraits ++ bmeta_explicit_annotations(st, pos - 1) ++ "}"
 }
 
 fn bmeta_is_export(st: CompilerState, owner: i64, pos: i64, flags: i64) -> bool {

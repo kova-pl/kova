@@ -1416,9 +1416,11 @@ void test_bmeta_body_cutoff(const std::string& compiler) {
             "private helpers, dyn instantiations, and body effects must leave metadata byte-identical");
     fixture.write("api.keel", contracts +
         "pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
-        "@no_suspend pub fn process(n: i64) -> i64 { return n }\n");
+        "@no_suspend @inline(.always) pub fn process(n: i64) -> i64 { return n }\n");
     const auto changed = run(compiler);
     require(changed == run(seed), "Stage-0 and Stage-1 must agree on explicit effects");
+    require(changed.find("\"annotations\":[{\"name\":\"inline\",\"args\":[\".\",\"always\"]}]") != std::string::npos,
+            "explicit header annotations and their arguments must be serialized");
     require(JsonReader(changed).read().at("semantic_fingerprint").text() !=
                 JsonReader(header).read().at("semantic_fingerprint").text(),
             "an explicit effect annotation must invalidate the package fingerprint");

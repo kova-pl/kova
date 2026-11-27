@@ -13,6 +13,11 @@ namespace keel::sema {
 [[nodiscard]] std::string spell_type(const AstContext& ast, TypeId type);
 [[nodiscard]] std::string spell_type(const TypePool& types, SemTypeId type);
 
+struct BmetaAnnotation {
+    std::string name;
+    std::vector<std::string> args;
+};
+
 struct BmetaFnContract {
     std::string name;
     uint8_t effect_mask = 0;
@@ -28,6 +33,7 @@ struct BmetaFnContract {
     std::string ret_type = "void";
     LifecycleAnnotations lifecycle{};
     std::vector<std::string> effects_of{};
+    std::vector<BmetaAnnotation> annotations{};
     bool is_comptime = false;
     std::string comptime_body{};
     std::vector<std::string> param_names{};
@@ -40,6 +46,7 @@ struct BmetaField {
     bool is_public = true;
     std::string default_source{};
     unsigned align = 0;
+    std::vector<BmetaAnnotation> annotations{};
 };
 
 struct BmetaVariant {
@@ -70,6 +77,7 @@ struct BmetaNominal {
     unsigned align = 0;
     LifecycleAnnotations lifecycle{};
     std::optional<BmetaAnnotationSchema> annotation_schema{};
+    std::vector<BmetaAnnotation> annotations{};
 };
 
 struct BmetaAlias {
@@ -85,6 +93,7 @@ struct BmetaTrait {
     std::vector<BmetaFnContract> methods;
     std::vector<std::string> supertraits{};
     std::vector<std::string> type_params{};
+    std::vector<BmetaAnnotation> annotations{};
 };
 
 struct BmetaDynContract {

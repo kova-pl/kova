@@ -4,6 +4,7 @@
 #include "keel/sema/ffi_syntax.hpp"
 #include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
+#include "keel/frontend/literals.hpp"
 #include "keel/frontend/parser.hpp"
 
 #include <algorithm>
@@ -296,11 +297,58 @@ void set_effects(BmetaFnContract& fn, uint8_t effects, bool may_suspend) {
     fn.is_may_suspend = may_suspend;
 }
 
+std::vector<BmetaAnnotation> explicit_annotations(const std::vector<Annotation>& annotations) {
+    static constexpr std::string_view encoded[] = {
+        "pure", "no_alloc", "no_suspend", "effects_of", "deprecated", "must_use",
+        "repr", "align", "annotation", "unique", "view"
+    };
+    std::vector<BmetaAnnotation> result;
+    for (const auto& annotation : annotations) {
+        if (std::ranges::find(encoded, annotation.name) != std::end(encoded)) continue;
+        BmetaAnnotation contract{annotation.name, {}};
+        const SourceFile source("<metadata annotation>", join(annotation.args));
+        DiagEngine diagnostics;
+        for (const auto& token : Lexer(source, diagnostics).tokenize()) {
+            if (token.kind == TokenKind::Eof || token.kind == TokenKind::Semi ||
+                token.kind == TokenKind::DocComment) continue;
+            const auto text = source.slice(token.span());
+            if (token.kind == TokenKind::CharLit) {
+                if (const auto value = decode_character_literal(text)) {
+                    contract.args.push_back(char_scalar(*value));
+                    continue;
+                }
+            }
+            contract.args.emplace_back(text);
+        }
+        result.push_back(std::move(contract));
+    }
+    return result;
+}
+
+std::string render_annotations(const std::vector<BmetaAnnotation>& annotations) {
+    if (annotations.empty()) return {};
+    std::vector<std::string> records;
+    for (const auto& item : annotations)
+        records.push_back("{\"name\":" + quote(item.name) + ",\"args\":" + strings(item.args) + "}");
+    return ",\"annotations\":" + array(records);
+}
+
+std::vector<BmetaAnnotation> parse_annotations(const Json& item) {
+    std::vector<BmetaAnnotation> records;
+    for (const auto& entry : item.at("annotations").items()) {
+        BmetaAnnotation annotation{entry.at("name").text(), {}};
+        for (const auto& arg : entry.at("args").items()) annotation.args.push_back(arg.text());
+        records.push_back(std::move(annotation));
+    }
+    return records;
+}
+
 BmetaFnContract signature(const AstContext& ast, const TypePool& types, const FnDecl& fn,
                           std::string name, const FnSymbol* symbol) {
     BmetaFnContract result;
     result.name = std::move(name);
     result.lifecycle = lifecycle_annotations(ast, fn.annotations);
+    result.annotations = explicit_annotations(fn.annotations);
     if (fn.is_extern) result.extern_abi = fn.extern_abi;
     result.is_comptime = fn.is_comptime;
     for (const auto& annotation : fn.annotations) {
@@ -416,7 +464,7 @@ std::string render(const BmetaFnContract& fn, bool trait_member = false) {
         render(fn.lifecycle) +
         (fn.effects_of.empty() ? "" : ",\"effects_of\":" + strings(fn.effects_of) +
             ",\"param_names\":" + strings(fn.param_names)) +
-        (fn.is_comptime ? ",\"comptime\":true" : "") +
+        (fn.is_comptime ? ",\"comptime\":true" : "") + render_annotations(fn.annotations) +
         (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") + "}";
 }
 
@@ -432,18 +480,18 @@ std::string render(const BmetaNominal& type) {
             names.push_back(variant.name);
             payloads.push_back(quote(variant.name) + ":" + strings(variant.payload));
         }
-        return prefix + ",\"variants\":" + strings(names) + ",\"variant_payloads\":{" + join(payloads) + "}" + render_layout(type) + "}";
+        return prefix + ",\"variants\":" + strings(names) + ",\"variant_payloads\":{" + join(payloads) + "}" + render_layout(type) + render_annotations(type.annotations) + "}";
     }
     const auto render_field = [](const BmetaField& field) {
         std::string text = "{" + (field.name.empty() ? "" : "\"name\":" + quote(field.name) + ",") +
             "\"type\":" + quote(field.type);
         if (!field.default_source.empty()) text += ",\"default\":" + quote(field.default_source);
-        return text + "}";
+        return text + render_annotations(field.annotations) + "}";
     };
     std::vector<std::string> fields;
     for (const auto& field : type.fields) fields.push_back(render_field(field));
     return prefix + ",\"has_private_fields\":" + boolean(type.has_private_fields) +
-        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"pub_fields\":" + array(fields) + render_layout(type) + "}";
+        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"pub_fields\":" + array(fields) + render_layout(type) + render_annotations(type.annotations) + "}";
 }
 
 std::string render(const BmetaTrait& trait) {
@@ -457,7 +505,8 @@ std::string render(const BmetaTrait& trait) {
     return "{\"name\":" + quote(trait.name) + ",\"owner\":" + quote(trait.owner) +
         ",\"associated_types\":" + array(associated) + ",\"methods\":" + array(methods) +
         (trait.supertraits.empty() ? "" : ",\"supertraits\":" + strings(trait.supertraits)) +
-        (trait.type_params.empty() ? "" : ",\"type_params\":" + strings(trait.type_params)) + "}";
+        (trait.type_params.empty() ? "" : ",\"type_params\":" + strings(trait.type_params)) +
+        render_annotations(trait.annotations) + "}";
 }
 
 std::string string_source(std::string_view text) {
@@ -625,6 +674,7 @@ BmetaFnContract parse_signature(const Json& item) {
     result.param_mut = flag_array(item.at("param_mut"));
     result.param_move = flag_array(item.at("param_move"));
     result.lifecycle = parse_lifecycle(item);
+    result.annotations = parse_annotations(item);
     result.is_comptime = item.at("comptime").flag();
     result.comptime_body = item.at("comptime_body").text();
     result.effects_of = string_array(item.at("effects_of"));
@@ -659,6 +709,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             if (!type.is_repr_c) type.repr = repr;
             type.align = explicit_alignment(ast, decl->annotations);
             type.lifecycle = lifecycle_annotations(ast, decl->annotations);
+            type.annotations = explicit_annotations(decl->annotations);
             if (const auto* schema = find_annotation(decl->annotations, "annotation")) {
                 type.annotation_schema.emplace();
                 auto& output = *type.annotation_schema;
@@ -693,7 +744,10 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                     type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub,
                                            field.is_pub ? field_default : std::string{}, alignment});
                 }
-                if (field.is_pub) type.fields.push_back({field.name, std::move(field_type), true, field_default, 0});
+                if (field.is_pub) {
+                    type.fields.push_back({field.name, std::move(field_type), true, field_default, 0,
+                                           explicit_annotations(field.annotations)});
+                }
                 else type.has_private_fields = true;
             }
             type.layout_fingerprint = hex64(fingerprint(strings(layout)));
@@ -706,6 +760,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             type.repr = representation(ast, decl->annotations);
             type.align = explicit_alignment(ast, decl->annotations);
             type.lifecycle = lifecycle_annotations(ast, decl->annotations);
+            type.annotations = explicit_annotations(decl->annotations);
             type.type_params = type_params(ast, decl->type_params);
             const auto tid = sema.symbols.lookup_type(qualified(type.owner, type.name));
             const auto* resolved = tid ? std::get_if<EnumTypeSem>(&sema.types.get(*tid).kind) : nullptr;
@@ -731,6 +786,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
         } else if (const auto* decl = std::get_if<TraitDecl>(&node.kind); decl && decl->is_pub) {
             BmetaTrait trait{decl->name, node.package_name, {}, {}};
             trait.type_params = type_params(ast, decl->type_params);
+            trait.annotations = explicit_annotations(decl->annotations);
             for (auto bound : decl->supertraits) trait.supertraits.push_back(source_type(ast, bound));
             int64_t next_slot = 0;
             for (const auto& assoc : decl->associated_types) {
@@ -898,6 +954,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
                 type.repr = item.at("repr").text();
                 type.align = item.at("align").number<unsigned>().value_or(0);
                 type.lifecycle = parse_lifecycle(item);
+                type.annotations = parse_annotations(item);
                 if (const auto& schema = item.at("annotation_schema"); !schema.source.empty()) {
                     BmetaAnnotationSchema parsed_schema;
                     parsed_schema.targets = string_array(schema.at("targets"));
@@ -909,7 +966,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
                 type.type_params = parameter_array(item.at("type_params"));
                 for (const auto& field : item.at("pub_fields").items()) {
                     type.fields.push_back({field.at("name").text(), field.at("type").text(), true,
-                                           field.at("default").text(), 0});
+                                           field.at("default").text(), 0, parse_annotations(field)});
                 }
                 for (const auto& field : item.at("layout").items()) {
                     type.layout.push_back(parse_layout_field(field));
@@ -923,6 +980,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
         for (const auto& item : summary.at("traits").items()) {
             BmetaTrait trait{item.at("name").text(), item.at("owner").text(result.package_name), {}, {}};
             trait.supertraits = string_array(item.at("supertraits"));
+            trait.annotations = parse_annotations(item);
             trait.type_params = parameter_array(item.at("type_params"));
             for (const auto& assoc : item.at("associated_types").items()) {
                 trait.associated.push_back({assoc.at("name").text(), assoc.at("bound").text()});
