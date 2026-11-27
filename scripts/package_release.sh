@@ -106,6 +106,9 @@ package smoke
 import std.sync
 import x.pg
 import x.redis
+import x.sqlite
+import x.mysql
+import x.kafka
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -120,7 +123,8 @@ KEEL
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel"):
+for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel",
+             "/x/sqlite/sqlite.keel", "/x/mysql/mysql.keel", "/x/kafka/kafka.keel"):
     assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
                for file in snapshot["files"]), f"expected bundled {path}"
 '

@@ -219,6 +219,7 @@ verify() {
 
 verify_stage1() {
     local command=$1 source=$2 expected=$3 expected_stdout=${4:-} expected_code=${5:-}
+    local skip_status=${6:-}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
     if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
         expected_stdout="${source%.keel}.stdout"
@@ -232,6 +233,11 @@ verify_stage1() {
     fi
 
     "$stage1" "$command" "$source" >stage1.stdout 2>stage1.stderr || status=$?
+    if [[ -n $skip_status && $status == "$skip_status" ]]; then
+        total=$((total - 1))
+        printf 'SKIP Stage-1 %s %s (exit %d)\n' "$command" "$label" "$status"
+        return
+    fi
     if ((status != expected)); then
         printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
         failed=1
@@ -786,6 +792,9 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_redis_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_pg_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_sqlite_demo.keel" 0 '' '' 77
+    verify_stage1 run "$root_dir/tests/fixtures/x_mysql_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_kafka_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
