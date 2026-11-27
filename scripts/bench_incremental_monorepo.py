@@ -602,21 +602,28 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
 
 
 def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
-    """Verify cache invalidation for an edit and a retarget of a linked x package."""
+    """Check ancestor package mounts alongside an unrelated ancestor x directory."""
     with tempfile.TemporaryDirectory(prefix="keel-cache-x-link-") as directory:
         root = Path(directory)
-        workspace = root / "app"
+        parent = root / "projects"
+        workspace = parent / "app"
         target = root / "driver"
         target.mkdir()
         (workspace / "src").mkdir(parents=True)
-        (workspace / "x").mkdir()
+        (parent / "x").mkdir()
+        # macOS can put browser app clones in an x directory above TMPDIR.
+        # A dotted directory name cannot be a component of a bundled import.
+        clone = root / "x/com.example.code_sign_clone/Contents"
+        clone.mkdir(parents=True)
+        unrelated_source = clone / "ignored.keel"
+        unrelated_source.write_text("// unrelated\n", encoding="utf-8")
         (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
         (workspace / "src/main.keel").write_text(
             "package bench_monorepo\nimport x.probe\n"
             "pub fn main() -> i64 { println(marker())\nreturn 0 }\n",
             encoding="utf-8",
         )
-        mount = workspace / "x/probe"
+        mount = parent / "x/probe"
         try:
             mount.symlink_to(target, target_is_directory=True)
             (target / "cycle").symlink_to(target, target_is_directory=True)
@@ -636,6 +643,10 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         build()
         if build()["frontend_whole_hits"] != 1:
             raise SystemExit("bundled symlink: unchanged sources missed the whole-program cache")
+        unrelated_source.write_text("// unrelated edit\n", encoding="utf-8")
+        if build()["frontend_whole_hits"] != 1:
+            raise SystemExit("bundled symlink: an unrelated ancestor x directory invalidated the cache")
+
         source.write_text(template % "edited", encoding="utf-8")
         edited = build()
         if edited["frontend_whole_hits"] or edited["frontend_patch_hits"]:
@@ -652,7 +663,28 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         retargeted = build()
         if retargeted["frontend_whole_hits"] or retargeted["frontend_patch_hits"]:
             raise SystemExit("bundled symlink: changing the mount target reused frontend KIR")
-        return ["bundled symlink: source edits and mount retargets invalidate the frontend cache"]
+
+        if os.name != "nt":
+            # Stage-1 resolves a file link before looking for relative imports.
+            # A file alias can therefore reach into the skipped tree.
+            alias_source = clone / "alias.keel"
+            alias_source.write_text("package alias\nimport helper\n", encoding="utf-8")
+            (workspace / "src/alias.keel").symlink_to(alias_source)
+            (workspace / "src/main.keel").write_text(
+                "package bench_monorepo\nimport alias\n"
+                "pub fn main() -> i64 { println(helper_marker())\nreturn 0 }\n",
+                encoding="utf-8",
+            )
+            helper = clone / "helper.keel"
+            helper_template = 'package helper\npub fn helper_marker() -> String { return "%s" }\n'
+            helper.write_text(helper_template % "before", encoding="utf-8")
+            build()
+            helper.write_text(helper_template % "after", encoding="utf-8")
+            build()
+            if subprocess.check_output([str(output)], text=True).strip() != "after":
+                raise SystemExit("bundled symlink: an alias into the skipped tree reused stale KIR")
+
+        return ["bundled symlink: ancestor mounts, source edits, retargets and unrelated directories verified"]
 
 
 def mutate_compiler(keelc: str) -> str | None:
