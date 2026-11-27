@@ -204,6 +204,11 @@ void test_formatter_colon_colon_spacing() {
               return token.kind == keel::TokenKind::ColonColon;
           }) == 2,
           "`::` is a dedicated token");
+
+    keel::AstContext ctx;
+    const auto file = keel::Parser(src, tokens, ctx, diag).parse_file();
+    check(!diag.has_errors(), "`::` parses as an associated-call suffix");
+    check(file.decls.size() == 2, "qualified static calls stay inside their functions");
 }
 
 void test_formatter_corpus_and_asi() {
