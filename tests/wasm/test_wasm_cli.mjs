@@ -482,11 +482,15 @@ async function trappedWaker(compiler, work) {
   await writeFile(source, `package waker_app
 lazy import waker_dep
 extern "c" fn keel_async_test_first_run() -> bool
+extern "c" fn keel_async_test_push_frame()
 
 fn main() -> i64 {
     let first = unsafe { keel_async_test_first_run() }
     let value = waker_dep.value()
-    assert_msg(!first, "first waker trapped")
+    if first {
+        unsafe { keel_async_test_push_frame() }
+        assert_msg(false, "first waker trapped")
+    }
     return value
 }
 `)
@@ -495,24 +499,35 @@ fn main() -> i64 {
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
   const bundle = await readBundle(output)
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
-  let calls = 0
+  let calls = 0, rt, frame, name
   const loader = await createLoader(bundle.map, {
-    env: {keel_async_test_first_run: () => Number(calls++ === 0)},
+    env: {
+      keel_async_test_first_run: () => Number(calls++ === 0),
+      keel_async_test_push_frame() {
+        // The root's normal frame destructor cannot pop this host frame.
+        rt.keel_async_frame_push(frame, name, 16)
+      },
+    },
     fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
   })
   await loader.loadChunk(bundle.map.entry)
+  rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+  frame = rt.keel_wasm_alloc_bytes(16)
+  name = rt.keel_wasm_alloc_bytes(8)
+  new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
   const [first, second] = await Promise.allSettled([loader.run(), loader.run()])
   assert.equal(calls, 2)
   assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42n})
-  const rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
   const message = rt.keel_wasm_last_trap_message() >>> 0
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), "first waker trapped")
   const backtrace = rt.keel_wasm_alloc_bytes(128)
   assert.equal(rt.keel_async_backtrace_format(backtrace, 128), 0)
   rt.keel_wasm_free_bytes(backtrace)
+  rt.keel_wasm_free_bytes(name)
+  rt.keel_wasm_free_bytes(frame)
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 

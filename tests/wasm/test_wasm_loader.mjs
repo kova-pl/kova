@@ -3,6 +3,7 @@ import {readFile} from "node:fs/promises"
 import test from "node:test"
 import {gzipSync} from "node:zlib"
 import {createLoader} from "../../std/wasm/loader/keel-loader.mjs"
+import {bindHost} from "../../std/wasm/loader/keel-wasm-host.mjs"
 
 const leb = number => {
   const bytes = []
@@ -173,4 +174,23 @@ test("one streaming batch links a route and three transitive dependencies in sha
   assert.equal((await loader.loadChunk(retry, 12)).read(), 55)
   assert.deepEqual(server.metrics().requests, ["retry.wasm", "retry.wasm"])
   assert.equal(runtime.read(), 12)
+})
+
+test("host rejects unterminated chunk IDs and cancels untracked waits", async () => {
+  const memory = new WebAssembly.Memory({initial: 1})
+  const bytes = new Uint8Array(memory.buffer)
+  const stack = new WebAssembly.Global({value: "i32", mutable: true}, 4096)
+  const canceled = []
+  const {imports} = bindHost(memory, stack, {route: true}, async () => { throw Error("offline") },
+    () => ({keel_wasm_cancel: id => canceled.push(id)}))
+  const module = await WebAssembly.compile(makeChunk({seed: 0}))
+  const host = imports(module)["keel:host"]
+  bytes.set(new TextEncoder().encode("route"), 0)
+  bytes[bytes.length - 1] = 65
+  assert.equal(host.chunk_ready(0), 1)
+  assert.throws(() => host.chunk_ready(bytes.length - 1), /invalid chunk ID address/)
+  assert.throws(() => host.chunk_ready(-1), /invalid chunk ID address/)
+  host.chunk_wait(0, 29, -1)
+  await new Promise(setImmediate)
+  assert.deepEqual(canceled, [29])
 })
