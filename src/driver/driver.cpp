@@ -25,6 +25,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/wasm_chunks.hpp"
+#include "keel/build/wasm_size.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
@@ -1820,10 +1821,53 @@ int analyze_wasm_trace_cli(int argc, char** argv) {
     }
 }
 
+int wasm_size_cli(int argc, char** argv) {
+    constexpr std::string_view usage = "usage: keelc wasm size <file|dir> [--symbols <path>] [--json]\n";
+    fs::path input;
+    build::WasmSizeOptions options;
+    bool json = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << usage;
+            return 0;
+        }
+        if (arg == "--json") json = true;
+        else if (!options.trace_symbols && arg == "--symbols" && i + 1 < argc && argv[i + 1][0] != '-')
+            options.trace_symbols = argv[++i];
+        else if (!options.trace_symbols && arg.starts_with("--symbols=") && arg.size() > 10)
+            options.trace_symbols = arg.substr(10);
+        else if (input.empty() && !arg.empty() && !arg.starts_with('-')) input = arg;
+        else {
+            std::cerr << usage;
+            return 2;
+        }
+    }
+    if (input.empty()) {
+        std::cerr << usage;
+        return 2;
+    }
+    if (codegen::measure_gzip_size("")) {
+        options.measure_gzip = [](std::span<const uint8_t> bytes) {
+            return codegen::measure_gzip_size({reinterpret_cast<const char*>(bytes.data()), bytes.size()}).value();
+        };
+    }
+    try {
+        const auto report = build::analyze_wasm_size(input, options);
+        std::cout << (json ? report.to_json() : report.to_human());
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int run_wasm_cli(int argc, char** argv) {
     if (argc >= 3 && std::string_view(argv[2]) == "analyze-trace") return analyze_wasm_trace_cli(argc, argv);
+    if (argc >= 3 && std::string_view(argv[2]) == "size") return wasm_size_cli(argc, argv);
     constexpr std::string_view usage =
-        "usage: keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...]";
+        "usage: keelc wasm size <file|dir> [--symbols <path>] [--json]\n"
+        "       keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...]";
     if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
         std::cout << usage << '\n';
         return 0;
