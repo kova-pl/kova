@@ -1179,9 +1179,6 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 expect(TokenKind::RParen, "`)`");
             }
             ExprId operand = parse_prefix(true);
-            if (!std::holds_alternative<StructLitExpr>(ctx_.exprs.get(operand.index).kind)) {
-                diag_.error("E0142", ctx_.exprs.get(operand.index).span, "expected a struct literal after `new`");
-            }
             return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, NewExpr{operand, manager}});
         }
         case TokenKind::LParen: {
