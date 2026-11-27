@@ -25,7 +25,8 @@ struct MonoFnInstance {
 };
 
 struct WithSlot {
-    enum class Kind : uint8_t { Builtin, Mem, Key };
+    enum class Kind : uint8_t { Builtin, Mem, Key, Task };
+    static constexpr uint64_t task_id = 9;
     Kind kind = Kind::Builtin;
     uint64_t key_id = 0;
 };

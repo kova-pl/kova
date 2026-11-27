@@ -167,6 +167,7 @@ struct IrWithExpr {
     struct PushItem {
         uint64_t context_type_id = 0;
         IrExprPtr value;
+        bool task = false;
     };
     IrExprPtr mem_push;  // optional `with (mem: arena)`
     size_t mem_position = 0;

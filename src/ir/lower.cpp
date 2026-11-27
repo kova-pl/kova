@@ -938,8 +938,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         w.mem_position = w.pushes.size();
                         w.mem_push = lower_expr(e.bindings[i].value);
                         cleanup_scopes_.back().push_back(MemPopCleanup{});
-                    } else if (slots[i].kind == sema::WithSlot::Kind::Key) {
-                        w.pushes.push_back({slots[i].key_id, lower_expr(e.bindings[i].value)});
+                    } else if (slots[i].kind == sema::WithSlot::Kind::Key ||
+                               slots[i].kind == sema::WithSlot::Kind::Task) {
+                        w.pushes.push_back({slots[i].key_id, lower_expr(e.bindings[i].value),
+                                            slots[i].kind == sema::WithSlot::Kind::Task});
                         cleanup_scopes_.back().push_back(ContextPopCleanup{slots[i].key_id});
                     }
                 }

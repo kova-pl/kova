@@ -3294,6 +3294,41 @@ fn escaped() -> Container {
     expect_compile_error("E0733", "fn f() { let id = 1; with (id: 1) {} }");
 }
 
+void test_p1_stack_evidence() {
+    TestSources sources("p1_stack_evidence");
+    const auto path = sources.put("evidence.keel", R"(
+import std.mem
+import std.task
+
+const VALUE: Key[i64] = Key[i64] {}
+@no_alloc fn entry(mem: ArenaMgr, task: TaskMgr) -> i64 {
+    with (mem: mem, task: task, VALUE: 42) { return 42 }
+    return 0
+}
+)");
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    keel::driver::ModuleLoader loader(diagnostics);
+    check(loader.load(path, program), "stack evidence fixture loads");
+    const auto checked = keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    check(!diagnostics.has_errors(), "stack evidence scopes are allowed under @no_alloc");
+    if (diagnostics.has_errors()) return;
+    const auto module = keel::ir::Lowerer(program.ast, checked).lower(program.merged_file);
+    keel::codegen::LlvmBackend backend;
+    std::string llvm, error;
+    check(backend.emit_llvm_ir(module, llvm, error), error.c_str());
+    const auto entry = llvm_function_body(llvm, "keel_fn_entry");
+    check(entry.find("alloca { ptr, ptr }") != std::string_view::npos &&
+          entry.find("@malloc(") == std::string_view::npos,
+          "evidence frame has two pointers and needs no heap allocation");
+    for (const auto* slot : {"mem", "task", "ctx"}) {
+        const auto symbol = std::string("@keel_evidence_") + slot;
+        check(entry.find(symbol + "_push(") != std::string_view::npos &&
+              entry.find(symbol + "_pop(") != std::string_view::npos,
+              "evidence bindings push and pop the stack frame");
+    }
+}
+
 void test_wave1_placement_and_context() {
     namespace fs = std::filesystem;
     const auto path = fs::current_path() / ".keelc_test_wave1.keel";
@@ -4042,6 +4077,7 @@ int main() {
     test_wave1_value_and_ownership_runtime();
     test_wave1_placement_and_context_errors();
     test_wave1_placement_and_context();
+    test_p1_stack_evidence();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

@@ -3260,6 +3260,15 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             ambient_manager_scope_ = var ? (var->scope_depth > 1 ? var->scope_depth : 0)
                                                          : res_.symbols.scope_depth();
                         }
+                    } else if (b.name == "task") {
+                        slot = {WithSlot::Kind::Task, WithSlot::task_id};
+                        if (!seen_keys.insert(slot.key_id).second)
+                            diag_.error("E0732", node.span, "duplicate `task` binding in the same `with`");
+                        const auto type = check_expr(b.value);
+                        const auto* task = std::get_if<StructTypeSem>(&res_.types.get(type).kind);
+                        if (!task || task->defining_pkg != "std.task" ||
+                            (task->name != "TaskMgr" && task->name != "TaskScope"))
+                            diag_.error("E0733", node.span, "`with (task: ...)` requires a TaskMgr or TaskScope");
                     } else if (const auto builtin = builtin_context_id(b.name)) {
                         if (builtin <= 3 && !domain_entry_) {
                             diag_.error("E0730", node.span, "DomainScope slot `" + b.name +

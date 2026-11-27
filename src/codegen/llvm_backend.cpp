@@ -315,6 +315,13 @@ private:
     ir::TirLastUses last_uses_;
     std::unordered_set<const llvm::Value*> borrowed_array_slots_;
     std::vector<std::pair<uint64_t, llvm::Value*>> lexical_context_;
+    struct Evidence {
+        uint64_t key;
+        llvm::StringRef slot;
+        llvm::Value* frame;
+        llvm::Value* cleanup;
+    };
+    std::vector<Evidence> evidence_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
     using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
@@ -778,6 +785,31 @@ private:
         for (auto* arg : args) params.push_back(arg->getType());
         const auto callee = llvm_mod_->getOrInsertFunction(name, llvm::FunctionType::get(result, params, false));
         return builder_.CreateCall(callee, args);
+    }
+
+    llvm::Value* cleanup_node() {
+        return create_entry_alloca(llvm::StructType::get(ctx_,
+            {ptr_ty(), ptr_ty(), ptr_ty(), i32_ty(), i32_ty()}), "cleanup.node");
+    }
+
+    Evidence push_evidence(uint64_t key, llvm::StringRef slot, llvm::Value* payload) {
+        auto* frame = create_entry_alloca(llvm::StructType::get(ctx_, {ptr_ty(), ptr_ty()}),
+                                          "evidence.frame");
+        auto* cleanup = cleanup_node();
+        island_runtime(("keel_evidence_" + slot + "_push").str(), void_ty(), {frame, cleanup, payload});
+        return {key, slot, frame, cleanup};
+    }
+
+    void pop_evidence(const Evidence& evidence) {
+        island_runtime(("keel_evidence_" + evidence.slot + "_pop").str(), void_ty(),
+                       {evidence.frame, evidence.cleanup});
+    }
+
+    void pop_evidence(uint64_t key) {
+        const auto item = std::find_if(evidence_.rbegin(), evidence_.rend(),
+                                       [key](const Evidence& frame) { return frame.key == key; });
+        assert(item != evidence_.rend() && "unbound evidence pop");
+        pop_evidence(*item);
     }
 
     static std::string runtime_symbol(const std::string& target) {
@@ -1296,10 +1328,9 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrContinue>) {
                     if (!loop_stack_.empty()) builder_.CreateBr(loop_stack_.back().first);
                 } else if constexpr (std::is_same_v<T, ir::IrContextPop>) {
-                    builder_.CreateCall(fn_map_["keel_ctx_pop"],
-                                        {llvm::ConstantInt::get(i64_ty(), s.context_type_id)});
+                    pop_evidence(s.context_type_id);
                 } else if constexpr (std::is_same_v<T, ir::IrMemPop>) {
-                    builder_.CreateCall(fn_map_["keel_mem_pop"], {});
+                    pop_evidence(0);
                 }
             },
             stmt.kind);
@@ -2473,8 +2504,8 @@ private:
         }
         if (expression.save_evacuation_destination)
             evacuation_destinations_.push_back(island_runtime("keel_mem_current", ptr_ty(), {}));
-        if (island.push_manager)
-            builder_.CreateCall(fn_map_.at("keel_mem_push"), {island_manager(handle)});
+        std::optional<Evidence> manager;
+        if (island.push_manager) manager = push_evidence(0, "mem", island_manager(handle));
 
         auto* exit = llvm::BasicBlock::Create(ctx_, "activation.exit", cur_llvm_fn_);
         auto* result = type == tp_.void_type() ? nullptr : create_entry_alloca(llvm_type(type), "activation.result");
@@ -2505,7 +2536,7 @@ private:
         cur_fn_ret_ = previous_type;
 
         builder_.SetInsertPoint(exit);
-        if (island.push_manager) builder_.CreateCall(fn_map_.at("keel_mem_pop"), {});
+        if (manager) pop_evidence(*manager);
         if (island.pin) island_runtime("keel_island_unpin_mut", void_ty(), {handle, fiber});
         return result ? builder_.CreateLoad(llvm_type(type), result) : nullptr;
     }
@@ -3165,31 +3196,42 @@ private:
                     if (e.island_handle) return emit_island_activation(e, expr.type);
                     const auto saved_lexical = lexical_context_.size();
                     const auto saved_destinations = evacuation_destinations_.size();
+                    const auto saved_evidence = evidence_.size();
                     for (size_t i = 0; i <= e.pushes.size(); ++i) {
                         if (e.mem_push && i == e.mem_position) {
                             auto* manager = manager_handle(*e.mem_push);
                             if (builder_.GetInsertBlock()->hasTerminator()) {
                                 lexical_context_.resize(saved_lexical);
                                 evacuation_destinations_.resize(saved_destinations);
+                                evidence_.resize(saved_evidence);
                                 return nullptr;
                             }
                             if (e.save_evacuation_destination)
                                 evacuation_destinations_.push_back(island_runtime("keel_mem_current", ptr_ty(), {}));
-                            builder_.CreateCall(fn_map_["keel_mem_push"], {manager});
+                            evidence_.push_back(push_evidence(0, "mem", manager));
                         }
                         if (i == e.pushes.size()) break;
                         const auto& item = e.pushes[i];
-                        auto* value = emit_expr(*item.value);
+                        auto* value = item.task ? manager_handle(*item.value) : emit_expr(*item.value);
                         if (builder_.GetInsertBlock()->hasTerminator()) {
                             lexical_context_.resize(saved_lexical);
                             evacuation_destinations_.resize(saved_destinations);
+                            evidence_.resize(saved_evidence);
                             return nullptr;
-                            }
-                        auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
-                        if (value) builder_.CreateStore(value, slot);
-                        builder_.CreateCall(fn_map_["keel_ctx_push"],
-                                            {llvm::ConstantInt::get(i64_ty(), item.context_type_id), slot});
-                        if (devirt_.closed_world) lexical_context_.emplace_back(item.context_type_id, slot);
+                        }
+                        if (item.task) {
+                            evidence_.push_back(push_evidence(item.context_type_id, "task", value));
+                        } else {
+                            auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
+                            if (value) builder_.CreateStore(value, slot);
+                            auto* layout = llvm::StructType::get(ctx_, {i64_ty(), ptr_ty()});
+                            auto* entry = create_entry_alloca(layout, "ctx.entry");
+                            builder_.CreateStore(builder_.getInt64(item.context_type_id),
+                                                 builder_.CreateStructGEP(layout, entry, 0));
+                            builder_.CreateStore(slot, builder_.CreateStructGEP(layout, entry, 1));
+                            evidence_.push_back(push_evidence(item.context_type_id, "ctx", entry));
+                            if (devirt_.closed_world) lexical_context_.emplace_back(item.context_type_id, slot);
+                        }
                     }
 
                     push_scope();
@@ -3201,15 +3243,12 @@ private:
                     pop_scope();
 
                     if (!builder_.GetInsertBlock()->hasTerminator()) {
-                        for (size_t i = e.pushes.size();; --i) {
-                            if (e.mem_push && i == e.mem_position) builder_.CreateCall(fn_map_["keel_mem_pop"], {});
-                            if (i == 0) break;
-                            builder_.CreateCall(fn_map_["keel_ctx_pop"],
-                                {llvm::ConstantInt::get(i64_ty(), e.pushes[i - 1].context_type_id)});
-                        }
+                        for (size_t i = evidence_.size(); i > saved_evidence; --i)
+                            pop_evidence(evidence_[i - 1]);
                     }
                     lexical_context_.resize(saved_lexical);
                     evacuation_destinations_.resize(saved_destinations);
+                    evidence_.resize(saved_evidence);
                     return tail_val;
                 }
                 return nullptr;
@@ -6856,7 +6895,7 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.mem_push = clone_ir_expr_optional(value.mem_push);
                 copy.pushes.reserve(value.pushes.size());
                 for (const auto& item : value.pushes)
-                    copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value)});
+                    copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value), item.task});
                 copy.body_stmts = clone_stmts(value.body_stmts);
                 copy.body_tail = clone_ir_expr_optional(value.body_tail);
                 copy.island = value.island;
