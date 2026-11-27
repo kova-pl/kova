@@ -1,0 +1,588 @@
+//! Kafka framing, compact wire fields, and broker metadata decoding.
+
+package x.kafka
+
+import types
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.internal.rt.{keel_str_address}
+import std.net.{TcpStream, NetErr}
+import std.text.scan.{byte_len}
+import std.tls.{TlsClientConfig, TlsStream, TlsErr}
+
+fn max_frame() -> i64 { return 67108864 }
+
+fn buffer(capacity: i64) -> Result[ByteBuffer, KafkaError] {
+    if capacity < 0 || capacity > max_frame() { return Err(limit()) }
+    let out = Bytes.owned_with_capacity(capacity) catch |_| { return Err(memory()) }
+    return Ok(out)
+}
+
+fn copy_bytes(input: ByteBuffer, start: i64, end: i64) -> Result[ByteBuffer, KafkaError] {
+    if start < 0 || end < start || end > input.len() { return Err(protocol("invalid Kafka byte range")) }
+    let out = input.slice_owned(start, end) catch |_| { return Err(memory()) }
+    return Ok(out)
+}
+
+fn put(out: ByteBuffer, value: u8) -> Result[void, KafkaError] {
+    if out.len() >= max_frame() { return Err(limit()) }
+    out.push_byte(value) catch |_| { return Err(memory()) }
+    return Ok(void)
+}
+
+fn append(out: ByteBuffer, value: ByteBuffer) -> Result[void, KafkaError] {
+    if value.len() > max_frame() - out.len() { return Err(limit()) }
+    out.append_bytes(value) catch |_| { return Err(memory()) }
+    return Ok(void)
+}
+
+fn append_text(out: ByteBuffer, value: String) -> Result[void, KafkaError] {
+    if byte_len(value) > max_frame() - out.len() { return Err(limit()) }
+    out.append_str(value) catch |_| { return Err(memory()) }
+    return Ok(void)
+}
+
+fn int_at(input: ByteBuffer, start: i64, width: i64) -> Result[u64, KafkaError] {
+    if start < 0 || width > input.len() - start { return Err(protocol("truncated Kafka integer")) }
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        value = (value << 8) | ((input.at(start + i) orelse 0) as u64)
+        i += 1
+    }
+    return Ok(value)
+}
+
+fn integer(out: ByteBuffer, value: i64, width: i64) -> Result[void, KafkaError] {
+    let mut left = width
+    while left > 0 {
+        left -= 1
+        try put(out, ((value as u64) >> ((left * 8) as u64)) as u8)
+    }
+    return Ok(void)
+}
+
+fn patch32(out: ByteBuffer, offset: i64, value: i64) -> Result[void, KafkaError] {
+    let mut i = 0
+    while i < 4 {
+        out.set(offset + i, ((value as u64) >> ((24 - i * 8) as u64)) as u8) catch |_| {
+            return Err(protocol("invalid Kafka integer patch"))
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn uvar(out: ByteBuffer, mut value: u64) -> Result[void, KafkaError] {
+    while value >= 128 {
+        try put(out, ((value & 127) | 128) as u8)
+        value >>= 7
+    }
+    return put(out, value as u8)
+}
+
+fn svar(out: ByteBuffer, value: i64) -> Result[void, KafkaError] {
+    return uvar(out, ((value as u64) << 1) ^ ((value >> 63) as u64))
+}
+
+fn array_size(out: ByteBuffer, size: i64, compact: bool) -> Result[void, KafkaError] {
+    if compact { return uvar(out, (size + 1) as u64) }
+    return integer(out, size, 4)
+}
+
+fn string(out: ByteBuffer, value: String, compact: bool) -> Result[void, KafkaError] {
+    let size = byte_len(value)
+    if size > 32767 { return Err(limit()) }
+    if compact { try uvar(out, (size + 1) as u64) } else { try integer(out, size, 2) }
+    return append_text(out, value)
+}
+
+fn null_string(out: ByteBuffer, compact: bool) -> Result[void, KafkaError] {
+    if compact { return put(out, 0) }
+    return integer(out, -1, 2)
+}
+
+fn bytes_field(out: ByteBuffer, value: ByteBuffer, compact: bool) -> Result[void, KafkaError] {
+    try array_size(out, value.len(), compact)
+    return append(out, value)
+}
+
+fn empty_tags(out: ByteBuffer, compact: bool) -> Result[void, KafkaError] {
+    if compact { try put(out, 0) }
+    return Ok(void)
+}
+
+extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
+pub extern "c" fn keel_bytes_destroy(handle: i64) -> void
+
+// Keel Strings use NUL-terminated native storage. Keep the owned byte
+// buffer's handle just before the string so the value can travel in public
+// records and be released by their destructor.
+fn text_at(input: ByteBuffer, start: i64, end: i64) -> Result[String, KafkaError] {
+    if start < 0 || end < start || end > input.len() { return Err(protocol("invalid Kafka text range")) }
+    if start == end { return Ok("") }
+    let bytes = try buffer(end - start + 9)
+    commit_bytes(bytes, 8)
+    fill_name(bytes, input, start, end) catch |error| { bytes.destroy(); return Err(error) }
+    return finish_name(bytes)
+}
+
+fn fill_name(out: ByteBuffer, input: ByteBuffer, start: i64, end: i64) -> Result[void, KafkaError] {
+    for index in start..end { try put(out, input.at(index) orelse 0) }
+    return put(out, 0)
+}
+
+fn own_text(text: String) -> Result[String, KafkaError] {
+    let length = byte_len(text)
+    if length == 0 { return Ok("") }
+    let bytes = try buffer(length + 9)
+    commit_bytes(bytes, 8)
+    append_text(bytes, text) catch |error| { bytes.destroy(); return Err(error) }
+    put(bytes, 0) catch |error| { bytes.destroy(); return Err(error) }
+    return finish_name(bytes)
+}
+
+fn finish_name(bytes: ByteBuffer) -> Result[String, KafkaError] {
+    let first = advance(data(bytes), 8, bytes)
+    let length = bytes.len() - 9
+    if bytes.index_of_byte(0, 8) != Some(bytes.len() - 1) ||
+       !unsafe { keel_utf8_validate(first, length as usize) } {
+        bytes.destroy()
+        return Err(protocol("invalid Kafka UTF-8 string"))
+    }
+    let view = unsafe { data(bytes) as *mut String }
+    let name = unsafe { *view }
+    let owner = unsafe { data(bytes) as *mut i64 }
+    unsafe { *owner = bytes.runtime_handle() }
+    return Ok(name)
+}
+
+fn free_text(text: String) -> void {
+    if text == "" { return }
+    let address = unsafe { keel_str_address(text) }
+    let owner = unsafe { ptr_load[i64](address - 8, 0) }
+    unsafe { keel_bytes_destroy(owner) }
+}
+
+// The runtime index checks a token's generation before touching its chunk.
+@repr(.c)
+struct KafkaClientHandle {
+    address: usize,
+    generation: u64,
+}
+
+struct KafkaClientLocation {
+    arena: usize,
+    handle: KafkaClientHandle,
+}
+
+pub extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
+pub extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
+extern "c" fn keel_chunk_mgr_alloc(handle: usize, bytes: usize) -> KafkaClientHandle
+extern "c" fn keel_chunk_validate(handle: KafkaClientHandle) -> bool
+extern "c" fn keel_borrow_write_begin_ref(handle: KafkaClientHandle) -> bool
+extern "c" fn keel_borrow_write_end(address: usize) -> void
+
+fn allocate_client() -> Result[KafkaClientLocation, KafkaError] {
+    let size = sizeof[KafkaSession]()
+    let arena = unsafe { keel_chunk_mgr_create(size + 1024) }
+    if arena == 0 { return Err(memory()) }
+    let handle = unsafe { keel_chunk_mgr_alloc(arena, size as usize) }
+    if handle.address == 0 {
+        unsafe { keel_chunk_mgr_dispose(arena) }
+        return Err(memory())
+    }
+    return Ok(KafkaClientLocation { arena: arena, handle: handle })
+}
+
+impl KafkaClientHandle {
+    fn valid(self) -> bool { return unsafe { keel_chunk_validate(self) } }
+
+    fn acquire(self) -> Result[KafkaSession, KafkaError] {
+        if unsafe { keel_borrow_write_begin_ref(self) } {
+            return Ok(unsafe { ptr_load[KafkaSession](self.address as i64, 0) })
+        }
+        if self.valid() {
+            return Err(kafka_error(KafkaErrorKind.Busy, "Kafka session is busy"))
+        }
+        return Err(closed())
+    }
+
+    // A successful borrow pins the chunk through I/O and teardown.
+    fn release(self) -> void { unsafe { keel_borrow_write_end(self.address) } }
+}
+
+// Fallible, reclaimable interior storage for serialized Kafka sessions.
+struct OwnedSlot[T] {
+    storage: ByteBuffer,
+}
+
+impl[T] OwnedSlot[T] {
+    fn create(value: T) -> Result[OwnedSlot[T], KafkaError] {
+        let slot = OwnedSlot[T] { storage: try buffer(sizeof[T]()) }
+        slot.set(value)
+        return Ok(slot)
+    }
+
+    fn get(self) -> T {
+        let address = unsafe { data(self.storage) as *mut T }
+        return unsafe { *address }
+    }
+
+    fn set(self, value: T) -> void {
+        let address = unsafe { data(self.storage) as *mut T }
+        unsafe { *address = value }
+    }
+
+    fn destroy(self) -> void { self.storage.destroy() }
+}
+
+struct Reader {
+    data: ByteBuffer,
+    cursor: ByteBuffer,
+    end: i64,
+}
+
+impl Reader {
+    fn create(input: ByteBuffer) -> Result[Reader, KafkaError] {
+        return Reader.range(input, 0, input.len())
+    }
+
+    fn range(input: ByteBuffer, start: i64, end: i64) -> Result[Reader, KafkaError] {
+        let cursor = try buffer(8)
+        let position = unsafe { data(cursor) as *mut i64 }
+        unsafe { *position = start }
+        return Ok(Reader { data: input, cursor: cursor, end: end })
+    }
+
+    // Only the root reader owns the cursor. A subsection borrows it.
+    fn destroy(self) -> void { self.cursor.destroy() }
+
+    fn offset(self) -> i64 {
+        let position = unsafe { data(self.cursor) as *mut i64 }
+        return unsafe { *position }
+    }
+
+    fn remaining(self) -> i64 { return self.end - self.offset() }
+
+    fn take(self, size: i64) -> Result[i64, KafkaError] {
+        let start = self.offset()
+        if size < 0 || size > self.remaining() { return Err(protocol("invalid Kafka field length")) }
+        let position = unsafe { data(self.cursor) as *mut i64 }
+        unsafe { *position = start + size }
+        return Ok(start)
+    }
+
+    fn skip(self, size: i64) -> Result[void, KafkaError] {
+        let _start = try self.take(size)
+        return Ok(void)
+    }
+
+    fn sub(self, size: i64) -> Result[Reader, KafkaError] {
+        let start = self.offset()
+        if size < 0 || size > self.remaining() { return Err(protocol("invalid Kafka subsection length")) }
+        return Ok(Reader { data: self.data, cursor: self.cursor, end: start + size })
+    }
+
+    fn copy(self, size: i64) -> Result[ByteBuffer, KafkaError] {
+        let start = try self.take(size)
+        return copy_bytes(self.data, start, start + size)
+    }
+
+    fn uint(self, width: i64) -> Result[u64, KafkaError] {
+        let start = try self.take(width)
+        return int_at(self.data, start, width)
+    }
+
+    fn byte(self) -> Result[u8, KafkaError] { return Ok((try self.uint(1)) as u8) }
+    fn i16(self) -> Result[i16, KafkaError] { return Ok((try self.uint(2)) as i16) }
+    fn i32(self) -> Result[i32, KafkaError] { return Ok((try self.uint(4)) as i32) }
+    fn i64(self) -> Result[i64, KafkaError] { return Ok((try self.uint(8)) as i64) }
+
+    fn var(self, bits: i64) -> Result[u64, KafkaError] {
+        let mut shift = 0
+        let mut value: u64 = 0
+        while shift < bits {
+            let byte = try self.byte()
+            let payload = (byte & 127) as u64
+            if bits - shift < 7 && payload >= ((1 as u64) << ((bits - shift) as u64)) {
+                return Err(protocol("Kafka varint overflow"))
+            }
+            value |= payload << (shift as u64)
+            if byte < 128 { return Ok(value) }
+            shift += 7
+        }
+        return Err(protocol("unterminated Kafka varint"))
+    }
+
+    fn signed(self, bits: i64) -> Result[i64, KafkaError] {
+        let value = try self.var(bits)
+        return Ok(((value >> 1) as i64) ^ -(value as i64 & 1))
+    }
+
+    fn size(self, compact: bool, width: i64) -> Result[i64, KafkaError] {
+        if compact { return Ok((try self.var(32)) as i64 - 1) }
+        if width == 2 { return Ok((try self.i16()) as i64) }
+        return Ok((try self.i32()) as i64)
+    }
+
+    fn count(self, compact: bool, nullable: bool) -> Result[i64, KafkaError] {
+        let size = try self.size(compact, 4)
+        if size == -1 && nullable { return Ok(0) }
+        if size < 0 || size > self.remaining() { return Err(protocol("invalid Kafka array count")) }
+        return Ok(size)
+    }
+
+    fn text(self, size: i64) -> Result[String, KafkaError] {
+        let start = try self.take(size)
+        return text_at(self.data, start, start + size)
+    }
+
+    fn string(self, compact: bool) -> Result[String, KafkaError] {
+        return self.text(try self.size(compact, 2))
+    }
+
+    fn matches_string(self, value: String, compact: bool) -> Result[bool, KafkaError] {
+        let size = try self.size(compact, 2)
+        let start = try self.take(size)
+        if size != byte_len(value) { return Ok(false) }
+        let address = unsafe { keel_str_address(value) }
+        for index in 0..size {
+            if self.data.at(start + index) != Some(unsafe { ptr_load[u8](address, index) }) {
+                return Ok(false)
+            }
+        }
+        return Ok(true)
+    }
+
+    fn skip_string(self, compact: bool, nullable: bool) -> Result[void, KafkaError] {
+        let size = try self.size(compact, 2)
+        if nullable && size == -1 { return Ok(void) }
+        return self.skip(size)
+    }
+
+    fn tags(self, compact: bool) -> Result[void, KafkaError] {
+        if !compact { return Ok(void) }
+        let count = (try self.var(32)) as i64
+        if count > self.remaining() / 2 { return Err(protocol("invalid Kafka tag count")) }
+        let mut previous = -1
+        let mut i = 0
+        while i < count {
+            let tag = (try self.var(32)) as i64
+            if tag <= previous { return Err(protocol("unordered Kafka tags")) }
+            previous = tag
+            try self.skip((try self.var(32)) as i64)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn finish(self) -> Result[void, KafkaError] {
+        if self.remaining() != 0 { return Err(protocol("trailing Kafka data")) }
+        return Ok(void)
+    }
+}
+
+enum KafkaWire { Tcp(TcpStream), Tls(TlsStream) }
+
+impl KafkaWire {
+    fn connect(host: String, port: i64, tls: Option[TlsClientConfig]) -> Result[KafkaWire, KafkaError] {
+        let mut tcp = TcpStream.connect(host, port) catch |error| {
+            return Err(kafka_error(KafkaErrorKind.Network(error), "Kafka connect failed"))
+        }
+        if let Some(config) = tls {
+            let stream = TlsStream.connect(tcp, config) catch |error| {
+                tcp.close()
+                return Err(kafka_error(KafkaErrorKind.Tls(error), "Kafka TLS handshake failed"))
+            }
+            return Ok(KafkaWire.Tls(stream))
+        }
+        return Ok(KafkaWire.Tcp(tcp))
+    }
+
+    fn close(self) -> void {
+        match self {
+            KafkaWire.Tcp(stream) => { let mut tcp = stream; tcp.close() },
+            KafkaWire.Tls(stream) => { stream.close() catch |_| {} },
+        }
+    }
+
+    fn send(self, data: ByteBuffer) -> Result[i64, KafkaError] {
+        let count = match self {
+            KafkaWire.Tcp(stream) => stream.send_bytes(data) catch |error| {
+                return Err(kafka_error(KafkaErrorKind.Network(error), "Kafka write failed"))
+            },
+            KafkaWire.Tls(stream) => stream.send_bytes(data) catch |error| { return Err(tls_failure(error)) },
+        }
+        return Ok(count)
+    }
+
+    fn write_all(self, data: ByteBuffer) -> Result[void, KafkaError] {
+        let mut sent = 0
+        while sent < data.len() {
+            let count = if sent == 0 {
+                try self.send(data)
+            } else {
+                let tail = try copy_bytes(data, sent, data.len())
+                defer tail.destroy()
+                try self.send(tail)
+            }
+            if count <= 0 || count > data.len() - sent { return Err(disconnected()) }
+            sent += count
+        }
+        return Ok(void)
+    }
+
+    fn recv(self, size: i64) -> Result[ByteBuffer, KafkaError] {
+        let data = match self {
+            KafkaWire.Tcp(stream) => stream.recv_owned_bytes(size) catch |error| {
+                if error == NetErr.OutOfMemory { return Err(memory()) }
+                return Err(kafka_error(KafkaErrorKind.Network(error), "Kafka read failed"))
+            },
+            KafkaWire.Tls(stream) => stream.recv_owned_bytes(size) catch |error| { return Err(tls_failure(error)) },
+        }
+        if data.is_empty() {
+            data.destroy()
+            return Err(disconnected())
+        }
+        return Ok(data)
+    }
+
+    fn exact(self, size: i64) -> Result[ByteBuffer, KafkaError] {
+        if size > 16384 {
+            let out = try buffer(size)
+            self.fill(out, size, None) catch |error| { out.destroy(); return Err(error) }
+            return Ok(out)
+        }
+        let first = try self.recv(size)
+        if first.len() == size { return Ok(first) }
+        self.fill(first, size, Some(first)) catch |error| { first.destroy(); return Err(error) }
+        return Ok(first)
+    }
+
+    fn fill(self, out: ByteBuffer, size: i64, first: Option[ByteBuffer]) -> Result[void, KafkaError] {
+        let mut remaining = size
+        if let Some(data) = first { remaining -= data.len() }
+        while remaining > 0 {
+            let request = if remaining > 16384 { 16384 } else { remaining }
+            let data = try self.recv(request)
+            let status = append(out, data)
+            remaining -= data.len()
+            data.destroy()
+            try status
+        }
+        return Ok(void)
+    }
+
+    fn response(self, correlation: i32) -> Result[ByteBuffer, KafkaError] {
+        let prefix = try self.exact(4)
+        defer prefix.destroy()
+        let size = ((try int_at(prefix, 0, 4)) as i32) as i64
+        if size < 4 { return Err(protocol("invalid Kafka response length")) }
+        if size > max_frame() { return Err(limit()) }
+        let body = try self.exact(size)
+        if ((try int_at(body, 0, 4)) as i32) != correlation {
+            body.destroy()
+            return Err(protocol("Kafka response correlation mismatch"))
+        }
+        return Ok(body)
+    }
+}
+
+fn disconnected() -> KafkaError {
+    return kafka_error(KafkaErrorKind.Network(NetErr.IoFailed), "Kafka peer disconnected")
+}
+
+fn tls_failure(error: TlsErr) -> KafkaError {
+    if error == TlsErr.OutOfMemory { return memory() }
+    if error == TlsErr.TimedOut { return kafka_error(KafkaErrorKind.Timeout, "Kafka TLS request timed out") }
+    return kafka_error(KafkaErrorKind.Tls(error), "Kafka TLS I/O failed")
+}
+
+fn read_metadata(r: Reader, version: i16) -> Result[KafkaMetadata, KafkaError] {
+    let compact = version >= 9
+    if version >= 3 { try r.skip(4) }
+    let count = try r.count(compact, false)
+    if count > r.remaining() / 9 { return Err(protocol("truncated Kafka broker array")) }
+    let brokers = try OwnedVec[KafkaBroker].create(count)
+    let partitions = read_metadata_rest(r, version, brokers, count) catch |error| {
+        destroy_brokers(brokers.items)
+        return Err(error)
+    }
+    return Ok(KafkaMetadata { brokers: brokers.items, partitions: partitions })
+}
+
+fn read_metadata_rest(r: Reader, version: i16, brokers: OwnedVec[KafkaBroker],
+                      count: i64) -> Result[Vec[KafkaPartition], KafkaError] {
+    let compact = version >= 9
+    let mut i = 0
+    while i < count {
+        brokers.items.push(try read_broker(r, version))
+        i += 1
+    }
+    if version >= 2 { try r.skip_string(compact, true) }
+    if version >= 1 { try r.skip(4) }
+    let partitions = try OwnedVec[KafkaPartition].create(0)
+    read_topics(r, version, partitions) catch |error| {
+        destroy_partitions(partitions.items)
+        return Err(error)
+    }
+    return Ok(partitions.items)
+}
+
+fn read_broker(r: Reader, version: i16) -> Result[KafkaBroker, KafkaError] {
+    let compact = version >= 9
+    let id = try r.i32()
+    let length = try r.size(compact, 2)
+    let start = try r.take(length)
+    let port = (try r.i32()) as i64
+    if port < 1 || port > 65535 || length == 0 { return Err(protocol("invalid Kafka broker address")) }
+    if version >= 1 { try r.skip_string(compact, true) }
+    try r.tags(compact)
+    return Ok(KafkaBroker { id: id, host: try text_at(r.data, start, start + length), port: port })
+}
+
+fn push_partition(partitions: OwnedVec[KafkaPartition], mut partition: KafkaPartition) -> Result[void, KafkaError] {
+    partition.topic = try own_text(partition.topic)
+    partitions.push(partition) catch |error| { free_text(partition.topic); return Err(error) }
+    return Ok(void)
+}
+
+fn read_topics(r: Reader, version: i16, partitions: OwnedVec[KafkaPartition]) -> Result[void, KafkaError] {
+    let compact = version >= 9
+    let topics = try r.count(compact, false)
+    let mut i = 0
+    while i < topics {
+        let error = try r.i16()
+        let topic = try r.string(compact)
+        defer free_text(topic)
+        if version >= 1 { try r.skip(1) }
+        let count = try r.count(compact, false)
+        if error != 0 && count == 0 {
+            try push_partition(partitions, KafkaPartition { topic: topic, partition: -1, leader: -1, leader_epoch: -1, error_code: error })
+        }
+        let mut j = 0
+        while j < count {
+            let code = try r.i16()
+            let partition = try r.i32()
+            let leader = try r.i32()
+            let epoch = if version >= 7 { try r.i32() } else { -1 as i32 }
+            try r.skip(4 * (try r.count(compact, false)))
+            try r.skip(4 * (try r.count(compact, false)))
+            if version >= 5 { try r.skip(4 * (try r.count(compact, false))) }
+            try r.tags(compact)
+            try push_partition(partitions, KafkaPartition {
+                topic: topic, partition: partition, leader: leader, leader_epoch: epoch,
+                error_code: if error != 0 { error } else { code },
+            })
+            j += 1
+        }
+        if version >= 8 { try r.skip(4) }
+        try r.tags(compact)
+        i += 1
+    }
+    if version >= 8 { try r.skip(4) }
+    try r.tags(compact)
+    return r.finish()
+}

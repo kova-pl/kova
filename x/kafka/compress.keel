@@ -1,0 +1,470 @@
+//! Kafka compression codecs and the RecordBatch Castagnoli checksum.
+
+package x.kafka
+
+import types
+import wire
+
+import std.bytes.{ByteBuffer}
+import std.internal.rt.{keel_bytes_data, keel_bytes_commit}
+
+extern "c" fn dlopen(name: String, mode: i32) -> i64
+extern "c" fn dlsym(module: i64, name: String) -> i64
+extern "c" fn dlclose(module: i64) -> i32
+
+fn compression_code(codec: KafkaCompression) -> i64 {
+    return match codec {
+        KafkaCompression.None => 0,
+        KafkaCompression.Gzip => 1,
+        KafkaCompression.Snappy => 2,
+        KafkaCompression.Lz4 => 3,
+        KafkaCompression.Zstd => 4,
+    }
+}
+
+fn compression_from(attributes: i16) -> Result[KafkaCompression, KafkaError] {
+    return match attributes & 7 {
+        0 => Ok(KafkaCompression.None),
+        1 => Ok(KafkaCompression.Gzip),
+        2 => Ok(KafkaCompression.Snappy),
+        3 => Ok(KafkaCompression.Lz4),
+        4 => Ok(KafkaCompression.Zstd),
+        _ => Err(protocol("unknown Kafka record compression")),
+    }
+}
+
+pub fn kafka_crc32c(input: ByteBuffer) -> u32 {
+    return crc32c_range(input, 0, input.len())
+}
+
+fn crc32c_range(input: ByteBuffer, start: i64, end: i64) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    let mut i = start
+    while i < end {
+        crc ^= (input.at(i) orelse 0) as u32
+        let mut bit = 0
+        while bit < 8 {
+            crc = (crc >> 1) ^ (if (crc & 1) != 0 { 0x82f63b78 as u32 } else { 0 as u32 })
+            bit += 1
+        }
+        i += 1
+    }
+    return crc ^ 0xffffffff
+}
+
+fn codec_unavailable() -> KafkaError {
+    return kafka_error(KafkaErrorKind.CompressionUnavailable, "Kafka compression library or symbol is missing")
+}
+
+fn open_codec(first: String, second: String, third: String) -> Result[i64, KafkaError] {
+    let mut module = unsafe { dlopen(first, 1) }
+    if module == 0 { module = unsafe { dlopen(second, 1) } }
+    if module == 0 { module = unsafe { dlopen(third, 1) } }
+    if module == 0 { return Err(codec_unavailable()) }
+    return Ok(module)
+}
+
+fn close_codec(module: i64) -> void {
+    let _status = unsafe { dlclose(module) }
+}
+
+fn symbol(module: i64, name: String) -> Result[i64, KafkaError] {
+    let address = unsafe { dlsym(module, name) }
+    if address == 0 { return Err(codec_unavailable()) }
+    return Ok(address)
+}
+
+// Stage-0 function values hold a code pointer. Stage-1 function values
+// additionally hold an environment, passed as the first native argument.
+// Each codec entry point starts with a pointer or a machine-word size, so
+// that argument can occupy the environment word on the Stage-1 ABI.
+fn foreign_entry[F, A](target: i64, slot: ByteBuffer, first: A) -> F {
+    let environment = unsafe { advance(data(slot), 8, slot) as *mut A }
+    let address = unsafe { data(slot) as *mut i64 }
+    let entry = unsafe { data(slot) as *mut F }
+    unsafe { *environment = first }
+    unsafe { *address = target }
+    return unsafe { *entry }
+}
+
+fn foreign1[A, R](target: i64, slot: ByteBuffer, a: A) -> R {
+    if sizeof[fn(A) -> R]() == 8 {
+        let native = foreign_entry[fn(A) -> R, A](target, slot, a)
+        return native(a)
+    }
+    let native = foreign_entry[fn() -> R, A](target, slot, a)
+    return native()
+}
+
+fn foreign2[A, B, R](target: i64, slot: ByteBuffer, a: A, b: B) -> R {
+    if sizeof[fn(A, B) -> R]() == 8 {
+        let native = foreign_entry[fn(A, B) -> R, A](target, slot, a)
+        return native(a, b)
+    }
+    let native = foreign_entry[fn(B) -> R, A](target, slot, a)
+    return native(b)
+}
+
+fn foreign4[A, B, C, D, R](target: i64, slot: ByteBuffer, a: A, b: B, c: C, d: D) -> R {
+    if sizeof[fn(A, B, C, D) -> R]() == 8 {
+        let native = foreign_entry[fn(A, B, C, D) -> R, A](target, slot, a)
+        return native(a, b, c, d)
+    }
+    let native = foreign_entry[fn(B, C, D) -> R, A](target, slot, a)
+    return native(b, c, d)
+}
+
+fn foreign5[A, B, C, D, E, R](target: i64, slot: ByteBuffer, a: A, b: B, c: C, d: D, e: E) -> R {
+    if sizeof[fn(A, B, C, D, E) -> R]() == 8 {
+        let native = foreign_entry[fn(A, B, C, D, E) -> R, A](target, slot, a)
+        return native(a, b, c, d, e)
+    }
+    let native = foreign_entry[fn(B, C, D, E) -> R, A](target, slot, a)
+    return native(b, c, d, e)
+}
+
+fn foreign6[A, B, C, D, E, F, R](target: i64, slot: ByteBuffer, a: A, b: B, c: C, d: D, e: E, f: F) -> R {
+    if sizeof[fn(A, B, C, D, E, F) -> R]() == 8 {
+        let native = foreign_entry[fn(A, B, C, D, E, F) -> R, A](target, slot, a)
+        return native(a, b, c, d, e, f)
+    }
+    let native = foreign_entry[fn(B, C, D, E, F) -> R, A](target, slot, a)
+    return native(b, c, d, e, f)
+}
+
+fn foreign8[A, B, C, D, E, F, G, H, R](target: i64, slot: ByteBuffer, a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H) -> R {
+    if sizeof[fn(A, B, C, D, E, F, G, H) -> R]() == 8 {
+        let native = foreign_entry[fn(A, B, C, D, E, F, G, H) -> R, A](target, slot, a)
+        return native(a, b, c, d, e, f, g, h)
+    }
+    let native = foreign_entry[fn(B, C, D, E, F, G, H) -> R, A](target, slot, a)
+    return native(b, c, d, e, f, g, h)
+}
+
+type BytePointer = *mut u8
+type ZStreamPointer = *mut ZStream
+type SizePointer = *mut usize
+type WordPointer = *mut i64
+
+fn data(bytes: ByteBuffer) -> *mut u8 {
+    return unsafe { keel_bytes_data(bytes.runtime_handle()) }
+}
+
+// Reinterpret a pointer through aligned native storage before applying a byte offset.
+fn advance(base: *mut u8, offset: i64, slot: ByteBuffer) -> *mut u8 {
+    let address = unsafe { data(slot) as *mut *mut u8 }
+    let word = unsafe { data(slot) as *mut i64 }
+    unsafe { *address = base }
+    unsafe { *word = *word + offset }
+    return unsafe { *address }
+}
+
+fn commit_bytes(bytes: ByteBuffer, count: i64) -> void {
+    unsafe { keel_bytes_commit(bytes.runtime_handle(), count) }
+}
+
+pub fn kafka_compress(codec: KafkaCompression, input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    if input.len() > max_frame() { return Err(limit()) }
+    return match codec {
+        KafkaCompression.None => copy_bytes(input, 0, input.len()),
+        KafkaCompression.Gzip => gzip(input, false),
+        KafkaCompression.Snappy => snappy_encode(input),
+        KafkaCompression.Lz4 => lz4(input, false),
+        KafkaCompression.Zstd => zstd(input, false),
+    }
+}
+
+pub fn kafka_decompress(codec: KafkaCompression, input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    if input.len() > max_frame() { return Err(limit()) }
+    return match codec {
+        KafkaCompression.None => copy_bytes(input, 0, input.len()),
+        KafkaCompression.Gzip => gzip(input, true),
+        KafkaCompression.Snappy => snappy_decode(input),
+        KafkaCompression.Lz4 => lz4(input, true),
+        KafkaCompression.Zstd => zstd(input, true),
+    }
+}
+
+fn little(input: ByteBuffer, offset: i64, width: i64) -> Result[i64, KafkaError] {
+    if offset < 0 || width > input.len() - offset { return Err(protocol("truncated compression field")) }
+    let mut word: i64 = 0
+    let mut i = 0
+    while i < width {
+        word |= ((input.at(offset + i) orelse 0) as i64) << (i * 8)
+        i += 1
+    }
+    return Ok(word)
+}
+
+fn xerial_header(out: ByteBuffer) -> Result[void, KafkaError] {
+    try put(out, 130)
+    try append_text(out, "SNAPPY")
+    try put(out, 0)
+    try integer(out, 1, 4)
+    return integer(out, 1, 4)
+}
+
+fn snappy_encode(input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    let out = try buffer(16)
+    snappy_write(out, input) catch |error| { out.destroy(); return Err(error) }
+    return Ok(out)
+}
+
+fn snappy_write(out: ByteBuffer, input: ByteBuffer) -> Result[void, KafkaError] {
+    try xerial_header(out)
+    let mut start = 0
+    while start < input.len() {
+        let size = if input.len() - start > 32768 { 32768 } else { input.len() - start }
+        let length_at = out.len()
+        try integer(out, 0, 4)
+        try uvar(out, size as u64)
+        if size <= 60 {
+            try put(out, ((size - 1) << 2) as u8)
+        } else {
+            let width = if size <= 256 { 1 } else { 2 }
+            try put(out, ((59 + width) << 2) as u8)
+            try put(out, (size - 1) as u8)
+            if width == 2 { try put(out, ((size - 1) >> 8) as u8) }
+        }
+        let chunk = try copy_bytes(input, start, start + size)
+        let appended = append(out, chunk)
+        chunk.destroy()
+        try appended
+        try patch32(out, length_at, out.len() - length_at - 4)
+        start += size
+    }
+    return Ok(void)
+}
+
+fn snappy_decode(input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    let out = try buffer(0)
+    snappy_read(out, input) catch |error| { out.destroy(); return Err(error) }
+    return Ok(out)
+}
+
+fn snappy_read(out: ByteBuffer, input: ByteBuffer) -> Result[void, KafkaError] {
+    let r = try Reader.create(input)
+    defer r.destroy()
+    if input.len() >= 8 && (try int_at(input, 0, 8)) == 0x82534e4150505900 {
+        try r.skip(8)
+        if try r.i32() != 1 || try r.i32() != 1 { return Err(protocol("unsupported Xerial Snappy version")) }
+        while r.remaining() > 0 {
+            let size = try r.i32()
+            try snappy_block(out, try r.sub(size as i64))
+        }
+        return Ok(void)
+    }
+    return snappy_block(out, r)
+}
+
+fn snappy_block(out: ByteBuffer, r: Reader) -> Result[void, KafkaError] {
+    let size = (try r.var(32)) as i64
+    let start = out.len()
+    if size > max_frame() - start { return Err(limit()) }
+    out.reserve(size) catch |_| { return Err(memory()) }
+    let end = start + size
+    while r.remaining() > 0 {
+        let tag = try r.byte()
+        let kind = tag & 3
+        let code = (tag >> 2) as i64
+        if kind == 0 {
+            let width = code - 59
+            let count = if width <= 0 { code + 1 } else { 1 + try little(r.data, try r.take(width), width) }
+            if count > end - out.len() { return Err(protocol("Snappy literal exceeds block size")) }
+            let literal = try r.copy(count)
+            let status = append(out, literal)
+            literal.destroy()
+            try status
+        } else {
+            let count = if kind == 1 { 4 + (code & 7) } else { 1 + code }
+            let width = if kind == 3 { 4 } else { kind as i64 }
+            let low = try little(r.data, try r.take(width), width)
+            let offset = if kind == 1 { ((code & 56) << 5) | low } else { low }
+            if offset <= 0 || offset > out.len() - start || count > end - out.len() {
+                return Err(protocol("invalid Snappy back reference"))
+            }
+            let mut left = count
+            while left > 0 {
+                try put(out, out.at(out.len() - offset) orelse 0)
+                left -= 1
+            }
+        }
+    }
+    if out.len() != end { return Err(protocol("Snappy block size mismatch")) }
+    return Ok(void)
+}
+
+
+fn zstd(input: ByteBuffer, read: bool) -> Result[ByteBuffer, KafkaError] {
+    let module = try open_codec("libzstd.so.1", "libzstd.dylib", "/opt/homebrew/lib/libzstd.dylib")
+    defer close_codec(module)
+    let slot = try buffer(16)
+    defer slot.destroy()
+    let src = data(input)
+    let size = input.len() as usize
+    let bound = if read {
+        let get = try symbol(module, "ZSTD_decompressBound")
+        foreign2[BytePointer, usize, u64](get, slot, src, size)
+    } else {
+        let get = try symbol(module, "ZSTD_compressBound")
+        foreign1[usize, usize](get, slot, size) as u64
+    }
+    if bound == 18446744073709551615 || bound == 18446744073709551614 {
+        return Err(protocol("invalid Zstandard frame"))
+    }
+    if bound > max_frame() as u64 { return Err(limit()) }
+    let out = try buffer(bound as i64)
+    let count = zstd_run(module, slot, out, input, read) catch |error| {
+        out.destroy()
+        return Err(error)
+    }
+    commit_bytes(out, count)
+    return Ok(out)
+}
+
+fn zstd_run(module: i64, slot: ByteBuffer, out: ByteBuffer, input: ByteBuffer, read: bool) -> Result[i64, KafkaError] {
+    let dst = data(out)
+    let src = data(input)
+    let cap = out.capacity() as usize
+    let size = input.len() as usize
+    let count = if read {
+        let run = try symbol(module, "ZSTD_decompress")
+        foreign4[BytePointer, usize, BytePointer, usize, usize](run, slot, dst, cap, src, size)
+    } else {
+        let run = try symbol(module, "ZSTD_compress")
+        foreign5[BytePointer, usize, BytePointer, usize, i32, usize](run, slot, dst, cap, src, size, 3)
+    }
+    if count > cap { return Err(protocol("Zstandard codec failed")) }
+    return Ok(count as i64)
+}
+
+// z_stream's layout uses native unsigned long for totals, adler and reserved.
+@repr(.c)
+struct ZStream {
+    next_in: *mut u8,
+    avail_in: u32,
+    total_in: usize,
+    next_out: *mut u8,
+    avail_out: u32,
+    total_out: usize,
+    msg: i64,
+    state: i64,
+    alloc: i64,
+    release: i64,
+    opaque: i64,
+    data_type: i32,
+    adler: usize,
+    reserved: usize,
+}
+
+
+fn gzip(input: ByteBuffer, read: bool) -> Result[ByteBuffer, KafkaError] {
+    let capacity = if read {
+        if input.len() < 18 { return Err(protocol("truncated gzip frame")) }
+        try little(input, input.len() - 4, 4)
+    } else { input.len() + input.len() / 16 + 256 }
+    let module = try open_codec("libz.so.1", "libz.dylib", "/usr/lib/libz.1.dylib")
+    defer close_codec(module)
+    let out = try buffer(if capacity == 0 { 1 } else { capacity })
+    let size = gzip_run(module, input, out, read) catch |error| { out.destroy(); return Err(error) }
+    if read && size != capacity {
+        out.destroy()
+        return Err(protocol("gzip uncompressed size mismatch"))
+    }
+    commit_bytes(out, size)
+    return Ok(out)
+}
+
+fn gzip_run(module: i64, input: ByteBuffer, out: ByteBuffer, read: bool) -> Result[i64, KafkaError] {
+    let slot = try buffer(16)
+    defer slot.destroy()
+    let storage = try buffer(sizeof[ZStream]())
+    defer storage.destroy()
+    let stream = unsafe { data(storage) as *mut ZStream }
+    let initial = ZStream {
+        next_in: data(input), avail_in: input.len() as u32, total_in: 0,
+        next_out: data(out), avail_out: out.capacity() as u32, total_out: 0,
+        msg: 0, state: 0, alloc: 0, release: 0, opaque: 0, data_type: 0, adler: 0, reserved: 0,
+    }
+    unsafe { *stream = initial }
+    let step = try symbol(module, if read { "inflate" } else { "deflate" })
+    let finish = try symbol(module, if read { "inflateEnd" } else { "deflateEnd" })
+    let status = if read {
+        let init = try symbol(module, "inflateInit2_")
+        foreign4[ZStreamPointer, i32, String, i32, i32](init, slot, stream, 31, "1", sizeof[ZStream]() as i32)
+    } else {
+        let init = try symbol(module, "deflateInit2_")
+        foreign8[ZStreamPointer, i32, i32, i32, i32, i32, String, i32, i32](
+            init, slot, stream, -1, 8, 31, 8, 0, "1", sizeof[ZStream]() as i32)
+    }
+    if status == -4 { return Err(memory()) }
+    if status != 0 { return Err(protocol("zlib initialization failed")) }
+    defer { let _status = foreign1[ZStreamPointer, i32](finish, slot, stream) }
+    let result = foreign2[ZStreamPointer, i32, i32](step, slot, stream, 4)
+    let final = unsafe { *stream }
+    let produced = final.total_out as i64
+    if result == -4 { return Err(memory()) }
+    if result != 1 || final.avail_in != 0 || produced > out.capacity() {
+        return Err(protocol("invalid or oversized gzip stream"))
+    }
+    return Ok(produced)
+}
+
+
+fn lz4(input: ByteBuffer, read: bool) -> Result[ByteBuffer, KafkaError] {
+    let module = try open_codec("liblz4.so.1", "liblz4.dylib", "/opt/homebrew/lib/liblz4.dylib")
+    defer close_codec(module)
+    let slot = try buffer(16)
+    defer slot.destroy()
+    if read {
+        let out = try buffer(0)
+        lz4_read(module, slot, input, out) catch |error| { out.destroy(); return Err(error) }
+        return Ok(out)
+    }
+    let bound = try symbol(module, "LZ4F_compressFrameBound")
+    let encode = try symbol(module, "LZ4F_compressFrame")
+    let cap = foreign2[usize, i64, usize](bound, slot, input.len() as usize, 0)
+    if cap > max_frame() as usize { return Err(limit()) }
+    let out = try buffer(cap as i64)
+    let size = foreign5[BytePointer, usize, BytePointer, usize, i64, usize](
+        encode, slot, data(out), cap, data(input), input.len() as usize, 0)
+    if size > cap {
+        out.destroy()
+        return Err(protocol("LZ4 compression failed"))
+    }
+    commit_bytes(out, size as i64)
+    return Ok(out)
+}
+
+fn lz4_read(module: i64, slot: ByteBuffer, input: ByteBuffer, out: ByteBuffer) -> Result[void, KafkaError] {
+    let create = try symbol(module, "LZ4F_createDecompressionContext")
+    let release = try symbol(module, "LZ4F_freeDecompressionContext")
+    let decode = try symbol(module, "LZ4F_decompress")
+    let scratch = try buffer(24)
+    defer scratch.destroy()
+    let ctx_out = unsafe { data(scratch) as *mut i64 }
+    let dest_len = unsafe { advance(data(scratch), 8, slot) as *mut usize }
+    let source_len = unsafe { advance(data(scratch), 16, slot) as *mut usize }
+    if foreign2[WordPointer, u32, usize](create, slot, ctx_out, 100) != 0 { return Err(memory()) }
+    let ctx = unsafe { *ctx_out }
+    defer { let _status = foreign1[i64, usize](release, slot, ctx) }
+    let mut consumed = 0
+    while true {
+        let chunk = if max_frame() - out.len() > 65536 { 65536 } else { max_frame() - out.len() }
+        out.reserve(chunk) catch |_| { return Err(memory()) }
+        unsafe { *dest_len = chunk as usize }
+        unsafe { *source_len = (input.len() - consumed) as usize }
+        let dst = advance(data(out), out.len(), slot)
+        let src = advance(data(input), consumed, slot)
+        let hint = foreign6[i64, BytePointer, SizePointer, BytePointer, SizePointer, i64, usize](
+            decode, slot, ctx, dst, dest_len, src, source_len, 0)
+        if hint > max_frame() as usize { return Err(protocol("invalid LZ4 frame")) }
+        let written = unsafe { *dest_len } as i64
+        let read = unsafe { *source_len } as i64
+        consumed += read
+        commit_bytes(out, out.len() + written)
+        if hint == 0 && consumed == input.len() { return Ok(void) }
+        if read == 0 && written == 0 { return Err(protocol("truncated or oversized LZ4 frame")) }
+    }
+    return Err(protocol("invalid LZ4 frame"))
+}

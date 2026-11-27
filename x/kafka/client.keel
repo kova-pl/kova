@@ -1,0 +1,564 @@
+//! Broker discovery, API negotiation, and connection lifecycle.
+
+package x.kafka
+
+import types
+import wire
+import record_batch
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.tls.{TlsClientConfig}
+import std.text.scan.{byte_len}
+
+// Copies share a session generation. Serialize exchanges and lifecycle calls
+// on each client, including calls through its consumer groups.
+pub struct KafkaClient {
+    handle: KafkaClientHandle,
+}
+
+struct KafkaSession {
+    arena: usize,
+    state: OwnedSlot[ClientState],
+    client_id: String,
+    tls: Option[TlsClientConfig],
+    user: String,
+    password: String,
+    mechanism: String,
+    timeout: i32,
+    idempotent: bool,
+    compression: KafkaCompression,
+}
+
+struct ClientState {
+    wire: Option[KafkaWire],
+    endpoint: KafkaBroker,
+    seeds: Vec[KafkaBroker],
+    peers: OwnedVec[BrokerVersions],
+    correlation: i32,
+    versions: Option[Vec[KafkaApiVersion]],
+    metadata: Option[KafkaMetadata],
+    producer: KafkaProducerId,
+    sequences: Option[OwnedVec[PartitionSequence]],
+    groups: Option[OwnedVec[GroupEntry]],
+    next_group_id: u64,
+}
+
+struct BrokerVersions {
+    endpoint: KafkaBroker,
+    versions: Vec[KafkaApiVersion],
+}
+
+struct MetadataRequest {
+    client: KafkaSession,
+    topics: Option[Vec[String]],
+}
+
+fn fetch_metadata(request: MetadataRequest) -> Result[KafkaMetadata, KafkaError] {
+    return discover[MetadataRequest, KafkaMetadata](request.client, request, request_metadata)
+}
+
+fn request_metadata(request: MetadataRequest) -> Result[KafkaMetadata, KafkaError] {
+    return request.client.request_metadata(request.topics)
+}
+
+struct PartitionSequence {
+    topic: String,
+    partition: i32,
+    next: i32,
+}
+
+fn endpoint(host: String, port: i64) -> KafkaBroker {
+    return KafkaBroker { id: -1, host: host, port: port }
+}
+
+fn same_address(first: KafkaBroker, second: KafkaBroker) -> bool {
+    return first.host == second.host && first.port == second.port
+}
+
+fn parse_broker(address: String) -> Result[KafkaBroker, KafkaError] {
+    let bytes = Bytes.owned_from_str(address) catch |_| { return Err(memory()) }
+    defer bytes.destroy()
+    let mut separator = bytes.len() - 1
+    while separator >= 0 && bytes.at(separator) != Some(58 as u8) { separator -= 1 }
+    if separator <= 0 { return Err(protocol("Kafka broker requires host:port")) }
+    let mut port = 0
+    for index in (separator + 1)..bytes.len() {
+        let digit = (bytes.at(index) orelse 0) as i64 - 48
+        if digit < 0 || digit > 9 || port > (65535 - digit) / 10 {
+            return Err(protocol("invalid Kafka broker port"))
+        }
+        port = port * 10 + digit
+    }
+    if port <= 0 { return Err(protocol("invalid Kafka broker port")) }
+    let host = if bytes.at(0) == Some(91 as u8) && bytes.at(separator - 1) == Some(93 as u8) {
+        try text_at(bytes, 1, separator - 1)
+    } else { try text_at(bytes, 0, separator) }
+    return Ok(endpoint(host, port))
+}
+
+impl KafkaClient {
+    pub fn connect(host: String, port: i64, config: KafkaConfig) -> Result[KafkaClient, KafkaError] {
+        return KafkaClient.open(host, port, config, None, "PLAIN")
+    }
+
+    pub fn connect_tls(host: String, port: i64, config: KafkaConfig, tls: TlsClientConfig) -> Result[KafkaClient, KafkaError] {
+        return KafkaClient.open(host, port, config, Some(tls), "PLAIN")
+    }
+
+    // Specify SCRAM-SHA-256 or PLAIN explicitly. The ordinary constructors use PLAIN.
+    pub fn connect_sasl(host: String, port: i64, config: KafkaConfig, tls: Option[TlsClientConfig],
+                        mechanism: String) -> Result[KafkaClient, KafkaError] {
+        return KafkaClient.open(host, port, config, tls, mechanism)
+    }
+
+    fn open(host: String, port: i64, config: KafkaConfig, tls: Option[TlsClientConfig],
+            mechanism: String) -> Result[KafkaClient, KafkaError] {
+        if config.request_timeout_ms < 0 || config.request_timeout_ms > 2147483647 {
+            return Err(protocol("invalid Kafka request timeout"))
+        }
+        let seeds = try copy_seeds(host, port, config.brokers)
+        let peers = OwnedVec[BrokerVersions].create(0) catch |error| { destroy_brokers(seeds); return Err(error) }
+        let initial = ClientState {
+            wire: None, endpoint: endpoint("", 0), seeds: seeds, peers: peers, correlation: 0,
+            versions: None, metadata: None, sequences: None, groups: None, next_group_id: 1,
+            producer: KafkaProducerId { id: -1, epoch: -1 },
+        }
+        let state = OwnedSlot[ClientState].create(initial) catch |error| {
+            destroy_brokers(seeds)
+            peers.items.destroy()
+            return Err(error)
+        }
+        let location = allocate_client() catch |error| {
+            destroy_brokers(seeds)
+            peers.items.destroy()
+            state.destroy()
+            return Err(error)
+        }
+        let session = KafkaSession {
+            arena: location.arena, state: state, client_id: config.client_id,
+            tls: tls, user: config.sasl_user, password: config.sasl_password,
+            mechanism: mechanism, timeout: config.request_timeout_ms as i32,
+            idempotent: config.idempotent, compression: config.compression,
+        }
+        // Initialization is private until connect returns the token.
+        session.refresh(None) catch |error| { session.destroy(); return Err(error) }
+        let address = location.handle.address
+        unsafe { ptr_store[KafkaSession](address as i64, 0, session) }
+        return Ok(KafkaClient { handle: location.handle })
+    }
+
+    pub fn is_open(self) -> bool { return self.handle.valid() }
+
+    fn acquire(self) -> Result[KafkaSession, KafkaError] { return self.handle.acquire() }
+    fn release(self) -> void { self.handle.release() }
+
+    // If an exchange holds the borrow, close returns and can be retried
+    // when that exchange finishes.
+    pub fn close(self) -> void {
+        let session = self.acquire() catch |_| { return }
+        defer self.release()
+        session.destroy()
+    }
+
+    pub fn api_versions(self) -> Result[Vec[KafkaApiVersion], KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        return session.guard(session.copy_versions())
+    }
+
+    pub fn metadata(self, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        return session.guard(session.metadata_impl(topics))
+    }
+}
+
+impl KafkaSession {
+    fn is_open(self) -> bool { return self.state.get().wire != None }
+
+    fn disconnect(self) -> void {
+        let mut state = self.state.get()
+        if let Some(wire) = state.wire {
+            state.wire = None
+            self.state.set(state)
+            wire.close()
+        }
+    }
+
+    fn destroy(self) -> void {
+        let arena = self.arena
+        let state = self.state.get()
+        if let Some(wire) = state.wire { wire.close() }
+        if let Some(groups) = state.groups {
+            for index in 0..groups.items.len() { destroy_group_slot(groups.items.iter_get(index).state) }
+            groups.items.destroy()
+        }
+        destroy_peer_versions(state.peers.items)
+        destroy_brokers(state.seeds)
+        if let Some(metadata) = state.metadata { metadata.destroy() }
+        if let Some(sequences) = state.sequences { destroy_sequences(sequences.items) }
+        free_text(state.endpoint.host)
+        self.state.destroy()
+        unsafe { keel_chunk_mgr_dispose(arena) }
+    }
+
+    fn guard[T](self, result: Result[T, KafkaError]) -> Result[T, KafkaError] {
+        return Ok(result catch |error| {
+            match error.kind {
+                KafkaErrorKind.Broker => {},
+                KafkaErrorKind.RebalanceRequired => {},
+                KafkaErrorKind.CompressionUnavailable => {},
+                _ => { self.destroy() },
+            }
+            return Err(error)
+        })
+    }
+
+    fn route(self, broker: KafkaBroker) -> Result[void, KafkaError] {
+        let old = self.state.get()
+        if old.wire != None && same_address(broker, old.endpoint) { return Ok(void) }
+        let target = try broker.copy()
+        let tls = self.broker_tls(target, old.seeds.iter_get(0).host)
+        let wire = KafkaWire.connect(target.host, target.port, tls) catch |error| {
+            target.destroy()
+            return Err(error)
+        }
+        let cached = peer_versions(old.peers.items, target)
+        let mut state = old
+        state.endpoint = target
+        state.wire = Some(wire)
+        state.versions = cached
+        self.state.set(state)
+        self.prepare_peer(target, cached) catch |error| {
+            self.disconnect()
+            let mut restored = old
+            restored.correlation = self.state.get().correlation
+            self.state.set(restored)
+            target.destroy()
+            return Err(error)
+        }
+        if let Some(previous) = old.wire { previous.close() }
+        free_text(old.endpoint.host)
+        return Ok(void)
+    }
+
+    fn broker_tls(self, broker: KafkaBroker, bootstrap_host: String) -> Option[TlsClientConfig] {
+        let mut config = self.tls orelse { return None }
+        // A hostname distinct from the bootstrap address is an explicit override.
+        if config.hostname == "" || config.hostname == bootstrap_host { config.hostname = broker.host }
+        return Some(config)
+    }
+
+    fn prepare_peer(self, target: KafkaBroker, cached: Option[Vec[KafkaApiVersion]]) -> Result[void, KafkaError] {
+        if cached != None { return self.authenticate() }
+        let versions = try self.negotiate(3)
+        let mut state = self.state.get()
+        state.versions = Some(versions)
+        self.state.set(state)
+        self.prepare_new_peer(target, versions) catch |error| { versions.destroy(); return Err(error) }
+        return Ok(void)
+    }
+
+    fn prepare_new_peer(self, target: KafkaBroker, versions: Vec[KafkaApiVersion]) -> Result[void, KafkaError] {
+        try self.authenticate()
+        let address = try target.copy()
+        self.state.get().peers.push(BrokerVersions { endpoint: address, versions: versions }) catch |error| {
+            address.destroy()
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn exchange(self, key: i16, version: i16, flexible: bool, body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        let wire = self.state.get().wire orelse { return Err(closed()) }
+        let mut state = self.state.get()
+        state.correlation = if state.correlation == 2147483647 { 1 } else { state.correlation + 1 }
+        self.state.set(state)
+        let outcome = self.send_request(wire, key, version, flexible, state.correlation, body)
+        let reply = outcome catch |error| {
+            self.disconnect()
+            return Err(error)
+        }
+        return Ok(reply)
+    }
+
+    fn send_request(self, wire: KafkaWire, key: i16, version: i16, flexible: bool, correlation: i32,
+                    body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        let out = try buffer(16 + byte_len(self.client_id) + body.len())
+        defer out.destroy()
+        try integer(out, 0, 4)
+        try integer(out, key as i64, 2)
+        try integer(out, version as i64, 2)
+        try integer(out, correlation as i64, 4)
+        try string(out, self.client_id, false)
+        try empty_tags(out, flexible)
+        try append(out, body)
+        try patch32(out, 0, out.len() - 4)
+        try wire.write_all(out)
+        return wire.response(correlation)
+    }
+
+    fn negotiate(self, version: i16) -> Result[Vec[KafkaApiVersion], KafkaError] {
+        let body = try buffer(32)
+        defer body.destroy()
+        if version >= 3 {
+            try string(body, "keel", true)
+            try string(body, "0.2", true)
+            try empty_tags(body, true)
+        }
+        let response = try self.exchange(18, version, version >= 3, body)
+        defer response.destroy()
+        let r = try response_body(response, false)
+        defer r.destroy()
+        let code = try r.i16()
+        if code == 35 && version != 0 { return self.negotiate(api_fallback(r, version)) }
+        try check_broker(code)
+        let compact = version >= 3
+        let count = try r.count(compact, false)
+        if count > r.remaining() / 6 { return Err(protocol("truncated Kafka API version array")) }
+        let entries = try OwnedVec[KafkaApiVersion].create(count)
+        read_versions(r, entries, count, version) catch |error| {
+            entries.items.destroy()
+            return Err(error)
+        }
+        return Ok(entries.items)
+    }
+
+    fn copy_versions(self) -> Result[Vec[KafkaApiVersion], KafkaError] {
+        let cached = self.state.get().versions orelse { return Err(closed()) }
+        return clone_scalar_vec(cached)
+    }
+
+    fn version(self, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
+        let cached = self.state.get().versions orelse { return Err(closed()) }
+        for api_index in 0..cached.len() {
+            let api = cached.iter_get(api_index)
+            if api.api_key == key {
+                let selected = if api.max_version < preferred { api.max_version } else { preferred }
+                if selected < minimum || selected < api.min_version { return Err(broker_error(35)) }
+                return Ok(selected)
+            }
+        }
+        return Err(broker_error(35))
+    }
+
+    fn metadata_impl(self, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
+        try self.refresh(Some(topics))
+        let cached = self.state.get().metadata orelse { return Err(closed()) }
+        return copy_metadata(cached)
+    }
+
+    fn refresh(self, topics: Option[Vec[String]]) -> Result[void, KafkaError] {
+        let request = MetadataRequest { client: self, topics: topics }
+        let metadata = try with_transport_retry(request, fetch_metadata, true)
+        let mut state = self.state.get()
+        if let Some(previous) = state.metadata { previous.destroy() }
+        state.metadata = Some(metadata)
+        self.state.set(state)
+        return Ok(void)
+    }
+
+    fn request_metadata(self, topics: Option[Vec[String]]) -> Result[KafkaMetadata, KafkaError] {
+        let version = try self.version(3, 0, 9)
+        let compact = version >= 9
+        let body = try buffer(0)
+        defer body.destroy()
+        if let Some(names) = topics {
+            try array_size(body, names.len(), compact)
+            for name_index in 0..names.len() {
+                let name = names.iter_get(name_index)
+                try string(body, name, compact)
+                try empty_tags(body, compact)
+            }
+        } else { try array_size(body, if version == 0 { 0 } else { -1 }, compact) }
+        if version >= 4 { try put(body, 0) }
+        if version >= 8 { try integer(body, 0, 2) }
+        try empty_tags(body, compact)
+        let reply = try self.exchange(3, version, compact, body)
+        defer reply.destroy()
+        let r = try response_body(reply, compact)
+        defer r.destroy()
+        return read_metadata(r, version)
+    }
+
+    fn refresh_topic(self, name: String) -> Result[void, KafkaError] {
+        let topics = try OwnedVec[String].create(1)
+        defer topics.items.destroy()
+        try topics.push(name)
+        return self.refresh(Some(topics.items))
+    }
+
+    fn leader(self, topic: String, partition: i32) -> Result[KafkaBroker, KafkaError] {
+        let mut refreshed = false
+        while true {
+            if let Some(metadata) = self.state.get().metadata {
+                for info_index in 0..metadata.partitions.len() {
+                    let info = metadata.partitions.iter_get(info_index)
+                    if info.topic == topic && (info.partition == partition || info.partition == -1) {
+                        if info.error_code != 0 && refreshed { return Err(broker_error(info.error_code)) }
+                        if info.error_code == 0 {
+                            for broker_index in 0..metadata.brokers.len() {
+                                let broker = metadata.brokers.iter_get(broker_index)
+                                if broker.id == info.leader { return Ok(broker) }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            if refreshed { return Err(broker_error(5)) }
+            try self.refresh_topic(topic)
+            refreshed = true
+        }
+        return Err(broker_error(5))
+    }
+}
+
+fn discover[C, T](client: KafkaSession, request: C, send: fn(C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    if client.is_open() {
+        return Ok(send(request) catch |error| {
+            if !retry_transport(error) { return Err(error) }
+            return discover_offline[C, T](client, request, send)
+        })
+    }
+    return discover_offline[C, T](client, request, send)
+}
+
+fn discover_offline[C, T](client: KafkaSession, request: C, send: fn(C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    let state = client.state.get()
+    if let Some(metadata) = state.metadata {
+        return Ok(try_peers[C, T](client, metadata.brokers, request, send) catch |error| {
+            if !retry_transport(error) { return Err(error) }
+            return try_peers[C, T](client, state.seeds, request, send)
+        })
+    }
+    return try_peers[C, T](client, state.seeds, request, send)
+}
+
+fn try_peers[C, T](client: KafkaSession, brokers: Vec[KafkaBroker], request: C, send: fn(C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    let mut failure = disconnected()
+    for index in 0..brokers.len() {
+        client.route(brokers.iter_get(index)) catch |error| {
+            if !retry_transport(error) { return Err(error) }
+            failure = error
+            continue
+        }
+        let response = send(request) catch |error| {
+            if !retry_transport(error) { return Err(error) }
+            failure = error
+            continue
+        }
+        return Ok(response)
+    }
+    return Err(failure)
+}
+
+fn copy_seeds(host: String, port: i64, configured: Vec[String]) -> Result[Vec[KafkaBroker], KafkaError] {
+    let entries = try OwnedVec[KafkaBroker].create(configured.len() + 1)
+    let seed = endpoint(host, port).copy() catch |error| { entries.items.destroy(); return Err(error) }
+    entries.items.push(seed)
+    for index in 0..configured.len() {
+        let broker = parse_broker(configured.iter_get(index)) catch |error| {
+            destroy_brokers(entries.items)
+            return Err(error)
+        }
+        entries.items.push(broker)
+    }
+    return Ok(entries.items)
+}
+
+fn peer_versions(peers: Vec[BrokerVersions], target: KafkaBroker) -> Option[Vec[KafkaApiVersion]] {
+    for index in 0..peers.len() {
+        let peer = peers.iter_get(index)
+        if same_address(peer.endpoint, target) { return Some(peer.versions) }
+    }
+    return None
+}
+
+fn destroy_peer_versions(peers: Vec[BrokerVersions]) -> void {
+    for index in 0..peers.len() {
+        let peer = peers.iter_get(index)
+        free_text(peer.endpoint.host)
+        peer.versions.destroy()
+    }
+    peers.destroy()
+}
+
+fn response_body(response: ByteBuffer, compact: bool) -> Result[Reader, KafkaError] {
+    let r = try Reader.range(response, 4, response.len())
+    r.tags(compact) catch |error| { r.destroy(); return Err(error) }
+    return Ok(r)
+}
+
+fn clone_scalar_vec[T](input: Vec[T]) -> Result[Vec[T], KafkaError] {
+    let result = try OwnedVec[T].create(input.len())
+    // Copyable scalar records share no owned buffers.
+    for value_index in 0..input.len() {
+        let value = input.iter_get(value_index)
+        result.items.push(value)
+    }
+    return Ok(result.items)
+}
+
+fn api_fallback(r: Reader, attempted: i16) -> i16 {
+    // Unsupported-version replies always use the classic response encoding.
+    // Older brokers may omit a usable range, in which case v0 is the fallback.
+    let count = r.count(false, false) catch |_| { return 0 }
+    let mut i = 0
+    while i < count {
+        let key = r.i16() catch |_| { return 0 }
+        let low = r.i16() catch |_| { return 0 }
+        let high = r.i16() catch |_| { return 0 }
+        if key == 18 {
+            let version = if high < attempted { high } else { attempted - 1 }
+            if version >= 0 && version >= low { return version }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn read_versions(r: Reader, entries: OwnedVec[KafkaApiVersion], count: i64, version: i16) -> Result[void, KafkaError] {
+    let mut i = 0
+    while i < count {
+        let key = try r.i16()
+        let low = try r.i16()
+        let high = try r.i16()
+        if low < 0 || high < low { return Err(protocol("invalid Kafka API version range")) }
+        try r.tags(version >= 3)
+        try entries.push(KafkaApiVersion { api_key: key, min_version: low, max_version: high })
+        i += 1
+    }
+    if version >= 1 { try r.skip(4) }
+    try r.tags(version >= 3)
+    return r.finish()
+}
+
+fn copy_metadata(source: KafkaMetadata) -> Result[KafkaMetadata, KafkaError] {
+    let brokers = try OwnedVec[KafkaBroker].create(source.brokers.len())
+    for index in 0..source.brokers.len() {
+        let broker = source.brokers.iter_get(index).copy() catch |error| {
+            destroy_brokers(brokers.items)
+            return Err(error)
+        }
+        brokers.items.push(broker)
+    }
+    let partitions = copy_partitions(source.partitions) catch |error| {
+        destroy_brokers(brokers.items)
+        return Err(error)
+    }
+    return Ok(KafkaMetadata { brokers: brokers.items, partitions: partitions })
+}
+
+fn copy_partitions(source: Vec[KafkaPartition]) -> Result[Vec[KafkaPartition], KafkaError] {
+    let entries = try OwnedVec[KafkaPartition].create(source.len())
+    for index in 0..source.len() {
+        let mut partition = source.iter_get(index)
+        let name = own_text(partition.topic) catch |error| { destroy_partitions(entries.items); return Err(error) }
+        partition.topic = name
+        entries.items.push(partition)
+    }
+    return Ok(entries.items)
+}

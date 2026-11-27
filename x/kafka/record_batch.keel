@@ -1,0 +1,540 @@
+//! RecordBatch v2, Castagnoli CRC, and nullable record fields.
+
+package x.kafka
+
+import types
+import wire
+import compress
+
+import std.bytes.{ByteBuffer}
+import std.encoding.{ByteString}
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+fn record_value(out: ByteBuffer, value: Option[ByteBuffer]) -> Result[void, KafkaError] {
+    if let Some(bytes) = value {
+        try svar(out, bytes.len())
+        return append(out, bytes)
+    }
+    return svar(out, -1)
+}
+
+fn write_record(out: ByteBuffer, record: KafkaProduceRecord, offset: i64) -> Result[void, KafkaError] {
+    let body = try buffer(0)
+    defer body.destroy()
+    try put(body, 0)
+    try svar(body, 0)
+    try svar(body, offset)
+    try record_value(body, record.key)
+    try record_value(body, record.value)
+    try svar(body, record.headers.len())
+    for header_index in 0..record.headers.len() {
+        let header = record.headers.iter_get(header_index)
+        try svar(body, byte_len(header.key))
+        try append_text(body, header.key)
+        try record_value(body, header.value)
+    }
+    try svar(out, body.len())
+    return append(out, body)
+}
+
+fn write_records(out: ByteBuffer, records: Vec[KafkaProduceRecord]) -> Result[void, KafkaError] {
+    let mut i = 0
+    while i < records.len() {
+        let record = records.iter_get(i)
+        try write_record(out, record, i)
+        i += 1
+    }
+    return Ok(void)
+}
+
+// Input records borrow their buffers. The result owns the encoded batch.
+pub fn encode_kafka_batch(records: Vec[KafkaProduceRecord], codec: KafkaCompression,
+                          producer: KafkaProducerId, sequence: i32, timestamp: i64) -> Result[ByteBuffer, KafkaError] {
+    if records.is_empty() || records.len() > 2147483647 { return Err(protocol("invalid Kafka batch record count")) }
+    let raw = try buffer(0)
+    defer raw.destroy()
+    try write_records(raw, records)
+    let payload = try kafka_compress(codec, raw)
+    defer payload.destroy()
+    let out = try buffer(61 + payload.len())
+    write_batch(out, payload, records.len(), codec, producer, sequence, timestamp) catch |error| {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn write_batch(out: ByteBuffer, payload: ByteBuffer, count: i64, codec: KafkaCompression,
+               producer: KafkaProducerId, sequence: i32, timestamp: i64) -> Result[void, KafkaError] {
+    try integer(out, 0, 8)
+    try integer(out, 49 + payload.len(), 4)
+    try integer(out, -1, 4)
+    try put(out, 2)
+    try integer(out, 0, 4)
+    try integer(out, compression_code(codec), 2)
+    try integer(out, count - 1, 4)
+    try integer(out, timestamp, 8)
+    try integer(out, timestamp, 8)
+    try integer(out, producer.id, 8)
+    try integer(out, producer.epoch as i64, 2)
+    try integer(out, sequence as i64, 4)
+    try integer(out, count, 4)
+    try append(out, payload)
+    return patch32(out, 17, crc32c_range(out, 21, out.len()) as i64)
+}
+
+fn record_bytes(r: Reader) -> Result[Option[ByteBuffer], KafkaError] {
+    let size = try r.signed(32)
+    if size == -1 { return Ok(None) }
+    return Ok(Some(try r.copy(size)))
+}
+
+fn read_headers(r: Reader, headers: OwnedVec[KafkaHeader], count: i64) -> Result[void, KafkaError] {
+    let mut i = 0
+    while i < count {
+        let key = try r.text(try r.signed(32))
+        let bytes = record_bytes(r) catch |error| { free_text(key); return Err(error) }
+        headers.push(KafkaHeader { key: key, value: bytes }) catch |error| {
+            free_text(key)
+            destroy_bytes(bytes)
+            return Err(error)
+        }
+        i += 1
+    }
+    return r.finish()
+}
+
+fn decode_headers(r: Reader) -> Result[Vec[KafkaHeader], KafkaError] {
+    let count = try r.signed(32)
+    if count < 0 || count > r.remaining() / 2 { return Err(protocol("invalid Kafka record header count")) }
+    let headers = try OwnedVec[KafkaHeader].create(count)
+    read_headers(r, headers, count) catch |error| {
+        destroy_headers(headers.items)
+        return Err(error)
+    }
+    return Ok(headers.items)
+}
+
+fn read_record(r: Reader, topic: String, partition: i32, base: i64, last_delta: i32) -> Result[KafkaRecord, KafkaError] {
+    try r.skip(1)
+    let _timestamp_delta = try r.signed(64)
+    let delta = try r.signed(32)
+    if delta < 0 || delta > last_delta as i64 || base > 9223372036854775807 - delta {
+        return Err(protocol("invalid Kafka record offset delta"))
+    }
+    let key = try record_bytes(r)
+    let value = record_bytes(r) catch |error| {
+        destroy_bytes(key)
+        return Err(error)
+    }
+    let headers = decode_headers(r) catch |error| {
+        destroy_bytes(key)
+        destroy_bytes(value)
+        return Err(error)
+    }
+    let name = own_text(topic) catch |error| {
+        destroy_bytes(key)
+        destroy_bytes(value)
+        destroy_headers(headers)
+        return Err(error)
+    }
+    return Ok(KafkaRecord { topic: name, partition: partition, offset: base + delta, key: key, value: value, headers: headers })
+}
+
+fn read_records(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
+                base: i64, first: i64, last_delta: i32, count: i32) -> Result[void, KafkaError] {
+    if count < 0 || count as i64 > r.remaining() { return Err(protocol("invalid Kafka batch record count")) }
+    let mut i = 0
+    let mut previous = base - 1
+    while i < count as i64 {
+        let decoded = try read_record(try r.sub(try r.signed(32)), topic, partition, base, last_delta)
+        if decoded.offset <= previous {
+            decoded.destroy()
+            return Err(protocol("unordered Kafka record offsets"))
+        }
+        previous = decoded.offset
+        if decoded.offset >= first {
+            records.push(decoded) catch |error| { decoded.destroy(); return Err(error) }
+        } else { decoded.destroy() }
+        i += 1
+    }
+    return r.finish()
+}
+
+fn read_batch(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32, first: i64) -> Result[i64, KafkaError] {
+    let base = try r.i64()
+    let batch = try r.sub((try r.i32()) as i64)
+    try batch.skip(4)
+    if try batch.byte() != 2 { return Err(protocol("unsupported Kafka record batch magic")) }
+    let checksum = (try batch.i32()) as u32
+    if checksum != crc32c_range(batch.data, batch.offset(), batch.end) {
+        return Err(protocol("Kafka record batch CRC32C mismatch"))
+    }
+    let attributes = try batch.i16()
+    let codec = try compression_from(attributes)
+    let last_delta = try batch.i32()
+    try batch.skip(30)
+    let count = try batch.i32()
+    if base < 0 || last_delta < 0 || base >= 9223372036854775807 - last_delta as i64 {
+        return Err(protocol("invalid Kafka batch offsets"))
+    }
+    let next_offset = base + last_delta as i64 + 1
+    if attributes & 32 != 0 {
+        try batch.skip(batch.remaining())
+    } else if codec == KafkaCompression.None {
+        try read_records(batch, records, topic, partition, base, first, last_delta, count)
+    } else {
+        let compressed = try batch.copy(batch.remaining())
+        defer compressed.destroy()
+        let decoded = try kafka_decompress(codec, compressed)
+        defer decoded.destroy()
+        let raw = try Reader.create(decoded)
+        defer raw.destroy()
+        try read_records(raw, records, topic, partition, base, first, last_delta, count)
+    }
+    return Ok(next_offset)
+}
+
+fn read_batches(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
+                first: i64, allow_incomplete: bool) -> Result[i64, KafkaError] {
+    let mut next_offset = first
+    while r.remaining() > 0 {
+        // Fetch can end with a partial batch under the requested byte limit.
+        if allow_incomplete && !(try complete_batch(r)) {
+            try r.skip(r.remaining())
+            break
+        }
+        let end = try read_batch(r, records, topic, partition, first)
+        if end > next_offset { next_offset = end }
+    }
+    return Ok(next_offset)
+}
+
+fn complete_batch(r: Reader) -> Result[bool, KafkaError] {
+    if r.remaining() < 12 { return Ok(false) }
+    let size = ((try int_at(r.data, r.offset() + 8, 4)) as i32) as i64
+    return Ok(size <= r.remaining() - 12)
+}
+
+pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, first: i64) -> Result[Vec[KafkaRecord], KafkaError] {
+    let r = try Reader.create(input)
+    defer r.destroy()
+    let records = try OwnedVec[KafkaRecord].create(0)
+    let _next = read_batches(r, records, topic, partition, first, false) catch |error| {
+        destroy_kafka_records(records.items)
+        return Err(error)
+    }
+    return Ok(records.items)
+}
+
+// Cooperative group protocol payloads travel inside JoinGroup and SyncGroup.
+
+fn member_topics(members: Vec[KafkaGroupMember]) -> Result[Vec[String], KafkaError] {
+    let names = try OwnedVec[String].create(0)
+    for index in 0..members.len() {
+        merge_member_topics(members.iter_get(index), names) catch |error| {
+            destroy_topic_names(names.items)
+            return Err(error)
+        }
+    }
+    return Ok(names.items)
+}
+
+fn merge_member_topics(member: KafkaGroupMember, names: OwnedVec[String]) -> Result[void, KafkaError] {
+    let r = try Reader.create(member.subscription)
+    defer r.destroy()
+    let _version = try subscription_version(r)
+    let count = try r.count(false, false)
+    for index in 0..count {
+        let name = try r.string(false)
+        if name == "" { return Err(protocol("empty Kafka subscription topic")) }
+        let mut known = false
+        for prior in 0..names.items.len() {
+            if names.items.iter_get(prior) == name { known = true; break }
+        }
+        if known { free_text(name) }
+        else {
+            names.push(name) catch |error| { free_text(name); return Err(error) }
+        }
+    }
+    return Ok(void)
+}
+
+fn destroy_topic_names(names: Vec[String]) -> void {
+    for index in 0..names.len() { free_text(names.iter_get(index)) }
+    names.destroy()
+}
+
+fn subscription_version(r: Reader) -> Result[i16, KafkaError] {
+    let version = try r.i16()
+    if version < 0 || version > 3 { return Err(protocol("unsupported Kafka subscription version")) }
+    return Ok(version)
+}
+
+struct MemberPlan {
+    member: String,
+    index: i64,
+    owns: Vec[i32],
+    assigned: OwnedVec[i32],
+    generation: i32,
+    subscribed: bool,
+    quota: i64,
+}
+
+fn decode_subscription(member: KafkaGroupMember, index: i64, topic: String) -> Result[MemberPlan, KafkaError] {
+    let r = try Reader.create(member.subscription)
+    defer r.destroy()
+    let version = try subscription_version(r)
+    let count = try r.count(false, false)
+    let mut subscribed = false
+    let mut i = 0
+    while i < count {
+        subscribed = (try r.matches_string(topic, false)) || subscribed
+        i += 1
+    }
+    try skip_nullable_bytes(r)
+    let owned = try OwnedVec[i32].create(0)
+    let generation = subscription_ownership(r, owned, version, topic) catch |error| {
+        owned.items.destroy()
+        return Err(error)
+    }
+    let assigned = OwnedVec[i32].create(0) catch |error| {
+        owned.items.destroy()
+        return Err(error)
+    }
+    return Ok(MemberPlan {
+        member: member.id, index: index, owns: owned.items, assigned: assigned,
+        generation: generation, subscribed: subscribed, quota: 0,
+    })
+}
+
+fn subscription_ownership(r: Reader, owned: OwnedVec[i32], version: i16, topic: String) -> Result[i32, KafkaError] {
+    if version >= 1 {
+        let topics = try r.count(false, false)
+        let mut i = 0
+        while i < topics {
+            let matches = (try r.matches_string(topic, false))
+            let count = try r.count(false, false)
+            let mut n = 0
+            while n < count {
+                let partition = try r.i32()
+                if matches { try owned.push(partition) }
+                n += 1
+            }
+            i += 1
+        }
+    }
+    let generation = if version >= 2 { try r.i32() } else { -1 as i32 }
+    if version >= 3 { try r.skip_string(false, true) }
+    try r.finish()
+    return Ok(generation)
+}
+
+fn contains_partition(partitions: Vec[i32], partition: i32) -> bool {
+    for candidate_index in 0..partitions.len() {
+        let candidate = partitions.iter_get(candidate_index)
+        if candidate == partition { return true }
+    }
+    return false
+}
+
+fn assign_partitions(plans: Vec[MemberPlan], partitions: Vec[i32]) -> Result[void, KafkaError] {
+    let mut subscribers = 0
+    for plan_index in 0..plans.len() {
+        let plan = plans.iter_get(plan_index)
+        if plan.subscribed { subscribers += 1 }
+    }
+    if subscribers == 0 { return Ok(void) }
+    // Prefer members already holding more partitions for the extra slots.
+    plans.sort_by(plan_before)
+    let mut extra = partitions.len() % subscribers
+    let mut i = 0
+    while i < plans.len() {
+        let mut plan = plans.iter_get(i)
+        if plan.subscribed {
+            plan.quota = partitions.len() / subscribers + (if extra > 0 { 1 } else { 0 })
+            extra -= 1
+            let _saved = plans.set(i, plan)
+        }
+        i += 1
+    }
+    for partition_index in 0..partitions.len() {
+        let partition = partitions.iter_get(partition_index)
+        if let Some(index) = current_owner(plans, partition) {
+            let plan = plans.iter_get(index)
+            // An excess partition stays unassigned until the old owner has
+            // revoked it and rejoins without advertising it as owned.
+            if plan.subscribed && plan.assigned.items.len() < plan.quota {
+                try assign_partition(plan, partition)
+            }
+        }
+    }
+    for partition_index in 0..partitions.len() {
+        let partition = partitions.iter_get(partition_index)
+        if current_owner(plans, partition) == None {
+            for plan_index in 0..plans.len() {
+                let plan = plans.iter_get(plan_index)
+                if plan.subscribed && plan.assigned.items.len() < plan.quota {
+                    try assign_partition(plan, partition)
+                    break
+                }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn plan_before(first: MemberPlan, second: MemberPlan) -> bool {
+    if first.owns.len() != second.owns.len() { return first.owns.len() > second.owns.len() }
+    let a = ByteString.from_str(first.member)
+    let b = ByteString.from_str(second.member)
+    let mut i = 0
+    while i < a.len() && i < b.len() {
+        let left = a.at(i) orelse 0
+        let right = b.at(i) orelse 0
+        if left != right { return left < right }
+        i += 1
+    }
+    return a.len() < b.len()
+}
+
+fn current_owner(plans: Vec[MemberPlan], partition: i32) -> Option[i64] {
+    let mut index: Option[i64] = None
+    let mut generation: i32 = -2147483647
+    let mut i = 0
+    while i < plans.len() {
+        let plan = plans.iter_get(i)
+        if plan.generation > generation && contains_partition(plan.owns, partition) {
+            index = Some(i)
+            generation = plan.generation
+        }
+        i += 1
+    }
+    return index
+}
+
+fn assign_partition(plan: MemberPlan, partition: i32) -> Result[void, KafkaError] {
+    return plan.assigned.push(partition)
+}
+
+fn write_assignments(out: ByteBuffer, members: Vec[KafkaGroupMember], topics: Vec[String],
+                     metadata: KafkaMetadata) -> Result[void, KafkaError] {
+    let payloads = try OwnedVec[ByteBuffer].create(members.len())
+    defer destroy_assignment_payloads(payloads.items)
+    for index in 0..members.len() {
+        let payload = try buffer(0)
+        payloads.items.push(payload)
+        try integer(payload, 0, 2)
+        try integer(payload, 0, 4)
+    }
+    for index in 0..topics.len() {
+        try assign_topic(members, topics.iter_get(index), metadata, payloads.items)
+    }
+    try integer(out, members.len(), 4)
+    for index in 0..members.len() {
+        let payload = payloads.items.iter_get(index)
+        try integer(payload, -1, 4)
+        try string(out, members.iter_get(index).id, false)
+        try bytes_field(out, payload, false)
+    }
+    return Ok(void)
+}
+
+fn destroy_assignment_payloads(payloads: Vec[ByteBuffer]) -> void {
+    for index in 0..payloads.len() { payloads.iter_get(index).destroy() }
+    payloads.destroy()
+}
+
+fn assign_topic(members: Vec[KafkaGroupMember], topic: String, metadata: KafkaMetadata,
+                payloads: Vec[ByteBuffer]) -> Result[void, KafkaError] {
+    let partitions = try topic_partitions(metadata, topic)
+    defer partitions.destroy()
+    if partitions.is_empty() { return Err(broker_error(3)) }
+    let plans = try OwnedVec[MemberPlan].create(members.len())
+    defer destroy_plans(plans.items)
+    for index in 0..members.len() {
+        plans.items.push(try decode_subscription(members.iter_get(index), index, topic))
+    }
+    try assign_partitions(plans.items, partitions)
+    for index in 0..plans.items.len() {
+        let plan = plans.items.iter_get(index)
+        let assigned = plan.assigned.items
+        if !assigned.is_empty() {
+            let payload = payloads.iter_get(plan.index)
+            assigned.sort_by(|a, b| a < b)
+            try write_topic_assignment(payload, topic, assigned)
+            let count = try int_at(payload, 2, 4)
+            try patch32(payload, 2, count as i64 + 1)
+        }
+    }
+    return Ok(void)
+}
+
+fn destroy_plans(plans: Vec[MemberPlan]) -> void {
+    for plan_index in 0..plans.len() {
+        let plan = plans.iter_get(plan_index)
+        let owned = plan.owns
+        let assigned = plan.assigned
+        owned.destroy()
+        assigned.items.destroy()
+    }
+    plans.destroy()
+}
+
+fn write_topic_assignment(out: ByteBuffer, topic: String, partitions: Vec[i32]) -> Result[void, KafkaError] {
+    try string(out, topic, false)
+    try integer(out, partitions.len(), 4)
+    for index in 0..partitions.len() { try integer(out, partitions.iter_get(index) as i64, 4) }
+    return Ok(void)
+}
+
+fn read_assignments(r: Reader) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+    if try r.i16() != 0 { return Err(protocol("unsupported Kafka assignment version")) }
+    let count = try r.count(false, false)
+    let assignments = try OwnedVec[KafkaTopicAssignment].create(count)
+    read_assignments_into(r, assignments.items, count) catch |error| {
+        destroy_kafka_assignments(assignments.items)
+        return Err(error)
+    }
+    return Ok(assignments.items)
+}
+
+fn read_assignments_into(r: Reader, entries: Vec[KafkaTopicAssignment], count: i64) -> Result[void, KafkaError] {
+    for index in 0..count {
+        let name = try r.string(false)
+        let partitions = read_assigned_partitions(r, name, entries) catch |error| { free_text(name); return Err(error) }
+        entries.push(KafkaTopicAssignment { topic: name, partitions: partitions })
+    }
+    try skip_nullable_bytes(r)
+    return r.finish()
+}
+
+fn read_assigned_partitions(r: Reader, name: String, entries: Vec[KafkaTopicAssignment]) -> Result[Vec[i32], KafkaError] {
+    if name == "" { return Err(protocol("empty Kafka assigned topic")) }
+    for index in 0..entries.len() {
+        if entries.iter_get(index).topic == name { return Err(protocol("duplicate Kafka assigned topic")) }
+    }
+    let count = try r.count(false, false)
+    if count > r.remaining() / 4 { return Err(protocol("truncated Kafka assigned partitions")) }
+    let partitions = try OwnedVec[i32].create(count)
+    read_partition_ids(r, partitions.items, count) catch |error| { partitions.items.destroy(); return Err(error) }
+    return Ok(partitions.items)
+}
+
+fn read_partition_ids(r: Reader, partitions: Vec[i32], count: i64) -> Result[void, KafkaError] {
+    for index in 0..count {
+        let partition = try r.i32()
+        if partition < 0 || contains_partition(partitions, partition) {
+            return Err(protocol("invalid Kafka assigned partition"))
+        }
+        partitions.push(partition)
+    }
+    return Ok(void)
+}
+
+fn skip_nullable_bytes(r: Reader) -> Result[void, KafkaError] {
+    let size = try r.i32()
+    if size == -1 { return Ok(void) }
+    return r.skip(size as i64)
+}

@@ -1,0 +1,511 @@
+//! Configuration, broker errors, metadata, and owned record data.
+
+package x.kafka
+
+import std.bytes.{ByteBuffer}
+import std.crypto.{ct_eq, hmac_sha256_hex_bytes, sha256_hex_bytes}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes, hex_decode}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+import std.collections.{Vec}
+import std.net.{NetErr}
+import std.mem.{ArenaMgr}
+import std.tls.{TlsErr}
+
+pub enum KafkaCompression { None, Gzip, Snappy, Lz4, Zstd }
+
+pub enum KafkaErrorKind {
+    Network(NetErr),
+    Tls(TlsErr),
+    Protocol,
+    Broker,
+    Auth,
+    Timeout,
+    FrameTooLarge,
+    OutOfMemory,
+    Closed,
+    Busy,
+    RebalanceRequired,
+    CompressionUnavailable,
+    AmbiguousDelivery,
+}
+
+pub struct KafkaError {
+    pub kind: KafkaErrorKind,
+    pub code: i16,
+    pub message: String,
+}
+
+pub struct KafkaConfig {
+    pub client_id: String,
+    pub brokers: Vec[String],
+    pub sasl_user: String,
+    pub sasl_password: String,
+    pub idempotent: bool,
+    pub compression: KafkaCompression,
+    // Broker timeout for Produce and InitProducerId. Socket I/O inherits
+    // the current task's cancellation deadline.
+    pub request_timeout_ms: i64,
+}
+
+impl KafkaConfig {
+    pub fn create() -> KafkaConfig {
+        return KafkaConfig {
+            client_id: "keel", brokers: Vec[String].create(), sasl_user: "", sasl_password: "",
+            idempotent: false, compression: KafkaCompression.None, request_timeout_ms: 30000,
+        }
+    }
+
+    pub fn destroy(self) -> void { self.brokers.destroy() }
+}
+
+pub struct KafkaHeader {
+    pub key: String,
+    pub value: Option[ByteBuffer],
+}
+
+pub struct KafkaProduceRecord {
+    pub topic: String,
+    pub partition: i32,
+    pub key: Option[ByteBuffer],
+    pub value: Option[ByteBuffer],
+    pub headers: Vec[KafkaHeader],
+}
+
+pub struct KafkaRecord {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    pub key: Option[ByteBuffer],
+    pub value: Option[ByteBuffer],
+    pub headers: Vec[KafkaHeader],
+}
+
+// Decoded records own their byte buffers and header vector.
+impl KafkaRecord {
+    pub fn destroy(self) -> void {
+        free_text(self.topic)
+        destroy_bytes(self.key)
+        destroy_bytes(self.value)
+        destroy_headers(self.headers)
+    }
+}
+
+pub fn destroy_kafka_records(records: Vec[KafkaRecord]) -> void {
+    for record_index in 0..records.len() {
+        let record = records.iter_get(record_index)
+        record.destroy()
+    }
+    records.destroy()
+}
+
+fn destroy_headers(headers: Vec[KafkaHeader]) -> void {
+    for header_index in 0..headers.len() {
+        let header = headers.iter_get(header_index)
+        free_text(header.key)
+        destroy_bytes(header.value)
+    }
+    headers.destroy()
+}
+
+fn destroy_bytes(value: Option[ByteBuffer]) -> void {
+    if let Some(bytes) = value { bytes.destroy() }
+}
+
+pub struct KafkaFetchResult {
+    pub records: Vec[KafkaRecord],
+    pub next_offset: i64,
+}
+
+impl KafkaFetchResult {
+    pub fn destroy(self) -> void { destroy_kafka_records(self.records) }
+}
+
+pub struct KafkaProduceResult {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    pub error_code: i16,
+}
+
+// Releases a Produce result vector and its owned topic names.
+pub fn destroy_kafka_produce_results(results: Vec[KafkaProduceResult]) -> void {
+    for index in 0..results.len() { free_text(results.iter_get(index).topic) }
+    results.destroy()
+}
+
+pub struct KafkaApiVersion {
+    pub api_key: i16,
+    pub min_version: i16,
+    pub max_version: i16,
+}
+
+pub struct KafkaBroker {
+    pub id: i32,
+    pub host: String,
+    pub port: i64,
+}
+
+impl KafkaBroker {
+    // Releases a standalone broker returned by find_coordinator.
+    pub fn destroy(self) -> void { free_text(self.host) }
+
+    fn copy(self) -> Result[KafkaBroker, KafkaError] {
+        return Ok(KafkaBroker { id: self.id, host: try own_text(self.host), port: self.port })
+    }
+}
+
+pub struct KafkaPartition {
+    pub topic: String,
+    pub partition: i32,
+    pub leader: i32,
+    pub leader_epoch: i32,
+    pub error_code: i16,
+}
+
+pub struct KafkaMetadata {
+    pub brokers: Vec[KafkaBroker],
+    pub partitions: Vec[KafkaPartition],
+}
+
+impl KafkaMetadata {
+    pub fn destroy(self) -> void {
+        let brokers = self.brokers
+        let partitions = self.partitions
+        destroy_brokers(brokers)
+        destroy_partitions(partitions)
+    }
+}
+
+fn destroy_brokers(brokers: Vec[KafkaBroker]) -> void {
+    for index in 0..brokers.len() { brokers.iter_get(index).destroy() }
+    brokers.destroy()
+}
+
+fn destroy_partitions(partitions: Vec[KafkaPartition]) -> void {
+    for index in 0..partitions.len() { free_text(partitions.iter_get(index).topic) }
+    partitions.destroy()
+}
+
+pub struct KafkaProducerId {
+    pub id: i64,
+    pub epoch: i16,
+}
+
+pub struct KafkaOffset {
+    pub offset: i64,
+    pub timestamp: i64,
+    pub leader_epoch: i32,
+}
+
+fn kafka_error(kind: KafkaErrorKind, message: String) -> KafkaError {
+    return KafkaError { kind: kind, code: 0, message: message }
+}
+
+fn protocol(message: String) -> KafkaError { return kafka_error(KafkaErrorKind.Protocol, message) }
+fn memory() -> KafkaError { return kafka_error(KafkaErrorKind.OutOfMemory, "Kafka allocation failed") }
+fn limit() -> KafkaError { return kafka_error(KafkaErrorKind.FrameTooLarge, "Kafka frame exceeds its limit") }
+fn closed() -> KafkaError { return kafka_error(KafkaErrorKind.Closed, "Kafka connection is closed") }
+
+fn broker_error(code: i16) -> KafkaError {
+    let kind = if code == 22 || code == 25 || code == 27 {
+        KafkaErrorKind.RebalanceRequired
+    } else { KafkaErrorKind.Broker }
+    return KafkaError { kind: kind, code: code, message: "Kafka broker rejected the request" }
+}
+
+fn check_broker(code: i16) -> Result[void, KafkaError] {
+    if code != 0 { return Err(broker_error(code)) }
+    return Ok(void)
+}
+
+// Vec's first field is its runtime ABI word. The driver uses the fallible
+// collection ABI so that allocation failure never traps a broker exchange.
+pub extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
+pub extern "c" fn keel_typed_buf_reserve(handle: i64, needed_cap: i64) -> i64
+// The ArenaMgr ABI word is also read by Keel's modal lowering. A null
+// binding explicitly selects unscoped storage for an escaping result.
+fn unscoped_manager(slot: ByteBuffer) -> ArenaMgr {
+    let word = unsafe { data(slot) as *mut i64 }
+    let manager = unsafe { data(slot) as *mut ArenaMgr }
+    unsafe { *word = 0 }
+    return unsafe { *manager }
+}
+
+struct OwnedVec[T] {
+    items: Vec[T],
+    handle: i64,
+}
+
+impl[T] OwnedVec[T] {
+    fn create(capacity: i64) -> Result[OwnedVec[T], KafkaError] {
+        let slot = try buffer(8)
+        defer slot.destroy()
+        let align = alignof[T]()
+        let stride = ((sizeof[T]() + align - 1) / align) * align
+        let unscoped = unscoped_manager(slot)
+        let handle = with (mem: unscoped) { unsafe { keel_typed_buf_create(stride, align, capacity) } }
+        if handle == 0 { return Err(memory()) }
+        let word = unsafe { data(slot) as *mut i64 }
+        let value = unsafe { data(slot) as *mut Vec[T] }
+        unsafe { *word = handle }
+        return Ok(OwnedVec[T] { items: unsafe { *value }, handle: handle })
+    }
+
+    fn push(self, value: T) -> Result[void, KafkaError] {
+        let items = self.items
+        if items.len() == items.capacity() {
+            let size = if items.len() == 0 { 8 } else { items.len() + 1 }
+            if unsafe { keel_typed_buf_reserve(self.handle, size) } == 0 { return Err(memory()) }
+        }
+        items.push(value)
+        return Ok(void)
+    }
+}
+
+// Kafka SASL exchanges use the ordinary Kafka request header once the
+// version 1 handshake selects the mechanism.
+impl KafkaSession {
+    fn authenticate(self) -> Result[void, KafkaError] {
+        if self.user == "" && self.password == "" { return Ok(void) }
+        if self.mechanism != "PLAIN" && self.mechanism != "SCRAM-SHA-256" {
+            return Err(auth_error(0, "unsupported Kafka SASL mechanism"))
+        }
+        let body = try buffer(32)
+        defer body.destroy()
+        try string(body, self.mechanism, false)
+        let reply = try self.exchange(17, 1, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        let status = try r.i16()
+        let count = try r.count(false, false)
+        let mut supported = false
+        let mut i = 0
+        while i < count {
+            supported = (try r.matches_string(self.mechanism, false)) || supported
+            i += 1
+        }
+        try r.finish()
+        if status != 0 || !supported { return Err(auth_error(status, "Kafka SASL handshake rejected")) }
+        if self.mechanism == "SCRAM-SHA-256" { return self.scram() }
+        return self.plain()
+    }
+
+    fn sasl_token(self, token: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        let version = try self.version(36, 0, 1)
+        let body = try buffer(4 + token.len())
+        defer body.destroy()
+        try bytes_field(body, token, false)
+        let reply = try self.exchange(36, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        let status = try r.i16()
+        try r.skip_string(false, true)
+        if status != 0 { return Err(auth_error(status, "Kafka SASL authentication failed")) }
+        let size = (try r.i32()) as i64
+        let start = try r.take(size)
+        if version >= 1 { try r.skip(8) }
+        try r.finish()
+        return copy_bytes(reply, start, start + size)
+    }
+
+    fn plain(self) -> Result[void, KafkaError] {
+        let token = try buffer(2 + byte_len(self.user) + byte_len(self.password))
+        defer token.destroy()
+        try put(token, 0)
+        try append_text(token, self.user)
+        try put(token, 0)
+        try append_text(token, self.password)
+        let reply = try self.sasl_token(token)
+        defer reply.destroy()
+        if !reply.is_empty() { return Err(auth_error(0, "unexpected SASL PLAIN response")) }
+        return Ok(void)
+    }
+
+    fn scram(self) -> Result[void, KafkaError] {
+        let scratch = ArenaMgr.create(262144)
+        defer scratch.destroy()
+        let status = with (mem: scratch) { self.scram_exchange() }
+        try status
+        return Ok(void)
+    }
+
+    fn scram_exchange(self) -> Result[void, KafkaError] {
+        try check_scram_text(self.user)
+        try check_scram_text(self.password)
+        let random = try buffer(24)
+        defer random.destroy()
+        if unsafe { keel_crypto_random_bytes(data(random), 24) } != 0 {
+            return Err(auth_error(0, "Kafka SCRAM entropy unavailable"))
+        }
+        commit_bytes(random, 24)
+        let nonce = base64_encode_bytes(ByteString.from_bytes(random))
+        let name = try scram_name(self.user)
+        defer free_text(name)
+        let bare = "n=" ++ name ++ ",r=" ++ nonce
+        let token = try buffer(0)
+        defer token.destroy()
+        try append_text(token, "n,," ++ bare)
+        let first = try self.sasl_token(token)
+        defer first.destroy()
+        if first.len() > 8192 { return Err(limit()) }
+        let proof = try scram_proof(first, nonce, bare, self.password)
+        token.clear()
+        try append_text(token, proof.message)
+        let final = try self.sasl_token(token)
+        defer final.destroy()
+        let signature = try text_at(final, 0, final.len())
+        defer free_text(signature)
+        if !ct_eq(signature, "v=" ++ proof.signature) {
+            return Err(auth_error(0, "Kafka SCRAM server signature mismatch"))
+        }
+        return Ok(void)
+    }
+}
+
+extern "c" fn keel_crypto_random_bytes(out: *mut u8, count: usize) -> i32
+
+fn auth_error(code: i16, message: String) -> KafkaError {
+    return KafkaError { kind: KafkaErrorKind.Auth, code: code, message: message }
+}
+
+fn check_scram_text(text: String) -> Result[void, KafkaError] {
+    let bytes = ByteString.from_str(text)
+    if bytes.len() > 1024 { return Err(auth_error(0, "Kafka SCRAM credential is too long")) }
+    let mut i = 0
+    while i < bytes.len() {
+        let byte = bytes.at(i) orelse 0
+        if byte < 32 || byte > 126 { return Err(auth_error(0, "Kafka SCRAM requires printable ASCII credentials")) }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn scram_name(user: String) -> Result[String, KafkaError] {
+    let bytes = ByteString.from_str(user)
+    let out = try buffer(bytes.len())
+    defer out.destroy()
+    let mut i = 0
+    while i < bytes.len() {
+        let byte = bytes.at(i) orelse 0
+        match byte {
+            44 => { try append_text(out, "=2C") },
+            61 => { try append_text(out, "=3D") },
+            _ => { try put(out, byte) },
+        }
+        i += 1
+    }
+    return text_at(out, 0, out.len())
+}
+
+fn scram_digest(hex: String) -> Result[ByteString, KafkaError] {
+    let hash = hex_decode(hex) catch |_| { return Err(auth_error(0, "invalid SCRAM digest")) }
+    if hash.len() != 32 { return Err(auth_error(0, "invalid SCRAM digest length")) }
+    return Ok(hash)
+}
+
+fn scram_hmac(password: ByteString, input: ByteString, output: ByteBuffer) -> Result[void, KafkaError] {
+    let digest = try scram_digest(hmac_sha256_hex_bytes(password, input))
+    output.clear()
+    for index in 0..32 { try put(output, digest.at(index) orelse 0) }
+    return Ok(void)
+}
+
+fn scram_rounds(password: ByteString, digest: ByteBuffer, folded: ByteBuffer, rounds: i64) -> Result[void, KafkaError] {
+    for round in 0..rounds {
+        try scram_hmac(password, ByteString.from_bytes(digest), digest)
+        for index in 0..32 {
+            let byte = (folded.at(index) orelse 0) ^ (digest.at(index) orelse 0)
+            folded.set(index, byte) catch |_| { return Err(auth_error(0, "invalid SCRAM salted password")) }
+        }
+    }
+    return Ok(void)
+}
+
+fn scram_salted(password: ByteString, salt: ByteString, count: i64, out: ByteBuffer) -> Result[void, KafkaError] {
+    let initial = try buffer(salt.len() + 4)
+    defer initial.destroy()
+    for index in 0..salt.len() { try put(initial, salt.at(index) orelse 0) }
+    try integer(initial, 1, 4)
+    let digest = try buffer(32)
+    defer digest.destroy()
+    try scram_hmac(password, ByteString.from_bytes(initial), digest)
+    try append(out, digest)
+
+    let mut remaining = count - 1
+    while remaining > 0 {
+        // A scoped HMAC uses a 512-byte native builder and one hex string.
+        // Only the two owned digests cross this fixed-size scratch scope.
+        let rounds = if remaining > 64 { 64 } else { remaining }
+        let scratch = ArenaMgr.create(65536)
+        defer scratch.destroy()
+        let status = with (mem: scratch) { scram_rounds(password, digest, out, rounds) }
+        try status
+        remaining -= rounds
+    }
+    return Ok(void)
+}
+
+struct ScramProof {
+    message: String,
+    signature: String,
+}
+
+fn scram_proof(first: ByteBuffer, nonce: String, bare: String, password: String) -> Result[ScramProof, KafkaError] {
+    let input = try text_at(first, 0, first.len())
+    defer free_text(input)
+    let n = find_byte_offset(input, ",", 0) orelse { return Err(auth_error(0, "invalid SCRAM server nonce")) }
+    let s = find_byte_offset(input, ",", n + 1) orelse { return Err(auth_error(0, "invalid SCRAM challenge")) }
+    let end = find_byte_offset(input, ",", s + 1) orelse first.len()
+    if byte_slice(input, 0, 2) != "r=" || byte_slice(input, n + 1, n + 3) != "s=" ||
+       byte_slice(input, s + 1, s + 3) != "i=" || n <= byte_len(nonce) + 2 ||
+       byte_slice(input, 2, 2 + byte_len(nonce)) != nonce {
+        return Err(auth_error(0, "invalid Kafka SCRAM challenge"))
+    }
+    let combined = byte_slice(input, 2, n)
+    try check_scram_text(combined)
+    let salt = base64_decode(byte_slice(input, n + 3, s)) catch |_| {
+        return Err(auth_error(0, "invalid SCRAM salt"))
+    }
+    let count = decimal(byte_slice(input, s + 3, end), 100000) orelse 0
+    if count < 4096 || count > 100000 || salt.len() == 0 || salt.len() > 1024 {
+        return Err(auth_error(0, "invalid SCRAM salt or iteration count"))
+    }
+    let salted = try buffer(32)
+    defer salted.destroy()
+    try scram_salted(ByteString.from_str(password), salt, count, salted)
+    let secret = ByteString.from_bytes(salted)
+    let client = try scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Client Key")))
+    let stored = try scram_digest(sha256_hex_bytes(client))
+    let server = try scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Server Key")))
+    let final = "c=biws,r=" ++ combined
+    let transcript = ByteString.from_str(bare ++ "," ++ input ++ "," ++ final)
+    let client_sig = try scram_digest(hmac_sha256_hex_bytes(stored, transcript))
+    let server_sig = try scram_digest(hmac_sha256_hex_bytes(server, transcript))
+    let proof = try buffer(32)
+    defer proof.destroy()
+    let mut i = 0
+    while i < 32 {
+        try put(proof, (client.at(i) orelse 0) ^ (client_sig.at(i) orelse 0))
+        i += 1
+    }
+    return Ok(ScramProof {
+        message: final ++ ",p=" ++ base64_encode_bytes(ByteString.from_bytes(proof)),
+        signature: base64_encode_bytes(server_sig),
+    })
+}
+
+fn decimal(value: String, limit_value: i64) -> Option[i64] {
+    let digits = ByteString.from_str(value)
+    if digits.len() == 0 { return None }
+    let mut result = 0
+    let mut i = 0
+    while i < digits.len() {
+        let digit = (digits.at(i) orelse 0) as i64 - 48
+        if digit < 0 || digit > 9 || result > (limit_value - digit) / 10 { return None }
+        result = result * 10 + digit
+        i += 1
+    }
+    return Some(result)
+}

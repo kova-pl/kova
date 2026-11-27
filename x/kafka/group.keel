@@ -1,0 +1,623 @@
+//! Classic Kafka consumer groups with cooperative-sticky subscriptions.
+
+package x.kafka
+
+import types
+import wire
+import client
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+pub struct KafkaConsumerGroup {
+    client: KafkaClient,
+    id: u64,
+}
+
+struct GroupEntry {
+    id: u64,
+    state: OwnedSlot[GroupState],
+}
+
+struct KafkaGroupSession {
+    client: KafkaSession,
+    state: OwnedSlot[GroupState],
+}
+
+struct GroupState {
+    id: String,
+    coordinator: Option[KafkaBroker],
+    member: String,
+    generation: i32,
+    active: bool,
+}
+
+pub struct KafkaTopicAssignment {
+    pub topic: String,
+    pub partitions: Vec[i32],
+}
+
+// Releases the assignments and names returned by sync_topics.
+pub fn destroy_kafka_assignments(assignments: Vec[KafkaTopicAssignment]) -> void {
+    for index in 0..assignments.len() {
+        let assignment = assignments.iter_get(index)
+        free_text(assignment.topic)
+        assignment.partitions.destroy()
+    }
+    assignments.destroy()
+}
+
+pub struct KafkaGroupMember {
+    pub id: String,
+    pub subscription: ByteBuffer,
+}
+
+pub struct KafkaGroupJoin {
+    pub member_id: String,
+    pub leader_id: String,
+    pub generation: i32,
+    pub members: Vec[KafkaGroupMember],
+}
+
+impl KafkaGroupJoin {
+    pub fn destroy(self) -> void {
+        free_text(self.member_id)
+        free_text(self.leader_id)
+        destroy_members(self.members)
+    }
+}
+
+struct CoordinatorRequest {
+    client: KafkaSession,
+    group: String,
+}
+
+fn request_coordinator(request: CoordinatorRequest) -> Result[KafkaBroker, KafkaError] {
+    return request.client.find_coordinator_impl(request.group)
+}
+
+impl KafkaClient {
+    pub fn consumer_group(self, id: String) -> Result[KafkaConsumerGroup, KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        if id == "" { return Err(protocol("Kafka consumer group ID is empty")) }
+        let group_id = try session.guard(session.create_group(id))
+        return Ok(KafkaConsumerGroup { client: self, id: group_id })
+    }
+
+    pub fn find_coordinator(self, group: String) -> Result[KafkaBroker, KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        return session.guard(session.find_coordinator(group))
+    }
+}
+
+impl KafkaSession {
+    fn create_group(self, id: String) -> Result[u64, KafkaError] {
+        let mut state = self.state.get()
+        let group_id = state.next_group_id
+        if group_id == 18446744073709551615 { return Err(limit()) }
+        let groups = state.groups orelse {
+            let entries = try OwnedVec[GroupEntry].create(0)
+            state.groups = Some(entries)
+            self.state.set(state)
+            entries
+        }
+        let stable = try own_text(id)
+        let initial = GroupState { id: stable, coordinator: None, member: "", generation: -1, active: false }
+        let slot = OwnedSlot[GroupState].create(initial) catch |error| { free_text(stable); return Err(error) }
+        groups.push(GroupEntry { id: group_id, state: slot }) catch |error| { destroy_group_slot(slot); return Err(error) }
+        state.next_group_id = group_id + 1
+        self.state.set(state)
+        return Ok(group_id)
+    }
+
+    fn find_coordinator(self, group: String) -> Result[KafkaBroker, KafkaError] {
+        let request = CoordinatorRequest { client: self, group: group }
+        return discover[CoordinatorRequest, KafkaBroker](self, request, request_coordinator)
+    }
+
+    fn find_coordinator_impl(self, group: String) -> Result[KafkaBroker, KafkaError] {
+        let version = try self.version(10, 0, 3)
+        let compact = version >= 3
+        let body = try buffer(32)
+        defer body.destroy()
+        try string(body, group, compact)
+        if version >= 1 { try put(body, 0) }
+        try empty_tags(body, compact)
+        let reply = try self.exchange(10, version, compact, body)
+        defer reply.destroy()
+        let r = try response_body(reply, compact)
+        defer r.destroy()
+        if version >= 1 { try r.skip(4) }
+        let status = try r.i16()
+        if version >= 1 { try r.skip_string(compact, true) }
+        let id = try r.i32()
+        let length = try r.size(compact, 2)
+        let start = try r.take(length)
+        let port = (try r.i32()) as i64
+        try r.tags(compact)
+        try r.finish()
+        try check_broker(status)
+        if length == 0 || port < 1 || port > 65535 { return Err(protocol("invalid Kafka group coordinator")) }
+        return Ok(KafkaBroker { id: id, host: try text_at(reply, start, start + length), port: port })
+    }
+}
+
+impl KafkaConsumerGroup {
+    fn acquire(self) -> Result[KafkaGroupSession, KafkaError] {
+        let session = try self.client.acquire()
+        let group = session.group(self.id) orelse { self.client.release(); return Err(closed()) }
+        return Ok(KafkaGroupSession { client: session, state: group.entry.state })
+    }
+
+    // Client close also releases registered groups. Destroy can be retried
+    // when an exchange holding the client borrow finishes.
+    pub fn destroy(self) -> void {
+        let session = self.client.acquire() catch |_| { return }
+        defer self.client.release()
+        let group = session.group(self.id) orelse { return }
+        let _removed = group.entries.remove(group.index)
+        destroy_group_slot(group.entry.state)
+    }
+
+    pub fn find_coordinator(self) -> Result[KafkaBroker, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.copy_coordinator())
+    }
+
+    pub fn join_group(self, topic: String, owned: Vec[i32], timeout_ms: i64) -> Result[KafkaGroupJoin, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.join_single(topic, owned, timeout_ms))
+    }
+
+    // Subscriptions and existing ownership are borrowed through JoinGroup.
+    pub fn join_topics(self, topics: Vec[String], owned: Vec[KafkaTopicAssignment],
+                       timeout_ms: i64) -> Result[KafkaGroupJoin, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.join_impl(topics, owned, timeout_ms))
+    }
+
+    // Commit revoked partitions before rejoining with the retained assignment.
+    pub fn rebalance(self, topic: String, owned: Vec[i32], timeout_ms: i64) -> Result[Vec[i32], KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.rebalance_impl(topic, owned, timeout_ms))
+    }
+
+    pub fn sync_group(self, join: KafkaGroupJoin, topic: String) -> Result[Vec[i32], KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.sync_single(join, topic))
+    }
+
+    // Returns the complete intermediate assignment before cooperative rejoin.
+    pub fn sync_topics(self, join: KafkaGroupJoin) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.sync_impl(join))
+    }
+
+    pub fn heartbeat(self) -> Result[void, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.heartbeat_impl())
+    }
+
+    pub fn offset_fetch(self, topic: String, partition: i32) -> Result[KafkaOffset, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.offset_fetch_impl(topic, partition))
+    }
+
+    pub fn offset_commit(self, topic: String, partition: i32, offset: i64) -> Result[void, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.offset_commit_impl(topic, partition, offset))
+    }
+
+    pub fn leave_group(self) -> Result[void, KafkaError] {
+        let group = try self.acquire()
+        defer self.client.release()
+        return group.client.guard(group.leave_impl())
+    }
+}
+
+struct GroupLocation {
+    entries: Vec[GroupEntry],
+    index: i64,
+    entry: GroupEntry,
+}
+
+impl KafkaSession {
+    fn group(self, id: u64) -> Option[GroupLocation] {
+        let groups = self.state.get().groups orelse { return None }
+        let entries = groups.items
+        for index in 0..entries.len() {
+            let entry = entries.iter_get(index)
+            if entry.id == id { return Some(GroupLocation { entries: entries, index: index, entry: entry }) }
+        }
+        return None
+    }
+}
+
+impl KafkaGroupSession {
+    fn copy_coordinator(self) -> Result[KafkaBroker, KafkaError] {
+        return (try self.coordinator()).copy()
+    }
+
+    fn coordinator(self) -> Result[KafkaBroker, KafkaError] {
+        if let Some(cached) = self.state.get().coordinator { return Ok(cached) }
+        let found = try self.client.find_coordinator(self.state.get().id)
+        let mut state = self.state.get()
+        state.coordinator = Some(found)
+        self.state.set(state)
+        return Ok(found)
+    }
+
+    fn route(self) -> Result[void, KafkaError] {
+        return self.client.route(try self.coordinator())
+    }
+
+    fn status(self, code: i16) -> Result[void, KafkaError] {
+        if code == 22 || code == 25 || code == 27 || code == 14 || code == 15 || code == 16 {
+            let mut state = self.state.get()
+            state.active = false
+            if code == 25 {
+                free_text(state.member)
+                state.member = ""
+            }
+            if code == 15 || code == 16 {
+                if let Some(broker) = state.coordinator { broker.destroy() }
+                state.coordinator = None
+            }
+            self.state.set(state)
+        }
+        return check_broker(code)
+    }
+
+    fn require_active(self) -> Result[void, KafkaError] {
+        if !self.state.get().active { return Err(broker_error(27)) }
+        return Ok(void)
+    }
+
+    fn identity(self, body: ByteBuffer, instance: bool) -> Result[void, KafkaError] {
+        let state = self.state.get()
+        try string(body, state.id, false)
+        try integer(body, state.generation as i64, 4)
+        try string(body, state.member, false)
+        if instance { try null_string(body, false) }
+        return Ok(void)
+    }
+
+    fn join_single(self, topic: String, owned: Vec[i32], timeout_ms: i64) -> Result[KafkaGroupJoin, KafkaError] {
+        let topics = try OwnedVec[String].create(1)
+        defer topics.items.destroy()
+        topics.items.push(topic)
+        let held = try OwnedVec[KafkaTopicAssignment].create(1)
+        defer held.items.destroy()
+        if !owned.is_empty() { held.items.push(KafkaTopicAssignment { topic: topic, partitions: owned }) }
+        return self.join_impl(topics.items, held.items, timeout_ms)
+    }
+
+    fn join_impl(self, topics: Vec[String], owned: Vec[KafkaTopicAssignment],
+                 timeout_ms: i64) -> Result[KafkaGroupJoin, KafkaError] {
+        if timeout_ms <= 0 || timeout_ms > 2147483647 || topics.is_empty() {
+            return Err(protocol("invalid Kafka group subscription"))
+        }
+        let mut state = self.state.get()
+        state.active = false
+        self.state.set(state)
+        try self.route()
+        let version = try self.client.version(11, 0, 5)
+        let subscription = try buffer(0)
+        defer subscription.destroy()
+        try write_subscription(subscription, topics, owned, state.generation)
+        let first = self.join_once(subscription, timeout_ms, version)
+        let result = first catch |error| {
+            if error.code == 79 || error.code == 25 { return self.join_once(subscription, timeout_ms, version) }
+            return Err(error)
+        }
+        return Ok(result)
+    }
+
+    fn join_once(self, subscription: ByteBuffer, timeout_ms: i64, version: i16) -> Result[KafkaGroupJoin, KafkaError] {
+        let body = try buffer(0)
+        defer body.destroy()
+        try string(body, self.state.get().id, false)
+        try integer(body, timeout_ms, 4)
+        if version >= 1 { try integer(body, timeout_ms, 4) }
+        try string(body, self.state.get().member, false)
+        if version >= 5 { try null_string(body, false) }
+        try string(body, "consumer", false)
+        try integer(body, 1, 4)
+        try string(body, "cooperative-sticky", false)
+        try bytes_field(body, subscription, false)
+        let reply = try self.client.exchange(11, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 2 { try r.skip(4) }
+        let code = try r.i16()
+        let generation = try r.i32()
+        let selected = try r.matches_string("cooperative-sticky", false)
+        let leader = try r.string(false)
+        let mut transferred = false
+        defer { if !transferred { free_text(leader) } }
+        let member = try r.string(false)
+        defer { if !transferred { free_text(member) } }
+        let count = try r.count(false, false)
+        if code != 0 {
+            if code == 79 {
+                try self.set_member(member, -1)
+            }
+            try self.status(code)
+        }
+        if !selected || generation < 0 || member == "" || leader == "" {
+            return Err(protocol("invalid Kafka JoinGroup response"))
+        }
+        let members = try OwnedVec[KafkaGroupMember].create(count)
+        read_members(r, members, count, version) catch |error| {
+            destroy_members(members.items)
+            return Err(error)
+        }
+        self.set_member(member, generation) catch |error| {
+            destroy_members(members.items)
+            return Err(error)
+        }
+        transferred = true
+        return Ok(KafkaGroupJoin { member_id: member, leader_id: leader, generation: generation, members: members.items })
+    }
+
+    fn set_member(self, member: String, generation: i32) -> Result[void, KafkaError] {
+        let name = try own_text(member)
+        let mut state = self.state.get()
+        free_text(state.member)
+        state.member = name
+        state.generation = generation
+        self.state.set(state)
+        return Ok(void)
+    }
+
+    fn rebalance_impl(self, topic: String, owned: Vec[i32], timeout_ms: i64) -> Result[Vec[i32], KafkaError] {
+        let join = try self.join_single(topic, owned, timeout_ms)
+        defer join.destroy()
+        return self.sync_single(join, topic)
+    }
+
+    fn sync_single(self, join: KafkaGroupJoin, topic: String) -> Result[Vec[i32], KafkaError] {
+        let result = try self.sync_impl(join)
+        defer destroy_kafka_assignments(result)
+        for index in 0..result.len() {
+            if result.iter_get(index).topic == topic {
+                let item = result.remove(index) orelse { return Err(protocol("missing Kafka assignment")) }
+                free_text(item.topic)
+                return Ok(item.partitions)
+            }
+        }
+        return Ok((try OwnedVec[i32].create(0)).items)
+    }
+
+    fn sync_impl(self, join: KafkaGroupJoin) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+        let state = self.state.get()
+        if state.generation != join.generation || state.member != join.member_id { return Err(broker_error(22)) }
+        try self.route()
+        let version = try self.client.version(14, 0, 3)
+        let body = try buffer(0)
+        defer body.destroy()
+        try self.identity(body, version >= 3)
+        if join.leader_id == join.member_id {
+            try self.plan_group(body, join.members)
+        } else { try integer(body, 0, 4) }
+        try self.route()
+        let reply = try self.client.exchange(14, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 1 { try r.skip(4) }
+        try self.status(try r.i16())
+        let assignment = try r.sub((try r.i32()) as i64)
+        let result = try read_assignments(assignment)
+        r.finish() catch |error| { destroy_kafka_assignments(result); return Err(error) }
+        let mut synced = self.state.get()
+        synced.active = true
+        self.state.set(synced)
+        return Ok(result)
+    }
+
+    fn plan_group(self, out: ByteBuffer, members: Vec[KafkaGroupMember]) -> Result[void, KafkaError] {
+        let topics = try member_topics(members)
+        defer destroy_topic_names(topics)
+        let cached = self.client.state.get().metadata orelse { return Err(closed()) }
+        if !metadata_covers(cached, topics) { try self.client.refresh(Some(topics)) }
+        let metadata = self.client.state.get().metadata orelse { return Err(closed()) }
+        return write_assignments(out, members, topics, metadata)
+    }
+
+    fn heartbeat_impl(self) -> Result[void, KafkaError] {
+        try self.require_active()
+        try self.route()
+        let version = try self.client.version(12, 0, 3)
+        let body = try buffer(0)
+        defer body.destroy()
+        try self.identity(body, version >= 3)
+        let reply = try self.client.exchange(12, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 1 { try r.skip(4) }
+        let code = try r.i16()
+        try r.finish()
+        return self.status(code)
+    }
+
+    fn offset_fetch_impl(self, topic: String, partition: i32) -> Result[KafkaOffset, KafkaError] {
+        try self.route()
+        let version = try self.client.version(9, 1, 5)
+        let body = try buffer(0)
+        defer body.destroy()
+        try string(body, self.state.get().id, false)
+        try write_single_partition(body, topic, partition)
+        let reply = try self.client.exchange(9, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 3 { try r.skip(4) }
+        let topics = try r.count(false, false)
+        if topics == 0 && version >= 2 {
+            try self.status(try r.i16())
+            return Err(protocol("Kafka OffsetFetch omitted the requested partition"))
+        }
+        if topics != 1 || !(try r.matches_string(topic, false)) || try r.count(false, false) != 1 ||
+           try r.i32() != partition { return Err(protocol("unexpected Kafka OffsetFetch partition")) }
+        let offset = try r.i64()
+        let epoch = if version >= 5 { try r.i32() } else { -1 as i32 }
+        try r.skip_string(false, true)
+        let partition_code = try r.i16()
+        let code = if version >= 2 { try r.i16() } else { 0 as i16 }
+        try r.finish()
+        try self.status(code)
+        try self.status(partition_code)
+        return Ok(KafkaOffset { offset: offset, timestamp: -1, leader_epoch: epoch })
+    }
+
+    fn offset_commit_impl(self, topic: String, partition: i32, offset: i64) -> Result[void, KafkaError] {
+        try self.require_active()
+        if offset < 0 { return Err(protocol("invalid Kafka committed offset")) }
+        try self.route()
+        let version = try self.client.version(8, 1, 7)
+        let body = try buffer(0)
+        defer body.destroy()
+        try self.identity(body, version >= 7)
+        if version >= 2 && version <= 4 { try integer(body, -1, 8) }
+        try write_single_partition(body, topic, partition)
+        try integer(body, offset, 8)
+        if version == 1 { try integer(body, -1, 8) }
+        if version >= 6 { try integer(body, -1, 4) }
+        try null_string(body, false)
+        let reply = try self.client.exchange(8, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 3 { try r.skip(4) }
+        try single_partition(r, topic, partition)
+        let code = try r.i16()
+        try r.finish()
+        return self.status(code)
+    }
+
+    fn leave_impl(self) -> Result[void, KafkaError] {
+        if self.state.get().member == "" { return Ok(void) }
+        try self.route()
+        let version = try self.client.version(13, 0, 2)
+        let body = try buffer(0)
+        defer body.destroy()
+        try string(body, self.state.get().id, false)
+        try string(body, self.state.get().member, false)
+        let reply = try self.client.exchange(13, version, false, body)
+        defer reply.destroy()
+        let r = try response_body(reply, false)
+        defer r.destroy()
+        if version >= 1 { try r.skip(4) }
+        let code = try r.i16()
+        try r.finish()
+        try self.status(code)
+        let mut state = self.state.get()
+        free_text(state.member)
+        state.member = ""
+        state.active = false
+        state.generation = -1
+        self.state.set(state)
+        return Ok(void)
+    }
+}
+
+fn destroy_group_slot(slot: OwnedSlot[GroupState]) -> void {
+    release_group_names(slot.get())
+    slot.destroy()
+}
+
+fn release_group_names(state: GroupState) -> void {
+    free_text(state.id)
+    free_text(state.member)
+    if let Some(broker) = state.coordinator { broker.destroy() }
+}
+
+fn write_single_partition(out: ByteBuffer, topic: String, partition: i32) -> Result[void, KafkaError] {
+    try integer(out, 1, 4)
+    try string(out, topic, false)
+    try integer(out, 1, 4)
+    return integer(out, partition as i64, 4)
+}
+
+fn destroy_members(members: Vec[KafkaGroupMember]) -> void {
+    for member_index in 0..members.len() {
+        let member = members.iter_get(member_index)
+        free_text(member.id)
+        member.subscription.destroy()
+    }
+    members.destroy()
+}
+
+fn read_members(r: Reader, members: OwnedVec[KafkaGroupMember], count: i64, version: i16) -> Result[void, KafkaError] {
+    let mut i = 0
+    while i < count {
+        let length = try r.size(false, 2)
+        let start = try r.take(length)
+        if version >= 5 { try r.skip_string(false, true) }
+        let subscription = try r.copy((try r.i32()) as i64)
+        let member = text_at(r.data, start, start + length) catch |error| { subscription.destroy(); return Err(error) }
+        members.items.push(KafkaGroupMember { id: member, subscription: subscription })
+        i += 1
+    }
+    return r.finish()
+}
+
+fn write_subscription(out: ByteBuffer, topics: Vec[String], owned: Vec[KafkaTopicAssignment],
+                      generation: i32) -> Result[void, KafkaError] {
+    try integer(out, 2, 2)
+    try integer(out, topics.len(), 4)
+    for index in 0..topics.len() {
+        let topic = topics.iter_get(index)
+        if topic == "" { return Err(protocol("empty Kafka subscription topic")) }
+        try string(out, topic, false)
+    }
+    try integer(out, -1, 4)
+    try integer(out, owned.len(), 4)
+    for index in 0..owned.len() {
+        let item = owned.iter_get(index)
+        try write_topic_assignment(out, item.topic, item.partitions)
+    }
+    return integer(out, generation as i64, 4)
+}
+
+fn metadata_covers(metadata: KafkaMetadata, topics: Vec[String]) -> bool {
+    for topic_index in 0..topics.len() {
+        let topic = topics.iter_get(topic_index)
+        let mut found = false
+        for index in 0..metadata.partitions.len() {
+            let item = metadata.partitions.iter_get(index)
+            if item.topic == topic && item.partition >= 0 && item.error_code == 0 { found = true; break }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+fn topic_partitions(metadata: KafkaMetadata, topic: String) -> Result[Vec[i32], KafkaError] {
+    let partitions = try OwnedVec[i32].create(0)
+    for partition_index in 0..metadata.partitions.len() {
+        let partition = metadata.partitions.iter_get(partition_index)
+        if partition.topic == topic && partition.partition >= 0 && partition.error_code == 0 {
+            partitions.push(partition.partition) catch |error| {
+                partitions.items.destroy()
+                return Err(error)
+            }
+        }
+    }
+    partitions.items.sort_by(|a, b| a < b)
+    return Ok(partitions.items)
+}
