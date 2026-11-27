@@ -1,6 +1,7 @@
 #include "keel/build/manifest.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/resolver.hpp"
+#include "keel/build/wasm_chunks.hpp"
 
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
@@ -1210,6 +1211,112 @@ bool vendor_packages(const Lockfile& lock, const std::string& cache_root, const 
     } catch (const fs::filesystem_error& ex) {
         err = "vendor failed: " + std::string(ex.what());
         return false;
+    }
+}
+
+std::string WasmStaticManifest::sri(std::string_view hash) {
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        throw std::invalid_argument("invalid SHA-256 in WASM static manifest");
+    std::string result = "sha256-";
+    unsigned accumulator = 0, bits = 0;
+    for (const char digit : hash) {
+        accumulator = (accumulator << 4) | static_cast<unsigned>(digit <= '9' ? digit - '0' : digit - 'a' + 10);
+        bits += 4;
+        if (bits < 6) continue;
+        bits -= 6;
+        result += alphabet[(accumulator >> bits) & 63];
+    }
+    result += alphabet[(accumulator << (6 - bits)) & 63];
+    result += '=';
+    return result;
+}
+
+std::string WasmStaticManifest::json() const {
+    std::string result = "{\"schema\":" + quote_json(schema) + ",\"target\":" + quote_json(target) +
+        ",\"abi_fingerprint\":" + quote_json(abi_fingerprint) + ",\"base_url\":" + quote_json(base_url) +
+        ",\"packages\":{";
+    bool comma = false;
+    for (const auto& [name, package] : packages) {
+        if (comma) result += ',';
+        comma = true;
+        result += quote_json(name) + ":{\"logical_id\":" + quote_json(package.logical_id) +
+            ",\"semantic_fingerprint\":" + quote_json(package.semantic_fingerprint) +
+            ",\"key\":" + quote_json(package.key) + ",\"url\":" + quote_json(package.url) +
+            ",\"sha256\":" + quote_json(package.sha256) + ",\"integrity\":" + quote_json(package.integrity) +
+            ",\"preload\":[";
+        for (size_t i = 0; i < package.preload.size(); ++i) {
+            if (i) result += ',';
+            result += quote_json(package.preload[i]);
+        }
+        result += "]}";
+    }
+    return result + "}}\n";
+}
+
+WasmStaticManifest WasmStaticManifest::parse(std::string_view json) {
+    std::string error, version;
+    WasmStaticManifest manifest;
+    bool has_base_url = false, has_packages = false;
+    DataReader reader("keel-base-manifest.json", std::string(json), error, DataSyntax::Json);
+    const auto fingerprint = [](std::string_view value) {
+        return value.size() >= 16 && value.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    };
+    if (!reader.document([&] {
+        return reader.object([&](const std::string& field) {
+            if (field == "schema") return reader.string(version);
+            if (field == "target") return reader.string(manifest.target);
+            if (field == "abi_fingerprint") return reader.string(manifest.abi_fingerprint);
+            if (field == "base_url") return (has_base_url = reader.string(manifest.base_url));
+            if (field != "packages") return reader.fail("unknown field `" + field + "`");
+            has_packages = true;
+            return reader.object([&](const std::string& name) {
+                if (!is_wasm_base_package(name)) return reader.fail("invalid base package `" + name + "`");
+                auto& package = manifest.packages[name];
+                bool has_preload = false;
+                if (!reader.object([&](const std::string& key) {
+                    if (key == "logical_id") return reader.string(package.logical_id);
+                    if (key == "semantic_fingerprint") return reader.string(package.semantic_fingerprint);
+                    if (key == "key") return reader.string(package.key);
+                    if (key == "url") return reader.string(package.url);
+                    if (key == "sha256") return reader.string(package.sha256);
+                    if (key == "integrity") return reader.string(package.integrity);
+                    if (key == "preload") return (has_preload = read_string_list(reader, package.preload));
+                    return reader.fail("unknown package field `" + key + "`");
+                })) return false;
+                return (has_preload && fingerprint(package.semantic_fingerprint) &&
+                    package.logical_id == "keel:" + name + "@" + package.semantic_fingerprint.substr(0, 16) &&
+                    package.key.size() == 64 && fingerprint(package.key) &&
+                    (valid_relative_path(package.url) || http_url(package.url, false)) &&
+                    package.sha256.size() == 64 && fingerprint(package.sha256) &&
+                    package.integrity == sri(package.sha256)) || reader.fail("invalid base package `" + name + "`");
+            });
+        });
+    })) throw std::invalid_argument(error);
+    if (version != schema || manifest.target.empty() || !fingerprint(manifest.abi_fingerprint) ||
+        !has_base_url || !has_packages)
+        throw std::invalid_argument("invalid WASM static manifest header");
+    return manifest;
+}
+
+void WasmChunkPlan::apply_static_manifest(const WasmStaticManifest& manifest, std::string_view target,
+                                         std::string_view base_url_override) {
+    if (manifest.target != target)
+        throw std::invalid_argument("WASM static manifest target mismatch");
+    if (manifest.abi_fingerprint != target_abi_fingerprint)
+        throw std::invalid_argument("WASM static manifest ABI fingerprint mismatch");
+    const auto base = base_url_override.empty() ? std::string_view(manifest.base_url) : base_url_override;
+    for (auto& [name, chunk] : chunks) {
+        const auto found = manifest.packages.find(name);
+        if (!chunk.is_base() || found == manifest.packages.end()) continue;
+        const auto& package = found->second;
+        if (chunk.key != package.key || chunk.logical_id != package.logical_id ||
+            chunk.package.semantic_fingerprint != package.semantic_fingerprint || chunk.preload != package.preload)
+            continue;
+        chunk.external = true;
+        chunk.integrity = package.integrity;
+        chunk.url = base.empty() || package.url.find("://") != std::string::npos ? package.url :
+            std::string(base) + (base.ends_with('/') ? "" : "/") + package.url;
     }
 }
 
