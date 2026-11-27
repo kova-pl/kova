@@ -2309,7 +2309,8 @@ struct BoundProbeSymbol {
 };
 
 BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePool& types,
-                                   std::string target, const std::string& key) {
+                                   std::string target, const std::string& key,
+                                   const sema::Json::Array& declarations) {
     BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
     const auto field = [&](std::string name, sema::SemTypeId type, unsigned argument,
                            std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
@@ -2322,18 +2323,32 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
     for (unsigned argument = 0; argument < fn.params.size(); ++argument) {
         const auto& parameter = fn.params[argument];
         if (parameter.type == sema::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
-        field(parameter.name, parameter.type, argument, std::nullopt);
+        auto name = std::string_view(parameter.name);
+        if (const auto suffix = name.rfind('.'); suffix != name.npos &&
+            build::parse_cli_uint(name.substr(suffix + 1))) name = name.substr(0, suffix);
+        field(std::string(name), parameter.type, argument, std::nullopt);
         const auto* structure = std::get_if<sema::StructTypeSem>(&types.get(parameter.type).kind);
         if (!structure || structure->transparent || structure->is_unique || structure->is_view) continue;
+        const auto type = std::string_view(structure->name);
+        const auto base = type.substr(0, type.find('$'));
+        std::vector<std::string> owners;
+        for (const auto& declaration : declarations) {
+            if (declaration.at("kind").text() != "struct") continue;
+            const auto name = declaration.at("name").text();
+            const auto qualified = declaration.at("qualified_name").text();
+            if (name != base && qualified != base && name != structure->generic_name) continue;
+            const auto dot = qualified.rfind('.');
+            const auto package = dot == std::string::npos ? std::string_view{} : std::string_view(qualified).substr(0, dot);
+            if (structure->package_fingerprint.empty() || build::package_fingerprint(package) == structure->package_fingerprint)
+                owners.push_back(qualified);
+        }
+        // KIR retains a package fingerprint even when the source package name
+        // was omitted. An unbound aggregate has no trusted sensitivity mask.
+        if (owners.empty()) continue;
         for (unsigned index = 0; index < structure->fields.size(); ++index) {
             const auto& member = structure->fields[index];
-            std::vector<build::ProbeFieldOrigin> origins{{structure->name, index}};
-            if (!structure->defining_pkg.empty()) origins.push_back({structure->defining_pkg + "." + structure->name, index});
-            if (!structure->generic_name.empty()) {
-                origins.push_back({structure->generic_name, index});
-                if (!structure->defining_pkg.empty())
-                    origins.push_back({structure->defining_pkg + "." + structure->generic_name, index});
-            }
+            std::vector<build::ProbeFieldOrigin> origins;
+            for (const auto& owner : owners) origins.push_back({owner, index});
             field(member.name, member.type, argument, index, std::move(origins));
         }
     }
@@ -5131,7 +5146,7 @@ extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const 
                     fs::weakly_canonical(fs::path(input).parent_path() / loc->second.file) != file) continue;
                 const bool same_name = fn.name == name || fn.name == spec->target();
                 if (!same_name && loc->second.first.line != line) continue;
-                bound.push_back(bind_probe_symbol(fn, types, spec->target(), key));
+                bound.push_back(bind_probe_symbol(fn, types, spec->target(), key, declarations));
                 symbols.push_back(bound.back().metadata);
             }
         }
