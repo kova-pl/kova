@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "keel/runtime/rt_sync.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -213,29 +214,6 @@ int64_t keel_atomic_i64_load(const keel_atomic_i64_t* a, keel_mem_order_t order)
 void keel_atomic_i64_store(keel_atomic_i64_t* a, int64_t val, keel_mem_order_t order);
 int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* a, int64_t delta, keel_mem_order_t order);
 bool keel_atomic_i64_cas(keel_atomic_i64_t* a, int64_t* expected, int64_t desired, keel_mem_order_t order);
-
-// Coroutine-aware Mutex & RwLock with lock-poisoning support
-typedef struct {
-    int32_t locked;
-    bool poisoned;
-} keel_mutex_t;
-
-void keel_mutex_init(keel_mutex_t* m);
-bool keel_mutex_lock(keel_mutex_t* m);
-void keel_mutex_unlock(keel_mutex_t* m);
-void keel_mutex_mark_poisoned(keel_mutex_t* m);
-
-typedef struct {
-    int32_t state;  // >0 readers, -1 writer, 0 unlocked
-    bool poisoned;
-} keel_rwlock_t;
-
-void keel_rwlock_init(keel_rwlock_t* rw);
-bool keel_rwlock_read_lock(keel_rwlock_t* rw);
-void keel_rwlock_read_unlock(keel_rwlock_t* rw);
-bool keel_rwlock_write_lock(keel_rwlock_t* rw);
-void keel_rwlock_write_unlock(keel_rwlock_t* rw);
-void keel_rwlock_mark_poisoned(keel_rwlock_t* rw);
 
 #ifdef __cplusplus
 }

@@ -12,6 +12,13 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <new>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static void check(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "%s\n", message);
@@ -2099,7 +2106,83 @@ static void test_mpmc_arm_rendezvous_retire() {
     keel_mpmc_chan_destroy(channel);
 }
 
+#if !defined(_WIN32)
+struct PoisonScene {
+    keel_mutex_t mutex;
+    keel_rwlock_t rwlock;
+    std::atomic<bool> observed_lock{false};
+};
+
+static keel_trap_decision_t inspect_locked_trap(void* arg, const keel_trap_info_t* info, bool locked) {
+    auto& scene = *static_cast<PoisonScene*>(arg);
+    check(locked && info->holding_shared_lock && info->kind == KEEL_TRAP_KIND_EXPLICIT_PANIC,
+          "ErrorManager did not observe the write locks and typed panic");
+    scene.observed_lock = true;
+    return KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
+static void unlock_in_defer(void* arg, keel_cleanup_reason_t reason) {
+    check(reason == KEEL_CLEANUP_TRAP, "write unlock defer did not run on trap");
+    keel_rwlock_write_unlock(static_cast<keel_rwlock_t*>(arg));
+}
+
+static int64_t trap_with_shared_locks(void* arg) {
+    auto& scene = *static_cast<PoisonScene*>(arg);
+    check(keel_mutex_lock(&scene.mutex) && keel_rwlock_write_lock(&scene.rwlock),
+          "could not take both shared write locks");
+    keel_cleanup_node_t unlock;
+    keel_cleanup_push(&unlock, KEEL_CLEANUP_KIND_DEFER, unlock_in_defer, &scene.rwlock);
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "panic while writing shared state");
+    return 0;
+}
+
+static void shared_lock_panic_task(void* arg) {
+    keel_rt_isolate_call(trap_with_shared_locks, arg, inspect_locked_trap, arg, nullptr, nullptr);
+    _exit(0);
+}
+
+static void test_shared_lock_auto_poisoning() {
+    void* memory = mmap(nullptr, sizeof(PoisonScene), PROT_READ | PROT_WRITE,
+                        MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    check(memory != MAP_FAILED, "could not share locks with trap subprocess");
+    auto* scene = new (memory) PoisonScene{};
+    keel_mutex_init(&scene->mutex);
+    keel_rwlock_init(&scene->rwlock);
+
+    pid_t child = fork();
+    check(child >= 0, "could not fork shared lock trap subprocess");
+    if (child == 0) {
+        auto* scheduler = keel_local_sched_create(1);
+        check(scheduler && keel_local_sched_spawn(scheduler, shared_lock_panic_task, scene) == KEEL_SPAWN_OK,
+              "could not spawn shared lock trap task");
+        (void)keel_local_sched_wait_idle(scheduler, after(5 * second));
+        _exit(0);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+          "shared-lock trap did not override the isolation decision");
+    check(scene->observed_lock && scene->mutex.poisoned && scene->rwlock.poisoned &&
+          scene->mutex.locked == 0 && scene->rwlock.state == 0,
+          "trap did not poison and release both shared write locks");
+
+    keel_trap_info_t info{};
+    auto acquire_mutex = +[](void* arg) -> int64_t { return keel_mutex_lock(&static_cast<PoisonScene*>(arg)->mutex); };
+    auto read_lock = +[](void* arg) -> int64_t { return keel_rwlock_read_lock(&static_cast<PoisonScene*>(arg)->rwlock); };
+    auto write_lock = +[](void* arg) -> int64_t { return keel_rwlock_write_lock(&static_cast<PoisonScene*>(arg)->rwlock); };
+    for (auto reenter : {acquire_mutex, read_lock, write_lock}) {
+        check(!keel_rt_isolate_call(reenter, scene, nullptr, nullptr, nullptr, &info) &&
+              info.kind == KEEL_TRAP_KIND_POISONED_LOCK && !info.holding_shared_lock,
+              "reacquiring an automatically poisoned lock did not raise PoisonedLock");
+    }
+    scene->~PoisonScene();
+    check(munmap(memory, sizeof(PoisonScene)) == 0, "could not release shared lock test storage");
+}
+#endif
+
 int main() {
+#if !defined(_WIN32)
+    test_shared_lock_auto_poisoning();
+#endif
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();

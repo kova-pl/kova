@@ -301,8 +301,10 @@ void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc);
  * pointer derivation with no registry lookup or lock. */
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec);
 /* Manual releases can detach a live entry below another scope kind. */
+bool keel_cleanup_try_remove(keel_cleanup_node_t* node);
 void keel_cleanup_remove(keel_cleanup_node_t* node);
 bool keel_trap_policy_active(void);
+bool keel_trap_unwinding(void);
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
 
 /* Scoped allocations shared by byte buffers and typed buffers. `arena` is

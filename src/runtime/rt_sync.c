@@ -2435,3 +2435,121 @@ void keel_supervisor_shutdown_and_drain(keel_supervisor_t* sup, keel_chunk_pool_
         sup->frozen_chunk_alerts++;
     }
 }
+
+static bool shared_lock_poisoned(const _Atomic bool* poisoned, const _Atomic bool* trap_on_poison) {
+    if (!atomic_load_explicit(poisoned, memory_order_acquire)) return false;
+    if (atomic_load_explicit(trap_on_poison, memory_order_relaxed)) {
+        keel_trap_with_kind(KEEL_TRAP_KIND_POISONED_LOCK, "acquisition of a poisoned shared lock");
+    }
+    return true;
+}
+
+static bool shared_exclusive_acquire(_Atomic int32_t* state, int32_t held,
+                                     const _Atomic bool* poisoned, const _Atomic bool* trap_on_poison) {
+    for (;;) {
+        if (shared_lock_poisoned(poisoned, trap_on_poison)) return false;
+        int32_t expected = 0;
+        if (atomic_compare_exchange_weak_explicit(state, &expected, held, memory_order_acquire,
+                                                  memory_order_relaxed)) {
+            if (!atomic_load_explicit(poisoned, memory_order_acquire)) return true;
+            atomic_store_explicit(state, 0, memory_order_release);
+            (void)shared_lock_poisoned(poisoned, trap_on_poison);
+            return false;
+        }
+        if (keel_carrier_is_coroutine()) keel_coro_yield();
+        else keel_wait_spin_yield();
+    }
+}
+
+static void shared_exclusive_release(_Atomic int32_t* state, _Atomic bool* poisoned,
+                                     _Atomic bool* trap_on_poison, keel_cleanup_reason_t reason) {
+    if (reason == KEEL_CLEANUP_TRAP) {
+        atomic_store_explicit(trap_on_poison, true, memory_order_relaxed);
+        atomic_store_explicit(poisoned, true, memory_order_release);
+    }
+    keel_rt_exit_shared_write_lock();
+    atomic_store_explicit(state, 0, memory_order_release);
+}
+
+static void mutex_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    keel_mutex_t* m = ctx;
+    shared_exclusive_release(&m->locked, &m->poisoned, &m->trap_on_poison, reason);
+}
+
+void keel_mutex_init(keel_mutex_t* m) {
+    atomic_init(&m->locked, 0);
+    atomic_init(&m->poisoned, false);
+    atomic_init(&m->trap_on_poison, false);
+    m->cleanup = (keel_cleanup_node_t){0};
+}
+
+bool keel_mutex_lock(keel_mutex_t* m) {
+    if (!shared_exclusive_acquire(&m->locked, 1, &m->poisoned, &m->trap_on_poison)) return false;
+    keel_rt_enter_shared_write_lock();
+    keel_cleanup_push(&m->cleanup, KEEL_CLEANUP_KIND_LOCK_POISON, mutex_cleanup, m);
+    return true;
+}
+
+void keel_mutex_unlock(keel_mutex_t* m) {
+    keel_cleanup_remove(&m->cleanup);
+    mutex_cleanup(m, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
+}
+
+void keel_mutex_mark_poisoned(keel_mutex_t* m) {
+    atomic_store_explicit(&m->poisoned, true, memory_order_release);
+    if (keel_cleanup_try_remove(&m->cleanup)) {
+        mutex_cleanup(m, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
+    }
+}
+
+static void rwlock_write_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    keel_rwlock_t* rw = ctx;
+    shared_exclusive_release(&rw->state, &rw->poisoned, &rw->trap_on_poison, reason);
+}
+
+void keel_rwlock_init(keel_rwlock_t* rw) {
+    atomic_init(&rw->state, 0);
+    atomic_init(&rw->poisoned, false);
+    atomic_init(&rw->trap_on_poison, false);
+    rw->cleanup = (keel_cleanup_node_t){0};
+}
+
+bool keel_rwlock_read_lock(keel_rwlock_t* rw) {
+    for (;;) {
+        if (shared_lock_poisoned(&rw->poisoned, &rw->trap_on_poison)) return false;
+        int32_t state = atomic_load_explicit(&rw->state, memory_order_relaxed);
+        if (state >= 0 && state < INT32_MAX &&
+            atomic_compare_exchange_weak_explicit(&rw->state, &state, state + 1,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            if (!atomic_load_explicit(&rw->poisoned, memory_order_acquire)) return true;
+            keel_rwlock_read_unlock(rw);
+            (void)shared_lock_poisoned(&rw->poisoned, &rw->trap_on_poison);
+            return false;
+        }
+        if (keel_carrier_is_coroutine()) keel_coro_yield();
+        else keel_wait_spin_yield();
+    }
+}
+
+void keel_rwlock_read_unlock(keel_rwlock_t* rw) {
+    atomic_fetch_sub_explicit(&rw->state, 1, memory_order_release);
+}
+
+bool keel_rwlock_write_lock(keel_rwlock_t* rw) {
+    if (!shared_exclusive_acquire(&rw->state, -1, &rw->poisoned, &rw->trap_on_poison)) return false;
+    keel_rt_enter_shared_write_lock();
+    keel_cleanup_push(&rw->cleanup, KEEL_CLEANUP_KIND_LOCK_POISON, rwlock_write_cleanup, rw);
+    return true;
+}
+
+void keel_rwlock_write_unlock(keel_rwlock_t* rw) {
+    keel_cleanup_remove(&rw->cleanup);
+    rwlock_write_cleanup(rw, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
+}
+
+void keel_rwlock_mark_poisoned(keel_rwlock_t* rw) {
+    atomic_store_explicit(&rw->poisoned, true, memory_order_release);
+    if (keel_cleanup_try_remove(&rw->cleanup)) {
+        rwlock_write_cleanup(rw, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
+    }
+}

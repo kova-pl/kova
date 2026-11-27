@@ -128,12 +128,17 @@ typedef struct keel_isolation_frame {
 #endif
 } keel_isolation_frame_t;
 
-void keel_cleanup_remove(keel_cleanup_node_t* node) {
+bool keel_cleanup_try_remove(keel_cleanup_node_t* node) {
     keel_cleanup_node_t** link = cleanup_slot();
     while (*link && *link != node) link = &(*link)->prev;
-    if (!*link) keel_rt_fatal_trap("cleanup node is outside the current chain");
+    if (!*link) return false;
     *link = node->prev;
     node->armed = 0;
+    return true;
+}
+
+void keel_cleanup_remove(keel_cleanup_node_t* node) {
+    if (!keel_cleanup_try_remove(node)) keel_rt_fatal_trap("cleanup node is outside the current chain");
 }
 
 static keel_scope_stacks_t* current_scopes(void) {
@@ -158,6 +163,7 @@ static void remember_trap_message(keel_isolation_state_t* state, const char* msg
 }
 
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
+bool keel_trap_unwinding(void) { return current_isolation_state()->unwinding_trap; }
 
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
                          keel_trap_decide_fn decide, void* ctx, int64_t* result_out,

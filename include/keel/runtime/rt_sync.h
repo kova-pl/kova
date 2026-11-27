@@ -3,10 +3,58 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "keel/runtime/rt_core.h"
+
+#if defined(__cplusplus)
+#include <atomic>
+#else
+#include <stdatomic.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Cooperative shared locks. The exclusive owner owns the cleanup node until
+ * release. A trap while held poisons and releases the lock before fatal exit. */
+typedef struct {
+#if defined(__cplusplus)
+    std::atomic<int32_t> locked;
+    std::atomic<bool> poisoned;
+    std::atomic<bool> trap_on_poison;
+#else
+    _Atomic int32_t locked;
+    _Atomic bool poisoned;
+    _Atomic bool trap_on_poison;
+#endif
+    keel_cleanup_node_t cleanup;
+} keel_mutex_t;
+
+void keel_mutex_init(keel_mutex_t* m);
+bool keel_mutex_lock(keel_mutex_t* m);
+void keel_mutex_unlock(keel_mutex_t* m);
+/* Explicit legacy poisoning still returns false on acquisition. */
+void keel_mutex_mark_poisoned(keel_mutex_t* m);
+
+typedef struct {
+#if defined(__cplusplus)
+    std::atomic<int32_t> state;
+    std::atomic<bool> poisoned;
+    std::atomic<bool> trap_on_poison;
+#else
+    _Atomic int32_t state;
+    _Atomic bool poisoned;
+    _Atomic bool trap_on_poison;
+#endif
+    keel_cleanup_node_t cleanup;
+} keel_rwlock_t;
+
+void keel_rwlock_init(keel_rwlock_t* rw);
+bool keel_rwlock_read_lock(keel_rwlock_t* rw);
+void keel_rwlock_read_unlock(keel_rwlock_t* rw);
+bool keel_rwlock_write_lock(keel_rwlock_t* rw);
+void keel_rwlock_write_unlock(keel_rwlock_t* rw);
+void keel_rwlock_mark_poisoned(keel_rwlock_t* rw);
 
 // Carrier-agnostic 2-word Waker + stack-intrusive WaitNode
 typedef void (*keel_wake_fn_t)(void* carrier_ctx);
