@@ -8,6 +8,113 @@ import std.rand.{Rng}
 import std.task.{monotonic_now_ns}
 import std.text.{contains, starts_with}
 
+extern "c" fn keel_std_test_domain_create(seed: u64) -> i64
+extern "c" fn keel_std_test_domain_destroy(handle: i64) -> void
+extern "c" fn keel_std_test_domain_rng_next(handle: i64) -> u64
+extern "c" fn keel_std_test_domain_audit(handle: i64) -> i32
+extern "c" fn keel_std_test_domain_audit_json(handle: i64) -> String
+extern "c" fn keel_std_test_domain_track_alloc(category: String) -> i32
+extern "c" fn keel_std_test_domain_stop_tracking() -> void
+extern "c" fn keel_std_test_domain_clock(handle: i64) -> i64
+extern "c" fn keel_std_test_domain_clock_create(start_ns: i64) -> i64
+extern "c" fn keel_std_test_domain_clock_destroy(handle: i64) -> void
+extern "c" fn keel_std_test_domain_clock_now(handle: i64) -> i64
+extern "c" fn keel_std_test_domain_clock_advance(handle: i64, delta_ns: i64) -> i64
+extern "c" fn keel_std_test_domain_clock_schedule(handle: i64, delay_ns: i64) -> u64
+extern "c" fn keel_std_test_domain_clock_schedule_callback(
+    handle: i64, delay_ns: i64, on_fire: extern "c" fn(*mut void) -> void,
+) -> u64
+extern "c" fn keel_std_test_domain_clock_cancel(handle: i64, timer: u64) -> i32
+
+// Destroy the domain once, after its clock and other borrowed resources.
+pub struct TestDomain {
+    handle: i64,
+}
+
+impl TestDomain {
+    pub fn create(seed: u64) -> TestDomain {
+        let handle = unsafe { keel_std_test_domain_create(seed) }
+        assert_msg(handle != 0, "could not create TestDomain")
+        return TestDomain { handle: handle }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_std_test_domain_destroy(self.handle) }
+    }
+
+    pub fn next_u64(self) -> u64 {
+        return unsafe { keel_std_test_domain_rng_next(self.handle) }
+    }
+
+    pub fn clock(self) -> ManualClock {
+        return ManualClock { handle: unsafe { keel_std_test_domain_clock(self.handle) }, owned: false }
+    }
+
+    // Audit after the domain is quiescent.
+    pub fn audit(self) -> bool {
+        return unsafe { keel_std_test_domain_audit(self.handle) } == 1
+    }
+
+    pub fn audit_json(self) -> String {
+        return unsafe { keel_std_test_domain_audit_json(self.handle) }
+    }
+
+    // Tracking is process-wide. Use a single test driver to manage the capture.
+    pub fn track_alloc(self, category: String) -> bool {
+        return unsafe { keel_std_test_domain_track_alloc(category) } == 1
+    }
+
+    pub fn stop_tracking(self) -> void {
+        unsafe { keel_std_test_domain_stop_tracking() }
+    }
+}
+
+// A single-driver clock. A clock borrowed from TestDomain lives with its domain.
+pub struct ManualClock {
+    handle: i64,
+    owned: bool,
+}
+
+impl ManualClock {
+    pub fn create(start_ns: i64) -> ManualClock {
+        let handle = unsafe { keel_std_test_domain_clock_create(start_ns) }
+        assert_msg(handle != 0, "could not create ManualClock")
+        return ManualClock { handle: handle, owned: true }
+    }
+
+    pub fn destroy(self) -> void {
+        if self.owned {
+            unsafe { keel_std_test_domain_clock_destroy(self.handle) }
+        }
+    }
+
+    pub fn now_ns(self) -> i64 {
+        return unsafe { keel_std_test_domain_clock_now(self.handle) }
+    }
+
+    // Advance by a nonnegative duration and return the number of timers fired.
+    pub fn advance(self, delta_ns: i64) -> i64 {
+        return unsafe { keel_std_test_domain_clock_advance(self.handle, delta_ns) }
+    }
+
+    pub fn schedule_timer(self, delay_ns: i64) -> Option[u64] {
+        let timer = unsafe { keel_std_test_domain_clock_schedule(self.handle, delay_ns) }
+        if timer == 0 { return None }
+        return Some(timer)
+    }
+
+    // The callback runs at the deadline and receives a null context pointer.
+    pub fn schedule(self, delay_ns: i64, on_fire: extern "c" fn(*mut void) -> void) -> Option[u64] {
+        let timer = unsafe { keel_std_test_domain_clock_schedule_callback(self.handle, delay_ns, on_fire) }
+        if timer == 0 { return None }
+        return Some(timer)
+    }
+
+    pub fn cancel(self, timer: u64) -> bool {
+        return unsafe { keel_std_test_domain_clock_cancel(self.handle, timer) } == 1
+    }
+}
+
 pub struct TestFailure {
     pub name: String,
     pub message: String,

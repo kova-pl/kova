@@ -9,6 +9,18 @@
 #include <string.h>
 #include <time.h>
 
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_debug.h"
+#include <inttypes.h>
+#include <stdarg.h>
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__GNUC__)
+#include <unwind.h>
+#endif
+#endif
+
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
 /* Keep public struct storage and alignment identical in C and C++. */
@@ -481,6 +493,237 @@ uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
     return x * 0x2545f4914f6cdd1dULL;
 }
 
+#if !defined(KEEL_WASM_MINIMAL)
+static const char* const alloc_track_categories[] = {
+    "chunk", "island", "iobuf", "cold_err", "heap", "pin",
+};
+
+#define ALLOC_TRACK_HAS_LIVE (UINT32_C(1) << 31)
+#define ALLOC_TRACK_INDEX_MASK (KEEL_ALLOC_TRACK_CAP - 1)
+
+typedef struct {
+    keel_alloc_track_entry_t entry;
+    const keel_test_domain_t* domain;
+} alloc_track_slot_t;
+
+static atomic_uint_least32_t alloc_track_mask;
+static atomic_flag alloc_track_gate = ATOMIC_FLAG_INIT;
+static alloc_track_slot_t alloc_track_slots[KEEL_ALLOC_TRACK_CAP];
+static size_t alloc_track_live;
+static uint64_t alloc_track_unattributed;
+static uint64_t alloc_track_start_ns;
+static uint32_t alloc_track_generation;
+
+static uint32_t alloc_track_flags(void) {
+    return atomic_load_explicit(&alloc_track_mask, memory_order_relaxed);
+}
+
+static void alloc_track_publish(uint32_t categories) {
+    atomic_store_explicit(&alloc_track_mask, categories | (alloc_track_live ? ALLOC_TRACK_HAS_LIVE : 0),
+                          memory_order_relaxed);
+}
+
+static const char* alloc_track_category_name(uint32_t category) {
+    for (size_t i = 0; i < sizeof(alloc_track_categories) / sizeof(alloc_track_categories[0]); ++i) {
+        if (category == (1u << i)) return alloc_track_categories[i];
+    }
+    return NULL;
+}
+
+bool keel_alloc_track_enable(const char* category) {
+    if (!category) return false;
+    uint32_t mask = 0;
+    if (strcmp(category, "all") == 0) {
+        mask = KEEL_ALLOC_TRACK_ALL;
+    } else {
+        for (size_t i = 0; i < sizeof(alloc_track_categories) / sizeof(alloc_track_categories[0]); ++i) {
+            if (strcmp(category, alloc_track_categories[i]) == 0) mask = 1u << i;
+        }
+    }
+    if (!mask) return false;
+    lock_gate(&alloc_track_gate);
+    if (!alloc_track_start_ns) alloc_track_start_ns = keel_monotonic_now_ns();
+    alloc_track_publish(mask);
+    unlock_gate(&alloc_track_gate);
+    return true;
+}
+
+void keel_alloc_track_disable(void) {
+    lock_gate(&alloc_track_gate);
+    alloc_track_publish(0);
+    unlock_gate(&alloc_track_gate);
+}
+
+void keel_alloc_track_reset(void) {
+    lock_gate(&alloc_track_gate);
+    memset(alloc_track_slots, 0, sizeof(alloc_track_slots));
+    alloc_track_live = 0;
+    alloc_track_unattributed = 0;
+    uint32_t mask = alloc_track_flags() & KEEL_ALLOC_TRACK_ALL;
+    alloc_track_start_ns = mask ? keel_monotonic_now_ns() : 0;
+    alloc_track_publish(mask);
+    unlock_gate(&alloc_track_gate);
+}
+
+static size_t alloc_track_home(uint64_t id) {
+    id ^= id >> 33;
+    id *= UINT64_C(0xff51afd7ed558ccd);
+    id ^= id >> 33;
+    return (size_t)id & ALLOC_TRACK_INDEX_MASK;
+}
+
+/* With a domain, find its current generation by address. The allocator owns
+ * the address until its record is removed, before it returns the memory. */
+static size_t alloc_track_find(uint64_t id, uint32_t generation, const keel_test_domain_t* domain) {
+    size_t index = alloc_track_home(id);
+    for (size_t probes = 0; probes < KEEL_ALLOC_TRACK_CAP; ++probes) {
+        const alloc_track_slot_t* slot = &alloc_track_slots[index];
+        if (!slot->entry.category ||
+            (slot->entry.resource_id == id &&
+             (domain ? slot->domain == domain : slot->entry.generation == generation))) return index;
+        index = (index + 1) & ALLOC_TRACK_INDEX_MASK;
+    }
+    return KEEL_ALLOC_TRACK_CAP;
+}
+
+static void alloc_track_remove(size_t hole) {
+    uint32_t mask = alloc_track_flags() & KEEL_ALLOC_TRACK_ALL;
+    /* Shift entries whose probe chain crosses the hole, including wraparound. */
+    size_t index = (hole + 1) & ALLOC_TRACK_INDEX_MASK;
+    for (size_t probes = 1; probes < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category;
+         ++probes, index = (index + 1) & ALLOC_TRACK_INDEX_MASK) {
+        size_t home = alloc_track_home(alloc_track_slots[index].entry.resource_id);
+        if (((hole - home) & ALLOC_TRACK_INDEX_MASK) < ((index - home) & ALLOC_TRACK_INDEX_MASK)) {
+            alloc_track_slots[hole] = alloc_track_slots[index];
+            hole = index;
+        }
+    }
+    alloc_track_slots[hole] = (alloc_track_slot_t){0};
+    if (--alloc_track_live == 0) alloc_track_publish(mask);
+}
+
+#if defined(__GNUC__) && !defined(_WIN32)
+typedef struct {
+    uintptr_t* pcs;
+    unsigned skip;
+    unsigned count;
+} alloc_track_unwind_t;
+
+static _Unwind_Reason_Code alloc_track_unwind(struct _Unwind_Context* frame, void* arg) {
+    alloc_track_unwind_t* trace = arg;
+    if (trace->skip) {
+        --trace->skip;
+        return _URC_NO_REASON;
+    }
+    uintptr_t pc = _Unwind_GetIP(frame);
+    if (!pc) return _URC_END_OF_STACK;
+    trace->pcs[trace->count++] = pc;
+    return trace->count == KEEL_ALLOC_TRACK_MAX_PCS ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
+
+static void alloc_track_insert(size_t index, uint64_t id, uint32_t generation, uint32_t category,
+                               size_t bytes, uint64_t owner, const keel_test_domain_t* domain) {
+    if (index == KEEL_ALLOC_TRACK_CAP) {
+        ++alloc_track_unattributed;
+        return;
+    }
+    alloc_track_slot_t* slot = &alloc_track_slots[index];
+    if (slot->entry.category) return;  /* Preserve the creation site and current owner. */
+    *slot = (alloc_track_slot_t){{id, generation, category, bytes, owner, owner, {0}}, domain};
+#if defined(_WIN32)
+    void* pcs[KEEL_ALLOC_TRACK_MAX_PCS];
+    unsigned count = CaptureStackBackTrace(1, KEEL_ALLOC_TRACK_MAX_PCS, pcs, NULL);
+    for (unsigned i = 0; i < count; ++i) slot->entry.create_site_pcs[i] = (uintptr_t)pcs[i];
+#elif defined(__GNUC__)
+    /* The first unwind frame is in the tracker. Walk the current stack only. */
+    alloc_track_unwind_t trace = {slot->entry.create_site_pcs, 1, 0};
+    _Unwind_Backtrace(alloc_track_unwind, &trace);
+#endif
+    if (++alloc_track_live == 1) alloc_track_publish(alloc_track_flags() & KEEL_ALLOC_TRACK_ALL);
+}
+
+void keel_alloc_track_record(uint64_t resource_id, uint32_t generation, uint32_t category,
+                             size_t bytes, uint64_t owner_task) {
+    if (!(alloc_track_flags() & category & KEEL_ALLOC_TRACK_ALL) ||
+        !alloc_track_category_name(category)) return;
+    lock_gate(&alloc_track_gate);
+    if (alloc_track_flags() & category) {
+        alloc_track_insert(alloc_track_find(resource_id, generation, NULL), resource_id, generation,
+                           category, bytes, owner_task, NULL);
+    }
+    unlock_gate(&alloc_track_gate);
+}
+
+void keel_alloc_track_release(uint64_t resource_id, uint32_t generation) {
+    if (!(alloc_track_flags() & ALLOC_TRACK_HAS_LIVE)) return;
+    lock_gate(&alloc_track_gate);
+    size_t index = alloc_track_find(resource_id, generation, NULL);
+    if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) alloc_track_remove(index);
+    unlock_gate(&alloc_track_gate);
+}
+
+void keel_alloc_track_transfer(uint64_t resource_id, uint32_t generation, uint64_t new_owner_task) {
+    if (!(alloc_track_flags() & ALLOC_TRACK_HAS_LIVE)) return;
+    lock_gate(&alloc_track_gate);
+    size_t index = alloc_track_find(resource_id, generation, NULL);
+    if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) {
+        alloc_track_slots[index].entry.owner_task = new_owner_task;
+    }
+    unlock_gate(&alloc_track_gate);
+}
+
+size_t keel_alloc_track_snapshot(keel_alloc_track_summary_t* out,
+                                keel_alloc_track_entry_t* entries, size_t cap) {
+    lock_gate(&alloc_track_gate);
+    keel_alloc_track_summary_t summary = {
+        alloc_track_flags() & KEEL_ALLOC_TRACK_ALL, alloc_track_live, 0, alloc_track_unattributed,
+    };
+    size_t copied = 0;
+    for (size_t i = 0; i < KEEL_ALLOC_TRACK_CAP; ++i) {
+        const keel_alloc_track_entry_t* entry = &alloc_track_slots[i].entry;
+        if (!entry->category) continue;
+        if (entry->owner_task != entry->create_owner_task) ++summary.transferred_count;
+        if (entries && copied < cap) entries[copied++] = *entry;
+    }
+    unlock_gate(&alloc_track_gate);
+    if (out) *out = summary;
+    return copied;
+}
+
+static void alloc_track_domain_record(const keel_test_domain_t* td, const void* ptr, size_t bytes) {
+    lock_gate(&alloc_track_gate);
+    if (alloc_track_flags() & KEEL_ALLOC_TRACK_HEAP) {
+        uint64_t id = (uintptr_t)ptr;
+        /* Generation zero is reserved for callers supplying their own IDs. */
+        if (++alloc_track_generation == 0) ++alloc_track_generation;
+        alloc_track_insert(alloc_track_find(id, 0, td), id, alloc_track_generation,
+                           KEEL_ALLOC_TRACK_HEAP, bytes, 0, td);
+    }
+    unlock_gate(&alloc_track_gate);
+}
+
+static void alloc_track_domain_update(const keel_test_domain_t* td, uint64_t old_id,
+                                      uint64_t new_id, size_t bytes, bool released) {
+    size_t index = alloc_track_find(old_id, 0, td);
+    if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) {
+        if (released) {
+            alloc_track_remove(index);
+        } else {
+            alloc_track_slots[index].entry.bytes = bytes;
+            if (old_id != new_id) {
+                alloc_track_slot_t moved = alloc_track_slots[index];
+                alloc_track_remove(index);
+                moved.entry.resource_id = new_id;
+                size_t destination = alloc_track_find(new_id, 0, td);
+                alloc_track_slots[destination] = moved;
+                if (++alloc_track_live == 1) alloc_track_publish(alloc_track_flags() & KEEL_ALLOC_TRACK_ALL);
+            }
+        }
+    }
+}
+#endif
+
 static void test_domain_adjust_allocations(keel_test_domain_t* td, int count_delta,
                                            size_t old_size, size_t new_size) {
     lock_gate(&test_alloc_gate);
@@ -494,7 +737,12 @@ static void* test_domain_alloc(void* ctx, keel_layout_t layout, keel_alloc_err_t
     keel_test_domain_t* td = ctx;
     keel_allocator_t inner = keel_system_allocator();
     void* ptr = inner.alloc(inner.ctx, layout, err);
-    if (ptr) test_domain_adjust_allocations(td, 1, 0, layout.size);
+    if (ptr) {
+        test_domain_adjust_allocations(td, 1, 0, layout.size);
+#if !defined(KEEL_WASM_MINIMAL)
+        if (alloc_track_flags() & KEEL_ALLOC_TRACK_HEAP) alloc_track_domain_record(td, ptr, layout.size);
+#endif
+    }
     return ptr;
 }
 
@@ -502,6 +750,13 @@ static bool test_domain_try_resize(void* ctx, void* ptr, size_t old_size, size_t
     keel_allocator_t inner = keel_system_allocator();
     if (!inner.try_resize(inner.ctx, ptr, old_size, align, new_size)) return false;
     test_domain_adjust_allocations(ctx, 0, old_size, new_size);
+#if !defined(KEEL_WASM_MINIMAL)
+    if (alloc_track_flags() & ALLOC_TRACK_HAS_LIVE) {
+        lock_gate(&alloc_track_gate);
+        alloc_track_domain_update(ctx, (uintptr_t)ptr, (uintptr_t)ptr, new_size, false);
+        unlock_gate(&alloc_track_gate);
+    }
+#endif
     return true;
 }
 
@@ -509,6 +764,13 @@ static void test_domain_free(void* ctx, void* ptr, size_t size, size_t align) {
     if (!ptr) return;
     keel_test_domain_t* td = ctx;
     keel_allocator_t inner = keel_system_allocator();
+#if !defined(KEEL_WASM_MINIMAL)
+    if (alloc_track_flags() & ALLOC_TRACK_HAS_LIVE) {
+        lock_gate(&alloc_track_gate);
+        alloc_track_domain_update(td, (uintptr_t)ptr, 0, 0, true);
+        unlock_gate(&alloc_track_gate);
+    }
+#endif
     inner.free(inner.ctx, ptr, size, align);
     test_domain_adjust_allocations(td, -1, size, 0);
 }
@@ -522,7 +784,20 @@ static void* test_domain_realloc(void* ctx, void* ptr, size_t old_size, size_t a
     }
     if (!ptr) return test_domain_alloc(ctx, (keel_layout_t){new_size, align}, err);
     keel_allocator_t inner = keel_system_allocator();
+#if !defined(KEEL_WASM_MINIMAL)
+    uint64_t old_id = (uintptr_t)ptr;
+    /* Keep another allocation from recording the old address before this
+     * entry has moved. The underlying system allocator has no track hooks. */
+    bool tracking = (alloc_track_flags() & ALLOC_TRACK_HAS_LIVE) != 0;
+    if (tracking) lock_gate(&alloc_track_gate);
+#endif
     void* replacement = inner.realloc(inner.ctx, ptr, old_size, align, new_size, err);
+#if !defined(KEEL_WASM_MINIMAL)
+    if (tracking) {
+        if (replacement) alloc_track_domain_update(ctx, old_id, (uintptr_t)replacement, new_size, false);
+        unlock_gate(&alloc_track_gate);
+    }
+#endif
     if (replacement) test_domain_adjust_allocations(ctx, 0, old_size, new_size);
     return replacement;
 }
@@ -536,28 +811,221 @@ void keel_test_domain_watch_scheduler(keel_test_domain_t* td, keel_ws_sched_t* s
     td->scheduler = scheduler;
 }
 
+typedef struct {
+    int64_t live_objects, open_handles, active_tasks, budget_bytes;
+    size_t scheduled_tasks, live_stacks, live_allocations, allocated_bytes, pending_timers;
+} test_domain_metrics_t;
+
+static test_domain_metrics_t test_domain_metrics(const keel_test_domain_t* td) {
+    test_domain_metrics_t m = {0};
+    if (!td) return m;
+    lock_gate(&test_alloc_gate);
+    m.live_allocations = td->live_allocations;
+    m.allocated_bytes = td->allocated_bytes;
+    unlock_gate(&test_alloc_gate);
+    m.live_objects = td->live_objects;
+    m.open_handles = td->open_handles;
+    m.active_tasks = td->active_tasks;
+    m.budget_bytes = keel_domain_budget_used(&td->domain);
+    m.pending_timers = td->clock.timer_count;
+    if (td->scheduler) {
+        m.scheduled_tasks = keel_ws_sched_stats(td->scheduler).active_tasks;
+        m.live_stacks = keel_ws_sched_stack_stats(td->scheduler).live_stacks;
+    }
+    return m;
+}
+
+static bool test_domain_is_clean(test_domain_metrics_t m) {
+    return !m.live_objects && !m.open_handles && !m.active_tasks && !m.live_allocations &&
+           !m.allocated_bytes && !m.budget_bytes && !m.scheduled_tasks && !m.live_stacks && !m.pending_timers;
+}
+
 bool keel_test_domain_audit(const keel_test_domain_t* td, char* err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
-    if (!td) return true;
-    lock_gate(&test_alloc_gate);
-    size_t allocations = td->live_allocations;
-    size_t bytes = td->allocated_bytes;
-    unlock_gate(&test_alloc_gate);
-    int64_t budget = keel_domain_budget_used(&td->domain);
-    size_t tasks = td->scheduler ? keel_ws_sched_stats(td->scheduler).active_tasks : 0;
-    size_t stacks = td->scheduler ? keel_ws_sched_stack_stats(td->scheduler).live_stacks : 0;
-    if (!td->live_objects && !td->open_handles && !td->active_tasks && !allocations &&
-        !bytes && !budget && !tasks && !stacks && !td->clock.timer_count) return true;
+    test_domain_metrics_t m = test_domain_metrics(td);
+    if (test_domain_is_clean(m)) return true;
     if (err_buf && err_cap) {
         snprintf(err_buf, err_cap,
                  "TestDomain resource leak: live_objects=%lld open_handles=%lld active_tasks=%lld "
                  "scheduled_tasks=%zu live_stacks=%zu live_allocations=%zu allocated_bytes=%zu "
                  "budget_bytes=%lld pending_timers=%zu",
-                 (long long)td->live_objects, (long long)td->open_handles, (long long)td->active_tasks,
-                 tasks, stacks, allocations, bytes, (long long)budget, td->clock.timer_count);
+                 (long long)m.live_objects, (long long)m.open_handles, (long long)m.active_tasks,
+                 m.scheduled_tasks, m.live_stacks, m.live_allocations, m.allocated_bytes,
+                 (long long)m.budget_bytes, m.pending_timers);
     }
     return false;
 }
+
+#if !defined(KEEL_WASM_MINIMAL)
+typedef struct {
+    char* out;
+    size_t cap;
+    size_t len;
+} rt_json_writer_t;
+
+static void rt_json_append(rt_json_writer_t* w, const char* fmt, ...) {
+    size_t remaining = w->out && w->len < w->cap ? w->cap - w->len : 0;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(remaining ? w->out + w->len : NULL, remaining, fmt, args);
+    va_end(args);
+    if (n > 0) w->len += (size_t)n;
+}
+
+static void rt_json_build_id(char out[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
+    keel_debug_image_record_t images[KEEL_CRASH_MAX_IMAGES];
+    size_t count = keel_debug_snapshot_images(images, KEEL_CRASH_MAX_IMAGES);
+    out[0] = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char* id = images[i].build_id;
+        if (!(images[i].flags & KEEL_DEBUG_IMAGE_MAIN)) continue;
+        size_t len = strspn(id, "0123456789abcdefABCDEF");
+        if (id[len] == 0) memcpy(out, id, len + 1);
+        break;
+    }
+}
+
+static void rt_json_envelope(rt_json_writer_t* w, const char* build_id, const char* status) {
+    rt_json_append(w, "{\"schema_version\":1,\"build_id\":");
+    if (*build_id) rt_json_append(w, "\"%s\"", build_id);
+    else rt_json_append(w, "null");
+    rt_json_append(w, ",\"status\":\"%s\",\"coverage\":{", status);
+}
+
+size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size_t cap) {
+    rt_json_writer_t w = {out, cap, 0};
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
+    rt_json_build_id(build_id);
+    test_domain_metrics_t m = test_domain_metrics(td);
+    lock_gate(&alloc_track_gate);
+    size_t attributed = 0;
+    bool missing_pcs = false;
+    for (size_t i = 0; td && alloc_track_live && i < KEEL_ALLOC_TRACK_CAP; ++i) {
+        const alloc_track_slot_t* slot = &alloc_track_slots[i];
+        if (slot->domain != td) continue;
+        ++attributed;
+        if (!slot->entry.create_site_pcs[0]) missing_pcs = true;
+    }
+    bool missing_sites = m.live_allocations > attributed;
+    bool partial = !*build_id || missing_sites || missing_pcs || alloc_track_unattributed;
+    rt_json_envelope(&w, build_id, !td ? "unavailable" : partial ? "partial" : "ok");
+    rt_json_append(&w, "\"window\":{\"start_mono_ns\":%" PRIu64 ",\"end_mono_ns\":%" PRIu64
+                       "},\"shard_epochs\":[],\"dropped\":%" PRIu64 ",\"missing\":[",
+                   alloc_track_start_ns, keel_monotonic_now_ns(), alloc_track_unattributed);
+    const char* missing[] = {!td ? "test_domain" : NULL, !*build_id ? "build_id" : NULL,
+                            missing_sites ? "heap_sites" : NULL, missing_pcs ? "create_site_pcs" : NULL,
+                            alloc_track_unattributed ? "saturated_tracker" : NULL};
+    const char* separator = "";
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+        if (!missing[i]) continue;
+        rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
+        separator = ",";
+    }
+    rt_json_append(&w, "]},\"data\":{\"clean\":%s,\"metrics\":{"
+                       "\"live_objects\":%" PRId64 ",\"open_handles\":%" PRId64 ",\"active_tasks\":%" PRId64
+                       ",\"scheduled_tasks\":%zu,\"live_stacks\":%zu,\"live_allocations\":%zu"
+                       ",\"allocated_bytes\":%zu,\"budget_bytes\":%" PRId64 ",\"pending_timers\":%zu"
+                       "},\"unattributed_count\":%" PRIu64 ",\"live_sites\":[",
+                   !td ? "null" : test_domain_is_clean(m) ? "true" : "false",
+                   m.live_objects, m.open_handles, m.active_tasks, m.scheduled_tasks, m.live_stacks,
+                   m.live_allocations, m.allocated_bytes, m.budget_bytes, m.pending_timers,
+                   alloc_track_unattributed);
+    separator = "";
+    for (size_t i = 0; td && attributed && i < KEEL_ALLOC_TRACK_CAP; ++i) {
+        const alloc_track_slot_t* slot = &alloc_track_slots[i];
+        if (slot->domain != td) continue;
+        const keel_alloc_track_entry_t* entry = &slot->entry;
+        rt_json_append(&w, "%s{\"resource_id\":%" PRIu64 ",\"generation\":%" PRIu32
+                           ",\"category\":\"%s\",\"bytes\":%zu,\"owner_task\":%" PRIu64
+                           ",\"create_owner_task\":%" PRIu64 ",\"transferred\":%s,\"create_site_pcs\":[",
+                       separator, entry->resource_id, entry->generation, alloc_track_category_name(entry->category),
+                       entry->bytes, entry->owner_task, entry->create_owner_task,
+                       entry->owner_task != entry->create_owner_task ? "true" : "false");
+        for (size_t j = 0; j < KEEL_ALLOC_TRACK_MAX_PCS && entry->create_site_pcs[j]; ++j) {
+            rt_json_append(&w, "%s\"0x%" PRIxPTR "\"", j ? "," : "", entry->create_site_pcs[j]);
+        }
+        rt_json_append(&w, "]}");
+        separator = ",";
+    }
+    unlock_gate(&alloc_track_gate);
+    rt_json_append(&w, "]}}");
+    return w.len;
+}
+
+int64_t keel_std_test_domain_create(uint64_t seed) {
+    keel_test_domain_t* td = malloc(sizeof(*td));
+    if (td) keel_test_domain_init(td, seed);
+    return (int64_t)(intptr_t)td;
+}
+
+void keel_std_test_domain_destroy(int64_t domain) {
+    keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
+    if (!td) return;
+    keel_domain_shutdown(&td->domain);
+    free(td);
+}
+
+uint64_t keel_std_test_domain_rng_next(int64_t domain) {
+    return keel_test_domain_rng_next((keel_test_domain_t*)(intptr_t)domain);
+}
+
+int32_t keel_std_test_domain_audit(int64_t domain) {
+    return keel_test_domain_audit((const keel_test_domain_t*)(intptr_t)domain, NULL, 0);
+}
+
+const char* keel_std_test_domain_audit_json(int64_t domain) {
+    const keel_test_domain_t* td = (const keel_test_domain_t*)(intptr_t)domain;
+    /* Allow for changes to the process-wide coverage counters between calls.
+     * The caller has already quiesced all operations on this domain. */
+    size_t len = keel_test_domain_audit_json(td, NULL, 0) + 256;
+    char* json = keel_rt_alloc_cstr(len);
+    return json && keel_test_domain_audit_json(td, json, len + 1) <= len ? json : "";
+}
+
+int32_t keel_std_test_domain_track_alloc(const char* category) {
+    return keel_alloc_track_enable(category);
+}
+
+void keel_std_test_domain_stop_tracking(void) {
+    keel_alloc_track_disable();
+}
+
+int64_t keel_std_test_domain_clock(int64_t domain) {
+    keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
+    return td ? (int64_t)(intptr_t)&td->clock : 0;
+}
+
+int64_t keel_std_test_domain_clock_create(int64_t start_ns) {
+    keel_manual_clock_t* clock = malloc(sizeof(*clock));
+    if (clock) keel_manual_clock_init(clock, start_ns);
+    return (int64_t)(intptr_t)clock;
+}
+
+void keel_std_test_domain_clock_destroy(int64_t clock) {
+    free((void*)(intptr_t)clock);
+}
+
+int64_t keel_std_test_domain_clock_now(int64_t clock) {
+    return keel_manual_clock_now((const keel_manual_clock_t*)(intptr_t)clock);
+}
+
+int64_t keel_std_test_domain_clock_advance(int64_t clock, int64_t delta_ns) {
+    return (int64_t)keel_manual_clock_advance((keel_manual_clock_t*)(intptr_t)clock, delta_ns);
+}
+
+uint64_t keel_std_test_domain_clock_schedule(int64_t clock, int64_t delay_ns) {
+    return keel_manual_clock_schedule_timer((keel_manual_clock_t*)(intptr_t)clock, delay_ns, NULL, NULL);
+}
+
+uint64_t keel_std_test_domain_clock_schedule_callback(int64_t clock, int64_t delay_ns,
+                                                      void (*on_fire)(void*)) {
+    return keel_manual_clock_schedule_timer((keel_manual_clock_t*)(intptr_t)clock, delay_ns, on_fire, NULL);
+}
+
+int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer) {
+    return keel_manual_clock_cancel((keel_manual_clock_t*)(intptr_t)clock, timer);
+}
+#endif
 
 int64_t keel_black_box_i64(int64_t v) {
     volatile int64_t sink = v;
@@ -871,3 +1339,446 @@ uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u) {
     }
     return hash;
 }
+
+#if !defined(KEEL_WASM_MINIMAL)
+static const char* const sim_decision_names[] = {
+    "STEP_TASK", "YIELD_JITTER", "INJECT_CANCEL", "INJECT_QUOTA_TRAP", "INJECT_LOCK_CONTEND",
+    "NET_DELIVER", "NET_DROP", "NET_PARTITION", "NODE_CRASH", "NODE_REBOOT", "CLOCK_ADVANCE", "PAYLOAD_BYTES",
+};
+
+static bool sim_decision_valid(const keel_sim_decision_t* d) {
+    return d->kind >= KEEL_SIM_STEP_TASK && d->kind <= KEEL_SIM_PAYLOAD_BYTES &&
+           (d->kind != KEEL_SIM_STEP_TASK || d->value > 0) &&
+           d->payload_len <= (d->kind == KEEL_SIM_PAYLOAD_BYTES ? KEEL_SIM_DECISION_PAYLOAD_CAP : 0);
+}
+
+static void sim_decision_hash(uint64_t* hash, const keel_sim_decision_t* d) {
+    sim_hash_u64(hash, d->kind);
+    sim_hash_u64(hash, d->subject);
+    sim_hash_u64(hash, d->value);
+    sim_hash_u64(hash, d->payload_len);
+    sim_hash_bytes(hash, d->payload, d->payload_len);
+}
+
+void keel_sim_decision_log_init(keel_sim_decision_log_t* log) {
+    if (!log) return;
+    memset(log, 0, sizeof(*log));
+    log->transcript_hash = SIM_HASH_OFFSET;
+}
+
+bool keel_sim_decision_log_push(keel_sim_decision_log_t* log, keel_sim_decision_t decision) {
+    if (!log || !sim_decision_valid(&decision)) return false;
+    if (log->count >= KEEL_SIM_DECISION_LOG_CAP) {
+        if (log->dropped_count < UINT32_MAX) ++log->dropped_count;
+        return false;
+    }
+    memset(decision.payload + decision.payload_len, 0, sizeof(decision.payload) - decision.payload_len);
+    log->decisions[log->count++] = decision;
+    sim_decision_hash(&log->transcript_hash, &decision);
+    return true;
+}
+
+uint64_t keel_sim_decision_log_hash(const keel_sim_decision_log_t* log) {
+    if (!log || log->count > KEEL_SIM_DECISION_LOG_CAP) return 0;
+    uint64_t hash = SIM_HASH_OFFSET;
+    for (size_t i = 0; i < log->count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        if (!sim_decision_valid(d)) return 0;
+        sim_decision_hash(&hash, d);
+    }
+    return hash;
+}
+
+size_t keel_sim_decision_log_format_json(const keel_sim_decision_log_t* log, char* out, size_t cap) {
+    rt_json_writer_t w = {out, cap, 0};
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
+    rt_json_build_id(build_id);
+    uint64_t hash = keel_sim_decision_log_hash(log);
+    bool valid = log && hash && hash == log->transcript_hash;
+    uint32_t count = hash ? log->count : 0;
+    uint32_t dropped = log ? log->dropped_count : 0;
+    rt_json_envelope(&w, build_id, !log ? "unavailable" : (!*build_id || !valid || dropped) ? "partial" : "ok");
+    rt_json_append(&w, "\"window\":{\"start_step\":0,\"end_step\":%" PRIu32
+                       "},\"shard_epochs\":[],\"dropped\":%" PRIu32 ",\"missing\":[", count, dropped);
+    const char* separator = "";
+    const char* missing[] = {!*build_id ? "build_id" : NULL, !valid ? "valid_transcript" : NULL,
+                            dropped ? "dropped_decisions" : NULL};
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+        if (!missing[i]) continue;
+        rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
+        separator = ",";
+    }
+    rt_json_append(&w, "]},\"data\":{\"transcript_hash\":\"%016" PRIx64
+                       "\",\"hash_verified\":%s,\"decisions\":[", log ? log->transcript_hash : 0,
+                   valid ? "true" : "false");
+    for (size_t i = 0; i < count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        rt_json_append(&w, "%s{\"kind\":\"%s\",\"subject\":%" PRIu64 ",\"value\":%" PRIu64,
+                       i ? "," : "", sim_decision_names[d->kind - KEEL_SIM_STEP_TASK], d->subject, d->value);
+        if (d->kind == KEEL_SIM_PAYLOAD_BYTES) {
+            rt_json_append(&w, ",\"payload_hex\":\"");
+            for (size_t j = 0; j < d->payload_len; ++j) rt_json_append(&w, "%02x", (unsigned)d->payload[j]);
+            rt_json_append(&w, "\"");
+        }
+        rt_json_append(&w, "}");
+    }
+    rt_json_append(&w, "]}}");
+    return w.len;
+}
+
+typedef struct {
+    keel_sim_replay_fn replay;
+    void* ctx;
+    uint64_t invariant_id, fail_site;
+    keel_sim_shrink_result_t* result;
+    keel_sim_decision_log_t candidate;
+} sim_shrink_t;
+
+static bool sim_shrink_reproduces(const sim_shrink_t* s, const keel_sim_decision_log_t* log) {
+    keel_sim_replay_outcome_t outcome = {0};
+    return s->replay(log, s->ctx, &outcome) && outcome.failed &&
+           outcome.invariant_id == s->invariant_id && outcome.fail_site == s->fail_site;
+}
+
+static bool sim_shrink_try(sim_shrink_t* s) {
+    s->candidate.transcript_hash = keel_sim_decision_log_hash(&s->candidate);
+    if (!s->candidate.transcript_hash) return false;
+    ++s->result->candidates_tested;
+    if (!sim_shrink_reproduces(s, &s->candidate)) return false;
+    s->result->log = s->candidate;
+    return true;
+}
+
+static bool sim_decision_removable(uint32_t kind) {
+    switch (kind) {
+    case KEEL_SIM_YIELD_JITTER:
+    case KEEL_SIM_INJECT_CANCEL:
+    case KEEL_SIM_INJECT_QUOTA_TRAP:
+    case KEEL_SIM_INJECT_LOCK_CONTEND:
+    case KEEL_SIM_NET_DROP:
+    case KEEL_SIM_NET_PARTITION:
+    case KEEL_SIM_NODE_CRASH:
+    case KEEL_SIM_NODE_REBOOT:
+    case KEEL_SIM_CLOCK_ADVANCE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void sim_shrink_faults(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    size_t granularity = 1;
+    for (;;) {
+        size_t eligible = 0;
+        for (size_t i = 0; i < log->count; ++i) eligible += sim_decision_removable(log->decisions[i].kind);
+        if (!eligible) return;
+        if (granularity > eligible) granularity = eligible;
+        size_t width = (eligible + granularity - 1) / granularity;
+        bool accepted = false;
+        for (size_t first = 0; first < eligible; first += width) {
+            size_t ordinal = 0;
+            s->candidate.count = 0;
+            for (size_t i = 0; i < log->count; ++i) {
+                const keel_sim_decision_t* d = &log->decisions[i];
+                if (sim_decision_removable(d->kind)) {
+                    size_t pos = ordinal++;
+                    if (pos >= first && pos - first < width) continue;
+                }
+                s->candidate.decisions[s->candidate.count++] = *d;
+            }
+            if (sim_shrink_try(s)) {
+                accepted = true;
+                break;
+            }
+        }
+        if (accepted) {
+            if (granularity > 1) --granularity;
+        } else {
+            if (granularity == eligible) return;  /* The single-decision pass finished. */
+            granularity *= 2;
+        }
+    }
+}
+
+static bool sim_shrink_join_steps(sim_shrink_t* s, size_t first, size_t end, uint64_t steps) {
+    s->candidate = s->result->log;
+    s->candidate.decisions[first].value = steps;
+    memmove(s->candidate.decisions + first + 1, s->candidate.decisions + end,
+            (s->candidate.count - end) * sizeof(s->candidate.decisions[0]));
+    s->candidate.count -= (uint32_t)(end - first - 1);
+    return sim_shrink_try(s);
+}
+
+static void sim_shrink_steps(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    for (size_t first = 0; first + 1 < log->count;) {
+        const keel_sim_decision_t* d = &log->decisions[first];
+        size_t end = first + 1;
+        uint64_t steps = d->value;
+        while (d->kind == KEEL_SIM_STEP_TASK && end < log->count) {
+            const keel_sim_decision_t* next = &log->decisions[end];
+            if (next->kind != d->kind || next->subject != d->subject || UINT64_MAX - steps < next->value) break;
+            steps += next->value;
+            ++end;
+        }
+        if (end > first + 1 && sim_shrink_join_steps(s, first, end, steps)) continue;
+        if (end > first + 2 &&
+            sim_shrink_join_steps(s, first, first + 2, d->value + log->decisions[first + 1].value)) continue;
+        ++first;
+    }
+}
+
+static void sim_shrink_payload(sim_shrink_t* s, size_t index) {
+    const keel_sim_decision_t* d = &s->result->log.decisions[index];
+    for (size_t width = d->payload_len; width; width = (width == 1 ? 0 : (width + 1) / 2)) {
+        for (size_t first = 0; first + width <= d->payload_len;) {
+            s->candidate = s->result->log;
+            keel_sim_decision_t* reduced = &s->candidate.decisions[index];
+            reduced->payload_len -= (uint32_t)width;
+            memmove(reduced->payload + first, reduced->payload + first + width,
+                    reduced->payload_len - first);
+            memset(reduced->payload + reduced->payload_len, 0, width);
+            if (!sim_shrink_try(s)) ++first;
+        }
+    }
+}
+
+static bool sim_shrink_magnitude(uint32_t kind) {
+    return kind == KEEL_SIM_STEP_TASK || kind == KEEL_SIM_YIELD_JITTER ||
+           kind == KEEL_SIM_INJECT_QUOTA_TRAP || kind == KEEL_SIM_INJECT_LOCK_CONTEND ||
+           kind == KEEL_SIM_CLOCK_ADVANCE;
+}
+
+static void sim_shrink_values(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    for (size_t i = 0; i < log->count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        if (d->kind == KEEL_SIM_PAYLOAD_BYTES) sim_shrink_payload(s, i);
+        if (!sim_shrink_magnitude(d->kind)) continue;
+        uint64_t low = d->kind == KEEL_SIM_STEP_TASK ? 1 : 0;
+        uint64_t high = d->value;
+        /* Probe the smallest value first, then narrow toward the known reproducer. */
+        uint64_t probe = low;
+        while (low < high) {
+            s->candidate = *log;
+            s->candidate.decisions[i].value = probe;
+            if (sim_shrink_try(s)) high = probe;
+            else low = probe + 1;
+            probe = low + (high - low) / 2;
+        }
+    }
+}
+
+bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_replay_fn replay,
+                               void* ctx, uint64_t target_invariant_id, uint64_t target_fail_site,
+                               keel_sim_shrink_result_t* out) {
+    if (!out) return false;
+    sim_shrink_t s = {.replay = replay, .ctx = ctx, .invariant_id = target_invariant_id,
+                      .fail_site = target_fail_site, .result = out};
+    /* Support a caller feeding the previous result back in as the input. */
+    if (initial) s.candidate = *initial;
+    *out = (keel_sim_shrink_result_t){0};
+    uint64_t hash = keel_sim_decision_log_hash(&s.candidate);
+    if (!initial || !replay || s.candidate.dropped_count || !hash || hash != s.candidate.transcript_hash) return false;
+    out->log = s.candidate;
+    out->original_steps = out->shrunk_steps = s.candidate.count;
+    out->transcript_hash = hash;
+    if (!sim_shrink_reproduces(&s, &out->log)) return false;
+    size_t before;
+    do {
+        before = out->log.count;
+        sim_shrink_faults(&s);
+        sim_shrink_steps(&s);
+        sim_shrink_values(&s);
+    } while (out->log.count < before);
+    out->shrunk_steps = out->log.count;
+    out->transcript_hash = out->log.transcript_hash;
+    out->replay_verified = sim_shrink_reproduces(&s, &out->log);
+    return out->replay_verified;
+}
+
+int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns) {
+    if (max_drift_ns < 0) return 0;
+    keel_sim_universe_t* sim = malloc(sizeof(*sim));
+    if (sim) keel_sim_universe_init(sim, seed, max_drift_ns);
+    return (int64_t)(intptr_t)sim;
+}
+
+void keel_std_sim_destroy(int64_t universe) {
+    free((void*)(intptr_t)universe);
+}
+
+int64_t keel_std_sim_spawn_node(int64_t universe) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!sim || sim->node_count == KEEL_SIM_MAX_NODES) return -1;
+    return keel_sim_spawn_node(sim, NULL).node_id;
+}
+
+static bool std_sim_has_node(const keel_sim_universe_t* sim, int64_t node) {
+    return sim && node >= 0 && (uint64_t)node < sim->node_count;
+}
+
+int64_t keel_std_sim_node_clock(int64_t universe, int64_t node) {
+    const keel_sim_universe_t* sim = (const keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, node) ? keel_sim_node_clock_ns(sim, (uint32_t)node) : -1;
+}
+
+uint64_t keel_std_sim_rng_next(int64_t universe) {
+    return keel_sim_rng_next((keel_sim_universe_t*)(intptr_t)universe);
+}
+
+int32_t keel_std_sim_net_send(int64_t universe, int64_t src, int64_t dst, int64_t latency_ns,
+                              int64_t jitter_ns, int64_t payload) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, src) && std_sim_has_node(sim, dst) && latency_ns >= 0 && jitter_ns >= 0 &&
+           keel_sim_net_send(sim, (uint32_t)src, (uint32_t)dst, latency_ns, jitter_ns, payload, NULL, NULL);
+}
+
+int32_t keel_std_sim_net_partition(int64_t universe, int64_t src, int64_t dst, int32_t blocked) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!std_sim_has_node(sim, src) || !std_sim_has_node(sim, dst)) return 0;
+    keel_sim_net_partition(sim, (uint32_t)src, (uint32_t)dst, blocked != 0);
+    return 1;
+}
+
+int32_t keel_std_sim_net_set_drop_rate(int64_t universe, int64_t src, int64_t dst, int64_t drop_ppm) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, src) && std_sim_has_node(sim, dst) && drop_ppm >= 0 && drop_ppm <= SIM_DROP_SCALE &&
+           keel_sim_net_set_drop_rate(sim, (uint32_t)src, (uint32_t)dst, (uint32_t)drop_ppm);
+}
+
+int32_t keel_std_sim_crash_node(int64_t universe, int64_t node) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!std_sim_has_node(sim, node) || sim->nodes[node].crashed) return 0;
+    keel_sim_crash_node(sim, (uint32_t)node);
+    return 1;
+}
+
+int32_t keel_std_sim_reboot_node(int64_t universe, int64_t node) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, node) && keel_sim_reboot_node(sim, (uint32_t)node);
+}
+
+int64_t keel_std_sim_run_until_idle(int64_t universe) {
+    return (int64_t)keel_sim_run_until_idle((keel_sim_universe_t*)(intptr_t)universe);
+}
+
+uint64_t keel_std_sim_trace_hash(int64_t universe) {
+    return keel_sim_trace_hash((const keel_sim_universe_t*)(intptr_t)universe);
+}
+
+int64_t keel_std_decision_log_create(void) {
+    keel_sim_decision_log_t* log = malloc(sizeof(*log));
+    if (log) keel_sim_decision_log_init(log);
+    return (int64_t)(intptr_t)log;
+}
+
+void keel_std_decision_log_destroy(int64_t log) {
+    free((void*)(intptr_t)log);
+}
+
+int32_t keel_std_decision_log_push(int64_t log, uint32_t kind, uint64_t subject, uint64_t value) {
+    return keel_sim_decision_log_push((keel_sim_decision_log_t*)(intptr_t)log,
+                                     (keel_sim_decision_t){.kind = kind, .subject = subject, .value = value});
+}
+
+int32_t keel_std_decision_log_push_payload(int64_t log, uint64_t subject, int64_t bytes) {
+    int64_t len = keel_bytes_len(bytes);
+    if (!bytes || len < 0 || len > KEEL_SIM_DECISION_PAYLOAD_CAP) return 0;
+    keel_sim_decision_t d = {.kind = KEEL_SIM_PAYLOAD_BYTES, .subject = subject, .payload_len = (uint32_t)len};
+    if (len) memcpy(d.payload, keel_bytes_data(bytes), (size_t)len);
+    return keel_sim_decision_log_push((keel_sim_decision_log_t*)(intptr_t)log, d);
+}
+
+static const keel_sim_decision_t* std_decision_at(int64_t handle, int64_t index) {
+    const keel_sim_decision_log_t* log = (const keel_sim_decision_log_t*)(intptr_t)handle;
+    return log && index >= 0 && index < log->count ? &log->decisions[index] : NULL;
+}
+
+int64_t keel_std_decision_log_count(int64_t log) {
+    return log ? ((const keel_sim_decision_log_t*)(intptr_t)log)->count : 0;
+}
+
+uint32_t keel_std_decision_log_kind(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->kind : 0;
+}
+
+uint64_t keel_std_decision_log_subject(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->subject : 0;
+}
+
+uint64_t keel_std_decision_log_value(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->value : 0;
+}
+
+int64_t keel_std_decision_log_payload_len(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->payload_len : 0;
+}
+
+int64_t keel_std_decision_log_payload_byte(int64_t log, int64_t index, int64_t offset) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d && offset >= 0 && offset < d->payload_len ? d->payload[offset] : -1;
+}
+
+uint64_t keel_std_decision_log_hash(int64_t log) {
+    return keel_sim_decision_log_hash((const keel_sim_decision_log_t*)(intptr_t)log);
+}
+
+const char* keel_std_decision_log_format_json(int64_t handle) {
+    const keel_sim_decision_log_t* log = (const keel_sim_decision_log_t*)(intptr_t)handle;
+    size_t len = keel_sim_decision_log_format_json(log, NULL, 0);
+    char* json = keel_rt_alloc_cstr(len);
+    if (!json) return "";
+    keel_sim_decision_log_format_json(log, json, len + 1);
+    return json;
+}
+
+typedef struct {
+    keel_std_sim_replay_fn fn;
+    int64_t context;
+} std_sim_replay_t;
+
+static bool std_sim_replay(const keel_sim_decision_log_t* candidate, void* ctx, keel_sim_replay_outcome_t* outcome) {
+    const std_sim_replay_t* replay = ctx;
+    return replay->fn((int64_t)(intptr_t)candidate, replay->context, (int64_t)(intptr_t)outcome) == 1;
+}
+
+void keel_std_sim_report_failure(int64_t outcome, uint64_t invariant_id, uint64_t fail_site) {
+    keel_sim_replay_outcome_t* out = (keel_sim_replay_outcome_t*)(intptr_t)outcome;
+    if (out) *out = (keel_sim_replay_outcome_t){true, invariant_id, fail_site};
+}
+
+int64_t keel_std_sim_shrink(int64_t log, keel_std_sim_replay_fn replay, int64_t context,
+                            uint64_t invariant_id, uint64_t fail_site) {
+    if (!log || !replay) return 0;
+    keel_sim_shrink_result_t* result = malloc(sizeof(*result));
+    if (!result) return 0;
+    std_sim_replay_t ctx = {replay, context};
+    if (keel_sim_shrink_decisions((const keel_sim_decision_log_t*)(intptr_t)log, std_sim_replay, &ctx,
+                                  invariant_id, fail_site, result)) return (int64_t)(intptr_t)result;
+    free(result);
+    return 0;
+}
+
+void keel_std_sim_shrink_destroy(int64_t result) {
+    free((void*)(intptr_t)result);
+}
+
+int64_t keel_std_sim_shrink_log(int64_t handle) {
+    const keel_sim_shrink_result_t* result = (const keel_sim_shrink_result_t*)(intptr_t)handle;
+    return (int64_t)(intptr_t)&result->log;
+}
+
+int64_t keel_std_sim_shrink_original_steps(int64_t handle) {
+    return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->original_steps;
+}
+
+int64_t keel_std_sim_shrink_candidates_tested(int64_t handle) {
+    return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->candidates_tested;
+}
+#endif

@@ -1229,6 +1229,10 @@ static void test_manual_clock_and_audit() {
               outstanding.entered.try_acquire_for(std::chrono::seconds(10)), "hold one live task");
     check(!keel_test_domain_audit(&td, err.data(), err.size()) &&
               std::strstr(err.data(), "scheduled_tasks=1 live_stacks=1"), "audit observes real task and stack leases");
+    std::array<char, 1024> snapshot{};
+    keel_test_domain_audit_json(&td, snapshot.data(), snapshot.size());
+    check(std::strstr(snapshot.data(), "\"scheduled_tasks\":1,\"live_stacks\":1"),
+          "JSON reports the same scheduler and stack counts");
     outstanding.leave.release();
     check(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 10'000'000'000),
           "drain audited task");
@@ -1237,6 +1241,124 @@ static void test_manual_clock_and_audit() {
     keel_test_domain_watch_scheduler(&td, nullptr);
     keel_ws_sched_destroy(scheduler);
     keel_domain_shutdown(&td.domain);
+}
+
+static std::string allocation_audit_json(const keel_test_domain_t& td) {
+    std::string json(keel_test_domain_audit_json(&td, nullptr, 0) + 32, '\0');
+    json.resize(keel_test_domain_audit_json(&td, json.data(), json.size()));
+    check(!json.empty() && json.back() == '}', "audit emits a complete JSON envelope");
+    return json;
+}
+
+static void test_allocation_sites_and_audit_json() {
+    keel_alloc_track_disable();
+    keel_alloc_track_reset();
+    keel_test_domain_t td, other;
+    keel_test_domain_init(&td, 42);
+    keel_test_domain_init(&other, 42);
+    auto alloc = keel_test_domain_allocator(&td);
+    auto other_alloc = keel_test_domain_allocator(&other);
+    void* untracked = alloc.alloc(alloc.ctx, {7, 8}, nullptr);
+    check(untracked, "make an allocation while tracking is disabled");
+    keel_alloc_track_entry_t entry{};
+    keel_alloc_track_summary_t summary{};
+    check(keel_alloc_track_snapshot(&summary, &entry, 1) == 0 && !summary.enabled_mask,
+          "disabled tracking leaves the side table empty");
+    auto json = allocation_audit_json(td);
+    check(json.contains("\"status\":\"partial\"") && json.contains("\"heap_sites\"") &&
+              json.contains("\"live_allocations\":1,\"allocated_bytes\":7"),
+          "disabled attribution preserves aggregate audit counts and reports missing sites");
+    alloc.free(alloc.ctx, untracked, 7, 8);
+
+    check(keel_alloc_track_enable("heap") && !keel_alloc_track_enable("unknown"), "validate category selection");
+    keel_alloc_track_record(17, 3, KEEL_ALLOC_TRACK_CHUNK, 65536, 9);
+    void* block = alloc.alloc(alloc.ctx, {48, 16}, nullptr);
+    void* unrelated = other_alloc.alloc(other_alloc.ctx, {99, 16}, nullptr);
+    check(block && unrelated && keel_alloc_track_snapshot(&summary, nullptr, 0) == 0 &&
+              summary.live_count == 2 && summary.enabled_mask == KEEL_ALLOC_TRACK_HEAP,
+          "track only resources in the selected category");
+    td.live_objects = 2;
+    td.open_handles = 3;
+    td.active_tasks = 4;
+    keel_task_scope_t scope;
+    keel_task_scope_init(&scope, &td.domain, 0, 0, 32);
+    check(keel_task_budget_charge(&scope, 9) && keel_manual_clock_schedule(&td.clock, 1, nullptr, nullptr),
+          "leave resources pending in the audit");
+    check(alloc.try_resize(alloc.ctx, block, 48, 16, 32), "shrink an attributed allocation in place");
+    auto original = std::array<keel_alloc_track_entry_t, 2>{};
+    check(keel_alloc_track_snapshot(nullptr, original.data(), original.size()) == original.size(),
+          "snapshot both allocation identities");
+    entry = original[original[0].bytes == 32 ? 0 : 1];
+    check(entry.resource_id == reinterpret_cast<uintptr_t>(block) && entry.generation && entry.create_site_pcs[0],
+          "heap entry has a generation and at least one return PC");
+    block = alloc.realloc(alloc.ctx, block, 32, 16, 256, nullptr);
+    check(block, "grow an attributed allocation");
+    auto grown = std::array<keel_alloc_track_entry_t, 2>{};
+    keel_alloc_track_snapshot(nullptr, grown.data(), grown.size());
+    const auto& resized = grown[grown[0].bytes == 256 ? 0 : 1];
+    check(resized.resource_id == reinterpret_cast<uintptr_t>(block) && resized.generation == entry.generation &&
+              resized.create_site_pcs[0] == entry.create_site_pcs[0], "realloc preserves creation provenance");
+
+    json = allocation_audit_json(td);
+    check(json.contains("\"schema_version\":1") && json.contains("\"build_id\":") && json.contains("\"coverage\":") &&
+              json.contains("\"clean\":false,\"metrics\":{\"live_objects\":2,\"open_handles\":3,\"active_tasks\":4,"
+                            "\"scheduled_tasks\":0,\"live_stacks\":0,\"live_allocations\":1,"
+                            "\"allocated_bytes\":256,\"budget_bytes\":9,\"pending_timers\":1}") &&
+              json.contains("\"resource_id\":") && json.contains("\"generation\":") &&
+              json.contains("\"category\":\"heap\",\"bytes\":256") && json.contains("\"create_site_pcs\":[\"0x") &&
+              !json.contains("\"bytes\":99"), "audit attributes live sites to the correct domain and reports all nine metrics");
+    std::array<char, 12> short_json{};
+    check(keel_test_domain_audit_json(&td, short_json.data(), short_json.size()) == json.size() &&
+              short_json.back() == '\0', "short JSON buffer reports the required length");
+
+    check(keel_alloc_track_enable("all"), "enable every category");
+    keel_alloc_track_record(17, 3, KEEL_ALLOC_TRACK_ISLAND, 65536, 9);
+    keel_alloc_track_record(17, 4, KEEL_ALLOC_TRACK_PIN, 8, 11);
+    keel_alloc_track_release(17, 2);
+    keel_alloc_track_transfer(17, 3, 23);
+    keel_alloc_track_transfer(17, 2, 24);
+    keel_alloc_track_disable();
+    keel_alloc_track_record(18, 1, KEEL_ALLOC_TRACK_ISLAND, 65536, 9);
+    std::array<keel_alloc_track_entry_t, 4> sites{};
+    check(keel_alloc_track_snapshot(&summary, sites.data(), sites.size()) == 4 &&
+              summary.transferred_count == 1 && !summary.enabled_mask, "count adoption separately from unchanged owners");
+    for (const auto& site : sites) {
+        if (site.resource_id != 17) continue;
+        check(site.generation == 3 ? site.owner_task == 23 && site.create_owner_task == 9
+                                   : site.generation == 4 && site.owner_task == 11,
+              "adoption updates only the specified generation");
+    }
+    keel_alloc_track_release(17, 3);
+    keel_alloc_track_release(17, 4);
+    alloc.free(alloc.ctx, block, 256, 16);
+    other_alloc.free(other_alloc.ctx, unrelated, 99, 16);
+    keel_alloc_track_snapshot(&summary, nullptr, 0);
+    check(!summary.live_count && !summary.transferred_count, "release adopted and heap resources after disable");
+    td.live_objects = td.open_handles = td.active_tasks = 0;
+    check(keel_task_budget_release(&scope, 9) && keel_manual_clock_advance(&td.clock, 1) == 1,
+          "release remaining TestDomain resources");
+    check(allocation_audit_json(td).contains("\"clean\":true"), "released resources produce a clean audit");
+
+    check(keel_alloc_track_enable("chunk"), "select chunk category for the saturation test");
+    for (uint64_t i = 0; i < KEEL_ALLOC_TRACK_CAP; ++i) keel_alloc_track_record(i, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    keel_alloc_track_record(0, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    keel_alloc_track_record(KEEL_ALLOC_TRACK_CAP, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    keel_alloc_track_snapshot(&summary, nullptr, 0);
+    check(summary.live_count == KEEL_ALLOC_TRACK_CAP && summary.unattributed_count == 1,
+          "only novel resources saturate the table");
+    check(allocation_audit_json(td).contains("\"dropped\":1") &&
+              allocation_audit_json(td).contains("\"unattributed_count\":1"), "report dropped attribution in JSON");
+    keel_alloc_track_release(0, 2);
+    keel_alloc_track_record(KEEL_ALLOC_TRACK_CAP, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    for (uint64_t i = 1; i <= KEEL_ALLOC_TRACK_CAP; ++i) keel_alloc_track_release(i, 2);
+    keel_alloc_track_snapshot(&summary, nullptr, 0);
+    check(!summary.live_count && summary.unattributed_count == 1, "recycle a full table without breaking probe chains");
+    keel_alloc_track_reset();
+    keel_alloc_track_snapshot(&summary, nullptr, 0);
+    check(!summary.unattributed_count && summary.enabled_mask == KEEL_ALLOC_TRACK_CHUNK, "reset clears capture data");
+    keel_alloc_track_disable();
+    keel_domain_shutdown(&td.domain);
+    keel_domain_shutdown(&other.domain);
 }
 
 struct SimReplay {
@@ -2239,6 +2361,7 @@ int main() {
     test_migrating_context();
     test_shared_root_string();
     test_manual_clock_and_audit();
+    test_allocation_sites_and_audit_json();
     test_deterministic_sim_replay();
     test_trap_isolation();
     test_nested_trap_isolation();
