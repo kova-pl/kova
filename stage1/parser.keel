@@ -439,7 +439,7 @@ fn parse_primary(st: CompilerState) -> String {
             let _root = ivec_push(place, var_id)
             write_state_cell(st.projection_place, place)
         }
-        return "(var " ++ var_kir_name(st, var_id) ++ ")"
+        return var_kir_value(st, var_id)
     }
     if read_state_cell(st.template_depth) > 0 {
         report_error_at(st, cur_pos(st), "E0831", "malformed interpolation hole")
@@ -860,7 +860,7 @@ fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, fiel
     flow_binding_event(st, id, 1, pos)
     record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
     set_last_ty(st, var_type(st, id))
-    return "(var " ++ var_kir_name(st, id) ++ ")"
+    return var_kir_value(st, id)
 }
 
 fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
@@ -1390,7 +1390,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, binding), name, "local", var_type(st, binding))
-        return parse_indirect_call(st, pos, var_type(st, binding), "(var " ++ var_kir_name(st, binding) ++ ")")
+        return parse_indirect_call(st, pos, var_type(st, binding), var_kir_value(st, binding))
     }
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
@@ -1703,6 +1703,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let previous: i64 = begin_capture(st)
     let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
     write_state_cell(st.suspend_scope, -2 - id)
+    let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
+    write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, cur_pos(st)))
     let mut tail: String = ""
     if peek_kind(st) == 123 {
         let prior: i64 = read_state_cell(st.expected_expr_ty)
@@ -1712,6 +1714,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     } else {
         tail = parse_expected(st, ret)
     }
+    write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
     write_state_cell(st.suspend_scope, old_suspend_scope)
     write_state_cell(st.isolate_base, old_isolate)
     let actual: i64 = get_last_ty(st)
@@ -1795,7 +1798,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         let scope: i64 = ivec_get(st.var_managers, binding)
         if scope > managed_depth { managed_depth = scope }
         buf_push_str(fields, " " ++ field ++ ":" ++ kir_type)
-        buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
+        buf_push_str(initializers, " " ++ field ++ "=" ++ var_kir_value(st, binding))
         buf_push_str(capture_parameters, " " ++ name ++ ":" ++ kir_type)
         buf_push_str(loads, " (let " ++ name ++ " " ++ kir_type ++ " (field (var $environment) " ++
             field ++ " " ++ i64_text(i) ++ "))")
@@ -3210,7 +3213,7 @@ fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
     i = 0
     while i < var_count(st) {
         let origin: i64 = ivec_get(st.var_managers, i)
-        if origin > depth && contains_expression(value, "(var " ++ var_kir_name(st, i) ++ ")") {
+        if origin > depth && contains_expression(value, var_kir_value(st, i)) {
             depth = origin
         }
         i += 1
@@ -3236,7 +3239,7 @@ fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
     i = 0
     while i < var_count(st) {
         let origin: i64 = ivec_get(st.var_arena_depths, i)
-        if origin > depth && contains_expression(value, "(var " ++ var_kir_name(st, i) ++ ")") {
+        if origin > depth && contains_expression(value, var_kir_value(st, i)) {
             depth = origin
         }
         i += 1
@@ -4092,6 +4095,7 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     check_placement_escape(st, init_pos, manager_depth, read_state_cell(st.scope_depth))
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
+    emit_cleanup_place(st, binding)
     if using_slot && ty >= 0 { emit_using_cleanup(st, name_pos, binding) }
 }
 
@@ -4198,7 +4202,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     if id < 0 {
         report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
     } else {
-        place = "(var " ++ var_kir_name(st, id) ++ ")"
+        place = var_kir_value(st, id)
         set_last_ty(st, modal_var_type(st, pos, id))
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
@@ -7203,7 +7207,17 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         }
         let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
         write_state_cell(st.suspend_scope, id)
+        let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
+        write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, start))
+        if read_state_cell(st.cleanup_addressing) != 0 {
+            let mut parameter = if mutable_receiver || place_receiver { 1 } else { 0 }
+            while parameter < ivec_len(param_types) {
+                emit_cleanup_place(st, parameter)
+                parameter += 1
+            }
+        }
         let tail: String = parse_block_body(st, ret_ty != 3, true)
+        write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
         write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
@@ -7281,7 +7295,10 @@ fn emit_test_declarations(st: CompilerState, tests: i64) {
         write_state_cell(st.return_ty, 3)
         set_pos(st, ivec_get(tests, i + 1))
         move_flow_start(st)
+        let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
+        write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, cur_pos(st)))
         let _tail: String = parse_block(st, false)
+        write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         move_flow_finish(st)
         if running {
             emit_line(st, "ENDFN")

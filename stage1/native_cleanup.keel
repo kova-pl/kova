@@ -24,6 +24,39 @@ fn cleanup_field(word: i64) -> String {
     return " (int " ++ i64_text(word) ++ ")"
 }
 
+fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
+    if read_state_cell(st.unwind_defers) == 0 || ivec_get(st.tok_kinds, start) != TOK_LBRACE { return 0 }
+    let mut pos = start + 1
+    let mut depth = 1
+    while depth > 0 {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == TOK_EOF { return 0 }
+        if kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RBRACE { depth -= 1 }
+        if kind == TOK_IDENT {
+            let word = token_text(st, pos)
+            if str_eq(word, "defer") || str_eq(word, "errdefer") ||
+                (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) { return 1 }
+        }
+        pos += 1
+    }
+    return 0
+}
+
+fn emit_cleanup_place(st: CompilerState, binding: i64) {
+    if binding < 0 || read_state_cell(st.cleanup_addressing) == 0 || !var_mutable(st, binding) { return }
+    let ty = var_type(st, binding)
+    if ty < 0 { return }
+    let ptr = new_temporary(st)
+    let pos = ivec_get(st.var_positions, binding)
+    let kir = ty_to_kir(st, ty)
+    let ptr_ty = "ptr_mut:" ++ kir
+    let storage = stack_slot_address(st, pos, "cleanup_place:" ++ kir, ptr_ty,
+        "(var " ++ var_kir_name(st, binding) ++ ")")
+    emit_stmt(st, "LET", "let", " " ++ ptr ++ " " ++ ptr_ty ++ " " ++ storage)
+    svec_set(st.var_cleanup_places, binding, ptr)
+}
+
 fn using_record(st: CompilerState, binding: i64) -> String {
     return svec_get(st.var_using_records, binding)
 }
@@ -39,11 +72,11 @@ fn using_set_armed(st: CompilerState, record: String, armed: bool) {
 }
 
 fn using_update_snapshot(st: CompilerState, binding: i64) {
+    if !str_eq(cleanup_place_name(st, binding), "") { return }
     let record = using_record(st, binding)
     let ty = ty_to_kir(st, var_type(st, binding))
     let snapshot = "(PTR_LOAD i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")"
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE " ++ ty ++ " " ++ snapshot ++ " (int 0) (var " ++
-        var_kir_name(st, binding) ++ "))")
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE " ++ ty ++ " " ++ snapshot ++ " (int 0) " ++ var_kir_value(st, binding) ++ ")")
 }
 
 fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
@@ -59,7 +92,7 @@ fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 
 }
 
 fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
-    let value = "(var " ++ var_kir_name(st, binding) ++ ")"
+    let value = var_kir_value(st, binding)
     let ty = var_type(st, binding)
     let id = using_destructor(st, pos, ty, value)
     if id < 0 { return }
@@ -75,7 +108,13 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
         "EXPR " ++ container_call(st, id, "(var $resource)", "") ++ "\nENDFN")
     emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
     emit_stmt(st, "LET", "let", " " ++ record ++ " i64 " ++ stack_words(st, pos, "using_node", 5))
-    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 " ++ stack_slot(st, pos, "using_payload:" ++ kir, value))
+    let place = cleanup_place_name(st, binding)
+    let payload = if str_eq(place, "") {
+        stack_slot(st, pos, "using_payload:" ++ kir, value)
+    } else {
+        "(PTR_LOAD i64 " ++ stack_slot(st, pos, "using_pointer:" ++ kir, "(var " ++ place ++ ")") ++ " (int 0))"
+    }
+    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 " ++ payload)
     emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
         " (var " ++ snapshot ++ "))")
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 2)" ++
@@ -135,9 +174,9 @@ fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
     let mut i = 0
     while i < ivec_get(cleanup, 4) {
         if contains_number(references, ivec_get(st.var_positions, i)) {
-            // A normal KIR defer can read or update the original mutable local.
-            // A detached runtime callback can only retain a value snapshot.
-            if var_mutable(st, i) || !str_eq(using_record(st, i), "") { return 0 }
+            // Mutable receiver parameters can be borrowed by the caller.
+            // Preserve their existing place-based KIR when no local slot exists.
+            if var_mutable(st, i) && str_eq(cleanup_place_name(st, i), "") { return 0 }
             let _binding = ivec_push(bindings, i)
         }
         i += 1
@@ -153,14 +192,26 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
     let initializers = buf_new()
     let locals = buf_new()
     let mut i = 0
+    let mut index = 0
     while i < ivec_len(captures) {
         let binding = ivec_get(captures, i)
-        let field = "capture" ++ i64_text(i)
-        let kir = ty_to_kir(st, var_type(st, binding))
-        let name = var_kir_name(st, binding)
+        let field = "capture" ++ i64_text(index)
+        let place = cleanup_place_name(st, binding)
+        let value_type = ty_to_kir(st, var_type(st, binding))
+        let kir = if str_eq(place, "") { value_type } else { "ptr_mut:" ++ value_type }
+        let name = if str_eq(place, "") { var_kir_name(st, binding) } else { place }
         buf_push_str(fields, " " ++ field ++ ":" ++ kir)
         buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
-        buf_push_str(locals, "LET " ++ name ++ " " ++ kir ++ " (field (var $env) " ++ field ++ " " ++ i64_text(i) ++ ")\n")
+        buf_push_str(locals, "LET " ++ name ++ " " ++ kir ++ " (field (var $env) " ++ field ++ " " ++ i64_text(index) ++ ")\n")
+        index += 1
+        let guard = using_record(st, binding)
+        if !str_eq(guard, "") {
+            let field = "capture" ++ i64_text(index)
+            buf_push_str(fields, " " ++ field ++ ":i64")
+            buf_push_str(initializers, " " ++ field ++ "=(var " ++ guard ++ ")")
+            buf_push_str(locals, "LET " ++ guard ++ " i64 (field (var $env) " ++ field ++ " " ++ i64_text(index) ++ ")\n")
+            index += 1
+        }
         i += 1
     }
     let mut entry = "FN " ++ callback ++ " void $record:i64 $reason:i32\n"
