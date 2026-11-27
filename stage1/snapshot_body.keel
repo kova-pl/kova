@@ -664,27 +664,36 @@ fn body_write_binding(w: SnapshotWalk, name: String, value: SnapshotManagedValue
     if id < 0 { return }
     let prior = w.binding_values.index_get(id)
     let mut updated = value
-    if conditional { updated = body_merge_managed(w.body, prior, value) }
+    if conditional { updated = body_merge_managed(w.body, prior, value, 0) }
     updated.home = prior.home
     let mut values = w.binding_values
     values.index_set(id, updated)
 }
 
-fn body_merge_managed(b: SnapshotBody, prior: SnapshotManagedValue, next: SnapshotManagedValue) -> SnapshotManagedValue {
+fn body_merge_managed(b: SnapshotBody, prior: SnapshotManagedValue, next: SnapshotManagedValue,
+                      field_joins: i64) -> SnapshotManagedValue {
     let mut merged = next
     merged.refs = merged.refs | prior.refs
     merged.manager = merged.manager | prior.manager
     merged.object = merged.object || prior.object
     if str_eq(merged.ty, "") { merged.ty = prior.ty }
     if merged.fields == 0 { merged.fields = prior.fields }
-    else if prior.fields != 0 && prior.fields != merged.fields && !merged.object {
-        // Join the origins of a by-value record field by field.
+    else if prior.fields != 0 && prior.fields != merged.fields {
+        let joins = if field_joins == 0 { pair_index_new() } else { field_joins }
+        let existing = pair_index_find(joins, prior.fields, next.fields)
+        if existing != 0 {
+            merged.fields = existing
+            return merged
+        }
+        // Publish the copy before descending so a back edge reuses it.
         merged.fields = body_copy_fields(next.fields)
+        pair_index_insert(joins, prior.fields, next.fields, merged.fields)
         let mut i = 0
         while i < ivec_len(prior.fields) {
             let field = b.field_values.index_get(ivec_get(prior.fields, i))
             let current = body_stored_field(b, merged.fields, field.name)
-            merged.fields = body_managed_field(b, merged.fields, field.name, body_merge_managed(b, field.value, current))
+            let joined = body_merge_managed(b, field.value, current, joins)
+            let _field = body_managed_field(b, merged.fields, field.name, joined)
             i += 1
         }
     }
@@ -700,7 +709,7 @@ fn body_store_place(w: SnapshotWalk, form: SnapshotForm, place: i64, value: Snap
         let name = body_token(form, body_next(form, base))
         let mut record = body_load_place(w, form, base)
         let mut stored = value
-        if conditional { stored = body_merge_managed(w.body, body_read_field(w, record, name), value) }
+        if conditional { stored = body_merge_managed(w.body, body_read_field(w, record, name), value, 0) }
         if !str_starts_with(record.ty, "ref:") { record.fields = body_copy_fields(record.fields) }
         record.fields = body_managed_field(w.body, record.fields, name, stored)
         body_store_place(w, form, base, record, false)
@@ -784,12 +793,13 @@ fn body_stored_field(b: SnapshotBody, fields: i64, name: String) -> SnapshotMana
 
 fn body_read_field(w: SnapshotWalk, base: SnapshotManagedValue, name: String) -> SnapshotManagedValue {
     let mut found = body_stored_field(w.body, base.fields, name)
-    if str_eq(found.ty, "") && base.refs != 0 {
+    if str_eq(found.ty, "") {
         let ty = if str_starts_with(base.ty, "ref:") { str_slice(base.ty, 4, str_len(base.ty)) } else { base.ty }
         let slot = sym_index_find(w.body.field_types, body_display_type(ty) ++ "." ++ name)
-        found = body_unknown_value(svec_get(w.body.type_names, slot))
+        if slot >= 0 { found = body_unknown_value(svec_get(w.body.type_names, slot)) }
     }
     found.home = if base.refs == 0 { base.home } else { base.refs }
+    if base.manager != 0 && str_eq(name, "handle") { found.manager = base.manager }
     return found
 }
 
@@ -814,7 +824,8 @@ fn body_managed_value(w: SnapshotWalk, form: SnapshotForm, head: String, first: 
     } else if str_eq(head, "field") {
         return body_read_field(w, left, body_token(form, body_next(form, first)))
     } else if str_eq(head, "call") {
-        if str_eq(arg, "arena_create") {
+        if str_eq(arg, "arena_create") || str_eq(arg, "$method.std.mem.ArenaMgr.create") ||
+            str_eq(body_display(w.body, arg), "std.mem.ArenaMgr.create") {
             return SnapshotManagedValue { manager: BODY_MANAGER_REQUEST, ty: "mem" }
         }
         return body_unknown_value(body_return_type(w.body, arg))
