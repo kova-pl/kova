@@ -35,7 +35,8 @@ bool keel_cancel_is_canceled(const keel_cancel_state_t* cs);
  * Returns NULL after inline notification or for a NULL state. Otherwise the
  * caller must unsubscribe before reclaiming the state or callback argument.
  * Callbacks must return promptly and must not park or unsubscribe.
- * Unsubscribe waits for an in-flight callback to finish. */
+ * An unshielded subscription created by a task also observes its sticky bit
+ * and retains its execution until unsubscribe, which drains any in-flight callback. */
 typedef struct keel_cancel_subscription keel_cancel_subscription_t;
 typedef void (*keel_cancel_notify_fn)(void* arg);
 keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,

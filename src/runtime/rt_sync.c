@@ -227,7 +227,10 @@ keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
     if (!cs || !notify) return NULL;
     keel_cancel_subscription_t* sub = malloc(sizeof(*sub));
     if (!sub) abort();
-    if (cancel_attach(sub, cs, keel_task_interruptible_exec(), notify, arg)) return sub;
+    keel_exec_rec_t* task = cs->shielded ? NULL : keel_task_interruptible_exec();
+    if (task) keel_exec_retain(task);
+    if (cancel_attach(sub, cs, task, notify, arg)) return sub;
+    if (task) keel_exec_release(task);
     free(sub);
     return NULL;
 }
@@ -235,6 +238,7 @@ keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
 void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) {
     if (!sub) return;
     cancel_detach(sub);
+    if (sub->task) keel_exec_release(sub->task);
     free(sub);
 }
 

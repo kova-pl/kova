@@ -270,7 +270,11 @@ static keel_exec_rec_t* exec_alloc(bool coroutine) {
     return rec;
 }
 
-static void exec_release(keel_exec_rec_t* rec) {
+void keel_exec_retain(keel_exec_rec_t* rec) {
+    atomic_fetch_add_explicit(&rec->refs, 1, memory_order_relaxed);
+}
+
+void keel_exec_release(keel_exec_rec_t* rec) {
     if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) != 1) return;
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
@@ -292,7 +296,7 @@ static void target_release(keel_wake_target_t* target) {
     } else {
         atomic_store_explicit(&target->available, true, memory_order_release);
     }
-    exec_release(carrier);
+    keel_exec_release(carrier);
 }
 
 static bool episode_matches(const keel_exec_rec_t* rec, const keel_wake_target_t* target) {
@@ -485,7 +489,7 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
     target->timer_prev = NULL;
     target->timer_next = NULL;
     target->deadline_ns = 0;
-    atomic_fetch_add_explicit(&rec->refs, 1, memory_order_relaxed);
+    keel_exec_retain(rec);
     target->carrier = rec;
     target->episode_id = ++rec->episode_id;
     rec->episode = target;
@@ -581,7 +585,7 @@ static void mark_done(keel_exec_rec_t* rec) {
 static void root_dispose(void* arg) {
     keel_exec_rec_t* rec = arg;
     mark_done(rec);
-    exec_release(rec);
+    keel_exec_release(rec);
 }
 
 #if defined(_WIN32)
@@ -867,7 +871,7 @@ void keel_exec_dispose(keel_exec_rec_t* rec) {
         if (!rec->on_shared_stack && rec->stack) keel_stack_release(rec->pool, rec->stack);
         rec->stack = NULL;
     }
-    exec_release(rec);
+    keel_exec_release(rec);
 }
 
 void keel_exec_entry(void) {

@@ -266,6 +266,8 @@ keel_context_frame_t* keel_current_frame(void);
 
 /* Returns NULL on an unbound OS thread without initializing its carrier. */
 keel_exec_rec_t* keel_carrier_bound(void);
+void keel_exec_retain(keel_exec_rec_t* rec);
+void keel_exec_release(keel_exec_rec_t* rec);
 typedef struct {
     uint64_t deadline_ns;
     uint32_t depth;

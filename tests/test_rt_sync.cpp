@@ -2193,6 +2193,29 @@ static void test_sticky_cancel_and_shields() {
     keel_mpmc_chan_destroy(test.channel);
 }
 
+static void test_cancel_subscription_outlives_task() {
+    struct Probe {
+        keel_cancel_state_t token;
+        keel_cancel_subscription_t* subscription = nullptr;
+        keel_exec_rec_t* exec = nullptr;
+        std::atomic<int> hits{0};
+    } probe;
+    keel_cancel_init(&probe.token, nullptr, 0);
+    auto subscribe = +[](void* arg) {
+        auto& state = *static_cast<Probe*>(arg);
+        state.exec = keel_task_current_exec();
+        state.subscription = keel_cancel_subscribe(&state.token, count_cancel, &state.hits);
+    };
+    auto* scheduler = keel_local_sched_create(1);
+    check(scheduler && keel_local_sched_spawn(scheduler, subscribe, &probe) == KEEL_SPAWN_OK &&
+          keel_local_sched_wait_idle(scheduler, after(5 * second)), "could not finish subscriber task");
+    keel_local_sched_destroy(scheduler);
+    check(probe.exec && probe.subscription, "task did not register cancellation");
+    keel_task_cancel_exec(probe.exec);
+    check(probe.hits == 1, "subscription lost the sticky signal after the task returned");
+    keel_cancel_unsubscribe(probe.subscription);
+}
+
 struct ScopeGuardTest {
     keel_local_sched_t* scheduler;
     keel_cleanup_reason_t reason;
@@ -2380,6 +2403,7 @@ int main() {
 #endif
     test_cancel_subscriptions();
     test_sticky_cancel_and_shields();
+    test_cancel_subscription_outlives_task();
     test_task_scope_guard();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();
