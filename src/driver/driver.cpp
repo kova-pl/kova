@@ -1279,16 +1279,6 @@ bool wasm_stage1_package_function(std::string_view name) {
     return suffix == std::string_view::npos || name.substr(suffix) == "$place" || name.substr(suffix) == "$mut";
 }
 
-bool wasm_stage1_public(const codegen::KirFunctionSourceLocations& location, std::string_view source) {
-    for (uint32_t line = 1; line < location.first.line; ++line) {
-        const auto newline = source.find('\n');
-        if (newline == std::string_view::npos) return false;
-        source.remove_prefix(newline + 1);
-    }
-    const auto line = source.substr(0, source.find('\n'));
-    return line.substr(0, location.first.column).find("pub ") != std::string_view::npos;
-}
-
 bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan& plan,
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error) {
@@ -1388,9 +1378,8 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
             if (fn.is_extern || !wasm_stage1_package_function(fn.name) ||
                 (base.archives.contains("gc") && wasm_gc_method(fn.name))) continue;
             const auto location = locations.functions.find(fn.name);
-            if (location == locations.functions.end()) continue;
-            const auto published = chunk.package.sources.find(location->second.file);
-            if (published != chunk.package.sources.end() && wasm_stage1_public(location->second, published->second))
+            if (location != locations.functions.end() && location->second.is_pub &&
+                chunk.package.sources.contains(location->second.file))
                 linkage.exports.insert(fn.name);
         }
         const auto stage1_object = (scratch.path / "base-stage1.o").string();
@@ -1603,7 +1592,6 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     const auto input = fs::weakly_canonical(fs::absolute(opts.input_path));
     const auto resolve = [&](const fs::path& path) { return fs::weakly_canonical(input.parent_path() / path); };
     std::map<fs::path, std::string> owners;
-    std::map<fs::path, std::string> sources;
     std::map<std::string, build::WasmPackage> packages;
     WasmBaseInputs base(opts.target_triple);
     const auto std_core = std::string(build::WasmChunkPlan::std_core);
@@ -1628,20 +1616,10 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
         } else {
             auto& package = packages[name];
             package.name = name;
-            package.sources.emplace(path.filename().string(), source);
+            package.sources.emplace(path.filename().string(), std::move(source));
         }
-        sources.emplace(path, std::move(source));
     }
     const auto& entry = owners.at(input);
-    const auto read_source_line = [](std::string_view text, int line) {
-        for (int i = 1; i < line; ++i) {
-            const auto newline = text.find('\n');
-            if (newline == std::string_view::npos) return std::string_view{};
-            text.remove_prefix(newline + 1);
-        }
-        const auto start = text.find_first_not_of(" \t");
-        return start == std::string_view::npos ? std::string_view{} : text.substr(start, text.find('\n') - start);
-    };
     for (const auto& file : snapshot->files) {
         const auto path = resolve(file.path);
         const auto& name = owners.at(path);
@@ -1650,8 +1628,7 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
         for (const auto& import : file.imports) {
             const auto provider = owners.find(resolve(import.resolved_path));
             if (provider == owners.end() || provider->second == name) continue;
-            const bool lazy = read_source_line(sources.at(path), import.line).starts_with("lazy import ");
-            auto& imports = lazy ? package.lazy_imports : package.eager_imports;
+            auto& imports = import.is_lazy ? package.lazy_imports : package.eager_imports;
             imports.push_back(provider->second);
         }
     }
@@ -1674,7 +1651,7 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
         function.package_name = owner->second;
         const bool standard = build::is_wasm_standard_package(owner->second);
         const bool gc_wrapper = base.archives.contains("gc") && wasm_gc_method(function.name);
-        const bool published = wasm_stage1_public(location->second, sources.at(path));
+        const bool published = location->second.is_pub;
         if (standard && (!published || gc_wrapper || !wasm_stage1_package_function(function.name))) continue;
         symbols.owners.emplace(function.name, owner->second);
         if (published) symbols.published.insert(function.name);
@@ -1697,7 +1674,7 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     std::vector<build::WasmPackage> inputs;
     for (auto& [name, package] : packages) {
         if (!build::is_wasm_base_package(name)) {
-            package.sources.emplace("@frontend", "stage1");
+            package.sources.emplace("@frontend", "stage1.v2");
             if (opts.wasm_debug) package.sources.emplace("@wasm-debug", "1");
             package.eager_imports.insert(package.eager_imports.end(), packs.begin(), packs.end());
             package.semantic_fingerprint = build::WasmChunkPlanner::chunk_key(base.abi, 0, package.sources, {});

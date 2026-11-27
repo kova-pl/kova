@@ -5313,6 +5313,7 @@ private:
         uint32_t line = 0;
         uint32_t column = 0;
         std::string path;
+        bool is_pub = false;
     };
     struct FunctionRange {
         size_t first_line;
@@ -5372,6 +5373,8 @@ private:
             SourceComment comment{number, SourceComment::Kind::Loc, 0, 0, 0, {}};
             if (!parse_u32(text, comment.file_id) || !parse_u32(text, comment.line) ||
                 !parse_u32(text, comment.column)) return;
+            trim_left(text);
+            comment.is_pub = text == "pub";
             comments_.push_back(std::move(comment));
         }
     }
@@ -5412,6 +5415,7 @@ private:
             }
             if (declaration) {
                 locations.first = {declaration->file_id, declaration->line, declaration->column};
+                locations.is_pub = declaration->is_pub;
                 locations.file.clear();
                 if (const auto* file = source_->locations.file(declaration->file_id)) locations.file = *file;
             }

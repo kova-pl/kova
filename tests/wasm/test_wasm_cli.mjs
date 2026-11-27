@@ -418,7 +418,7 @@ async function externalBase(compiler, work, t) {
   await writeFile(modernApp, `package modern
 import std.text.{split_once}
 import std.bytes.{Bytes}
-lazy import modern_route
+lazy  import modern_route
 
 fn main() -> i64 {
     let bytes = match Bytes.from_str("a=b") {
@@ -431,12 +431,17 @@ fn main() -> i64 {
         Err(_) => { return 0 },
     }
     let pair = split_once(text, "=")
-    return if pair.is_some() && text == "a=b" { modern_route.answer() } else { 0 }
+    return if pair.is_some() && text == "a=b" { modern_route.left() + modern_route.right() } else { 0 }
 }
 `)
-  await writeFile(join(work, "modern_route.keel"), "package modern_route\npub fn answer() -> i64 { return 42 }\n")
+  await writeFile(join(work, "modern_route.keel"),
+    "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
   const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
   assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
+  const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
+  const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
+  assert.ok(routeId)
+  assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
 
   const mirror = "https://mirror.example/base/"
   const check = JSON.parse(cli(compiler, ["check", app, ...flags, `--wasm-base-url=${mirror}`], work).stdout)

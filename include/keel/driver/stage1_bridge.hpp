@@ -34,6 +34,7 @@ struct Stage1Import {
     int64_t length = 0;
     int line = 0;
     int col = 0;
+    bool is_lazy = false;
 };
 
 struct Stage1File {

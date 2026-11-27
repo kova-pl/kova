@@ -568,6 +568,7 @@ keel::driver::Stage1Import import(const Json& value) {
     result.length = integer(value, "length");
     result.line = static_cast<int>(integer(value, "line"));
     result.col = static_cast<int>(integer(value, "col"));
+    result.is_lazy = boolean(value, "is_lazy");
     return result;
 }
 

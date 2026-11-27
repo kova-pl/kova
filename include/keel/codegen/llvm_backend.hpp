@@ -92,6 +92,7 @@ void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<s
 // Source metadata carried by the optional Wave B KIR comment lines:
 //   ; @file <id> "<path>"
 //   ; @loc <file_id> <line> <column>
+// A public function's declaration location carries a trailing `pub` marker.
 // Other `;` comment lines are ignored. The table stays separate from the
 // frozen IrModule/IrFunction layout so existing KIR remains bit-compatible.
 struct KirSourceLocation {
@@ -104,6 +105,7 @@ struct KirFunctionSourceLocations {
     std::string file;
     KirSourceLocation first{};
     std::vector<KirSourceLocation> instructions;
+    bool is_pub = false;
 };
 
 struct KirSourceLocationTable {
