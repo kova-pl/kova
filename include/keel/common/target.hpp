@@ -21,6 +21,10 @@ inline constexpr std::string_view native_target_arch = "x86_64";
 inline constexpr std::string_view native_target_arch = "unknown";
 #endif
 
+inline constexpr std::string_view wasm32_target_triple = "wasm32-unknown-unknown";
+inline constexpr std::string_view wasm64_target_triple = "wasm64-unknown-unknown";
+inline constexpr std::string_view wasip2_target_triple = "wasm32-wasip2";
+
 inline constexpr uint32_t native_pointer_width = sizeof(void*) * 8;
 
 }  // namespace keel

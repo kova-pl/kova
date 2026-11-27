@@ -101,7 +101,8 @@
     llvm::Value* copy_string_segment(llvm::Value* data, llvm::Value* length) {
         auto* allocated = builder_.CreateCall(fn_map_.at("keel_arena_alloc"),
             {llvm::ConstantPointerNull::get(ptr_ty()), builder_.CreateAdd(length, builder_.getInt64(1))});
-        builder_.CreateMemCpy(allocated, llvm::Align(1), data, llvm::Align(1), length);
+        builder_.CreateMemCpy(allocated, llvm::Align(1), data, llvm::Align(1),
+                              builder_.CreateZExtOrTrunc(length, intptr_ty()));
         builder_.CreateStore(builder_.getInt8(0), builder_.CreateInBoundsGEP(i8_ty(), allocated, length));
         return allocated;
     }
@@ -109,7 +110,8 @@
     void match_slice(const sema::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
         using Kind = sema::CheckedPattern::Kind;
         const auto slice = slice_value(value, pattern.type);
-        auto* minimum = builder_.getInt64(pattern.value);
+        auto* length_type = llvm::cast<llvm::IntegerType>(slice.length->getType());
+        auto* minimum = llvm::ConstantInt::get(length_type, pattern.value);
         pattern_test(pattern.rest ? builder_.CreateICmpUGE(slice.length, minimum) :
             builder_.CreateICmpEQ(slice.length, minimum), failure);
         auto* rest_width = pattern.rest ? builder_.CreateSub(slice.length, minimum) : nullptr;
@@ -121,11 +123,11 @@
             const bool segment = rest || pattern.widths[i] != 1 || item.type !=
                 (tp_.slice(pattern.type) ? tp_.slice(pattern.type)->element : tp_.u8_type());
             if (item.kind != Kind::Any) {
-                llvm::Value* index = builder_.getInt64(offset);
+                llvm::Value* index = llvm::ConstantInt::get(length_type, offset);
                 if (pattern.rest && i > *pattern.rest) index = builder_.CreateAdd(index, rest_width);
                 auto* data = builder_.CreateGEP(element, slice.data, index, "pattern.element");
                 if (segment) {
-                    auto* length = rest ? rest_width : builder_.getInt64(pattern.widths[i]);
+                    auto* length = rest ? rest_width : llvm::ConstantInt::get(length_type, pattern.widths[i]);
                     auto* narrowed = item.type == tp_.string_type() ? copy_string_segment(data, length) :
                         slice_pair(llvm_type(item.type), data, length);
                     match_pattern(item, narrowed, failure);

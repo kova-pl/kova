@@ -19,6 +19,26 @@ int64_t keel_backend_compile_kir(const char* kir_text, const char* out_exe_path,
 int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries);
+int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
+                                 const char* keep_obj_path, int64_t opt_level,
+                                 int64_t link_self_backend, const char* link_libraries,
+                                 int64_t verify_llvm, int64_t retain_debug_obj);
+
+// KIR may_suspend functions publish uint32_t keel_sl_fn_<name>(slab, ctx,
+// params..., call_slot). The caller supplies an aligned record
+// { void* continuation; Ret result; } with a null continuation on first call.
+// For void returns the record contains only the continuation. Keep the slot,
+// slab, context and argument referents alive until Ready (0) or cancellation.
+// Pending (1) can be polled again with the same slot. To cancel, destroy the
+// saved continuation with keel_sl_coro_destroy and clear the slot.
+//
+// Emits a standalone (0) or layered (1) WebAssembly module. Supply any
+// target-built runtime archives as newline-separated linker inputs.
+int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
+                                  const char* keep_obj_path, int64_t opt_level,
+                                  const char* target_triple, int wasm_chunk_mode,
+                                  const char* link_libraries);
+
 // Same inputs as keel_backend_link_kir_ex, but emits a native shared library
 // without a C `main` trampoline.
 int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,

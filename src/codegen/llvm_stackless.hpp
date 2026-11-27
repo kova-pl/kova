@@ -8,9 +8,11 @@ class Module;
 
 namespace keel::codegen {
 
-/* Tier 4: rewrites eligible keel_vthread_spawn_native roots and their
- * may-suspend call graph into LLVM 23 switched-resume coroutines. Ineligible
- * roots are left untouched and keep the stackful fallback. */
-[[nodiscard]] bool run_stackless_coro_lowering(llvm::Module& module, std::string& error_out);
+inline constexpr char kMaySuspend[] = "keel.may_suspend";
+inline constexpr char kNoSuspend[] = "keel.no_suspend";
+
+// Lower declared poll ABI entries and, when requested, eligible legacy spawn roots.
+[[nodiscard]] bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn,
+                                               std::string& error_out);
 
 }  // namespace keel::codegen

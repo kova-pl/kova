@@ -66,7 +66,7 @@
         const auto& platform = llvm_mod_->getTargetTriple();
         const bool arm = platform.isAArch64();
         const bool windows = platform.isOSWindows();
-        const bool sysv = !arm && !windows;
+        const bool sysv = !arm && !windows && !platform.isWasm();
         auto* keel_type = llvm_type(id);
         CAbiArgument argument{keel_type, {}};
         if (keel_type->isVoidTy()) return argument;
@@ -93,10 +93,19 @@
         const auto indirect = [&] {
             argument.native = {{ptr_ty()}};
             argument.indirect = true;
-            argument.by_value = sysv && !result;
+            argument.by_value = (sysv || platform.isWasm()) && !result;
             if (sysv && result && registers.integer) --registers.integer;
             return argument;
         };
+        if (platform.isWasm()) {
+            std::vector<CAbiPiece> leaves;
+            c_abi_leaves(id, 0, leaves);
+            if (leaves.size() != 1 || leaves.front().offset != 0 ||
+                layout_size(leaves.front().type) != size || leaves.front().type->isIntegerTy(128))
+                return indirect();
+            argument.native = std::move(leaves);
+            return argument;
+        }
         if (arm) {
             std::vector<CAbiPiece> leaves;
             c_abi_leaves(id, 0, leaves);
@@ -187,7 +196,7 @@
         uint64_t size = layout_size(layout.keel_type);
         for (const auto& piece : layout.native) size = std::max(size, piece.offset + layout_size(piece.type));
         auto* buffer = create_entry_alloca(llvm::ArrayType::get(i8_ty(), size), "abi.return");
-        builder_.CreateMemSet(buffer, builder_.getInt8(0), size, llvm::Align(1));
+        builder_.CreateMemSet(buffer, builder_.getInt8(0), intptr(size), llvm::Align(1));
         builder_.CreateAlignedStore(value, buffer, llvm::Align(1));
         if (layout.native.size() == 1) return builder_.CreateAlignedLoad(return_type, buffer, llvm::Align(1));
         llvm::Value* packed = llvm::UndefValue::get(return_type);
@@ -222,9 +231,8 @@
         auto* signature = llvm::FunctionType::get(ret, abi_params, false);
         auto* wrapper = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, fn.export_symbol, llvm_mod_.get());
         wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
-#if defined(_WIN32)
-        wrapper->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
-#endif
+        if (llvm_mod_->getTargetTriple().isOSWindows())
+            wrapper->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
         function_annotations(*wrapper, fn);
         const auto& module_layout = llvm_mod_->getDataLayout();
         if (result.indirect) {
@@ -238,7 +246,8 @@
             if (parameter.by_value) {
                 wrapper->addParamAttr(index, llvm::Attribute::getWithByValType(ctx_, parameter.keel_type));
                 wrapper->addParamAttr(index, llvm::Attribute::getWithAlignment(ctx_,
-                    std::max(llvm::Align(8), module_layout.getABITypeAlign(parameter.keel_type))));
+                    std::max(llvm_mod_->getTargetTriple().isWasm() ? llvm::Align(1) : llvm::Align(8),
+                             module_layout.getABITypeAlign(parameter.keel_type))));
             } else if (parameter.extend != llvm::Attribute::None) {
                 wrapper->addParamAttr(index, parameter.extend);
             }

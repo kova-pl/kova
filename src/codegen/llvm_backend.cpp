@@ -4,6 +4,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
+#include "keel/common/target.hpp"
 #include "../driver/c_interop.hpp"
 #include <filesystem>
 #include <fstream>
@@ -78,6 +79,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if KEEL_HAS_LLD_WASM
+LLD_HAS_DRIVER(wasm)
+#endif
+
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
 #elif defined(_WIN32)
@@ -136,6 +141,15 @@ uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
     return hash;
 }
 
+uint64_t keel_semantic_type_id_64(std::string_view package_fingerprint,
+                                 std::string_view canonical_name) noexcept {
+    uint64_t hash = 14695981039346656037ULL;
+    for (auto field : {package_fingerprint, std::string_view("::"), canonical_name}) {
+        for (unsigned char byte : field) hash = (hash ^ byte) * 1099511628211ULL;
+    }
+    return hash;
+}
+
 bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noexcept {
     return a == b;
 }
@@ -157,24 +171,39 @@ TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLay
             layout.isLittleEndian() ? Endian::Little : Endian::Big};
 }
 
-void ensure_native_target_initialized() {
+void ensure_targets_initialized() {
     static const bool init = [] {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
+        LLVMInitializeWebAssemblyTargetInfo();
+        LLVMInitializeWebAssemblyTarget();
+        LLVMInitializeWebAssemblyTargetMC();
+        LLVMInitializeWebAssemblyAsmPrinter();
+        LLVMInitializeWebAssemblyAsmParser();
         return true;
     }();
     (void)init;
 }
 
-std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::OptimizationLevel level,
-                                                                  std::string& error_out,
-                                                                  std::string split_dwarf_file = {}) {
-    ensure_native_target_initialized();
-    llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+llvm::Triple normalized_target(std::string_view target_triple) {
+    if (target_triple == wasip2_target_triple)
+        target_triple = "wasm32-unknown-wasip2";
+    if (!target_triple.empty()) return llvm::Triple(llvm::Triple::normalize(target_triple));
+
+    llvm::Triple triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
 #if defined(__APPLE__)
     triple.setOSName("macosx" KEEL_MACOS_PROGRAM_MIN_VERSION);
 #endif
+    return triple;
+}
+
+std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view target_triple,
+                                                           llvm::OptimizationLevel level,
+                                                           std::string& error_out,
+                                                           std::string split_dwarf_file = {}) {
+    ensure_targets_initialized();
+    auto triple = normalized_target(target_triple);
     std::string target_err;
     const auto* target = llvm::TargetRegistry::lookupTarget(triple, target_err);
     if (!target) {
@@ -221,15 +250,20 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
-                bool verify_llvm, bool internalize, bool shared_library, int shard_index = -1,
+                bool verify_llvm, bool internalize, bool shared_library, const KirModuleContracts* contracts,
+                int shard_index = -1,
                 int shard_count = 1,
                 const KirSourceLocationTable* locations = nullptr,
                 std::string split_dwarf_file = {})
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
-          shard_count_(shard_count), locations_(locations) {
-        if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
+          shard_count_(shard_count), locations_(locations), contracts_(contracts) {
+        if (release_opt) {
+            const std::unordered_set<std::string> no_private_traits;
+            devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
+                                                contracts ? contracts->private_traits : no_private_traits);
+        }
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
         llvm_mod_->setTargetTriple(tm.getTargetTriple());
@@ -255,7 +289,7 @@ public:
             if (!fn.is_extern) emit_function(fn);
         }
 
-        if (has_main && !shared_library_) {
+        if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
             emit_c_main_wrapper(main_ret);
         }
         promote_read_only_arrays();
@@ -284,6 +318,7 @@ private:
     int shard_index_;
     int shard_count_;
     const KirSourceLocationTable* locations_ = nullptr;
+    const KirModuleContracts* contracts_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -346,6 +381,8 @@ private:
     llvm::IntegerType* i8_ty() { return llvm::Type::getInt8Ty(ctx_); }
     llvm::IntegerType* i32_ty() { return llvm::Type::getInt32Ty(ctx_); }
     llvm::IntegerType* i64_ty() { return llvm::Type::getInt64Ty(ctx_); }
+    llvm::IntegerType* intptr_ty() { return llvm_mod_->getDataLayout().getIntPtrType(ctx_); }
+    llvm::ConstantInt* intptr(uint64_t value) { return llvm::ConstantInt::get(intptr_ty(), value); }
     llvm::Type* f64_ty() { return llvm::Type::getDoubleTy(ctx_); }
     llvm::Type* void_ty() { return llvm::Type::getVoidTy(ctx_); }
 
@@ -567,7 +604,7 @@ private:
         if (mask) size = builder_.CreateAdd(size, builder_.getInt64(mask));
         auto* allocation = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {manager, size});
         if (!mask) return allocation;
-        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+        auto* word = intptr_ty();
         auto* raw = builder_.CreatePtrToInt(allocation, word);
         auto* address = builder_.CreateAnd(builder_.CreateAdd(raw, llvm::ConstantInt::get(word, mask)),
             llvm::ConstantInt::get(word, ~mask));
@@ -606,7 +643,7 @@ private:
                         case sema::PrimType::Kind::U64: return i64_ty();
                         case sema::PrimType::Kind::ISize:
                         case sema::PrimType::Kind::USize:
-                            return llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+                            return intptr_ty();
                         case sema::PrimType::Kind::I128:
                         case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
                         case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
@@ -617,11 +654,11 @@ private:
                         default: return i64_ty();
                     }
                 } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
-                    return llvm::StructType::get(ctx_, {ptr_ty(), i64_ty()});
+                    return llvm::StructType::get(ctx_, {ptr_ty(), intptr_ty()});
                 } else if constexpr (std::is_same_v<T, sema::FixedArraySem>) {
                     return llvm::ArrayType::get(llvm_type(v.element), v.length);
                 } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
-                    return ptr_ty();  // 8-byte managed heap reference
+                    return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
                     return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
@@ -739,22 +776,18 @@ private:
         // the struct layouts to lower their own functions.
         if (shard_count_ > 1 && shard_index_ != 0) return;
         const auto& dl = llvm_mod_->getDataLayout();
-        uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
             llvm::Type* st = llvm_type(tid);
             const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
-            if (!sem) {
-                // Native fixed arrays carry no struct metadata, but keep the
-                // numeric type-id sequence stable for the remaining structs.
-                ++type_id;
-                continue;
-            }
+            if (!sem) continue;
+            const auto& owner = sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg;
+            const uint64_t type_id = keel_semantic_type_id_64(owner, tp_.mangle(tid));
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
             uint64_t al = std::max<uint64_t>(sem->alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
             auto* init = llvm::ConstantStruct::get(
                 meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
                           llvm::ConstantInt::get(i64_ty(), al),
-                          llvm::ConstantInt::get(i64_ty(), type_id++),
+                          llvm::ConstantInt::get(i64_ty(), type_id),
                           llvm::ConstantPointerNull::get(ptr_ty())});
             new llvm::GlobalVariable(*llvm_mod_, meta_ty, true, llvm::GlobalValue::InternalLinkage,
                                      init, "keel_type_meta_" + sem->name);
@@ -928,7 +961,7 @@ private:
     }
 
     llvm::StructType* trap_info_layout() {
-        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+        auto* word = intptr_ty();
         return llvm::StructType::get(ctx_, {i32_ty(), ptr_ty(), llvm::ArrayType::get(word, 8), i32_ty(), i8_ty()});
     }
 
@@ -1140,6 +1173,50 @@ private:
 
 #include "llvm_exports.inc"
 
+    llvm::Function* wasm_libc_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
+        if (!fn.is_extern || fn.from_metadata || !llvm_mod_->getTargetTriple().isWasm()) return nullptr;
+        auto* word = intptr_ty();
+        auto* ptr = ptr_ty();
+        llvm::FunctionType* c_type = nullptr;
+        if (fn.name == "malloc") c_type = llvm::FunctionType::get(ptr, {word}, false);
+        else if (fn.name == "calloc") c_type = llvm::FunctionType::get(ptr, {word, word}, false);
+        else if (fn.name == "realloc") c_type = llvm::FunctionType::get(ptr, {ptr, word}, false);
+        else if (fn.name == "free") c_type = llvm::FunctionType::get(void_ty(), {ptr}, false);
+        else if (fn.name == "memcpy" || fn.name == "memmove")
+            c_type = llvm::FunctionType::get(ptr, {ptr, ptr, word}, false);
+        else if (fn.name == "memset") c_type = llvm::FunctionType::get(ptr, {ptr, i32_ty(), word}, false);
+        else if (fn.name == "memcmp") c_type = llvm::FunctionType::get(i32_ty(), {ptr, ptr, word}, false);
+        else if (fn.name == "strlen") c_type = llvm::FunctionType::get(word, {ptr}, false);
+        if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
+
+        const auto convertible = [](llvm::Type* src, llvm::Type* dst) {
+            return src == dst || ((src->isIntegerTy() || src->isPointerTy()) &&
+                                  (dst->isIntegerTy() || dst->isPointerTy()));
+        };
+        if (!convertible(c_type->getReturnType(), kir_type->getReturnType())) return nullptr;
+        for (unsigned i = 0; i < c_type->getNumParams(); ++i) {
+            if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
+        }
+
+        auto callee = llvm_mod_->getOrInsertFunction(fn.name, c_type);
+        if (kir_type == c_type) return llvm::cast<llvm::Function>(callee.getCallee());
+        auto* adapter = llvm::Function::Create(kir_type, llvm::GlobalValue::InternalLinkage,
+                                               "keel.libc." + fn.name, llvm_mod_.get());
+        llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+        const auto cast = [&](llvm::Value* value, llvm::Type* type, bool signed_integer = false) {
+            if (value->getType() == type) return value;
+            if (type->isPointerTy()) return entry.CreateIntToPtr(value, type);
+            if (value->getType()->isPointerTy()) return entry.CreatePtrToInt(value, type);
+            return entry.CreateIntCast(value, type, signed_integer);
+        };
+        llvm::SmallVector<llvm::Value*> args;
+        for (auto& arg : adapter->args()) args.push_back(cast(&arg, c_type->getParamType(arg.getArgNo())));
+        auto* result = entry.CreateCall(callee, args);
+        if (kir_type->getReturnType()->isVoidTy()) entry.CreateRetVoid();
+        else entry.CreateRet(cast(result, kir_type->getReturnType(), fn.name == "memcmp"));
+        return adapter;
+    }
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
@@ -1157,6 +1234,10 @@ private:
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
+            if (auto* libc = wasm_libc_adapter(fn, ft)) {
+                fn_map_[fn.name] = libc;
+                continue;
+            }
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
             // Single-module builds can keep every non-exported Keel function
             // internal, enabling LLD dead stripping and stronger local
@@ -1190,6 +1271,12 @@ private:
             if (std::ranges::any_of(borrowed, [](auto type) { return type != sema::kInvalidType; }))
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
+            if (contracts_) {
+                if (const auto effect = contracts_->may_suspend.find(fn.name); effect != contracts_->may_suspend.end()) {
+                    if (effect->second) lfn->addFnAttr(kMaySuspend, fn.name);
+                    else lfn->addFnAttr(kNoSuspend);
+                }
+            }
             fn_map_[fn.name] = lfn;
             if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
         }
@@ -1498,7 +1585,7 @@ private:
                                 const auto& layout = llvm_mod_->getDataLayout();
                                 const auto align = layout.getABITypeAlign(ty);
                                 auto* copy = builder_.CreateMemCpy(slot, align, source, align,
-                                                                   layout.getTypeAllocSize(ty));
+                                                                   intptr(layout.getTypeAllocSize(ty).getFixedValue()));
                                 // KIR does not carry declaration mutability. The
                                 // emitted use graph proves whether storage is read-only.
                                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(slot))
@@ -2063,7 +2150,7 @@ private:
 #include "llvm_patterns.inc"
 
     llvm::FunctionCallee heap_allocator() {
-        return llvm_mod_->getOrInsertFunction("malloc", ptr_ty(), i64_ty());
+        return llvm_mod_->getOrInsertFunction("malloc", ptr_ty(), intptr_ty());
     }
 
     llvm::FunctionCallee heap_deallocator() {
@@ -2072,10 +2159,15 @@ private:
 
     llvm::Value* heap_allocate(llvm::Type* layout) {
         const auto bytes = llvm_mod_->getDataLayout().getTypeAllocSize(layout).getFixedValue();
-        return builder_.CreateCall(heap_allocator(), {builder_.getInt64(std::max(uint64_t{1}, bytes))}, "env");
+        return builder_.CreateCall(heap_allocator(), {intptr(std::max(uint64_t{1}, bytes))}, "env");
     }
 
     llvm::Value* checked_slice_length(llvm::Value* start, llvm::Value* end, llvm::Value* limit) {
+        // KIR2 range endpoints are i64. Check before converting to an address
+        // so an out-of-range index cannot wrap into wasm32 linear memory.
+        start = builder_.CreateZExtOrTrunc(start, i64_ty());
+        end = builder_.CreateZExtOrTrunc(end, i64_ty());
+        limit = builder_.CreateZExtOrTrunc(limit, i64_ty());
         auto* outside = builder_.CreateICmpUGT(end, limit);
         auto* reversed = builder_.CreateICmpUGT(start, end);
         emit_trap_branch(builder_.CreateOr(outside, reversed), "slice range out of bounds");
@@ -2198,7 +2290,12 @@ private:
         auto* length = checked_slice_length(start, end, limit);
         require_utf8_boundary(data, start, limit);
         require_utf8_boundary(data, end, limit);
-        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {i64_ty()}), {length});
+        if (intptr_ty() != i64_ty()) {
+            emit_trap_branch(builder_.CreateICmpUGE(length, builder_.getInt64(intptr_ty()->getBitMask())),
+                             "String slice is too large for target memory");
+            length = builder_.CreateTrunc(length, intptr_ty());
+        }
+        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {intptr_ty()}), {length});
         emit_trap_branch(builder_.CreateIsNull(dest), "out of memory slicing String");
         auto* first = builder_.CreateGEP(i8_ty(), data, start);
         builder_.CreateMemCpy(dest, llvm::Align(1), first, llvm::Align(1), length);
@@ -2310,7 +2407,7 @@ private:
             if (constant->isNullValue()) {
                 auto* slot = create_entry_alloca(array_type, "array.repeat");
                 builder_.CreateMemSet(slot, builder_.getInt8(0),
-                    llvm_mod_->getDataLayout().getTypeAllocSize(array_type).getFixedValue(),
+                    intptr(llvm_mod_->getDataLayout().getTypeAllocSize(array_type).getFixedValue()),
                     natural_alignment(array_type));
                 return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
             }
@@ -2891,8 +2988,11 @@ private:
                     return emit_slice(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
                     auto* value = emit_expr(*e.base);
-                    if (const auto* array = tp_.fixed_array(e.base->type)) return builder_.getInt64(array->length);
-                    return slice_value(value, e.base->type).length;
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                    auto* length_type = llvm::cast<llvm::IntegerType>(llvm_type(expr.type));
+                    if (const auto* array = tp_.fixed_array(e.base->type))
+                        return llvm::ConstantInt::get(length_type, array->length);
+                    return builder_.CreateZExtOrTrunc(slice_value(value, e.base->type).length, length_type);
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
                     auto* address = slice_element_address(e, /*read_only=*/true);
                     return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address,
@@ -3330,7 +3430,7 @@ private:
                                     break;
                                 case ir::IrMatchArm::PatKind::Int:
                                     matched = builder_.CreateICmpEQ(
-                                        scr_val, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(arm.int_val), true));
+                                        scr_val, llvm::ConstantInt::get(scr_t, static_cast<uint64_t>(arm.int_val), true));
                                     break;
                                 case ir::IrMatchArm::PatKind::Bool:
                                     matched = builder_.CreateICmpEQ(
@@ -3925,24 +4025,21 @@ private:
     std::unordered_map<const llvm::Function*, bool> safe_functions_;
 };
 
-// The runtime and target machine are both built for the native platform. Use
-// the bundled carrier declaration for the field offset and lower its two-word
-// C return according to the platform ABI.
+// Lower the runtime's two-pointer C result according to the target ABI.
 class RuntimeCarrierQuery {
 public:
     explicit RuntimeCarrierQuery(llvm::Module& module) : module_(module) {
         static_assert(sizeof(keel_current_carrier_t) == 2 * sizeof(void*));
         static_assert(offsetof(keel_current_carrier_t, hooks) == sizeof(void*));
-        if (module_.getDataLayout().getPointerSizeInBits() != 64) return;
         const auto& triple = module_.getTargetTriple();
         auto& ctx = module_.getContext();
         auto* ptr = llvm::PointerType::getUnqual(ctx);
         if (triple.isAArch64())
-            result_ = llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx), 2);
-        else if (triple.getArch() == llvm::Triple::x86_64)
+            result_ = llvm::ArrayType::get(module_.getDataLayout().getIntPtrType(ctx), 2);
+        else if (triple.getArch() == llvm::Triple::x86_64 || triple.isWasm())
             result_ = llvm::StructType::get(ctx, {ptr, ptr});
         if (!result_) return;
-        indirect_ = triple.isOSWindows() && !triple.isAArch64();
+        indirect_ = triple.isWasm() || (triple.isOSWindows() && !triple.isAArch64());
         type_ = indirect_ ? llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr}, false)
                           : llvm::FunctionType::get(result_, false);
     }
@@ -3974,8 +4071,9 @@ public:
             if (hooks->getType()->isIntegerTy()) hooks = builder.CreateIntToPtr(hooks, builder.getPtrTy());
         }
         static_assert(sizeof(keel_carrier_hooks_t::is_coro) == 1);
-        auto* kind = builder.CreateConstGEP1_64(builder.getInt8Ty(), hooks,
-                                               offsetof(keel_carrier_hooks_t, is_coro));
+        static_assert(offsetof(keel_carrier_hooks_t, is_coro) == 4 * sizeof(void*));
+        const auto target = describe_target(module_.getTargetTriple(), module_.getDataLayout());
+        auto* kind = builder.CreateConstGEP1_32(builder.getInt8Ty(), hooks, 4 * target.pointer_bytes());
         return builder.CreateIsNotNull(builder.CreateAlignedLoad(builder.getInt8Ty(), kind, llvm::Align(1)),
                                        "ctx.on.coroutine");
     }
@@ -4088,10 +4186,11 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                int opt_level = -1,
                                                bool release_opt = false,
                                                std::string split_dwarf_file = {},
-                                               bool shared_library = false) {
+                                               bool shared_library = false,
+                                               const KirModuleContracts* contracts = nullptr) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
-    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize, shared_library,
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize, shared_library, contracts,
                               shard_index, shard_count, locations,
                               std::move(split_dwarf_file)).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
@@ -4143,11 +4242,15 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt) &&
-        !run_stackless_coro_lowering(*module, error_out)) {
+    const bool legacy_stackless = coro_mode_enables_stackless(coro_mode, opt_level, release_opt);
+    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
+    if (has_effect_contracts && effective_coro_mode(coro_mode) == CoroMode::Stackful &&
+        std::ranges::any_of(contracts->may_suspend, [](const auto& entry) { return entry.second; })) {
+        error_out = "KIR may_suspend contracts require stackless lowering";
         return nullptr;
     }
-    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt)) {
+    if (legacy_stackless || has_effect_contracts) {
+        if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
@@ -4207,13 +4310,13 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                const KirSourceLocationTable* locations) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    const auto tm = create_native_target_machine(*level, error_out);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/false, -1, 1, locations, opts.coro_mode,
-                                      opts.opt_level, opts.release_opt, {}, opts.shared_library);
+                                      opts.opt_level, opts.release_opt, {}, opts.shared_library, opts.contracts);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -4242,18 +4345,19 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (split.empty() && *level == llvm::OptimizationLevel::O0) split = obj_path + ".dwo";
+    if (split.empty() && *level == llvm::OptimizationLevel::O0 &&
+        !normalized_target(opts.target_triple).isWasm()) split = obj_path + ".dwo";
 #else
     (void)split_dwarf_file;
 #endif
-    const auto tm = create_native_target_machine(*level, error_out, split);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out, split);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/true, shard_index, shard_count, locations,
                                       opts.coro_mode, opts.opt_level, opts.release_opt, split,
-                                      opts.shared_library);
+                                      opts.shared_library, opts.contracts);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -4283,6 +4387,33 @@ std::string LlvmBackend::executable_directory() {
 
 int LlvmBackend::run_executable(const std::string& path, std::string& error_out) {
     return llvm::sys::ExecuteAndWait(path, {path}, std::nullopt, {}, 0, 0, &error_out);
+}
+
+bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
+                            const std::string& out_path, std::string& error_out,
+                            const CodegenOptions& opts,
+                            const std::vector<std::string>& extra_libs) {
+    const auto triple = normalized_target(opts.target_triple);
+    if (!triple.isWasm() || obj_paths.empty()) {
+        error_out = "Wasm linking requires a WebAssembly target and at least one object";
+        return false;
+    }
+
+    std::vector<const char*> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32"};
+    if (opts.shared_library) {
+        args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined"});
+    } else {
+        args.insert(args.end(), {"--no-entry", "--export-dynamic"});
+    }
+    args.insert(args.end(), {"-o", out_path.c_str()});
+    for (const auto& object : obj_paths) args.push_back(object.c_str());
+    for (const auto& library : extra_libs) args.push_back(library.c_str());
+
+    std::string output;
+    llvm::raw_string_ostream out(output), errors(error_out);
+    error_out.clear();
+    const auto result = lld::lldMain(args, out, errors, {{lld::Wasm, &lld::wasm::link}});
+    return result.retCode == 0;
 }
 
 static std::string runtime_library() {
@@ -4713,6 +4844,7 @@ struct KirModuleSource {
     std::string global_text;
     std::vector<std::pair<std::string, std::string>> function_text;
     KirSourceLocationTable locations;
+    KirModuleContracts contracts;
 };
 
 class KirLine {
@@ -4874,6 +5006,21 @@ public:
 
         if (!legacy_) register_template_aggregates();
 
+        // Resolve slot aliases before parsing bodies so record order is immaterial.
+        for (size_t i = 1; !legacy_ && i < lines_.size(); ++i) {
+            auto line = line_at(i);
+            const auto key = line.word();
+            if (key == "FN") i = skip_function(i + 1);
+            else if (key == "CTX_SLOT") {
+                const auto alias = line.word();
+                const auto fingerprint = line.quoted();
+                const auto canonical_name = line.quoted();
+                line.end();
+                if (fingerprint.empty() || canonical_name.empty() ||
+                    !context_aliases_.emplace(alias, keel_semantic_type_id_64(fingerprint, canonical_name)).second)
+                    line.fail("invalid or duplicate context slot alias " + alias);
+            }
+        }
         std::vector<FunctionBody> bodies;
         std::vector<size_t> vtables;
         std::vector<size_t> attributes;
@@ -4898,8 +5045,16 @@ public:
             } else if (!legacy_ && key == "VTABLE") {
                 vtables.push_back(i);
             } else if (!legacy_ && key == "CTX_KEY") {
-                const auto id = unsigned_int(line, line.word());
+                const auto id = context_id(line);
                 check_context_type(id, parse_ty(line), line);
+                line.end();
+            } else if (!legacy_ && key == "CTX_SLOT") {
+                // Resolved before declarations.
+            } else if (!legacy_ && key == "PACKAGE") {
+                if (has_package_) line.fail("duplicate package declaration");
+                mod_.package_name = line.quoted();
+                if (mod_.package_name.empty()) line.fail("empty package name");
+                has_package_ = true;
                 line.end();
             } else {
                 line.fail("unexpected KIR directive " + key);
@@ -4910,6 +5065,12 @@ public:
             line.word();
             apply_attribute(line);
         }
+        for (const auto& fn : mod_.functions) {
+            const auto effect = suspension_contracts_.find(fn.name);
+            if (effect != suspension_contracts_.end() && effect->second && !fn.export_symbol.empty())
+                throw KirError{"may_suspend function " + fn.name + " already has a stackless export"};
+        }
+        if (source_) source_->contracts.may_suspend = std::move(suspension_contracts_);
         validate_aggregate_layouts();
         for (const auto i : vtables) {
             auto line = line_at(i);
@@ -5091,6 +5252,10 @@ private:
     std::unordered_map<std::string, Signature> functions_;
     std::unordered_map<Type, Signature> closures_;
     std::unordered_map<uint64_t, Type> context_types_;
+    std::unordered_map<std::string, uint64_t> context_aliases_;
+    std::unordered_map<std::string, bool> trait_visibility_;
+    std::unordered_map<std::string, bool> suspension_contracts_;
+    bool has_package_ = false;
     std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
     bool legacy_ = false;
     bool cleanup_push_compatibility_ = false;
@@ -5433,6 +5598,9 @@ private:
                 if (fn.hot || fn.cold) line.fail("conflicting temperature attributes");
                 fn.hot = attribute == "hot";
                 fn.cold = !fn.hot;
+            } else if (attribute == "may_suspend" || attribute == "no_suspend") {
+                if (!suspension_contracts_.emplace(name, attribute == "may_suspend").second)
+                    line.fail("duplicate suspension contract " + name);
             } else if (attribute == "borrow_mut_self") {
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
@@ -5449,6 +5617,12 @@ private:
                     })) line.fail("export signature does not use C ABI types");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
+        } else if (subject == "trait") {
+            lookup(traits_, name, line, "trait");
+            if ((attribute != "private" && attribute != "public") ||
+                !trait_visibility_.emplace(name, attribute == "public").second)
+                line.fail("invalid or duplicate trait visibility " + name);
+            if (attribute == "private" && source_) source_->contracts.private_traits.insert(name);
         } else if (subject == "field") {
             auto& aggregate = std::get<sema::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
             const auto field = std::ranges::find(aggregate.fields, attribute, &sema::StructFieldSem::name);
@@ -5460,7 +5634,12 @@ private:
         } else if (subject == "struct" || subject == "enum") {
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");
-            if (attribute == "c_array" && subject == "struct") {
+            if (attribute == "package_fingerprint" && subject == "struct") {
+                auto& structure = std::get<sema::StructTypeSem>(tp_.get(type).kind);
+                if (!structure.defining_pkg.empty()) line.fail("duplicate type package fingerprint");
+                structure.defining_pkg = line.quoted();
+                if (structure.defining_pkg.empty()) line.fail("empty type package fingerprint");
+            } else if (attribute == "c_array" && subject == "struct") {
                 const auto count = unsigned_int(line, line.word());
                 const auto element = parse_ty(line);
                 require_value(element, line);
@@ -6105,6 +6284,13 @@ private:
         return expr(type, ir::IrWrap{tag, std::move(value)});
     }
 
+    uint64_t context_id(KirLine& line) const {
+        const auto token = line.word();
+        if (const auto found = context_aliases_.find(token); found != context_aliases_.end())
+            return found->second;
+        return unsigned_int(line, token);
+    }
+
     void check_context_type(uint64_t id, Type type, KirLine& line) {
         require_value(type, line);
         const auto it = context_types_.try_emplace(id, type).first;
@@ -6112,6 +6298,8 @@ private:
     }
 
     ir::IrExprPtr expression(const std::string& head, KirLine& line, const Scope& scope, const MatchFacts* facts) {
+        if (!legacy_ && head == "CTX_ID")
+            return expr(tp_.i64_type(), ir::IrIntLit{std::bit_cast<int64_t>(context_id(line))});
         if (head == "int") return expr(tp_.i64_type(), ir::IrIntLit{signed_int(line, line.word(), legacy_)});
         if (head == "str") return expr(tp_.string_type(), ir::IrStringLit{line.quoted()});
         if (head == "bool") {
@@ -6389,7 +6577,7 @@ private:
         if (head == "match_expr") return inline_match(line, scope, facts);
         if (head == "with_expr") return with_expression(line, scope);
         if (head == "ctx_get") {
-            const auto id = unsigned_int(line, line.word());
+            const auto id = context_id(line);
             const auto value = parse_ty(line);
             check_context_type(id, value, line);
             return expr(tp_.make_option(value), ir::IrContextGet{id, value, nullptr});
@@ -6664,7 +6852,7 @@ private:
     }
 
     void with_context(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
-        const auto id = unsigned_int(line, line.word());
+        const auto id = context_id(line);
         auto value = parse_expr(line, inner);
         check_context_type(id, value->type, line);
         with.pushes.push_back({id, std::move(value)});
@@ -7538,19 +7726,15 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
     return shards;
 }
 
-std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations,
-                             CoroMode coro_mode, bool shared_library) {
-    std::string target = llvm::sys::getDefaultTargetTriple();
-#if defined(__APPLE__)
-    target += ";macosx-min=" KEEL_MACOS_PROGRAM_MIN_VERSION;
-#endif
-    std::string material = "keel-cgu-v3\n";
+std::string cgu_key_material(const CguShard& shard, bool has_locations,
+                             const CodegenOptions& opts) {
+    std::string material = "keel-cgu-v6\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
-    material += "triple=" + target + "\n";
-    material += "opt=" + std::to_string(opt_level) + "\n";
-    material += std::string("coro=") + std::string(coro_mode_name(coro_mode)) + "\n";
-    material += std::string("shared=") + (shared_library ? "1" : "0") + "\n";
+    material += "triple=" + normalized_target(opts.target_triple).str() + "\n";
+    material += "opt=" + std::to_string(std::max(opts.opt_level, 0)) + "\n";
+    material += std::string("coro=") + std::string(coro_mode_name(effective_coro_mode(opts.coro_mode))) + "\n";
+    material += std::string("shared=") + (opts.shared_library ? "1" : "0") + "\n";
     material += "debug=1\n";
     material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
     material += shard.key_source;
@@ -7735,7 +7919,8 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     CguObjectCache cache(opts.enable_cgu_cache);
 #if defined(__linux__)
     const bool debug_build = opts.opt_level < 0 ? !opts.release_opt : opts.opt_level == 0;
-    const bool split_dwarf = cache.enabled() && debug_build;
+    const bool split_dwarf = cache.enabled() && debug_build &&
+                             !normalized_target(opts.target_triple).isWasm();
 #else
     const bool split_dwarf = false;
 #endif
@@ -7743,9 +7928,7 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     std::vector<bool> misses(shards.size(), false);
     for (size_t index = 0; index < shards.size(); ++index) {
         shards[index].key = keel::build::blake3_hex(
-            cgu_key_material(shards[index], opts.opt_level >= 0 ? opts.opt_level : 0,
-                             !source.locations.functions.empty(), effective_coro_mode(opts.coro_mode),
-                             opts.shared_library));
+            cgu_key_material(shards[index], !source.locations.functions.empty(), opts));
         keys[index] = shards[index].key;
         if (const auto hit = cache.lookup(keys[index], split_dwarf)) {
             result.objects[index] = *hit;
@@ -7761,7 +7944,7 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
         return true;
     }
 
-    ensure_native_target_initialized();
+    ensure_targets_initialized();
     std::atomic<size_t> next{0};
     std::atomic<double> lower_sum{0.0};
     std::mutex error_mutex;
@@ -7842,10 +8025,11 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
 }  // namespace
 
 bool deserialize_kir_module(std::string_view text, sema::TypePool& types, ir::IrModule& module,
-                            std::string& error, KirSourceLocationTable* locations) {
+                            std::string& error, KirSourceLocationTable* locations, KirModuleContracts* contracts) {
     KirModuleSource source;
     if (!deserialize_kir_module_impl(text, types, module, error, nullptr, &source)) return false;
     if (locations) *locations = std::move(source.locations);
+    if (contracts) *contracts = std::move(source.contracts);
     return true;
 }
 
@@ -7928,7 +8112,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries,
                              int64_t verify_llvm, int64_t retain_debug_obj,
-                             bool shared_library) {
+                             bool shared_library, std::string_view target_triple = {}) {
     if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
     g_last_kir_link_timings = {};
     sema::TypePool tp;
@@ -7960,6 +8144,15 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.opt_level = static_cast<int>(opt_level);
     opts.verify_llvm = verify_llvm != 0;
     opts.shared_library = shared_library;
+    opts.target_triple = target_triple;
+    opts.contracts = &source.contracts;
+    const bool wasm = normalized_target(target_triple).isWasm();
+    const auto link = [&](const std::vector<std::string>& objects) {
+        if (wasm) return LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs);
+        return shared_library
+            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
+            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+    };
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
     if (const char* value = std::getenv("KEEL_CGU_COUNT")) {
@@ -7976,10 +8169,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         const std::string_view mode(value);
         opts.enable_cgu_cache = mode != "0" && mode != "false" && mode != "off";
     }
-    // Stackless lowering is a whole-program analysis: spawn roots and their
-    // suspendable helper subgraphs must be visible in the same module. Shards
-    // would split a trampoline from its helpers and silently leave the spawn on
-    // the stackful path, so disable sharding whenever stackless is enabled.
+    // Legacy spawn discovery still needs its unannotated call graph. KIR
+    // suspension contracts can lower across shards at O0.
     const bool stackless_enabled =
         coro_mode_enables_stackless(opts.coro_mode, opts.opt_level, opts.release_opt);
 
@@ -8017,9 +8208,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         objects.reserve(cgu.objects.size());
         for (const auto& path : cgu.objects) objects.push_back(path.string());
         const int64_t link_start = monotonic_now_ns();
-        const bool ok = shared_library
-            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
-            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+        const bool ok = link(objects);
         g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
         for (const auto& path : cgu.scratch) {
             // Mach-O debug maps (and ELF split-DWARF sidecars) reference these
@@ -8069,9 +8258,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     g_last_kir_link_timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
 
     const int64_t link_start = monotonic_now_ns();
-    const bool ok = shared_library
-        ? LlvmBackend::link_shared_library(obj_path, out_exe_path, err, extra_libs)
-        : LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    const bool ok = link({obj_path});
     g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
     remove_scratch();
     if (!ok) {
@@ -8088,6 +8275,16 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
                                            int64_t verify_llvm, int64_t retain_debug_obj) {
     return link_kir_impl(kir_text, out_exe_path, keep_obj_path, opt_level, link_self_backend,
                          link_libraries, verify_llvm, retain_debug_obj, false);
+}
+
+extern "C" int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
+                                              const char* keep_obj_path, int64_t opt_level,
+                                              const char* target_triple, int wasm_chunk_mode,
+                                              const char* link_libraries) {
+    if (!target_triple || !normalized_target(target_triple).isWasm() ||
+        (wasm_chunk_mode != 0 && wasm_chunk_mode != 1)) return 1;
+    return link_kir_impl(kir_text, out_wasm_path, keep_obj_path, opt_level, 0,
+                         link_libraries, 1, 0, wasm_chunk_mode == 1, target_triple);
 }
 
 extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
@@ -8133,7 +8330,8 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
     }
     if (emit_llvm) {
         std::string llvm_ir;
-        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level)},
+        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level),
+                                                                            .contracts = &source.contracts},
                                         &source.locations)) {
             std::cerr << "error[E0300]: " << error << '\n';
             return 1;

@@ -81,7 +81,8 @@ struct ContextDevirtSummary {
     std::unordered_map<std::string, std::string> monomorphic_targets;
     bool has_local_mem_override = false;
     uint32_t dyn_call_sites = 0;
-    bool closed_world = false;
+    bool closed_world = false;  // Context bindings are closed across the entire module.
+    bool open_world = false;    // Other packages can extend the set of implementations.
     std::unordered_map<uint64_t, std::unordered_set<std::string>> slot_bound_types;
     std::unordered_map<std::string, std::unordered_set<uint64_t>> override_masks;
     std::unordered_set<uint64_t> read_slots;
@@ -93,6 +94,8 @@ struct ContextDevirtSummary {
 [[nodiscard]] std::optional<uint64_t> context_slot_id(const IrContextGet& get, const sema::TypePool& types);
 
 // Universal Context / Trait Slot Devirtualization Analysis Pass (closed-world Release AOT).
-[[nodiscard]] ContextDevirtSummary analyze_context_devirt(const IrModule& mod);
+[[nodiscard]] ContextDevirtSummary analyze_context_devirt(
+    const IrModule& mod, bool open_world = false,
+    const std::unordered_set<std::string>& private_traits = {});
 
 }  // namespace keel::ir
