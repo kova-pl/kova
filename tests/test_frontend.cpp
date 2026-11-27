@@ -883,7 +883,7 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
           "a Stage-0 lazy function value retains its suspendable type");
 
     const auto* metadata = allowed ? allowed->bmeta() : nullptr;
-    check(metadata && metadata->lazy_imports == std::vector<std::string>{"rfc2_routes"},
+    check(metadata && metadata->lazy_imports == std::vector<std::string>{"rfc2_test.rfc2_routes"},
           "metadata contains sorted unique lazy package names");
     if (!metadata) return;
     keel::sema::BmetaSummary decoded;
@@ -897,17 +897,21 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
 
     TempDirectory directory("keelc_lazy_import");
 #if defined(_WIN32)
-    const auto stage1 = (compiler_directory / "keelc-stage1.exe").string();
+    constexpr std::string_view suffix = ".exe";
 #else
-    const auto stage1 = (compiler_directory / "keelc-stage1").string();
+    constexpr std::string_view suffix = "";
 #endif
     const auto output = (directory.path / "compiler.txt").string();
-    const auto run_stage1 = [&](const std::string& arguments) {
-        auto command = "\"" + stage1 + "\" " + arguments + " > \"" + output + "\" 2>&1";
+    const auto run_compiler = [&](const char* name, const std::string& arguments) {
+        const auto executable = (compiler_directory / (std::string(name) + std::string(suffix))).string();
+        auto command = "\"" + executable + "\" " + arguments + " > \"" + output + "\" 2>&1";
 #if defined(_WIN32)
         command = "\"" + command + "\"";
 #endif
         return std::system(command.c_str());
+    };
+    const auto run_stage1 = [&](const std::string& arguments) {
+        return run_compiler("keelc-stage1", arguments);
     };
     check(run_stage1("check \"" + positive + "\" --emit-bmeta") == 0 &&
               read_file(output) == metadata->canonical_json,
@@ -919,6 +923,25 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
           "Stage-1 rejects both forms of lazy calls in @no_suspend");
     check(run_stage1("check \"" + wrapped + "\"") != 0 && read_file(output).find("E0220") != std::string::npos,
           "a Stage-1 lazy function value retains its suspendable type");
+    const auto plan_args = "check \"" + positive + "\" --target=wasm32-unknown-unknown --wasm-chunks=layered --release";
+    const auto stage0_status = run_compiler("keelc-bootstrap", plan_args);
+    const auto map = read_file(output);
+    check(stage0_status == 0 && map.find("chunk_rfc2_test_rfc2_routes.") != std::string::npos &&
+              map.find("\"preload\":{") != std::string::npos,
+          "Stage-0 CLI emits the layered import map");
+    check(run_stage1(plan_args) == 0 && read_file(output) == map,
+          "Stage-1 CLI emits the same layered import map");
+
+    const auto width = (fixtures / "rfc2_width.keel").string();
+    const auto width_args = "check \"" + width + "\" --wasm-chunks=single --emit-bmeta --target=";
+    check(run_stage1(width_args + "wasm32-unknown-unknown") == 0 &&
+              read_file(output).find("only_32") != std::string::npos &&
+              read_file(output).find("4294967295") != std::string::npos,
+          "Stage-1 wasm32 selects 32-bit cfg and usize constant evaluation");
+    check(run_stage1(width_args + "wasm64-unknown-unknown") == 0 &&
+              read_file(output).find("only_64") != std::string::npos &&
+              read_file(output).find("18446744073709551615") != std::string::npos,
+          "Stage-1 wasm64 selects 64-bit cfg and usize constant evaluation");
 }
 
 int main(int argc, char** argv) {
