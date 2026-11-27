@@ -3445,6 +3445,17 @@ void test_p1_definition_bounds() {
     std::ifstream invalid(directory / "v1_p1_s0_neg_bounds.keel");
     expect_compile_error("E0913", std::string(std::istreambuf_iterator<char>(invalid), {}));
     expect_compile_error("E0913", R"(
+trait A { fn ok(self) -> i64 }
+fn bad_field[T: A](x: T) -> i64 { return x.secret }
+)");
+    expect_compile_error("E0913", R"(
+trait A { fn ok(self) -> i64 }
+struct Box[T] { val: T }
+impl[T: A] Box[T] {
+    fn bad_impl(self) -> i64 { return self.val.missing() }
+}
+)");
+    expect_compile_error("E0913", R"(
 trait Readable { fn read(self) -> i64 }
 trait Writable { fn write(self) -> i64 }
 fn write[T: Writable](value: T) -> i64 { value.write() }

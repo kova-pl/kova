@@ -3346,6 +3346,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 SemTypeId deref_t = res_.types.is_heap_ref(base_t)
                                         ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
                                         : base_t;
+                if (checking_generic_definition_ && definition_bounds_.contains(deref_t)) {
+                    diag_.error("E0913", node.span, "no declared trait bound provides field `" + e.field + "`");
+                    return res_.types.error_type();
+                }
                 if (deref_t < res_.types.size()) {
                     if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(deref_t).kind)) {
                         for (const auto& f : st->fields) {

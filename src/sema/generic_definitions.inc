@@ -1,37 +1,38 @@
 void Checker::check_generic_definitions(const FileAst& file) {
-    const auto bounded = [](const FnDecl& fn) {
-        return fn.body.valid() && !fn.from_metadata &&
-            std::ranges::any_of(fn.type_params, [](const auto& param) { return !param.bounds.empty(); });
+    const auto bounded = [](const std::vector<TypeParam>& parameters) {
+        return std::ranges::any_of(parameters, [](const auto& param) { return !param.bounds.empty(); });
+    };
+    const auto has_body = [](const FnDecl& fn) { return fn.body.valid() && !fn.from_metadata; };
+    const auto check_method = [&](const ImplDecl& impl, const FnDecl& method) {
+        return has_body(method) && (bounded(impl.type_params) || bounded(method.type_params));
     };
     if (std::ranges::none_of(file.decls, [&](DeclId id) {
-            const auto* fn = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind);
-            return fn && bounded(*fn);
-        }) && std::ranges::none_of(res_.mono_fns, [&](const auto& instance) {
-            return instance.self_type != kInvalidType && instance.ast_fn && bounded(*instance.ast_fn);
+            const auto& kind = ast_.decls.get(id.index).kind;
+            if (const auto* fn = std::get_if<FnDecl>(&kind)) return has_body(*fn) && bounded(fn->type_params);
+            if (const auto* impl = std::get_if<ImplDecl>(&kind)) {
+                return std::ranges::any_of(impl->methods, [&](DeclId method) {
+                    return check_method(*impl, std::get<FnDecl>(ast_.decls.get(method.index).kind));
+                });
+            }
+            return false;
         })) return;
 
     // Symbolic signatures and expression types must never enter executable IR
     // or package metadata. Reuse the normal body checker in an isolated copy.
     auto definition = *this;
     definition.checking_generic_definition_ = true;
-    const auto check_body = [&](const FnDecl& fn, const std::string& owner, SemTypeId receiver,
-                                std::unordered_map<std::string, SemTypeId> substitutions, Span span) {
-        definition.current_pkg_ = owner;
-        definition.active_type_subst_ = std::move(substitutions);
-        definition.definition_bounds_.clear();
-        definition.definition_associated_.clear();
+    const auto define_parameters = [&](const std::vector<TypeParam>& parameters) {
         std::vector<SemTypeId> arguments;
-        for (size_t i = 0; i < fn.type_params.size(); ++i) {
-            const auto& parameter = fn.type_params[i];
+        for (const auto& parameter : parameters) {
             const auto type = parameter.const_type.valid()
                 ? definition.res_.types.make_constant(definition.const_parameter_type(parameter), 1)
-                : definition.res_.types.add(SemType{TypeVariableSem{i}});
+                : definition.res_.types.add(SemType{TypeVariableSem{definition.res_.types.size()}});
             if (!parameter.const_type.valid()) definition.definition_bounds_[type];
             definition.active_type_subst_[parameter.name] = type;
             arguments.push_back(type);
         }
-        for (size_t i = 0; i < fn.type_params.size(); ++i) {
-            const auto& parameter = fn.type_params[i];
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            const auto& parameter = parameters[i];
             for (auto bound : parameter.bounds) definition.define_generic_bound(arguments[i], bound, parameter.span);
             const auto associated = definition.definition_associated_.find(arguments[i]);
             if (associated != definition.definition_associated_.end()) {
@@ -39,35 +40,54 @@ void Checker::check_generic_definitions(const FileAst& file) {
                     definition.active_type_subst_[parameter.name + "." + name] = type;
             }
         }
-        if (receiver == kInvalidType) {
-            const auto target = definition.instantiate_fn(&fn, arguments, span);
-            if (!target.empty()) definition.check_fn_body(fn, receiver, target);
-        } else {
-            const auto name = "$definition." + definition.res_.types.mangle(receiver) + "." + fn.name;
+        return arguments;
+    };
+    const auto start_definition = [&](const std::string& package) {
+        definition.current_pkg_ = package;
+        definition.active_type_subst_.clear();
+        definition.definition_bounds_.clear();
+        definition.definition_associated_.clear();
+    };
+
+    for (const auto id : file.decls) {
+        const auto& declaration = ast_.decls.get(id.index);
+        if (const auto* fn = std::get_if<FnDecl>(&declaration.kind); fn && has_body(*fn) && bounded(fn->type_params)) {
+            start_definition(declaration.package_name);
+            const auto arguments = define_parameters(fn->type_params);
+            const auto target = definition.instantiate_fn(fn, arguments, declaration.span);
+            if (!target.empty()) definition.check_fn_body(*fn, kInvalidType, target);
+        }
+        const auto* impl = std::get_if<ImplDecl>(&declaration.kind);
+        if (!impl) continue;
+        for (const auto id : impl->methods) {
+            const auto& method = std::get<FnDecl>(ast_.decls.get(id.index).kind);
+            if (!check_method(*impl, method)) continue;
+            start_definition(declaration.package_name);
+            (void)define_parameters(impl->type_params);
+            const auto receiver = definition.resolve_type(impl->target_type);
+            if (definition.res_.types.is_error(receiver)) continue;
+            definition.active_type_subst_["Self"] = receiver;
+            for (const auto& associated : impl->associated_types) {
+                const auto type = definition.resolve_type(associated.value);
+                definition.active_type_subst_[associated.name] = type;
+                definition.active_type_subst_["Self." + associated.name] = type;
+            }
+            (void)define_parameters(method.type_params);
+            const auto name = "$definition." + definition.res_.types.mangle(receiver) + "." + method.name;
             FnSymbol signature;
             signature.name = name;
-            signature.defining_pkg = owner;
-            signature.effects = effect_mask(fn.annotations);
-            for (const auto& param : fn.params) {
+            signature.defining_pkg = declaration.package_name;
+            signature.effects = effect_mask(method.annotations);
+            for (const auto& param : method.params) {
                 signature.param_names.push_back(param.name);
                 signature.param_types.push_back(param.name == "self" && !param.type.valid()
                     ? receiver : definition.resolve_type(param.type));
             }
-            signature.ret_type = definition.resolve_type(fn.ret_type);
-            signature.effect_parameters = definition.effect_parameters(fn, &signature.param_types);
+            signature.ret_type = definition.resolve_type(method.ret_type);
+            signature.effect_parameters = definition.effect_parameters(method, &signature.param_types);
             definition.res_.symbols.define_fn(std::move(signature));
-            definition.check_fn_body(fn, receiver, name);
+            definition.check_fn_body(method, receiver, name);
         }
-    };
-    for (auto id : file.decls) {
-        const auto& declaration = ast_.decls.get(id.index);
-        if (const auto* fn = std::get_if<FnDecl>(&declaration.kind); fn && bounded(*fn))
-            check_body(*fn, declaration.package_name, kInvalidType, {}, declaration.span);
-    }
-    for (const auto& instance : res_.mono_fns) {
-        if (instance.self_type == kInvalidType || !instance.ast_fn || !bounded(*instance.ast_fn)) continue;
-        const auto* signature = res_.symbols.lookup_fn(instance.mangled_name);
-        check_body(*instance.ast_fn, signature->defining_pkg, instance.self_type, instance.type_subst, signature->span);
     }
 }
 
@@ -108,7 +128,7 @@ void Checker::define_generic_bound(SemTypeId type, TypeId bound, Span span) {
     for (const auto& associated : trait->associated_types) {
         auto& bindings = definition_associated_[type];
         if (!bindings.contains(associated.name)) {
-            const auto item = res_.types.add(SemType{TypeVariableSem{bindings.size()}});
+            const auto item = res_.types.add(SemType{TypeVariableSem{res_.types.size()}});
             bindings[associated.name] = item;
             definition_bounds_[item];
             if (associated.bound.valid()) define_generic_bound(item, associated.bound, associated.span);
