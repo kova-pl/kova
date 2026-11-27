@@ -875,6 +875,13 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
                       diagnostic.message == "cannot call lazy-imported module inside @no_suspend function";
               }) == 2, "Stage-0 rejects qualified and selected lazy calls in @no_suspend");
 
+    const auto wrapped = (fixtures / "rfc2_neg_lazy_value.keel").string();
+    const auto [wrapped_snapshot, indirect] = compiler.analyze(wrapped);
+    check(wrapped_snapshot && indirect &&
+              std::ranges::any_of(indirect->diagnostics.diagnostics(),
+                  [](const auto& diagnostic) { return diagnostic.code == "E0220"; }),
+          "a Stage-0 lazy function value retains its suspendable type");
+
     const auto* metadata = allowed ? allowed->bmeta() : nullptr;
     check(metadata && metadata->lazy_imports == std::vector<std::string>{"rfc2_routes"},
           "metadata contains sorted unique lazy package names");
@@ -910,6 +917,8 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
     const auto first = messages.find("E0920");
     check(rejected != 0 && first != std::string::npos && messages.find("E0920", first + 5) != std::string::npos,
           "Stage-1 rejects both forms of lazy calls in @no_suspend");
+    check(run_stage1("check \"" + wrapped + "\"") != 0 && read_file(output).find("E0220") != std::string::npos,
+          "a Stage-1 lazy function value retains its suspendable type");
 }
 
 int main(int argc, char** argv) {

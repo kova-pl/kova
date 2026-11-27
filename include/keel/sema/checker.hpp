@@ -491,6 +491,7 @@ private:
     std::vector<size_t> effect_parameters(const FnDecl& fn, const std::vector<SemTypeId>* types = nullptr);
     std::unordered_map<const FnDecl*, std::vector<size_t>> declared_effect_parameters_;
     void check_call_effects(uint8_t callee, std::string_view name, Span span, bool forwarded = false);
+    [[nodiscard]] bool is_lazy_import(ExprId use, std::string_view package, std::string_view name) const;
     void check_import_call_effects(ExprId call, uint8_t effects, std::string_view package,
                                    std::string_view name);
     bool requires_effect(uint8_t unavailable);
