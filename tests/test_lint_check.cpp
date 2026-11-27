@@ -366,6 +366,19 @@ void test_stage1_cross_package_generic_static(const std::string& compiler) {
             "a cross-package T::combine[U](...) call must trust the trait contract: " + result.err + result.out);
 }
 
+void test_stage1_private_static_type_access(const std::string& compiler) {
+    const auto main = repository_root(compiler) /
+        "tests/stage1_conformance/wfix_stage1_private_static_types/main.keel";
+    const auto result = run_check(compiler, {main.string()});
+    const auto diagnostics = result.err + result.out;
+    require(result.code == 1, "private types used through `::` must be rejected");
+    require(diagnostics.find("E0211") != std::string::npos,
+            "private static type access must report E0211: " + diagnostics);
+    require(diagnostics.find("HiddenStruct") != std::string::npos &&
+                diagnostics.find("HiddenEnum") != std::string::npos,
+            "both a private struct method and a private enum variant must be rejected: " + diagnostics);
+}
+
 void test_lint_fix(const std::string& compiler) {
     FixtureDirectory fixture;
     write_lint_project(fixture);
@@ -1295,6 +1308,7 @@ int main(int argc, char** argv) {
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
+        test_stage1_private_static_type_access(compiler);
         test_lint_fix(compiler);
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);
