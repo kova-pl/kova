@@ -227,15 +227,6 @@ inline std::vector<std::string> parse_source_imports(const SourceFileModel& mode
     return imports;
 }
 
-inline std::string parse_source_package(const SourceFileModel& model) {
-    for (const auto& line : model.lines) {
-        const auto text = detail::trim_copy(line);
-        if (!text.starts_with("package ")) continue;
-        return detail::trim_copy(text.substr(8));
-    }
-    return {};
-}
-
 struct InspectSymbol {
     std::string name;
     std::string qualified_name;
@@ -442,7 +433,7 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
             break;
         }
     } else {
-        package = parse_source_package(model);
+        package = detail::parse_source_package(model);
         imports = parse_source_imports(model);
     }
 
@@ -468,15 +459,12 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
 
     std::optional<detail::ProfileAttribution> attribution;
     if (!profile_options.report.empty()) {
-        attribution = detail::load_profile_attribution(profile_options, {canonical_file});
-        if (!symbol_filter.empty()) {
-            std::erase_if(attribution->sites, [&](const detail::AttributedHotSite& site) {
-                return std::ranges::none_of(selected, [&](const InspectSymbol& symbol) {
-                    return semantic ? symbol.qualified_name == site.profile.symbol
-                                    : site.matches_symbol(symbol.name);
+        attribution = detail::load_profile_attribution(profile_options, {canonical_file},
+            [&](const detail::AttributedHotSite& site) {
+                return symbol_filter.empty() || std::ranges::any_of(selected, [&](const InspectSymbol& symbol) {
+                    return semantic ? symbol.qualified_name == site.profile.symbol : site.matches_symbol(symbol.name);
                 });
             });
-        }
     }
 
     std::vector<std::string> optimization_opportunities;

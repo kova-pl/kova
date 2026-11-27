@@ -21,8 +21,10 @@ export function createTraceRecorder({symbols, buildId = symbols?.build_id,
       existing.hit_count++
       return
     }
-    hits.set(fn_id, {fn_id, first_call_order: hits.size, first_call_ms: time(),
-      phase: phases.at(-1).name, caller_fn_id: callerId >>> 0, hit_count: 1})
+    const first_call_ms = time()
+    const phase_index = phases.length - 1
+    hits.set(fn_id, {fn_id, first_call_order: hits.size, first_call_ms,
+      phase: phases[phase_index].name, phase_index, caller_fn_id: callerId >>> 0, hit_count: 1})
   }
 
   function markPhase(name) {

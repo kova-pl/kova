@@ -139,6 +139,8 @@ struct Stage1Effects {
     bool may_allocate = false;
     bool may_suspend = false;
     bool has_side_effects = false;
+    bool evacuates = false;
+    bool may_cold_err = false;
     std::vector<Stage1Allocation> allocations;
 };
 

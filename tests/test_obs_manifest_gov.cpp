@@ -1,4 +1,5 @@
 #include "keel/build/lint_tool.hpp"
+#include "keel/driver/stage1_bridge.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -165,7 +166,7 @@ void test_governance() {
         GovArtifactChange{"keel.perf-lock.json", perf, relaxed_perf},
         GovArtifactChange{"app.bmeta", bmeta, relaxed_bmeta},
     };
-    std::array trap_paths{TrapHandlerPath{"decide", "Continue", true, {"kind", "message", "pcs"}}};
+    std::array trap_paths{TrapHandlerPath{"decide", "IsolateTask", true, {"kind", "message", "pcs"}}};
     const auto fixture = [](std::string_view output, int timeouts, bool cancelled, bool clean) {
         return "{\"semantic_output_sha256\":\"" + keel::sema::content_hash(output) +
             "\",\"expected_error_buckets\":{\"timeout\":" + std::to_string(timeouts) +
@@ -213,9 +214,15 @@ void test_governance() {
     acks[3].scope = "app.bmeta:app::hot";
     check(count("E1901") == 0 && count("E1904") == 0);
     check(count("E1902") == 3 && count("E1903") == 1);
-    trap_paths[0] = {"decide", "Recover", std::nullopt,
+    trap_paths[0] = {"decide", "IsolateTask", std::nullopt,
                      {"kind", "message", "pcs", "pc_count", "holding_shared_lock"}};
     check(count("E1902") == 1);
+    for (const auto decision : {"AbortProcess", "PoisonAndAbort"}) {
+        trap_paths[0].decision = decision;
+        trap_paths[0].holding_shared_lock = true;
+        check(count("E1902") == 0);
+    }
+    trap_paths[0].decision = "IsolateTask";
     trap_paths[0].holding_shared_lock = false;
     for (const auto& changed : {fixture("other", 3, true, true), fixture("complete", 0, true, true),
                                 fixture("complete", 3, false, true), fixture("complete", 3, true, false)}) {
@@ -238,7 +245,7 @@ void test_governance() {
     check(count("E1901") == 2 && count("E1904") == 2);
 }
 
-void test_profile_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
+void test_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
     namespace fs = std::filesystem;
     namespace driver = keel::driver::detail;
     using keel::sema::JsonReader;
@@ -260,6 +267,98 @@ void test_profile_cli(const std::filesystem::path& compiler, const std::filesyst
         output.close();
         check(static_cast<bool>(output));
     };
+    write("local_trap.keel", R"(package local_trap
+enum TrapDecision { Continue }
+trait ErrorManagerV1 {
+    @no_suspend
+    fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision
+}
+struct Policy {}
+impl ErrorManagerV1 for Policy {
+    @no_suspend
+    fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision { TrapDecision.Continue }
+}
+)");
+    constexpr std::string_view standard_trap = R"(package standard_trap
+import std.err.{ErrorManagerV1, TrapDecision, TrapInfo}
+type Decision = TrapDecision
+struct Policy {}
+impl ErrorManagerV1 for Policy {
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> Decision {
+)";
+    write("unsafe_trap.keel", std::string(standard_trap) + "        return TrapDecision.IsolateTask\n    }\n}\n");
+    write("alias_trap.keel", std::string(standard_trap) + "        Decision.IsolateTask\n    }\n}\n");
+    write("guarded_trap.keel", std::string(standard_trap) +
+        "        if holding_shared_lock { return .PoisonAndAbort }\n        return .IsolateTask\n    }\n}\n");
+    for (const auto flag : {"--emit-sema-json", "--json"}) {
+        for (const auto& [file, unsafe] : {std::pair{"local_trap.keel", false}, {"guarded_trap.keel", false},
+                                          {"unsafe_trap.keel", true}, {"alias_trap.keel", true}}) {
+            const auto result = driver::run_process(compiler.string(), {"check", file, flag}, root.string());
+            if (result.status != int(unsafe)) std::cerr << result.out << result.err;
+            check(result.status == int(unsafe));
+            const auto doc = JsonReader(result.out).read();
+            check(std::ranges::count_if(doc.at("diagnostics").items(), [](const auto& diagnostic) {
+                return diagnostic.at("code").text() == "E1902";
+            }) == int(unsafe));
+        }
+    }
+
+    write("effects.keel", R"(package effects
+import std.err.{AnyError, ErrReport}
+import std.mem.{ArenaMgr}
+
+fn pure_value() -> i64 { return 42 }
+fn evacuate_value(arena: ArenaMgr) -> i64 {
+    return with (mem: arena) { arena.evacuate(42) }
+}
+fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
+fn construct() -> AnyError { return AnyError.msg("cold") }
+fn construct_from_report(report: ErrReport) -> AnyError { return AnyError.from_report(report) }
+fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
+fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
+fn access(err: AnyError) -> String { return err.code() }
+fn invoke(callback: fn() -> i64) -> i64 { return callback() }
+trait Read { fn read(self) -> i64 }
+fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
+extern "c" fn opaque() -> i64
+fn invoke_opaque() -> i64 { return unsafe { opaque() } }
+)");
+    const auto effects_json = driver::run_process(compiler.string(),
+        {"check", "effects.keel", "--emit-sema-json"}, root.string());
+    if (effects_json.status != 0) std::cerr << effects_json.out << effects_json.err;
+    check(effects_json.status == 0);
+    const auto effects_snapshot = keel::driver::parse_stage1_snapshot(effects_json.out);
+    check(effects_snapshot && effects_snapshot->has_body_facts);
+    KeelPerfLock effect_lock;
+    std::vector<bool> expected_effects;
+    const auto add_rule = [&](std::string_view name, bool evacuates, bool cold_err) {
+        const auto qualified = "effects." + std::string(name);
+        const auto& all = effects_snapshot->inferred_effects;
+        const auto facts = std::ranges::find(all, qualified, &keel::driver::Stage1Effects::function);
+        if (facts == all.end() || facts->evacuates != evacuates || facts->may_cold_err != cold_err)
+            std::cerr << "unexpected effects for " << qualified << '\n';
+        check(facts != all.end() && facts->evacuates == evacuates && facts->may_cold_err == cold_err);
+        effect_lock.forbid_effects.push_back({qualified, {"evacuate", "cold_err"}});
+        expected_effects.push_back(evacuates);
+        expected_effects.push_back(cold_err);
+    };
+    add_rule("pure_value", false, false);
+    add_rule("access", false, false);
+    add_rule("evacuate_value", true, false);
+    add_rule("caller", true, false);
+    for (const auto name : {"construct", "construct_from_report", "with_context", "with_field"})
+        add_rule(name, false, true);
+    add_rule("invoke", true, true);
+    add_rule("invoke_dyn", true, true);
+    add_rule("invoke_opaque", true, true);
+    const auto effects = effect_lock.check_effects(effects_json.out);
+    check(effects.size() == expected_effects.size());
+    for (size_t i = 0; i < effects.size(); ++i) {
+        const bool expected = expected_effects[i];
+        check(effects[i].observed == expected && effects[i].passed() == !expected);
+    }
+
     write("keel.mod", ".{name: \"app\"}\n");
     write("src/main.keel", R"(package app.main
 
@@ -285,7 +384,7 @@ pub fn build_batch(items: i64) -> String {
     const auto write_profile = [&](std::string_view build_id, std::uint32_t site_id) {
         write("profile with spaces.json", "{\"build_id\":" + obs_detail::quote(build_id) +
             ",\"metric\":\"alloc_bytes\",\"hot_sites\":[{\"site_id\":" + std::to_string(site_id) +
-            R"(,"symbol":"app.main.build_batch","cost":18446744073709551615,)"
+            ",\"symbol\":" + obs_detail::quote(site.symbol) + R"(,"cost":18446744073709551615,)"
             R"("call_path":["app.main.main","app.main.build_batch"],)"
             R"("candidate_fix":"reuse the per-request build buffer","verify_cmd":"keelc bench batch"}]})");
     };
@@ -348,6 +447,42 @@ pub fn build_batch(items: i64) -> String {
         check(unmapped.at("status").text() == "partial");
         check(unmapped.at("profile").at("hot_sites").items().empty());
         write_profile(manifest.build_id, site.site_id);
+
+        const auto package = package_virtual_prefix("app", "0.1.0", "aabbccdd");
+        site.virtual_file = package + "/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        const auto packaged_text = run({"--json"});
+        const auto packaged = JsonReader(packaged_text).read();
+        const auto& packaged_sites = packaged.at("profile").at("hot_sites").items();
+        check(packaged.at("status").text() == "ok" && packaged_sites.size() == 1);
+        check(packaged_sites.front().at("virtual_file").text() == site.virtual_file);
+        check(!packaged_sites.front().at("hir_hints").items().empty());
+
+        site.virtual_file = package + "/src/missing.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        const auto missing_text = run({"--json"});
+        const auto missing = JsonReader(missing_text).read();
+        check(missing.at("status").text() == "partial");
+        check(missing.at("profile").at("hot_sites").items().empty());
+        const auto& missing_paths = missing.at("profile").at("coverage").at("missing").items();
+        check(missing_paths.size() == 1 && missing_paths.front().text() == "unmapped virtual path " + site.virtual_file);
+        if (inspect) {
+            const auto filtered_text = run({"--json", "--symbol=other"});
+            check(JsonReader(filtered_text).read().at("status").text() == "ok");
+        }
+
+        site.symbol = "other.main.build_batch";
+        site.virtual_file = package_virtual_prefix("other", "0.1.0", "aabbccdd") + "/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        write_profile(manifest.build_id, site.site_id);
+        const auto unrelated_text = run({"--json"});
+        const auto unrelated = JsonReader(unrelated_text).read();
+        check(unrelated.at("status").text() == "ok" && unrelated.at("profile").at("hot_sites").items().empty());
+
+        site.symbol = "app.main.build_batch";
+        site.virtual_file = "/keel-ws/app/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        write_profile(manifest.build_id, site.site_id);
     }
 
     fs::copy_file(coro_fixture, root / "observed.keel");
@@ -383,5 +518,5 @@ int main(int argc, char** argv) {
     test_manifest();
     test_perf_lock();
     test_governance();
-    test_profile_cli(std::filesystem::absolute(argv[1]), argv[2]);
+    test_cli(std::filesystem::absolute(argv[1]), argv[2]);
 }

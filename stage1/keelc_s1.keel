@@ -33,7 +33,7 @@ extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String,
                                   wasm_debug: i64, kir: String) -> i64
 extern "c" fn keel_host_wasm_trace(project: i64, input: String, target: String, opt: i64,
                                  output: String, object: String, wasm_debug: i64, libraries: String, kir: String) -> i64
-extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, apply: i64, dry_run: i64) -> i64
+extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, target: String, apply: i64, dry_run: i64) -> i64
 extern "c" fn keel_host_observed_build(project: i64, input: String, kir: String, output: String, object: String,
     opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64) -> i64
 extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
@@ -883,6 +883,31 @@ fn stage1_analyzer_available() -> i64 {
     return 1
 }
 
+@export(symbol: "keel_stage1_verify_split_sources")
+fn stage1_verify_split_sources(entry_path: String, project: i64, target: String) -> String {
+    let st: CompilerState = st_new(false)
+    configure_annotation_target_triple(st, target)
+    write_state_cell(st.structured_output, 1)
+    write_state_cell(st.json_diagnostics, 1)
+    let starts: i64 = ivec_new()
+    let previous_width: i64 = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
+    let mut kir: String = ""
+    if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
+        kir = compile_program_to_kir(st, starts, 0)
+    }
+    let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
+    hir_modal_check_trap_decisions(st)
+    if error_count(st) == 0 && !str_eq(kir, "") { return "" }
+    let mut i: i64 = 0
+    while i < svec_len(st.diagnostic_strings) {
+        if str_eq(svec_get(st.diagnostic_strings, i + 3), "error") {
+            return svec_get(st.diagnostic_strings, i + 1) ++ ": " ++ svec_get(st.diagnostic_strings, i + 2)
+        }
+        i += 4
+    }
+    return "Stage-1 could not check the rewritten sources"
+}
+
 fn stage1_format_source(path: String, content: String) -> String {
     return fmt_format_source(content)
 }
@@ -961,7 +986,7 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     }
     if timings != 0 { timing_mark(timings, 1) }
     if !str_eq(opts.wasm_split_plan, "") {
-        let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, flag(opts.apply_plan), flag(opts.dry_run)) }
+        let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 {
             unsafe { keel_host_close_project(project) }
             if status < 0 { return 0 }

@@ -681,8 +681,7 @@ struct FixtureManifest {
         }
     }
     for (const auto& path : input.trap_paths) {
-        if ((path.decision == "Continue" || path.decision == "Recover") &&
-            path.holding_shared_lock != false)
+        if (path.decision == "IsolateTask" && path.holding_shared_lock != false)
             findings.push_back({"E1902", std::string(path.symbol), "recovery can run while holding a shared lock"});
         for (const auto field : {"kind", "message", "pcs", "pc_count", "holding_shared_lock"})
             if (std::ranges::find(path.preserved_trap_fields, field) == path.preserved_trap_fields.end())

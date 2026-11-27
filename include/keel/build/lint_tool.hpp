@@ -3,6 +3,7 @@
 #include "keel/build/manifest.hpp"
 #include "keel/build/obs_manifest.hpp"
 
+#include <functional>
 #include <limits>
 
 // The host driver reaches this adapter through ai_context.hpp. Keep the
@@ -66,30 +67,71 @@ struct ProfileAttribution {
     [[nodiscard]] std::string_view status() const { return missing.empty() ? "ok" : "partial"; }
 };
 
-inline std::map<std::string, std::string> profile_source_paths(const std::vector<std::string>& files) {
+inline std::string parse_source_package(const SourceFileModel& model) {
+    for (const auto& line : model.lines) {
+        const auto text = trim_copy(line);
+        if (text.starts_with("package ")) return trim_copy(text.substr(8));
+    }
+    return {};
+}
+
+inline std::map<std::string, std::string> profile_source_paths(const std::vector<std::string>& files,
+                                                             const build::ObsManifest& evidence) {
     std::map<std::string, std::string> result;
-    std::map<fs::path, std::string> package_names;
+    std::set<std::string> package_roots;
+    constexpr std::string_view prefix = "/keel-pkg/";
+    for (const auto& site : evidence.sites) {
+        if (!site.virtual_file.starts_with(prefix)) continue;
+        const auto end = site.virtual_file.find('/', prefix.size());
+        if (end != std::string::npos) package_roots.insert(site.virtual_file.substr(0, end));
+    }
+
+    struct PackageMappings {
+        build::PathVirtualizer workspace;
+        build::PathVirtualizer package;
+    };
+    std::map<fs::path, PackageMappings> mappings;
     for (const auto& file : files) {
         const auto root = find_project_root(file);
         if (root.empty()) continue;
-        auto [package, inserted] = package_names.try_emplace(root);
+        const auto [paths, inserted] = mappings.try_emplace(root);
         if (inserted) {
             build::Manifest manifest;
             std::string error;
-            if (build::parse_keel_mod(read_text_file(root / "keel.mod"), manifest, error))
-                package->second = std::move(manifest.name);
+            if (build::parse_keel_mod(read_text_file(root / "keel.mod"), manifest, error)) {
+                const auto real = canonical_string(root);
+                paths->second.workspace.add_mapping(real, build::workspace_virtual_prefix(manifest.name));
+                // A build-matched manifest supplies the package hash. Require
+                // a unique virtual root for the selected package name and version.
+                const auto expected = build::package_virtual_prefix(manifest.name, manifest.version, {}) + "-";
+                std::string package_root;
+                for (auto found = package_roots.lower_bound(expected);
+                     found != package_roots.end() && found->starts_with(expected); ++found) {
+                    const auto hash = std::string_view(*found).substr(expected.size());
+                    if (hash.empty() || hash.find_first_not_of("0123456789abcdef") != hash.npos) continue;
+                    if (!package_root.empty()) {
+                        package_root.clear();
+                        break;
+                    }
+                    package_root = *found;
+                }
+                if (!package_root.empty()) paths->second.package.add_mapping(real, std::move(package_root));
+            }
         }
-        if (package->second.empty()) continue;
-        build::PathVirtualizer paths;
-        paths.add_mapping(canonical_string(root), build::workspace_virtual_prefix(package->second));
-        const auto logical = paths.virtualize(file);
-        if (build::obs_detail::virtual_path(logical)) result.emplace(logical, file);
+        for (const auto* virtualizer : {&paths->second.workspace, &paths->second.package}) {
+            if (virtualizer->empty()) continue;
+            const auto logical = virtualizer->virtualize(file);
+            if (!build::obs_detail::virtual_path(logical)) continue;
+            const auto [source, unique] = result.emplace(logical, file);
+            if (!unique && source->second != file) source->second.clear();
+        }
     }
     return result;
 }
 
 inline ProfileAttribution load_profile_attribution(const ProfileOptions& options,
-                                                    const std::vector<std::string>& files) {
+                                                    const std::vector<std::string>& files,
+                                                    const std::function<bool(const AttributedHotSite&)>& select = {}) {
     ProfileAttribution result;
     build::ObsProfileReport report;
     try {
@@ -117,12 +159,39 @@ inline ProfileAttribution load_profile_attribution(const ProfileOptions& options
         result.missing.push_back("build_id mismatch");
         return result;
     }
+    if (report.hot_sites.empty()) return result;
 
-    const auto sources = profile_source_paths(files);
-    if (sources.empty() && !report.hot_sites.empty()) {
-        result.missing.push_back("source paths are missing workspace mappings");
-        return result;
-    }
+    const auto sources = profile_source_paths(files, manifest);
+    std::optional<std::vector<std::pair<std::string, std::string>>> source_symbols;
+    const auto relevant = [&](const AttributedHotSite& hot) {
+        if (sources.contains(hot.virtual_file)) return true;
+        constexpr std::string_view package_prefix = "/keel-pkg/";
+        const std::string_view path = hot.virtual_file;
+        if (path.starts_with(package_prefix)) {
+            const auto slash = path.find('/', package_prefix.size());
+            const auto version = path.find('@', package_prefix.size());
+            if (slash != path.npos && version < slash) {
+                const auto name = path.substr(package_prefix.size(), version - package_prefix.size());
+                if (sources.contains(build::workspace_virtual_prefix(name) + std::string(path.substr(slash))))
+                    return true;
+            }
+        }
+        if (!source_symbols) {
+            source_symbols.emplace();
+            for (const auto& file : files) {
+                const auto model = load_source_model(file, {});
+                const auto package = parse_source_package(model);
+                for (const auto& symbol : model.symbols)
+                    if (symbol.kind == "fn") source_symbols->emplace_back(package, symbol.name);
+            }
+        }
+        return std::ranges::any_of(*source_symbols, [&](const auto& identity) {
+            const auto& [package, name] = identity;
+            return hot.matches_symbol(name) && (hot.profile.symbol == name ||
+                (!package.empty() && (hot.profile.symbol.starts_with(package + ".") ||
+                                      hot.profile.symbol.starts_with(package + "::"))));
+        });
+    };
     std::map<std::uint32_t, const build::ObsSite*> anchors;
     for (const auto& site : manifest.sites) anchors.emplace(site.site_id, &site);
     for (auto& hot : report.hot_sites) {
@@ -132,8 +201,17 @@ inline ProfileAttribution load_profile_attribution(const ProfileOptions& options
             continue;
         }
         const auto& site = *anchor->second;
-        if (const auto source = sources.find(site.virtual_file); source != sources.end())
-            result.sites.push_back({std::move(hot), source->second, site.virtual_file, site.line, {}});
+        const auto source = sources.find(site.virtual_file);
+        AttributedHotSite attributed{std::move(hot), source == sources.end() ? std::string{} : source->second,
+            site.virtual_file, site.line, {}};
+        if (select && !select(attributed)) continue;
+        if (!attributed.file.empty()) {
+            result.sites.push_back(std::move(attributed));
+        } else if (relevant(attributed)) {
+            auto missing = "unmapped virtual path " + site.virtual_file;
+            if (std::ranges::find(result.missing, missing) == result.missing.end())
+                result.missing.push_back(std::move(missing));
+        }
     }
     return result;
 }

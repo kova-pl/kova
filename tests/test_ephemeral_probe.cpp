@@ -252,6 +252,18 @@ void test_probe_cli(const fs::path& scratch, const char* compiler, const char* f
     const auto denied = invoke("run", file, "at rfc6_p1_sensitive_anchors::observe capture {credential}");
     require(denied.status != 0 && JsonReader(denied.out).read().at("status").text() == "denied", "live sensitive denial");
 
+    const auto semantic = keel::driver::detail::run_process(compiler,
+        {"check", file.string(), "--emit-sema-json"}, scratch.string());
+    require(semantic.status == 0, semantic.out + semantic.err);
+    const ProbeCguSymbol observed{"rfc6_p1_sensitive_anchors.observe", "observe", "fixture-cgu", 0,
+        {{"tag", ProbeScalar::integer, {{"rfc6_p1_sensitive_anchors.RecordState", std::nullopt}}},
+         {"count", ProbeScalar::integer, {{"rfc6_p1_sensitive_anchors.Record", 0}}}}};
+    for (const auto* text : {"at rfc6_p1_sensitive_anchors::observe capture {tag}",
+                             "at rfc6_p1_sensitive_anchors::observe when tag == 1 capture {count}"}) {
+        const auto result = resolve_ephemeral_probe(parse(text), semantic.out, std::span{&observed, 1});
+        require(result.status() == ProbeStatus::denied, "payload-free sensitive variant exposed its tag");
+    }
+
     const auto test_file = scratch / "live_test.keel";
     write(test_file, R"(package probe_fixture
 fn observe(value: i64) -> i64 { return value }

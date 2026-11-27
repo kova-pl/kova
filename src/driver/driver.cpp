@@ -1008,6 +1008,15 @@ int run_cli(int argc, char** argv) {
             return 2;
         }
     }
+    if (!opts.wasm_split_plan.empty()) {
+        const auto companion = wasm_stage1_compiler();
+        if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
+            std::cerr << "WASM split plans require the Stage-1 frontend\n";
+            return 2;
+        }
+        std::vector<const char*> arguments(argv + 1, argv + argc);
+        return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
+    }
     return execute_impl(opts, nullptr, wasm_chunks);
 }
 
@@ -1180,13 +1189,16 @@ struct WasmSplitBuild {
     build::WasmSplitPlan plan;
     build::WasmTraceSymbols symbols;
     build::WasmSplitValidation validation;
+    build::WasmSplitSourceVerifier verify_sources;
     bool apply = false;
 };
 
 std::optional<WasmSplitBuild> prepare_wasm_split(const fs::path& path, const fs::path& root,
-                                                  bool apply, bool dry_run, ModuleLoader::Overlay& overlay) {
+                                                  bool apply, bool dry_run, ModuleLoader::Overlay& overlay,
+                                                  build::WasmSplitSourceVerifier verify_sources) {
     try {
-        WasmSplitBuild split{.root = root, .plan = build::WasmSplitPlan::parse(read_wasm_input(path)), .apply = apply};
+        WasmSplitBuild split{.root = root, .plan = build::WasmSplitPlan::parse(read_wasm_input(path)),
+            .verify_sources = std::move(verify_sources), .apply = apply};
         const auto bundled = fs::path(path.string() + ".symbols.json");
         if (fs::is_regular_file(bundled)) {
             split.symbols = build::WasmTraceSymbols::parse(read_wasm_input(bundled));
@@ -1213,8 +1225,8 @@ std::optional<WasmSplitBuild> prepare_wasm_split(const fs::path& path, const fs:
             std::cout << split.validation.json();
             return {};
         }
-        std::map<std::string, std::string> preview;
-        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, root, true, &preview);
+        build::WasmSplitSources preview;
+        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, root, true, split.verify_sources, &preview);
         if (dry_run || !edits.ok) std::cout << edits.json();
         if (!edits.ok) return {};
         for (auto& [file, source] : preview) overlay.insert_or_assign((root / file).string(), std::move(source));
@@ -1292,7 +1304,7 @@ int finish_wasm_split(const build::WasmChunkPlan& chunks, const fs::path& destin
     report.saved_bytes = static_cast<int64_t>(report.before_first_load_bytes) - static_cast<int64_t>(report.after_first_load_bytes);
     report.saved_pct = build::wasm_split_detail::percent(static_cast<double>(report.saved_bytes), report.before_first_load_bytes);
     if (split.apply) {
-        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, split.root, false);
+        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, split.root, false, split.verify_sources);
         std::cout << edits.json();
         if (!edits.ok) return 1;
     }
@@ -2462,15 +2474,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
-    std::optional<WasmSplitBuild> requested_split;
-    ModuleLoader::Overlay split_overlay;
     if (!opts.wasm_split_plan.empty() && !split) {
-        if (overlay) split_overlay = *overlay;
-        requested_split = prepare_wasm_split(opts.wasm_split_plan, wasm_project_root(opts.input_path, project),
-                                             opts.apply_plan, opts.dry_run, split_overlay);
-        if (!requested_split || opts.dry_run) return requested_split ? 0 : 1;
-        split = &*requested_split;
-        overlay = &split_overlay;
+        std::cerr << "WASM split plans require the Stage-1 frontend\n";
+        return 2;
     }
     if (split && !stage1_kir.empty()) {
         try {
@@ -5008,14 +5014,38 @@ extern "C" const char* keel_host_project_error() { return host_project_error.c_s
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
 
-extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan, int64_t apply, int64_t dry_run) {
+#if defined(_MSC_VER)
+extern "C" const char* keel_stage1_verify_split_sources(const char*, int64_t, const char*);
+#pragma comment(linker, "/alternatename:keel_stage1_verify_split_sources=keel_missing_split_source_verifier")
+extern "C" const char* keel_missing_split_source_verifier(const char*, int64_t, const char*) {
+    return nullptr;
+}
+#else
+extern "C" __attribute__((weak))
+const char* keel_stage1_verify_split_sources(const char*, int64_t, const char*) {
+    return nullptr;
+}
+#endif
+
+extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan, const char* target,
+                                                 int64_t apply, int64_t dry_run) {
     auto& project = host_project(handle);
     if (project.inputs.size() != 1) {
         std::cerr << "error: WASM split plan requires exactly one application entry\n";
         return 1;
     }
     const auto root = wasm_project_root(project.inputs.front(), {project.root, project.x_dependency});
-    project.wasm_split = prepare_wasm_split(plan, root, apply != 0, dry_run != 0, project.overlay);
+    const auto verify_sources = [root, input = project.inputs.front(), project_root = project.root, target = std::string(target),
+                      base_overlay = project.overlay, x_dependency = project.x_dependency](
+                         const build::WasmSplitSources& candidates) -> std::string {
+        HostProject candidate{.root = project_root, .overlay = base_overlay, .x_dependency = x_dependency};
+        for (const auto& [file, source] : candidates)
+            candidate.overlay.insert_or_assign((root / file).string(), source);
+        const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&candidate));
+        const auto* diagnostic = keel_stage1_verify_split_sources(input.c_str(), handle, target.c_str());
+        return diagnostic ? diagnostic : "Stage-1 source verifier is unavailable";
+    };
+    project.wasm_split = prepare_wasm_split(plan, root, apply != 0, dry_run != 0, project.overlay, verify_sources);
     return !project.wasm_split ? 1 : dry_run ? -1 : 0;
 }
 

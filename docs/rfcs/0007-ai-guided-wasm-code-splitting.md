@@ -26,7 +26,7 @@ instance.exports.export_pdf()
 const json = trace.exportTrace()
 ```
 
-The recorder starts in `boot`. Browser tooling can call `installBrowserGlobal()` to expose `__keelTrace.markPhase`, `exportTrace`, and `downloadTrace`. Save the result as `keel-wasm-trace.json`. Schema `keel.wasm-trace.v1` contains `build_id`, `phases[]` with relative monotonic `start_ms` and `end_ms`, and `hits[]` with `fn_id`, zero-based `first_call_order`, `first_call_ms`, `phase`, `caller_fn_id`, and `hit_count`. `total_unique_functions` equals the number of hit records. `hit_count` counts delivered host events, typically one per function with first-touch instrumentation.
+The recorder starts in `boot`. Browser tooling can call `installBrowserGlobal()` to expose `__keelTrace.markPhase`, `exportTrace`, and `downloadTrace`. Save the result as `keel-wasm-trace.json`. Schema `keel.wasm-trace.v1` contains `build_id`, `phases[]` with relative monotonic `start_ms` and `end_ms`, and `hits[]` with `fn_id`, zero-based `first_call_order`, `first_call_ms`, `phase`, zero-based `phase_index`, `caller_fn_id`, and `hit_count`. The index identifies the interval when phase names and timestamps repeat. Older traces can omit it when the interval is unambiguous. `total_unique_functions` equals the number of hit records. `hit_count` counts delivered host events, typically one per function with first-touch instrumentation.
 
 ## 2. Analyze the trace and propose a plan
 
