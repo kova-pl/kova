@@ -51,6 +51,69 @@ keel_cleanup_node_t* keel_cleanup_top(void);
 void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason);
 
 typedef enum {
+    KEEL_SLOT_DOMAIN,
+    KEEL_SLOT_SCOPED,
+} keel_slot_kind_t;
+
+typedef enum {
+    KEEL_SCOPED_SLOT_CAPABILITY,
+    KEEL_SCOPED_SLOT_NET_EGRESS,
+} keel_scoped_slot_id_t;
+
+typedef struct keel_scoped_slot {
+    keel_cleanup_node_t cleanup;
+    keel_scoped_slot_id_t id;
+    const void* value;
+    void (*dispose)(struct keel_scoped_slot*);
+} keel_scoped_slot_t;
+
+/* A scoped binding follows the execution and is detached on unwind. The
+ * storage and value must stay live until the binding is popped or unwound. */
+void keel_scoped_slot_push(keel_scoped_slot_t* slot, keel_scoped_slot_id_t id,
+                           const void* value, void (*dispose)(keel_scoped_slot_t*));
+void keel_scoped_slot_pop(keel_scoped_slot_t* slot);
+const void* keel_scoped_slot_current(keel_scoped_slot_id_t id);
+
+enum {
+    KEEL_CAP_FS_READ             = 1u << 0,
+    KEEL_CAP_FS_WRITE            = 1u << 1,
+    KEEL_CAP_NET_EGRESS          = 1u << 2,
+    KEEL_CAP_NET_LISTEN          = 1u << 3,
+    KEEL_CAP_SPAWN               = 1u << 4,
+    KEEL_CAP_CLOCK               = 1u << 5,
+    KEEL_CAP_ENV                 = 1u << 6,
+    KEEL_CAP_UNRESTRICTED_EGRESS = 1u << 7,
+};
+
+typedef struct {
+    uint64_t mask;
+} keel_attenuation_cap_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(keel_attenuation_cap_t) == 8, "keel_attenuation_cap_t must be 8 bytes");
+#else
+_Static_assert(sizeof(keel_attenuation_cap_t) == 8, "keel_attenuation_cap_t must be 8 bytes");
+#endif
+
+typedef struct {
+    keel_scoped_slot_t slot;
+    keel_attenuation_cap_t effective;
+    keel_attenuation_cap_t previous;
+} keel_cap_scope_t;
+
+keel_attenuation_cap_t keel_cap_current(void);
+keel_attenuation_cap_t keel_cap_intersect(keel_attenuation_cap_t captured, keel_attenuation_cap_t caller);
+/* Capture at closure/spawn creation. Push the captured cap at entry. */
+keel_attenuation_cap_t keel_cap_snapshot(void);
+/* Caller-owned storage allows stack binding with zero allocations. */
+void keel_cap_scope_push(keel_cap_scope_t* scope, keel_attenuation_cap_t captured);
+void keel_cap_scope_pop(keel_cap_scope_t* scope);
+/* The returned token must be passed to the matching LIFO pop. */
+keel_attenuation_cap_t keel_cap_push_attenuated(keel_attenuation_cap_t cap);
+void keel_cap_pop(keel_attenuation_cap_t prev);
+bool keel_cap_require(uint64_t bit);
+
+typedef enum {
     KEEL_TRAP_KIND_RUNTIME = 0,
     KEEL_TRAP_KIND_QUOTA_EXCEEDED,
     KEEL_TRAP_KIND_BOUNDS_OUT_OF_RANGE,
@@ -144,6 +207,8 @@ struct keel_domain {
         keel_shutdown_fn fn;
         void* ctx;
     } shutdown_hooks[KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS];
+    /* DomainSlot set at boot, shared by executions in this domain. */
+    keel_attenuation_cap_t capability_ceiling;
 };
 
 typedef struct {
@@ -156,6 +221,8 @@ typedef struct {
 } keel_task_scope_t;
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed);
+void keel_domain_boot_with_cap(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes,
+                               uint64_t rng_seed, keel_attenuation_cap_t ceiling);
 /* Register before shutdown. Hooks in a phase run in registration order. The
  * first shutdown caller executes the hooks. Reentrant calls return immediately. */
 bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,

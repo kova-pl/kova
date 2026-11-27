@@ -44,6 +44,48 @@ void require(bool check, const char* message) {
     std::abort();
 }
 
+void test_attenuation_cap() {
+    const auto ambient = keel_cap_current();
+    keel_domain_t domain;
+    keel_domain_boot_with_cap(&domain, 1, 0, 1, {KEEL_CAP_FS_READ | KEEL_CAP_FS_WRITE});
+    auto** frame_slot = keel_current_frame_slot();
+    auto* saved_frame = *frame_slot;
+    auto frame = *saved_frame;
+    frame.domain = &domain;
+    *frame_slot = &frame;
+
+    auto creation = keel_cap_push_attenuated({KEEL_CAP_FS_READ | KEEL_CAP_NET_EGRESS});
+    auto captured = keel_cap_snapshot();
+    require(captured.mask == KEEL_CAP_FS_READ, "capture is bounded by the domain and creation scope");
+    keel_cap_pop(creation);
+
+    keel_cap_scope_t invocation;
+    keel_cap_scope_push(&invocation, captured);
+    auto nested = keel_cap_push_attenuated({UINT64_MAX});
+    require(keel_cap_require(KEEL_CAP_FS_READ) && !keel_cap_require(KEEL_CAP_FS_WRITE),
+            "a nested scope cannot restore removed rights");
+    keel_cap_pop(nested);
+    keel_cap_scope_pop(&invocation);
+
+    auto caller = keel_cap_push_attenuated({KEEL_CAP_FS_WRITE});
+    require(keel_cap_intersect(captured, keel_cap_current()).mask == 0,
+            "invocation intersects the closure cap and caller cap");
+    keel_trap_info_t trap{};
+    require(!keel_rt_isolate_call(+[](void* arg) -> int64_t {
+        auto cap = *static_cast<keel_attenuation_cap_t*>(arg);
+        keel_cap_push_attenuated(cap);
+        require(keel_cap_current().mask == 0, "invocation sees the intersection");
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "attenuated closure trap");
+        return 0;
+    }, &captured, nullptr, nullptr, nullptr, &trap) && trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC,
+            "trap unwinds the closure scope");
+    require(keel_cap_current().mask == KEEL_CAP_FS_WRITE, "unwind restores caller capability");
+    keel_cap_pop(caller);
+
+    *frame_slot = saved_frame;
+    require(keel_cap_current().mask == ambient.mask, "leaving domain restores ambient capability");
+}
+
 struct IoPair {
     intptr_t reader;
     intptr_t writer;
@@ -1491,6 +1533,7 @@ void test_osfs_failed_write_cleans_up() {
 }  // namespace
 
 int main() {
+    test_attenuation_cap();
 #if !defined(_WIN32)
     test_osfs_temp_entry_identity();
     test_osfs_failed_write_cleans_up();

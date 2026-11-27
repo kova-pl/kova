@@ -23,8 +23,101 @@ static void unlock_gate(atomic_flag* gate) {
     atomic_flag_clear_explicit(gate, memory_order_release);
 }
 
+static void scoped_slot_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    keel_scoped_slot_t* slot = ctx;
+    if (slot->dispose) slot->dispose(slot);
+}
+
+static keel_scoped_slot_t* scoped_slot_find(keel_scoped_slot_id_t id) {
+    for (keel_cleanup_node_t* node = keel_cleanup_top(); node; node = node->prev) {
+        if (!node->armed || node->fn != scoped_slot_cleanup) continue;
+        keel_scoped_slot_t* slot = node->ctx;
+        if (slot->id == id) return slot;
+    }
+    return NULL;
+}
+
+void keel_scoped_slot_push(keel_scoped_slot_t* slot, keel_scoped_slot_id_t id,
+                           const void* value, void (*dispose)(keel_scoped_slot_t*)) {
+    slot->id = id;
+    slot->value = value;
+    slot->dispose = dispose;
+    keel_cleanup_push(&slot->cleanup, KEEL_CLEANUP_KIND_EVIDENCE, scoped_slot_cleanup, slot);
+}
+
+void keel_scoped_slot_pop(keel_scoped_slot_t* slot) {
+    if (scoped_slot_find(slot->id) != slot) keel_rt_fatal_trap("scoped slot pop out of order");
+    keel_cleanup_remove(&slot->cleanup);
+    scoped_slot_cleanup(slot, KEEL_CLEANUP_NORMAL);
+}
+
+const void* keel_scoped_slot_current(keel_scoped_slot_id_t id) {
+    keel_scoped_slot_t* slot = scoped_slot_find(id);
+    return slot ? slot->value : NULL;
+}
+
+keel_attenuation_cap_t keel_cap_intersect(keel_attenuation_cap_t captured, keel_attenuation_cap_t caller) {
+    return (keel_attenuation_cap_t){captured.mask & caller.mask};
+}
+
+keel_attenuation_cap_t keel_cap_current(void) {
+    const keel_domain_t* domain = keel_current_frame()->domain;
+    keel_attenuation_cap_t ceiling = domain ? domain->capability_ceiling
+                                           : (keel_attenuation_cap_t){UINT64_MAX};
+    const keel_attenuation_cap_t* scoped = keel_scoped_slot_current(KEEL_SCOPED_SLOT_CAPABILITY);
+    return scoped ? keel_cap_intersect(*scoped, ceiling) : ceiling;
+}
+
+keel_attenuation_cap_t keel_cap_snapshot(void) {
+    return keel_cap_current();
+}
+
+static void cap_scope_push(keel_cap_scope_t* scope, keel_attenuation_cap_t cap,
+                           void (*dispose)(keel_scoped_slot_t*)) {
+    scope->previous = keel_cap_current();
+    scope->effective = keel_cap_intersect(cap, scope->previous);
+    keel_scoped_slot_push(&scope->slot, KEEL_SCOPED_SLOT_CAPABILITY, &scope->effective, dispose);
+}
+
+void keel_cap_scope_push(keel_cap_scope_t* scope, keel_attenuation_cap_t captured) {
+    cap_scope_push(scope, captured, NULL);
+}
+
+void keel_cap_scope_pop(keel_cap_scope_t* scope) {
+    keel_scoped_slot_pop(&scope->slot);
+}
+
+static void cap_scope_free(keel_scoped_slot_t* slot) { free(slot); }
+
+keel_attenuation_cap_t keel_cap_push_attenuated(keel_attenuation_cap_t cap) {
+    keel_cap_scope_t* scope = malloc(sizeof(*scope));
+    if (!scope) keel_rt_fatal_trap("capability scope allocation failed");
+    cap_scope_push(scope, cap, cap_scope_free);
+    return scope->previous;
+}
+
+void keel_cap_pop(keel_attenuation_cap_t prev) {
+    keel_scoped_slot_t* slot = scoped_slot_find(KEEL_SCOPED_SLOT_CAPABILITY);
+    if (!slot || slot->dispose != cap_scope_free || ((keel_cap_scope_t*)slot)->previous.mask != prev.mask) {
+        keel_rt_fatal_trap("capability pop does not match active scope");
+    }
+    keel_scoped_slot_pop(slot);
+}
+
+bool keel_cap_require(uint64_t bit) {
+    return (keel_cap_current().mask & bit) == bit;
+}
+
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
+    keel_domain_boot_with_cap(dom, domain_id, budget_bytes, rng_seed,
+                              (keel_attenuation_cap_t){UINT64_MAX});
+}
+
+void keel_domain_boot_with_cap(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes,
+                               uint64_t rng_seed, keel_attenuation_cap_t ceiling) {
     memset(dom, 0, sizeof(*dom));
+    dom->capability_ceiling = ceiling;
     dom->domain_id = domain_id;
     dom->rng_seed = rng_seed ? rng_seed : 0x517CC1B727220A95ULL;
     dom->root_budget_bytes = budget_bytes;
