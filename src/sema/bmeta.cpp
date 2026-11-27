@@ -726,9 +726,34 @@ std::string spell_type(const AstContext& ast, TypeId type) { return source_type(
 
 std::string spell_type(const TypePool& types, SemTypeId type) { return semantic_type(types, type); }
 
+static std::string_view inline_mode(const BmetaAnnotation& annotation) {
+    if (annotation.args.empty()) return "hint";
+    if (annotation.args.size() == 1 ||
+        (annotation.args.size() == 2 && annotation.args.front() == "."))
+        return annotation.args.back();
+    return {};
+}
+
+bool BmetaFnContract::can_inline_accessor(size_t kir_ops, bool public_layout_only) const {
+    return kir_ops <= 16 && public_layout_only &&
+        std::ranges::any_of(annotations, [](const auto& annotation) {
+            if (annotation.name != "inline") return false;
+            const auto mode = inline_mode(annotation);
+            return mode == "always" || mode == "hint";
+        });
+}
+
 BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, const SemaResult& sema) {
     BmetaSummary out;
     out.package_name = join(file.package_path, ".");
+    for (const auto& source : ast.source_imports) {
+        if (source.package_path != file.package_path) continue;
+        for (const auto& import : source.imports) {
+            if (import.is_lazy) out.lazy_imports.push_back(join(import.path, "."));
+        }
+    }
+    std::ranges::sort(out.lazy_imports);
+    out.lazy_imports.erase(std::unique(out.lazy_imports.begin(), out.lazy_imports.end()), out.lazy_imports.end());
     for (const auto id : file.decls) {
         const auto& node = ast.decls.get(id.index);
         if (node.package_name != out.package_name) continue;
@@ -918,10 +943,11 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     }
     if (!out.required_features.empty())
         target_extension = ",\"required_features\":" + strings(out.required_features) + target_extension;
+    const auto lazy_extension = out.lazy_imports.empty() ? "" : ",\"lazy_imports\":" + strings(out.lazy_imports);
     const std::string body = "{\"package\":" + quote(out.package_name) + ",\"aliases\":" + array(aliases) +
         ",\"structs\":" + array(structs) + ",\"enums\":" + array(enums) + ",\"traits\":" + array(traits) +
         ",\"methods\":" + array(methods) + ",\"fns\":" + array(functions) +
-        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + constants_extension + target_extension + "}";
+        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + constants_extension + lazy_extension + target_extension + "}";
     out.semantic_fingerprint = fingerprint(body);
     out.semantic_hash_hex = content_hash(body);
     const auto digest = quote(hex64(out.semantic_fingerprint));
@@ -947,6 +973,8 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
         result.semantic_hash_hex = root.at("sha256").text();
         if (result.semantic_hash_hex.empty()) result.semantic_hash_hex = content_hash(summary.source);
         result.package_name = summary.at("package").text();
+        for (const auto& path : summary.at("lazy_imports").items())
+            result.lazy_imports.push_back(path.text());
         result.canonical_json = json;
         for (const auto* source : {&root, &summary}) {
             for (const auto* key : {"required_features", "required_extensions"}) {
@@ -1181,6 +1209,17 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         if (contract.effect_mask & Pure) fn.annotations.push_back({{}, "pure", {}});
         if (contract.effect_mask & NoAlloc) fn.annotations.push_back({{}, "no_alloc", {}});
         if (contract.effect_mask & NoSuspend) fn.annotations.push_back({{}, "no_suspend", {}});
+        for (const auto& annotation : contract.annotations) {
+            if (annotation.name != "inline") continue;
+            const auto mode = inline_mode(annotation);
+            if (mode != "hint" && mode != "always" && mode != "never") continue;
+            Annotation restored{{}, "inline", {}};
+            if (!annotation.args.empty()) {
+                restored.args.push_back(join(annotation.args, ""));
+                restored.arguments.push_back({{}, ast.add_expr({{}, InferredVariantExpr{std::string(mode)}})});
+            }
+            fn.annotations.push_back(std::move(restored));
+        }
         for (const auto& effect_param : contract.effects_of) {
             Annotation annotation{{}, "effects_of", {effect_param}};
             annotation.arguments.push_back({{}, parse_expression(effect_param)});

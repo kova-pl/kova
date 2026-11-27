@@ -4,6 +4,7 @@
 #include "keel/frontend/parser.hpp"
 #include "keel/frontend/formatter.hpp"
 #include "keel/common/source.hpp"
+#include "keel/driver/query_session.hpp"
 #include "../src/driver/fmt_tool.hpp"
 
 #include <algorithm>
@@ -844,7 +845,107 @@ fn cleanup() {
     check(format_source({source.path(), formatted}) == formatted, "cleanup formatting is idempotent");
 }
 
-int main() {
+void test_lazy_imports(const std::filesystem::path& compiler_directory) {
+    const auto fixtures = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    const auto positive = (fixtures / "rfc2_pos_lazy.keel").string();
+    const auto negative = (fixtures / "rfc2_neg_lazy.keel").string();
+    const keel::SourceFile source(positive, read_file(positive));
+    keel::AstContext ast;
+    keel::DiagEngine diagnostics;
+    keel::Lexer lexer(source, diagnostics);
+    const auto tokens = lexer.tokenize();
+    keel::Parser parser(source, tokens, ast, diagnostics);
+    const auto parsed = parser.parse_file();
+    check(!diagnostics.has_errors() && parsed.imports.size() == 2 &&
+              parsed.imports[0].is_lazy && parsed.imports[1].is_lazy &&
+              parsed.imports[1].items == std::vector<std::string>{"route_value"},
+          "parse package and selected lazy imports");
+    const auto formatted = format_source({positive, "lazy\t import rfc2_routes.{ route_value as mount }\n"});
+    check(formatted == "lazy import rfc2_routes.{route_value as mount}\n", "format lazy import");
+
+    keel::driver::SemanticQuerySession compiler;
+    const auto [positive_snapshot, allowed] = compiler.analyze(positive);
+    check(positive_snapshot && allowed && allowed->semantics && !allowed->diagnostics.has_errors() &&
+              allowed->semantics->lazy_calls.size() == 2,
+          "suspendable functions can call lazy imports and retain the suspension effect");
+    const auto [negative_snapshot, forbidden] = compiler.analyze(negative);
+    check(negative_snapshot && forbidden && std::ranges::count_if(forbidden->diagnostics.diagnostics(),
+              [](const auto& diagnostic) {
+                  return diagnostic.code == "E0920" &&
+                      diagnostic.message == "cannot call lazy-imported module inside @no_suspend function";
+              }) == 2, "Stage-0 rejects qualified and selected lazy calls in @no_suspend");
+
+    const auto wrapped = (fixtures / "rfc2_neg_lazy_value.keel").string();
+    const auto [wrapped_snapshot, indirect] = compiler.analyze(wrapped);
+    check(wrapped_snapshot && indirect &&
+              std::ranges::any_of(indirect->diagnostics.diagnostics(),
+                  [](const auto& diagnostic) { return diagnostic.code == "E0220"; }),
+          "a Stage-0 lazy function value retains its suspendable type");
+
+    const auto* metadata = allowed ? allowed->bmeta() : nullptr;
+    check(metadata && metadata->lazy_imports == std::vector<std::string>{"rfc2_test.rfc2_routes"},
+          "metadata contains sorted unique lazy package names");
+    if (!metadata) return;
+    keel::sema::BmetaSummary decoded;
+    std::string error;
+    const bool decoded_ok = keel::sema::BmetaReader::parse(metadata->canonical_json, decoded, error);
+    check(decoded_ok && decoded.lazy_imports == metadata->lazy_imports && decoded.pub_fns.size() == 1 &&
+              decoded.pub_fns[0].can_inline_accessor(16, true) &&
+              !decoded.pub_fns[0].can_inline_accessor(17, true) &&
+              !decoded.pub_fns[0].can_inline_accessor(1, false),
+          "metadata preserves the inline marker with a 16-op public-layout budget");
+
+    TempDirectory directory("keelc_lazy_import");
+#if defined(_WIN32)
+    constexpr std::string_view suffix = ".exe";
+#else
+    constexpr std::string_view suffix = "";
+#endif
+    const auto output = (directory.path / "compiler.txt").string();
+    const auto run_compiler = [&](const char* name, const std::string& arguments) {
+        const auto executable = (compiler_directory / (std::string(name) + std::string(suffix))).string();
+        auto command = "\"" + executable + "\" " + arguments + " > \"" + output + "\" 2>&1";
+#if defined(_WIN32)
+        command = "\"" + command + "\"";
+#endif
+        return std::system(command.c_str());
+    };
+    const auto run_stage1 = [&](const std::string& arguments) {
+        return run_compiler("keelc-stage1", arguments);
+    };
+    check(run_stage1("check \"" + positive + "\" --emit-bmeta") == 0 &&
+              read_file(output) == metadata->canonical_json,
+          "Stage-0 and Stage-1 produce byte-identical lazy and inline metadata");
+    const auto rejected = run_stage1("check \"" + negative + "\"");
+    const auto messages = read_file(output);
+    const auto first = messages.find("E0920");
+    check(rejected != 0 && first != std::string::npos && messages.find("E0920", first + 5) != std::string::npos,
+          "Stage-1 rejects both forms of lazy calls in @no_suspend");
+    check(run_stage1("check \"" + wrapped + "\"") != 0 && read_file(output).find("E0220") != std::string::npos,
+          "a Stage-1 lazy function value retains its suspendable type");
+    const auto plan_args = "check \"" + positive + "\" --target=wasm32-unknown-unknown --wasm-chunks=layered --release";
+    const auto stage0_status = run_compiler("keelc-bootstrap", plan_args);
+    const auto map = read_file(output);
+    check(stage0_status == 0 && map.find("chunk_rfc2_test_rfc2_routes.") != std::string::npos &&
+              map.find("\"preload\":{") != std::string::npos,
+          "Stage-0 CLI emits the layered import map");
+    check(run_stage1(plan_args) == 0 && read_file(output) == map,
+          "Stage-1 CLI emits the same layered import map");
+
+    const auto width = (fixtures / "rfc2_width.keel").string();
+    const auto width_args = "check \"" + width + "\" --wasm-chunks=single --emit-bmeta --target=";
+    check(run_stage1(width_args + "wasm32-unknown-unknown") == 0 &&
+              read_file(output).find("only_32") != std::string::npos &&
+              read_file(output).find("4294967295") != std::string::npos,
+          "Stage-1 wasm32 selects 32-bit cfg and usize constant evaluation");
+    check(run_stage1(width_args + "wasm64-unknown-unknown") == 0 &&
+              read_file(output).find("only_64") != std::string::npos &&
+              read_file(output).find("18446744073709551615") != std::string::npos,
+          "Stage-1 wasm64 selects 64-bit cfg and usize constant evaluation");
+}
+
+int main(int argc, char** argv) {
+    if (argc > 0) test_lazy_imports(std::filesystem::absolute(argv[0]).parent_path());
     test_cleanup_syntax();
     test_modal_reference_syntax();
     test_lexer_asi_and_comments();

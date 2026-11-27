@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,11 @@
 namespace keel::build {
 
 struct CachedActionResult;
+struct WasmChunk;
+
+// The emitter receives the chunk's own sources and logical imports. Its
+// output must be independent of both upstream uses and dependency binaries.
+using WasmChunkCompiler = std::function<bool(const WasmChunk&, std::string&, std::string&)>;
 
 inline constexpr uint32_t kSpecializationAbiRevision = 1;
 

@@ -289,6 +289,7 @@ struct ExprNode {
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
         MatchExpr, SelectExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, InvariantExpr, ErrorExpr>
         kind;
+    size_t import_scope = 0;  // One-based source import index, when lazy imports are present.
 };
 
 // ---------------- Statements ----------------
@@ -454,6 +455,13 @@ struct ImportDecl {
     std::string alias;
     std::vector<std::string> items;
     std::map<std::string, std::string> item_aliases{};
+    bool is_lazy = false;
+};
+
+struct SourceImports {
+    std::string source_path;
+    std::vector<std::string> package_path;
+    std::vector<ImportDecl> imports;
 };
 
 struct AstContext {
@@ -462,6 +470,7 @@ struct AstContext {
     Pool<StmtNode> stmts;
     Pool<DeclNode> decls;
     Pool<MatchPattern> patterns;
+    std::vector<SourceImports> source_imports;
 
     PatternId add_pattern(MatchPattern node) { return PatternId{patterns.emplace(std::move(node))}; }
     TypeId add_type(TypeNode node) { return TypeId{types.emplace(std::move(node))}; }
