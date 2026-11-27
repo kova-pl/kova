@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -11,6 +13,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -23,6 +26,8 @@ ROOT = SUITE.parent.parent
 SUITE_NAME = "b13_compiler_lsp"
 LSP_BENCH = SUITE / "lsp_bench.mjs"
 DARWIN_TIME = Path("/usr/bin/time")
+BACKEND_RSP_NAME = "keel_backend_libs.rsp"
+REPORT_LOCK_NAME = ".b13-results.lock"
 
 FULL_PACKAGES = 500
 SMOKE_PACKAGES = 30
@@ -65,6 +70,10 @@ PROVENANCE_TRAILER = (
     r"^## Provenance\n\n```json\n(.*?)\n```\n\n"
     r"Report JSON SHA-256 `([0-9a-f]{64})`\n\Z"
 )
+IMPORT_RE = re.compile(
+    r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+)
+VIRTUAL_IMPORTS = {"std.io", "std.build", "std.meta"}
 
 
 def require(condition: object, message: str) -> None:
@@ -112,14 +121,44 @@ def default_keelc() -> Path:
 def runtime_archive(keelc: Path) -> Path:
     compiler_dir = keelc.resolve().parent
     candidates = (
+        compiler_dir / "lib" / "libkeel_rt.a",
         compiler_dir / "libkeel_rt.a",
+        compiler_dir.parent / "libkeel_rt.a",
         compiler_dir.parent / "lib" / "libkeel_rt.a",
-        ROOT / "build" / "libkeel_rt.a",
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError(f"libkeel_rt.a not found beside {keelc}")
+    raise FileNotFoundError(
+        f"libkeel_rt.a not found beside {keelc}, in its build parent, "
+        "or in the packaged lib/ directory"
+    )
+
+
+def backend_response_file(keelc: Path, runtime: Path | None = None) -> Path:
+    configured = os.environ.get("KEEL_BACKEND_RSP")
+    if configured:
+        path = Path(configured).expanduser().resolve()
+        require(path.is_file(), f"KEEL_BACKEND_RSP is not a file: {path}")
+        require(path.stat().st_size > 0, f"KEEL_BACKEND_RSP is empty: {path}")
+        return path
+
+    runtime = runtime or runtime_archive(keelc)
+    compiler_dir = keelc.resolve().parent
+    candidates = (
+        compiler_dir / BACKEND_RSP_NAME,
+        compiler_dir.parent / BACKEND_RSP_NAME,
+        runtime.parent / BACKEND_RSP_NAME,
+    )
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate.resolve()
+    raise FileNotFoundError(
+        f"self-link preflight failed: {BACKEND_RSP_NAME} was not found. "
+        "This benchmark requires a source build of keelc or KEEL_BACKEND_RSP "
+        "pointing at the matching response file; standalone release tarballs "
+        "omit the self-link inputs."
+    )
 
 
 def cpu_name() -> str:
@@ -161,6 +200,66 @@ def command_text(args: list[str], timeout: int = 30) -> str:
     completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     require(completed.returncode == 0, f"{' '.join(args)} exited {completed.returncode}")
     return completed.stdout.strip()
+
+
+def _signal_process_group(process: subprocess.Popen, sig: signal.Signals) -> None:
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _process_group_exists(process: subprocess.Popen) -> bool:
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def terminate_process_group(process: subprocess.Popen) -> None:
+    _signal_process_group(process, signal.SIGTERM)
+    deadline = time.monotonic() + 5.0
+    while _process_group_exists(process) and time.monotonic() < deadline:
+        process.poll()
+        time.sleep(0.05)
+    if _process_group_exists(process):
+        _signal_process_group(process, signal.SIGKILL)
+    try:
+        process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        _signal_process_group(process, signal.SIGKILL)
+        process.communicate()
+
+
+def run_process_group(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+    failure_label: str,
+) -> subprocess.CompletedProcess:
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        terminate_process_group(process)
+        raise ValueError(f"{failure_label} timed out after {timeout}s") from error
+    except BaseException:
+        terminate_process_group(process)
+        raise
+    if process.returncode != 0:
+        terminate_process_group(process)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def toolchain_provenance(keelc: Path) -> tuple[dict, Path]:
@@ -366,6 +465,74 @@ def source_sloc(paths: list[Path]) -> int:
     )
 
 
+def imported_modules(path: Path) -> list[str]:
+    modules = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = IMPORT_RE.match(line)
+        if match is not None:
+            modules.append(match.group(1))
+    return modules
+
+
+def resolve_source_import(
+    importer: Path,
+    module: str,
+    *,
+    project_root: Path,
+    bundled_root: Path,
+) -> Path | None:
+    parts = module.split(".")
+    leaf = parts[-1]
+    relative = Path(*parts)
+    nested = relative / f"{leaf}.keel"
+    if parts[0] in {"std", "x"}:
+        candidates = (
+            bundled_root / nested,
+            bundled_root / f"{relative}.keel",
+        )
+    else:
+        candidates = (
+            importer.parent / f"{relative}.keel",
+            project_root / f"{relative}.keel",
+            project_root / f"{leaf}.keel",
+            importer.parent / nested,
+            project_root / nested,
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def reachable_source_files(entry: Path) -> list[Path]:
+    entry = entry.resolve()
+    require(entry.is_file(), f"Stage-1 entry not found: {entry}")
+    project_root = entry.parent
+    seen: set[Path] = set()
+    pending = [entry]
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        for module in imported_modules(path):
+            resolved = resolve_source_import(
+                path,
+                module,
+                project_root=project_root,
+                bundled_root=ROOT,
+            )
+            if resolved is None:
+                require(
+                    module in VIRTUAL_IMPORTS,
+                    f"cannot resolve imported module `{module}` from {path}",
+                )
+                continue
+            if resolved not in seen:
+                pending.append(resolved)
+    return sorted(seen)
+
+
 def metric(values: list[float | int]) -> dict:
     require(values, "metric requires at least one sample")
     return {
@@ -416,7 +583,13 @@ def parse_peak_rss(stderr: str) -> int:
     return int(match.group(1))
 
 
-def compile_stage1_once(keelc: Path, work: Path, source: Path, round_dir: Path) -> dict:
+def compile_stage1_once(
+    keelc: Path,
+    work: Path,
+    source: Path,
+    round_dir: Path,
+    backend_rsp: Path,
+) -> dict:
     round_dir.mkdir(parents=True, exist_ok=True)
     executable = round_dir / "keelc-stage1"
     kir = round_dir / "stage1.kir"
@@ -438,18 +611,15 @@ def compile_stage1_once(keelc: Path, work: Path, source: Path, round_dir: Path) 
     ]
     environment = benchmark_environment(work, round_dir / "cache")
     environment["KEEL_FRONTEND_CACHE"] = "0"
+    environment["KEEL_BACKEND_RSP"] = str(backend_rsp)
     started = time.perf_counter()
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=round_dir,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise ValueError(f"Stage-1 compile timed out after {error.timeout}s") from error
+    completed = run_process_group(
+        command,
+        cwd=round_dir,
+        env=environment,
+        timeout=1800,
+        failure_label="Stage-1 compile",
+    )
     wall_ms = (time.perf_counter() - started) * 1000.0
     if completed.returncode != 0:
         raise ValueError(
@@ -481,13 +651,14 @@ def measure_stage1(
     smoke: bool,
     rounds: int,
     warmup: int,
+    backend_rsp: Path,
 ) -> tuple[dict, dict]:
     all_stage1 = sorted((ROOT / "stage1").rglob("*.keel"))
     stage1_sloc = source_sloc(all_stage1)
     require(stage1_sloc > 0, "stage1 contains no SLOC")
     source = SMOKE_STAGE1_ENTRY if smoke else FULL_STAGE1_ENTRY
     require(source.is_file(), f"Stage-1 entry not found: {source}")
-    compiled_sloc = source_sloc([source]) if smoke else stage1_sloc
+    compiled_sloc = source_sloc(reachable_source_files(source))
     compile_root = work / "stage1-compile"
     measured = []
     for index in range(-warmup, rounds):
@@ -498,6 +669,7 @@ def measure_stage1(
             work,
             source,
             compile_root / f"{'warmup' if index < 0 else f'round-{index + 1}'}",
+            backend_rsp,
         )
         if index >= 0:
             measured.append(sample)
@@ -581,17 +753,13 @@ def run_lsp_bench(
         flush=True,
     )
     environment = benchmark_environment(work, work / "lsp-cache")
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=work,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise ValueError(f"LSP benchmark timed out after {error.timeout}s") from error
+    completed = run_process_group(
+        command,
+        cwd=work,
+        env=environment,
+        timeout=1800,
+        failure_label="LSP benchmark",
+    )
     if completed.returncode != 0:
         raise ValueError(
             f"lsp_bench.mjs exited {completed.returncode}\n"
@@ -827,6 +995,7 @@ def execution_report(
 ) -> dict:
     require(DARWIN_TIME.is_file(), f"missing Darwin time(1): {DARWIN_TIME}")
     toolchains, runtime = toolchain_provenance(keelc)
+    backend_rsp = backend_response_file(keelc, runtime)
     lsp_iterations = SMOKE_LSP_ITERATIONS if smoke else FULL_LSP_ITERATIONS
     with tempfile.TemporaryDirectory(prefix="b13-compiler-lsp-") as temporary:
         work = Path(temporary)
@@ -836,6 +1005,7 @@ def execution_report(
             smoke=smoke,
             rounds=rounds,
             warmup=warmup,
+            backend_rsp=backend_rsp,
         )
         lsp_rows, agent_rows, workspace_details = measure_workspace_queries(
             keelc,
@@ -906,10 +1076,11 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         "",
         "## Workload A · Self-hosted Stage-1 compile",
         "",
-        f"`stage1_sloc` is the exact non-blank, non-comment SLOC of all "
+        f"`stage1_sloc` is the exact non-blank, non-comment inventory of all "
         f"`stage1/**/*.keel` files: **{stage1['stage1_sloc']:,}** across "
-        f"{stage1['stage1_file_count']} files. Measured source: "
-        f"`{stage1['source']}` ({stage1['compiled_sloc']:,} SLOC).",
+        f"{stage1['stage1_file_count']} files. Measured entry "
+        f"`{stage1['source']}` compiles a **{stage1['compiled_sloc']:,}** SLOC "
+        "source closure, including reachable bundled imports.",
         "",
         "| Metric | Median | Min | Max |",
         "| --- | ---: | ---: | ---: |",
@@ -980,7 +1151,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         "## Provenance",
         "",
         "```json",
-        json.dumps(meta, indent=2),
+        json.dumps(meta, indent=2, sort_keys=True),
         "```",
         "",
         f"Report JSON SHA-256 `{json_sha256}`",
@@ -1006,6 +1177,37 @@ def atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+@contextmanager
+def report_lock(out_dir: Path, *, create: bool = False):
+    if create:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    require(out_dir.is_dir(), f"output directory not found: {out_dir}")
+    lock_path = out_dir / REPORT_LOCK_NAME
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _read_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_optional(path: Path, data: bytes | None) -> None:
+    if data is None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    else:
+        atomic_write(path, data)
+
+
 def publish(report: dict, out_dir: Path) -> tuple[Path, Path]:
     require(report.get("schema_version") == "1.0", "unsupported report schema")
     require(report.get("suite") == SUITE_NAME, "report belongs to another suite")
@@ -1014,32 +1216,46 @@ def publish(report: dict, out_dir: Path) -> tuple[Path, Path]:
     markdown = render_markdown(report, json_sha256).encode()
     json_path = out_dir / "results.json"
     markdown_path = out_dir / "results.md"
-    atomic_write(json_path, json_data)
-    atomic_write(markdown_path, markdown)
+    with report_lock(out_dir, create=True):
+        previous_json = _read_optional(json_path)
+        previous_markdown = _read_optional(markdown_path)
+        try:
+            atomic_write(json_path, json_data)
+            atomic_write(markdown_path, markdown)
+        except BaseException:
+            try:
+                _restore_optional(markdown_path, previous_markdown)
+            except BaseException:
+                pass
+            try:
+                _restore_optional(json_path, previous_json)
+            except BaseException:
+                pass
+            raise
     return json_path, markdown_path
 
 
 def verify_sync(directory: Path) -> None:
     json_path = directory / "results.json"
     markdown_path = directory / "results.md"
-    require(json_path.is_file(), f"missing {json_path}")
-    require(markdown_path.is_file(), f"missing {markdown_path}")
-    json_data = json_path.read_bytes()
-    markdown = markdown_path.read_text(encoding="utf-8")
-    try:
-        report = json.loads(json_data)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"invalid results.json: {error}") from error
-    require(isinstance(report, dict), "results.json must contain an object")
-    require(report.get("schema_version") == "1.0", "results.json has an unsupported schema_version")
-    require(report.get("suite") == SUITE_NAME, "results.json belongs to another suite")
-    match = re.search(PROVENANCE_TRAILER, markdown, re.M | re.S)
-    require(match is not None, "results.md lacks the shared provenance trailer")
-    embedded = json.loads(match.group(1))
-    require(embedded == report.get("provenance"),
-            "results.md provenance differs from results.json")
-    require(match.group(2) == sha256_bytes(json_data),
-            "results.md embeds a different JSON digest")
+    with report_lock(directory):
+        require(json_path.is_file(), f"missing {json_path}")
+        require(markdown_path.is_file(), f"missing {markdown_path}")
+        json_data = json_path.read_bytes()
+        markdown_data = markdown_path.read_bytes()
+        try:
+            report = json.loads(json_data)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid results.json: {error}") from error
+        require(isinstance(report, dict), "results.json must contain an object")
+        require(report.get("schema_version") == "1.0",
+                "results.json has an unsupported schema_version")
+        require(report.get("suite") == SUITE_NAME, "results.json belongs to another suite")
+        expected = render_markdown(report, sha256_bytes(json_data)).encode("utf-8")
+        require(
+            markdown_data == expected,
+            "results.md is not the deterministic render of results.json",
+        )
 
 
 def positive_int(value: str) -> int:

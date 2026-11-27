@@ -22,12 +22,24 @@ throughput in source LOC/s, peak RSS, KIR/object/binary sizes and checksums,
 and the compiler's `load_lex_us`, `parse_collect_us`, `sema_emit_kir_us`,
 `llvm_lower_us`, `llvm_codegen_us`, and `lld_link_us` phases.
 
+`stage1_sloc` remains a complete inventory of every `stage1/**/*.keel` file.
+`compiled_sloc` follows the transitive import closure from the measured entry,
+including bundled imports such as `std.collections`, and excludes standalone
+probe files that the full compiler never imports.
+
+`--self-link` needs the source-build `keel_backend_libs.rsp`. The driver
+preflights `KEEL_BACKEND_RSP` first, then executable-relative and runtime
+locations matching the compiler. Standalone release tarballs omit this file;
+use a source build or point `KEEL_BACKEND_RSP` at the matching response file.
+Runtime archive lookup follows the compiler's installed/adjacent order before
+checking the packaged `../lib` layout, and fails clearly when neither exists.
+
 `--smoke` compiles the small Stage-1 probe entry
 `stage1/tests/struct_handle_mutation.keel` instead of the full compiler. This
 keeps smoke verification fast while exercising the same command, telemetry,
 object, KIR, self-link, and RSS paths. The report always includes the exact
-full `stage1_sloc`; throughput is computed against the source actually
-compiled so smoke numbers cannot be mistaken for full-compiler throughput.
+full `stage1_sloc`; throughput is computed against each entry's reachable
+source closure so smoke numbers cannot be mistaken for full-compiler throughput.
 
 ## Workload B · 500-package workspace LSP and agent queries
 
@@ -80,7 +92,8 @@ round. `--keelc` defaults to `<repo>/build/keelc`,
 `<repo>/build/macos-arm64-release/keelc`, then
 `/Users/jihuayu/code/keel/build/keelc`. `--out-dir` defaults to this folder.
 `--verify-sync` checks the JSON SHA-256 embedded in `results.md` against the
-exact bytes of `results.json`.
+exact bytes of `results.json`, regenerates the full Markdown deterministically
+from the parsed JSON and byte digest, and compares the entire Markdown bytes.
 
 ## Fairness and hygiene
 
@@ -92,13 +105,15 @@ exact bytes of `results.json`.
   graph for every run.
 - All compiler outputs, KIR, object files, manifests, and workspaces live in
   `tempfile.TemporaryDirectory()` and are removed before exit.
-- Reports are written atomically. Smoke or loaded `results.json` /
-  `results.md` files are intentionally not committed; the coordinator
-  generates canonical reports on an unloaded machine.
+- Report publication and verification are serialized per output directory with
+  an `fcntl` lockfile. Both files are replaced atomically, and an interrupted
+  publication restores the previous report pair.
+- Smoke or loaded `results.json` / `results.md` files are intentionally not
+  committed; the coordinator generates canonical reports on an unloaded machine.
 
 ## Files
 
 - `run.py` — workload generation, compiler/CLI measurement, provenance, and
-  atomic report publishing
+  locked transactional report publishing
 - `lsp_bench.mjs` — zero-dependency persistent LSP stdio client
 - `test_run.py` — CLI, report rendering, sync, percentile, and checksum tests

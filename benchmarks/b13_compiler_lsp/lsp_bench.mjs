@@ -6,7 +6,7 @@ import {EventEmitter} from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import {performance} from 'node:perf_hooks';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const HEADER_LIMIT = 8192;
 const BODY_LIMIT = 64 * 1024 * 1024;
@@ -291,6 +291,22 @@ function locationFrom(result) {
     };
 }
 
+function canonicalUriPath(uri, label) {
+    assert.equal(typeof uri, 'string', `${label} has no file URI`);
+    assert.ok(uri.startsWith('file:'), `${label} is not a file URI: ${uri}`);
+    let filePath;
+    try {
+        filePath = fileURLToPath(uri);
+    } catch (error) {
+        assert.fail(`${label} is not a valid file URI: ${uri}: ${error.message}`);
+    }
+    try {
+        return fs.realpathSync(filePath);
+    } catch (error) {
+        assert.fail(`${label} does not resolve to a file: ${filePath}: ${error.message}`);
+    }
+}
+
 async function measureQuery(client, method, params, iterations, validate) {
     const samples = [];
     for (let index = 0; index < iterations; ++index) {
@@ -306,6 +322,7 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
     const rootUri = pathToFileURL(fs.realpathSync(workspace)).href;
     const fileUri = pathToFileURL(fs.realpathSync(filePath)).href;
     const definitionUri = pathToFileURL(fs.realpathSync(definitionFile)).href;
+    const definitionPath = canonicalUriPath(definitionUri, 'expected definition target');
     const text = fs.readFileSync(filePath, 'utf8');
     const definitionText = fs.readFileSync(definitionFile, 'utf8');
     const diagnostics = [];
@@ -372,7 +389,8 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
             iterations,
             (result) => {
                 const location = locationFrom(result);
-                assert.equal(location.uri, definitionUri,
+                const actualPath = canonicalUriPath(location.uri, 'definition target');
+                assert.equal(actualPath, definitionPath,
                     'definition target URI is not the expected package file');
                 assert.ok(location.range?.start, 'definition target has no start position');
                 assert.deepEqual(location.range.start, declaration.position,
