@@ -534,6 +534,21 @@ inline std::string chunk_package(std::string_view id) {
     return std::string(id.substr(5, end - 5));
 }
 
+inline bool has_url_scheme(std::string_view url) {
+    const auto colon = url.find(':');
+    constexpr std::string_view letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (colon == std::string_view::npos || colon == 0 || !letters.contains(url.front())) return false;
+    return url.substr(1, colon - 1).find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-") == std::string_view::npos;
+}
+
+inline std::optional<fs::path> local_chunk_path(std::string_view url) {
+    if (url.starts_with('/') || has_url_scheme(url)) return std::nullopt;
+    auto path = fs::path(url).lexically_normal();
+    if (path.has_root_path() || (!path.empty() && *path.begin() == "..")) return std::nullopt;
+    return path;
+}
+
 inline std::string chunk_stem(std::string stem) {
     const auto dot = stem.rfind('.');
     if (dot != std::string::npos && stem.size() - dot == 17 &&
@@ -570,7 +585,7 @@ inline void write_gzip(std::ostream& output, std::optional<uint64_t> gzip) {
 }  // namespace wasm_size_detail
 
 // Accepts a module, an artifact directory, or its importmap.json. With a map,
-// the report covers mapped artifacts; remote chunks are listed without sizes.
+// the report covers mapped artifacts; external URLs are listed without sizes.
 [[nodiscard]] inline WasmSizeReport analyze_wasm_size(const std::filesystem::path& input,
                                                       const WasmSizeOptions& options = {}) {
     using namespace wasm_size_detail;
@@ -598,24 +613,23 @@ inline void write_gzip(std::ostream& output, std::optional<uint64_t> gzip) {
         for (const auto& [id, value] : *imports) {
             const auto package = chunk_package(id);
             const auto url = value.text();
-            if (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("//")) {
+            const auto relative = local_chunk_path(url);
+            if (!relative) {
                 external.insert(url);
-                report.gzip_bytes.reset();
                 continue;
             }
-            const fs::path relative(url);
-            if (relative.is_absolute() || relative.has_root_name() || relative.extension() != ".wasm" ||
-                std::ranges::find(relative, fs::path("..")) != relative.end())
+            if (relative->extension() != ".wasm")
                 throw std::runtime_error("invalid local WASM chunk URL: " + url);
-            if (!files.insert(relative.lexically_normal()).second)
+            if (!files.insert(*relative).second)
                 throw std::runtime_error("duplicate local WASM chunk URL: " + url);
             auto normalized_package = package;
             std::ranges::replace(normalized_package, '.', '_');
-            const auto stem = chunk_stem(relative.stem().string());
+            const auto stem = chunk_stem(relative->stem().string());
             const auto layer = classify(package, id == entry || stem == "chunk_" + normalized_package);
             report.chunks.push_back({url, package, id, layer, initial.contains(id), 0, {}, {}});
         }
         report.external_urls.assign(external.begin(), external.end());
+        if (!report.external_urls.empty()) report.gzip_bytes.reset();
     } else {
         std::set<fs::path> files;
         if (standalone) files.insert(input.filename());
@@ -650,7 +664,7 @@ inline void write_gzip(std::ostream& output, std::optional<uint64_t> gzip) {
         return left.index < right.index;
     };
     for (auto& chunk : report.chunks) {
-        const auto path = root / chunk.path;
+        const auto path = root / fs::path(chunk.path).lexically_normal();
         const auto bytes = read_file(path);
         const auto span = std::span(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         WasmBinarySizes module;

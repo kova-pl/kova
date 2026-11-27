@@ -214,6 +214,34 @@ void mapped_chunk_layers() {
     expect("tools.preview", WasmLayer::L2, false);
 }
 
+void external_chunk_urls() {
+    const TempDir temp;
+    write_file(temp.path / "entry.wasm", empty_wasm);
+    const auto import_map = temp.path / "importmap.json";
+    for (const auto url : {"/assets/base/runtime.wasm", "../assets/base/runtime.wasm",
+                           "nested/../../assets/base/runtime.wasm", "//example.org/runtime.wasm",
+                           "https://example.org/runtime.wasm", "git+ssh://example.org/runtime.wasm",
+                           "data:application/wasm;base64,AGFzbQEAAAA="}) {
+        write_file(import_map, std::string(R"({
+            "entry": "keel:app@1",
+            "imports": {
+                "keel:app@1": "nested/../entry.wasm",
+                "keel:keel_rt_core@2": ")") + url + R"("
+            },
+            "preload": {"keel:app@1": ["keel:keel_rt_core@2"]}
+        })");
+        WasmSizeOptions options;
+        options.measure_gzip = [](std::span<const uint8_t> bytes) { return bytes.size() + 23; };
+        const auto report = analyze_wasm_size(temp.path, options);
+        check(report.external_urls == std::vector<std::string>{url}, "expected an external chunk for " + std::string(url));
+        check(report.chunks.size() == 1 && report.chunks.front().logical_id == "keel:app@1" &&
+              report.raw_bytes == empty_wasm.size() && report.initial_raw_bytes == empty_wasm.size(),
+              "should measure the local entry for " + std::string(url));
+        check(!report.gzip_bytes && report.chunks.front().gzip_bytes == empty_wasm.size() + 23,
+              "should retain local gzip and omit its aggregate for " + std::string(url));
+    }
+}
+
 void real_trace_module(const fs::path& wasm_path) {
     const auto bytes = read_file(wasm_path);
     const auto module = parse_wasm_binary_sizes(bytes);
@@ -476,6 +504,7 @@ int main(int argc, char** argv) {
     run("build timings JSON, table, and Chrome trace round-trip", timings_formats);
     run("matching and stale WASM trace sidecars", stale_trace_sidecar);
     run("mapped eager and lazy WASM chunk layers", mapped_chunk_layers);
+    run("external WASM chunk URLs and local size totals", external_chunk_urls);
     if (argc == 3) {
         run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
         run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });
