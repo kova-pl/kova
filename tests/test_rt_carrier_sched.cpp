@@ -1224,6 +1224,60 @@ void test_below_sp_reclaim() {
     check_drained(keel_ws_sched_stats(ws), 1);
     keel_ws_sched_destroy(ws);
 }
+
+void test_runtime_stack_profiles() {
+    if (!freeze_supported) return;
+    constexpr std::array options{"KEEL_STACK_RECLAIM_WATERMARK", "KEEL_CORO_FREEZE",
+                                 "KEEL_STACK_SLAB", "KEEL_CORO_SLAB_STACKS"};
+    std::array<std::string, options.size()> previous;
+    std::array<bool, options.size()> present{};
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (const char* value = std::getenv(options[i])) {
+            present[i] = true;
+            previous[i] = value;
+        }
+        require(unsetenv(options[i]) == 0, "could not clear stack profile option");
+    }
+    auto run = [](bool reclaim, bool freeze, bool slab) {
+        auto* sched = keel_local_sched_create(0);
+        require(sched, "could not create stack profile scheduler");
+        require((keel_local_sched_slab_stats(sched).stack_size != 0) == slab,
+                "scheduler selected unexpected stack allocator");
+        keel_completion_t gate;
+        keel_completion_init(&gate);
+        require(keel_local_sched_spawn(sched, [](void* arg) {
+                    require(keel_completion_wait(static_cast<keel_completion_t*>(arg), nullptr, 0)
+                                == KEEL_WAIT_OK, "profile task failed to resume");
+                }, &gate) == KEEL_SPAWN_OK, "could not spawn stack profile task");
+        require(!keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 5'000'000),
+                "expected profile task to park");
+        const auto stats = keel_local_sched_stack_stats(sched);
+        require((stats.reclaimed_pages > 0) == reclaim, "unexpected automatic stack reclaim");
+        require((stats.freeze_count > 0) == freeze, "unexpected stack freeze");
+        require(stats.live_stacks == 1, "stackful task did not have a live execution stack");
+        keel_completion_signal(&gate);
+        require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + second_ns),
+                "stack profile task did not drain");
+        keel_local_sched_destroy(sched);
+    };
+    run(false, false, false);
+    require(setenv(options[0], "8junk", 1) == 0, "could not set invalid watermark");
+    run(false, false, false);
+    require(setenv(options[0], "0", 1) == 0, "could not opt into stack reclaim");
+    run(true, false, false);
+    require(setenv(options[1], "1", 1) == 0, "could not opt into stack freeze");
+    run(false, true, false);
+    require(setenv(options[3], "1", 1) == 0, "could not select the legacy slab option");
+    run(false, false, true);
+    require(setenv(options[2], "0", 1) == 0, "could not override the legacy slab option");
+    run(false, true, false);
+    require(setenv(options[2], "1", 1) == 0, "could not opt into slab stacks");
+    run(false, false, true);
+    for (size_t i = 0; i < options.size(); ++i) {
+        require((present[i] ? setenv(options[i], previous[i].c_str(), 1) : unsetenv(options[i])) == 0,
+                "could not restore stack profile option");
+    }
+}
 #endif
 
 struct FreezeTask {
@@ -2170,6 +2224,7 @@ int main() {
 #if !defined(_WIN32)
     test_below_sp_redzone_boundary();
     test_below_sp_reclaim();
+    test_runtime_stack_profiles();
 #endif
     if (freeze_supported) {
         test_ws_freeze_scale();

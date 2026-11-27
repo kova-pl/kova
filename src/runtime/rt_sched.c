@@ -2,7 +2,9 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_stackless.h"
 
+#include <errno.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -511,6 +513,21 @@ static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
     return task;
 }
 
+static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
+#if KEEL_CORO_FREEZE_SUPPORTED
+    if (enabled && sched->stacks.slab) {
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed)) {
+            fputs("keel: slab stacks take precedence over coroutine freeze\n", stderr);
+        }
+    }
+    sched->freeze_enabled = enabled && !sched->stacks.slab && !sched->chaos;
+#else
+    (void)enabled;
+    sched->freeze_enabled = false;
+#endif
+}
+
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!admission_init(&sched->admission, max_tasks)) return false;
     if (!keel_os_cond_init(&sched->work_changed)) goto fail_admission;
@@ -523,19 +540,29 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->deadline_count, 0);
     atomic_init(&sched->obs_query_epoch, 0);
     atomic_init(&sched->obs_request_tag, 0);
-    size_t watermark = 8;
+    /* Default stackful fallback uses guarded stacks with no automatic
+     * reclaim. A numeric watermark opts in, including 0 (every cached stack). */
+    size_t watermark = KEEL_STACK_RECLAIM_DISABLED;
     const char* env_watermark = getenv("KEEL_STACK_RECLAIM_WATERMARK");
-    if (env_watermark && *env_watermark) {
+    if (env_watermark && *env_watermark >= '0' && *env_watermark <= '9') {
         char* end = NULL;
-        unsigned long parsed = strtoul(env_watermark, &end, 10);
-        if (end && end != env_watermark) watermark = (size_t)parsed;
+        errno = 0;
+        unsigned long long parsed = strtoull(env_watermark, &end, 10);
+        if (!errno && !*end && parsed < SIZE_MAX) watermark = (size_t)parsed;
     }
     if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
-#if KEEL_CORO_FREEZE_SUPPORTED
+    /* Slab slots share a mapping and are reclaimed together when idle.
+     * Freeze needs its own fixed-VA guarded stack. With regular stacks,
+     * freezing and below-SP reclaim apply to shared and private stacks. */
+    if (sched->stacks.slab && watermark != KEEL_STACK_RECLAIM_DISABLED) {
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed)) {
+            fputs("keel: slab stacks take precedence over stack reclaim watermark\n", stderr);
+        }
+        sched->stacks.reclaim_watermark = KEEL_STACK_RECLAIM_DISABLED;
+    }
     const char* env_freeze = getenv("KEEL_CORO_FREEZE");
-    sched->freeze_enabled = !sched->stacks.slab && env_freeze && *env_freeze &&
-                            strcmp(env_freeze, "0") != 0;
-#endif
+    ready_sched_configure_freeze(sched, env_freeze && strcmp(env_freeze, "1") == 0);
     return true;
 
 fail_local_waiting:
@@ -1273,12 +1300,9 @@ size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
 
 void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled) {
     if (!sched) return;
-#if KEEL_CORO_FREEZE_SUPPORTED
-    sched->ready.freeze_enabled = enabled && !sched->ready.stacks.slab;
-#else
-    (void)enabled;
-    sched->ready.freeze_enabled = false;
-#endif
+    keel_os_mutex_lock(&sched->ready.admission.gate);
+    ready_sched_configure_freeze(&sched->ready, enabled);
+    keel_os_mutex_unlock(&sched->ready.admission.gate);
 }
 
 size_t keel_ws_sched_reclaim_idle_stacks(keel_ws_sched_t* sched) {
@@ -1432,12 +1456,9 @@ size_t keel_local_sched_reclaim_idle_stacks(keel_local_sched_t* sched) {
 
 void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled) {
     if (!sched) return;
-#if KEEL_CORO_FREEZE_SUPPORTED
-    sched->ready.freeze_enabled = enabled && !sched->ready.stacks.slab && !sched->ready.chaos;
-#else
-    (void)enabled;
-    sched->ready.freeze_enabled = false;
-#endif
+    keel_os_mutex_lock(&sched->ready.admission.gate);
+    ready_sched_configure_freeze(&sched->ready, enabled);
+    keel_os_mutex_unlock(&sched->ready.admission.gate);
 }
 
 typedef struct {

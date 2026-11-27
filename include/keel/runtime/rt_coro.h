@@ -18,7 +18,7 @@ extern "C" {
 #define KEEL_CORO_SLAB_DEFAULT_STACK_SIZE (32ULL * 1024ULL)
 
 /* Select 16 KiB or 32 KiB for newly created schedulers and legacy task
- * batches. Zero restores the environment default (KEEL_CORO_SLAB_STACKS=1
+ * batches. Zero restores the environment default (KEEL_STACK_SLAB=1
  * selects 32 KiB). Returns false for unsupported sizes or backends. */
 bool keel_coro_set_slab_stack_size(size_t bytes);
 

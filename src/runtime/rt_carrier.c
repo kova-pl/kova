@@ -995,17 +995,6 @@ static bool freeze_record(keel_exec_rec_t* rec) {
 #endif
 }
 
-static bool reclaim_on_park_enabled(void) {
-    static _Atomic int cached = -1;
-    int value = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (value < 0) {
-        const char* env = getenv("KEEL_STACK_RECLAIM_WATERMARK");
-        value = env && *env ? 1 : 0;
-        atomic_store_explicit(&cached, value, memory_order_relaxed);
-    }
-    return value != 0;
-}
-
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     keel_os_mutex_lock(&rec->gate);
     if (rec->phase != KEEL_CARRIER_READY) abort();
@@ -1051,7 +1040,8 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
         if (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns) {
             if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0) {
                 (void)freeze_record(rec);
-            } else if (rec->stack && !rec->on_shared_stack && reclaim_on_park_enabled()) {
+            } else if (rec->stack && !rec->on_shared_stack && rec->pool &&
+                       rec->pool->reclaim_watermark != KEEL_STACK_RECLAIM_DISABLED) {
                 void* sp = keel_stack_sp(&rec->machine);
                 size_t pages = keel_stack_reclaim_below_sp(rec->stack, sp);
                 if (pages) keel_stack_pool_note_reclaim(rec->pool, pages);

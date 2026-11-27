@@ -85,7 +85,8 @@ size_t keel_stack_slab_size(void) {
 #else
     size_t bytes = atomic_load_explicit(&slab_size_override, memory_order_relaxed);
     if (bytes) return bytes;
-    const char* enabled = getenv("KEEL_CORO_SLAB_STACKS");
+    const char* enabled = getenv("KEEL_STACK_SLAB");
+    if (!enabled) enabled = getenv("KEEL_CORO_SLAB_STACKS");
     return enabled && strcmp(enabled, "1") == 0 ? KEEL_CORO_SLAB_DEFAULT_STACK_SIZE : 0;
 #endif
 }
