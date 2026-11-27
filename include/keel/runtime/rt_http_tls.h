@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -28,6 +29,27 @@ void keel_http_wire_set_flags(int64_t handle, int64_t flags);
 int32_t keel_http_wire_error(int64_t handle);
 int32_t keel_http_wire_opened(int64_t handle);
 int32_t keel_http_wire_empty(const char* frame);
+
+/* Keep-alive gates. wait_readable parks the connection without borrowing a
+ * read buffer or allocating request memory. It returns 1 when bytes are
+ * ready (including pipelined bytes already in the frame buffer), 0 on clean
+ * shutdown, and an HTTP error for timeouts or transport failures. */
+int32_t keel_http_wire_wait_readable(int64_t handle);
+
+/* Introspection for memory tests. Idle wires keep capacity zero; a wire only
+ * borrows a pooled read buffer once data is actually read. */
+size_t keel_http_wire_struct_size(void);
+int64_t keel_http_wire_buffer_capacity(int64_t handle);
+
+typedef struct {
+    size_t checked_out;
+    size_t thread_cached;
+    size_t global_cached;
+    uint64_t total_allocated;
+    uint64_t total_reused;
+} keel_http_buf_pool_stats_t;
+
+keel_http_buf_pool_stats_t keel_http_buf_pool_stats(void);
 
 /* Durations in monotonic nanoseconds. Zero disables a timeout. Idle bounds
  * the wait for keep-alive traffic and body progress.

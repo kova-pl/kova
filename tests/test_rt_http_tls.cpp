@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_tls_dyn.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -262,6 +263,53 @@ void test_wire_tail_aliases() {
     std::free(const_cast<char*>(raw));
 }
 
+void test_idle_wire_borrows_no_buffer() {
+    Peers peers;
+    Wire wire(peers.server);
+    require(keel_http_wire_struct_size() < 512, "wire keeps only its small header and inline response head");
+    require(keel_http_wire_buffer_capacity(wire.handle) == 0, "idle wire borrows no read buffer");
+    const auto baseline = keel_http_buf_pool_stats();
+    require(baseline.checked_out == 0, "pool starts with no borrowed buffers");
+
+    std::atomic<bool> parked{false};
+    auto waiter = std::async(std::launch::async, [&] {
+        parked.store(true);
+        return keel_http_wire_wait_readable(wire.handle);
+    });
+    while (!parked.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto waiting = keel_http_buf_pool_stats();
+    require(waiting.checked_out == 0 && keel_http_wire_buffer_capacity(wire.handle) == 0,
+            "readiness wait parks without borrowing a 16 KiB buffer");
+
+    require(keel_tcp_send_bytes(peers.client.fd, fixed.data(), fixed.size()) ==
+                static_cast<int64_t>(fixed.size()), "wake blocked readiness wait");
+    require(waiter.get() == 1, "client bytes make the wire readable");
+    require(keel_http_wire_buffer_capacity(wire.handle) == 0,
+            "readiness check itself does not allocate a read buffer");
+    wire.expect(fixed);
+    require(keel_http_wire_buffer_capacity(wire.handle) == 0,
+            "consumed keep-alive frame returns its buffer immediately");
+    require(keel_http_buf_pool_stats().checked_out == 0, "pool has no outstanding buffer after the exchange");
+}
+
+void test_oversized_body_grows_and_releases() {
+    const std::string body(20000, 'a');
+    const std::string frame = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000\r\n\r\n" + body;
+    Peers peers;
+    Wire wire(peers.server);
+    require(keel_tcp_send_bytes(peers.client.fd, frame.data(), frame.size()) ==
+                static_cast<int64_t>(frame.size()), "write body larger than the pooled buffer");
+    require(keel_http_wire_wait_readable(wire.handle) == 1, "oversized body becomes readable");
+    require(keel_http_wire_buffer_capacity(wire.handle) == 0, "wait does not allocate before the read");
+    const char* raw = keel_http_wire_recv(wire.handle, max_frame, 0);
+    require(raw && std::string_view(raw) == frame, "oversized body arrives intact");
+    std::free(const_cast<char*>(raw));
+    require(keel_http_wire_buffer_capacity(wire.handle) == 0,
+            "grown buffer is freed after the complete frame is consumed");
+    require(keel_http_buf_pool_stats().checked_out == 0, "oversized growth leaves no pooled lease");
+}
+
 void expect_timeout(const Wire& wire, int32_t response = 0) {
     const auto start = keel_monotonic_now_ns();
     require(!keel_http_wire_recv(wire.handle, max_frame, response), "stalled read must fail");
@@ -320,6 +368,26 @@ void test_drain_deadline() {
                 "interrupt outstanding transport at the deadline");
     }
     require(keel_http_shutdown_active(stop.handle) == 0, "release aborted claim");
+}
+
+void test_managed_wait_readable_shutdown() {
+    Shutdown stop;
+    Socket listener(keel_tcp_listen_loopback(0));
+    Socket client(keel_tcp_connect_loopback(keel_tcp_local_port(listener.fd)));
+    {
+        Wire wire(stop.accept(listener));
+        require(keel_http_wire_buffer_capacity(wire.handle) == 0, "managed idle wire holds no buffer");
+        std::atomic<bool> parked{false};
+        auto waiter = std::async(std::launch::async, [&] {
+            parked.store(true);
+            return keel_http_wire_wait_readable(wire.handle);
+        });
+        while (!parked.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        keel_http_shutdown_signal(stop.handle, 0);
+        require(waiter.get() == 0, "shutdown wakes a parked managed readiness wait as clean close");
+    }
+    require(keel_http_shutdown_wait(stop.handle) == 0, "closed idle peer drains without a buffer");
 }
 
 struct Scratch {
@@ -476,10 +544,13 @@ int main() {
         test_response_writer_rejects();
         test_response_writer_large_body();
         test_wire_tail_aliases();
+        test_idle_wire_borrows_no_buffer();
+        test_oversized_body_grows_and_releases();
         test_timeout(false);
         test_timeout(true);
         test_keep_alive_idle_timeout();
         test_drain_deadline();
+        test_managed_wait_readable_shutdown();
         if (const char* disabled = std::getenv("KEEL_TLS_DISABLE"); disabled && std::string_view(disabled) == "1") {
             require(keel_tls_backend_status() == KEEL_TLS_BACKEND_UNAVAILABLE, "TLS disabled by environment");
             std::puts("HTTPS skipped with KEEL_TLS_DISABLE=1");

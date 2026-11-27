@@ -24,6 +24,7 @@ extern "c" fn keel_http_wire_tcp_writer(handle: i64) -> i64
 extern "c" fn keel_http_wire_host(handle: i64) -> String
 extern "c" fn keel_http_wire_recv(handle: i64, max_bytes: i64, response: i32) -> String
 extern "c" fn keel_http_wire_recv_tail(handle: i64, max_bytes: i64) -> String
+extern "c" fn keel_http_wire_wait_readable(handle: i64) -> i32
 extern "c" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
 extern "c" fn keel_http_wire_send_response(handle: i64, status: i64, reason: String,
     content_type: String, body: String, keep_alive: i32, head_only: i32,
@@ -1110,6 +1111,20 @@ impl HttpKeepAliveConn {
         return Ok(Some(request))
     }
 
+    pub fn wait_readable(self) -> Result[bool, HttpErr] {
+        let handle = self.socket.handle
+        if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let status = unsafe { keel_http_wire_wait_readable(handle) }
+        if status > 0 { return Ok(true) }
+        if status == 0 {
+            self.socket.disconnect()
+            return Ok(false)
+        }
+        let error = http_wire_error(status as i64)
+        self.socket.disconnect()
+        return Err(error)
+    }
+
     pub fn respond(self, resp: HttpResponse, keep_alive: bool) -> Result[void, HttpErr] {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
@@ -1665,6 +1680,8 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 }
 
 fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
+    let readable = conn.wait_readable() catch |_| { return false }
+    if !readable { return false }
     // The request arena holds the receive frame (the body aliases its tail),
     // the parsed headers, and the response. Reserve three body-sized copies so
     // a near-limit request body plus a near-limit response never trips the cap.

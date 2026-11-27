@@ -51,6 +51,11 @@ void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
 keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
+/* Drop idle cached 64 KiB chunks owned by this thread and the global pool.
+ * Live arenas and checked-out chunks are untouched. */
+void keel_chunk_pool_reclaim_idle(void);
+size_t keel_chunk_pool_cached_count(void);
+
 /* O(1) address calculation. Dereferencing the header requires a live chunk
  * and external synchronization with operations that change its fields. */
 keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr);

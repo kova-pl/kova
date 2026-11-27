@@ -75,6 +75,7 @@ typedef struct {
 } arena_mgr_t;
 
 #define ARENA_CACHE_CAP 8
+#define ARENA_CACHE_HOT_CHUNKS 4
 #define ARENA_ID_BATCH 256
 
 typedef struct arena_cache {
@@ -140,16 +141,6 @@ static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
     else chain->last = entry->arena_prev;
     entry->arena_next = entry->arena_prev = NULL;
     --chain->count;
-}
-
-static void chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
-    if (!src->first) return;
-    src->first->arena_prev = dst->last;
-    if (dst->last) dst->last->arena_next = src->first;
-    else dst->first = src->first;
-    dst->last = src->last;
-    dst->count += src->count;
-    *src = (chunk_chain_t){0};
 }
 
 static void release_arena_lease(arena_lease_t* lease) {
@@ -221,6 +212,17 @@ static void delete_first_chunk(chunk_chain_t* chain) {
         chain_remove(chain, entry);
         delete_chunk(entry);
     }
+}
+
+static bool advise_chunk_reclaim(void* base) {
+#if defined(MADV_FREE)
+    return madvise(base, KEEL_CHUNK_SIZE, MADV_FREE) == 0;
+#elif defined(MADV_DONTNEED)
+    return madvise(base, KEEL_CHUNK_SIZE, MADV_DONTNEED) == 0;
+#else
+    (void)base;
+    return false;
+#endif
 }
 
 static void reclaim_arena_cache_overflow(void) {
@@ -369,14 +371,8 @@ static void release_chunk(chunk_record_t* entry, bool advise_reclaim) {
         delete_chunk(entry);
         return;
     }
-#if defined(MADV_FREE)
     if ((advise_reclaim || pool->free_count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK) &&
-        madvise(entry->base, KEEL_CHUNK_SIZE, MADV_FREE) == 0) {
-        ++pool->lazy_reclaims;
-    }
-#else
-    (void)advise_reclaim;
-#endif
+        advise_chunk_reclaim(entry->base)) ++pool->lazy_reclaims;
     entry->kind = CHUNK_RAW;
     entry->slab = NULL;
     entry->state = CHUNK_CACHED;
@@ -453,6 +449,33 @@ keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
 
 keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void) {
     return keel_chunk_pool_stats(&global_chunks);
+}
+
+void keel_chunk_pool_reclaim_idle(void) {
+    arena_cache_t* cache = current_cache();
+    if (cache) {
+        unsigned count = atomic_exchange_explicit(&cache->chunk_count, 0, memory_order_acq_rel);
+        if (count) {
+            lock_chunks();
+            global_chunks.checked_out -= count;
+            for (unsigned i = 0; i < count; ++i) delete_chunk(cache->chunks[i]);
+            unlock_chunks();
+        }
+    }
+    lock_chunks();
+    while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
+    unlock_chunks();
+}
+
+size_t keel_chunk_pool_cached_count(void) {
+    size_t count;
+    lock_chunks();
+    count = cached_arena_chunks.count;
+    for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
+        count += atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+    }
+    unlock_chunks();
+    return count;
 }
 
 void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
@@ -638,7 +661,17 @@ static void retire_shared(arena_mgr_t* mgr) {
     clear_arena_handle(mgr);
     publish_arena(lease, ARENA_RETIRED_SHARED);
     global_chunks.checked_out -= lease->available.count + lease->oversized.count;
-    chain_splice(&cached_arena_chunks, &lease->available);
+    while (lease->available.first) {
+        chunk_record_t* entry = lease->available.first;
+        chain_remove(&lease->available, entry);
+        if (cached_arena_chunks.count >= KEEL_CHUNK_POOL_CAP) {
+            delete_chunk(entry);
+            continue;
+        }
+        if (cached_arena_chunks.count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK &&
+            advise_chunk_reclaim(entry->base)) ++global_chunks.lazy_reclaims;
+        chain_append(&cached_arena_chunks, entry);
+    }
     reclaim_arena_cache_overflow();
     while (lease->oversized.first) delete_first_chunk(&lease->oversized);
 }
@@ -650,7 +683,8 @@ static bool try_retire_cached(arena_mgr_t* mgr) {
     arena_cache_t* cache = current_cache();
     if (cache && !lease->oversized.count && !lease->stats.active_borrows) {
         unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
-        if (lease->available.count <= ARENA_CACHE_CAP - cached) {
+        if (cached <= ARENA_CACHE_HOT_CHUNKS &&
+            lease->available.count <= ARENA_CACHE_HOT_CHUNKS - cached) {
             retire_cached(mgr, cache, cached);
             return true;
         }

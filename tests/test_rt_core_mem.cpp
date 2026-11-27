@@ -396,6 +396,33 @@ static void test_chunk_watermark_and_freeze() {
     check(keel_global_chunk_pool_stats().checked_out == baseline, "eviction leaves no checked-out arenas");
 }
 
+static void test_chunk_pool_idle_reclaim() {
+    keel_chunk_pool_reclaim_idle();
+    const auto baseline = keel_global_chunk_pool_stats();
+    std::array<keel_chunk_mgr_t*, 12> arenas{};
+    for (auto*& arena : arenas) {
+        arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        check(arena && keel_chunk_mgr_alloc(arena, 64).ptr, "warm arenas before idle reclaim");
+    }
+    for (auto* arena : arenas) keel_chunk_mgr_dispose(arena);
+    check(keel_chunk_pool_cached_count() >= arenas.size(),
+          "retired arenas stay cached until an explicit idle reclaim");
+    keel_chunk_pool_reclaim_idle();
+    check(keel_chunk_pool_cached_count() == 0, "idle reclaim drops both thread-local and global cache chunks");
+    check(keel_global_chunk_pool_stats().checked_out == baseline.checked_out,
+          "idle reclaim leaves no checked-out arena leases");
+
+    auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    auto ref = keel_chunk_mgr_alloc(arena, sizeof(int));
+    check(arena && ref.ptr && keel_chunk_validate(ref),
+          "arenas still allocate normally after their idle cache was reclaimed");
+    keel_chunk_mgr_dispose(arena);
+    keel_chunk_pool_reclaim_idle();
+    check(keel_chunk_pool_cached_count() == 0 &&
+              keel_global_chunk_pool_stats().checked_out == baseline.checked_out,
+          "post-reclaim churn is reclaimed cleanly");
+}
+
 #if defined(__APPLE__)
 static mach_vm_size_t resident_bytes() {
     mach_task_basic_info_data_t info{};
@@ -1724,6 +1751,7 @@ int main() {
     test_private_retirement_race();
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
+    test_chunk_pool_idle_reclaim();
     test_scoped_strings();
     test_coroutine_scoped_arena_churn();
     test_scoped_string_scalar_helpers();
