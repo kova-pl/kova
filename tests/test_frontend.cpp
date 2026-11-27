@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -488,6 +489,70 @@ fn pointer(data: *mut u8) -> *mut u8 {
           "v0.2 syntax formats idempotently");
 }
 
+void test_struct_field_default_formatting() {
+    const keel::SourceFile source("struct_defaults_fmt.keel", R"KEEL(package demo.defaults
+
+struct ConnectOpts{pub host:String,pub port:i64=8080,pub tls:bool=false,pub tag:Option[String]=None}
+
+@repr(c)
+struct Flags{pub level:i32=7}
+
+struct Page[T]{pub item:T,pub limit:i64=20}
+)KEEL");
+    keel::DiagEngine diagnostics;
+    auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    keel::AstContext ast;
+    auto file = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+    check(!diagnostics.has_errors(), "struct field defaults parse");
+    check(file.decls.size() == 3, "struct field defaults declare three structs");
+
+    bool connect_defaults = false, flags_default = false, page_default = false;
+    for (const auto decl_id : file.decls) {
+        const auto& decl = ast.decls.get(decl_id.index);
+        const auto* structure = std::get_if<keel::StructDecl>(&decl.kind);
+        if (!structure) continue;
+        if (structure->name == "ConnectOpts") {
+            check(structure->fields.size() == 4, "ConnectOpts keeps all four fields");
+            if (structure->fields.size() == 4) {
+                check(structure->fields[1].name == "port" &&
+                          structure->fields[1].default_value.valid(),
+                      "port retains its default expression");
+                check(structure->fields[2].name == "tls" &&
+                          structure->fields[2].default_value.valid(),
+                      "tls retains its default expression");
+                check(structure->fields[3].name == "tag" &&
+                          structure->fields[3].default_value.valid(),
+                      "tag retains its default expression");
+                connect_defaults = structure->fields[1].default_value.valid() &&
+                    structure->fields[2].default_value.valid() &&
+                    structure->fields[3].default_value.valid();
+            }
+        } else if (structure->name == "Flags") {
+            flags_default = structure->fields.size() == 1 &&
+                structure->fields[0].default_value.valid();
+        } else if (structure->name == "Page") {
+            page_default = structure->fields.size() == 2 &&
+                structure->fields[0].name == "item" &&
+                !structure->fields[0].default_value.valid() &&
+                structure->fields[1].default_value.valid();
+        }
+    }
+    check(connect_defaults && flags_default && page_default,
+          "struct field defaults stay attached to their fields");
+
+    const auto formatted = format_source(source);
+    check(formatted.find("pub port: i64 = 8080,") != std::string::npos,
+          "fmt spaces a defaulted integer field");
+    check(formatted.find("pub tls: bool = false,") != std::string::npos,
+          "fmt spaces a defaulted bool field");
+    check(formatted.find("pub tag: Option[String] = None,") != std::string::npos,
+          "fmt spaces a defaulted option field");
+    check(formatted.find("pub limit: i64 = 20") != std::string::npos,
+          "fmt spaces a generic struct field default");
+    check(format_source({source.path(), formatted}) == formatted,
+          "struct field defaults format idempotently");
+}
+
 void test_import_sorting_and_grouping() {
     const keel::SourceFile source("imports.keel", R"KEEL(package demo.imports
 
@@ -744,6 +809,7 @@ int main() {
     test_formatter_multiline_import_sort();
     test_formatter_prefix_spacing();
     test_v02_syntax_formatting();
+    test_struct_field_default_formatting();
     test_import_sorting_and_grouping();
     test_long_line_wrapping();
     test_syntax_error_rejection();
