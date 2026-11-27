@@ -1,10 +1,12 @@
 #pragma once
 
 #include "keel/dev/redbox_stream.hpp"
+#include "keel/view_backend/kview_verifier.hpp"
 
 #include <compare>
 #include <map>
 #include <mutex>
+#include <stop_token>
 
 namespace keel::dev {
 
@@ -106,5 +108,122 @@ struct StateMigrationResult {
 
 [[nodiscard]] StateMigrationResult migrate_state_snapshot(const StateSnapshot& source,
                                                           const StateSchema& target);
+
+struct DispatchTable {
+    GenerationLibraryPool::Lease library;
+    std::map<uint64_t, GenerationLibraryPool::Symbol> entries;
+
+    [[nodiscard]] static std::shared_ptr<const DispatchTable> load(
+        GenerationLibraryPool& pool, uint64_t generation, const std::string& path,
+        const std::map<uint64_t, std::string>& symbols);
+};
+
+enum class RefreshViewFormat : uint8_t { Kview, HtmlCss };
+
+struct RefreshView {
+    RefreshViewFormat format = RefreshViewFormat::Kview;
+    // HtmlCss is the trusted view backend's serialized web payload.
+    std::vector<uint8_t> bytes;
+};
+
+// In-place reuse requires resident host-owned cleanup. A handle whose cleanup
+// executes generation code must carry its own library lease.
+using IslandHandle = std::shared_ptr<void>;
+
+struct RefreshGeneration {
+    uint64_t generation = 0;
+    ArtifactContract contract;
+    RefreshView view;
+    std::shared_ptr<const view_backend::ViewHostRegistry> view_registry;
+    std::shared_ptr<const DispatchTable> dispatch;
+    IslandHandle island;
+};
+
+struct PathBMigration {
+    std::shared_ptr<const view_backend::ViewHostRegistry> view_registry;
+    // Export uses the live island read-only and copies strings and containers
+    // into owned codec bytes before the source lease can be released.
+    std::function<StateSnapshot(const void*, const DispatchTable&)> export_snapshot;
+    std::function<StateSchema(const StateSnapshot&)> describe_schema;
+    // Import allocates a detached typed island and restores one slot per shared
+    // signal ID. Remount creates fresh dependencies and memo caches there.
+    // Both hooks keep visible effects dormant and report isolated traps by
+    // throwing. The host can observe the remounted island through later frames.
+    std::function<IslandHandle(const StateSnapshot&, const DispatchTable&)> import_snapshot;
+    std::function<void(const RefreshGeneration&)> remount;
+};
+
+struct RefreshRequest {
+    uint64_t generation = 0;
+    ArtifactContract contract;
+    RefreshView view;
+    // Called only for Paths A and B. May compile/link or load a prepared image.
+    std::function<std::shared_ptr<const DispatchTable>()> build_dispatch;
+    std::optional<PathBMigration> migration;
+};
+
+enum class RefreshStatus : uint8_t { Published, Busy, StaleGeneration, Rejected };
+
+struct RefreshResult {
+    RefreshStatus status;
+    FastRefreshPath path;
+    MigrationError migration_error = MigrationError::None;
+    std::string diagnostic;
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return status == RefreshStatus::Published;
+    }
+};
+
+class FastRefreshCoordinator {
+    struct Core;
+    struct PublishedGeneration;
+
+public:
+    // Guard synchronous frame work and mutable island borrows. Before a
+    // coroutine suspends, release the frame and retain a separate native lease
+    // and the island stop token through its cleanup.
+    class Frame {
+    public:
+        Frame(Frame&&) noexcept = default;
+        Frame& operator=(Frame&&) = delete;
+        ~Frame();
+
+        [[nodiscard]] const RefreshGeneration& state() const noexcept;
+        [[nodiscard]] std::stop_token island_stop_token() const noexcept;
+
+    private:
+        friend class FastRefreshCoordinator;
+        explicit Frame(std::shared_ptr<Core> core);
+        std::shared_ptr<Core> core_;
+    };
+
+    // The controller must outlive this coordinator. Serialize any external
+    // controller calls with refresh() on the dev host.
+    FastRefreshCoordinator(DevIsolationController& isolation, RefreshGeneration initial,
+                           bool sandbox_mode = false);
+    FastRefreshCoordinator(const FastRefreshCoordinator&) = delete;
+    FastRefreshCoordinator& operator=(const FastRefreshCoordinator&) = delete;
+
+    [[nodiscard]] std::optional<Frame> begin_frame() const;
+    [[nodiscard]] uint64_t active_generation() const;
+
+    // owner_id is the host's routing key. The generation fence applies to
+    // every owner. Use begin_async_completion to guard concurrent delivery.
+    [[nodiscard]] bool accept_async_completion(uint64_t generation, uint64_t owner_id) const;
+    [[nodiscard]] std::optional<Frame> begin_async_completion(uint64_t generation,
+                                                              uint64_t owner_id) const;
+
+    // The renderer reads the entire published tuple through a Frame. Native
+    // cursor/scroll state remains in the resident host across publications.
+    [[nodiscard]] RefreshResult refresh(RefreshRequest request);
+
+private:
+    [[nodiscard]] std::optional<Frame> acquire_frame(std::optional<uint64_t> generation) const;
+
+    DevIsolationController& isolation_;
+    std::shared_ptr<Core> core_;
+    bool sandbox_mode_;
+};
 
 } // namespace keel::dev
