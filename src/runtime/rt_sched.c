@@ -49,7 +49,11 @@ typedef struct {
     keel_stack_t* shared_stack;
     keel_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
+    /* One L1-hot handoff slot. Only the owning worker publishes into it;
+     * thieves may claim it with an exchange when the deque is empty. */
+    _Atomic(ready_task_t*) run_next;
     uint32_t pops;
+    uint32_t run_next_streak;
 #if defined(_MSC_VER) && !defined(__clang__)
 } ws_worker_t;
 #else
@@ -87,6 +91,7 @@ struct keel_local_sched {
 struct keel_os_sched { admission_t admission; };
 
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
+static KEEL_THREAD_LOCAL keel_exec_rec_t* dispatching_rec;
 static KEEL_THREAD_LOCAL keel_os_sched_t* current_os_mgr;
 
 int64_t keel_vthread_worker_index(void) {
@@ -304,7 +309,17 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
          * single wakeup could land on the wrong worker and strand it. */
         publish_work_fast(sched, worker_home);
     } else {
-        queue_task(sched, task, true);
+        ws_worker_t* worker = current_worker;
+        /* Re-publishing the task that just yielded must remain on the steal
+         * side, or it can never migrate. A task waking a different carrier
+         * gets the direct handoff. */
+        if (worker && worker->sched == sched && dispatching_rec != rec) {
+            ready_task_t* prev = atomic_exchange_explicit(&worker->run_next, task,
+                                                          memory_order_acq_rel);
+            if (prev) ready_push(&worker->deque, prev, true);
+        } else {
+            queue_task(sched, task, true);
+        }
         publish_work_fast(sched, false);
     }
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, 1, memory_order_release);
@@ -392,7 +407,11 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
             }
         }
     }
-    if (keel_exec_dispatch(rec, machine)) {
+    keel_exec_rec_t* previous_dispatch = dispatching_rec;
+    dispatching_rec = rec;
+    bool finished = keel_exec_dispatch(rec, machine);
+    dispatching_rec = previous_dispatch;
+    if (finished) {
         keel_exec_dispose(rec);
         free(task);
         admission_complete(&sched->admission);
@@ -413,18 +432,41 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
 
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ready_sched_t* sched = worker->sched;
+    ++worker->pops;
+    /* Bypass the direct slot periodically so frozen, injected, queued, and
+     * expired work cannot be starved by a wake-handoff ping-pong. */
+    bool fair = worker->run_next_streak >= 15;
+    if (fair) worker->run_next_streak = 0;
+    if (!fair) {
+        ready_task_t* direct = atomic_exchange_explicit(&worker->run_next, NULL,
+                                                        memory_order_acq_rel);
+        if (direct) {
+            ++worker->run_next_streak;
+            return direct;
+        }
+        worker->run_next_streak = 0;
+    }
     /* Thawing own frozen tasks first keeps every home stack hot and avoids a
      * task being stranded behind stealable work. */
     ready_task_t* task = ready_pop(&worker->frozen_ready, true);
-    if (!task && (worker->pops++ & 31) == 0) task = ready_pop(&sched->injection, true);
+    if (!task && (fair || (worker->pops & 31) == 0)) {
+        task = ready_pop(&sched->injection, true);
+    }
     if (!task) task = ready_pop(&worker->deque, false);
     if (!task) task = ready_pop(&sched->injection, true);
+    if (task) return task;
+    /* The fair turn skipped the direct slot above; drain it before sleep. */
+    task = atomic_exchange_explicit(&worker->run_next, NULL, memory_order_acq_rel);
     if (task) return task;
 
     size_t victim = worker->index;
     for (size_t i = 1; i < sched->num_workers; ++i) {
         if (++victim == sched->num_workers) victim = 0;
-        task = ready_pop(&sched->workers[victim].deque, true);
+        ws_worker_t* target = &sched->workers[victim];
+        task = ready_pop(&target->deque, true);
+        if (!task) {
+            task = atomic_exchange_explicit(&target->run_next, NULL, memory_order_acq_rel);
+        }
         if (task) {
             *stolen = true;
             return task;
@@ -553,6 +595,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         ws_worker_t* worker = &sched->workers[initialized];
         worker->sched = sched;
         worker->index = initialized;
+        atomic_init(&worker->run_next, NULL);
         if (!keel_os_mutex_init(&worker->deque.gate)) goto fail;
         if (!keel_os_mutex_init(&worker->frozen_ready.gate)) goto fail;
     }
