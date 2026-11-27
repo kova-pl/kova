@@ -126,6 +126,20 @@ fn record_must_use_site(st: CompilerState, pos: i64) {
     let _pos: i64 = ivec_push(st.must_use_sites, pos)
 }
 
+fn current_function_owner(st: CompilerState) -> i64 {
+    let id: i64 = read_state_cell(st.current_fn_id)
+    if id < 0 { return -1 }
+    let mut i: i64 = ivec_len(st.declarations)
+    while i > 0 {
+        i -= 1
+        let declaration: i64 = ivec_get(st.declarations, i)
+        if ivec_get(declaration, 0) == id {
+            return ivec_get(ivec_get(declaration, 1), 10)
+        }
+    }
+    return -1
+}
+
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
 fn parse_primary(st: CompilerState) -> String {
@@ -294,6 +308,23 @@ fn parse_primary(st: CompilerState) -> String {
                 report_error_at(st, pos, "E0202", "missing type arguments for `" ++ name ++ "`")
             }
         }
+        let active_parameters: i64 = read_state_cell(st.active_type_params)
+        let parameter_index: i64 = type_parameter_index(st, active_parameters, name)
+        let mut type_parameter: i64 = -1
+        if parameter_index >= 0 {
+            ty = ivec_get(read_state_cell(st.active_type_args), parameter_index)
+            type_parameter = ivec_get(active_parameters, parameter_index)
+        } else if str_eq(name, "Self") {
+            let implementation: i64 = read_state_cell(st.active_impl)
+            if implementation != 0 {
+                ty = ivec_get(implementation, 2)
+            } else {
+                ty = read_state_cell(st.active_impl_owner)
+                if ty < 0 { ty = current_function_owner(st) }
+            }
+        } else if ty < 0 {
+            ty = scalar_type(name)
+        }
         let kind: i64 = aggregate_kind(st, ty)
         if var_id < 0 && ty >= 0 && kind >= 1 && kind <= 3 {
             let mut target_kind: String = "struct"
@@ -309,6 +340,17 @@ fn parse_primary(st: CompilerState) -> String {
                 return parse_enum_literal(st, ty)
             }
             return track_scoped_allocation(st, parse_method_call(st, ty, "", false))
+        }
+        if var_id < 0 && type_parameter >= 0 && peek_kind(st) == 266 {
+            advance(st)
+            return track_scoped_allocation(st, parse_static_method_call(st, ty, type_parameter))
+        }
+        if var_id < 0 && ty >= 0 && peek_kind(st) == 266 {
+            advance(st)
+            if kind == 3 && (lookup_member(st, ty, peek_text(st)) >= 0 || peek_kind_at(st, 1) != 40) {
+                return parse_enum_literal(st, ty)
+            }
+            return track_scoped_allocation(st, parse_static_method_call(st, ty, -1))
         }
         if (kind == 1 || kind == 2) && peek_kind(st) == 123 && (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             if alias == 0 && type_args == 0 {
@@ -2140,20 +2182,76 @@ fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, na
 }
 
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
+    return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1)
+}
+
+fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter: i64) -> String {
+    return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter)
+}
+
+fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
+                                         instance: bool, type_parameter: i64) -> String {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a method name") {
         set_last_ty(st, -1)
         return "(void)"
     }
+    let owner: i64 = pointee_type(st, receiver_ty)
+    let kind: i64 = aggregate_kind(st, owner)
+    let mut bound: i64 = -1
+    let mut bound_error: bool = false
+    if instance {
+        bound = method_trait_bound(st, receiver, owner, name)
+        if bound == -2 {
+            bound = -1
+            bound_error = true
+        }
+    } else if type_parameter >= 0 {
+        bound = param_trait_bound(st, type_parameter, owner, name)
+        if bound == -2 {
+            bound = -1
+            bound_error = true
+        } else if bound < 0 {
+            report_error_at(st, pos, "E0201", "type parameter `" ++ token_text(st, type_parameter) ++
+                "` has no trait bound defining static method `" ++ name ++ "`")
+            bound_error = true
+        }
+    }
+    let mut template_name: String = name
+    let mut template: i64 = 0
+    if kind >= 1 && kind <= 3 {
+        template_name = method_name(st, owner, name)
+        template = lookup_function_template(st, template_name)
+    }
+    if bound >= 0 {
+        let trait_name: String = trait_impl_method_name(st, bound, owner, name)
+        let trait_template: i64 = lookup_function_template(st, trait_name)
+        if trait_template != 0 {
+            template_name = trait_name
+            template = trait_template
+        }
+    }
+    if template == 0 {
+        let trait_name: String = lookup_trait_method_template_name(st, pos, owner, name, bound)
+        if !str_eq(trait_name, "") {
+            template_name = trait_name
+            template = lookup_function_template(st, trait_name)
+        }
+    }
+    if template == 0 && kind >= 1 && kind <= 3 && aggregate_arguments(st, owner) != 0 {
+        template_name = impl_template_name(aggregate_base_name(st, owner), name)
+        template = lookup_function_template(st, template_name)
+    }
     let mut explicit: i64 = 0
     if peek_kind(st) == 91 {
-        let owner: i64 = pointee_type(st, receiver_ty)
-        let mut template: i64 = lookup_function_template(st, method_name(st, owner, name))
-        if template == 0 && aggregate_arguments(st, owner) != 0 {
-            template = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
+        let mut parameters: i64 = 0
+        let mut offset: i64 = 0
+        if template != 0 {
+            parameters = ivec_get(template, 1)
+            offset = ivec_get(template, 5)
         }
-        explicit = parse_parameter_arguments(st, ivec_get(template, 1), ivec_get(template, 5))
+        explicit = parse_parameter_arguments(st, parameters, offset)
     }
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
@@ -2162,20 +2260,14 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     if instance {
         let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
         if !str_eq(builtin, "") { return builtin }
-    }
-    if aggregate_kind(st, receiver_ty) == 8 {
-        return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
-    }
-    let owner: i64 = pointee_type(st, receiver_ty)
-    let kind: i64 = aggregate_kind(st, owner)
-    let mut bound: i64 = -1
-    if instance {
-        bound = method_trait_bound(st, receiver, owner, name)
+        if aggregate_kind(st, receiver_ty) == 8 {
+            return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
+        }
     }
     let through_bound: bool = bound >= 0
     let mut target: String = name
     let mut id: i64 = -1
-    if kind >= 1 && kind <= 3 {
+    if kind >= 1 && kind <= 3 && !bound_error && (instance || type_parameter < 0) {
         if instance && !through_bound {
             check_named_type_access(st, pos, owner)
         }
@@ -2186,7 +2278,7 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         task_spawn_owner(st, owner) && spawn_has_one_argument(st) {
         return parse_spawn_call(st, pos, owner, receiver_ty, receiver, id)
     }
-    if id < 0 || through_bound {
+    if !bound_error && (id < 0 || through_bound) {
         let trait_id: i64 = lookup_trait_method_function(st, pos, owner, name, bound)
         if trait_id >= 0 {
             id = trait_id
@@ -2197,15 +2289,14 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     if instance {
         add_operand(operands, receiver, "", receiver_ty)
     }
-    if id < 0 && kind >= 1 && kind <= 3 {
-        let mut template: i64 = lookup_function_template(st, target)
-        if template == 0 && aggregate_arguments(st, owner) != 0 {
-            template = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
-        }
+    if id < 0 && !bound_error && template != 0 {
         if template != 0 {
             let has_self: bool = ivec_get(ivec_get(template, 3), 3) != 0
             if has_self == instance {
-                return parse_specialized_call(st, pos, target, template, explicit, owner, operands)
+                if through_bound {
+                    check_call_effects(st, pos, name, effect_mask(trait_method_flags(st, bound, lookup_member(st, bound, name))))
+                }
+                return parse_specialized_call(st, pos, template_name, template, explicit, owner, operands)
             }
             report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
             let _args: String = parse_arguments(st, pos, name, 0, 0, operands)
@@ -2215,7 +2306,9 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1
-    if id < 0 {
+    if bound_error {
+        ret_ty = -1
+    } else if id < 0 {
         report_error_at(st, pos, "E0201", "unknown method `" ++ name ++ "` on " ++ type_name(st, owner))
     } else if has_receiver(st, id) != instance {
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
@@ -6054,6 +6147,35 @@ fn lookup_trait_method_function(st: CompilerState, pos: i64, owner: i64, method:
     return found
 }
 
+fn lookup_trait_method_template_name(st: CompilerState, pos: i64, owner: i64, method: String, bound: i64) -> String {
+    if bound >= 0 {
+        if lookup_member(st, bound, method) >= 0 {
+            return trait_impl_method_name(st, bound, owner, method)
+        }
+        return ""
+    }
+    let mut found: String = ""
+    let count: i64 = ivec_len(st.trait_implementations)
+    let mut i: i64 = 0
+    while i < count {
+        let entry: i64 = ivec_get(st.trait_implementations, i)
+        let exact: bool = ivec_get(entry, 2) == owner && ivec_get(entry, 5) == 0
+        let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner)
+        if (exact || generic) && lookup_member(st, ivec_get(entry, 1), method) >= 0 {
+            let candidate: String = trait_impl_method_name(st, ivec_get(entry, 1), owner, method)
+            if lookup_function_template(st, candidate) != 0 {
+                if !str_eq(found, "") && !str_eq(found, candidate) {
+                    report_error_at(st, pos, "E0724", "more than one implemented trait defines `" ++ method ++ "`")
+                    return ""
+                }
+                found = candidate
+            }
+        }
+        i += 1
+    }
+    return found
+}
+
 fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
     let pos: i64 = ivec_get(entry, 0)
     let trait_ty: i64 = ivec_get(entry, 1)
@@ -6343,7 +6465,10 @@ fn collect_impl(st: CompilerState) -> bool {
     }
     write_state_cell(st.active_trait, trait_ty)
     write_state_cell(st.active_impl, implementation)
+    let old_owner: i64 = read_state_cell(st.active_impl_owner)
+    write_state_cell(st.active_impl_owner, owner)
     let valid: bool = collect_impl_members(st, owner, implementation)
+    write_state_cell(st.active_impl_owner, old_owner)
     write_state_cell(st.active_trait, -1)
     write_state_cell(st.active_impl, 0)
     return valid
@@ -6508,12 +6633,14 @@ fn collect_generic_impl(st: CompilerState) -> bool {
     set_pos(st, pos)
     write_state_cell(st.active_type_params, impl_parameters)
     write_state_cell(st.active_type_args, empty_type_arguments(impl_parameters))
-    let _target: i64 = parse_type(st)
+    let target: i64 = parse_type(st)
     write_state_cell(st.active_type_params, 0)
     write_state_cell(st.active_type_args, 0)
     if !expect_kind(st, 123, "`{` before impl methods") {
         return false
     }
+    let old_owner: i64 = read_state_cell(st.active_impl_owner)
+    write_state_cell(st.active_impl_owner, target)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
             let flags: i64 = parse_decl_prefix(st)
@@ -6541,7 +6668,9 @@ fn collect_generic_impl(st: CompilerState) -> bool {
             }
         }
     }
-    return expect_kind(st, 125, "`}` after impl methods")
+    let valid: bool = expect_kind(st, 125, "`}` after impl methods")
+    write_state_cell(st.active_impl_owner, old_owner)
+    return valid
 }
 
 fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
@@ -6727,6 +6856,8 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         }
         write_state_cell(st.current_fn_flags, flags)
         write_state_cell(st.current_fn_id, id)
+        let old_owner: i64 = read_state_cell(st.active_impl_owner)
+        write_state_cell(st.active_impl_owner, ivec_get(declaration_signature, 10))
         write_state_cell(st.return_ty, ret_ty)
         write_state_cell(st.expected_expr_ty, ret_ty)
         write_state_cell(st.fn_specialization_depth, ivec_get(declaration, 4))
@@ -6773,6 +6904,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         }
         write_state_cell(st.active_impl, 0)
         write_state_cell(st.active_trait, -1)
+        write_state_cell(st.active_impl_owner, old_owner)
     }
     write_state_cell(st.active_type_params, 0)
     write_state_cell(st.active_type_args, 0)
