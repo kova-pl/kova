@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include "keel/runtime/rt_sync.h"
 
+/* Lane 7 supplies the shared wire record when its header is present. */
+#if defined(__has_include)
+#if __has_include("keel/runtime/rt_obs_stub.h")
+#include "keel/runtime/rt_obs_stub.h"
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -198,6 +205,83 @@ typedef struct {
 typedef struct keel_ws_sched keel_ws_sched_t;
 typedef struct keel_local_sched keel_local_sched_t;
 typedef struct keel_os_sched keel_os_sched_t;
+
+#define KEEL_OBS_CURSOR_SLOTS 64u
+#define KEEL_OBS_ASYNC_SITES 4u
+
+/* KeelObsWire v1 entity record. The C++ codec serializes each field as LE. */
+#ifndef KEEL_RT_OBS_STUB_H
+typedef struct {
+    uint64_t entity_id;
+    uint64_t since_mono_ns;
+    uint64_t wait_target_id;
+    uint32_t generation;
+    uint32_t wait_target_gen;
+    uint32_t last_site_id;
+    uint16_t entity_kind;
+    uint16_t wait_kind;
+    uint32_t worker_id;
+    uint32_t epoch;
+    uint32_t async_depth;
+    uint32_t async_sites[KEEL_OBS_ASYNC_SITES];
+} keel_obs_entity_snap_t;
+#endif
+
+enum {
+    KEEL_OBS_ENTITY_TASK = 1,
+    KEEL_OBS_WAIT_READY = 0,
+    KEEL_OBS_WAIT_RUNNING = 1,
+    KEEL_OBS_WAIT_PARKED = 2,
+    KEEL_OBS_WAIT_LOCK = 3,
+    KEEL_OBS_WAIT_IO = 4,
+    KEEL_OBS_WAIT_TASK = 5,
+};
+
+typedef struct keel_sched_obs_worker keel_sched_obs_worker_t;
+typedef struct {
+    uint64_t running_since_mono_ns;
+    uint32_t last_site_id;
+    uint32_t ack_epoch;
+    bool in_systemstack;
+    bool stale;
+} keel_sched_obs_summary_t;
+
+typedef struct {
+    uint32_t epoch;
+    uint32_t slots_scanned;
+    size_t count;
+    bool complete;
+} keel_sched_obs_page_t;
+
+/* Scheduler lifetime rules also apply to these handles. One control reader
+ * per worker. Epochs increase strictly, with zero reserved for disabled.
+ * Start a new query only after the old one is complete or abandoned. */
+keel_sched_obs_worker_t* keel_ws_sched_obs_worker(keel_ws_sched_t* sched, size_t index);
+keel_sched_obs_worker_t* keel_local_sched_obs_worker(keel_local_sched_t* sched);
+bool keel_ws_sched_obs_query(keel_ws_sched_t* sched, uint32_t epoch);
+bool keel_local_sched_obs_query(keel_local_sched_t* sched, uint32_t epoch);
+keel_sched_obs_summary_t keel_sched_obs_summary(const keel_sched_obs_worker_t* worker,
+                                               uint32_t epoch, uint64_t deadline_ns,
+                                               uint64_t now_ns);
+/* Owner scheduler boundary only. Epoch zero in the result means no work
+ * was done. A continuation is implicit in the worker's cursor. */
+keel_sched_obs_page_t keel_sched_obs_cursor_tick(keel_sched_obs_worker_t* worker,
+                                                size_t max_slots, keel_obs_entity_snap_t* out,
+                                                size_t out_cap);
+/* Copies the published page into caller storage. An undersized buffer leaves
+ * the page published. A drained page lets the worker scan its next batch. */
+bool keel_sched_obs_poll(keel_sched_obs_worker_t* worker, keel_sched_obs_page_t* page,
+                         keel_obs_entity_snap_t* out, size_t out_cap);
+
+struct keel_async_frame_hdr;
+/* Current task only. The frame chain must be alive on this thread for this
+ * call. Only suspend_point values are retained, including across freeze. */
+void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
+                              uint32_t wait_target_gen, uint32_t last_site_id,
+                              uint64_t request_tag, const struct keel_async_frame_hdr* frame);
+/* Bracket a native-stack callback using this wrapper when publishing
+ * systemstack activity for stalled-worker reports. */
+void* keel_sched_obs_systemstack_call(void* (*fn)(void*), void* arg);
 
 typedef struct {
     uint64_t dispatch_count;
