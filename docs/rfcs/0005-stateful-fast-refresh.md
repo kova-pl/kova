@@ -1,9 +1,12 @@
 # RFC-0005：亚百毫秒级保状态快速刷新（Stateful Fast Refresh）与 `isolate` 崩溃不闪退恢复协议
 
 - **RFC 编号**：0005
-- **状态**：Draft（架构提案）
+- **状态**：Planned / Deferred（远期规划储备 · 目前不做）
 - **归属模块**：`keel_driver` (`keelc dev` 守护模式)、`std.meta` (`comptime` 状态迁移器)、`keel_rt` (`dlopen` / WASM 模块热替换 + `std.err.isolate`)
 - **前置与关联文档**：[RFC-0002（确定性 WASM 分块）](0002-deterministic-wasm-chunking.md)、[RFC-0004（模态 UI 架构）](0004-agent-first-ui-architecture.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1 闭世界定理与 R7 `isolate`）、GitHub Issue #63（三层动态快链）
+
+> **排期状态说明（远期规划储备 · 目前不做）**：
+> 本提案属于远期架构设计储备，旨在提前验证桌面/Web UI 生态与 Keel v1.0 模态内核、现有中端 KIR 及 WASM 分块 ABI（RFC-0001 / RFC-0002）的正交兼容性。**当前阶段不纳入研发实现排期**，待编译器核心与可复用 WASM 分块管线落地稳定后再行评估启动。
 
 ---
 

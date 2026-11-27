@@ -1,7 +1,7 @@
 # RFC-0002：确定性可复用 WASM 分块打包、泛型单态化归属与零级联失效流式加载协议
 
 - **RFC 编号**：0002
-- **状态**：Draft（架构提案）
+- **状态**：Active Draft（近期规划推进）
 - **归属模块**：`keel_build` (`src/build/step_dag.cpp`, `global_cache.hpp`)、`stage1/` (`keelc_s1.keel`, `bmeta.keel`, `aggregates.keel`)、`keel_codegen` (`llvm_backend.cpp`)、前端微加载器 `std/wasm/loader`
 - **前置与关联文档**：[RFC-0001（WASM 后端与核心运行时）](0001-wasm-backend-and-core-runtime.md)、[`docs/keel_v0.1_build_spec.md`](../keel_v0.1_build_spec.md)、[`docs/keel_v0.1_compiler_abi_spec.md`](../keel_v0.1_compiler_abi_spec.md)、GitHub Issue #63（三层聚合动态快链）
 

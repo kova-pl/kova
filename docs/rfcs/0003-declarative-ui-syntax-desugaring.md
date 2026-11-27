@@ -1,10 +1,13 @@
 # RFC-0003：面向 AI Agent 的声明式视图语法（尾随子块与词法隔离 `ui` 块）及零 IR 扩容脱糖规范
 
 - **RFC 编号**：0003
-- **状态**：Draft（架构提案）
+- **状态**：Planned / Deferred（远期规划储备 · 目前不做）
 - **归属模块**：`stage1/` (`lexer.keel`, `parser.keel`, `fmt.keel`, `fmt_layout.keel`, `sema_json.keel`)、`editors/vscode/` (LSP & TextMate 语法高亮)
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/keel_v0.1_grammar.md`](../keel_v0.1_grammar.md)、`include/keel/ir/ir.hpp`、`stage1/templates.keel`
 - **后续依赖提案**：[RFC-0004（双端 UI 核心架构）](0004-agent-first-ui-architecture.md)
+
+> **排期状态说明（远期规划储备 · 目前不做）**：
+> 本提案属于远期架构设计储备，旨在提前验证桌面/Web UI 生态与 Keel v1.0 模态内核、现有中端 KIR 及 WASM 分块 ABI（RFC-0001 / RFC-0002）的正交兼容性。**当前阶段不纳入研发实现排期**，待编译器核心与可复用 WASM 分块管线落地稳定后再行评估启动。
 
 ---
 

@@ -1,10 +1,10 @@
 # RFC-0001：WebAssembly 目标后端（`wasm32` / `wasm64`）、无 OS 核心运行时与跨模块 Stackless ABI
 
 - **RFC 编号**：0001
-- **状态**：Draft（架构提案）
+- **状态**：Active Draft（近期规划推进）
 - **归属模块**：`keel_codegen` (`src/codegen/llvm_backend.cpp`, `llvm_stackless.cpp`)、`stage1/` (`annotations.keel`, `state.keel`, `keelc_s1.keel`)、`keel_rt` (`src/runtime/`)、`CMakeLists.txt`
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)、[`docs/design/coro-memory-tiers.md`](../design/coro-memory-tiers.md)、[`docs/keel_v0.1_compiler_abi_spec.md`](../keel_v0.1_compiler_abi_spec.md)
-- **后续依赖提案**：[RFC-0002（确定性可复用 WASM 分块）](0002-deterministic-wasm-chunking.md)、[RFC-0004（双端 UI 核心架构）](0004-agent-first-ui-architecture.md)
+- **后续依赖提案**：[RFC-0002（确定性可复用 WASM 分块）](0002-deterministic-wasm-chunking.md)、[RFC-0004（双端 UI 核心架构，远期规划）](0004-agent-first-ui-architecture.md)
 
 ---
 

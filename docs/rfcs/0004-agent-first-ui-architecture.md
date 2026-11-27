@@ -1,10 +1,13 @@
 # RFC-0004：基于模态 `MemManager` 内核的 Agent-First 双端 UI 核心架构与 Headless 确定性仿真规范
 
 - **RFC 编号**：0004
-- **状态**：Draft（架构提案）
+- **状态**：Planned / Deferred（远期规划储备 · 目前不做）
 - **归属模块**：标准/官方 UI 套件 `ui.core`、`ui.layout`、`ui.render`、`ui.sim`、`ui.host_native`、`ui.host_wasm`
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 七条黄金法则）、[RFC-0001（WASM 后端）](0001-wasm-backend-and-core-runtime.md)、[RFC-0003（声明式视图语法）](0003-declarative-ui-syntax-desugaring.md)
 - **后续依赖提案**：[RFC-0005（亚百毫秒级保状态快速刷新）](0005-stateful-fast-refresh.md)
+
+> **排期状态说明（远期规划储备 · 目前不做）**：
+> 本提案属于远期架构设计储备，旨在提前验证桌面/Web UI 生态与 Keel v1.0 模态内核、现有中端 KIR 及 WASM 分块 ABI（RFC-0001 / RFC-0002）的正交兼容性。**当前阶段不纳入研发实现排期**，待编译器核心与可复用 WASM 分块管线落地稳定后再行评估启动。
 
 ---
 
