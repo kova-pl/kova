@@ -3401,6 +3401,12 @@ void test_p1_cleanup() {
     std::ifstream canceled_output(cancel + ".stdout");
     check(status == 0 && canceled == std::string(std::istreambuf_iterator<char>(canceled_output), {}),
           "sticky cancellation propagates through try and runs each registered cleanup once");
+    const auto normal_exit = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
+        "v1_hardening_s0_cancel_exit";
+    const auto canceled_exit = compile_and_run_keel(normal_exit.string() + ".keel", "canceled_exit", status);
+    std::ifstream expected_exit(normal_exit.string() + ".stdout");
+    check(status == 0 && canceled_exit == std::string(std::istreambuf_iterator<char>(expected_exit), {}),
+          "errdefer runs on canceled void and successful Result exits");
     expect_compile_error("E0910", R"(
 struct Handle { value: i64 }
 impl Handle { fn destroy(self) {} }

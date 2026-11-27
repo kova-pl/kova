@@ -808,10 +808,6 @@ private:
 
     void run_cleanup(const ir::IrCleanupRun& cleanup) {
         auto* node = cleanup_nodes_.at(cleanup.name);
-        if (cleanup.error_only && !cleanup.error && cleanup.result.empty()) {
-            island_runtime("keel_cleanup_pop", void_ty(), {node});
-            return;
-        }
         auto* previous = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(cleanup_layout(), node, 0));
         llvm::Value* reason = builder_.getInt32(cleanup.error ? KEEL_CLEANUP_ERROR : KEEL_CLEANUP_NORMAL);
         if (!cleanup.result.empty()) {
@@ -820,6 +816,11 @@ private:
             auto* ok = builder_.CreateLoad(i1_ty(), builder_.CreateStructGEP(layout, slot, 0));
             reason = builder_.CreateSelect(ok, builder_.getInt32(KEEL_CLEANUP_NORMAL),
                                           builder_.getInt32(KEEL_CLEANUP_ERROR));
+        }
+        if (cleanup.error_only) {
+            auto* canceled = island_runtime("keel_task_is_canceled", i1_ty(), {});
+            canceled->addRetAttr(llvm::Attribute::ZExt);
+            reason = builder_.CreateSelect(canceled, builder_.getInt32(KEEL_CLEANUP_CANCEL), reason);
         }
         island_runtime("keel_cleanup_unwind_to", void_ty(), {previous, reason});
     }
