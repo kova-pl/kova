@@ -32,3 +32,14 @@ When the Keel runtime exports the HTTP framing ABI, the runner builds the native
 - Each latency sample is recorded in integer nanoseconds. The summary uses nearest rank on each measured round. Markdown shows the median of round metrics, and JSON preserves each round, including B3 request count and elapsed nanoseconds behind QPS.
 - B6 measures a clean build with a fresh output for each profile. Go also gets an empty `GOCACHE` for each compile, so its time includes compiling standard-library dependencies. Keel parses and compiles its imported library sources, and the distributed Rust/C toolchains supply prebuilt system libraries. The Rust commands apply the equivalent default single-crate dev or release optimization settings through `rustc`. Every executable uses the same Apple `strip -S -x` command. SLOC counts nonblank, non-comment lines in the application sources, including reused workload and order codec files.
 - The baseline captures host load at start and finish. Results include normal scheduling noise and co-resident processes. Use the report as a dated measurement of this host and the recorded toolchain.
+
+## Coroutine connection-density ablation
+
+```sh
+python3 scripts/bench_coro_ablation.py --dry-run
+python3 scripts/bench_coro_ablation.py --keelc build/keelc --conns 32,64,256,1024 --json ablation.json --md ablation.md
+```
+
+This sweep uses the native Keel B3 server and a Python standard-library client. Every profile uses the same worker count and keeps the requested sockets open while the driver warms them, samples server RSS and Linux VMA count, and sends requests in bounded batches. The default uses Tier 4 auto-lowering, with the compiler's stackful fallback for native TCP/HTTP waits. The other profiles force stackful lowering and vary the runtime stack controls.
+
+On Linux, `--conns 50000,100000,500000,1000000` requests the high-density matrix. File descriptor and VMA limits and available memory govern which cases reach their target. Failed cases retain their error and completion counts in the reports.
