@@ -97,8 +97,6 @@ typedef struct arena_cache {
 static chunk_record_t* chunk_index[CHUNK_BUCKETS];
 static keel_chunk_pool_t global_chunks;
 static chunk_chain_t cached_arena_chunks;
-static chunk_chain_t retired_island_chunks;
-static chunk_chain_t retired_island_large_chunks;
 
 static atomic_int sanitize_mem;
 
@@ -339,8 +337,6 @@ static void drain_arena_cache(void) {
     if (cache && set_cache(NULL)) destroy_thread_cache(cache);
     lock_chunks();
     while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
-    while (retired_island_chunks.first) delete_first_chunk(&retired_island_chunks);
-    while (retired_island_large_chunks.first) delete_first_chunk(&retired_island_large_chunks);
     unlock_chunks();
 }
 
@@ -383,10 +379,9 @@ static uint64_t new_arena_id(arena_cache_t* cache) {
 static chunk_record_t* acquire_chunk(keel_chunk_pool_t* pool) {
     if (pool->closed) return NULL;
     chunk_record_t* entry;
-    if (pool == &global_chunks && (retired_island_chunks.first || cached_arena_chunks.first)) {
-        chunk_chain_t* cache = retired_island_chunks.first ? &retired_island_chunks : &cached_arena_chunks;
-        entry = cache->last;
-        chain_remove(cache, entry);
+    if (pool == &global_chunks && cached_arena_chunks.first) {
+        entry = cached_arena_chunks.last;
+        chain_remove(&cached_arena_chunks, entry);
         detach_arena(entry);
         ++pool->total_reused;
     } else if (pool->free_count) {
@@ -479,7 +474,7 @@ keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
         pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
     };
     if (pool == &global_chunks) {
-        stats.cached_chunks += cached_arena_chunks.count + retired_island_chunks.count;
+        stats.cached_chunks += cached_arena_chunks.count;
         /* Chunks held by a TLS cache remain indexed and reserved from the pool. */
         for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
             unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
@@ -496,6 +491,16 @@ keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void) {
     return keel_chunk_pool_stats(&global_chunks);
 }
 
+size_t keel_global_chunk_pool_large_count(void) {
+    size_t count = 0;
+    lock_chunks();
+    for (chunk_record_t* entry = global_chunks.owned_chunks; entry; entry = entry->pool_next) {
+        if (entry->kind == CHUNK_ARENA_LARGE) ++count;
+    }
+    unlock_chunks();
+    return count;
+}
+
 void keel_chunk_pool_reclaim_idle(void) {
     arena_cache_t* cache = current_cache();
     if (cache) {
@@ -509,15 +514,13 @@ void keel_chunk_pool_reclaim_idle(void) {
     }
     lock_chunks();
     while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
-    while (retired_island_chunks.first) delete_first_chunk(&retired_island_chunks);
-    while (retired_island_large_chunks.first) delete_first_chunk(&retired_island_large_chunks);
     unlock_chunks();
 }
 
 size_t keel_chunk_pool_cached_count(void) {
     size_t count;
     lock_chunks();
-    count = cached_arena_chunks.count + retired_island_chunks.count;
+    count = cached_arena_chunks.count;
     for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
         count += atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
     }
@@ -605,7 +608,6 @@ static enum arena_state admit_manager(arena_mgr_t* mgr) {
 }
 
 static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
-    delete_first_chunk(&retired_island_large_chunks);
     chunk_record_t* entry;
     if (kind == CHUNK_ARENA) {
         entry = acquire_chunk(&global_chunks);
@@ -720,18 +722,14 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
 
 static void retire_shared(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
-    if (sanitize_enabled()) {
+    bool poison = sanitize_enabled();
+    if (poison) {
         poison_arena_chain(&lease->available);
         poison_arena_chain(&lease->oversized);
     }
     clear_arena_handle(mgr);
     publish_arena(lease, ARENA_RETIRED_SHARED);
     global_chunks.checked_out -= lease->available.count + lease->oversized.count;
-    if (mgr->modal) {
-        chain_splice(&retired_island_chunks, &lease->available);
-        chain_splice(&retired_island_large_chunks, &lease->oversized);
-        return;
-    }
     while (lease->available.first) {
         chunk_record_t* entry = lease->available.first;
         chain_remove(&lease->available, entry);
@@ -739,11 +737,11 @@ static void retire_shared(arena_mgr_t* mgr) {
             delete_chunk(entry);
             continue;
         }
-        if (cached_arena_chunks.count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK &&
+        /* Sanitized islands retain their poison while the chunk is cached. */
+        if (!(mgr->modal && poison) && cached_arena_chunks.count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK &&
             advise_chunk_reclaim(entry->base)) ++global_chunks.lazy_reclaims;
         chain_append(&cached_arena_chunks, entry);
     }
-    reclaim_arena_cache_overflow();
     while (lease->oversized.first) delete_first_chunk(&lease->oversized);
 }
 

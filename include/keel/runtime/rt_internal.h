@@ -327,6 +327,9 @@ bool keel_trap_policy_active(void);
 bool keel_trap_unwinding(void);
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
 
+/* Diagnostic count of oversized allocations still owned by the global pool. */
+size_t keel_global_chunk_pool_large_count(void);
+
 /* Scoped allocations shared by byte buffers and typed buffers. `arena` is
  * either a real keel_chunk_mgr_t* or a tagged custom MemManager handle. The
  * custom path requests `align` directly; the chunk path provides the same

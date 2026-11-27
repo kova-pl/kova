@@ -1884,6 +1884,33 @@ static void test_modal_islands() {
     keel_mem_set_sanitize(false);
 }
 
+static void test_modal_island_retirement() {
+    for (bool sanitize : {false, true}) {
+        keel_mem_set_sanitize(sanitize);
+        keel_chunk_pool_reclaim_idle();
+        const auto before = keel_global_chunk_pool_stats();
+        const size_t before_large = keel_global_chunk_pool_large_count();
+        std::array<keel_island_t*, 256> islands{};
+        for (auto*& island : islands) {
+            island = keel_island_create(4 * KEEL_CHUNK_SIZE);
+            check(island && keel_chunk_mgr_alloc(island->chunk_mgr, 64).ptr &&
+                      keel_chunk_mgr_alloc(island->chunk_mgr, 70000).ptr &&
+                      keel_chunk_mgr_alloc(island->chunk_mgr, 70000).ptr,
+                  "allocate both regular and oversized chunks in each modal island");
+        }
+        check(keel_global_chunk_pool_large_count() == before_large + 2 * islands.size(),
+              "large allocations are tracked while their islands are live");
+        for (auto* island : islands) keel_island_destroy(island);
+        check(keel_chunk_pool_cached_count() <= KEEL_CHUNK_POOL_CAP,
+              "destroyed modal islands respect the chunk cache cap");
+        check(keel_global_chunk_pool_large_count() == before_large &&
+                  keel_global_chunk_pool_stats().checked_out == before.checked_out,
+              "destroying modal islands immediately releases oversized chunks");
+    }
+    keel_mem_set_sanitize(false);
+    keel_chunk_pool_reclaim_idle();
+}
+
 struct GcNode {
     GcNode* next;
     uint64_t value;
@@ -2226,6 +2253,7 @@ int main() {
     test_custom_mem_collection_routing();
     test_custom_mem_descriptor_reuse();
     test_modal_islands();
+    test_modal_island_retirement();
     test_local_gc_cycles_and_poisoning();
     test_local_gc_deep_graph();
     test_local_gc_exact_island_edges();
