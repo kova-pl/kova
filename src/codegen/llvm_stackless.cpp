@@ -257,7 +257,7 @@ std::pair<BasicBlock*, BasicBlock*> split_around_call(CallInst* call, StringRef 
 }
 
 void emit_suspend_switch(IRBuilder<>& builder, Function* coro_suspend, BasicBlock* suspend,
-                         BasicBlock* cleanup, BasicBlock* resume_target) {
+                         BasicBlock* destroy_target, BasicBlock* resume_target) {
     Value* suspended = builder.CreateCall(
         coro_suspend, {ConstantTokenNone::get(builder.getContext()), builder.getFalse()});
     // `-1` (the default) means this is the first time the coroutine reaches
@@ -265,7 +265,7 @@ void emit_suspend_switch(IRBuilder<>& builder, Function* coro_suspend, BasicBloc
     // instead of unwinding the frame through the destroy path.
     auto* sw = builder.CreateSwitch(suspended, suspend, 2);
     sw->addCase(builder.getInt8(0), resume_target);
-    sw->addCase(builder.getInt8(1), cleanup);
+    sw->addCase(builder.getInt8(1), destroy_target);
 }
 
 struct CloneContext {
@@ -375,10 +375,16 @@ void rewrite_nested_call(CallInst* call, Function* original_callee, Function* ch
     Value* not_done = step.CreateICmpNE(running, step.getInt32(0));
     step.CreateCondBr(not_done, arm_block, cont_block);
 
+    auto* child_cleanup = BasicBlock::Create(ctx_llvm, prefix + ".cleanup", ctx.clone);
+    IRBuilder<> child_cleanup_builder(child_cleanup);
+    Value* unborn = child_cleanup_builder.CreateLoad(sink.ptr_ty, child_slot, "sl.child.abort");
+    child_cleanup_builder.CreateCall(sink.coro_destroy, {unborn});
+    child_cleanup_builder.CreateBr(ctx.cleanup);
+
     IRBuilder<> arm(arm_block);
     arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
     // Resume re-checks the child; the child itself is created exactly once.
-    emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, step_block);
+    emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, child_cleanup, step_block);
 
     IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
     Value* finished = cont.CreateLoad(sink.ptr_ty, child_slot, "sl.child.done");
@@ -470,10 +476,19 @@ CloneContext create_clone(Function* original, Sink& sink) {
         ret_builder.CreateBr(final_suspend);
         ret->eraseFromParent();
     }
+    BasicBlock* final_unreachable = BasicBlock::Create(ctx, clone->getName() + ".final.dead", clone);
     IRBuilder<> final_builder(final_suspend);
-    final_builder.CreateCall(sink.coro_suspend,
-                             {ConstantTokenNone::get(ctx), final_builder.getTrue()});
-    final_builder.CreateBr(cleanup);
+    Value* final_state = final_builder.CreateCall(
+        sink.coro_suspend, {ConstantTokenNone::get(ctx), final_builder.getTrue()});
+    // A normal resume reaches the final suspend and must return to the
+    // scheduler with the frame still allocated. Only destroy (1) is allowed to
+    // run cleanup; resuming a completed coroutine (0) is undefined.
+    auto* final_switch = final_builder.CreateSwitch(final_state, suspend, 2);
+    final_switch->addCase(final_builder.getInt8(1), cleanup);
+    final_switch->addCase(final_builder.getInt8(0), final_unreachable);
+
+    IRBuilder<> dead_builder(final_unreachable);
+    dead_builder.CreateUnreachable();
 
     auto* prologue = cast<Instruction>(id);
     return CloneContext{sink, original, clone, handle, memory, size, header, prologue, body,
