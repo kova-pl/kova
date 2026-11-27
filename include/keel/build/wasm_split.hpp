@@ -10,6 +10,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <random>
 #include <sstream>
@@ -1007,11 +1008,16 @@ inline bool parses(const SourceFile& source) {
 
 }  // namespace wasm_split_detail
 
+using WasmSplitSources = std::map<std::string, std::string>;
+// Return an empty string on success, or a diagnostic for the staged sources.
+using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources&)>;
+
 [[nodiscard]] inline WasmApplyPlanResult apply_wasm_split_plan(const WasmSplitPlan& plan,
                                                                const WasmTraceSymbols& symbols,
                                                                const std::filesystem::path& project_root,
                                                                bool dry_run,
-                                                               std::map<std::string, std::string>* preview_sources = nullptr) {
+                                                               const WasmSplitSourceVerifier& verify_sources,
+                                                               WasmSplitSources* preview_sources = nullptr) {
     using namespace wasm_split_detail;
     const auto validation = validate_wasm_split_plan(plan, symbols);
     WasmApplyPlanResult result{validation.ok, dry_run, {}};
@@ -1117,13 +1123,27 @@ inline bool parses(const SourceFile& source) {
             }
         }
     }
+    WasmSplitSources candidates;
+    if (result.ok && !staged.empty()) {
+        for (const auto& [file, source] : staged) candidates.emplace(file, source.after);
+        std::string reason;
+        try {
+            reason = verify_sources ? verify_sources(candidates) : "Stage-1 source verifier is unavailable";
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        if (!reason.empty()) {
+            result.ok = false;
+            for (auto& edit : result.edits) edit.blocked_reason = reason;
+        }
+    }
     if (!result.ok) {
         for (auto& edit : result.edits)
             if (edit.blocked_reason.empty()) edit.blocked_reason = "another edit or plan precondition failed";
         return result;
     }
     if (preview_sources)
-        for (const auto& [file, source] : staged) preview_sources->emplace(file, source.after);
+        preview_sources->merge(candidates);
     if (dry_run) return result;
     auto next = staged.cbegin();
     for (; next != staged.cend(); ++next) {

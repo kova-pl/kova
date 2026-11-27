@@ -251,7 +251,8 @@ void test_apply() {
     project.write("main.keel", source);
     const auto symbols = symbols_fixture();
     auto plan = baseline(symbols);
-    const auto preview = apply_wasm_split_plan(plan, symbols, project.root, true);
+    const auto verified = [](const WasmSplitSources&) { return std::string{}; };
+    const auto preview = apply_wasm_split_plan(plan, symbols, project.root, true, verified);
     check(preview.ok && preview.dry_run && preview.edits.size() == 3, preview.json());
     round_trip(preview);
     check(project.read("main.keel") == source, "dry run changed source bytes");
@@ -261,19 +262,19 @@ void test_apply() {
     check(preview.edits[2].line == 6 && preview.edits[2].after ==
           "lazy import pdf.{\n    Export, // Keep this item comment.\n}", "wrong selective import diff");
 
-    const auto blocked = apply_wasm_split_plan(guarded_cut(plan), symbols, project.root, false);
+    const auto blocked = apply_wasm_split_plan(guarded_cut(plan), symbols, project.root, false, verified);
     check(!blocked.ok && project.read("main.keel") == source, "invalid plan touched source");
     const auto guarded = std::ranges::find_if(blocked.edits, [](const auto& edit) { return edit.package == "guarded"; });
     check(guarded != blocked.edits.end() && guarded->blocked_reason.starts_with("E0920:") && !guarded->applied,
           "blocked import lacks explanation");
 
     project.write("main.keel", std::string(source) + "\n// Changed after profiling.\n");
-    const auto stale = apply_wasm_split_plan(plan, symbols, project.root, false);
+    const auto stale = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
     check(!stale.ok && project.read("main.keel").find("lazy import route") == std::string::npos,
           "stale analysis allowed a source write");
     project.write("main.keel", source);
 
-    const auto applied = apply_wasm_split_plan(plan, symbols, project.root, false);
+    const auto applied = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
     check(applied.ok && !applied.dry_run && applied.edits.size() == 3 &&
           std::ranges::all_of(applied.edits, &WasmPlanEdit::applied), applied.json());
     auto expected = std::string(source);
@@ -292,7 +293,7 @@ void test_apply() {
     check(parsed.imports[0].is_lazy && parsed.imports[1].is_lazy && parsed.imports[1].alias == "ch" &&
           parsed.imports[2].is_lazy && parsed.imports[2].items == std::vector<std::string>{"Export"} &&
           !parsed.imports[3].is_lazy && parsed.imports[4].is_lazy, "rewrites changed import meaning");
-    const auto second_pass = apply_wasm_split_plan(plan, symbols, project.root, false);
+    const auto second_pass = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
     check(second_pass.ok && second_pass.edits.empty() && project.read("main.keel") == actual, "rewrite is not idempotent");
 
     auto eager = symbols;
@@ -300,7 +301,7 @@ void test_apply() {
     eager.imports.at(0).is_lazy = true;
     plan.lazy_packages.erase(std::ranges::find(plan.lazy_packages, "route"));
     plan.rewrite_imports[2].make_lazy = false;
-    const auto undo = apply_wasm_split_plan(plan, eager, project.root, false);
+    const auto undo = apply_wasm_split_plan(plan, eager, project.root, false, verified);
     check(undo.ok && undo.edits.size() == 1 && undo.edits.front().after == "import route", undo.json());
 }
 

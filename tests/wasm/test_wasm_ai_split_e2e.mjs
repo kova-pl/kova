@@ -90,6 +90,32 @@ pub fn export_score(index: i64) -> i64 {
 
     const args = ["build", "main.keel", target, "-Oz", "--wasm-chunks=layered",
       "--wasm-split-plan=wasm-split-plan.json", "-o", "split"]
+    const scopedSource = `package app
+import std.err.{ServiceErrMgr}
+import editor.{edit_score}
+import exporter.{export_score}
+fn main() -> i64 {
+    let mgr = ServiceErrMgr.create()
+    defer mgr.destroy()
+    with (err: mgr) {
+        assert_eq(edit_score(), 7)
+    }
+    return 0
+}
+`
+    await writeFile(join(work, "main.keel"), scopedSource)
+    cli(["check", "main.keel", target])
+    await writeFile(join(work, "wasm-split-plan.json.symbols.json"), JSON.stringify({...symbols, source_hashes: {}}))
+    for (const flags of [[], ["--apply-plan"], ["--apply-plan", "--dry-run"]]) {
+      const rejected = JSON.parse(cli([...args, ...flags], 1))
+      assert.ok(!rejected.ok && rejected.edits.length === 2)
+      assert.ok(rejected.edits.every(edit => !edit.applied && edit.blocked_reason.startsWith("E0920:")),
+        JSON.stringify(rejected))
+      assert.equal(await readFile(join(work, "main.keel"), "utf8"), scopedSource)
+    }
+    await rm(join(work, "wasm-split-plan.json.symbols.json"))
+    await writeFile(join(work, "main.keel"), source)
+
     const preview = JSON.parse(cli([...args, "--apply-plan", "--dry-run"]))
     assert.ok(preview.ok && preview.dry_run)
     assert.equal(preview.edits.length, 2)
