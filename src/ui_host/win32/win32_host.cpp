@@ -373,7 +373,6 @@ struct Win32NativeHost::Impl {
         if (position != order.end()) order.erase(position);
         for (const auto removed_id : removed) {
             nodes.erase(removed_id);
-            visual_ids.erase(removed_id);
         }
         std::erase_if(transitions, [&](const Win32Transition& transition) {
             return std::find(removed.begin(), removed.end(), transition.node_id) != removed.end();
@@ -1194,7 +1193,7 @@ size_t Win32NativeHost::step_animations(uint32_t steps) {
     if (impl_->transitions.empty()) return 0;
     for (uint32_t step = 0; step < steps; ++step) {
         for (auto& transition : impl_->transitions) {
-            if (step_win32_spring(transition.spring)) continue;
+            (void)step_win32_spring(transition.spring);
             auto found = impl_->nodes.find(transition.node_id);
             if (found != impl_->nodes.end()) {
                 impl_->set_property_value(found->second, transition.property,
