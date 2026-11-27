@@ -7,6 +7,8 @@ import bmeta
 import comptime_vm
 import annotations
 import annotation_effects
+import evacuation
+import kinds
 
 extern "c" fn keel_host_snapshot_body(kir: String, functions: String, keys: String) -> String
 
@@ -421,14 +423,21 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
     }
 }
 
-fn snapshot_fns(st: CompilerState, output: i64) {
+fn snapshot_fn_with_anchors(st: CompilerState, output: i64, anchors: SnapshotObsAnchors,
+                            pos: i64, sig: i64, flags: i64) {
+    let owner = snapshot_impl_owner(st, pos)
+    snapshot_fn(st, output, pos, owner, sig, flags)
+    snapshot_function_anchors(st, anchors, pos, owner, sig)
+}
+
+fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors) {
     let mut i: i64 = 0
     while i < ivec_len(st.declarations) {
         let declaration: i64 = ivec_get(st.declarations, i)
         if ivec_get(declaration, 4) == 0 {
             let id: i64 = ivec_get(declaration, 0)
             let pos: i64 = ivec_get(st.fn_positions, id)
-            snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(declaration, 1), ivec_get(st.fn_flags, id))
+            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(declaration, 1), ivec_get(st.fn_flags, id))
         }
         i += 1
     }
@@ -436,7 +445,7 @@ fn snapshot_fns(st: CompilerState, output: i64) {
     while i < ivec_len(st.fn_templates) {
         let template: i64 = ivec_get(st.fn_templates, i)
         let pos: i64 = ivec_get(template, 0)
-        snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(template, 3), ivec_get(template, 6))
+        snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(template, 3), ivec_get(template, 6))
         i += 1
     }
     i = 0
@@ -447,14 +456,14 @@ fn snapshot_fns(st: CompilerState, output: i64) {
         while ivec_get(entry, 8) == 0 && j < ivec_len(methods) {
             let method: i64 = ivec_get(methods, j)
             let pos: i64 = ivec_get(method, 0)
-            snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(method, 2), ivec_get(method, 1))
+            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(method, 2), ivec_get(method, 1))
             j += 1
         }
         i += 1
     }
 }
 
-fn snapshot_symbols(st: CompilerState) -> String {
+fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i64) -> String {
     let output: i64 = svec_new()
     let table: i64 = aggregate_table(st)
     let mut i: i64 = 0
@@ -463,12 +472,15 @@ fn snapshot_symbols(st: CompilerState) -> String {
         let kind: i64 = ivec_get(entry, 1)
         if ((kind >= 1 && kind <= 3) || kind == 7) && ivec_get(entry, 5) == 0 {
             snapshot_nominal(st, output, entry)
+            snapshot_sensitive_type(st, sensitive, entry)
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.aggregate_templates) {
-        snapshot_nominal(st, output, ivec_get(ivec_get(st.aggregate_templates, i), 5))
+        let entry = ivec_get(ivec_get(st.aggregate_templates, i), 5)
+        snapshot_nominal(st, output, entry)
+        snapshot_sensitive_type(st, sensitive, entry)
         i += 1
     }
     i = 0
@@ -511,7 +523,7 @@ fn snapshot_symbols(st: CompilerState) -> String {
             has_decl_flag(ivec_get(st.snapshot_impls, i + 2), 16), true, "[]", "")
         i += 3
     }
-    snapshot_fns(st, output)
+    snapshot_fns(st, output, anchors)
     snapshot_locals(st, output)
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
@@ -1098,10 +1110,150 @@ fn snapshot_lints(st: CompilerState) -> String {
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
 
+struct SnapshotObsAnchors {
+    records: i64,
+    seen: i64,
+}
+
+fn snapshot_annotation_matches(name: String, bare: String) -> bool {
+    let start = annotation_qualifier_end(name) + 1
+    return str_eq(str_slice(name, start, str_len(name)), bare)
+}
+
+fn snapshot_sensitive(st: CompilerState, pos: i64) -> bool {
+    if pos < 0 { return false }
+    let records = annotations_at(st, pos)
+    let mut i = 0
+    while i < ivec_len(records) {
+        if snapshot_annotation_matches(annotation_name(ivec_get(records, i)), "sensitive") { return true }
+        i += 1
+    }
+    return false
+}
+
+fn snapshot_sensitive_type(st: CompilerState, output: i64, entry: i64) {
+    let pos = ivec_get(entry, 0)
+    let category = ivec_get(entry, 1)
+    if entry == 0 || pos < 0 || category < AGG_STRUCT || category > AGG_ENUM { return }
+    let mut whole = snapshot_sensitive(st, pos - 1)
+    let fields = ivec_get(entry, 12)
+    let mut mask: u64 = 0
+    let mut ordinal = 0
+    let mut i = 0
+    while i < ivec_len(fields) && !whole {
+        let field = ivec_get(fields, i)
+        if category == AGG_ENUM {
+            let names = ivec_get(field, 4)
+            let variant_sensitive = snapshot_sensitive(st, ivec_get(field, 0))
+            let mut j = 0
+            while j < ivec_len(names) && !whole {
+                if variant_sensitive || snapshot_sensitive(st, ivec_get(names, j)) {
+                    if ordinal >= 64 { whole = true }
+                    else { mask = mask | ((1 as u64) << (ordinal as u64)) }
+                }
+                ordinal += 1
+                j += 1
+            }
+        } else if snapshot_sensitive(st, ivec_get(field, 0)) {
+            if i >= 64 { whole = true }
+            else { mask = mask | ((1 as u64) << (i as u64)) }
+        }
+        i += 1
+    }
+    if whole { mask = 18446744073709551615 }
+    if mask == 0 { return }
+    let name = qualified_name(package_name(st, pos), token_text(st, pos))
+    let _record = svec_push(output, "{\"type_name\":" ++ bmeta_quote(name) ++
+        ",\"sensitive_field_mask\":" ++ unsigned_text(mask) ++
+        ",\"all_fields_sensitive\":" ++ bmeta_bool(whole) ++ "}")
+}
+
+fn snapshot_obs_anchor(st: CompilerState, anchors: SnapshotObsAnchors, pos: i64,
+                       name: String, kind: String, tier: i64) {
+    let file = svec_get(st.tok_files, pos)
+    let location = snapshot_location(st, file, token_line(st, pos), ivec_get(st.tok_cols, pos),
+        str_len(token_text(st, pos)))
+    // Identity uses declaration and source coordinates without an absolute checkout path.
+    let key = name ++ ":" ++ path_basename(file) ++ ":" ++ i64_text(token_offset(st, pos)) ++ ":" ++ kind
+    let mut id = sym_index_hash(key) & 4294967295
+    while id == 0 || pair_index_find(anchors.seen, id, 1) != 0 { id = (id + 1) & 4294967295 }
+    pair_index_insert(anchors.seen, id, 1, 1)
+    let _anchor = svec_push(anchors.records, "{\"site_id\":" ++ i64_text(id) ++ ",\"tier\":" ++ i64_text(tier) ++
+        ",\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"kind\":" ++ bmeta_quote(kind) ++ location ++ "}")
+}
+
+fn snapshot_function_anchors(st: CompilerState, anchors: SnapshotObsAnchors, pos: i64, owner: String, sig: i64) {
+    if pos < 0 || sig == 0 || snapshot_record(st, svec_get(st.tok_files, pos)) == 0 ||
+        pair_index_find(anchors.seen, pos, 0) != 0 { return }
+    pair_index_insert(anchors.seen, pos, 0, 1)
+    let name = qualified_name(package_name(st, pos), qualified_name(owner, token_text(st, pos)))
+    let records = annotations_at(st, function_subject(st, pos))
+    let mut i = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        let annotation = annotation_name(entry)
+        if snapshot_annotation_matches(annotation, "observable") {
+            snapshot_obs_anchor(st, anchors, ivec_get(entry, 0), name, "observable", 1)
+        } else if snapshot_annotation_matches(annotation, "post") || snapshot_annotation_matches(annotation, "rpc") {
+            snapshot_obs_anchor(st, anchors, ivec_get(entry, 0), name, "service_boundary", 2)
+        }
+        i += 1
+    }
+    let start = ivec_get(sig, 7)
+    if start < 0 || ivec_get(st.tok_kinds, start) != TOK_LBRACE { return }
+    let mut depth = 1
+    i = start + 1
+    while depth > 0 {
+        let kind = ivec_get(st.tok_kinds, i)
+        if kind == TOK_EOF { break }
+        if kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RBRACE { depth -= 1 }
+        if kind == TOK_IDENT && ivec_get(st.tok_kinds, i - 1) != TOK_DOT {
+            let token = token_text(st, i)
+            if str_eq(token, "with") && ivec_get(st.tok_kinds, i + 1) == TOK_LPAREN {
+                snapshot_obs_anchor(st, anchors, i, name, "with", 2)
+            } else if str_eq(token, "obs") && ivec_get(st.tok_kinds, i + 1) == TOK_DOT &&
+                ivec_get(st.tok_kinds, i + 2) == TOK_IDENT && str_eq(token_text(st, i + 2), "event") &&
+                ivec_get(st.tok_kinds, i + 3) == TOK_LPAREN {
+                snapshot_obs_anchor(st, anchors, i, name, "obs.event", 1)
+            }
+        }
+        i += 1
+    }
+}
+
+fn snapshot_evacuate_sites(st: CompilerState) -> String {
+    let output = svec_new()
+    let mut f = 0
+    while f < svec_len(st.snapshot_files) {
+        let file = svec_get(st.snapshot_files, f)
+        let record = ivec_get(st.snapshot_file_records, f)
+        let sites = ivec_get(record, SNAPSHOT_EVACUATE_SITES)
+        let mut i = 0
+        while i < ivec_len(sites) {
+            let pos = ivec_get(sites, i)
+            let kind = if ivec_get(sites, i + 1) != 0 { "arena" } else { "island" }
+            let _site = svec_push(output, "{\"kind\":" ++ bmeta_quote(kind) ++
+                ",\"copies_buffers\":" ++ bmeta_bool(ivec_get(sites, i + 2) != 0) ++
+                snapshot_location(st, file, token_line(st, pos), ivec_get(st.tok_cols, pos),
+                    str_len(token_text(st, pos))) ++ "}")
+            i += 3
+        }
+        f += 1
+    }
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
 fn semantic_snapshot(st: CompilerState) -> String {
+    let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
+    let sensitive = svec_new()
+    let symbols = snapshot_symbols(st, anchors, sensitive)
     return "{\"schema_version\":" ++ i64_text(read_state_cell(st.snapshot_schema)) ++
         ",\"files\":" ++ snapshot_files_json(st) ++
-        ",\"symbols\":" ++ snapshot_symbols(st) ++
+        ",\"symbols\":" ++ symbols ++
+        ",\"obs_anchors\":[" ++ bmeta_join(anchors.records, ",") ++ "]" ++
+        ",\"sensitive_types\":[" ++ bmeta_join(sensitive, ",") ++ "]" ++
+        ",\"evacuate_sites\":" ++ snapshot_evacuate_sites(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
         ",\"lints\":" ++ snapshot_lints(st) ++ snapshot_body_facts(st) ++ "}"

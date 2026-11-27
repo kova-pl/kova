@@ -28,6 +28,32 @@ fn capture_evacuation_destination(st: CompilerState, pos: i64, destination: i64)
     return " (let " ++ name ++ " i64 " ++ current ++ ")"
 }
 
+// The first six slots belong to snapshot_source. This optional slot exists
+// only in compiler-side source records and never changes the emitted KIR.
+const SNAPSHOT_EVACUATE_SITES: i64 = 6
+
+fn record_evacuation_site(st: CompilerState, pos: i64, arena: bool, copies_buffers: bool) {
+    if read_state_cell(st.structured_output) == 0 { return }
+    let file = snapshot_file_record(st, svec_get(st.tok_files, pos))
+    if file == 0 { return }
+    if ivec_len(file) == SNAPSHOT_EVACUATE_SITES {
+        let _sites = ivec_push(file, ivec_new())
+    }
+    let sites = ivec_get(file, SNAPSHOT_EVACUATE_SITES)
+    let mut i = 0
+    while i < ivec_len(sites) {
+        if ivec_get(sites, i) == pos {
+            // A generic source site can copy buffers in some specializations.
+            if copies_buffers { ivec_set(sites, i + 2, 1) }
+            return
+        }
+        i += 3
+    }
+    let _pos = ivec_push(sites, pos)
+    let _arena = ivec_push(sites, if arena { 1 } else { 0 })
+    let _copy = ivec_push(sites, if copies_buffers { 1 } else { 0 })
+}
+
 fn parse_evacuation(st: CompilerState, pos: i64, receiver: String, arena: bool) -> String {
     let island = read_state_cell(st.island_frame)
     let frame = if arena { read_state_cell(st.arena_evacuation_frame) } else { island }
@@ -51,7 +77,9 @@ fn parse_evacuation(st: CompilerState, pos: i64, receiver: String, arena: bool) 
         return "(void)"
     }
     flow_value_use(st, argument_pos, operand, ty, 9)
-    if (facts & HIR_MODAL_BUFFER) == 0 { return operand }
+    let copies_buffers = (facts & HIR_MODAL_BUFFER) != 0
+    record_evacuation_site(st, pos, arena, copies_buffers)
+    if !copies_buffers { return operand }
 
     check_no_alloc(st, pos, "copy island buffers during evacuation")
     let source = new_temporary(st)
