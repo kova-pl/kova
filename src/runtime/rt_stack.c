@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -575,9 +579,9 @@ static uintptr_t trap_raw_pc(uintptr_t pc) {
 
 static bool trap_read_frame(uintptr_t fp, uintptr_t low, uintptr_t high,
                             keel_trap_fp_record_t* record) {
-    if (!fp || fp % _Alignof(keel_trap_fp_record_t)) return false;
+    if (fp < low || fp % _Alignof(keel_trap_fp_record_t)) return false;
     if (high) {
-        if (fp < low || fp > high || high - fp < sizeof(*record)) return false;
+        if (fp > high || high - fp < sizeof(*record)) return false;
         memcpy(record, (const void*)fp, sizeof(*record));
         return true;
     }
@@ -594,26 +598,41 @@ static bool trap_read_frame(uintptr_t fp, uintptr_t low, uintptr_t high,
 }
 
 void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
+    const size_t capacity = sizeof(info->pcs) / sizeof(info->pcs[0]);
+    if (info->pc_count >= capacity) return;
     if (pc) info->pcs[info->pc_count++] = trap_raw_pc(pc);
     if (!fp) return;
 
-    keel_machine_ctx_t stack = {0};
-    keel_carrier_copy_stack_bounds(&stack);
-    uintptr_t low = (uintptr_t)stack.stack_bottom;
-    uintptr_t high = low + stack.stack_bytes;
+    keel_trap_fp_record_t record;
+    uintptr_t low = 0, high = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t active_stack = (uintptr_t)__builtin_frame_address(0);
+#elif defined(_MSC_VER)
+    uintptr_t active_stack = (uintptr_t)_AddressOfReturnAddress();
+#else
+    uintptr_t active_stack = (uintptr_t)&record;
+#endif
 #if defined(__APPLE__)
-    if (!high) {
-        high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
-        low = high - pthread_get_stacksize_np(pthread_self());
-    }
+    pthread_t self = pthread_self();
+    high = (uintptr_t)pthread_get_stackaddr_np(self);
+    low = high - pthread_get_stacksize_np(self);
+    /* On a cold native thread this avoids even initializing runtime TLS. */
+    if (active_stack < low || active_stack >= high) low = high = 0;
 #elif defined(_WIN32)
     const NT_TIB* tib = (const NT_TIB*)NtCurrentTeb();
     low = (uintptr_t)tib->StackLimit;
     high = (uintptr_t)tib->StackBase;
 #endif
-    keel_trap_fp_record_t record;
+    if (!high) {
+        keel_machine_ctx_t stack = {0};
+        keel_carrier_copy_stack_bounds(&stack);
+        low = (uintptr_t)stack.stack_bottom;
+        high = low + stack.stack_bytes;
+    }
+    /* Return frames advance toward the high end of the active stack. */
+    if (active_stack > low) low = active_stack;
     if (!trap_read_frame(fp, low, high, &record)) return;
-    while (info->pc_count < sizeof(info->pcs) / sizeof(info->pcs[0])) {
+    while (info->pc_count < capacity) {
         uintptr_t next = record.prev;
         if (next <= fp || next - fp > KEEL_CORO_STACK_SIZE) break;
         if (!trap_read_frame(next, low, high, &record) || !record.pc) break;

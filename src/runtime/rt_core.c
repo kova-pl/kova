@@ -148,8 +148,8 @@ static void fatal_copy(char* dst, size_t capacity, const char* src) {
     dst[i] = '\0';
 }
 
-bool keel_rt_record_fatal_packet(const char* kind, const char* message,
-                                 uint64_t domain_id, uint64_t task_id) {
+static bool record_fatal(const char* kind, const char* message, const keel_trap_info_t* info,
+                         uint64_t domain_id, uint64_t task_id) {
     keel_os_thread_id_t tid = keel_os_thread_id();
     keel_os_thread_id_t expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&fatal_owner, &expected, tid,
@@ -161,8 +161,25 @@ bool keel_rt_record_fatal_packet(const char* kind, const char* message,
     memcpy(&fatal_packet.thread_id, &tid, sizeof(tid));
     fatal_packet.task_id = task_id;
     fatal_packet.timestamp_ns = keel_monotonic_now_ns();
+    if (info) {
+        fatal_packet.trap_kind = info->kind;
+        uint32_t capacity = sizeof(fatal_packet.pcs) / sizeof(fatal_packet.pcs[0]);
+        fatal_packet.pc_count = info->pc_count < capacity ? info->pc_count : capacity;
+        memcpy(fatal_packet.pcs, info->pcs, fatal_packet.pc_count * sizeof(info->pcs[0]));
+        fatal_packet.holding_shared_lock = info->holding_shared_lock;
+    }
     atomic_store_explicit(&fatal_state, FATAL_READY, memory_order_release);
     return true;
+}
+
+bool keel_rt_record_fatal_packet(const char* kind, const char* message,
+                                 uint64_t domain_id, uint64_t task_id) {
+    return record_fatal(kind, message, NULL, domain_id, task_id);
+}
+
+bool keel_rt_record_fatal_trap(const char* kind, const keel_trap_info_t* info,
+                              uint64_t domain_id, uint64_t task_id) {
+    return record_fatal(kind, info->message, info, domain_id, task_id);
 }
 
 const keel_fatal_packet_t* keel_rt_get_fatal_packet(void) {

@@ -307,6 +307,8 @@ _Noreturn
 #endif
 void keel_trap_restore_regs(keel_trap_regs_t* regs);
 void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc);
+bool keel_rt_record_fatal_trap(const char* kind, const keel_trap_info_t* info,
+                              uint64_t domain_id, uint64_t task_id);
 
 /* The scope stacks are embedded in the execution record, so this is an O(1)
  * pointer derivation with no registry lookup or lock. */

@@ -109,6 +109,20 @@ int64_t trap_from_local_message(void*) {
     return -1;
 }
 
+void test_typed_fatal_packet(const keel_trap_info_t& info) {
+    require(keel_rt_record_fatal_trap("QuotaExceeded", &info, 17, 23),
+            "could not publish typed fatal packet");
+    const auto* packet = keel_rt_get_fatal_packet();
+    require(packet && packet->trap_kind == info.kind && packet->pc_count == info.pc_count &&
+            packet->domain_id == 17 && packet->task_id == 23 &&
+            std::memcmp(packet->pcs, info.pcs, sizeof(info.pcs)) == 0 &&
+            std::strcmp(packet->message, info.message) == 0, "typed fatal packet lost TrapInfo data");
+    require(!keel_rt_record_fatal_packet("RuntimeTrap", "second", 0, 0),
+            "second fatal packet overwrote first trap");
+    keel_rt_mark_fatal_emitted();
+    keel_rt_reset_fatal_packet_for_test();
+}
+
 void test_trap_info() {
     TrapPolicyProbe probe{};
     keel_trap_info_t info{};
@@ -120,6 +134,7 @@ void test_trap_info() {
     require(probe.calls == 1 && probe.kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED &&
             info.kind == probe.kind && std::strcmp(info.message, "typed quota trap") == 0,
             "typed trap packet did not survive recovery");
+    test_typed_fatal_packet(info);
 
     // A synthetic frame chain on this thread's actual stack exercises the
     // capacity limit even when the optimizer omits callers' frame pointers.

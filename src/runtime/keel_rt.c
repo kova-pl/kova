@@ -157,9 +157,9 @@ const char* keel_rt_last_trap_message(void) {
 }
 
 static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
-    size_t size = strlen(msg);
-    if (size >= sizeof(state->last_trap)) size = sizeof(state->last_trap) - 1;
-    memcpy(state->last_trap, msg, size);
+    size_t size = 0;
+    while (size + 1 < sizeof(state->last_trap) && msg[size]) ++size;
+    memmove(state->last_trap, msg, size);
     state->last_trap[size] = '\0';
 }
 
@@ -212,12 +212,16 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
     return result;
 }
 
-static _Noreturn void fatal_trap(const char* kind, const char* msg) {
-    /* The legacy ABI has no frame argument, and resolving a frame can allocate
-     * on a previously unseen OS thread. Capture the identity already available. */
-    const char* text = msg ? msg : "unknown trap";
-    uint64_t domain_id = atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
-    if (keel_rt_record_fatal_packet(kind, text, domain_id, 0)) {
+static uint64_t default_domain_id(void) {
+    return atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
+}
+
+static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_trap_info_t* info,
+                                 uint64_t domain_id, uint64_t task_id) {
+    bool recorded = info
+        ? keel_rt_record_fatal_trap(kind, info, domain_id, task_id)
+        : keel_rt_record_fatal_packet(kind, text, domain_id, task_id);
+    if (recorded) {
         static const char prefix[] = "keel runtime trap: ";
         const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet();
         keel_trap_write(prefix, sizeof(prefix) - 1);
@@ -230,7 +234,9 @@ static _Noreturn void fatal_trap(const char* kind, const char* msg) {
     _Exit(101);
 }
 
-void keel_rt_fatal_trap(const char* msg) { fatal_trap("RuntimeTrap", msg); }
+void keel_rt_fatal_trap(const char* msg) {
+    fatal_trap("RuntimeTrap", msg ? msg : "unknown trap", NULL, default_domain_id(), 0);
+}
 
 static const char* trap_kind_name(keel_trap_kind_t kind) {
     switch (kind) {
@@ -276,11 +282,16 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
     keel_isolation_state_t* state = current_isolation_state();
-    if (state->in_trap_handler || state->unwinding_trap) fatal_trap(trap_kind_name(kind), text);
+    if (state->in_trap_handler || state->unwinding_trap) {
+        fatal_trap(trap_kind_name(kind), text, NULL, default_domain_id(), 0);
+    }
 
+    const keel_context_frame_t* context = keel_current_frame();
+    uint64_t domain_id = context->domain ? context->domain->domain_id : default_domain_id();
+    uint64_t task_id = (uintptr_t)keel_carrier_bound();
     keel_trap_info_t info = {
         .kind = kind, .message = text,
-        .holding_shared_lock = keel_current_frame()->shared_write_lock_depth > 0,
+        .holding_shared_lock = context->shared_write_lock_depth > 0,
     };
 #if defined(__GNUC__) || defined(__clang__)
     keel_trap_capture_pcs(&info, (uintptr_t)__builtin_frame_address(0),
@@ -308,7 +319,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #endif
         keel_trap_restore_regs(&target->regs);
     }
-    fatal_trap(trap_kind_name(kind), info.message);
+    fatal_trap(trap_kind_name(kind), info.message, &info, domain_id, task_id);
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }

@@ -177,6 +177,10 @@ typedef struct {
     uint64_t thread_id;  /* OS thread identity when available. */
     uint64_t task_id;    /* Zero when no task ID is available. */
     uint64_t timestamp_ns;
+    keel_trap_kind_t trap_kind;
+    uint32_t pc_count;   /* Zero for a message-only fatal record. */
+    uintptr_t pcs[8];
+    bool holding_shared_lock;
 } keel_fatal_packet_t;
 
 /* First writer wins. Text is copied into bounded static storage. The returned
