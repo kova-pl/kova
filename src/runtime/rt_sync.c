@@ -676,13 +676,6 @@ static size_t chan_ring_size(size_t capacity) {
     return size;
 }
 
-/* A release store followed by an acquire load of the waiter hint is the
- * classic StoreLoad shape. x86 TSO may also reorder that pair, so every
- * architecture needs a real hardware fence, not a compiler-only barrier. */
-static void chan_publish_barrier(void) {
-    atomic_thread_fence(memory_order_seq_cst);
-}
-
 static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
     size_t cur = atomic_load_explicit(&ch->enqueue_pos, memory_order_acquire);
     for (;;) {
@@ -691,13 +684,13 @@ static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
         size_t dequeue = atomic_load_explicit(&ch->dequeue_pos, memory_order_acquire);
         if (pos - dequeue >= ch->capacity) return false;
         keel_mpmc_slot_t* slot = &ch->buffer[pos & ch->mask];
-        size_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        size_t seq = atomic_load_explicit(&slot->seq, memory_order_seq_cst);
         intptr_t diff = (intptr_t)(seq - 2 * pos);
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(&ch->enqueue_pos, &cur, cur + 2,
                                                       memory_order_acq_rel, memory_order_acquire)) {
                 slot->value = value;
-                atomic_store_explicit(&slot->seq, 2 * pos + 1, memory_order_release);
+                atomic_store_explicit(&slot->seq, 2 * pos + 1, memory_order_seq_cst);
                 return true;
             }
         } else if (diff < 0) {
@@ -712,13 +705,13 @@ static bool chan_pop(keel_mpmc_chan_t* ch, int64_t* out, size_t* empty_pos) {
     size_t pos = atomic_load_explicit(&ch->dequeue_pos, memory_order_relaxed);
     for (;;) {
         keel_mpmc_slot_t* slot = &ch->buffer[pos & ch->mask];
-        size_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        size_t seq = atomic_load_explicit(&slot->seq, memory_order_seq_cst);
         intptr_t diff = (intptr_t)(seq - (2 * pos + 1));
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(&ch->dequeue_pos, &pos, pos + 1,
                                                       memory_order_acq_rel, memory_order_relaxed)) {
                 if (out) *out = slot->value;
-                atomic_store_explicit(&slot->seq, 2 * (pos + ch->ring_size), memory_order_release);
+                atomic_store_explicit(&slot->seq, 2 * (pos + ch->ring_size), memory_order_seq_cst);
                 return true;
             }
         } else if (diff < 0) {
@@ -742,12 +735,13 @@ static void chan_pump_waiters(keel_mpmc_chan_t* ch) {
     else keel_os_mutex_unlock(&source->gate);
 }
 
-/* Only source.gate wakes parked peers. The relaxed hint keeps the state
- * transition lock-free when nobody ever parked. */
+/* C11 seq_cst on the slot publication and this waiter-hint load forms a
+ * Dekker pair: a waiter publishes its hint before re-probing the slot, so
+ * either the probe sees the value or this load sees the waiter and wakes it.
+ * ARM64 uses stlr/ldar without a separate dmb ish; x86-64 keeps TSO ordering. */
 static void chan_notify_opposite(keel_mpmc_chan_t* ch, bool sent) {
-    chan_publish_barrier();
     atomic_size_t* counter = sent ? &ch->recv_waiters : &ch->send_waiters;
-    if (!atomic_load_explicit(counter, memory_order_acquire)) return;
+    if (!atomic_load_explicit(counter, memory_order_seq_cst)) return;
     chan_pump_waiters(ch);
 }
 
@@ -932,7 +926,6 @@ static void channel_register(sync_waiter_t* waiter) {
         waiter->parked_counter = counter;
         keel_os_mutex_lock(&waiter->source->gate);
         atomic_fetch_add_explicit(counter, 1, memory_order_seq_cst);
-        chan_publish_barrier();
         sync_register_ready_locked(waiter, true);
         return;
     }
@@ -965,6 +958,28 @@ static bool channel_try(keel_mpmc_chan_t* ch, channel_transfer_t* transfer) {
     channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
     size_t arm;
     return channel_try_commit(&waiter, NULL, &arm) == KEEL_WAIT_COMPLETED;
+}
+
+static bool channel_try_status(keel_mpmc_chan_t* ch, channel_transfer_t* transfer,
+                               keel_wait_status_t* status_out) {
+    sync_waiter_t waiter;
+    channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
+    size_t arm = KEEL_WAIT_NO_ARM;
+    keel_wait_outcome_t outcome = channel_try_commit(&waiter, NULL, &arm);
+    if (status_out) *status_out = (keel_wait_status_t)outcome;
+    return outcome != KEEL_WAIT_PENDING;
+}
+
+bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* ch, int64_t value,
+                                    keel_wait_status_t* status_out) {
+    channel_transfer_t transfer = {.send = true, .value = value};
+    return channel_try_status(ch, &transfer, status_out);
+}
+
+bool keel_mpmc_chan_try_recv_status(keel_mpmc_chan_t* ch, int64_t* out,
+                                    keel_wait_status_t* status_out) {
+    channel_transfer_t transfer = {.out = out};
+    return channel_try_status(ch, &transfer, status_out);
 }
 
 bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value) {
@@ -1509,7 +1524,10 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
         registrations = malloc(count * sizeof(*registrations));
         if (!registrations) return KEEL_SYNC_WAIT_CLOSED;
     }
-    memset(registrations, 0, count * sizeof(*registrations));
+    for (size_t i = 0; i < count; ++i) {
+        registrations[i].waiter.source = NULL;
+        registrations[i].cancellation.subscription = (keel_cancel_subscription_t){0};
+    }
     /* Resource arms publish stack-resident registration pointers to foreign
      * threads, so keep this task on its fixed-VA stack for the whole wait. */
     bool pin = keel_carrier_may_freeze();

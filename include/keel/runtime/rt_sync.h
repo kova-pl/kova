@@ -63,6 +63,12 @@ void keel_mpmc_chan_close(keel_mpmc_chan_t* ch);
 void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch);
 bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value);
 bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out);
+/* Immediate probes for select fast paths. Returns true for either a successful
+ * transfer or terminal closure, with the exact wait status in status_out. */
+bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* ch, int64_t value,
+                                    keel_wait_status_t* status_out);
+bool keel_mpmc_chan_try_recv_status(keel_mpmc_chan_t* ch, int64_t* out,
+                                    keel_wait_status_t* status_out);
 keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,
                                           keel_cancel_state_t* cancel, int64_t deadline_ns);
 keel_wait_status_t keel_mpmc_chan_recv_wait(keel_mpmc_chan_t* ch, int64_t* out,

@@ -882,6 +882,63 @@ static void test_abi_select_inline_fast_path() {
     keel_mpmc_chan_destroy(ready);
 }
 
+static void test_abi_select_inline_ex_channel_fast_path() {
+    auto* empty = keel_mpmc_chan_create(1);
+    auto* ready = keel_mpmc_chan_create(1);
+    auto* closed = keel_mpmc_chan_create(2);
+    check(empty && ready && closed && keel_mpmc_chan_try_send(ready, 7),
+          "create channel-only inline-ex select inputs");
+    check(keel_mpmc_chan_try_send(closed, 41), "buffer a value before closing");
+    keel_mpmc_chan_close(closed);
+
+    keel_abi_select_arm_t arms[]{
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(empty), 0},
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(ready), 0},
+    };
+    int64_t value = -1;
+    int64_t status = -1;
+    check(keel_abi_select_wait_inline_ex(arms, 2, &value, &status) == 1 &&
+              status == KEEL_WAIT_OK && value == 7,
+          "inline-ex probes channel arms in source order without translation");
+    check(keel_mpmc_chan_try_send(ready, 7), "re-prime ordered inline-ex receive");
+
+    keel_abi_select_arm_t drain_and_closed[]{
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(closed), 0},
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(ready), 0},
+    };
+    value = -1;
+    check(keel_abi_select_wait_inline_ex(drain_and_closed, 2, &value, &status) == 0 &&
+              status == KEEL_WAIT_OK && value == 41,
+          "a closed channel drains buffered values before reporting closure");
+    value = -123;
+    check(keel_abi_select_wait_inline_ex(drain_and_closed, 2, &value, &status) == 0 &&
+              status == KEEL_SYNC_WAIT_CLOSED && value == -123,
+          "closed receives preserve output unless the receive succeeds");
+
+    keel_abi_select_arm_t closed_after_empty[]{
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(empty), 0},
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(closed), 0},
+    };
+    check(keel_abi_select_wait_inline_ex(closed_after_empty, 2, &value, &status) == 1 &&
+              status == KEEL_SYNC_WAIT_CLOSED,
+          "an earlier empty arm does not hide a later closed arm");
+
+    auto* send_closed = keel_mpmc_chan_create(1);
+    check(send_closed, "create closed send channel");
+    keel_mpmc_chan_close(send_closed);
+    keel_abi_select_arm_t send_only[]{
+        {KEEL_SELECT_SEND, reinterpret_cast<intptr_t>(send_closed), 9},
+    };
+    check(keel_abi_select_wait_inline_ex(send_only, 1, &value, &status) == 0 &&
+              status == KEEL_SYNC_WAIT_CLOSED,
+          "inline-ex reports a closed send without allocating a full select");
+
+    keel_mpmc_chan_destroy(send_closed);
+    keel_mpmc_chan_destroy(empty);
+    keel_mpmc_chan_destroy(ready);
+    keel_mpmc_chan_destroy(closed);
+}
+
 static void test_abi_select_closed() {
     int64_t closed = keel_vthread_chan_create(1);
     int64_t blocked = keel_vthread_chan_create(1);
@@ -1826,6 +1883,7 @@ int main() {
     test_tick_free_expired_scope_cancel();
     test_abi_select_pre_ready();
     test_abi_select_inline_fast_path();
+    test_abi_select_inline_ex_channel_fast_path();
     test_abi_select_closed();
     test_abi_select_ticks();
     test_abi_select_cancellation();

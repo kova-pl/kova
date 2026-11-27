@@ -579,20 +579,42 @@ int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_
     if (!arms || arm_count <= 0 || (uint64_t)arm_count > 16) return -1;
     const size_t source_count = (size_t)arm_count;
     bool has_deadline = false;
+    bool channels_only = true;
     for (size_t i = 0; i < source_count; ++i) {
         const int64_t kind = arms[i].kind;
         if (kind == KEEL_SELECT_RECV || kind == KEEL_SELECT_SEND) {
             if (!arms[i].arg0) return -1;
         } else if (kind == KEEL_SELECT_DEADLINE) {
             has_deadline = true;
+            channels_only = false;
         } else if (kind != KEEL_SELECT_CANCEL) {
             return -1;
+        } else {
+            channels_only = false;
+        }
+    }
+
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    if (channels_only && !cancel) {
+        for (size_t i = 0; i < source_count; ++i) {
+            int64_t value = 0;
+            keel_wait_status_t status = KEEL_WAIT_PENDING;
+            bool ready = arms[i].kind == KEEL_SELECT_RECV
+                ? keel_mpmc_chan_try_recv_status((keel_mpmc_chan_t*)(intptr_t)arms[i].arg0,
+                                                 &value, &status)
+                : keel_mpmc_chan_try_send_status((keel_mpmc_chan_t*)(intptr_t)arms[i].arg0,
+                                                 arms[i].arg1, &status);
+            if (!ready) continue;
+            if (status_out) *status_out = (int64_t)status;
+            if (status == KEEL_WAIT_OK && arms[i].kind == KEEL_SELECT_RECV && value_out) {
+                *value_out = value;
+            }
+            return (int64_t)i;
         }
     }
 
     keel_select_arm_t local[17];
     int64_t value = 0;
-    keel_cancel_state_t* cancel = keel_cancel_current();
     int64_t origin = abi_select_origin(has_deadline, cancel);
     local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
     const size_t offset = 1;
