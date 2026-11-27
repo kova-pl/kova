@@ -1,0 +1,502 @@
+package conformance.ui_base_controls
+
+import std.mem.{MutIsland}
+import std.ui
+import std.ui.base
+
+fn empty_node() -> UiNode {
+    return Container(ContainerProps { children: [] })
+}
+
+fn require_node(value: Option[UiNode], label: String) -> UiNode {
+    return match value {
+        Some(node) => node,
+        None => {
+            assert_msg(false, label)
+            empty_node()
+        },
+    }
+}
+
+fn require_text(value: Option[Rx[String]], label: String) -> String {
+    return match value {
+        Some(text) => text.peek_once(),
+        None => {
+            assert_msg(false, label)
+            ""
+        },
+    }
+}
+
+fn require_click(value: Option[fn() -> void], label: String) -> fn() -> void {
+    return match value {
+        Some(handler) => handler,
+        None => {
+            assert_msg(false, label)
+            || {}
+        },
+    }
+}
+
+fn require_when(node: UiNode, label: String) -> WhenProps {
+    return match node.control {
+        .Conditional(branch) => branch,
+        _ => {
+            assert_msg(false, label)
+            WhenProps {
+                cond: Rx.const (false),
+                then_view: empty_node,
+                else_view: empty_node,
+            }
+        },
+    }
+}
+
+fn check_button(graph: ReactiveGraph) {
+    let disabled = graph.create_bool(false)
+    let button = Button(ButtonProps {
+        label: "Save",
+        disabled: Rx.from_signal(disabled, false),
+        on_click: Some(|| println("button: clicked")),
+    })
+    assert(button.kind == PrimitiveKind.View)
+    assert(button.role == Role.Button)
+    assert_eq(button.children.len(), 1)
+    let label = require_node(button.children.get(0), "button label missing")
+    assert_eq(require_text(label.text, "button text missing"), "Save")
+    require_click(button.on_click, "button handler missing")()
+
+    let locked = Button(ButtonProps {
+        label: "Locked",
+        disabled: Rx.from_signal(disabled, true),
+        on_click: Some(|| println("button: unexpected click")),
+    })
+    assert(locked.on_click.is_none())
+    assert(graph.set_bool(disabled, true))
+    assert(graph.get_bool(disabled) orelse false)
+    println("button: disabled signal true")
+}
+
+fn check_dialog(graph: ReactiveGraph) {
+    let open = graph.create_bool(false)
+    let dialog = Dialog(DialogProps {
+        open: Rx.from_signal(open, false),
+        title: "Settings",
+        modal: true,
+        on_close: Some(|| {
+            let _ = graph.set_bool(open, false)
+            println("dialog: close requested")
+        }),
+        children: [
+            Text(TextProps { text: Rx.const ("Theme controls") }),
+        ],
+    })
+    let branch = require_when(dialog, "dialog must be conditional")
+    let closed = branch.select (false)
+    assert_eq(closed.children.len(), 0)
+
+    assert(graph.set_bool(open, true))
+    let opened = branch.select (graph.get_bool(open) orelse false)
+    assert(opened.kind == PrimitiveKind.Overlay)
+    assert(opened.role == Role.Dialog)
+    assert_eq(opened.children.len(), 2)
+    let title = require_node(opened.children.get(0), "dialog title missing")
+    assert(title.role == Role.Heading)
+    assert_eq(require_text(title.text, "dialog heading missing"), "Settings")
+    require_click(opened.on_click, "dialog close handler missing")()
+    assert(! (graph.get_bool(open) orelse true))
+}
+
+fn check_popover(graph: ReactiveGraph) {
+    let open = graph.create_bool(true)
+    let popover = Popover(PopoverProps {
+        open: Rx.from_signal(open, true),
+        anchor_id: "account-menu",
+        on_close: Some(|| {
+            let _ = graph.set_bool(open, false)
+        }),
+        children: [
+            Text(TextProps { text: Rx.const ("Profile") }),
+        ],
+    })
+    let branch = require_when(popover, "popover must be conditional")
+    assert_eq(branch.select (false).children.len(), 0)
+    let overlay = branch.select (true)
+    assert(overlay.kind == PrimitiveKind.Overlay)
+    assert(overlay.role == Role.Group)
+    let web = overlay.web orelse {
+        assert_msg(false, "popover platform bag missing")
+        return
+    }
+    assert_eq(web.test_id, "account-menu")
+    require_click(overlay.on_click, "popover close handler missing")()
+    assert(! (graph.get_bool(open) orelse true))
+    println("popover: account-menu opened then closed")
+}
+
+fn check_menu(graph: ReactiveGraph) {
+    let selected = graph.create_i64(0)
+    let menu = Menu(MenuProps {
+        items: [
+            MenuItem { id: 1, label: "New" },
+            MenuItem {
+                id: 2,
+                label: "Export",
+                shortcut: "Ctrl+E",
+                on_select: Some(|| println("menu: item Export")),
+            },
+            MenuItem { id: 3, label: "Close" },
+        ],
+        selected_index: Rx.from_signal(selected, 0),
+        on_select: Some(|index: i64| {
+            let _ = graph.set_i64(selected, index)
+            println(f"menu: selected {index}")
+        }),
+    })
+    assert(menu.role == Role.Menu)
+    let list = require_node(menu.children.get(0), "menu item list missing")
+    let rows = match list.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "menu items must be keyed")
+            return
+        },
+    }
+    assert_eq(rows.len, 3)
+    let export = rows.row_at(1)
+    assert(export.role == Role.MenuItem)
+    let export_text = require_node(export.children.get(0), "menu item label missing")
+    assert_eq(require_text(export_text.text, "menu item text missing"), "Export  Ctrl+E")
+    require_click(export.on_click, "menu item handler missing")()
+    assert_eq(graph.get_i64(selected) orelse - 1, 1)
+
+    assert_eq(menu_selection_for_key(1, MenuKey.Down, 3), 2)
+    assert_eq(menu_selection_for_key(2, MenuKey.Down, 3), 0)
+    assert_eq(menu_selection_for_key(0, MenuKey.Up, 3), 2)
+    assert_eq(menu_selection_for_key(1, MenuKey.Home, 3), 0)
+    assert_eq(menu_selection_for_key(1, MenuKey.End, 3), 2)
+    println("menu: keyboard wraps and clamps")
+
+    let selected_menu = Menu(MenuProps {
+        items: [
+            MenuItem { id: 1, label: "New" },
+            MenuItem { id: 2, label: "Export", shortcut: "Ctrl+E" },
+            MenuItem { id: 3, label: "Close" },
+        ],
+        selected_index: Rx.from_signal(selected, 1),
+    })
+    let selected_list = require_node(selected_menu.children.get(0), "selected menu list missing")
+    let selected_rows = match selected_list.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "selected menu items must be keyed")
+            return
+        },
+    }
+    assert(selected_rows.row_at(1).style.bg == ColorToken.Accent)
+    println("menu: selected row Export")
+}
+
+fn check_tabs(graph: ReactiveGraph) {
+    let active = graph.create_i64(0)
+    let tabs = Tabs(TabsProps {
+        items: [
+            TabItem {
+                id: 1,
+                label: "Overview",
+                children: [
+                    Text(TextProps { text: Rx.const ("Overview body") }),
+                ],
+            },
+            TabItem {
+                id: 2,
+                label: "Details",
+                children: [
+                    Text(TextProps { text: Rx.const ("Details body") }),
+                ],
+            },
+        ],
+        active_index: Rx.from_signal(active, 0),
+        on_change: Some(|index: i64| {
+            let _ = graph.set_i64(active, index)
+            println(f"tabs: switched {index}")
+        }),
+    })
+    assert(tabs.role == Role.Group)
+    assert_eq(tabs.children.len(), 2)
+    let tab_list = require_node(tabs.children.get(0), "tab list missing")
+    assert(tab_list.role == Role.TabList)
+    let tab_items = require_node(tab_list.children.get(0), "tab entries missing")
+    let tabs_keyed = match tab_items.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "tabs must be keyed")
+            return
+        },
+    }
+    let details_tab = tabs_keyed.row_at(1)
+    assert(details_tab.role == Role.Tab)
+    require_click(details_tab.on_click, "tab handler missing")()
+    assert_eq(graph.get_i64(active) orelse - 1, 1)
+
+    let switched = Tabs(TabsProps {
+        items: [
+            TabItem {
+                id: 1,
+                label: "Overview",
+                children: [
+                    Text(TextProps { text: Rx.const ("Overview body") }),
+                ],
+            },
+            TabItem {
+                id: 2,
+                label: "Details",
+                children: [
+                    Text(TextProps { text: Rx.const ("Details body") }),
+                ],
+            },
+        ],
+        active_index: Rx.from_signal(active, 1),
+    })
+    let switched_list = require_node(switched.children.get(0), "switched tab list missing")
+    let switched_items = require_node(switched_list.children.get(0), "switched tabs missing")
+    let switched_keyed = match switched_items.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "switched tabs must be keyed")
+            return
+        },
+    }
+    assert(switched_keyed.row_at(1).style.bg == ColorToken.Accent)
+    let panel = require_node(switched.children.get(1), "tab panel missing")
+    assert(panel.role == Role.TabPanel)
+    let panel_text = require_node(panel.children.get(0), "tab panel body missing")
+    assert_eq(require_text(panel_text.text, "tab panel text missing"), "Details body")
+    println("tabs: panel Details body")
+}
+
+fn check_tree(graph: ReactiveGraph) {
+    let expanded = graph.create_bool(false)
+    let selected = graph.create_i64(-1)
+    let nodes = [
+        TreeNode {
+            id: 1,
+            label: "Workspace",
+            expanded: Rx.from_signal(expanded, false),
+            on_toggle: Some(|| {
+                let _ = graph.set_bool(expanded, true)
+            }),
+            children: [
+                TreeNode {
+                    id: 2,
+                    label: "Child",
+                    expanded: Rx.const (false),
+                    children: [],
+                },
+            ],
+        },
+    ]
+    let tree = Tree(TreeProps {
+        nodes: nodes,
+        selected_id: Rx.from_signal(selected, -1),
+        indent: 16,
+        row_height: 28,
+        on_select: Some(|id: i64| {
+            let _ = graph.set_i64(selected, id)
+            println(f"tree: selected {id}")
+        }),
+    })
+    assert(tree.role == Role.Tree)
+    let roots = require_node(tree.children.get(0), "tree roots missing")
+    let root_rows = match roots.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "tree roots must be keyed")
+            return
+        },
+    }
+    let root = root_rows.row_at(0)
+    assert(root.role == Role.TreeItem)
+    assert_eq(root.style.padding.left, 0)
+    require_click(root.on_click, "tree node handler missing")()
+    assert(graph.get_bool(expanded) orelse false)
+    assert_eq(graph.get_i64(selected) orelse - 1, 1)
+
+    let expanded_tree = Tree(TreeProps {
+        nodes: [
+            TreeNode {
+                id: 1,
+                label: "Workspace",
+                expanded: Rx.from_signal(expanded, true),
+                children: [
+                    TreeNode {
+                        id: 2,
+                        label: "Child",
+                        expanded: Rx.const (false),
+                        children: [],
+                    },
+                ],
+            },
+        ],
+        selected_id: Rx.from_signal(selected, 1),
+        indent: 16,
+        row_height: 28,
+    })
+    let expanded_roots = require_node(expanded_tree.children.get(0), "expanded roots missing")
+    let expanded_rows = match expanded_roots.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "expanded roots must be keyed")
+            return
+        },
+    }
+    let expanded_root = expanded_rows.row_at(0)
+    assert(expanded_root.style.bg == ColorToken.Accent)
+    let descendants = require_node(expanded_root.children.get(1), "tree descendants missing")
+    let descendants_branch = require_when(descendants, "tree descendants must be conditional")
+    let child_list = descendants_branch.select (true)
+    let child_rows = match child_list.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "tree children must be keyed")
+            return
+        },
+    }
+    let child = child_rows.row_at(0)
+    assert(child.role == Role.TreeItem)
+    assert_eq(child.style.padding.left, 16)
+    println("tree: child indented 16")
+}
+
+fn check_data_table(graph: ReactiveGraph) {
+    let sort_column = graph.create_i64(-1)
+    let sort_ascending = graph.create_bool(true)
+    let rows = ListItems[TableRow].from_array[2]([
+        TableRow { id: 10, cells: ["Alice", "42"] },
+        TableRow { id: 11, cells: ["Bao", "37"] },
+    ])
+    let columns = [
+        TableColumn { key: "name", title: "Name", width: 160 },
+        TableColumn { key: "score", title: "Score", width: 80 },
+    ]
+    let table = DataTable(DataTableProps {
+        columns: columns,
+        rows: Rx[ListItems[TableRow]].bind_slot(91, rows),
+        sort: Rx.const (SortState {}),
+        sort_column: Rx.from_signal(sort_column, -1),
+        sort_ascending: Rx.from_signal(sort_ascending, true),
+        row_height: 36,
+        on_sort: Some(|column: i64| {
+            let active = graph.get_i64(sort_column) orelse - 1
+            let ascending = if active == column {
+                ! (graph.get_bool(sort_ascending) orelse true)
+            } else {
+                true
+            }
+            let _ = graph.set_i64(sort_column, column)
+            let _ = graph.set_bool(sort_ascending, ascending)
+            println(f"table: sort column={column} ascending={ascending}")
+        }),
+        on_row_click: Some(|id: i64| println(f"table: row {id}")),
+    })
+    assert(table.role == Role.Table)
+    assert_eq(table.boundary_flags(), BOUNDARY_RELAYOUT_RIGID)
+    assert_eq(table.children.len(), 2)
+
+    let header = require_node(table.children.get(0), "table header missing")
+    assert(header.role == Role.Row)
+    let header_cells = require_node(header.children.get(0), "table header cells missing")
+    let header_keyed = match header_cells.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "table headers must be keyed")
+            return
+        },
+    }
+    assert_eq(header_keyed.len, 2)
+    let name_header = header_keyed.row_at(0)
+    assert(name_header.role == Role.Cell)
+    let name_text = require_node(name_header.children.get(0), "table header text missing")
+    assert_eq(require_text(name_text.text, "table header label missing"), "Name")
+    require_click(name_header.on_click, "table sort handler missing")()
+    assert_eq(graph.get_i64(sort_column) orelse - 1, 0)
+    assert(graph.get_bool(sort_ascending) orelse false)
+    require_click(name_header.on_click, "table sort handler missing")()
+    assert(! (graph.get_bool(sort_ascending) orelse true))
+
+    let sorted_table = DataTable(DataTableProps {
+        columns: columns,
+        rows: Rx[ListItems[TableRow]].bind_slot(91, rows),
+        sort: Rx.const (SortState {}),
+        sort_column: Rx.from_signal(sort_column, 0),
+        sort_ascending: Rx.from_signal(sort_ascending, false),
+        row_height: 36,
+    })
+    let sorted_header = require_node(sorted_table.children.get(0), "sorted header missing")
+    let sorted_cells = require_node(sorted_header.children.get(0), "sorted cells missing")
+    let sorted_keyed = match sorted_cells.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "sorted headers must be keyed")
+            return
+        },
+    }
+    let sorted_name = require_node(sorted_keyed.row_at(0).children.get(0), "sorted name missing")
+    assert_eq(require_text(sorted_name.text, "sorted name text missing"), "Name v")
+
+    let body = require_node(table.children.get(1), "table body missing")
+    assert(body.kind == PrimitiveKind.VirtualList)
+    let body_rows = match body.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "table body must be keyed")
+            return
+        },
+    }
+    assert_eq(body_rows.len, 2)
+    assert_eq(body_rows.row_height, 36)
+    assert_eq(body_rows.overscan, 1)
+    let first_row = body_rows.row_at(0)
+    assert(first_row.role == Role.Row)
+    let first_cells = require_node(first_row.children.get(0), "first row cells missing")
+    let first_keyed = match first_cells.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "row cells must be keyed")
+            return
+        },
+    }
+    let first_cell = first_keyed.row_at(0)
+    assert(first_cell.role == Role.Cell)
+    let first_text = require_node(first_cell.children.get(0), "first cell text missing")
+    assert_eq(require_text(first_text.text, "first cell label missing"), "Alice")
+    require_click(first_row.on_click, "row handler missing")()
+    println("table: header Name v and row Alice")
+}
+
+fn run(graph: ReactiveGraph) {
+    check_button(graph)
+    check_dialog(graph)
+    check_popover(graph)
+    check_menu(graph)
+    check_tabs(graph)
+    check_tree(graph)
+    check_data_table(graph)
+}
+
+fn main() {
+    let island = MutIsland[Option[ReactiveGraph]].create(1048576, None)
+    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
+        *root = Some(ReactiveGraph.create())
+    })
+    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
+        let graph = *root orelse {
+            assert_msg(false, "reactive island was not initialized")
+            return
+        }
+        run(graph)
+        graph.destroy()
+        * root = None
+    })
+    island.destroy()
+}

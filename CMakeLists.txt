@@ -561,17 +561,21 @@ install(DIRECTORY x/ DESTINATION x)
 # Tests
 enable_testing()
 
-option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its wire tests" OFF)
-if(KEEL_ENABLE_VIEW_BACKEND)
+option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its tests" OFF)
+option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
+if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
     add_library(keel_view_backend STATIC
         src/view_backend/view_hir.cpp
+        src/view_backend/html_emitter.cpp
         src/view_backend/kview_wire.cpp
         src/view_backend/kview_verifier.cpp
     )
     target_include_directories(keel_view_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_features(keel_view_backend PUBLIC cxx_std_20)
     keel_enable_warnings(keel_view_backend)
+endif()
 
+if(KEEL_ENABLE_VIEW_BACKEND)
     add_executable(keel_view_wire_tests tests/test_view_wire.cpp)
     target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
     keel_enable_warnings(keel_view_wire_tests)
@@ -580,6 +584,27 @@ if(KEEL_ENABLE_VIEW_BACKEND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_ui_views.py"
                 "${_keel_public_exe}" "$<TARGET_FILE:keel_view_wire_tests>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
+
+    add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
+    target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
+    target_compile_definitions(keel_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
+    keel_enable_warnings(keel_view_ssr_html_tests)
+    add_test(NAME keel_view_ssr_html_tests COMMAND keel_view_ssr_html_tests)
+endif()
+
+if(KEEL_ENABLE_UI_SIM)
+    add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
+    target_link_libraries(keel_ui PUBLIC keel_view_backend)
+    keel_enable_warnings(keel_ui)
+
+    add_executable(keel_ui_sim src/ui/sim_main.cpp)
+    target_link_libraries(keel_ui_sim PRIVATE keel_ui)
+    keel_enable_warnings(keel_ui_sim)
+
+    add_executable(keel_ui_sim_pipeline_tests tests/test_ui_sim_pipeline.cpp)
+    target_link_libraries(keel_ui_sim_pipeline_tests PRIVATE keel_ui)
+    keel_enable_warnings(keel_ui_sim_pipeline_tests)
+    add_test(NAME keel_ui_sim_pipeline_tests COMMAND keel_ui_sim_pipeline_tests)
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
