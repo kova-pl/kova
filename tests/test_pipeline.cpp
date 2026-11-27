@@ -3321,16 +3321,95 @@ fn use() {
 )");
 }
 
+void test_p1_isolation() {
+    const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    int status = -1;
+    const auto output = compile_and_run_keel((directory / "v1_p1_s0_isolate.keel").string(), "p1_isolate", status);
+    std::ifstream expected(directory / "v1_p1_s0_isolate.stdout");
+    check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "isolate unwinds all armed cleanups in LIFO order and returns aggregate payloads");
+    expect_compile_error("E0911", R"(
+fn f() {
+    let mut stack = 1
+    isolate(|| -> i64 { stack }) catch |_| { 0 }
+}
+)");
+    expect_compile_error("E0911", R"(
+struct Token { value: i64 }
+fn f(token: ref mut Token) {
+    isolate(|| -> ref mut Token { token }) catch |_| { token }
+}
+)");
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    const auto negative = (directory / "v1_p1_s0_neg_isolate_modal.keel").string();
+    if (keel::driver::ModuleLoader(diagnostics).load(negative, program))
+        (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    check(std::ranges::any_of(diagnostics.diagnostics(), [](const auto& item) { return item.code == "E0903"; }),
+          "isolate downgrades the outer island root to TempRo");
+
+    const std::string contract = R"(
+trait ErrorManager { @no_suspend fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision }
+struct Policy { state: i64 }
+fn suspendable() {}
+)";
+    expect_compile_error("E0912", contract + R"(
+impl ErrorManager for Policy {
+    fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision { TrapDecision.IsolateTask }
+}
+)");
+    expect_compile_error("E0912", contract + R"(
+impl ErrorManager for Policy {
+    @no_suspend fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision {
+        suspendable()
+        TrapDecision.IsolateTask
+    }
+}
+)");
+}
+
 void test_p1_stack_evidence() {
     TestSources sources("p1_stack_evidence");
     const auto path = sources.put("evidence.keel", R"(
 import std.mem
 import std.task
 
+@no_alloc extern "c" fn keel_coro_yield()
+
+struct Policy { marker: i64 }
+impl Policy {
+    @no_suspend fn decide(self, info: TrapInfo, holding: bool) -> TrapDecision {
+        if self.marker != 42 || holding || info.kind != TrapKind.DivByZero {
+            return TrapDecision.AbortProcess
+        }
+        TrapDecision.IsolateTask
+    }
+}
+
 const VALUE: Key[i64] = Key[i64] {}
-@no_alloc fn entry(mem: ArenaMgr, task: TaskMgr) -> i64 {
-    with (mem: mem, task: task, VALUE: 42) { return 42 }
+
+@no_alloc fn divide(by: i64) -> i64 { 2 / by }
+
+@no_alloc fn entry(mem: ArenaMgr, task: TaskMgr, policy: Policy) -> i64 {
+    with (mem: mem, task: task, err: policy, VALUE: 42) {
+        return isolate(|| -> i64 {
+            unsafe { keel_coro_yield() }
+            divide(0)
+        }) catch |_| { 42 }
+    }
     return 0
+}
+
+fn main() {
+    using let tasks = TaskMgr.local(1)
+    tasks.spawn(|| {
+        let manager = ArenaMgr.create(4096)
+        defer manager.destroy()
+        let nested = TaskMgr.local(1)
+        defer nested.destroy()
+        assert_eq(entry(manager, nested, Policy { marker: 42 }), 42)
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if tasks.join(0) { 1 } else { 0 }, 1)
 }
 )");
     keel::DiagEngine diagnostics;
@@ -3338,7 +3417,9 @@ const VALUE: Key[i64] = Key[i64] {}
     keel::driver::ModuleLoader loader(diagnostics);
     check(loader.load(path, program), "stack evidence fixture loads");
     const auto checked = keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
-    check(!diagnostics.has_errors(), "stack evidence scopes are allowed under @no_alloc");
+    if (diagnostics.has_errors() && !program.sources.empty())
+        diagnostics.emit_human(*program.sources.front(), std::cerr);
+    check(!diagnostics.has_errors(), "error and other evidence scopes allow suspension under @no_alloc");
     if (diagnostics.has_errors()) return;
     const auto module = keel::ir::Lowerer(program.ast, checked).lower(program.merged_file);
     keel::codegen::LlvmBackend backend;
@@ -3348,12 +3429,15 @@ const VALUE: Key[i64] = Key[i64] {}
     check(entry.find("alloca { ptr, ptr }") != std::string_view::npos &&
           entry.find("@malloc(") == std::string_view::npos,
           "evidence frame has two pointers and needs no heap allocation");
-    for (const auto* slot : {"mem", "task", "ctx"}) {
+    for (const auto* slot : {"mem", "task", "ctx", "err"}) {
         const auto symbol = std::string("@keel_evidence_") + slot;
         check(entry.find(symbol + "_push(") != std::string_view::npos &&
               entry.find(symbol + "_pop(") != std::string_view::npos,
               "evidence bindings push and pop the stack frame");
     }
+    int status = -1;
+    (void)compile_and_run_keel(path, "p1_suspending_isolate", status);
+    check(status == 0, "a task can suspend and trap with an active stack-backed ErrorManager");
 }
 
 void test_wave1_placement_and_context() {
@@ -4106,6 +4190,7 @@ int main() {
     test_wave1_placement_and_context();
     test_p1_stack_evidence();
     test_p1_cleanup();
+    test_p1_isolation();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

@@ -25,10 +25,13 @@ struct MonoFnInstance {
 };
 
 struct WithSlot {
-    enum class Kind : uint8_t { Builtin, Mem, Key, Task };
+    enum class Kind : uint8_t { Builtin, Mem, Key, Task, Err };
     static constexpr uint64_t task_id = 9;
+    static constexpr uint64_t err_id = 10;
     Kind kind = Kind::Builtin;
     uint64_t key_id = 0;
+    std::string decision{};
+    bool legacy_decision = false;
 };
 
 struct TraitMethodSig {
@@ -65,8 +68,14 @@ struct SpawnClosureInfo {
     std::vector<VarSymbol> captures;
 };
 
+struct IsolateInfo {
+    ExprId body;
+    SemTypeId result;
+    std::vector<VarSymbol> captures;
+};
+
 struct IslandCall {
-    enum class Kind { WithMut, WithRef, WithFrozen, Freeze, Import, Adopt, Evacuate };
+    enum class Kind { WithMut, WithRef, WithFrozen, Freeze, Import, Adopt, Evacuate, Isolate };
     Kind kind;
     ExprId receiver{};
     ExprId operand{};
@@ -95,6 +104,14 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, IsolateInfo>> isolates;
+    [[nodiscard]] const IsolateInfo* isolate(ExprId id, const std::string& function) const {
+        auto instance = isolates.find(function);
+        if (instance == isolates.end()) instance = isolates.find("");
+        if (instance == isolates.end()) return nullptr;
+        const auto found = instance->second.find(id.index);
+        return found == instance->second.end() ? nullptr : &found->second;
+    }
     std::unordered_map<std::string, std::unordered_set<uint32_t>> evacuation_scopes;
     std::unordered_map<std::string, std::unordered_map<uint32_t, std::vector<ExprId>>> mutable_borrows;
     std::unordered_set<std::string> place_functions;
@@ -314,6 +331,15 @@ private:
         bool modal = false;
     };
     std::vector<CaptureScope> spawn_captures_;
+    std::vector<CaptureScope> isolate_captures_;
+    SemTypeId trap_info_ = kInvalidType;
+    std::unordered_set<std::string> error_decisions_;
+    void register_trap_types();
+    bool trap_info_compatible(SemTypeId type) const;
+    bool match_isolate(ExprId callee) const;
+    SemTypeId check_isolate(ExprId id, const CallExpr& call, SemTypeId expected);
+    void record_isolate_capture(const VarSymbol& var, Span use);
+    WithSlot check_error_evidence(SemTypeId receiver, Span span);
     void record_spawn_capture(const VarSymbol& var, Span use);
     SemTypeId check_spawn_closure(ExprId id, const CallExpr& call, bool scoped);
     bool validate_channel_element(SemTypeId element, Span span);

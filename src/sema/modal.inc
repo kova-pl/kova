@@ -16,6 +16,7 @@ const Checker::Activation* Checker::activation_of(ExprId expression) const {
 
 const Checker::Activation* Checker::active_mut_island() const {
     for (auto activation = activations_.rbegin(); activation != activations_.rend(); ++activation) {
+        if (activation->kind == IslandCall::Kind::Isolate) return nullptr;
         if (activation->kind == IslandCall::Kind::WithMut) return &*activation;
     }
     return nullptr;
@@ -38,7 +39,8 @@ bool Checker::mode_crossing(SemTypeId type) const {
 void Checker::check_activation_result(ExprId value, SemTypeId type, Span span) {
     const auto& scope = activations_.back();
     if (!mode_crossing(type) || (value.valid() && local_ref_scopes_[value.index] >= scope.depth))
-        diag_.error("E0905", span, "value cannot cross the activation boundary",
+        diag_.error(scope.kind == IslandCall::Kind::Isolate ? "E0911" : "E0905",
+                    span, "value cannot cross the activation boundary",
                     "return a ModeCrossing value and evacuate any island-bound buffer");
 }
 
@@ -240,4 +242,182 @@ void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Spa
         diag_.error("E0905", span, "island-bound buffer belongs to a different memory scope",
                     "evacuate the value into the destination");
     }
+}
+
+void Checker::register_trap_types() {
+    // The bootstrap std.err may predate the v1 declarations. Use the same
+    // nominal names so explicit signatures can refer to the v1 types.
+    auto enumerate = [&](const std::string& name, std::initializer_list<const char*> variants) {
+        const auto qualified = "std.err." + name;
+        if (const auto type = res_.symbols.lookup_type(qualified)) return *type;
+        EnumTypeSem enumeration;
+        enumeration.name = name;
+        enumeration.defining_pkg = "std.err";
+        enumeration.explicit_repr = true;
+        for (const auto* variant : variants) enumeration.variants.push_back({variant, {}});
+        const auto type = res_.types.add(SemType{std::move(enumeration)});
+        res_.symbols.define_type(qualified, type);
+        if (!res_.symbols.lookup_type(name)) res_.symbols.define_type(name, type);
+        return type;
+    };
+    const auto kind = enumerate("TrapKind", {"RuntimeTrap", "QuotaExceeded", "BoundsOutOfRange",
+        "ArithmeticOverflow", "DivByZero", "PoisonedLock", "ReentrantIter", "IslandViolation", "ExplicitPanic"});
+    (void)enumerate("TrapDecision", {"IsolateTask", "AbortProcess", "PoisonAndAbort"});
+
+    if (const auto type = res_.symbols.lookup_type("std.err.TrapInfo")) {
+        trap_info_ = *type;
+        return;
+    }
+    StructTypeSem info;
+    info.name = "TrapInfo";
+    info.defining_pkg = "std.err";
+    info.fields = {{"kind", kind}, {"pcs", res_.types.make_fixed_array(res_.types.usize_type(), 8)},
+                   {"pc_count", res_.types.u32_type()}, {"holding_shared_lock", res_.types.bool_type()}};
+    trap_info_ = res_.types.add(SemType{std::move(info)});
+    res_.symbols.define_type("std.err.TrapInfo", trap_info_);
+    if (!res_.symbols.lookup_type("TrapInfo")) res_.symbols.define_type("TrapInfo", trap_info_);
+}
+
+bool Checker::trap_info_compatible(SemTypeId type) const {
+    if (type >= res_.types.size()) return false;
+    const auto& types = res_.types;
+    const auto* info = std::get_if<StructTypeSem>(&types.get(type).kind);
+    if (!info || info->name != "TrapInfo") return false;
+    return std::ranges::all_of(info->fields, [&](const auto& field) {
+        if (field.name == "kind") {
+            const auto* kind = std::get_if<EnumTypeSem>(&types.get(field.type).kind);
+            return types.is_int(field.type) || (kind && std::ranges::all_of(kind->variants,
+                [](const auto& variant) { return variant.payload_types.empty(); }));
+        }
+        if (field.name == "pc_count") return types.is_int(field.type);
+        if (field.name == "holding_shared_lock") return field.type == types.bool_type();
+        if (field.name == "message") return field.type == types.string_type();
+        if (field.name == "pcs") {
+            const auto* array = types.fixed_array(field.type);
+            return array && array->length == 8 && array->element == types.usize_type();
+        }
+        return false;
+    });
+}
+
+bool Checker::match_isolate(ExprId callee) const {
+    const auto& target = ast_.exprs.get(callee.index).kind;
+    if (const auto* name = std::get_if<IdentExpr>(&target)) {
+        if (name->path != std::vector<std::string>{"isolate"} || !name->type_args.empty() ||
+            res_.symbols.lookup_var("isolate")) return false;
+        if (const auto* fn = res_.symbols.lookup_fn("isolate")) return fn->defining_pkg == "std.err";
+        if (const auto generic = generic_fns_.find("isolate"); generic != generic_fns_.end())
+            return fn_owners_.at(generic->second) == "std.err";
+        return true;
+    }
+    const auto* method = std::get_if<FieldExpr>(&target);
+    if (!method || method->field != "isolate" || !method->type_args.empty()) return false;
+    const auto* package = std::get_if<FieldExpr>(&ast_.exprs.get(method->base.index).kind);
+    if (!package || package->field != "err") return false;
+    const auto* root = std::get_if<IdentExpr>(&ast_.exprs.get(package->base.index).kind);
+    return root && root->path == std::vector<std::string>{"std"} && !res_.symbols.lookup_var("std");
+}
+
+void Checker::record_isolate_capture(const VarSymbol& var, Span use) {
+    for (auto& scope : isolate_captures_) {
+        if (var.scope_depth == 0 || var.scope_depth > scope.depth || var.type == res_.types.void_type() ||
+            std::ranges::any_of(scope.bindings, [&](const auto& binding) {
+                return binding.name == var.name;
+            })) continue;
+        if (var.is_mut)
+            diag_.error("E0911", use, "isolate cannot capture the outer mutable binding `" + var.name + "`");
+        scope.bindings.push_back(var);
+    }
+}
+
+SemTypeId Checker::check_isolate(ExprId id, const CallExpr& call, SemTypeId expected) {
+    const auto span = ast_.exprs.get(id.index).span;
+    const auto* closure = call.args.size() == 1
+        ? std::get_if<ClosureExpr>(&ast_.exprs.get(call.args.front().index).kind) : nullptr;
+    if (!closure || !closure->params.empty()) {
+        diag_.error("E0911", span, "`isolate` requires an inline zero-parameter closure");
+        return res_.types.error_type();
+    }
+    if (in_match_guard_) diag_.error("E0845", span, "match guard cannot establish a trap boundary");
+    if (!trap_info_compatible(trap_info_)) {
+        diag_.error("E0911", span, "std.err.TrapInfo has an incompatible trap payload");
+        return res_.types.error_type();
+    }
+    const auto& trap_fields = std::get<StructTypeSem>(res_.types.get(trap_info_).kind).fields;
+    if (std::ranges::find(trap_fields, "message", &StructFieldSem::name) != trap_fields.end()) {
+        if (current_effects_ & NoAlloc)
+            diag_.error("E0219", span, "`isolate` with an owned trap message can allocate on recovery");
+        local_ref_scopes_[id.index] = ambient_manager_scope_;
+    }
+    auto declared = closure->ret.valid() ? resolve_type(closure->ret) : kInvalidType;
+    if (declared == kInvalidType && res_.types.is_result(expected))
+        declared = std::get<ResultTypeSem>(res_.types.get(expected).kind).ok;
+    const auto saved_ret = std::exchange(current_fn_ret_, declared);
+    const auto saved_cleanups = std::exchange(pending_cleanups_, size_t{1});
+    const auto saved_loops = std::exchange(loop_depth_, 0);
+    const auto saved_defer = std::exchange(in_defer_, false);
+    isolate_captures_.push_back({res_.symbols.scope_depth(), {}});
+    res_.symbols.push_scope();
+    activations_.push_back({IslandCall::Kind::Isolate, "", 0, res_.symbols.scope_depth()});
+
+    const auto body_type = check_expr(closure->body, declared);
+    const auto result = current_fn_ret_ == kInvalidType ? body_type : current_fn_ret_;
+    check_activation_result(closure->body, body_type, span);
+    if (!mode_crossing(result) && result != body_type) check_activation_result({}, result, span);
+    if ((body_type != res_.types.void_type() && !value_compatible(result, body_type, span)) ||
+        (body_type == res_.types.void_type() && result != body_type &&
+         activations_.back().inferred_ret == kInvalidType))
+        diag_.error("E0202", span, "isolate body must produce `" + res_.types.to_string(result) + "`");
+
+    auto captures = std::move(isolate_captures_.back().bindings);
+    isolate_captures_.pop_back();
+    activations_.pop_back();
+    res_.symbols.pop_scope();
+    in_defer_ = saved_defer;
+    loop_depth_ = saved_loops;
+    pending_cleanups_ = saved_cleanups;
+    current_fn_ret_ = saved_ret;
+    res_.isolates[current_mono_fn_][id.index] = {closure->body, result, std::move(captures)};
+    return res_.types.make_result(result, trap_info_);
+}
+
+WithSlot Checker::check_error_evidence(SemTypeId receiver, Span span) {
+    WithSlot slot{WithSlot::Kind::Err, WithSlot::err_id};
+    const auto check_method = [&](std::string_view method) -> const FnSymbol* {
+        const auto target = res_.types.mangle(receiver) + "__" + std::string(method);
+        if (const auto* inherent = res_.symbols.lookup_fn(target)) return inherent;
+        const auto candidates = trait_method_targets_.find(res_.types.nominal_name(receiver) + "." + std::string(method));
+        if (candidates == trait_method_targets_.end()) return nullptr;
+        for (const auto& candidate : candidates->second) {
+            if (candidate.ends_with("__std.err.ErrorManager__" + std::string(method)) ||
+                candidate.ends_with("__ErrorManager__" + std::string(method)) ||
+                candidate.ends_with(".ErrorManager__" + std::string(method)))
+                return res_.symbols.lookup_fn(candidate);
+        }
+        return nullptr;
+    };
+    const auto matches = [&](const FnSymbol* method, size_t arity, std::string_view result) {
+        if (!method || method->param_types.size() != arity || method->param_names.front() != "self" ||
+            method->param_types.front() != receiver || method->param_moves.front() ||
+            res_.trait_mut_receivers.contains(method->name)) return false;
+        const auto* enumeration = std::get_if<EnumTypeSem>(&res_.types.get(method->ret_type).kind);
+        return enumeration && enumeration->name == result && std::ranges::all_of(enumeration->variants,
+            [](const auto& variant) { return variant.payload_types.empty(); });
+    };
+    if (res_.types.is_error(receiver)) return slot;
+    if (const auto* decide = check_method("decide")) {
+        if (!matches(decide, 3, "TrapDecision") || !(decide->effects & NoSuspend) ||
+            !trap_info_compatible(decide->param_types[1]) || decide->param_types[2] != res_.types.bool_type()) {
+            diag_.error("E0912", span, "ErrorManager.decide must be `@no_suspend fn(self, TrapInfo, bool) -> TrapDecision`");
+        } else {
+            slot.decision = decide->name;
+        }
+    } else if (const auto* legacy = check_method("on_trap");
+               matches(legacy, 2, "TrapAction") && legacy->param_types[1] == res_.types.string_type()) {
+        slot.decision = legacy->name;
+        slot.legacy_decision = true;
+    } else {
+        diag_.error("E0202", span, "`with (err: ...)` requires an ErrorManager");
+    }
+    return slot;
 }

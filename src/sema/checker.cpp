@@ -197,7 +197,7 @@ void Checker::check_call_effects(uint8_t callee, std::string_view name, Span spa
                         std::string(name) + "` without `@" + std::string(annotation) + "`");
         }
     };
-    requirement(NoSuspend, "E0220", "no_suspend");
+    requirement(NoSuspend, error_decisions_.contains(current_mono_fn_) ? "E0912" : "E0220", "no_suspend");
     requirement(NoAlloc, "E0219", "no_alloc");
     requirement(Pure, "E0209", "pure");
 }
@@ -213,7 +213,7 @@ bool Checker::value_compatible(SemTypeId expected, SemTypeId actual, Span span) 
         if (res_.types.heap_ref(destination) && res_.types.heap_ref(source)) {
             if (res_.types.heap_ref(source)->cap == RefCap::TempRo) {
                 diag_.error("E0903", span, "cannot use a downgraded outer reference with this capability",
-                            "the inner `with_mut` activation holds the write capability");
+                            "the nested scope only permits read access");
             } else {
                 diag_.error("E0902", span, "incompatible reference capability or target",
                             "expected `" + res_.types.to_string(expected) + "`, found `" +
@@ -1100,6 +1100,14 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
         inst.self_type = receiver;
         inst.type_subst = active_type_subst_;
 
+        if (method->name == "decide" &&
+            (implementation.trait == "std.err.ErrorManager" || implementation.trait == "ErrorManager" ||
+             implementation.trait.ends_with(".ErrorManager"))) {
+            error_decisions_.insert(mangled);
+            if (!(effect_mask(method->annotations) & NoSuspend))
+                diag_.error("E0912", node.span, "ErrorManager.decide requires `@no_suspend`");
+        }
+
         FnSymbol symbol;
         symbol.name = mangled;
         symbol.is_pub = method->is_pub;
@@ -1342,6 +1350,7 @@ void Checker::collect_decls(const FileAst& file) {
         }
     }
 
+    register_trap_types();
     // 2. Populate struct fields, enum payloads, type aliases, fn signatures, impl methods
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -1761,6 +1770,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto saved_template = std::exchange(in_template_, false);
     const auto saved_write_only = std::exchange(write_only_, {});
     auto saved_captures = std::exchange(spawn_captures_, {});
+    auto saved_isolates = std::exchange(isolate_captures_, {});
     auto saved_activations = std::exchange(activations_, {});
     auto saved_memory_scopes = std::exchange(memory_scopes_, {});
     auto saved_downgrades = std::exchange(downgraded_places_, {});
@@ -1813,6 +1823,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     in_template_ = saved_template;
     write_only_ = saved_write_only;
     spawn_captures_ = std::move(saved_captures);
+    isolate_captures_ = std::move(saved_isolates);
     activations_ = std::move(saved_activations);
     memory_scopes_ = std::move(saved_memory_scopes);
     downgraded_places_ = std::move(saved_downgrades);
@@ -1943,7 +1954,7 @@ bool Checker::check_reference_write(RefCap cap, Span span) {
     if (cap == RefCap::Mut) return true;
     if (cap == RefCap::TempRo) {
         diag_.error("E0903", span, "cannot write through a downgraded outer reference",
-                    "the inner `with_mut` activation holds the write capability");
+                    "the nested scope only permits read access");
     } else {
         diag_.error(legacy_ref_write_ ? "E0706" : "E0902", span, "field write requires `ref mut`",
                     "the receiver is read-only");
@@ -2391,9 +2402,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     if (const auto* var = lookup_variable(name)) {
                         record_spawn_capture(*var, node.span);
+                        record_isolate_capture(*var, node.span);
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
-                        if (const auto* active = active_mut_island(); active && var->scope_depth < active->depth &&
+                        const auto* active = active_mut_island();
+                        const bool isolate_outer = !isolate_captures_.empty() &&
+                            var->scope_depth <= isolate_captures_.back().depth;
+                        if (((active && var->scope_depth < active->depth) || isolate_outer) &&
                             (res_.types.contains_ref(var->type) || res_.types.contains_unsafe_cell(var->type))) {
                             const auto* ref = res_.types.heap_ref(var->type);
                             if (!ref || ref->cap != RefCap::Any) {
@@ -2667,6 +2682,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return target;
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
+                if (match_isolate(e.callee)) return check_isolate(id, e, expected);
                 if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
                     const auto found = infer_variant(inferred->name);
                     if (found.owner == kInvalidType) return res_.types.error_type();
@@ -2756,6 +2772,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 if (found != methods->second.end()) {
                                     const auto slot = static_cast<uint32_t>(found - methods->second.begin());
                                     const auto signature = *found;
+                                    if (error_decisions_.contains(current_mono_fn_) && !(signature.effects & NoSuspend))
+                                        diag_.error("E0912", node.span, "ErrorManager.decide cannot call a suspendable method");
                                     if ((current_effects_ & ~signature.effects) ||
                                         (signature.mut_receiver && !dynamic_receiver_mutable(fe->base))) {
                                         diag_.error("E0886", node.span, "dynamic call has incompatible effects or receiver mutability");
@@ -3295,6 +3313,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             ambient_manager_scope_ = var ? (var->scope_depth > 1 ? var->scope_depth : 0)
                                                          : res_.symbols.scope_depth();
                         }
+                    } else if (b.name == "err") {
+                        slot = check_error_evidence(check_expr(b.value), node.span);
+                        if (!seen_keys.insert(slot.key_id).second)
+                            diag_.error("E0732", node.span, "duplicate `err` binding in the same `with`");
                     } else if (b.name == "task") {
                         slot = {WithSlot::Kind::Task, WithSlot::task_id};
                         if (!seen_keys.insert(slot.key_id).second)

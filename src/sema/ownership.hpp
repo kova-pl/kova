@@ -40,6 +40,7 @@ private:
         bool captures_view;
         bool is_view;
         StmtId using_stmt;
+        bool borrowed_using = false;
     };
     struct Node {
         Op op = Op::Nop;
@@ -66,6 +67,7 @@ private:
     const std::string& fn_;
     std::vector<Scope> scopes_;
     std::vector<Binding> bindings_;
+    std::vector<BindingId> evidence_borrows_;
     std::vector<Node> graph_{{}};
     std::optional<NodeId> cursor_ = 0;
     std::vector<Loop> loops_;
@@ -254,6 +256,10 @@ private:
     }
 
     void use_place(BindingId binding, Use use, SemTypeId type, Span span, std::string projection = {}) {
+        if (bindings_[binding].borrowed_using && (use == Use::Move || use == Use::Copy || use == Use::Escape))
+            error("E0911", span, "isolate cannot transfer an outer `using` resource");
+        if (use == Use::Move && std::ranges::find(evidence_borrows_, binding) != evidence_borrows_.end())
+            error("E0910", span, "cannot consume a `using` binding while it supplies evidence");
         const auto kind = obligation(type);
         if (use == Use::Return && sema_.types.is_result(type)) use = Use::Move;
         if (use == Use::Observe && kind == Obligation::Unique) use = Use::Move;
@@ -561,6 +567,36 @@ private:
                     if (use == Use::Discard) discarded(ty, node.span);
                     return;
                 }
+                if (const auto* isolate = sema_.isolate(id, fn_)) {
+                    for (const auto& capture : isolate->captures) {
+                        if (const auto binding = lookup(capture.name))
+                            use_place(*binding, Use::Read, capture.type, node.span);
+                    }
+                    const auto caller = cursor_;
+                    const auto body = this->node();
+                    edge(caller, body);
+                    cursor_ = body;
+                    const auto base = std::exchange(function_base_, scopes_.size());
+                    const auto previous_exit = std::exchange(activation_exit_, {});
+                    auto loops = std::exchange(loops_, {});
+                    const auto replay = std::exchange(replaying_defer_, false);
+                    enter_scope();
+                    for (const auto& capture : isolate->captures) {
+                        const auto original = lookup(capture.name);
+                        const auto managed = original && bindings_[*original].using_stmt.valid();
+                        bind(capture.name, capture.type, capture.span, false);
+                        if (managed) bindings_.back().borrowed_using = true;
+                    }
+                    expr(isolate->body, isolate->result == sema_.types.void_type() ? Use::Discard : Use::Return);
+                    leave_scope(node.span);
+                    replaying_defer_ = replay;
+                    loops_ = std::move(loops);
+                    function_base_ = base;
+                    activation_exit_ = previous_exit;
+                    cursor_ = caller;
+                    if (use == Use::Discard) discarded(ty, node.span);
+                    return;
+                }
                 if (const auto* spawn = sema_.spawn_closure(id, fn_)) {
                     expr(std::get<FieldExpr>(callee).base, Use::Read);
                     if (spawn->body.valid()) {
@@ -602,7 +638,8 @@ private:
                         receiver = 1;
                         const auto binding = place(field->base);
                         const bool moves_self = field->field == "destroy" ||
-                            (field->field == "close" && binding && bindings_[*binding].using_stmt.valid()) ||
+                            (field->field == "close" && binding &&
+                             (bindings_[*binding].using_stmt.valid() || bindings_[*binding].borrowed_using)) ||
                             (!signature->param_moves.empty() && signature->param_moves.front());
                         expr(field->base, moves_self ? Use::Move : Use::Read);
                     } else {
@@ -689,8 +726,19 @@ private:
                 }
                 cursor_ = start ? std::optional<NodeId>{join} : std::nullopt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {
-                for (const auto& binding : e.bindings) expr(binding.value, Use::Escape);
+                const auto borrowed = evidence_borrows_.size();
+                for (const auto& binding : e.bindings) {
+                    const bool builtin = binding.name.empty() || binding.name == "mem" ||
+                        binding.name == "task" || binding.name == "err";
+                    expr(binding.value, builtin ? Use::Read : Use::Escape);
+                    if (builtin) {
+                        if (const auto resource = place(binding.value);
+                            resource && bindings_[*resource].using_stmt.valid())
+                            evidence_borrows_.push_back(*resource);
+                    }
+                }
                 expr(e.body, use);
+                evidence_borrows_.resize(borrowed);
                 if (carries_view_closure(e.body)) view_closures_.insert(id.index);
             } else if constexpr (std::is_same_v<T, ClosureExpr>) {
                 const auto start = cursor_;

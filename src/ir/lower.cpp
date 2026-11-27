@@ -158,8 +158,8 @@ IrModule Lowerer::lower(const FileAst& file) {
             "keel_vtable_" + vt.trait_name + "_" + vt.concrete_struct,
             vt.trait_name, vt.concrete_struct, vt.method_fns});
     }
-    for (auto& body : spawn_bodies_) mod.functions.push_back(std::move(body));
-    spawn_bodies_.clear();
+    for (auto& body : outlined_functions_) mod.functions.push_back(std::move(body));
+    outlined_functions_.clear();
     return mod;
 }
 
@@ -179,18 +179,7 @@ IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& in
             body.params.push_back({capture.name, capture.type});
             spawn.captures.push_back(std::make_unique<IrExpr>(IrExpr{capture.type, IrVar{capture.name}}));
         }
-        auto saved_cleanups = std::exchange(cleanup_scopes_, {});
-        const auto previous_scope_base = std::exchange(return_scope_base_, 0);
-        const auto previous_ret = std::exchange(current_fn_ret_, void_type);
-        const auto& expression = ast_.exprs.get(info.body.index).kind;
-        if (const auto* block = std::get_if<BlockExpr>(&expression)) {
-            body.body = lower_block_stmts(*block, true);
-        } else {
-            body.body.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(info.body)}}));
-        }
-        current_fn_ret_ = previous_ret;
-        cleanup_scopes_ = std::move(saved_cleanups);
-        return_scope_base_ = previous_scope_base;
+        body.body = lower_outlined_body(info.body, void_type);
     } else {
         auto callable = lower_expr(info.callable);
         const auto signature = callable->type;
@@ -200,10 +189,42 @@ IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& in
         body.body.push_back(std::make_unique<IrStmt>(IrStmt{
             IrExprStmt{std::make_unique<IrExpr>(IrExpr{void_type, std::move(invoke)})}}));
     }
-    spawn_bodies_.push_back(std::move(body));
+    outlined_functions_.push_back(std::move(body));
     IrCall result{"spawn_result", {}};
     result.args.push_back(std::make_unique<IrExpr>(IrExpr{i64, std::move(spawn)}));
     return std::make_unique<IrExpr>(IrExpr{type, std::move(result)});
+}
+
+std::vector<IrStmtPtr> Lowerer::lower_outlined_body(ExprId body, sema::SemTypeId type) {
+    auto saved_cleanups = std::exchange(cleanup_scopes_, {});
+    const auto saved_scope_base = std::exchange(return_scope_base_, 0);
+    const auto saved_ret = std::exchange(current_fn_ret_, type);
+    std::vector<IrStmtPtr> stmts;
+    if (const auto* block = std::get_if<BlockExpr>(&ast_.exprs.get(body.index).kind)) {
+        stmts = lower_block_stmts(*block, true);
+    } else {
+        auto value = maybe_coerce_dyn(maybe_widen_result(lower_expr(body), type), type);
+        stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrReturn{std::move(value)}}));
+    }
+    current_fn_ret_ = saved_ret;
+    return_scope_base_ = saved_scope_base;
+    cleanup_scopes_ = std::move(saved_cleanups);
+    return stmts;
+}
+
+IrExprPtr Lowerer::lower_isolate(const sema::IsolateInfo& info, sema::SemTypeId type) {
+    IrIsolate isolate{fresh_tmp("__keel_isolate_body"), {}};
+    IrFunction body;
+    body.name = isolate.target;
+    body.ret_type = info.result;
+    body.package_name = current_pkg_;
+    for (const auto& capture : info.captures) {
+        body.params.push_back({capture.name, capture.type});
+        isolate.captures.push_back(std::make_unique<IrExpr>(IrExpr{capture.type, IrVar{capture.name}}));
+    }
+    body.body = lower_outlined_body(info.body, info.result);
+    outlined_functions_.push_back(std::move(body));
+    return std::make_unique<IrExpr>(IrExpr{type, std::move(isolate)});
 }
 
 IrExprPtr Lowerer::island_handle(ExprId island) {
@@ -650,6 +671,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 if (const auto* island = sema_.island_call(id, current_mono_fn_))
                     return lower_island_call(id, *island, ty);
+                if (const auto* isolate = sema_.isolate(id, current_mono_fn_))
+                    return lower_isolate(*isolate, ty);
                 if (const auto* spawn = sema_.spawn_closure(id, current_mono_fn_)) {
                     const auto& field = std::get<FieldExpr>(ast_.exprs.get(e.callee.index).kind);
                     return lower_spawn(field.base, *spawn, ty);
@@ -959,11 +982,20 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         w.mem_position = w.pushes.size();
                         w.mem_push = lower_expr(e.bindings[i].value);
                         cleanup_scopes_.back().push_back(MemPopCleanup{});
-                    } else if (slots[i].kind == sema::WithSlot::Kind::Key ||
-                               slots[i].kind == sema::WithSlot::Kind::Task) {
-                        w.pushes.push_back({slots[i].key_id, lower_expr(e.bindings[i].value),
-                                            slots[i].kind == sema::WithSlot::Kind::Task});
-                        cleanup_scopes_.back().push_back(ContextPopCleanup{slots[i].key_id});
+                    } else {
+                        using Slot = IrWithExpr::PushItem::Slot;
+                        const auto& binding = slots[i];
+                        IrWithExpr::PushItem push{binding.key_id, lower_expr(e.bindings[i].value)};
+                        if (binding.kind == sema::WithSlot::Kind::Task) push.slot = Slot::Task;
+                        if (binding.kind == sema::WithSlot::Kind::Err) {
+                            push.slot = Slot::Error;
+                            push.decision = binding.decision;
+                            const auto* decision = sema_.symbols.lookup_fn(binding.decision);
+                            push.decision_type = decision->ret_type;
+                            if (!binding.legacy_decision) push.trap_info = decision->param_types[1];
+                        }
+                        w.pushes.push_back(std::move(push));
+                        cleanup_scopes_.back().push_back(ContextPopCleanup{binding.key_id});
                     }
                 }
                 const size_t defer_scope = cleanup_scopes_.size();

@@ -59,6 +59,10 @@ struct IrSpawnClosure {
     std::vector<IrExprPtr> captures;
     IrExprPtr environment;  // KIR2 supplies a trampoline and an existing box.
 };
+struct IrIsolate {
+    std::string target;
+    std::vector<IrExprPtr> captures;
+};
 struct IrHeapBox {
     enum class Operation { Allocate, Load, Free };
     Operation operation;
@@ -168,7 +172,10 @@ struct IrWithExpr {
     struct PushItem {
         uint64_t context_type_id = 0;
         IrExprPtr value;
-        bool task = false;
+        enum class Slot { Context, Task, Error } slot = Slot::Context;
+        std::string decision{};
+        sema::SemTypeId decision_type = sema::kInvalidType;
+        sema::SemTypeId trap_info = sema::kInvalidType;
     };
     IrExprPtr mem_push;  // optional `with (mem: arena)`
     size_t mem_position = 0;
@@ -191,7 +198,7 @@ struct IrExpr {
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrDisarm, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
-        IrSpawnClosure, IrHeapBox, IrChannelSlot, IrField,
+        IrSpawnClosure, IrIsolate, IrHeapBox, IrChannelSlot, IrField,
         IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrEvacuate, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };

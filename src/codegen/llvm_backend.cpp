@@ -307,6 +307,8 @@ private:
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
+    std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
+    llvm::Function* island_unpin_ = nullptr;
     std::unordered_map<llvm::Function*, std::vector<sema::SemTypeId>> borrowed_functions_;
     std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
@@ -700,6 +702,9 @@ private:
         decl("keel_rt_domain_boot", void_ty(), {});
         decl("keel_rt_domain_shutdown", void_ty(), {});
         decl("keel_trap", void_ty(), {ptr_ty()});
+        decl("keel_trap_with_kind", void_ty(), {i32_ty(), ptr_ty()});
+        fn_map_.at("keel_trap_with_kind")->addFnAttr(llvm::Attribute::Cold);
+        fn_map_.at("keel_trap_with_kind")->addFnAttr(llvm::Attribute::NoReturn);
         fn_map_.at("keel_trap")->addFnAttr(llvm::Attribute::Cold);
         fn_map_.at("keel_trap")->addFnAttr(llvm::Attribute::NoReturn);
         decl("keel_println", void_ty(), {ptr_ty()});
@@ -784,7 +789,9 @@ private:
         llvm::SmallVector<llvm::Type*> params;
         for (auto* arg : args) params.push_back(arg->getType());
         const auto callee = llvm_mod_->getOrInsertFunction(name, llvm::FunctionType::get(result, params, false));
-        return builder_.CreateCall(callee, args);
+        auto* call = builder_.CreateCall(callee, args);
+        call->setDoesNotThrow();
+        return call;
     }
 
     llvm::StructType* cleanup_layout() {
@@ -913,6 +920,194 @@ private:
                                        [key](const Evidence& frame) { return frame.key == key; });
         assert(item != evidence_.rend() && "unbound evidence pop");
         pop_evidence(*item);
+    }
+
+    llvm::StructType* trap_info_layout() {
+        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+        return llvm::StructType::get(ctx_, {i32_ty(), ptr_ty(), llvm::ArrayType::get(word, 8), i32_ty(), i8_ty()});
+    }
+
+    llvm::Value* trap_kind(llvm::Value* kind, sema::SemTypeId type) {
+        if (tp_.is_int(type)) return builder_.CreateZExtOrTrunc(kind, llvm_type(type));
+        constexpr std::string_view names[] = {"RuntimeTrap", "QuotaExceeded", "BoundsOutOfRange",
+            "ArithmeticOverflow", "DivByZero", "PoisonedLock", "ReentrantIter", "IslandViolation", "ExplicitPanic"};
+        const auto& enumeration = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+        auto* layout = llvm::cast<llvm::StructType>(llvm_type(type));
+        auto* tag_type = llvm::cast<llvm::IntegerType>(layout->getElementType(0));
+        llvm::Value* tag = llvm::ConstantInt::get(tag_type, 0);
+        for (size_t i = 0; i < enumeration.variants.size(); ++i) {
+            const auto& name = enumeration.variants[i].name;
+            const auto runtime = std::ranges::find(names, name);
+            if (runtime != std::end(names)) {
+                tag = builder_.CreateSelect(builder_.CreateICmpEQ(kind, builder_.getInt32(runtime - std::begin(names))),
+                                            llvm::ConstantInt::get(tag_type, i), tag);
+            }
+        }
+        return builder_.CreateInsertValue(llvm::Constant::getNullValue(layout), tag, 0);
+    }
+
+    llvm::Value* materialize_trap_info(llvm::Value* raw, sema::SemTypeId type, bool copy_message) {
+        auto* abi = trap_info_layout();
+        auto* layout = llvm_type(type);
+        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(type).kind).fields;
+        const auto load = [&](unsigned index) {
+            return builder_.CreateLoad(abi->getElementType(index), builder_.CreateStructGEP(abi, raw, index));
+        };
+        llvm::Value* result = llvm::Constant::getNullValue(layout);
+        for (unsigned i = 0; i < fields.size(); ++i) {
+            const auto& field = fields[i];
+            llvm::Value* value = nullptr;
+            if (field.name == "kind") value = trap_kind(load(0), field.type);
+            else if (field.name == "message") {
+                value = load(1);
+                if (copy_message) {
+                    // The runtime reuses its message buffer on the next trap.
+                    value = builder_.CreateCall(fn_map_.at("keel_str_concat"), {value, builder_.CreateGlobalString("")});
+                }
+            } else if (field.name == "pcs") value = load(2);
+            else if (field.name == "pc_count") value = builder_.CreateZExtOrTrunc(load(3), llvm_type(field.type));
+            else if (field.name == "holding_shared_lock") value = builder_.CreateTrunc(load(4), i1_ty());
+            if (value) {
+                if (const auto path = field_paths_.find(layout); path != field_paths_.end())
+                    result = builder_.CreateInsertValue(result, value, path->second[i]);
+                else
+                    result = builder_.CreateInsertValue(result, value, i);
+            }
+        }
+        return result;
+    }
+
+    llvm::Function* trap_decider(const ir::IrWithExpr::PushItem& policy) {
+        auto* method = fn_map_.at(policy.decision);
+        if (const auto found = trap_deciders_.find(method); found != trap_deciders_.end()) return found->second;
+        auto* signature = llvm::FunctionType::get(i32_ty(), {ptr_ty(), ptr_ty(), i1_ty()}, false);
+        auto* thunk = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+                                             method->getName() + ".decide", llvm_mod_.get());
+        trap_deciders_.emplace(method, thunk);
+        thunk->addFnAttr(llvm::Attribute::NoUnwind);
+        thunk->addParamAttr(2, llvm::Attribute::ZExt);
+
+        llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", thunk));
+        builder_.SetCurrentDebugLocation({});
+        auto* receiver = builder_.CreateLoad(llvm_type(policy.value->type), thunk->getArg(0));
+        auto* raw = thunk->getArg(1);
+        llvm::CallInst* action;
+        if (policy.trap_info == sema::kInvalidType) {
+            auto* info = trap_info_layout();
+            auto* message = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(info, raw, 1));
+            action = builder_.CreateCall(method, {receiver, message});
+        } else {
+            auto* info = materialize_trap_info(raw, policy.trap_info, false);
+            action = builder_.CreateCall(method, {receiver, info, thunk->getArg(2)});
+        }
+        auto* tag = builder_.CreateExtractValue(action, 0);
+        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(policy.decision_type).kind).variants;
+        llvm::Value* decision = builder_.getInt32(KEEL_TRAP_DECISION_POISON_AND_ABORT);
+        for (size_t i = 0; i < variants.size(); ++i) {
+            const auto& name = variants[i].name;
+            if (name == "IsolateTask" || name == "AbortProcess") {
+                decision = builder_.CreateSelect(
+                    builder_.CreateICmpEQ(tag, llvm::ConstantInt::get(tag->getType(), i)),
+                    builder_.getInt32(name == "IsolateTask" ? KEEL_TRAP_DECISION_ISOLATE_TASK :
+                                                           KEEL_TRAP_DECISION_ABORT_PROCESS), decision);
+            }
+        }
+        builder_.CreateRet(decision);
+        return thunk;
+    }
+
+    llvm::Value* error_evidence(const ir::IrWithExpr::PushItem& policy, llvm::Value* value) {
+        auto* state = create_entry_alloca(value->getType(), "err.state");
+        builder_.CreateStore(value, state);
+        auto* layout = llvm::StructType::get(ctx_, {ptr_ty(), ptr_ty()});
+        auto* manager = create_entry_alloca(layout, "err.manager");
+        builder_.CreateStore(trap_decider(policy), builder_.CreateStructGEP(layout, manager, 0));
+        builder_.CreateStore(state, builder_.CreateStructGEP(layout, manager, 1));
+        return manager;
+    }
+
+    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, sema::SemTypeId type) {
+        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+        auto* body = fn_map_.at(isolate.target);
+        std::vector<llvm::Type*> elements;
+        auto* value_type = llvm_type(result.ok);
+        const bool has_value = !value_type->isVoidTy();
+        if (has_value) elements.push_back(value_type);
+        for (const auto& capture : isolate.captures) elements.push_back(llvm_type(capture->type));
+        auto* environment_type = llvm::StructType::get(ctx_, elements);
+        auto* environment = create_entry_alloca(environment_type, "isolate.frame");
+        for (unsigned i = 0; i < isolate.captures.size(); ++i) {
+            auto* value = emit_expr(*isolate.captures[i]);
+            builder_.CreateStore(value, builder_.CreateStructGEP(environment_type, environment, i + has_value));
+        }
+
+        auto* signature = llvm::FunctionType::get(i64_ty(), {ptr_ty()}, false);
+        auto* thunk = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+                                             body->getName() + ".entry", llvm_mod_.get());
+        thunk->addFnAttr(llvm::Attribute::NoUnwind);
+        llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", thunk));
+        auto* data = thunk->getArg(0);
+        std::vector<llvm::Value*> args;
+        for (unsigned i = has_value; i < elements.size(); ++i)
+            args.push_back(entry.CreateLoad(elements[i], entry.CreateStructGEP(environment_type, data, i)));
+        auto* value = entry.CreateCall(body, args);
+        if (has_value) entry.CreateStore(value, entry.CreateStructGEP(environment_type, data, 0));
+        entry.CreateRet(entry.getInt64(0));
+
+        auto* raw = create_entry_alloca(trap_info_layout(), "isolate.trap");
+        auto* null = llvm::ConstantPointerNull::get(ptr_ty());
+        auto* call = island_runtime("keel_rt_isolate_call", i1_ty(), {thunk, environment, null, null, null, raw});
+        call->addRetAttr(llvm::Attribute::ZExt);
+        auto* ok = llvm::BasicBlock::Create(ctx_, "isolate.ok", cur_llvm_fn_);
+        auto* fail = llvm::BasicBlock::Create(ctx_, "isolate.trapped", cur_llvm_fn_);
+        auto* join = llvm::BasicBlock::Create(ctx_, "isolate.end", cur_llvm_fn_);
+        builder_.CreateCondBr(call, ok, fail);
+
+        builder_.SetInsertPoint(ok);
+        auto* layout = llvm_type(type);
+        auto* empty = llvm::Constant::getNullValue(layout);
+        llvm::Value* success = builder_.CreateInsertValue(empty, builder_.getTrue(), 0);
+        if (has_value) {
+            auto* output = builder_.CreateLoad(value_type, builder_.CreateStructGEP(environment_type, environment, 0));
+            success = builder_.CreateInsertValue(success, output, 1);
+        }
+        builder_.CreateBr(join);
+
+        builder_.SetInsertPoint(fail);
+        auto* info = materialize_trap_info(raw, result.err, true);
+        auto* error = builder_.CreateInsertValue(empty, info, 2);
+        builder_.CreateBr(join);
+
+        builder_.SetInsertPoint(join);
+        auto* result_value = builder_.CreatePHI(layout, 2);
+        result_value->addIncoming(success, ok);
+        result_value->addIncoming(error, fail);
+        return result_value;
+    }
+
+    llvm::Value* push_island_unpin(llvm::Value* handle, llvm::Value* fiber) {
+        auto* layout = llvm::StructType::get(ctx_, {ptr_ty(), i64_ty()});
+        auto* payload = create_entry_alloca(layout, "island.unpin");
+        builder_.CreateStore(handle, builder_.CreateStructGEP(layout, payload, 0));
+        builder_.CreateStore(fiber, builder_.CreateStructGEP(layout, payload, 1));
+        if (!island_unpin_) {
+            auto* signature = llvm::FunctionType::get(void_ty(), {ptr_ty(), i32_ty()}, false);
+            island_unpin_ = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+                                                  "keel.island.unpin", llvm_mod_.get());
+            island_unpin_->addFnAttr(llvm::Attribute::NoUnwind);
+            llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", island_unpin_));
+            auto* data = island_unpin_->getArg(0);
+            auto* unpin_handle = entry.CreateLoad(ptr_ty(), entry.CreateStructGEP(layout, data, 0));
+            auto* unpin_fiber = entry.CreateLoad(i64_ty(), entry.CreateStructGEP(layout, data, 1));
+            const auto unpin = llvm_mod_->getOrInsertFunction("keel_island_unpin_mut", void_ty(), ptr_ty(), i64_ty());
+            entry.CreateCall(unpin, {unpin_handle, unpin_fiber})->setDoesNotThrow();
+            entry.CreateRetVoid();
+        }
+        auto* node = cleanup_node();
+        island_runtime("keel_cleanup_push", void_ty(),
+                       {node, builder_.getInt32(KEEL_CLEANUP_KIND_ISLAND_UNPIN), island_unpin_, payload});
+        return node;
     }
 
     static std::string runtime_symbol(const std::string& target) {
@@ -1253,18 +1448,21 @@ private:
         }
     }
 
-    void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
-        emit_trap_branch(trap_cond, builder_.CreateGlobalString(msg));
+    void emit_trap_branch(llvm::Value* trap_cond, const char* msg,
+                          keel_trap_kind_t kind = KEEL_TRAP_KIND_RUNTIME) {
+        emit_trap_branch(trap_cond, builder_.CreateGlobalString(msg), kind);
     }
 
-    void emit_trap_branch(llvm::Value* trap_cond, llvm::Value* msg) {
+    void emit_trap_branch(llvm::Value* trap_cond, llvm::Value* msg,
+                          keel_trap_kind_t kind = KEEL_TRAP_KIND_RUNTIME) {
         auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
         auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
         builder_.CreateCondBr(trap_cond, trap_bb, ok_bb,
                               llvm::MDBuilder(ctx_).createBranchWeights(1, 1024));
 
         builder_.SetInsertPoint(trap_bb);
-        builder_.CreateCall(fn_map_["keel_trap"], {msg});
+        if (kind == KEEL_TRAP_KIND_RUNTIME) builder_.CreateCall(fn_map_.at("keel_trap"), {msg});
+        else builder_.CreateCall(fn_map_.at("keel_trap_with_kind"), {builder_.getInt32(kind), msg});
         builder_.CreateUnreachable();
 
         builder_.SetInsertPoint(ok_bb);
@@ -1523,7 +1721,7 @@ private:
     llvm::Value* emit_overflow_op(llvm::Intrinsic::ID id, llvm::Value* l, llvm::Value* r,
                                   const char* message = "integer overflow") {
         auto* pair = builder_.CreateIntrinsic(id, {l->getType()}, {l, r});
-        emit_trap_branch(builder_.CreateExtractValue(pair, 1), message);
+        emit_trap_branch(builder_.CreateExtractValue(pair, 1), message, KEEL_TRAP_KIND_ARITHMETIC_OVERFLOW);
         return builder_.CreateExtractValue(pair, 0);
     }
 
@@ -1702,17 +1900,17 @@ private:
             case TokenKind::Slash:
             case TokenKind::SlashEq: {
                 if (is_fp) return builder_.CreateFDiv(l, r);
-                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "division by zero");
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "division by zero", KEEL_TRAP_KIND_DIV_BY_ZERO);
                 if (!signed_int) return builder_.CreateUDiv(l, r);
                 llvm::Value* is_min = builder_.CreateICmpEQ(
                     l, llvm::ConstantInt::get(ctx_, llvm::APInt::getSignedMinValue(operand_ty->getIntegerBitWidth())));
                 llvm::Value* is_neg1 = builder_.CreateICmpEQ(r, llvm::ConstantInt::getAllOnesValue(operand_ty));
-                emit_trap_branch(builder_.CreateAnd(is_min, is_neg1), "signed division overflow (MIN / -1)");
+                emit_trap_branch(builder_.CreateAnd(is_min, is_neg1), "signed division overflow (MIN / -1)", KEEL_TRAP_KIND_ARITHMETIC_OVERFLOW);
                 return builder_.CreateSDiv(l, r);
             }
             case TokenKind::Percent:
             case TokenKind::PercentEq: {
-                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "modulo by zero");
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "modulo by zero", KEEL_TRAP_KIND_DIV_BY_ZERO);
                 if (!signed_int) return builder_.CreateURem(l, r);
                 // Both 1 and -1 give remainder zero, and 1 also works with signed MIN.
                 auto* is_neg1 = builder_.CreateICmpEQ(r, llvm::ConstantInt::getAllOnesValue(operand_ty));
@@ -2053,7 +2251,8 @@ private:
 
     llvm::Value* checked_array_element(llvm::Type* array_type, llvm::Value* base, llvm::Value* index,
                                        uint64_t length, const char* message) {
-        emit_trap_branch(builder_.CreateICmpUGE(index, builder_.getInt64(length)), message);
+        emit_trap_branch(builder_.CreateICmpUGE(index, builder_.getInt64(length)), message,
+                         KEEL_TRAP_KIND_BOUNDS_OUT_OF_RANGE);
         return builder_.CreateInBoundsGEP(array_type, base,
             {builder_.getInt64(0), index}, "array.element");
     }
@@ -2601,11 +2800,12 @@ private:
         const auto& island = expression.island;
         auto* handle = emit_expr(*expression.island_handle);
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-        llvm::Value* fiber = nullptr;
+        llvm::Value* unpin = nullptr;
         if (island.pin) {
             // The slot belongs to the logical execution record across migration.
-            fiber = builder_.CreatePtrToInt(island_runtime("keel_current_frame_slot", ptr_ty(), {}), i64_ty());
+            auto* fiber = builder_.CreatePtrToInt(island_runtime("keel_current_frame_slot", ptr_ty(), {}), i64_ty());
             island_runtime("keel_island_pin_mut", void_ty(), {handle, fiber});
+            unpin = push_island_unpin(handle, fiber);
         }
         if (expression.save_evacuation_destination)
             evacuation_destinations_.push_back(island_runtime("keel_mem_current", ptr_ty(), {}));
@@ -2642,7 +2842,10 @@ private:
 
         builder_.SetInsertPoint(exit);
         if (manager) pop_evidence(*manager);
-        if (island.pin) island_runtime("keel_island_unpin_mut", void_ty(), {handle, fiber});
+        if (unpin) {
+            auto* previous = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(cleanup_layout(), unpin, 0));
+            island_runtime("keel_cleanup_unwind_to", void_ty(), {previous, builder_.getInt32(KEEL_CLEANUP_NORMAL)});
+        }
         return result ? builder_.CreateLoad(llvm_type(type), result) : nullptr;
     }
 
@@ -2763,6 +2966,8 @@ private:
                     return fn_map_.at(runtime_symbol(e.target));
                 } else if constexpr (std::is_same_v<T, ir::IrSpawnClosure>) {
                     return emit_spawn(e);
+                } else if constexpr (std::is_same_v<T, ir::IrIsolate>) {
+                    return emit_isolate(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrHeapBox>) {
                     return emit_heap_box(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrChannelSlot>) {
@@ -2798,7 +3003,7 @@ private:
                         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                         auto* msg = emit_expr(*e.args[1]);
                         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-                        emit_trap_branch(builder_.CreateNot(cond), msg);
+                        emit_trap_branch(builder_.CreateNot(cond), msg, KEEL_TRAP_KIND_EXPLICIT_PANIC);
                         return nullptr;
                     }
                     if (e.callee == "$kir.array.sub" || e.callee == "$kir.string.sub") return emit_range(e, expr.type);
@@ -3322,15 +3527,18 @@ private:
                         }
                         if (i == e.pushes.size()) break;
                         const auto& item = e.pushes[i];
-                        auto* value = item.task ? manager_handle(*item.value) : emit_expr(*item.value);
+                        using Slot = ir::IrWithExpr::PushItem::Slot;
+                        auto* value = item.slot == Slot::Task ? manager_handle(*item.value) : emit_expr(*item.value);
                         if (builder_.GetInsertBlock()->hasTerminator()) {
                             lexical_context_.resize(saved_lexical);
                             evacuation_destinations_.resize(saved_destinations);
                             evidence_.resize(saved_evidence);
                             return nullptr;
                         }
-                        if (item.task) {
+                        if (item.slot == Slot::Task) {
                             evidence_.push_back(push_evidence(item.context_type_id, "task", value));
+                        } else if (item.slot == Slot::Error) {
+                            evidence_.push_back(push_evidence(item.context_type_id, "err", error_evidence(item, value)));
                         } else {
                             auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
                             if (value) builder_.CreateStore(value, slot);
@@ -6886,6 +7094,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.callee = clone_ir_expr_optional(value.callee);
                 copy.args = clone_exprs(value.args);
                 result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrIsolate>) {
+                result->kind = ir::IrIsolate{value.target, clone_exprs(value.captures)};
             } else if constexpr (std::is_same_v<T, ir::IrSpawnClosure>) {
                 ir::IrSpawnClosure copy{value.scoped, nullptr, value.target, {}, nullptr};
                 copy.handle = clone_ir_expr_optional(value.handle);
@@ -7000,7 +7210,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.mem_push = clone_ir_expr_optional(value.mem_push);
                 copy.pushes.reserve(value.pushes.size());
                 for (const auto& item : value.pushes)
-                    copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value), item.task});
+                    copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value),
+                                           item.slot, item.decision, item.decision_type, item.trap_info});
                 copy.body_stmts = clone_stmts(value.body_stmts);
                 copy.body_tail = clone_ir_expr_optional(value.body_tail);
                 copy.island = value.island;

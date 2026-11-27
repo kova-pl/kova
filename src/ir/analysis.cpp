@@ -109,6 +109,8 @@ struct TirVisitor {
                 exprs(e.args);
             } else if constexpr (std::is_same_v<T, IrSpawnClosure>) {
                 expr(e.handle); exprs(e.captures); expr(e.environment);
+            } else if constexpr (std::is_same_v<T, IrIsolate>) {
+                exprs(e.captures);
             } else if constexpr (std::is_same_v<T, IrHeapBox> || std::is_same_v<T, IrChannelSlot>) {
                 expr(e.operand);
             } else if constexpr (std::is_same_v<T, IrField> || std::is_same_v<T, IrSliceLen>) {
@@ -809,7 +811,10 @@ struct ContextFacts : TirVisitor {
     void expression(const IrExpr& node) override {
         if (const auto* with = std::get_if<IrWithExpr>(&node.kind)) {
             mem_override |= with->mem_push != nullptr;
-            for (const auto& push : with->pushes) pushes.push_back(&push);
+            for (const auto& push : with->pushes) {
+                if (push.slot == IrWithExpr::PushItem::Slot::Context) pushes.push_back(&push);
+                if (!push.decision.empty()) callees.insert(push.decision);
+            }
         } else if (const auto* get = std::get_if<IrContextGet>(&node.kind)) {
             if (auto slot = context_slot_id(*get, types)) reads.push_back({&node, *slot});
         } else if (const auto* call = std::get_if<IrDynCall>(&node.kind)) {
@@ -817,6 +822,8 @@ struct ContextFacts : TirVisitor {
             dyn_calls.push_back(&node);
         } else if (const auto* call = std::get_if<IrCall>(&node.kind)) {
             callees.insert(call->callee);
+        } else if (const auto* isolate = std::get_if<IrIsolate>(&node.kind)) {
+            callees.insert(isolate->target);
         } else if (const auto* address = std::get_if<IrFnAddr>(&node.kind)) {
             // The address may escape through a scheduler or be invoked indirectly.
             callees.insert(address->target);

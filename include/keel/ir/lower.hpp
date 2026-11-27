@@ -22,7 +22,7 @@ private:
     std::string current_pkg_;
     sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
     size_t return_scope_base_ = 0;
-    std::vector<IrFunction> spawn_bodies_;
+    std::vector<IrFunction> outlined_functions_;
 
     struct DeferCleanup { std::string name; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
@@ -44,6 +44,8 @@ private:
     sema::SemTypeId type_of(ExprId id) const;
     IrExprPtr lower_expr(ExprId id);
     IrExprPtr lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type);
+    IrExprPtr lower_isolate(const sema::IsolateInfo& info, sema::SemTypeId type);
+    std::vector<IrStmtPtr> lower_outlined_body(ExprId body, sema::SemTypeId type);
     IrExprPtr lower_island_call(ExprId id, const sema::IslandCall& call, sema::SemTypeId type);
     IrExprPtr island_handle(ExprId island);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
