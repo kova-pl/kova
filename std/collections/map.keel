@@ -61,7 +61,7 @@ fn map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
 // lifetimes follow ordinary Keel value copies. Entries stay dense while an
 // open-addressed slot table stores their indices for O(1) lookup.
 pub struct HashMap[K, V] {
-    header: i64,
+    header: OpaqueHandle[MapStorageTag],
 }
 
 impl[K: HashKey, V] HashMap[K, V] {
@@ -91,14 +91,14 @@ impl[K: HashKey, V] HashMap[K, V] {
         map_store_header(header, MapHeader {
             entries: entries, slots: slots, capacity: buckets, length: 0, used: 0,
         })
-        return HashMap[K, V] { header: header }
+        return HashMap[K, V] { header: OpaqueHandle[MapStorageTag].from_raw(header) }
     }
 
-    pub fn len(self) -> i64 { return map_load_header(self.header).length }
+    pub fn len(self) -> i64 { return map_load_header(self.header.raw()).length }
     pub fn is_empty(self) -> bool { return self.len() == 0 }
 
     pub fn is_arena_backed(self) -> bool {
-        return unsafe { keel_typed_buf_is_arena_backed(self.header) } == 1
+        return unsafe { keel_typed_buf_is_arena_backed(self.header.raw()) } == 1
     }
 
     fn probe(self, state: MapHeader, key: K, hash: i64) -> i64 {
@@ -143,7 +143,7 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn insert(self, key: K, value: V) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let mut state = map_load_header(self.header)
+        let mut state = map_load_header(self.header.raw())
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 {
@@ -170,13 +170,13 @@ impl[K: HashKey, V] HashMap[K, V] {
         map_write_slot(state.slots, bucket, next)
         if was_empty { state.used += 1 }
         state.length += 1
-        map_store_header(self.header, state)
+        map_store_header(self.header.raw(), state)
         return None
     }
 
     pub fn get(self, key: K) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let state = map_load_header(self.header)
+        let state = map_load_header(self.header.raw())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -190,7 +190,7 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn remove(self, key: K) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let mut state = map_load_header(self.header)
+        let mut state = map_load_header(self.header.raw())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -213,21 +213,21 @@ impl[K: HashKey, V] HashMap[K, V] {
             map_fill_slots(state.slots, state.capacity, map_empty_slot())
             state.used = 0
         }
-        map_store_header(self.header, state)
+        map_store_header(self.header.raw(), state)
         return Some(entry.value)
     }
 
     pub fn clear(self) -> void {
-        let mut state = map_load_header(self.header)
+        let mut state = map_load_header(self.header.raw())
         unsafe { keel_typed_buf_clear(state.entries) }
         map_fill_slots(state.slots, state.capacity, map_empty_slot())
         state.length = 0
         state.used = 0
-        map_store_header(self.header, state)
+        map_store_header(self.header.raw(), state)
     }
 
     pub fn keys(self) -> Vec[K] {
-        let state = map_load_header(self.header)
+        let state = map_load_header(self.header.raw())
         let output = Vec[K].with_capacity(state.length)
         let mut index = 0
         while index < state.length {
@@ -238,7 +238,7 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     pub fn values(self) -> Vec[V] {
-        let state = map_load_header(self.header)
+        let state = map_load_header(self.header.raw())
         let output = Vec[V].with_capacity(state.length)
         let mut index = 0
         while index < state.length {
@@ -259,7 +259,7 @@ impl[K: HashKey, V] HashMap[K, V] {
     pub fn index_get(self, key: K) -> V {
         let value = self.get(key) orelse {
             assert_msg(false, "HashMap key not found")
-            return map_entry_at[K, V](map_load_header(self.header).entries, 0).value
+            return map_entry_at[K, V](map_load_header(self.header.raw()).entries, 0).value
         }
         return value
     }
@@ -274,16 +274,16 @@ impl[K: HashKey, V] HashMap[K, V] {
         if index < 0 || index >= self.len() {
             assert_msg(false, "HashMap index out of bounds")
         }
-        let entry = map_entry_at[K, V](map_load_header(self.header).entries, index)
+        let entry = map_entry_at[K, V](map_load_header(self.header.raw()).entries, index)
         return MapEntryView[K, V] { key: entry.key, value: entry.value }
     }
 
     pub fn destroy(self) -> void {
-        let state = map_load_header(self.header)
+        let state = map_load_header(self.header.raw())
         unsafe {
             keel_typed_buf_destroy(state.entries)
             keel_typed_buf_destroy(state.slots)
-            keel_typed_buf_destroy(self.header)
+            keel_typed_buf_destroy(self.header.raw())
         }
     }
 }
@@ -335,7 +335,7 @@ impl[T: HashKey] HashSet[T] {
         if index < 0 || index >= self.map.len() {
             assert_msg(false, "HashSet index out of bounds")
         }
-        let state = map_load_header(self.map.header)
+        let state = map_load_header(self.map.header.raw())
         return map_entry_at[T, bool](state.entries, index).key
     }
 
