@@ -2,6 +2,7 @@
 
 import std.cli
 import std.collections.{Vec}
+import std.mem.{ArenaMgr}
 import std.text.{contains, parse_i64}
 
 struct CustomPort {
@@ -323,6 +324,31 @@ fn test_positionals_and_globals(root: Command) -> void {
     filled_items.destroy()
 }
 
+fn test_argument_registration_order() -> void {
+    let cp = Command.new("cp")
+        .arg(Arg.required("src"))
+        .arg(Arg.required("dst"))
+    let copied = parse_ok(cp, ["in.txt", "out.txt"], "positional registration order")
+    let copied_matches = match copied { Some(value) => value, None => { return } }
+    require("required positional src", copied_matches.get_arg("src") == Some("in.txt"))
+    require("required positional dst", copied_matches.get_arg("dst") == Some("out.txt"))
+
+    let grep = Command.new("grep")
+        .arg(Arg.required("pattern"))
+        .arg(Arg.variadic("files"))
+    let matched = parse_ok(grep, ["needle", "a.txt", "b.txt"], "required plus variadic")
+    let matched_matches = match matched { Some(value) => value, None => { return } }
+    require("required before variadic", matched_matches.get_arg("pattern") == Some("needle"))
+    let files = matched_matches.get_arg_all("files")
+    require("variadic keeps order", files.len() == 2 && files.get(0) == Some("a.txt") &&
+        files.get(1) == Some("b.txt"))
+    files.destroy()
+    match parse_err(grep, [], CommandErrKind.MissingRequiredArg, "required with empty variadic") {
+        Some(error) => { require("variadic does not hide required pattern", error.arg == "pattern") },
+        None => {},
+    }
+}
+
 fn test_env_defaults(root: Command) -> void {
     match root.parse(vec_args(["-q", "serve"])) {
         Ok(ParseResult.Matched(matches)) => {
@@ -550,13 +576,20 @@ fn test_term() -> void {
         Spinner.frame(2) == "-" && Spinner.frame(3) == "\\" && Spinner.frame(5) == "/")
 }
 
-fn main() -> i64 {
+fn run_demo() -> i64 {
     let root = build_root()
     test_positionals_and_globals(root)
+    test_argument_registration_order()
     test_env_defaults(root)
     test_errors(root)
     test_help_and_completion(root)
     test_term()
     println("std.cli pro demo PASS")
     return 0
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(1024 * 1024)
+    defer arena.destroy()
+    return with (mem: arena) { run_demo() }
 }
