@@ -193,6 +193,8 @@ void test_path0() {
     malformed.view.bytes.resize(8);
     check(coordinator.refresh(std::move(malformed)).status == RefreshStatus::Rejected);
     check(coordinator.active_generation() == 2 && llvm_calls == 0 && lld_calls == 0);
+    check(isolation.redbox_warning() && isolation.redbox_warning()->starts_with("Path 0 refresh rejected"));
+    check(parse_line(lines.back()).at("path").text() == "path_0");
 
     auto html = request;
     html.generation = 3;
@@ -203,6 +205,32 @@ void test_path0() {
     check(frame && frame->state().view.format == RefreshViewFormat::HtmlCss);
     check(frame->state().view.bytes == Bytes(web.begin(), web.end()));
     check(llvm_calls == 0 && lld_calls == 0);
+}
+
+void test_path_a_rejection() {
+    const auto registry = make_registry();
+    const ArtifactContract before{1, 2, registry->state_layout_fingerprint, 4, 5};
+    auto after = before;
+    ++after.code_cgu_digest;
+    const auto view = make_view(*registry, "Path A rejection");
+    std::vector<std::string> lines;
+    AgentStreamSink sink([&](std::string_view line) { lines.emplace_back(line); });
+    DevIsolationController isolation(1, sink);
+    FastRefreshCoordinator coordinator(isolation, {
+        1, before, view, registry, resident_dispatch(), std::make_shared<int>(13),
+    });
+    const auto result = coordinator.refresh({
+        2, after, view, []() -> std::shared_ptr<const DispatchTable> {
+            throw std::runtime_error("dispatch build failed");
+        }, std::nullopt,
+    });
+    check(result.status == RefreshStatus::Rejected && result.path == FastRefreshPath::PathA);
+    check(coordinator.active_generation() == 1 && isolation.active_generation() == 1);
+    check(isolation.redbox_warning() == "Path A refresh rejected for generation 2: dispatch build failed");
+    check(lines.size() == 1);
+    const auto rollback = parse_line(lines.front());
+    check(rollback.at("event").text() == "rollback" && rollback.at("path").text() == "path_a");
+    check(rollback.at("warning").text() == *isolation.redbox_warning());
 }
 
 class NativeFixture {
@@ -571,7 +599,8 @@ void test_path_b() {
 int main() {
     test_classifier();
     test_path0();
+    test_path_a_rejection();
     test_path_a();
     test_path_b();
-    std::cout << "Fast refresh: 4/4 PASS\n";
+    std::cout << "Fast refresh: 5/5 PASS\n";
 }

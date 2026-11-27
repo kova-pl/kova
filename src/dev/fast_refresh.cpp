@@ -296,7 +296,7 @@ RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
     const Core::Reservation reservation{*core_};
     const auto reject = [&](std::string diagnostic, MigrationError error = MigrationError::None) {
         try {
-            isolation_.on_migration_failed(request.generation, diagnostic);
+            isolation_.on_refresh_rejected(request.generation, path, diagnostic);
         } catch (...) {
             // A diagnostic sink failure cannot change the transaction outcome.
         }

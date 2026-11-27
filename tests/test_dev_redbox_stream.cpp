@@ -200,6 +200,7 @@ void test_failed_path_b_rollback() {
     check(lines.size() == 1, "migration failure must emit exactly one rollback event");
     const auto rollback_json = parse_line(lines[0]);
     check(rollback_json.at("event").text() == "rollback", "rollback JSONL event name");
+    check(rollback_json.at("path").text() == "path_b", "rollback JSONL refresh path");
     check(rollback_json.at("attempted_generation").number<uint64_t>() == 6,
           "rollback JSONL attempted generation");
     check(rollback_json.at("last_good_generation").number<uint64_t>() == 5,

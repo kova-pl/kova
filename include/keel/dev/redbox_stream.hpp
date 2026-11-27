@@ -139,6 +139,8 @@ public:
                           const KviewSourceMap* source_map = nullptr);
     void on_generation_published(uint64_t generation, FastRefreshPath path,
                                  uint32_t latency_ms);
+    void on_refresh_rejected(uint64_t attempted_generation, FastRefreshPath path,
+                             std::string_view reason);
     void on_migration_failed(uint64_t attempted_generation, std::string_view reason);
 
     [[nodiscard]] uint64_t active_generation() const noexcept { return active_generation_; }

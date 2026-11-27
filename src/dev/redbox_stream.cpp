@@ -511,23 +511,36 @@ void DevIsolationController::on_generation_published(uint64_t generation,
     }
 }
 
-void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
-                                                 std::string_view reason) {
+void DevIsolationController::on_refresh_rejected(uint64_t attempted_generation,
+                                                  FastRefreshPath path, std::string_view reason) {
     active_generation_ = last_good_generation_;
-    redbox_warning_ = "Path B migration failed for generation " +
+    std::string_view warning = "Path 0 refresh rejected";
+    switch (path) {
+        case FastRefreshPath::Path0: break;
+        case FastRefreshPath::PathA: warning = "Path A refresh rejected"; break;
+        case FastRefreshPath::PathB: warning = "Path B migration failed"; break;
+    }
+    redbox_warning_ = std::string(warning) + " for generation " +
                       std::to_string(attempted_generation) + ": " + std::string(reason);
 
     if (sink_) {
+        const auto path_name = path == FastRefreshPath::Path0 ? "path_0" : to_string(path);
         (void)sink_->emit("rollback", JsonValue::object({
             {"attempted_generation", JsonValue::integer(attempted_generation)},
             {"generation", JsonValue::integer(active_generation_)},
             {"last_good_generation", JsonValue::integer(last_good_generation_)},
             {"rollback_generation", JsonValue::integer(last_good_generation_)},
+            {"path", JsonValue::string(std::string(path_name))},
             {"reason", JsonValue::string(std::string(reason))},
             {"warning", JsonValue::string(*redbox_warning_)},
             {"severity", JsonValue::string("warning")},
         }));
     }
+}
+
+void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
+                                                 std::string_view reason) {
+    on_refresh_rejected(attempted_generation, FastRefreshPath::PathB, reason);
 }
 
 } // namespace keel::dev
