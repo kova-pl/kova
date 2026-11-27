@@ -3287,6 +3287,19 @@ fn bad(cfg: ref frozen Root, first: bool) -> Inner {
     expect_compile_error("E0902", viewpoints + R"(
 fn bad(cfg: ref frozen Root) { let boxed = new { cfg.inner } }
 )");
+    expect_compile_error("E0902", viewpoints + R"(
+trait Read { fn value(self) -> i64 }
+impl Read for Inner { fn value(self) -> i64 { 0 } }
+fn bad(cfg: ref frozen Root, fresh: Inner, choose: bool) -> dyn Read {
+    if choose { cfg.inner } else { fresh }
+}
+)");
+    expect_compile_error("E0902", viewpoints + R"(
+struct WithResult { result: Result[void, Inner] }
+fn bad(cfg: ref frozen WithResult) {
+    cfg.result catch |error| { consume(error) }
+}
+)");
     expect_hardening_error("frozen_view", "E0902");
     expect_hardening_error("outer_view", "E0903");
     expect_hardening_error("index_store", "E0908");

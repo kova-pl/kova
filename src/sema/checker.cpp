@@ -3491,7 +3491,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 const auto rt = std::get<ResultTypeSem>(res_.types.get(lt).kind);
                 res_.symbols.push_scope();
                 if (!e.err_binding.empty() && e.err_binding != "_") {
-                    define_local({e.err_binding, rt.err, false, node.span});
+                    VarSymbol error{e.err_binding, rt.err, false, node.span, 0, local_ref_scopes_[e.lhs.index]};
+                    if (const auto access = reference_access(e.lhs); access && *access != RefCap::Mut) {
+                        error.type = adapt_field_type(rt.err, *access);
+                        error.borrowed_view = access;
+                    }
+                    define_local(std::move(error));
                 }
                 (void)check_expr(e.handler, rt.ok);
                 inherit_ref_scope(id, e.lhs);
@@ -3533,6 +3538,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 SemTypeId tt = check_expr(e.then_branch, expected);
                 if (res_.types.is_dyn_trait(expected) && tt != res_.types.void_type() && e.else_branch.valid()) {
                     const auto other = check_expr(e.else_branch, expected);
+                    check_viewpoint_value(e.then_branch, tt, ast_.exprs.get(e.then_branch.index).span);
+                    check_viewpoint_value(e.else_branch, other, ast_.exprs.get(e.else_branch.index).span);
                     if (!value_compatible(expected, tt, node.span) || !value_compatible(expected, other, node.span)) {
                         diag_.error("E0202", node.span, "incompatible dynamic branch result types");
                     }
@@ -3658,6 +3665,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     const auto payload_type = element.value_or(i64);
                     if (arm.kind == SelectArmKind::Send) {
                         const auto payload = check_expr(arm.payload, payload_type);
+                        check_viewpoint_value(arm.payload, payload, arm.span);
                         if (!value_compatible(payload_type, payload, arm.span)) {
                             diag_.error("E0852", arm.span,
                                 "select send payload must have type " + res_.types.to_string(payload_type));
@@ -3679,6 +3687,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     const auto value = check_expr(arm.body, result == kInvalidType ? expected : result);
                     if (result == kInvalidType) {
+                        if (res_.types.is_dyn_trait(expected)) check_viewpoint_value(arm.body, value, arm.span);
                         result = res_.types.is_dyn_trait(expected) && value_compatible(expected, value, arm.span)
                             ? expected : value;
                     }
@@ -3747,6 +3756,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     inherit_ref_scope(id, arm.body);
                     if (value != res_.types.void_type()) {
                         if (!inferred) {
+                            if (res_.types.is_dyn_trait(expected)) check_viewpoint_value(arm.body, value, arm.span);
                             result = res_.types.is_dyn_trait(expected) && value_compatible(expected, value, arm.span)
                                 ? expected : value;
                             if (res_.types.contains_ref(expected) && res_.types.compatible(expected, value))
