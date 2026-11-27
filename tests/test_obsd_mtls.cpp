@@ -344,6 +344,17 @@ struct TestSocket {
     ~TestSocket() { if (fd >= 0) ::close(fd); }
 };
 
+sockaddr_un socket_address(const fs::path& path) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    CHECK(path.native().size() < sizeof(address.sun_path));
+    std::memcpy(address.sun_path, path.c_str(), path.native().size() + 1);
+#ifdef __APPLE__
+    address.sun_len = sizeof(address);
+#endif
+    return address;
+}
+
 void verify_pinned_socket_directory(ObsdConfig config, const Certs& certs) {
     const auto parent = certs.dir / "ancestor";
     config.uds_dir = parent / "uds";
@@ -361,16 +372,10 @@ void verify_pinned_socket_directory(ObsdConfig config, const Certs& certs) {
     const Target original(config.uds_dir / "alpha.sock", 0x33, true);
     const auto replacement = parent / "replacement";
     CHECK(fs::create_directory(replacement));
-    const auto replacement_path = (replacement / "alpha.sock").string();
+    const auto replacement_path = replacement / "alpha.sock";
     const TestSocket impostor{::socket(AF_UNIX, SOCK_STREAM, 0)};
     CHECK(impostor.fd >= 0);
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    CHECK(replacement_path.size() < sizeof(address.sun_path));
-    std::memcpy(address.sun_path, replacement_path.c_str(), replacement_path.size() + 1);
-#ifdef __APPLE__
-    address.sun_len = sizeof(address);
-#endif
+    const auto address = socket_address(replacement_path);
     CHECK(::bind(impostor.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
     CHECK(::chmod(replacement_path.c_str(), 0600) == 0);
     CHECK(::listen(impostor.fd, 1) == 0);
@@ -455,6 +460,45 @@ void verify_audit_append_recovery(ObsdConfig config, const Certs& certs, const T
     CHECK(lease.status == Status::ok);
     CHECK(client.close_lease(lease.lease_id).status == Status::ok);
     CHECK(count_json_records(read_file(config.audit_log)) == 5);
+}
+
+void verify_utf8_instance_names(ObsdConfig config, const Certs& certs) {
+    config.uds_dir = certs.dir / "utf8";
+    config.audit_log = certs.dir / "utf8.jsonl";
+    CHECK(fs::create_directory(config.uds_dir));
+    const std::string valid_name = "\xc3\x83.sock";
+    const std::string invalid_name = "\xc3.sock";
+    const Target valid(config.uds_dir / valid_name, 0x44, true);
+
+    const auto invalid_path = config.uds_dir / invalid_name;
+    const auto address = socket_address(invalid_path);
+    const TestSocket invalid{::socket(AF_UNIX, SOCK_STREAM, 0)};
+    CHECK(invalid.fd >= 0);
+    if (::bind(invalid.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+        CHECK(::chmod(invalid_path.c_str(), 0600) == 0);
+        CHECK(::listen(invalid.fd, 1) == 0);
+    } else {
+        // Filesystems such as APFS reject malformed UTF-8 at bind time.
+        CHECK(errno == EILSEQ);
+    }
+
+    const Daemon daemon(config);
+    MtlsClientTransport valid_tls(daemon.endpoint, certs.credentials("trusted"), valid_name);
+    const auto catalog = cluster_overview(valid_tls, 8192);
+    CHECK(catalog.status == Status::ok);
+    const auto json = JsonReader(catalog.json).read();
+    const auto& instances = json.at("data").at("instances").items();
+    CHECK(instances.size() == 1 && instances.front().at("instance_id").text() == valid_name);
+    CHECK(instances.front().at("status").text() == "ok");
+    Client client(valid_tls, valid.credentials, certs.dir / "utf8-client.jsonl");
+    CHECK(client.overview(3000).status == Status::ok);
+
+    for (const std::string_view invalid_id : {invalid_name.c_str(), "\xc0\xaf.sock",
+                                             "\xed\xa0\x80.sock", "\xf4\x90\x80\x80.sock"}) {
+        MtlsClientTransport invalid_tls(daemon.endpoint, certs.credentials("trusted"), std::string(invalid_id));
+        Client bad(invalid_tls, valid.credentials, certs.dir / "utf8-client.jsonl");
+        CHECK(bad.overview(3000).status == Status::bad_request);
+    }
 }
 
 void run_suite() {
@@ -546,6 +590,7 @@ void run_suite() {
     verify_expired_translated_replay(config, certs, alpha);
     verify_pinned_socket_directory(config, certs);
     verify_audit_append_recovery(config, certs, alpha);
+    verify_utf8_instance_names(config, certs);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));

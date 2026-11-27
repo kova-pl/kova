@@ -74,10 +74,9 @@ std::string hex(Bytes bytes) {
     return result;
 }
 
-// A POSIX socket filename may contain arbitrary bytes. Preserve valid UTF-8
-// and escape each invalid byte so it cannot corrupt the audit or catalog JSON.
 std::size_t utf8_length(std::string_view input) {
     const auto first = static_cast<unsigned char>(input.front());
+    if (first < 0x80) return 1;
     const auto length = first < 0xc2 ? 0u : first < 0xe0 ? 2u :
                         first < 0xf0 ? 3u : first <= 0xf4 ? 4u : 0u;
     if (!length || input.size() < length) return 0;
@@ -90,6 +89,16 @@ std::size_t utf8_length(std::string_view input) {
     return length;
 }
 
+bool valid_utf8(std::string_view value) {
+    while (!value.empty()) {
+        const auto length = utf8_length(value);
+        if (!length) return false;
+        value.remove_prefix(length);
+    }
+    return true;
+}
+
+// Preserve valid UTF-8 and escape invalid bytes in audit fields.
 std::string quote(std::string_view value) {
     std::string result = "\"";
     while (!value.empty()) {
@@ -276,7 +285,7 @@ struct PinnedDirectory {
 
 bool valid_instance(std::string_view name) {
     return !name.empty() && name.size() <= 255 && name != "." && name != ".." &&
-           name.find_first_of("/\\") == name.npos && name.find('\0') == name.npos;
+           name.find_first_of("/\\") == name.npos && name.find('\0') == name.npos && valid_utf8(name);
 }
 
 std::optional<Frame> unix_exchange(const PinnedDirectory& directory, const std::string& name,
