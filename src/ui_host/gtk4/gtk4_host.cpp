@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -407,7 +408,16 @@ struct Gtk4NativeHost::Impl {
         std::vector<NodeId> removed;
         collect_subtree(id, removed);
 #if defined(KEEL_HAVE_GTK4)
-        for (const NodeId node : removed) native_destroy_node(node);
+        if (native_initialized) {
+            structural_dirty.insert(id);
+            for (const NodeId node : removed) {
+                native_destroy_node(node);
+                text_dirty.erase(node);
+                bounds_dirty.erase(node);
+                paint_dirty.erase(node);
+                composite_dirty.erase(node);
+            }
+        }
 #endif
         for (const NodeId node : removed) layers.erase(node);
         for (const NodeId node : removed) nodes.erase(node);
@@ -474,6 +484,9 @@ struct Gtk4NativeHost::Impl {
         assign_layers(op.node_id, inherited);
         update_text_shape(position->second);
         invalidate_layer(inherited);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) native_mark_created(op.node_id);
+#endif
         ++stats.creates;
     }
 
@@ -498,6 +511,9 @@ struct Gtk4NativeHost::Impl {
         siblings.erase(current);
         insert_child(parent, op.node_id, move.before);
         invalidate_layer(parent.node.repaint_layer);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) structural_dirty.insert(op.node_id);
+#endif
         ++stats.moves;
     }
 
@@ -533,6 +549,9 @@ struct Gtk4NativeHost::Impl {
         ++state.node.paint_revision;
         update_text_shape(state);
         invalidate_effective_layer(op.node_id);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) bounds_dirty.insert(op.node_id);
+#endif
         ++stats.bounds;
     }
 
@@ -548,6 +567,9 @@ struct Gtk4NativeHost::Impl {
         ++state.node.paint_revision;
         update_text_shape(state);
         invalidate_effective_layer(op.node_id);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) text_dirty.insert(op.node_id);
+#endif
         ++stats.texts;
     }
 
@@ -558,6 +580,9 @@ struct Gtk4NativeHost::Impl {
         state.node.paint = paint;
         ++state.node.paint_revision;
         invalidate_effective_layer(op.node_id);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) paint_dirty.insert(op.node_id);
+#endif
         ++stats.paints;
     }
 
@@ -576,6 +601,9 @@ struct Gtk4NativeHost::Impl {
         auto& state = require(op.node_id);
         set_composite(state, composite);
         if (state.node.repaint_layer != ui::kNoNode) ++stats.gsk_reuses;
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) composite_dirty.insert(op.node_id);
+#endif
         ++stats.composites;
     }
 
@@ -622,7 +650,7 @@ struct Gtk4NativeHost::Impl {
             }
         }
 #if defined(KEEL_HAVE_GTK4)
-        native_sync_all();
+        native_sync_batch();
 #endif
     }
 
@@ -659,6 +687,11 @@ struct Gtk4NativeHost::Impl {
     GtkWidget* native_box_widget = nullptr;
     GtkWidget* native_root_widget = nullptr;
     std::unordered_map<NodeId, NativeNode> native_nodes;
+    std::unordered_set<NodeId> text_dirty;
+    std::unordered_set<NodeId> structural_dirty;
+    std::unordered_set<NodeId> bounds_dirty;
+    std::unordered_set<NodeId> paint_dirty;
+    std::unordered_set<NodeId> composite_dirty;
     guint native_tick_id = 0;
     int64_t last_tick_microseconds = 0;
     bool native_initialized = false;
@@ -710,17 +743,12 @@ struct Gtk4NativeHost::Impl {
         return G_SOURCE_CONTINUE;
     }
 
-    GtkWidget* native_surface_for(NodeId id) {
-        const auto found = native_nodes.find(id);
-        return found == native_nodes.end() ? nullptr : found->second.surface;
-    }
-
-    GtkWidget* nearest_native_surface(NodeId parent) {
-        while (parent != ui::kNoNode) {
-            if (auto* surface = native_surface_for(parent)) return surface;
-            parent = require(parent).node.parent;
-        }
-        return native_root_widget;
+    void native_mark_created(NodeId id) {
+        structural_dirty.insert(id);
+        text_dirty.insert(id);
+        bounds_dirty.insert(id);
+        paint_dirty.insert(id);
+        composite_dirty.insert(id);
     }
 
     void native_create_node(NodeId id) {
@@ -767,7 +795,10 @@ struct Gtk4NativeHost::Impl {
         g_object_ref_sink(native.widget);
         g_object_set(G_OBJECT(native.widget), "accessible-role",
                      static_cast<int>(native_role(node.role)), nullptr);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
+            GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
         native_nodes.emplace(id, std::move(native));
+        native_apply_css(id);
     }
 
     void native_destroy_node(NodeId id) {
@@ -775,8 +806,8 @@ struct Gtk4NativeHost::Impl {
         if (found == native_nodes.end()) return;
         if (found->second.render_node) gsk_render_node_unref(found->second.render_node);
         if (found->second.widget) {
-            if (gtk_widget_get_parent(found->second.widget)) {
-                gtk_widget_unparent(found->second.widget);
+            if (auto* parent = gtk_widget_get_parent(found->second.widget)) {
+                gtk_fixed_remove(GTK_FIXED(parent), found->second.widget);
             }
             g_object_unref(found->second.widget);
         }
@@ -833,8 +864,8 @@ struct Gtk4NativeHost::Impl {
     GskRenderNode* native_build_render_node(NodeId boundary) const {
         const auto& node = require(boundary).node;
         GtkSnapshot* snapshot = gtk_snapshot_new();
-        const graphene_rect_t bounds = GRAPHENE_RECT_INIT(
-            0.0f, 0.0f, std::max(1.0f, node.bounds.w), std::max(1.0f, node.bounds.h));
+        const graphene_rect_t bounds{
+            {0.0f, 0.0f}, {std::max(1.0f, node.bounds.w), std::max(1.0f, node.bounds.h)}};
         auto color = gdk_color(node.paint.bg);
         if (color.alpha == 0) color.alpha = 0.001f;
         gtk_snapshot_append_color(snapshot, &color, &bounds);
@@ -848,16 +879,28 @@ struct Gtk4NativeHost::Impl {
         GtkWidget* widget = found->second.widget;
         if (!widget) return;
 
-        if (state.node.primitive == PrimitiveKind::Text) {
-            gtk_label_set_text(GTK_LABEL(widget), state.node.text.c_str());
-        } else if (state.node.primitive == PrimitiveKind::Input) {
-            gtk_editable_set_text(GTK_EDITABLE(widget), state.node.text.c_str());
+        if (text_dirty.contains(id)) {
+            if (state.node.primitive == PrimitiveKind::Text) {
+                gtk_label_set_text(GTK_LABEL(widget), state.node.text.c_str());
+            } else if (state.node.primitive == PrimitiveKind::Input) {
+                gtk_editable_set_text(GTK_EDITABLE(widget), state.node.text.c_str());
+            }
         }
-        const char* accessible_name = state.node.name.empty() ? nullptr : state.node.name.c_str();
-        gtk_accessible_update_property(
-            GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, accessible_name, -1);
-        native_apply_css(id);
+        if (bounds_dirty.contains(id)) {
+            const auto& bounds = state.node.bounds;
+            auto* parent = gtk_widget_get_parent(widget);
+            gtk_fixed_move(GTK_FIXED(parent), widget, bounds.x, bounds.y);
+            gtk_widget_set_size_request(widget, pixel_extent(bounds.w), pixel_extent(bounds.h));
+        }
+        if (paint_dirty.contains(id)) gtk_widget_queue_draw(widget);
 
+        if (text_dirty.contains(id) || bounds_dirty.contains(id)) {
+            if (state.node.primitive == PrimitiveKind::Text ||
+                state.node.primitive == PrimitiveKind::Input) {
+                state.native_text_measurement = native_measure(widget, state.node);
+            }
+        }
+        if (!composite_dirty.contains(id)) return;
         const auto presented = composite_from_fields({
             state.springs[0].value, state.springs[1].value, state.springs[2].value,
             state.springs[3].value, state.springs[4].value, state.springs[5].value,
@@ -870,10 +913,6 @@ struct Gtk4NativeHost::Impl {
                                      presented.scroll_x);
             gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget)),
                                      presented.scroll_y);
-        }
-        if (state.node.primitive == PrimitiveKind::Text ||
-            state.node.primitive == PrimitiveKind::Input) {
-            state.native_text_measurement = native_measure(widget, state.node);
         }
     }
 
@@ -914,38 +953,46 @@ struct Gtk4NativeHost::Impl {
         }
     }
 
-    void native_sync_all() {
-        if (!native_initialized || !native_root_widget) return;
-        std::vector<NodeId> order;
-        const auto collect = [&](const auto& self, NodeId id) -> void {
-            order.push_back(id);
-            for (const NodeId child : require(id).node.children) self(self, child);
+    void native_sync_structure() {
+        std::unordered_map<GtkWidget*, GtkWidget*> previous_siblings;
+        const auto sync = [&](const auto& self, NodeId id, GtkWidget* surface) -> void {
+            native_create_node(id);
+            const auto& native = native_nodes.at(id);
+            auto*& previous = previous_siblings[surface];
+            GtkWidget* widget = native.widget;
+            if (!gtk_widget_get_parent(widget)) {
+                const auto& bounds = require(id).node.bounds;
+                gtk_fixed_put(GTK_FIXED(surface), widget, bounds.x, bounds.y);
+            }
+            if (gtk_widget_get_prev_sibling(widget) != previous) {
+                gtk_widget_insert_after(widget, surface, previous);
+            }
+            previous = widget;
+            GtkWidget* child_surface = native.surface ? native.surface : surface;
+            for (const NodeId child : require(id).node.children) self(self, child, child_surface);
         };
-        if (root_id != ui::kNoNode) collect(collect, root_id);
+        if (root_id != ui::kNoNode) sync(sync, root_id, native_root_widget);
+    }
 
-        for (const NodeId id : order) native_create_node(id);
-        for (auto& [id, native] : native_nodes) {
-            (void)id;
-            if (native.widget && gtk_widget_get_parent(native.widget)) {
-                gtk_widget_unparent(native.widget);
-            }
-        }
-        for (const NodeId id : order) {
-            const auto& node = require(id).node;
-            const auto found = native_nodes.find(id);
-            if (found == native_nodes.end() || !found->second.widget) continue;
-            GtkWidget* surface = node.parent == ui::kNoNode
-                ? native_root_widget
-                : nearest_native_surface(node.parent);
-            if (surface) {
-                gtk_fixed_put(GTK_FIXED(surface), found->second.widget, node.bounds.x, node.bounds.y);
-            }
-            gtk_widget_set_size_request(
-                found->second.widget, pixel_extent(node.bounds.w), pixel_extent(node.bounds.h));
-            native_sync_node(id);
-        }
+    void native_clear_dirty() {
+        text_dirty.clear();
+        structural_dirty.clear();
+        bounds_dirty.clear();
+        paint_dirty.clear();
+        composite_dirty.clear();
+    }
+
+    void native_sync_batch() {
+        if (!native_initialized) return;
+        if (!structural_dirty.empty()) native_sync_structure();
+
+        std::unordered_set<NodeId> updates = text_dirty;
+        updates.insert(bounds_dirty.begin(), bounds_dirty.end());
+        updates.insert(paint_dirty.begin(), paint_dirty.end());
+        updates.insert(composite_dirty.begin(), composite_dirty.end());
+        for (const NodeId id : updates) native_sync_node(id);
         native_sync_layers();
-        gtk_widget_queue_draw(native_root_widget);
+        native_clear_dirty();
     }
 
     bool native_initialize(std::string* error) {
@@ -964,7 +1011,11 @@ struct Gtk4NativeHost::Impl {
         gtk_box_append(GTK_BOX(native_box_widget), native_root_widget);
         gtk_window_set_child(GTK_WINDOW(native_window_widget), native_box_widget);
         native_initialized = true;
-        native_sync_all();
+        for (const auto& [id, state] : nodes) {
+            (void)state;
+            native_mark_created(id);
+        }
+        native_sync_batch();
         native_tick_id = gtk_widget_add_tick_callback(
             native_root_widget, frame_tick, this, nullptr);
         if (error) error->clear();
@@ -978,6 +1029,7 @@ struct Gtk4NativeHost::Impl {
         native_tick_id = 0;
         last_tick_microseconds = 0;
         native_clear_nodes();
+        native_clear_dirty();
         native_initialized = false;
         native_root_widget = nullptr;
         native_box_widget = nullptr;

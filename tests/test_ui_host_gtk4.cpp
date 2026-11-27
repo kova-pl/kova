@@ -247,6 +247,49 @@ void test_all_primitives_and_parity() {
                   gtk_widget_has_css_class(host.native_widget(view), "secondary-panel"),
               "LinuxProps CSS replacement did not update the GTK widget");
         host.set_linux_props(view, {"order-toolbar"});
+        auto* entry = GTK_EDITABLE(host.native_widget(input));
+        gtk_editable_set_text(entry, "live user input");
+        gtk_editable_set_position(entry, 5);
+        int parent_changes = 0;
+        const auto handler = g_signal_connect(entry, "notify::parent", G_CALLBACK(+[](
+            GObject*, GParamSpec*, gpointer count) { ++*static_cast<int*>(count); }),
+            &parent_changes);
+
+        FrameArena paint_batch(1024);
+        KeelMountOp paint{};
+        paint.opcode = KEEL_MOUNT_SET_PAINT;
+        paint.node_id = view;
+        paint.payload.paint.bg = 0x1258b980;
+        paint_batch.push(paint);
+        host.apply(paint_batch.seal());
+
+        FrameArena bounds_batch(1024);
+        KeelMountOp bounds{};
+        bounds.opcode = KEEL_MOUNT_SET_BOUNDS;
+        bounds.node_id = input;
+        bounds.payload.bounds = {{12, 26, 260, 36}, 0};
+        bounds_batch.push(bounds);
+        host.apply(bounds_batch.seal());
+
+        auto* parent = GTK_FIXED(gtk_widget_get_parent(GTK_WIDGET(entry)));
+        auto* placement = gtk_fixed_get_child_transform(parent, GTK_WIDGET(entry));
+        float x = 0, y = 0;
+        gsk_transform_to_translate(placement, &x, &y);
+        check(close(x, 12) && close(y, 26), "bounds update did not move the GtkEntry");
+        check(std::string_view(gtk_editable_get_text(entry)) == "live user input" &&
+                  gtk_editable_get_position(entry) == 5 && parent_changes == 0,
+              "paint or bounds update disturbed the live GtkEntry");
+        g_signal_handler_disconnect(entry, handler);
+
+        FrameArena text_batch(1024);
+        KeelMountOp set_text{};
+        set_text.opcode = KEEL_MOUNT_SET_TEXT;
+        set_text.node_id = input;
+        set_text.payload.text = {text_batch.copy_string("from model"), 0, 14};
+        text_batch.push(set_text);
+        host.apply(text_batch.seal());
+        check(std::string_view(gtk_editable_get_text(entry)) == "from model",
+              "SetText did not update the GtkEntry");
         host.shutdown_native();
     } else {
         std::cout << "GTK4 native widgets skipped: " << native_error << '\n';
