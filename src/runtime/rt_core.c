@@ -78,7 +78,7 @@ keel_attenuation_cap_t keel_cap_current(void) {
 
 keel_attenuation_cap_t keel_cap_snapshot(void) {
     keel_attenuation_cap_t cap = keel_cap_current();
-    if (keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS)) {
+    if (!(cap.mask & KEEL_CAP_UNRESTRICTED_EGRESS)) {
         cap.mask &= ~(uint64_t)KEEL_CAP_NET_EGRESS;
     }
     return cap;

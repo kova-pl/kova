@@ -140,6 +140,35 @@ void test_egress_allowlist() {
     require(keel_net_egress_check("localhost", 443), "egress restored on unwind");
 }
 
+void test_deny_all_egress() {
+    const char* any[]{"0.0.0.0/0", "::/0"};
+    keel_net_egress_policy_t outer, inner;
+    const auto previous = keel_cap_push_attenuated({KEEL_CAP_NET_EGRESS});
+    require(!keel_net_egress_check("127.0.0.1", 443) && !keel_net_egress_check("::1", 443),
+            "attenuation without an allowlist denies IPv4 and IPv6 egress");
+    require(!keel_net_egress_push_allowlist(&outer, any, 2) &&
+            !keel_net_egress_check("127.0.0.1", 443) && !keel_net_egress_check("::1", 443),
+            "a first allowlist cannot widen deny-all egress");
+    const auto captured = keel_cap_snapshot();
+    keel_cap_pop(previous);
+
+    const char* caller[]{"caller.example:443"};
+    require(keel_net_egress_push_allowlist(&outer, caller, 1) &&
+            keel_net_egress_check("caller.example", 443), "caller's allowlist grants its own host");
+    keel_cap_scope_t closure;
+    keel_cap_scope_push(&closure, captured);
+    require(!(captured.mask & KEEL_CAP_NET_EGRESS) && !keel_net_egress_check("caller.example", 443),
+            "a closure captured under deny-all cannot inherit caller egress");
+    keel_cap_scope_pop(&closure);
+
+    const auto scoped = keel_cap_push_attenuated({UINT64_MAX});
+    keel_net_egress_pop(&outer);
+    require(!keel_net_egress_check("caller.example", 443) &&
+            !keel_net_egress_push_allowlist(&inner, caller, 1),
+            "popping an allowlist cannot widen a capability scope captured under it");
+    keel_cap_pop(scoped);
+}
+
 void append(Buffer& buffer, std::string_view value) {
     for (unsigned char byte : value) {
         require(keel_bytes_push(buffer.handle, byte) == 1, "append byte");
@@ -455,6 +484,7 @@ int main() {
     try {
         test_bytes();
         test_egress_allowlist();
+        test_deny_all_egress();
         test_dns();
         test_network("0.0.0.0", "127.0.0.1", "localhost");
         test_network("::", "::1", "::1");

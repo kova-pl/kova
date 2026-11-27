@@ -16,7 +16,9 @@ typedef struct keel_net_egress_policy {
 /* Copies the allowlist into an execution-local scope. Entries accept DNS names,
  * *.suffix, IP literals, CIDRs, and localhost (loopback). Append :port to
  * constrain the port, using brackets for IPv6, e.g. [::1]:443. An empty list
- * denies all egress. Failure leaves the scope inactive. Pop in LIFO order. */
+ * denies all egress. The first nonempty allowlist requires unrestricted
+ * egress. Nested allowlists intersect with their outer policies.
+ * Failure leaves the scope inactive. Pop in LIFO order. */
 bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
                                    const char* const* entries, size_t count);
 void keel_net_egress_pop(keel_net_egress_policy_t* policy);

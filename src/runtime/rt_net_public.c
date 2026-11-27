@@ -180,6 +180,8 @@ bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
                                    const char* const* entries, size_t count) {
     if (!policy || (count && !entries) || count > SIZE_MAX / sizeof(egress_rule_t)) return false;
     const keel_net_egress_policy_t* outer = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
+    if (count && !outer && !keel_cap_require(KEEL_CAP_NET_EGRESS | KEEL_CAP_UNRESTRICTED_EGRESS))
+        return false;
     for (const keel_net_egress_policy_t* scope = outer; scope; scope = scope->outer) {
         if (scope == policy) return false;
     }
