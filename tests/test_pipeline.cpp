@@ -2166,7 +2166,8 @@ void expect_compile_error(const char* code, std::string source) {
     check(found, (std::string("expected diagnostic ") + code).c_str());
 }
 
-void expect_hardening_error(const std::string& fixture, std::string_view code) {
+void expect_hardening_error(const std::string& fixture, std::string_view code,
+                            std::initializer_list<std::string_view> sites = {}) {
     keel::DiagEngine diagnostics;
     keel::driver::LoadedProgram program;
     const auto source = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
@@ -2177,6 +2178,15 @@ void expect_hardening_error(const std::string& fixture, std::string_view code) {
         (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
     check(std::ranges::any_of(diagnostics.diagnostics(), [&](const auto& item) { return item.code == code; }),
           (fixture + " diagnoses " + std::string(code)).c_str());
+    for (const auto site : sites) {
+        const bool diagnosed = std::ranges::any_of(diagnostics.diagnostics(), [&](const auto& item) {
+            if (item.code != code) return false;
+            const auto location = program.locate(item.span);
+            return location.source && std::filesystem::path(location.source->path()).filename() == source.filename() &&
+                location.source->line_text(location.source->line_col(location.span.offset).line).contains(site);
+        });
+        check(diagnosed, (fixture + " diagnoses " + std::string(code) + " at " + std::string(site)).c_str());
+    }
 }
 
 void test_native_select() {
@@ -3214,9 +3224,9 @@ void test_modal_activations() {
     expect_hardening_error("opaque_evacuation", "E0905");
     expect_hardening_error("read_escape", "E0905");
     expect_hardening_error("array_escape", "E0905");
-    expect_hardening_error("collection_escape", "E0905");
+    expect_hardening_error("collection_escape", "E0905", {"outer.push(s)", "map.insert(1, s)", "return HashMap"});
     expect_hardening_error("spawn_escape", "E0908");
-    expect_hardening_error("pinned_override", "E0904");
+    expect_hardening_error("pinned_override", "E0904", {"island.pin_mut", "island.unpin_mut"});
     const auto projected = compile_and_run_keel((fixture_dir / "v1_p0_s0_mvs.keel").string(), "mvs", status);
     check(status == 0 && projected == "mutable projections and UnsafeCell PASS\n",
           "disjoint borrowed projections write back and shared UnsafeCell aliases observe updates");
@@ -3251,9 +3261,11 @@ void test_modal_reference_storage() {
     expect_compile_error("E0906", "enum Holder { Hold([]i64), Empty }");
     expect_compile_error("E0901", "enum Holder[T] { Hold(T) }; fn f(x: Holder[ref i64]) {}");
     expect_compile_error("E0906", "enum Holder[T] { Hold(T) }; fn f(x: Holder[[]i64]) {}");
-    expect_hardening_error("collection_layout", "E0901");
-    expect_hardening_error("collection_layout", "E0906");
-    expect_hardening_error("arena_errors", "E0907");
+    expect_hardening_error("collection_layout", "E0901", {"Vec[ref Node]", "HashMap[i64, ref Node]"});
+    expect_hardening_error("collection_layout", "E0906", {"Vec[[]i64]"});
+    expect_hardening_error("arena_errors", "E0907",
+                           {"Vec[AnyError]", "HashMap[i64, AnyError].new()", "Deque[AnyError]",
+                            "HashSet[AnyError]", "new(arena)"});
     expect_compile_error("E0902", R"(
 struct Node { n: i64 }
 fn bad(source: ref frozen Node) {
@@ -3499,9 +3511,10 @@ void test_p1_isolation() {
     std::ifstream expected(directory / "v1_p1_s0_isolate.stdout");
     check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
           "isolate unwinds all armed cleanups in LIFO order and returns aggregate payloads");
-    expect_hardening_error("isolate_explicit", "E0911");
-    expect_hardening_error("isolate_alias", "E0903");
-    expect_hardening_error("isolate_alias", "E0911");
+    expect_hardening_error("isolate_explicit", "E0911", {"isolate[[]i64]"});
+    expect_hardening_error("isolate_alias", "E0903", {"mutate_ref(c)", "cell.set(99)"});
+    expect_hardening_error("isolate_alias", "E0911",
+                           {"iso(|| -> i64 { n })", "let f = iso[i64]", "std.err.isolate[[]i64]", "handle.destroy()"});
     const auto calls = directory / "v1_hardening_s0_isolate_calls";
     const auto resolved = compile_and_run_keel(calls.string() + ".keel", "isolate_call_resolution", status);
     std::ifstream expected_calls(calls.string() + ".stdout");
@@ -3606,7 +3619,7 @@ void test_typed_error_manager() {
                                                    "StrictErrMgr__std.err.ErrorManagerV1__decide"},
               "both standard managers use V1 decisions and preserve trap bookkeeping");
     }
-    expect_hardening_error("error_manager_suspend", "E0912");
+    expect_hardening_error("error_manager_suspend", "E0912", {"pub fn decide", "suspendable()"});
 }
 
 void test_p1_field_reflection() {
