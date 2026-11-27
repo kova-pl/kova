@@ -249,7 +249,9 @@ private:
     SemTypeId canonical_scalar(SemTypeId type, uint64_t magnitude, bool negative, Span span);
     std::vector<SemTypeId> resolve_generic_arguments(const std::vector<TypeParam>& params,
         const std::vector<TypeId>& args);
-    std::vector<SemTypeId> deduce_generic_arguments(const FnDecl& fn, const std::vector<SemTypeId>& types, Span span);
+    bool concrete_generic_argument(SemTypeId type) const;
+    std::vector<SemTypeId> deduce_generic_arguments(const FnDecl& fn, const std::vector<SemTypeId>& types,
+                                                    SemTypeId expected, Span span);
     const IdentExpr* generic_bracket_base(const IndexExpr& suffix, Span span);
 
     const AstContext& ast_;

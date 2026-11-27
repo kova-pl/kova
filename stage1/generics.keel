@@ -56,14 +56,29 @@ fn empty_type_arguments(parameters: i64) -> i64 {
     return args
 }
 
-fn default_type_arguments(args: i64) {
-    let mut i: i64 = 0
-    while i < ivec_len(args) {
-        if ivec_get(args, i) < 0 {
-            ivec_set(args, i, 0)
+fn require_generic_arguments(st: CompilerState, pos: i64, params: i64, args: i64) -> bool {
+    let mut valid = true
+    let mut i = 0
+    while i < ivec_len(params) {
+        let parameter = ivec_get(params, i)
+        if i >= ivec_len(args) || ivec_get(args, i) < 0 {
+            let name = token_text(st, parameter)
+            if const_parameter_type(st, parameter) >= 0 {
+                report_error_at(st, pos, "E0872", "cannot infer const parameter `" ++ name ++ "`")
+            } else {
+                report_error_at(st, pos, "E0202", "cannot infer generic type parameter `" ++ name ++ "`; supply an explicit type argument")
+            }
+            valid = false
         }
         i += 1
     }
+    return valid
+}
+
+fn active_type_argument(st: CompilerState, index: i64) -> i64 {
+    let args = read_state_cell(st.active_type_args)
+    if index < 0 || index >= ivec_len(args) { return -1 }
+    return ivec_get(args, index)
 }
 
 fn resolve_signature_type(st: CompilerState, pos: i64, parameters: i64, args: i64) -> i64 {
@@ -201,50 +216,19 @@ fn infer_signature_type(st: CompilerState, pos: i64, parameters: i64, args: i64,
     set_pos(st, saved)
 }
 
-fn skip_type_atom(st: CompilerState) {
-    if peek_kind(st) == 91 {
-        skip_type_arguments(st)
-        let _mut: bool = consume_kw(st, "mut")
-        skip_type_atom(st)
+fn infer_type_pattern(st: CompilerState, parameters: i64, args: i64, actual: i64) {
+    if actual < 0 {
+        infer_type_atom(st, parameters, args, -1)
+        while consume_kind(st, TOK_PIPE) { infer_type_atom(st, parameters, args, -1) }
         return
     }
-    if consume_kind(st, 40) {
-        let mut depth: i64 = 1
-        while depth > 0 && peek_kind(st) != 0 {
-            if peek_kind(st) == 40 {
-                depth += 1
-            } else if peek_kind(st) == 41 {
-                depth -= 1
-            }
-            advance(st)
-        }
-    } else {
-        let _dyn: bool = consume_kw(st, "dyn")
-        advance(st)
-        if peek_kind(st) == 91 {
-            skip_type_arguments(st)
-        }
-    }
-}
-
-fn infer_type_pattern(st: CompilerState, parameters: i64, args: i64, actual: i64) {
     let start: i64 = cur_pos(st)
-    skip_type_atom(st)
-    if consume_kind(st, 33) {
-        let error_pos: i64 = cur_pos(st)
-        if aggregate_kind(st, actual) == 5 {
-            set_pos(st, start)
-            infer_type_atom(st, parameters, args, type_component(st, actual, 0))
-            set_pos(st, error_pos)
-            infer_type_pattern(st, parameters, args, type_component(st, actual, 1))
-        } else {
-            infer_type_pattern(st, parameters, args, -1)
-        }
-    } else if peek_kind(st) == 124 {
+    infer_type_atom(st, parameters, args, -1)
+    if peek_kind(st) == TOK_PIPE {
         // A union of multiple patterns does not uniquely infer an unbound
         // member. Resolve and validate it when the other arguments are known.
-        while consume_kind(st, 124) {
-            skip_type_atom(st)
+        while consume_kind(st, TOK_PIPE) {
+            infer_type_atom(st, parameters, args, -1)
         }
     } else {
         set_pos(st, start)
@@ -253,10 +237,36 @@ fn infer_type_pattern(st: CompilerState, parameters: i64, args: i64, actual: i64
 }
 
 fn infer_type_atom(st: CompilerState, parameters: i64, args: i64, actual: i64) {
+    let kind = aggregate_kind(st, actual)
+    if consume_kw(st, "ref") || consume_kind(st, TOK_STAR) {
+        let _qualifier = consume_kw(st, "mut") || consume_kw(st, "const")
+        let element = if kind == AGG_REF || kind == AGG_RAW_POINTER { type_component(st, actual, 0) } else { -1 }
+        infer_type_atom(st, parameters, args, element)
+        return
+    }
+    if at_kw(st, "fn") || at_kw(st, "extern") || peek_kind(st) == TOK_AT {
+        if consume_kw(st, "extern") { let _abi = extern_abi(st) }
+        let _flags = parse_annotation_prefix(st, "fn_type")
+        if !consume_kw(st, "fn") || !consume_kind(st, TOK_LPAREN) { return }
+        let signature = if kind == AGG_CLOSURE { type_component(st, actual, 0) } else { actual }
+        let parts = if aggregate_kind(st, signature) == AGG_FN { member_types(st, signature) } else { 0 }
+        let mut index = 2
+        while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
+            let part = if index < ivec_len(parts) { ivec_get(parts, index) } else { -1 }
+            infer_type_pattern(st, parameters, args, part)
+            index += 1
+            if !consume_kind(st, TOK_COMMA) { break }
+        }
+        let _close = consume_kind(st, TOK_RPAREN)
+        if consume_kind(st, TOK_ARROW) {
+            let ret = if ivec_len(parts) > 0 { ivec_get(parts, 0) } else { -1 }
+            infer_type_pattern(st, parameters, args, ret)
+        }
+        return
+    }
     if consume_kind(st, 91) {
         let slice: bool = peek_kind(st) == 93
         let mut element: i64 = -1
-        let kind: i64 = aggregate_kind(st, actual)
         if (slice && kind == 18) || (!slice && kind == 20) { element = type_component(st, actual, 0) }
         if !slice {
             let mut length: i64 = -1
@@ -278,16 +288,21 @@ fn infer_type_atom(st: CompilerState, parameters: i64, args: i64, actual: i64) {
         advance(st)
         return
     }
-    let name: String = peek_text(st)
+    let mut name: String = peek_text(st)
     advance(st)
-    let parameter: i64 = type_parameter_index(st, parameters, name)
+    let mut qualified = false
+    while consume_kind(st, TOK_DOT) {
+        name = peek_text(st)
+        qualified = true
+        advance(st)
+    }
+    let parameter: i64 = if qualified { -1 } else { type_parameter_index(st, parameters, name) }
     if parameter >= 0 && actual >= 0 && ivec_get(args, parameter) < 0 {
         ivec_set(args, parameter, actual)
     }
     if !consume_kind(st, 91) {
         return
     }
-    let kind: i64 = aggregate_kind(st, actual)
     let mut concrete_args: i64 = 0
     if kind >= 1 && kind <= 3 {
         if str_eq(aggregate_base_name(st, actual), name) {

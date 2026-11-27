@@ -481,6 +481,12 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
                         std::to_string(targs.size()));
         return decl->name;
     }
+    for (size_t i = 0; i < targs.size(); ++i) {
+        if (!concrete_generic_argument(targs[i])) {
+            diag_.error("E0202", span, "unresolved generic type parameter `" + decl->type_params[i].name + "`");
+            return {};
+        }
+    }
     // Check trait bounds on generic type parameters (e.g. `fn show[T: Printable](x: T)`)
     for (size_t i = 0; i < decl->type_params.size(); ++i) {
         const auto& tp = decl->type_params[i];
@@ -671,15 +677,19 @@ SemTypeId Checker::resolve_type(TypeId id) {
                     return res_.types.make_raw_pointer(resolve_type(v.type_args.front()), name == mut_raw_pointer_name);
                 }
                 if (name == "Option") {
-                    SemTypeId inner = v.type_args.empty() ? res_.types.unknown_type()
-                                                          : resolve_type(v.type_args[0]);
-                    return res_.types.make_option(inner);
+                    if (v.type_args.size() != 1) {
+                        diag_.error("E0202", node.span, "`Option` requires one type argument");
+                        return res_.types.error_type();
+                    }
+                    return res_.types.make_option(resolve_type(v.type_args[0]));
                 }
                 if (name == "Result") {
-                    SemTypeId ok = v.type_args.size() >= 1 ? resolve_type(v.type_args[0])
-                                                           : res_.types.unknown_type();
-                    SemTypeId err = v.type_args.size() >= 2 ? resolve_type(v.type_args[1])
-                                                            : res_.types.unknown_type();
+                    if (v.type_args.size() != 2) {
+                        diag_.error("E0202", node.span, "`Result` requires two type arguments");
+                        return res_.types.error_type();
+                    }
+                    const auto ok = resolve_type(v.type_args[0]);
+                    const auto err = resolve_type(v.type_args[1]);
                     return res_.types.make_result(ok, err);
                 }
                 if (auto type = instantiate_named_type(path, v.type_args, node.span)) return *type;
@@ -2150,7 +2160,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     if (auto type = instantiate_named_type(name, e.type_args, node.span)) return *type;
                     if (auto tid = lookup_type(name)) return *tid;
-                    if (generic_fns_.contains(name)) return res_.types.unknown_type();
+                    if (generic_fns_.contains(name)) {
+                        diag_.error("E0202", node.span, "generic function `" + name +
+                                    "` requires explicit type arguments when used as a value");
+                        return res_.types.error_type();
+                    }
                     diag_.error("E0201", node.span, "undefined identifier `" + name + "`");
                     return res_.types.error_type();
                 }
@@ -2635,11 +2649,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             } else {
                                 std::vector<SemTypeId> arg_types;
                                 for (auto a : e.args) arg_types.push_back(check_expr(a));
-                                targs = deduce_generic_arguments(*gdecl, arg_types, node.span);
+                                targs = deduce_generic_arguments(*gdecl, arg_types, expected, node.span);
                             }
                             if (std::ranges::any_of(targs, [&](auto arg) { return res_.types.is_error(arg); }))
                                 return res_.types.error_type();
                             std::string mangled = instantiate_fn(gdecl, targs, node.span);
+                            if (mangled.empty()) return res_.types.error_type();
                             record_call_target(id, mangled);
                             const auto* sym = res_.symbols.lookup_fn(mangled);
                             if (sym) {

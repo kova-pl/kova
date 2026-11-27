@@ -159,8 +159,26 @@ std::vector<SemTypeId> Checker::resolve_generic_arguments(const std::vector<Type
     return result;
 }
 
+bool Checker::concrete_generic_argument(SemTypeId id) const {
+    if (id >= res_.types.size() || res_.types.is_unknown(id) || res_.types.is_error(id)) return false;
+    const auto concrete = [&](auto type) { return concrete_generic_argument(type); };
+    return std::visit([&](const auto& type) {
+        using T = std::decay_t<decltype(type)>;
+        if constexpr (std::is_same_v<T, TypeVariableSem>) return false;
+        else if constexpr (requires { type.type_arguments; }) return std::ranges::all_of(type.type_arguments, concrete);
+        else if constexpr (requires { type.inner; }) return concrete(type.inner);
+        else if constexpr (requires { type.element; }) return concrete(type.element);
+        else if constexpr (requires { type.pointee; }) return concrete(type.pointee);
+        else if constexpr (std::is_same_v<T, KeyTypeSem>) return concrete(type.payload);
+        else if constexpr (std::is_same_v<T, ResultTypeSem>) return concrete(type.ok) && concrete(type.err);
+        else if constexpr (std::is_same_v<T, FnTypeSem>)
+            return concrete(type.ret) && std::ranges::all_of(type.params, concrete);
+        return true;
+    }, res_.types.get(id).kind);
+}
+
 std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const std::vector<SemTypeId>& actual,
-                                                         Span span) {
+                                                         SemTypeId expected, Span span) {
     std::vector<SemTypeId> result(fn.type_params.size(), kInvalidType);
     const auto parameter = [&](std::string_view name, bool scalar) {
         for (size_t i = 0; i < fn.type_params.size(); ++i) {
@@ -169,7 +187,7 @@ std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const
         return fn.type_params.size();
     };
     const auto bind = [&](size_t index, SemTypeId type) {
-        if (index == result.size()) return;
+        if (index == result.size() || !concrete_generic_argument(type)) return;
         if (result[index] == kInvalidType) result[index] = type;
         else if (result[index] != type && fn.type_params[index].const_type.valid()) {
             diag_.error("E0874", span, "conflicting deduction for const parameter " + fn.type_params[index].name);
@@ -207,8 +225,16 @@ std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const
                 nested(enumeration->generic_name, enumeration->type_arguments);
             else if (const auto* option = std::get_if<OptionTypeSem>(&actual_kind)) nested("Option", {option->inner});
             else if (const auto* value = std::get_if<ResultTypeSem>(&actual_kind)) nested("Result", {value->ok, value->err});
+            else if (const auto* pointer = std::get_if<RawPointerSem>(&actual_kind))
+                nested(std::string(pointer->is_mut ? mut_raw_pointer_name : raw_pointer_name), {pointer->pointee});
         } else if (const auto* slice = std::get_if<SliceType>(&node)) {
             if (const auto* actual_slice = res_.types.slice(actual_type)) match(match, slice->elem, actual_slice->element);
+        } else if (const auto* function = std::get_if<FnType>(&node)) {
+            const auto* signature = res_.types.function(actual_type);
+            if (!signature || signature->params.size() != function->params.size()) return;
+            for (size_t i = 0; i < function->params.size(); ++i)
+                match(match, function->params[i], signature->params[i]);
+            match(match, function->ret, signature->ret);
         } else if (const auto* ref = std::get_if<RefType>(&node)) {
             if (const auto* actual_ref = std::get_if<HeapRefSem>(&res_.types.get(actual_type).kind))
                 match(match, ref->inner, actual_ref->inner);
@@ -216,14 +242,16 @@ std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const
     };
     for (size_t i = 0; i < std::min(fn.params.size(), actual.size()); ++i)
         match(match, fn.params[i].type, actual[i]);
+    match(match, fn.ret_type, expected);
     for (size_t i = 0; i < result.size(); ++i) {
         if (result[i] != kInvalidType) continue;
         if (fn.type_params[i].const_type.valid()) {
             diag_.error("E0872", span, "cannot deduce const argument " + fn.type_params[i].name);
-            result[i] = res_.types.error_type();
         } else {
-            result[i] = res_.types.i64_type();
+            diag_.error("E0202", span, "cannot infer generic type parameter `" + fn.type_params[i].name + "`",
+                        "supply an explicit type argument");
         }
+        result[i] = res_.types.error_type();
     }
     return result;
 }

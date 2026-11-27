@@ -311,7 +311,10 @@ fn parse_primary(st: CompilerState) -> String {
         let parameter_index: i64 = type_parameter_index(st, active_parameters, name)
         let mut type_parameter: i64 = -1
         if parameter_index >= 0 {
-            ty = ivec_get(read_state_cell(st.active_type_args), parameter_index)
+            ty = active_type_argument(st, parameter_index)
+            if ty < 0 {
+                report_error_at(st, pos, "E0202", "unresolved generic type parameter `" ++ name ++ "`")
+            }
             type_parameter = ivec_get(active_parameters, parameter_index)
         } else if str_eq(name, "Self") {
             let implementation: i64 = read_state_cell(st.active_impl)
@@ -611,6 +614,16 @@ fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: 
     set_last_ty(st, ivec_get(types, index))
     let site: String = "argument " ++ i64_text(index + 1) ++ " of `" ++ name ++ "`"
     let original: String = svec_get(values, index)
+    if get_last_ty(st) == -1 && str_eq(original, "(wrap none opt:i64)") {
+        if aggregate_kind(st, expected) != AGG_OPTION {
+            report_error_at(st, pos, "E0202", site ++ " requires an Option payload type for None")
+            return
+        }
+        svec_set(values, index, "(wrap none " ++ ty_to_kir(st, expected) ++ ")")
+        ivec_set(types, index, expected)
+        set_last_ty(st, expected)
+        return
+    }
     let resolved: String = resolve_numeric(st, original, expected)
     let value: String = coerce_value(st, pos, expected, resolved, site)
     if !str_eq(value, original) {
@@ -1820,9 +1833,6 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     if explicit == 0 {
         let errors: i64 = error_count(st)
         infer_call_arguments(st, template, type_args, operands, positions)
-        if error_count(st) == errors {
-            default_generic_arguments(st, pos, parameters, type_args)
-        }
         if error_count(st) != errors {
             set_last_ty(st, -1)
             return "(void)"
@@ -1918,7 +1928,13 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), i), get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
-        infer_signature_type(st, source, parameters, args, get_last_ty(st))
+        let value = svec_get(ivec_get(operands, 0), i)
+        // An untyped None has no payload from which to infer a type argument.
+        if expected < 0 && str_eq(value, "(wrap none opt:i64)") {
+            ivec_set(types, i, -1)
+        } else {
+            infer_signature_type(st, source, parameters, args, get_last_ty(st))
+        }
         write_state_cell(st.const_deduction_pos, saved_deduction)
         i += 1
         if !consume_kind(st, 44) {
@@ -5909,7 +5925,7 @@ fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64,
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
         return -1
     }
-    if has_unresolved_type_arguments(args) {
+    if !require_generic_arguments(st, pos, parameters, args) {
         return -1
     }
     let mangled: String = specialized_name(st, name, args)
