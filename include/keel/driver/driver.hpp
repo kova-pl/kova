@@ -1,6 +1,9 @@
 #pragma once
 
+#include "keel/build/options.hpp"
+
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +27,7 @@ struct Options {
     std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
+    build::ReleaseSymbols release_symbols = build::ReleaseSymbols::None;
     int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
     bool wasm_debug = false;
     std::string wasm_static_manifest;
@@ -38,7 +42,11 @@ struct Options {
     std::string bench_baseline;
     bool bench_pmu = false;
     std::string debug_symbols;
-    std::uint64_t test_seed = 42;
+    std::optional<std::uint64_t> test_seed;
+    bool test_sim = false;
+    bool test_shrink = false;
+    bool sanitize_quarantine = false;
+    std::string track_alloc;
     std::vector<std::pair<std::string, std::string>> define_opts;
     std::vector<std::string> extra_libs;
 };

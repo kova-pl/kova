@@ -31,6 +31,12 @@ std::optional<uint64_t> parse_cli_uint(std::string_view value) {
     return result;
 }
 
+std::optional<ReleaseSymbols> parse_release_symbols(std::string_view value) {
+    if (value == "none") return ReleaseSymbols::None;
+    if (value == "line-tables") return ReleaseSymbols::LineTables;
+    return {};
+}
+
 bool TargetTriple::parse(const std::string& triple, TargetTriple& out) {
     size_t p1 = triple.find('-');
     if (p1 == std::string::npos) return false;
