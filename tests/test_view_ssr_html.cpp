@@ -600,7 +600,7 @@ void test_streaming_budget() {
                   << " bytes, " << allocation_count << " heap allocations";
 #ifdef KEEL_SSR_BENCHMARK
         using Clock = std::chrono::steady_clock;
-        for (size_t i = 0; i < 24; ++i) check(do_render(compiled) == SsrRenderResult::Ok);
+        for (size_t i = 0; i < 128; ++i) check(do_render(compiled) == SsrRenderResult::Ok);
         std::array<double, 301> samples{};
         for (auto& sample : samples) {
             const auto start = Clock::now();

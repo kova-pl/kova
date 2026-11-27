@@ -37,8 +37,11 @@ struct ExpressionOp {
 };
 
 struct HtmlExpression {
+    using ScalarFormatter = std::string_view (*)(char (&)[64], uint64_t) noexcept;
+
     std::vector<ExpressionOp> code;
     CodecId result;
+    ScalarFormatter unescaped = nullptr;
 };
 
 struct HtmlInstruction {
@@ -192,22 +195,46 @@ constexpr bool value_codec(CodecId codec) noexcept {
     return scalar_codec(codec) || codec == CodecId::GermanString24;
 }
 
-std::string_view format_scalar(char (&buffer)[64], SsrValue value) noexcept {
+template<CodecId Codec>
+std::string_view format_scalar_bits(char (&buffer)[64], uint64_t bits) noexcept {
     using enum CodecId;
-    switch (value.codec) {
-        case Bool: {
-            constexpr std::array names{"false"sv, "true"sv};
-            return names[value.bits != 0];
-        }
-        case I32: return format_number(buffer, std::bit_cast<int32_t>(static_cast<uint32_t>(value.bits)));
-        case I64: return format_number(buffer, std::bit_cast<int64_t>(value.bits));
-        case U32: case EnumTag32: return format_number(buffer, static_cast<uint32_t>(value.bits));
-        case U64: return format_number(buffer, value.bits);
-        case F32: return format_number(buffer, std::bit_cast<float>(static_cast<uint32_t>(value.bits)));
-        case F64: return format_number(buffer, std::bit_cast<double>(value.bits));
-        case GermanString24: case SignalHandle8: return {};
+    if constexpr (Codec == Bool) {
+        constexpr std::array names{"false"sv, "true"sv};
+        return names[bits != 0];
+    } else if constexpr (Codec == I32) {
+        return format_number(buffer, std::bit_cast<int32_t>(static_cast<uint32_t>(bits)));
+    } else if constexpr (Codec == I64) {
+        return format_number(buffer, std::bit_cast<int64_t>(bits));
+    } else if constexpr (Codec == U32 || Codec == EnumTag32) {
+        return format_number(buffer, static_cast<uint32_t>(bits));
+    } else if constexpr (Codec == U64) {
+        return format_number(buffer, bits);
+    } else if constexpr (Codec == F32) {
+        return format_number(buffer, std::bit_cast<float>(static_cast<uint32_t>(bits)));
+    } else {
+        static_assert(Codec == F64);
+        return format_number(buffer, std::bit_cast<double>(bits));
     }
-    return {};
+}
+
+constexpr detail::HtmlExpression::ScalarFormatter scalar_formatter(CodecId codec) noexcept {
+    using enum CodecId;
+    switch (codec) {
+        case Bool: return format_scalar_bits<Bool>;
+        case I32: return format_scalar_bits<I32>;
+        case I64: return format_scalar_bits<I64>;
+        case U32: case EnumTag32: return format_scalar_bits<U32>;
+        case U64: return format_scalar_bits<U64>;
+        case F32: return format_scalar_bits<F32>;
+        case F64: return format_scalar_bits<F64>;
+        case GermanString24: case SignalHandle8: return nullptr;
+    }
+    return nullptr;
+}
+
+std::string_view format_scalar(char (&buffer)[64], SsrValue value) noexcept {
+    const auto format = scalar_formatter(value.codec);
+    return format ? format(buffer, value.bits) : std::string_view{};
 }
 
 template<class Write>
@@ -539,6 +566,8 @@ private:
             const auto literal = fold_expression(compiled);
             write_html_value(context, {literal.codec_id, literal.bits, literal.text}, append_to(builder.html));
         } else {
+            if (context == HoleContext::Text || context == HoleContext::Attribute)
+                compiled.unescaped = scalar_formatter(compiled.result);
             builder.emit({HtmlInstruction::VALUE, {}, add_expression(std::move(compiled)), context});
         }
     }
@@ -1271,8 +1300,12 @@ private:
                 if (!render_child(program_.children[instruction.operand], row)) return false;
             } else {
                 SsrValue value;
-                if (!evaluate(program_.expressions[instruction.operand], row, value)) return false;
-                if (instruction.kind == HtmlInstruction::CSS_VALUE) {
+                const auto& expression = program_.expressions[instruction.operand];
+                if (!evaluate(expression, row, value)) return false;
+                if (expression.unescaped) {
+                    char buffer[64];
+                    if (!write(expression.unescaped(buffer, value.bits))) return false;
+                } else if (instruction.kind == HtmlInstruction::CSS_VALUE) {
                     if (!render_css(instruction, value)) return false;
                 } else {
                     auto sink = [this](std::string_view bytes) { return write(bytes); };
