@@ -8,14 +8,13 @@
 extern "C" {
 #endif
 
-/* Tier 4 stackless execution: LLVM switched-resume coroutines driven
- * directly on OS worker threads. No per-task 512 KiB stacks, no mmap, and no
- * carrier context switches. Frames come from a per-task segmented bump slab. */
+/* Tier 4 stackless execution uses LLVM switched-resume coroutines. The
+ * per-task segmented bump slab is independent of the scheduler. */
 #define KEEL_ASYNC_FRAME_INITIAL (512u)
 #define KEEL_ASYNC_FRAME_LIMIT (512u * 1024u)
 #define KEEL_SL_PENDING 1
 
-/* 16-byte logical async backtrace record. The coroutine frame owns one of
+/* Logical async backtrace record. The coroutine frame owns one of
  * these; CoroSplit promotes it into the coroutine frame automatically. */
 typedef struct keel_async_frame_hdr {
     struct keel_async_frame_hdr* parent;
@@ -73,6 +72,12 @@ void keel_async_frame_pop(keel_async_frame_hdr_t* hdr);
 /* Formats "leaf@suspend#2 -> mid@suspend#1 -> root" and returns the length. */
 size_t keel_async_backtrace_format(char* out, size_t capacity);
 
+#if defined(__wasm__) && defined(KEEL_RT_WASM_INTERNAL)
+/* Transfer the current backtrace chain at a host suspension boundary. */
+keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head);
+#endif
+
+#if !defined(__wasm__)
 /* Stackless scheduler. Isolated mode runs detached OS worker threads; local
  * mode is driven only by the creating thread through wait_idle/destroy. */
 keel_sl_sched_t* keel_sl_sched_create(size_t num_workers, size_t max_tasks);
@@ -92,6 +97,7 @@ int32_t keel_sl_chan_recv_arm(int64_t channel, int64_t slot);
 int32_t keel_sl_chan_send_try(int64_t channel, int64_t value);
 int32_t keel_sl_chan_send_arm(int64_t channel, int64_t value);
 int64_t keel_sl_last_status(void);
+#endif
 
 /* Switched-resume stepping helpers. step returns non-zero while the coroutine
  * is still suspended; destroy runs the coroutine cleanup/free path. */

@@ -4,11 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__cplusplus)
+#if !defined(__wasm__) || defined(__wasm_atomics__)
+#ifdef __cplusplus
 #include <atomic>
-extern "C" {
 #else
 #include <stdatomic.h>
+#endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 #define KEEL_CHUNK_SIZE 65536ULL
@@ -90,7 +95,9 @@ typedef struct keel_island {
     keel_chunk_mgr_t* chunk_mgr;
     uint64_t pinned_fiber;
     uint32_t pin_depth;
-#if defined(__cplusplus)
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    uint64_t island_refs;
+#elif defined(__cplusplus)
     std::atomic<uint64_t> island_refs;
 #else
     _Atomic uint64_t island_refs;

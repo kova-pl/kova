@@ -1,7 +1,12 @@
 #include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_mem.h"
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
 
-#include <stdatomic.h>
+#if defined(__wasm__)
+#define KEEL_THREAD_LOCAL KEEL_WASM_TLS
+#else
+#include "keel/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -9,10 +14,13 @@
 #else
 #include <sys/mman.h>
 #endif
+#endif
 
 static void* keel_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
+#elif defined(__wasm__)
+    return keel_wasm_aligned_alloc(alignment, size);
 #else
     return aligned_alloc(alignment, size);
 #endif
@@ -38,6 +46,9 @@ typedef struct keel_pool_slab keel_pool_slab_t;
 typedef struct arena_lease arena_lease_t;
 typedef struct keel_chunk_record {
     void* base;
+#if defined(__wasm__)
+    size_t pages;
+#endif
     keel_chunk_pool_t* pool;
     enum chunk_state state;
     enum chunk_kind kind;
@@ -48,7 +59,7 @@ typedef struct keel_chunk_record {
     struct keel_chunk_record** pool_link;
     struct keel_chunk_record* arena_next;
     struct keel_chunk_record* arena_prev;
-    atomic_uint binding;
+    KEEL_RT_ATOMIC(unsigned int) binding;
     arena_lease_t* arena;
     arena_lease_t* origin;
     int8_t* legacy_borrows;
@@ -64,7 +75,7 @@ struct arena_lease {
     chunk_chain_t available;
     chunk_chain_t oversized;
     keel_chunk_mgr_stats_t stats;
-    atomic_int state;
+    KEEL_RT_ATOMIC(int) state;
     /* Shared chunks keep the combined manager and lease alive after dispose. */
     size_t refs;
 };
@@ -86,9 +97,9 @@ typedef struct arena_cache {
     struct arena_cache* next;
     chunk_record_t* chunks[ARENA_CACHE_CAP];
     arena_mgr_t* managers[ARENA_CACHE_CAP];
-    atomic_uint chunk_count;
+    KEEL_RT_ATOMIC(unsigned int) chunk_count;
     unsigned manager_count;
-    _Atomic uint64_t reused;
+    KEEL_RT_ATOMIC(uint64_t) reused;
     uint64_t next_id;
     unsigned ids_left;
 } arena_cache_t;
@@ -98,28 +109,30 @@ static chunk_record_t* chunk_index[CHUNK_BUCKETS];
 static keel_chunk_pool_t global_chunks;
 static chunk_chain_t cached_arena_chunks;
 
-static atomic_int sanitize_mem;
+static KEEL_RT_ATOMIC(int) sanitize_mem;
 
 void keel_mem_set_sanitize(bool enabled) {
-    atomic_store_explicit(&sanitize_mem, enabled ? 2 : 1, memory_order_relaxed);
+    keel_rt_atomic_store(&sanitize_mem, enabled ? 2 : 1, memory_order_relaxed);
 }
 
 static bool sanitize_enabled(void) {
-    int state = atomic_load_explicit(&sanitize_mem, memory_order_relaxed);
+    int state = keel_rt_atomic_load(&sanitize_mem, memory_order_relaxed);
+#if !defined(__wasm__)
     if (!state) {
         const char* value = getenv("KEEL_SANITIZE_MEM");
         int initial = value && *value && strcmp(value, "0") != 0 ? 2 : 1;
-        if (atomic_compare_exchange_strong_explicit(&sanitize_mem, &state, initial,
+        if (keel_rt_atomic_cas(&sanitize_mem, &state, initial,
                                                     memory_order_relaxed, memory_order_relaxed)) {
             state = initial;
         }
     }
+#endif
     return state == 2;
 }
-static _Atomic uint64_t next_generation = 1;
-static _Atomic uint64_t next_owner_id = 1;
+static KEEL_RT_ATOMIC(uint64_t) next_generation = 1;
+static KEEL_RT_ATOMIC(uint64_t) next_owner_id = 1;
 static KEEL_THREAD_LOCAL uint64_t owner_id;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && (!defined(__wasm__) || !defined(__wasm_atomics__))
 static KEEL_THREAD_LOCAL arena_cache_t* local_cache;
 #endif
 static arena_cache_t* arena_caches;
@@ -127,6 +140,11 @@ static arena_cache_t* arena_caches;
 /* The gate protects the address index, pools, and shared reference counts.
  * Live arena metadata requires exclusive admission through the lease state.
  * Borrow guards hold no gate while client code uses the object. */
+#if defined(__wasm__)
+static keel_wasm_lock_t chunk_gate;
+static void lock_chunks(void) { keel_wasm_lock(&chunk_gate); }
+static void unlock_chunks(void) { keel_wasm_unlock(&chunk_gate); }
+#else
 #if defined(_WIN32)
 static keel_os_mutex_t chunk_gate;
 static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
@@ -147,6 +165,7 @@ static void lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
 #endif
 
 static void unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
+#endif
 
 static void chain_append(chunk_chain_t* chain, chunk_record_t* entry) {
     entry->arena_prev = chain->last;
@@ -182,7 +201,7 @@ static void release_arena_lease(arena_lease_t* lease) {
 
 static void detach_arena(chunk_record_t* entry) {
     if (!entry->arena) return;
-    atomic_store_explicit(&entry->binding, 0, memory_order_relaxed);
+    keel_rt_atomic_store(&entry->binding, 0, memory_order_relaxed);
     if (entry->origin) {
         release_arena_lease(entry->origin);
         entry->origin = NULL;
@@ -219,15 +238,26 @@ static void detach_chunk(chunk_record_t* entry) {
 
 static void delete_chunk(chunk_record_t* entry) {
     void* base = entry->base;
+#if defined(__wasm__)
+    size_t pages = entry->pages;
+    detach_chunk(entry);
+    keel_wasm_release_pages(base, pages);
+#else
     detach_chunk(entry);
     keel_aligned_free(base);
+#endif
 }
 
 static chunk_record_t* allocate_chunk(keel_chunk_pool_t* pool, size_t size) {
     chunk_record_t* entry = calloc(1, sizeof(*entry));
     if (!entry) return NULL;
-    atomic_init(&entry->binding, 0);
+    keel_rt_atomic_init(&entry->binding, 0);
+#if defined(__wasm__)
+    entry->pages = size / KEEL_CHUNK_SIZE;
+    entry->base = keel_wasm_acquire_pages(entry->pages);
+#else
     entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, size);
+#endif
     if (!entry->base) {
         free(entry);
         return NULL;
@@ -254,7 +284,10 @@ static void delete_first_chunk(chunk_chain_t* chain) {
 }
 
 static bool advise_chunk_reclaim(void* base) {
-#if defined(MADV_FREE)
+#if defined(__wasm__)
+    (void)base;
+    return false;
+#elif defined(MADV_FREE)
     return madvise(base, KEEL_CHUNK_SIZE, MADV_FREE) == 0;
 #elif defined(MADV_DONTNEED)
     return madvise(base, KEEL_CHUNK_SIZE, MADV_DONTNEED) == 0;
@@ -270,6 +303,21 @@ static void reclaim_arena_cache_overflow(void) {
     }
 }
 
+#if defined(__wasm__)
+#if !defined(__wasm_atomics__)
+static arena_cache_t* current_cache(void) { return local_cache; }
+static bool init_cache_key(void) { return true; }
+static bool set_cache(arena_cache_t* cache) {
+    local_cache = cache;
+    return true;
+}
+#else
+/* Without OS thread-exit hooks, use the shared pool for threaded WASM. */
+static arena_cache_t* current_cache(void) { return NULL; }
+static bool init_cache_key(void) { return false; }
+static bool set_cache(arena_cache_t* cache) { (void)cache; return false; }
+#endif
+#else
 static void destroy_thread_cache(arena_cache_t* cache) {
 #if !defined(_WIN32)
     local_cache = NULL;
@@ -278,9 +326,9 @@ static void destroy_thread_cache(arena_cache_t* cache) {
     arena_cache_t** link = &arena_caches;
     while (*link != cache) link = &(*link)->next;
     *link = cache->next;
-    unsigned count = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+    unsigned count = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
     global_chunks.checked_out -= count;
-    global_chunks.total_reused += atomic_load_explicit(&cache->reused, memory_order_relaxed);
+    global_chunks.total_reused += keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
     for (unsigned i = 0; i < count; ++i) delete_chunk(cache->chunks[i]);
     unlock_chunks();
     for (unsigned i = 0; i < cache->manager_count; ++i) free(cache->managers[i]);
@@ -339,14 +387,15 @@ static void drain_arena_cache(void) {
     while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
     unlock_chunks();
 }
+#endif
 
 static arena_cache_t* thread_cache(void) {
     arena_cache_t* cache = current_cache();
     if (cache || !init_cache_key()) return cache;
     cache = calloc(1, sizeof(*cache));
     if (!cache) return NULL;
-    atomic_init(&cache->chunk_count, 0);
-    atomic_init(&cache->reused, 0);
+    keel_rt_atomic_init(&cache->chunk_count, 0);
+    keel_rt_atomic_init(&cache->reused, 0);
     if (!set_cache(cache)) { free(cache); return NULL; }
     lock_chunks();
     cache->next = arena_caches;
@@ -357,18 +406,18 @@ static arena_cache_t* thread_cache(void) {
 
 static chunk_record_t* take_cached_chunk(arena_cache_t* cache) {
     if (!cache) return NULL;
-    unsigned count = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+    unsigned count = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
     if (!count) return NULL;
-    atomic_store_explicit(&cache->chunk_count, count - 1, memory_order_relaxed);
-    uint64_t reused = atomic_load_explicit(&cache->reused, memory_order_relaxed);
-    atomic_store_explicit(&cache->reused, reused + 1, memory_order_relaxed);
+    keel_rt_atomic_store(&cache->chunk_count, count - 1, memory_order_relaxed);
+    uint64_t reused = keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
+    keel_rt_atomic_store(&cache->reused, reused + 1, memory_order_relaxed);
     return cache->chunks[count - 1];
 }
 
 static uint64_t new_arena_id(arena_cache_t* cache) {
-    if (!cache) return atomic_fetch_add_explicit(&next_generation, 1, memory_order_relaxed);
+    if (!cache) return keel_rt_atomic_add(&next_generation, 1, memory_order_relaxed);
     if (!cache->ids_left) {
-        cache->next_id = atomic_fetch_add_explicit(&next_generation, ARENA_ID_BATCH,
+        cache->next_id = keel_rt_atomic_add(&next_generation, ARENA_ID_BATCH,
                                                    memory_order_relaxed);
         cache->ids_left = ARENA_ID_BATCH;
     }
@@ -477,10 +526,10 @@ keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
         stats.cached_chunks += cached_arena_chunks.count;
         /* Chunks held by a TLS cache remain indexed and reserved from the pool. */
         for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
-            unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+            unsigned cached = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
             stats.checked_out -= cached;
             stats.cached_chunks += cached;
-            stats.total_reused += atomic_load_explicit(&cache->reused, memory_order_relaxed);
+            stats.total_reused += keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
         }
     }
     unlock_chunks();
@@ -504,7 +553,7 @@ size_t keel_global_chunk_pool_large_count(void) {
 void keel_chunk_pool_reclaim_idle(void) {
     arena_cache_t* cache = current_cache();
     if (cache) {
-        unsigned count = atomic_exchange_explicit(&cache->chunk_count, 0, memory_order_acq_rel);
+        unsigned count = keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
         if (count) {
             lock_chunks();
             global_chunks.checked_out -= count;
@@ -522,7 +571,7 @@ size_t keel_chunk_pool_cached_count(void) {
     lock_chunks();
     count = cached_arena_chunks.count;
     for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
-        count += atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+        count += keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
     }
     unlock_chunks();
     return count;
@@ -567,17 +616,17 @@ static chunk_chain_t* arena_chain(chunk_record_t* entry) {
 
 /* A caller holding admission must release it before taking chunk_gate. */
 static enum arena_state admit_arena(arena_lease_t* lease) {
-    int state = atomic_load_explicit(&lease->state, memory_order_acquire);
+    int state = keel_rt_atomic_load(&lease->state, memory_order_acquire);
     for (;;) {
         if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
-            state = atomic_load_explicit(&lease->state, memory_order_acquire);
+            state = keel_rt_atomic_load(&lease->state, memory_order_acquire);
             continue;
         }
         int busy;
         if (state == ARENA_PRIVATE) busy = ARENA_PRIVATE_BUSY;
         else if (state == ARENA_SHARED) busy = ARENA_SHARED_BUSY;
         else return state;
-        if (atomic_compare_exchange_strong_explicit(&lease->state, &state, busy,
+        if (keel_rt_atomic_cas(&lease->state, &state, busy,
                                                     memory_order_acquire, memory_order_acquire)) {
             return busy;
         }
@@ -585,7 +634,7 @@ static enum arena_state admit_arena(arena_lease_t* lease) {
 }
 
 static void publish_arena(arena_lease_t* lease, enum arena_state state) {
-    atomic_store_explicit(&lease->state, state, memory_order_release);
+    keel_rt_atomic_store(&lease->state, state, memory_order_release);
 }
 
 static void leave_arena(arena_lease_t* lease, enum arena_state state) {
@@ -632,7 +681,7 @@ static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool share
     entry->arena = &mgr->lease;
     chain_append(arena_chain(entry), entry);
     if (entry->kind == CHUNK_ARENA) mgr->current = entry;
-    atomic_store_explicit(&entry->binding, ARENA_BOUND, memory_order_release);
+    keel_rt_atomic_store(&entry->binding, ARENA_BOUND, memory_order_release);
 }
 
 static keel_chunk_mgr_t* create_chunk_mgr(int64_t budget_bytes, bool modal) {
@@ -644,7 +693,7 @@ static keel_chunk_mgr_t* create_chunk_mgr(int64_t budget_bytes, bool modal) {
     } else {
         mgr = malloc(sizeof(*mgr));
         if (!mgr) return NULL;
-        atomic_init(&mgr->lease.state, ARENA_PRIVATE_BUSY);
+        keel_rt_atomic_init(&mgr->lease.state, ARENA_PRIVATE_BUSY);
     }
     chunk_record_t* entry = take_cached_chunk(cache);
     if (!entry) {
@@ -653,7 +702,7 @@ static keel_chunk_mgr_t* create_chunk_mgr(int64_t budget_bytes, bool modal) {
         unlock_chunks();
         if (!entry) { free(mgr); return NULL; }
     }
-    if (!owner_id) owner_id = atomic_fetch_add_explicit(&next_owner_id, 1, memory_order_relaxed);
+    if (!owner_id) owner_id = keel_rt_atomic_add(&next_owner_id, 1, memory_order_relaxed);
     mgr->owner_id = owner_id;
     mgr->modal = modal;
     mgr->island_flags = 0;
@@ -700,7 +749,7 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
     arena_lease_t* lease = &mgr->lease;
     bool pinned = false;
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
-        unsigned old = atomic_fetch_and_explicit(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
+        unsigned old = keel_rt_atomic_and(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
         pinned |= (old & ARENA_PINNED) != 0;
     }
     if (sanitize_enabled()) poison_arena_chain(&lease->available);
@@ -717,7 +766,7 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
         entry->arena = NULL;
         cache->chunks[cached++] = entry;
     }
-    atomic_store_explicit(&cache->chunk_count, cached, memory_order_relaxed);
+    keel_rt_atomic_store(&cache->chunk_count, cached, memory_order_relaxed);
 }
 
 static void retire_shared(arena_mgr_t* mgr) {
@@ -751,7 +800,7 @@ static bool try_retire_cached(arena_mgr_t* mgr) {
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return state == ARENA_RETIRED_CACHED;
     arena_cache_t* cache = current_cache();
     if (!mgr->modal && cache && !lease->oversized.count && !lease->stats.active_borrows) {
-        unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
+        unsigned cached = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
         if (cached <= ARENA_CACHE_HOT_CHUNKS &&
             lease->available.count <= ARENA_CACHE_HOT_CHUNKS - cached) {
             retire_cached(mgr, cache, cached);
@@ -836,8 +885,10 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
 
 static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
     keel_managed_ref_t ref = {NULL, 0};
-    if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START ||
-        size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
+    if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START) return ref;
+#if SIZE_MAX > INT64_MAX
+    if (size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
+#endif
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
     bool needs_gate = false;
@@ -875,7 +926,7 @@ static bool arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {
 static bool admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
                             bool ending, enum arena_state* admitted) {
     unsigned expected = ARENA_BOUND;
-    if (!atomic_compare_exchange_strong_explicit(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
+    if (!keel_rt_atomic_cas(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
                                                 memory_order_acquire, memory_order_relaxed)) return false;
     arena_lease_t* lease = entry->arena;
     enum arena_state state = admit_arena(lease);
@@ -888,7 +939,7 @@ static bool admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64
     } else {
         leave_arena(lease, state);
     }
-    atomic_fetch_and_explicit(&entry->binding, ~ARENA_PINNED, memory_order_release);
+    keel_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
     return valid;
 }
 
@@ -945,7 +996,7 @@ static bool add_slab(keel_pool_mgr_t* mgr) {
     if (!entry) { free(slab); return false; }
     keel_chunk_hdr_t* hdr = entry->base;
     memset(hdr, 0, sizeof(*hdr));
-    hdr->generation = atomic_fetch_add_explicit(&next_generation, 1, memory_order_relaxed);
+    hdr->generation = keel_rt_atomic_add(&next_generation, 1, memory_order_relaxed);
     hdr->used_bytes = SLAB_START;
     entry->kind = CHUNK_SLAB;
     entry->slab = slab;
@@ -972,7 +1023,7 @@ keel_managed_ref_t keel_pool_mgr_alloc_raw(keel_pool_mgr_t* mgr) {
         pool_slot_t* slot = mgr->free_slots;
         mgr->free_slots = slot->next_free;
         if (slot->generation) ++mgr->stats.total_reused;
-        slot->generation = atomic_fetch_add_explicit(&next_generation, 1, memory_order_relaxed);
+        slot->generation = keel_rt_atomic_add(&next_generation, 1, memory_order_relaxed);
         slot->live = true;
         ++mgr->stats.live_objects;
         size_t offset = SLAB_START + (size_t)(slot - slot->slab->slots) * mgr->stride;
@@ -1145,7 +1196,7 @@ keel_island_t* keel_island_create(int64_t budget_bytes) {
         return NULL;
     }
     island->mgr_id = island->chunk_mgr->mgr_id;
-    atomic_init(&island->island_refs, 0);
+    keel_rt_atomic_init(&island->island_refs, 0);
     return island;
 }
 
@@ -1239,20 +1290,20 @@ keel_island_t* keel_island_freeze(keel_island_t* island) {
     enum arena_state state = admit_arena(&mgr->lease);
     mgr->island_flags = KEEL_CHUNK_FROZEN;
     island->mode = KEEL_ISLAND_FROZEN_RO;
-    atomic_store_explicit(&island->island_refs, 1, memory_order_relaxed);
+    keel_rt_atomic_store(&island->island_refs, 1, memory_order_relaxed);
     leave_arena(&mgr->lease, state);
     return island;
 }
 
 keel_island_t* keel_island_retain_frozen(keel_island_t* island) {
     if (!island_require_frozen(island)) return NULL;
-    uint64_t refs = atomic_load_explicit(&island->island_refs, memory_order_relaxed);
+    uint64_t refs = keel_rt_atomic_load(&island->island_refs, memory_order_relaxed);
     do {
         if (!refs || refs == UINT64_MAX) {
             keel_trap("invalid frozen island retain");
             return NULL;
         }
-    } while (!atomic_compare_exchange_weak_explicit(&island->island_refs, &refs, refs + 1,
+    } while (!keel_rt_atomic_cas_weak(&island->island_refs, &refs, refs + 1,
                                                     memory_order_relaxed, memory_order_relaxed));
     return island;
 }
@@ -1395,7 +1446,7 @@ void* keel_island_adopt(keel_island_t* parent, keel_island_t* child) {
 /* A zero-ref island belongs exclusively to the release worklist. Iteration
  * permits arbitrary DAG depth with no extra allocations or native recursion. */
 static void island_drop_ref(keel_island_t* island, keel_island_t** pending) {
-    if (atomic_fetch_sub_explicit(&island->island_refs, 1, memory_order_acq_rel) == 1) {
+    if (keel_rt_atomic_sub(&island->island_refs, 1, memory_order_acq_rel) == 1) {
         island->release_next = *pending;
         *pending = island;
     }

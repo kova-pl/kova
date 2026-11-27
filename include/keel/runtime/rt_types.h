@@ -25,8 +25,21 @@ typedef struct {
             uint8_t meta;
         } sso;
         struct {
+#if UINTPTR_MAX == UINT32_MAX
+#ifdef __cplusplus
+            alignas(8)
+#else
+            _Alignas(8)
+#endif
+#endif
             const uint8_t* ptr;
+#if UINTPTR_MAX == UINT32_MAX
+            uint32_t ptr_high;
+#endif
             keel_chunk_mgr_t* owner_island;
+#if UINTPTR_MAX == UINT32_MAX
+            uint32_t owner_high;
+#endif
             uint32_t len;
             uint8_t pad[3];
             uint8_t meta;
