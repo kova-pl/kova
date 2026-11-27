@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::build { class PathVirtualizer; }
+namespace keel::build { class PathVirtualizer; struct WasmTraceSymbols; }
 
 namespace keel::codegen {
 
@@ -79,6 +79,8 @@ struct CodegenOptions {
     // Optional workspace and package mappings for line-table source paths.
     // Unmapped absolute sources are named by their basename.
     const build::PathVirtualizer* path_virtualizer = nullptr;
+    build::WasmTraceSymbols* wasm_trace = nullptr;
+    bool instrument_wasm_trace = false;
 };
 
 struct CodegenTimings {
@@ -94,6 +96,8 @@ struct CodegenTimings {
 [[nodiscard]] bool append_wasm_archive_exports(const std::string& path, std::vector<std::string>& libraries,
                                                std::string& error);
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
+[[nodiscard]] bool measure_wasm_trace_functions(const std::string& object, build::WasmTraceSymbols& symbols,
+                                                 std::string& error);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
                                           KirModuleContracts& contracts, std::string& error);
 

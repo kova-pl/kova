@@ -37,12 +37,17 @@ struct WasmTraceFunction {
     uint64_t raw_bytes = 0;
     bool no_suspend = false;
     std::vector<WasmTraceCall> calls;
+    bool is_pub = false;
+    WasmLayer layer = WasmLayer::L1;
 
     static constexpr auto fields = std::tuple{
         std::pair{"fn_id", &WasmTraceFunction::fn_id}, std::pair{"name", &WasmTraceFunction::name},
         std::pair{"package", &WasmTraceFunction::package}, std::pair{"file", &WasmTraceFunction::file},
         std::pair{"line", &WasmTraceFunction::line}, std::pair{"raw_bytes", &WasmTraceFunction::raw_bytes},
         std::pair{"no_suspend", &WasmTraceFunction::no_suspend}, std::pair{"calls", &WasmTraceFunction::calls},
+        std::pair{"is_no_suspend", &WasmTraceFunction::no_suspend},
+        std::pair{"static_callees", &WasmTraceFunction::calls},
+        std::pair{"is_pub", &WasmTraceFunction::is_pub}, std::pair{"layer", &WasmTraceFunction::layer},
     };
 };
 
@@ -76,6 +81,7 @@ struct WasmTraceSymbols {
     std::vector<WasmTraceFunction> functions;
     std::vector<WasmTraceImport> imports;
     std::map<std::string, std::string> source_hashes;  // Project-relative path -> BLAKE3 of exact source bytes.
+    std::string target;
 
     static constexpr auto fields = std::tuple{
         std::pair{"build_id", &WasmTraceSymbols::build_id}, std::pair{"entry", &WasmTraceSymbols::entry},
@@ -83,6 +89,7 @@ struct WasmTraceSymbols {
         std::pair{"eager_std_bytes", &WasmTraceSymbols::eager_std_bytes},
         std::pair{"packages", &WasmTraceSymbols::packages}, std::pair{"functions", &WasmTraceSymbols::functions},
         std::pair{"imports", &WasmTraceSymbols::imports}, std::pair{"source_hashes", &WasmTraceSymbols::source_hashes},
+        std::pair{"target", &WasmTraceSymbols::target},
     };
 
     [[nodiscard]] std::string json() const;
@@ -405,6 +412,10 @@ T decode(const Json& json) {
             if (json.at("schema").text() != T::schema) invalid("unexpected WASM JSON schema");
         T value{};
         const auto field = [&](std::string_view key, auto& member) {
+            if constexpr (std::is_same_v<T, WasmTraceFunction> || std::is_same_v<T, WasmTraceSymbols>) {
+                if (json.at(key).source.empty() && (key == "target" || key == "is_pub" || key == "layer" ||
+                    key == "is_no_suspend" || key == "static_callees")) return;
+            }
             try {
                 member = decode<std::remove_cvref_t<decltype(member)>>(json.at(key));
             } catch (const std::invalid_argument& error) {

@@ -30,6 +30,8 @@ struct Options {
     build::ReleaseSymbols release_symbols = build::ReleaseSymbols::None;
     int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
     bool wasm_debug = false;
+    bool wasm_trace = false;
+    std::string keep_object;
     std::string wasm_static_manifest;
     std::string wasm_base_url;
     std::string init_mode = "bin";

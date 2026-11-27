@@ -22,6 +22,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/wasm_chunks.hpp"
+#include "keel/build/wasm_split.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
 #include "keel/driver/stage1_bridge.hpp"
@@ -318,7 +319,7 @@ void print_usage(std::ostream& out) {
         << "  keelc fetch [project_dir] [--update] [--offline]\n"
         << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [optimization] [--release-symbols=none|line-tables]\n"
-        << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered]\n"
+        << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered] [--wasm-trace]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -921,6 +922,8 @@ int run_cli(int argc, char** argv) {
             opts.track_alloc = arg.substr(14);
         } else if (arg.starts_with("--target=")) {
             opts.target_triple = std::string(arg.substr(9));
+        } else if (arg == "--wasm-trace") {
+            opts.wasm_trace = true;
         } else if (arg.starts_with("--wasm-chunks=")) {
             const auto mode = arg.substr(14);
             if (mode == "layered") wasm_chunks = build::WasmChunkMode::Layered;
@@ -1112,6 +1115,36 @@ struct WasmProgramPlan {
     std::map<std::string, build::WasmMonoHome> specializations;
 };
 
+fs::path wasm_project_root(std::string_view input, const ProjectImportContext& project) {
+    return fs::weakly_canonical(project.root.empty() ? fs::absolute(input).parent_path() : fs::path(project.root));
+}
+
+std::string trace_source_path(const fs::path& path, const fs::path& root) {
+    const auto relative = fs::weakly_canonical(path).lexically_relative(root).generic_string();
+    return build::wasm_split_detail::project_source(relative) ? relative : std::string{};
+}
+
+void populate_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChunkPlan& plan) {
+    symbols.entry = plan.entry;
+    for (const auto& [name, chunk] : plan.chunks) {
+        symbols.packages.push_back({name, chunk.layer, 0});
+        for (const auto& dependency : chunk.dependencies) {
+            if (std::ranges::none_of(symbols.imports, [&](const auto& import) {
+                    return import.source_package == name && import.target_package == dependency;
+                })) symbols.imports.push_back({{}, name, dependency, false});
+        }
+    }
+    std::ranges::sort(symbols.imports, {}, [](const auto& import) {
+        return std::tuple{import.file, import.source_package, import.target_package, import.is_lazy};
+    });
+}
+
+void measure_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChunkPlan& plan,
+                          const fs::path& destination) {
+    for (auto& package : symbols.packages)
+        package.raw_bytes = fs::file_size(destination / plan.chunks.at(package.name).url);
+}
+
 void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& program,
                             const sema::SemaResult& sema, const std::map<fs::path, std::string>& source_owners) {
     auto& plan = program_plan.chunks;
@@ -1242,7 +1275,8 @@ void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& 
 }
 
 WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
-                                 WasmBaseInputs& base, const Options& options) {
+                                 WasmBaseInputs& base, const Options& options,
+                                 build::WasmTraceSymbols* trace = nullptr, const fs::path& root = {}) {
     const int opt_level = options.opt_level >= 0 ? options.opt_level : options.release_opt ? 3 : 0;
     std::map<std::string, WasmPackageInput> packages;
     const std::string std_core(build::WasmChunkPlan::std_core);
@@ -1278,6 +1312,10 @@ WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaR
             metadata_ast.package_path = {name};
         }
         owners.emplace(path, name);
+        if (trace && !build::is_wasm_base_package(name)) {
+            const auto relative = trace_source_path(path, root);
+            if (!relative.empty()) trace->source_hashes[relative] = build::blake3_hex(file->text());
+        }
         auto& input = packages[name];
         input.package.name = name;
         if (!semantic_fp.empty()) input.package.semantic_fingerprint = std::move(semantic_fp);
@@ -1300,6 +1338,8 @@ WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaR
             if (import.path.empty()) continue;
             auto dependency = wasm_import_package(source, import, owners, packages);
             if (dependency == owner->second) continue;
+            if (trace) trace->imports.push_back({trace_source_path(source.source_path, root),
+                                               owner->second, dependency, import.is_lazy});
             auto& dependencies = import.is_lazy ? package.lazy_imports : package.eager_imports;
             dependencies.push_back(std::move(dependency));
         }
@@ -1538,7 +1578,48 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
     return true;
 }
 
+int analyze_wasm_trace_cli(int argc, char** argv) {
+    constexpr std::string_view usage =
+        "usage: keelc wasm analyze-trace <trace.json> --symbols <symbols.json> [--out <report.json>] [--plan-out <plan.json>]";
+    fs::path trace, symbols, output, plan_output;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        const auto option = arg.substr(0, arg.find('='));
+        auto* path = option == "--symbols" ? &symbols : option == "--trace" ? &trace :
+            option == "--out" || option == "--output" ? &output : option == "--plan-out" ? &plan_output : nullptr;
+        if (arg == "--help" || arg == "-h") {
+            std::cout << usage << '\n';
+            return 0;
+        }
+        if (path && path->empty() && arg.size() > option.size() + 1) *path = arg.substr(option.size() + 1);
+        else if (path && path->empty() && arg == option && i + 1 < argc && argv[i + 1][0] != '-') *path = argv[++i];
+        else if (trace.empty() && !arg.starts_with('-')) trace = arg;
+        else {
+            std::cerr << usage << '\n';
+            return 2;
+        }
+    }
+    if (trace.empty() || symbols.empty()) {
+        std::cerr << usage << '\n';
+        return 2;
+    }
+    try {
+        const auto report = build::analyze_wasm_trace(build::WasmTraceSymbols::parse(read_wasm_input(symbols)),
+                                                     build::WasmRuntimeTrace::parse(read_wasm_input(trace)));
+        if (!plan_output.empty() && !write_atomic(plan_output, report.recommended_plan.json()))
+            throw std::runtime_error("cannot write split plan `" + plan_output.string() + "`");
+        if (output.empty()) std::cout << report.json() << '\n';
+        else if (!write_atomic(output, report.json()))
+            throw std::runtime_error("cannot write trace report `" + output.string() + "`");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int run_wasm_cli(int argc, char** argv) {
+    if (argc >= 3 && std::string_view(argv[2]) == "analyze-trace") return analyze_wasm_trace_cli(argc, argv);
     constexpr std::string_view usage =
         "usage: keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...]";
     if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
@@ -1614,6 +1695,48 @@ struct WasmChunkSymbols {
     std::map<std::string, std::set<std::string>> relocated_definitions;
     bool stage1_abi = false;
 };
+
+void build_wasm_trace(const ir::IrModule& program, build::WasmTraceSymbols& symbols,
+                      const Options& opts, codegen::CodegenOptions codegen_options,
+                      const codegen::KirSourceLocationTable* locations = nullptr,
+                      std::string_view keep_object = {}) {
+    const auto output = opts.output_specified ? fs::path(opts.output_path) : fs::path("a.wasm");
+    const auto trace_library = codegen::wasm_runtime_pack(opts.target_triple, "trace", false);
+    if (trace_library.empty()) throw std::runtime_error("WASM trace runtime archive is unavailable");
+    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-trace-");
+    const auto object = (scratch.path / "trace.o").string();
+    const auto baseline = (scratch.path / "baseline.wasm").string();
+    auto libraries = opts.extra_libs;
+    codegen::append_wasm_runtime_libraries(opts.target_triple, libraries);
+    symbols.target = opts.target_triple;
+    std::ranges::sort(symbols.functions, {}, &build::WasmTraceFunction::name);
+    if (symbols.functions.size() > 65536) throw std::runtime_error("WASM trace supports up to 65536 functions");
+    for (auto& fn : symbols.functions) {
+        const auto package = std::ranges::find(symbols.packages, fn.package, &build::WasmTracePackage::name);
+        if (package != symbols.packages.end()) fn.layer = package->layer;
+    }
+    codegen_options.wasm_trace = &symbols;
+    codegen::LlvmBackend backend;
+    std::string error;
+    if (!backend.compile_object(program, object, error, codegen_options, locations) ||
+        !codegen::measure_wasm_trace_functions(object, symbols, error) ||
+        !backend.link_wasm({object}, baseline, error, codegen_options, libraries)) throw std::runtime_error(error);
+    symbols.monolithic_app_bytes = fs::file_size(baseline);
+    for (auto& package : symbols.packages) {
+        if (package.raw_bytes != 0) continue;
+        for (const auto& fn : symbols.functions)
+            if (fn.package == package.name) package.raw_bytes += fn.raw_bytes;
+    }
+    codegen_options.instrument_wasm_trace = true;
+    libraries.push_back(trace_library);
+    const auto traced_object = keep_object.empty() ? object : std::string(keep_object);
+    if (!backend.compile_object(program, traced_object, error, codegen_options, locations) ||
+        !backend.link_wasm({traced_object}, output.string(), error, codegen_options, libraries))
+        throw std::runtime_error(error);
+    symbols.build_id = symbols.fingerprint(build::blake3_hex(read_wasm_input(output)));
+    if (!write_atomic(output.string() + ".symbols.json", symbols.json()))
+        throw std::runtime_error("cannot write WASM trace symbols");
+}
 
 void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& program,
                         const WasmChunkSymbols& symbols, const fs::path& destination, const fs::path& root,
@@ -1736,6 +1859,8 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     const auto resolve = [&](const fs::path& path) { return fs::weakly_canonical(input.parent_path() / path); };
     std::map<fs::path, std::string> owners;
     std::map<std::string, build::WasmPackage> packages;
+    build::WasmTraceSymbols trace;
+    const auto trace_root = wasm_project_root(opts.input_path, project);
     WasmBaseInputs base(opts.target_triple);
     const auto std_core = std::string(build::WasmChunkPlan::std_core);
     base.add_standard(std_core, packages);
@@ -1757,6 +1882,10 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
                 throw std::runtime_error("modified bundled WASM package `" + name + "`");
             base.add_standard(name, packages);
         } else {
+            if (opts.wasm_trace) {
+                const auto relative = trace_source_path(path, trace_root);
+                if (!relative.empty()) trace.source_hashes[relative] = build::blake3_hex(source);
+            }
             auto& package = packages[name];
             package.name = name;
             package.sources.emplace(path.filename().string(), std::move(source));
@@ -1771,6 +1900,8 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
         for (const auto& import : file.imports) {
             const auto provider = owners.find(resolve(import.resolved_path));
             if (provider == owners.end() || provider->second == name) continue;
+            if (opts.wasm_trace) trace.imports.push_back({trace_source_path(path, trace_root), name,
+                                                        provider->second, import.is_lazy});
             auto& imports = import.is_lazy ? package.lazy_imports : package.eager_imports;
             imports.push_back(provider->second);
         }
@@ -1827,6 +1958,29 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     inputs.push_back(base.runtime(build::WasmChunkPlan::runtime));
     for (const auto& pack : packs) inputs.push_back(base.runtime(pack));
     auto plan = build::WasmChunkPlanner::plan(entry, base.abi, opts.opt_level, std::move(inputs));
+    if (opts.wasm_trace) {
+        populate_trace_layout(trace, plan);
+        if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
+            const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
+            build_wasm_program(plan, program, symbols, baseline.path, trace_root, base, opts, effects);
+            measure_trace_layout(trace, plan, baseline.path);
+        }
+        for (const auto& fn : program.functions) {
+            if (fn.is_extern || fn.from_metadata || fn.package_name.empty() || !plan.chunks.contains(fn.package_name))
+                continue;
+            const auto& loc = locations.functions.at(fn.name);
+            const auto effect = effects.may_suspend.find(fn.name);
+            auto file = trace_source_path(resolve(loc.file), trace_root);
+            if (file.empty()) file = fs::path(loc.file).filename().generic_string();
+            trace.functions.push_back({.name = fn.name, .package = fn.package_name, .file = std::move(file),
+                .line = loc.first.line, .no_suspend = effect != effects.may_suspend.end() && !effect->second,
+                .is_pub = loc.is_pub});
+        }
+        build_wasm_trace(program, trace, opts, {.opt_level = opts.opt_level, .verify_llvm = true,
+            .target_triple = opts.target_triple, .wasm_debug = opts.wasm_debug, .contracts = &effects}, &locations,
+            opts.keep_object);
+        return 0;
+    }
     if (!opts.wasm_static_manifest.empty()) {
         const auto manifest = build::WasmStaticManifest::parse(read_wasm_input(opts.wasm_static_manifest));
         plan.apply_static_manifest(manifest, base.target, opts.wasm_base_url);
@@ -1847,6 +2001,11 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
+    if (opts.wasm_trace && (layered || opts.command != Options::Command::Build ||
+        (opts.target_triple != wasm32_target_triple && opts.target_triple != "wasm64-unknown-unknown"))) {
+        std::cerr << "--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build\n";
+        return 2;
+    }
     if (is_wasm && (opts.command == Options::Command::Run || opts.command == Options::Command::Test ||
                     opts.shared_library)) {
         std::cerr << "use keelc build with a WebAssembly target and run the output in a WebAssembly host\n";
@@ -2122,6 +2281,54 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     if (opts.command == Options::Command::Check || opts.command == Options::Command::Lint) {
         if (opts.json_diag) report_diagnostics();
         return 0;
+    }
+
+    if (opts.wasm_trace) {
+        try {
+            build::WasmTraceSymbols trace;
+            const auto root = wasm_project_root(opts.input_path, project);
+            WasmBaseInputs base(eff.target_triple);
+            const auto plan = plan_wasm_chunks(prog, sema_res, base, opts, &trace, root);
+            populate_trace_layout(trace, plan.chunks);
+            if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
+                const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
+                build_wasm_chunks(plan, ir_mod, sema_res, baseline.path, root, base, opts);
+                measure_trace_layout(trace, plan.chunks, baseline.path);
+            }
+            std::map<std::pair<std::string, uint32_t>, const DeclNode*> declarations;
+            for (const auto id : prog.merged_file.decls) {
+                const auto& decl = prog.ast.decls.get(id.index);
+                declarations.emplace(std::pair{decl.package_name, decl.span.offset}, &decl);
+            }
+            for (const auto& fn : ir_mod.functions) {
+                if (fn.is_extern || fn.from_metadata) continue;
+                auto package = fn.package_name.empty() ? trace.entry : fn.package_name;
+                if (package == wasm_core_package) package = build::WasmChunkPlan::std_core;
+                if (!plan.chunks.chunks.contains(package)) continue;
+                build::WasmTraceFunction symbol{.name = fn.name, .package = std::move(package)};
+                if (const auto* fn_symbol = sema_res.symbols.lookup_fn(fn.name)) {
+                    symbol.is_pub = fn_symbol->is_pub;
+                    symbol.no_suspend = (fn_symbol->effects & NoSuspend) != 0;
+                    if (const auto decl = declarations.find({fn.package_name, fn_symbol->span.offset});
+                        decl != declarations.end()) {
+                        const auto& path = decl->second->source_path;
+                        symbol.file = trace_source_path(path, root);
+                        if (symbol.file.empty()) symbol.file = fs::path(path).filename().generic_string();
+                        for (const auto& source : prog.sources) {
+                            if (source->path() != path) continue;
+                            symbol.line = source->line_col(decl->second->span.offset).line;
+                            break;
+                        }
+                    }
+                }
+                trace.functions.push_back(std::move(symbol));
+            }
+            build_wasm_trace(ir_mod, trace, eff, codegen_opts);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
     }
 
     if (layered) {
@@ -4360,6 +4567,31 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
     const auto& project = host_project(handle);
     return execute_impl(options, &project.overlay, build::WasmChunkMode::Layered,
                         {project.root, project.x_dependency}, stage1_kir);
+}
+
+extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
+                                        int64_t opt_level, const char* output, const char* keep_object,
+                                        int64_t wasm_debug, const char* libraries, const char* kir) {
+    Options options;
+    options.command = Options::Command::Build;
+    options.wasm_trace = true;
+    options.input_path = input;
+    options.target_triple = target;
+    options.opt_level = static_cast<int>(opt_level);
+    options.output_path = output;
+    options.output_specified = true;
+    options.keep_object = keep_object;
+    options.wasm_debug = wasm_debug != 0;
+    std::istringstream input_libraries(libraries);
+    for (std::string library; std::getline(input_libraries, library);)
+        if (!library.empty()) options.extra_libs.push_back(std::move(library));
+    const auto& project = host_project(handle);
+    try {
+        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
 }
 
 extern "C" int64_t keel_host_project_input_count(int64_t handle) {

@@ -2,6 +2,7 @@
 #include "llvm_stackless.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/wasm_chunks.hpp"
+#include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
@@ -4280,6 +4281,60 @@ void run_coroutine_passes(llvm::Module& module, llvm::ModuleAnalysisManager& mam
     coro.run(module, mam);
 }
 
+void prepare_wasm_trace(llvm::Module& module, build::WasmTraceSymbols& symbols) {
+    std::unordered_map<const llvm::Function*, uint32_t> ids;
+    for (uint32_t id = 0; id < symbols.functions.size(); ++id) {
+        auto& symbol = symbols.functions[id];
+        symbol.fn_id = id;
+        if (auto* fn = module.getFunction("keel_fn_" + symbol.name); fn && !fn->isDeclaration()) {
+            ids.emplace(fn, id);
+            fn->addFnAttr("keel.trace.id", std::to_string(id));
+        }
+    }
+    for (const auto& [fn, id] : ids) {
+        auto& calls = symbols.functions[id].calls;
+        calls.clear();
+        std::set<std::pair<uint32_t, uint32_t>> edges;
+        for (const auto& block : *fn) {
+            for (const auto& instruction : block) {
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                if (!call) continue;
+                const auto line = call->getDebugLoc() ? call->getDebugLoc().getLine() : 0;
+                if (const auto* target = llvm::dyn_cast<llvm::Function>(call->getCalledOperand()->stripPointerCasts())) {
+                    if (const auto it = ids.find(target); it != ids.end()) edges.emplace(it->second, line);
+                } else if (!call->isInlineAsm()) {
+                    for (const auto& [candidate, target_id] : ids) {
+                        if (candidate->hasAddressTaken()) edges.emplace(target_id, line);
+                    }
+                }
+            }
+        }
+        for (const auto& [callee, line] : edges) calls.push_back({callee, false, line});
+    }
+}
+
+void instrument_wasm_trace(llvm::Module& module) {
+    auto& ctx = module.getContext();
+    auto* i32 = llvm::Type::getInt32Ty(ctx);
+    const auto enter = module.getOrInsertFunction("keel_wasm_trace_enter", i32, i32);
+    const auto leave = module.getOrInsertFunction("keel_wasm_trace_leave", llvm::Type::getVoidTy(ctx), i32);
+    for (auto& fn : module) {
+        if (fn.isDeclaration() || !fn.hasFnAttribute("keel.trace.id")) continue;
+        unsigned id = 0;
+        if (fn.getFnAttribute("keel.trace.id").getValueAsString().getAsInteger(10, id)) continue;
+        // CoroSplit preserves the attribute on resume functions. Each native
+        // activation restores its caller before returning or suspending.
+        llvm::IRBuilder<> builder(&*fn.getEntryBlock().getFirstInsertionPt());
+        auto* caller = builder.CreateCall(enter, {builder.getInt32(id)});
+        caller->setDoesNotThrow();
+        for (auto& block : fn) {
+            if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) continue;
+            builder.SetInsertPoint(block.getTerminator());
+            builder.CreateCall(leave, {caller})->setDoesNotThrow();
+        }
+    }
+}
+
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, const CodegenOptions& opts,
@@ -4297,6 +4352,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                              std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
+    if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
     // String indexing and explicit byte-length calls share this runtime
     // symbol. LLVM can reuse the length until a possible write to the string.
     if (auto* length = module->getFunction("keel_str_byte_len");
@@ -4366,6 +4422,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                         chunk && chunk->exports.contains("main"), compact_wasm)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
+    if (opts.instrument_wasm_trace) instrument_wasm_trace(*module);
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
         for (auto& fn : *module) {
             auto name = fn.getName();
@@ -4560,6 +4617,10 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
         args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined", "--gc-sections"});
     } else {
         args.insert(args.end(), {"--no-entry", "--gc-sections", "--export-if-defined=keel_fn_main"});
+        if (opts.instrument_wasm_trace) {
+            args.insert(args.end(), {"--undefined=keel_wasm_trace_reset", "--export=keel_wasm_trace_reset",
+                "--undefined=keel_wasm_trace_overflowed", "--export=keel_wasm_trace_overflowed"});
+        }
         // The runtime archive is optional for raw object links. A standalone
         // compiler build includes it and must expose the full host bridge.
         const auto core = wasm_runtime_library(opts.target_triple);
@@ -4585,6 +4646,32 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
     error_out.clear();
     const auto result = lld::lldMain(args, out, errors, {{lld::Wasm, &lld::wasm::link}});
     return result.retCode == 0;
+}
+
+bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbols& symbols,
+                                  std::string& error) {
+    const auto buffer = llvm::MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    if (!buffer) {
+        error = buffer.getError().message();
+        return false;
+    }
+    auto failure = llvm::Error::success();
+    const llvm::object::WasmObjectFile object((*buffer)->getMemBufferRef(), failure);
+    if (failure) {
+        error = llvm::toString(std::move(failure));
+        return false;
+    }
+    std::unordered_map<std::string, build::WasmTraceFunction*> names;
+    for (auto& fn : symbols.functions) names.emplace("keel_fn_" + fn.name, &fn);
+    for (const auto& symbol : object.symbols()) {
+        const auto& wasm = object.getWasmSymbol(symbol);
+        if (!wasm.isTypeFunction() || wasm.isUndefined()) continue;
+        auto name = wasm.Info.Name;
+        if (!names.contains(name.str())) name = name.split(".sl").first;
+        const auto found = names.find(name.str());
+        if (found != names.end()) found->second->raw_bytes += object.getSymbolSize(symbol);
+    }
+    return true;
 }
 
 static std::string native_runtime_archive(const char* built_path, const char* installed_name) {
