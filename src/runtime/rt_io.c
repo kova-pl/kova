@@ -2092,11 +2092,19 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
 
     uint64_t deadline_ns = cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
     if (offload_expired(deadline_ns)) return KEEL_IO_WOULD_BLOCK;
+    /* `job` and the caller's `arg` live on this coroutine's stack. A foreign
+     * offload worker may retain pointers into either until completion, so keep
+     * the stack mapped in place for the whole publication window. */
+    bool pin = keel_carrier_may_freeze();
+    if (pin) keel_coro_pin_freeze();
     offload_job_t job = {
         .pool = pool, .fn = fn, .arg = arg, .deadline_ns = deadline_ns, .status = KEEL_IO_OTHER
     };
     job.waker = keel_coro_arm_waker();
-    if (!job.waker.target) return KEEL_IO_OTHER;
+    if (!job.waker.target) {
+        if (pin) keel_coro_unpin_freeze();
+        return KEEL_IO_OTHER;
+    }
 
     keel_os_mutex_lock(&pool->gate);
     ++pool->users;
@@ -2153,6 +2161,7 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
     keel_os_mutex_unlock(&pool->gate);
 
     if (job.status == KEEL_IO_OK && out_res) *out_res = job.result;
+    if (pin) keel_coro_unpin_freeze();
     return job.status;
 }
 
