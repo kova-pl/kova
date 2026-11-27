@@ -13,6 +13,7 @@ struct Item {
     qty: i64,
     keep: bool,
     payload: String,
+    zones: Vec[i64],
 }
 
 struct Record {
@@ -46,8 +47,14 @@ fn read_item(cursor: JsonCursor) -> Result[Item, JsonDecodeErr] {
     let keep = try cursor.read_bool()
     try field(cursor, "payload")
     let payload = try cursor.read_string()
+    try field(cursor, "zones")
+    try cursor.expect_array_start()
+    let zones = Vec[i64].with_capacity(2)
+    while try cursor.next_array_elem() {
+        zones.push(try cursor.read_i64())
+    }
     try end_object(cursor)
-    return Ok(Item { sku: sku, qty: qty, keep: keep, payload: payload })
+    return Ok(Item { sku: sku, qty: qty, keep: keep, payload: payload, zones: zones })
 }
 
 fn read_record(cursor: JsonCursor) -> Result[Record, JsonDecodeErr] {
@@ -95,6 +102,7 @@ fn transform(mut record: Record) -> i64 {
             item.qty += record.id % 7
             item.payload = item.payload ++ " | checked"
             sum += item.qty
+            for z in 0..item.zones.len() { sum += item.zones[z] }
             let _written = record.items.set(kept, item)
             kept += 1
         }
@@ -102,7 +110,10 @@ fn transform(mut record: Record) -> i64 {
     for _removed in kept..count {
         let _dropped = record.items.pop()
     }
-    record.items.push(Item { sku: "audit", qty: 1, keep: true, payload: record.description })
+    record.items.push(Item {
+        sku: "audit", qty: 1, keep: true, payload: record.description,
+        zones: Vec[i64].create(),
+    })
     return sum + 1
 }
 
@@ -125,6 +136,12 @@ fn serialize(record: Record) -> String {
         items.field_i64("qty", item.qty)
         items.field_bool("keep", item.keep)
         items.field_str("payload", item.payload)
+        let mut zones = JsonBuilder.create()
+        defer zones.close()
+        zones.begin_array()
+        for z in 0..item.zones.len() { zones.elem_i64(item.zones[z]) }
+        zones.end_array()
+        items.field_raw("zones", zones.finish())
         items.end_object()
     }
     items.end_array()

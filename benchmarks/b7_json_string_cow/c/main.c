@@ -7,13 +7,15 @@
 #include <string.h>
 #include <time.h>
 
-enum { MAX_TAGS = 4, MAX_ITEMS = 8, VALUES = 1024, STRINGS = 256 };
+enum { MAX_TAGS = 4, MAX_ITEMS = 8, MAX_ZONES = 2, VALUES = 1024, STRINGS = 256 };
 
 typedef struct {
     char *sku;
     int64_t qty;
     bool keep;
     char *payload;
+    int64_t zones[MAX_ZONES];
+    size_t zone_count;
 } Item;
 
 typedef struct {
@@ -144,7 +146,7 @@ static char *string(const char **p) {
 }
 
 static Item parse_item(const char **p) {
-    Item item;
+    Item item = {0};
     expect(p, '{');
     field(p, "\"sku\"");
     item.sku = string(p);
@@ -157,6 +159,16 @@ static Item parse_item(const char **p) {
     expect(p, ',');
     field(p, "\"payload\"");
     item.payload = string(p);
+    expect(p, ',');
+    field(p, "\"zones\"");
+    expect(p, '[');
+    if (!take(p, ']')) {
+        do {
+            require(item.zone_count < MAX_ZONES, "too many zones");
+            item.zones[item.zone_count++] = integer(p);
+        } while (take(p, ','));
+        expect(p, ']');
+    }
     expect(p, '}');
     return item;
 }
@@ -227,13 +239,16 @@ static int64_t transform(Record *r) {
             item.qty += r->id % 7;
             item.payload = append_suffix(item.payload, " | checked");
             sum += item.qty;
+            for (size_t z = 0; z < item.zone_count; z++) {
+                sum += item.zones[z];
+            }
             r->items[kept++] = item;
         } else {
             free(item.sku);
             free(item.payload);
         }
     }
-    r->items[kept++] = (Item){"audit", 1, true, r->description};
+    r->items[kept++] = (Item){.sku = "audit", .qty = 1, .keep = true, .payload = r->description};
     r->item_count = kept;
     return sum + 1;
 }
@@ -318,7 +333,12 @@ static void serialize(Buffer *b, const Record *r) {
         write_i64(b, item->qty);
         write_text(b, item->keep ? ",\"keep\":true,\"payload\":" : ",\"keep\":false,\"payload\":");
         write_string(b, item->payload);
-        write_text(b, "}");
+        write_text(b, ",\"zones\":[");
+        for (size_t z = 0; z < item->zone_count; z++) {
+            if (z) write_text(b, ",");
+            write_i64(b, item->zones[z]);
+        }
+        write_text(b, "]}");
     }
     write_text(b, "]}\n");
 }

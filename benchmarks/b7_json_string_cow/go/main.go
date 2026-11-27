@@ -13,10 +13,11 @@ import (
 )
 
 type item struct {
-	SKU     string `json:"sku"`
-	Qty     int64  `json:"qty"`
-	Keep    bool   `json:"keep"`
-	Payload string `json:"payload"`
+	SKU     string  `json:"sku"`
+	Qty     int64   `json:"qty"`
+	Keep    bool    `json:"keep"`
+	Payload string  `json:"payload"`
+	Zones   []int64 `json:"zones"`
 }
 
 type record struct {
@@ -45,11 +46,14 @@ func transform(r *record) int64 {
 			row.Qty += r.ID % 7
 			row.Payload += " | checked"
 			sum += row.Qty
+			for _, zone := range row.Zones {
+				sum += zone
+			}
 			kept = append(kept, row)
 		}
 	}
 	clear(r.Items[len(kept):])
-	r.Items = append(kept, item{"audit", 1, true, r.Description})
+	r.Items = append(kept, item{"audit", 1, true, r.Description, []int64{}})
 	return sum + 1
 }
 

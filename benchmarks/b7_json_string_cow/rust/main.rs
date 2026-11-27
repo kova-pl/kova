@@ -44,6 +44,7 @@ struct Item {
     keep: bool,
     // The appended audit item shares the record description.
     payload: Option<String>,
+    zones: Vec<i64>,
 }
 
 struct Record {
@@ -169,12 +170,16 @@ impl Parser<'_> {
         self.expect(",");
         self.field("\"payload\"");
         let payload = Some(self.string());
+        self.expect(",");
+        self.field("\"zones\"");
+        let zones = self.array(|p| p.integer());
         self.expect("}");
         Item {
             sku,
             qty,
             keep,
             payload,
+            zones,
         }
     }
 
@@ -230,7 +235,7 @@ fn transform(r: &mut Record) -> i64 {
         if item.keep {
             item.qty += r.id % 7;
             item.payload.as_mut().unwrap().push_str(" | checked");
-            sum += item.qty;
+            sum += item.qty + item.zones.iter().sum::<i64>();
         }
         item.keep
     });
@@ -239,6 +244,7 @@ fn transform(r: &mut Record) -> i64 {
         qty: 1,
         keep: true,
         payload: None,
+        zones: Vec::new(),
     });
     sum + 1
 }
@@ -289,6 +295,14 @@ fn serialize(r: &Record) -> String {
         )
         .unwrap();
         write_string(&mut out, item.payload.as_deref().unwrap_or(&r.description));
+        out.push_str(",\"zones\":[");
+        for (j, zone) in item.zones.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            write!(out, "{zone}").unwrap();
+        }
+        out.push(']');
         out.push('}');
     }
     out.push_str("]}\n");
