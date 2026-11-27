@@ -23,8 +23,8 @@ inline constexpr std::array<std::string_view, 16> wasm_standard_packages{
     "std.err", "std.fmt", "std.iter", "std.encoding", "std.regex", "std.url",
     "std.text", "std.compress", "std.cache", "std.internal.opaque",
 };
-inline constexpr std::array<std::string_view, 6> wasm_runtime_packages{
-    "keel_rt_core", "keel_rt_gc", "keel_rt_collections", "keel_rt_bytes", "keel_rt_err", "keel_rt_debug",
+inline constexpr std::array<std::string_view, 3> wasm_runtime_packages{
+    "keel_rt_core", "keel_rt_gc", "keel_rt_debug",
 };
 
 inline bool is_wasm_standard_package(std::string_view name) {

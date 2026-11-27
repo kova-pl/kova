@@ -1443,8 +1443,8 @@ int run_wasm_cli(int argc, char** argv) {
         std::set<std::string> runtime{std::string(build::WasmChunkPlan::runtime)};
         if (include == "all") {
             for (const auto name : build::wasm_standard_packages) base.add_standard(std::string(name), standard);
-            for (const auto pack : {"gc", "debug"})
-                if (base.archives.contains(pack)) runtime.insert("keel_rt_" + std::string(pack));
+            for (const auto name : build::wasm_runtime_packages)
+                if (base.archives.contains(name.substr(8))) runtime.emplace(name);
         } else {
             std::stringstream parts(include);
             for (std::string name; std::getline(parts, name, ',');) {
