@@ -63,9 +63,9 @@ static char digit_at(const exact_decimal_t* decimal, int index) {
     return index < decimal->count ? decimal->digits[index] : '0';
 }
 
-const char* keel_json_decimal_point(void) { return "."; }
+KEEL_WASM_ABI const char* keel_json_decimal_point(void) { return "."; }
 
-const char* keel_json_format_f64(double value, int64_t address) {
+KEEL_WASM_ABI const char* keel_json_format_f64(double value, int64_t address) {
     char* out = (char*)(uintptr_t)address;
     char* cursor = out;
     binary64_t input = {.value = value};
@@ -137,7 +137,7 @@ const char* keel_json_format_f64(double value, int64_t address) {
 
 /* The Keel scanner already validated the JSON number grammar. Retain enough
  * digits to compare against every exact halfway point. */
-double keel_json_parse_f64(const char* text) {
+KEEL_WASM_ABI double keel_json_parse_f64(const char* text) {
     const bool negative = *text == '-';
     if (negative) ++text;
     exact_decimal_t input = {.count = 0};

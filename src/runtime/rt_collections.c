@@ -22,63 +22,6 @@ typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 typedef keel_atomic_i64_t collection_word_t;
 #endif
 
-#if !defined(KEEL_WASM_MINIMAL)
-static KEEL_RT_ATOMIC(uint64_t) audit_live_bytes;
-static KEEL_RT_ATOMIC(int64_t) audit_live_handles;
-static KEEL_RT_ATOMIC(uint64_t) audit_alloc_total;
-
-/* 0 is disarmed, 1 records a hit, and larger values encode the countdown
- * plus two. One atomic transition records the hit and ends injection. */
-static KEEL_RT_ATOMIC(uint64_t) audit_oom_state;
-
-int64_t keel_rt_audit_live_bytes(void) {
-    return (int64_t)keel_rt_atomic_load(&audit_live_bytes, memory_order_relaxed);
-}
-
-int64_t keel_rt_audit_live_handles(void) {
-    return keel_rt_atomic_load(&audit_live_handles, memory_order_relaxed);
-}
-
-int64_t keel_rt_audit_alloc_total(void) {
-    return (int64_t)keel_rt_atomic_load(&audit_alloc_total, memory_order_relaxed);
-}
-
-void keel_rt_audit_oom_arm(int64_t fail_after_allocs) {
-    uint64_t countdown = fail_after_allocs > 0 ? (uint64_t)fail_after_allocs : 0;
-    keel_rt_atomic_store(&audit_oom_state, countdown + 2, memory_order_release);
-}
-
-void keel_rt_audit_oom_disarm(void) {
-    uint64_t state = keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed);
-    while (state >= 2 &&
-           !keel_rt_atomic_cas_weak(&audit_oom_state, &state, 0,
-                                    memory_order_acq_rel, memory_order_relaxed)) {}
-}
-
-int64_t keel_rt_audit_oom_hits(void) {
-    return keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed) == 1;
-}
-
-bool keel_rt_audit_allow_alloc(void) {
-    keel_rt_atomic_add(&audit_alloc_total, 1, memory_order_relaxed);
-    uint64_t state = keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed);
-    while (state >= 2) {
-        if (keel_rt_atomic_cas_weak(&audit_oom_state, &state, state - 1,
-                                    memory_order_acq_rel, memory_order_relaxed)) return state > 2;
-    }
-    return true;
-}
-
-void keel_rt_audit_resize(size_t old_size, size_t new_size) {
-    keel_rt_atomic_add(&audit_live_bytes, (uint64_t)new_size - (uint64_t)old_size,
-                       memory_order_relaxed);
-}
-
-void keel_rt_audit_change_handles(int delta) {
-    keel_rt_atomic_add(&audit_live_handles, delta, memory_order_relaxed);
-}
-#endif
-
 KEEL_WASM_ABI bool keel_collection_check_unpinned(uint32_t pin) {
     if (!pin) return true;
     keel_trap(KEEL_RT_TRAP_TEXT("collection mutation while iterator is pinned"));

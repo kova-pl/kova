@@ -104,12 +104,15 @@ set(_keel_rt_core_sources
     src/runtime/rt_bytes.c
     src/runtime/rt_collections.c
     src/runtime/rt_stackless.c
+    src/runtime/rt_wasm_core.c
+    src/runtime/rt_wasm_waker.c
+    src/runtime/rt_wasm_debug.c
 )
 add_library(keel_rt_core_objects OBJECT ${_keel_rt_core_sources})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rt_wasm_core.c")
     target_sources(keel_rt_core_objects PRIVATE
-        src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c src/runtime/rt_wasm_loader.c)
+        src/runtime/rt_wasm_json.c src/runtime/rt_wasm_loader.c)
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -123,7 +126,7 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
         set(triple "${arch}-unknown-unknown")
-        set(sources src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c
+        set(sources src/runtime/rt_wasm_json.c
             src/runtime/rt_wasm_loader.c ${_keel_rt_core_sources})
         set(archive_name "libkeel_rt_core_${arch}.a")
         if(arch STREQUAL "wasip2")

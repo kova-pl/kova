@@ -20,15 +20,15 @@ typedef struct {
 static wasm_call_t* active_call;
 static void* trap_slot;
 
-void* keel_wasm_take_trap_slot(void) {
+KEEL_WASM_ABI void* keel_wasm_take_trap_slot(void) {
     void* slot = trap_slot;
     trap_slot = NULL;
     return slot;
 }
 
-int32_t keel_wasm_request_chunk(const char* id) {
+KEEL_WASM_ABI int32_t keel_wasm_request_chunk(const char* id) {
     if (host_chunk_ready(id)) return 0;
-    if (!active_call) keel_trap("lazy Wasm call requires a host poll");
+    if (!active_call) keel_trap(KEEL_RT_TRAP_TEXT("lazy Wasm call requires a host poll"));
     active_call->waiting = id;
     return 1;
 }
@@ -55,20 +55,20 @@ static void resume_call(void* raw) {
         host_call_done(slot);
         return;
     }
-    if (!call->waiting) keel_trap("Wasm coroutine suspended without a host event");
+    if (!call->waiting) keel_trap(KEEL_RT_TRAP_TEXT("Wasm coroutine suspended without a host event"));
     const uint32_t waker = keel_wasm_register_waker(call, resume_call);
-    if (!waker) keel_trap("Wasm waker table exhausted");
+    if (!waker) keel_trap(KEEL_RT_TRAP_TEXT("Wasm waker table exhausted"));
     host_chunk_wait(call->waiting, waker, slot);
 }
 
-void keel_wasm_run(wasm_poll_fn poll, void* slot) {
+KEEL_WASM_ABI void keel_wasm_run(wasm_poll_fn poll, void* slot) {
     wasm_call_t* call = malloc(sizeof(*call));
-    if (!call) keel_trap("Wasm call allocation failed");
+    if (!call) keel_trap(KEEL_RT_TRAP_TEXT("Wasm call allocation failed"));
     *call = (wasm_call_t){.poll = poll, .slot = slot};
     keel_cleanup_push(&call->cleanup, KEEL_CLEANUP_KIND_DEFER, destroy_call, call);
     resume_call(call);
 }
 
-void keel_wasm_cancel(uint32_t waker) {
+KEEL_WASM_ABI void keel_wasm_cancel(uint32_t waker) {
     keel_wasm_cancel_waker(waker, resume_call);
 }

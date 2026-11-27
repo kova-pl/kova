@@ -16,9 +16,9 @@
 
 /* Keep the host bridge and trap diagnostics visible in standalone modules. */
 #if defined(__wasm__)
-#define KEEL_WASM_HOST_EXPORT __attribute__((visibility("default")))
+#define KEEL_WASM_HOST_EXPORT(name) __attribute__((export_name(#name)))
 #else
-#define KEEL_WASM_HOST_EXPORT
+#define KEEL_WASM_HOST_EXPORT(name)
 #endif
 
 /* For internal checks only. User-provided trap messages bypass this helper. */
@@ -50,6 +50,8 @@ void* keel_wasm_alloc_bytes(size_t len);
 void keel_wasm_free_bytes(void* ptr);
 
 #if defined(__wasm__)
+uint32_t keel_wasm_ready_count(void);
+
 /* A trapped module exposes the last runtime trap's kind and NUL-terminated
  * message. Returns -1 and NULL before the first trap. */
 int32_t keel_wasm_last_trap_kind(void);
@@ -109,14 +111,6 @@ typedef enum {
     KEEL_TRAP_KIND_ISLAND_VIOLATION,
     KEEL_TRAP_KIND_EXPLICIT_PANIC,
 } keel_trap_kind_t;
-
-typedef struct {
-    keel_trap_kind_t kind;
-    const char* message;
-    uintptr_t pcs[8];
-    uint32_t pc_count;
-    bool holding_shared_lock;
-} keel_trap_info_t;
 
 typedef struct keel_evidence_frame {
     struct keel_evidence_frame* prev;

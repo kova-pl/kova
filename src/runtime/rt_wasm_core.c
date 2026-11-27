@@ -1,27 +1,20 @@
-#ifndef KEEL_RT_WASM_INTERNAL
-#define KEEL_RT_WASM_INTERNAL
-#endif
-#include "keel/runtime/rt_wasm.h"
-
-static bool wasm_stepping;
+#include "rt_wasm_internal.h"
 
 #if defined(__wasm__)
 #include "keel/runtime/rt_stackless.h"
-#define KEEL_WASM_EXPORT(name) __attribute__((export_name(#name)))
 #else
 #include <stdlib.h>
-#define KEEL_WASM_EXPORT(name)
 #endif
 
 #if defined(__wasm__)
-void* memcpy(void* dst, const void* src, size_t len) {
+KEEL_WASM_ABI void* memcpy(void* dst, const void* src, size_t len) {
     uint8_t* to = dst;
     const uint8_t* from = src;
     for (size_t i = 0; i < len; ++i) to[i] = from[i];
     return dst;
 }
 
-void* memmove(void* dst, const void* src, size_t len) {
+KEEL_WASM_ABI void* memmove(void* dst, const void* src, size_t len) {
     uint8_t* to = dst;
     const uint8_t* from = src;
     if ((uintptr_t)to <= (uintptr_t)from) {
@@ -35,13 +28,13 @@ void* memmove(void* dst, const void* src, size_t len) {
     return dst;
 }
 
-void* memset(void* dst, int value, size_t len) {
+KEEL_WASM_ABI void* memset(void* dst, int value, size_t len) {
     uint8_t* to = dst;
     for (size_t i = 0; i < len; ++i) to[i] = (uint8_t)value;
     return dst;
 }
 
-int memcmp(const void* lhs, const void* rhs, size_t len) {
+KEEL_WASM_ABI int memcmp(const void* lhs, const void* rhs, size_t len) {
     const uint8_t* a = lhs;
     const uint8_t* b = rhs;
     for (size_t i = 0; i < len; ++i) {
@@ -50,7 +43,7 @@ int memcmp(const void* lhs, const void* rhs, size_t len) {
     return 0;
 }
 
-void* memchr(const void* src, int value, size_t len) {
+KEEL_WASM_ABI void* memchr(const void* src, int value, size_t len) {
     const uint8_t* bytes = src;
     for (size_t i = 0; i < len; ++i) {
         if (bytes[i] == (uint8_t)value) return (void*)(bytes + i);
@@ -58,13 +51,13 @@ void* memchr(const void* src, int value, size_t len) {
     return NULL;
 }
 
-size_t strlen(const char* str) {
+KEEL_WASM_ABI size_t strlen(const char* str) {
     const char* end = str;
     while (*end) ++end;
     return (size_t)(end - str);
 }
 
-int strcmp(const char* lhs, const char* rhs) {
+KEEL_WASM_ABI int strcmp(const char* lhs, const char* rhs) {
     while (*lhs && *lhs == *rhs) {
         ++lhs;
         ++rhs;
@@ -75,7 +68,7 @@ int strcmp(const char* lhs, const char* rhs) {
 #if defined(__SIZEOF_INT128__)
 /* LLVM lowers checked i64 multiplication to a wide multiply on Wasm.
  * Compute the low 128 bits with four 32x32 products and two cross terms. */
-__uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
+KEEL_WASM_ABI __uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
     const uint64_t a = (uint64_t)lhs, b = (uint64_t)rhs;
     const uint64_t low = (uint64_t)(uint32_t)a * (uint32_t)b;
     const uint64_t middle = (a >> 32) * (uint32_t)b + (low >> 32);
@@ -138,14 +131,14 @@ static void wasm_return_pages(void* base, size_t pages) {
     }
 }
 
-void* keel_wasm_acquire_pages(size_t pages) {
+KEEL_WASM_ABI void* keel_wasm_acquire_pages(size_t pages) {
     keel_wasm_lock(&wasm_heap_lock);
     void* base = wasm_take_pages(pages);
     keel_wasm_unlock(&wasm_heap_lock);
     return base;
 }
 
-void keel_wasm_release_pages(void* base, size_t pages) {
+KEEL_WASM_ABI void keel_wasm_release_pages(void* base, size_t pages) {
     keel_wasm_lock(&wasm_heap_lock);
     wasm_return_pages(base, pages);
     keel_wasm_unlock(&wasm_heap_lock);
@@ -212,7 +205,7 @@ static void* wasm_take_cell(size_t index) {
     return block;
 }
 
-void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
+KEEL_WASM_ABI void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
     if (alignment < WASM_HEAP_ALIGN) alignment = WASM_HEAP_ALIGN;
     if (size == 0) size = 1;
     /* Cells and page spans are already aligned to at least WASM_HEAP_ALIGN. */
@@ -245,11 +238,11 @@ void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
     return base + offset;
 }
 
-void* malloc(size_t size) {
+KEEL_WASM_ABI void* malloc(size_t size) {
     return keel_wasm_aligned_alloc(WASM_HEAP_ALIGN, size);
 }
 
-void* calloc(size_t count, size_t size) {
+KEEL_WASM_ABI void* calloc(size_t count, size_t size) {
     /* Include the header in the limit. A plain SIZE_MAX multiply-overflow
      * check lowers to a compiler-rt call on wasm64. */
     if (size && count > (SIZE_MAX - WASM_ALLOC_HEADER_SIZE) / size) return NULL;
@@ -258,7 +251,7 @@ void* calloc(size_t count, size_t size) {
     return ptr ? memset(ptr, 0, bytes) : NULL;
 }
 
-void free(void* ptr) {
+KEEL_WASM_ABI void free(void* ptr) {
     if (!ptr) return;
     wasm_alloc_header_t* header = (wasm_alloc_header_t*)ptr - 1;
     size_t index = header->index;
@@ -274,7 +267,7 @@ void free(void* ptr) {
     keel_wasm_unlock(&wasm_heap_lock);
 }
 
-void* realloc(void* ptr, size_t size) {
+KEEL_WASM_ABI void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
     if (size == 0) {
         free(ptr);
@@ -290,32 +283,33 @@ void* realloc(void* ptr, size_t size) {
     return copy;
 }
 
-static KEEL_WASM_TLS keel_cleanup_node_t* wasm_cleanup_top;
+KEEL_WASM_TLS keel_cleanup_node_t* keel_wasm_cleanup_chain;
+KEEL_WASM_TLS bool keel_wasm_stepping;
 static KEEL_WASM_TLS bool wasm_unwinding;
-static KEEL_WASM_TLS bool wasm_canceling;
-static KEEL_WASM_TLS keel_trap_info_t wasm_trap_info;
+KEEL_WASM_TLS bool keel_wasm_canceling;
+static KEEL_WASM_TLS int32_t wasm_trap_kind = -1;
 static KEEL_WASM_TLS char wasm_trap_message[256];
 
 /* A stable execution identity for mutable island pins on the host thread. */
 static KEEL_WASM_TLS struct keel_context_frame* wasm_context_frame;
 
-struct keel_context_frame** keel_current_frame_slot(void) { return &wasm_context_frame; }
+KEEL_WASM_ABI struct keel_context_frame** keel_current_frame_slot(void) { return &wasm_context_frame; }
 
-keel_cleanup_node_t* keel_cleanup_top(void) { return wasm_cleanup_top; }
+KEEL_WASM_ABI keel_cleanup_node_t* keel_cleanup_top(void) { return keel_wasm_cleanup_chain; }
 
-void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
+KEEL_WASM_ABI void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
                        keel_cleanup_fn_t fn, void* ctx) {
-    *node = (keel_cleanup_node_t){wasm_cleanup_top, fn, ctx, kind, 1};
-    wasm_cleanup_top = node;
+    *node = (keel_cleanup_node_t){keel_wasm_cleanup_chain, fn, ctx, kind, 1};
+    keel_wasm_cleanup_chain = node;
 }
 
-void keel_cleanup_pop(keel_cleanup_node_t* node) {
-    if (!node || node != wasm_cleanup_top) keel_rt_fatal_trap("cleanup pop out of order");
-    wasm_cleanup_top = node->prev;
+KEEL_WASM_ABI void keel_cleanup_pop(keel_cleanup_node_t* node) {
+    if (!node || node != keel_wasm_cleanup_chain) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("cleanup pop out of order"));
+    keel_wasm_cleanup_chain = node->prev;
     node->armed = 0;
 }
 
-void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
+KEEL_WASM_ABI void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
 
 #if UINTPTR_MAX == UINT32_MAX
 /* Stage-1 KIR reserves 32 bytes for the cleanup header and uses i64
@@ -333,7 +327,7 @@ static void wasm_legacy_cleanup(void* raw, keel_cleanup_reason_t reason) {
     cleanup->callback(cleanup->context, reason);
 }
 
-void keel_wasm_cleanup_push_legacy(wasm_legacy_cleanup_t* cleanup, keel_cleanup_kind_t kind,
+KEEL_WASM_ABI void keel_wasm_cleanup_push_legacy(wasm_legacy_cleanup_t* cleanup, keel_cleanup_kind_t kind,
                                    void (*callback)(int64_t, keel_cleanup_reason_t), int64_t context) {
     cleanup->callback = callback;
     cleanup->context = context;
@@ -341,12 +335,12 @@ void keel_wasm_cleanup_push_legacy(wasm_legacy_cleanup_t* cleanup, keel_cleanup_
 }
 #endif
 
-bool keel_task_is_canceled(void) { return wasm_canceling; }
+KEEL_WASM_ABI bool keel_task_is_canceled(void) { return keel_wasm_canceling; }
 
-void keel_cleanup_unwind_to(keel_cleanup_node_t* target, keel_cleanup_reason_t reason) {
-    while (wasm_cleanup_top != target) {
-        keel_cleanup_node_t* node = wasm_cleanup_top;
-        if (!node) keel_rt_fatal_trap("cleanup mark is outside the current chain");
+KEEL_WASM_ABI void keel_cleanup_unwind_to(keel_cleanup_node_t* target, keel_cleanup_reason_t reason) {
+    while (keel_wasm_cleanup_chain != target) {
+        keel_cleanup_node_t* node = keel_wasm_cleanup_chain;
+        if (!node) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("cleanup mark is outside the current chain"));
         bool armed = node->armed;
         keel_cleanup_pop(node);
         if (armed && node->fn &&
@@ -365,35 +359,35 @@ static _Noreturn void wasm_trap(keel_trap_kind_t kind, const char* msg) {
             memmove(wasm_trap_message, msg, len);
         }
         wasm_trap_message[len] = '\0';
-        wasm_trap_info = (keel_trap_info_t){.kind = kind, .message = wasm_trap_message};
+        wasm_trap_kind = (int32_t)kind;
         keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_TRAP);
     }
     // A cleanup can trap while unwinding. Drop the remaining links before
     // returning to a host that may drive other, detached coroutines.
-    wasm_cleanup_top = NULL;
+    keel_wasm_cleanup_chain = NULL;
     keel_wasm_swap_frame_head(NULL);
     wasm_unwinding = false;
-    wasm_canceling = false;
-    wasm_stepping = false;
+    keel_wasm_canceling = false;
+    keel_wasm_stepping = false;
     __builtin_trap();
 }
 
-void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) { wasm_trap(kind, msg); }
-void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
-void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
+KEEL_WASM_ABI void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) { wasm_trap(kind, msg); }
+KEEL_WASM_ABI void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
+KEEL_WASM_ABI void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
 
-void keel_assert_eq(int64_t lhs, int64_t rhs) {
+KEEL_WASM_ABI void keel_assert_eq(int64_t lhs, int64_t rhs) {
     if (lhs != rhs) keel_trap("assertion failed");
 }
 
-KEEL_WASM_EXPORT(keel_wasm_last_trap_kind)
-int32_t keel_wasm_last_trap_kind(void) {
-    return wasm_trap_info.message ? (int32_t)wasm_trap_info.kind : -1;
+KEEL_WASM_HOST_EXPORT(keel_wasm_last_trap_kind)
+KEEL_WASM_ABI int32_t keel_wasm_last_trap_kind(void) {
+    return wasm_trap_kind;
 }
 
-KEEL_WASM_EXPORT(keel_wasm_last_trap_message)
-const char* keel_wasm_last_trap_message(void) {
-    return wasm_trap_info.message;
+KEEL_WASM_HOST_EXPORT(keel_wasm_last_trap_message)
+KEEL_WASM_ABI const char* keel_wasm_last_trap_message(void) {
+    return wasm_trap_kind < 0 ? NULL : wasm_trap_message;
 }
 
 /* Track active scopes through the cleanup chain so unwinding restores the
@@ -414,55 +408,55 @@ static void wasm_legacy_mem_scope_end(void* ctx, keel_cleanup_reason_t reason) {
 }
 
 static keel_cleanup_node_t* wasm_mem_scope(void) {
-    for (keel_cleanup_node_t* node = wasm_cleanup_top; node; node = node->prev) {
+    for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
         if (node->fn == wasm_mem_scope_end || node->fn == wasm_legacy_mem_scope_end) return node;
     }
     return NULL;
 }
 
-void* keel_mem_current(void) {
+KEEL_WASM_ABI void* keel_mem_current(void) {
     keel_cleanup_node_t* node = wasm_mem_scope();
     if (!node) return NULL;
     if (node->fn == wasm_mem_scope_end) return ((keel_evidence_frame_t*)node->ctx)->payload;
     return ((wasm_legacy_mem_scope_t*)node->ctx)->arena;
 }
 
-void keel_evidence_mem_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr) {
+KEEL_WASM_ABI void keel_evidence_mem_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr) {
     *frame = (keel_evidence_frame_t){.payload = mgr};
     keel_cleanup_push(cleanup, KEEL_CLEANUP_KIND_EVIDENCE, wasm_mem_scope_end, frame);
 }
 
 static void wasm_remove_scope(keel_cleanup_node_t* scope) {
-    keel_cleanup_node_t** link = &wasm_cleanup_top;
+    keel_cleanup_node_t** link = &keel_wasm_cleanup_chain;
     while (*link && *link != scope) link = &(*link)->prev;
-    if (!*link) keel_trap("evidence scope is outside the current cleanup chain");
+    if (!*link) keel_trap(KEEL_RT_TRAP_TEXT("evidence scope is outside the current cleanup chain"));
     *link = scope->prev;
     scope->armed = 0;
 }
 
-void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+KEEL_WASM_ABI void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
     if (!cleanup || cleanup != wasm_mem_scope() || cleanup->ctx != frame || cleanup->fn != wasm_mem_scope_end) {
-        keel_rt_fatal_trap("memory evidence pop out of order");
+        keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("memory evidence pop out of order"));
     }
     wasm_remove_scope(cleanup);
 }
 
-void keel_mem_push(void* mgr) {
+KEEL_WASM_ABI void keel_mem_push(void* mgr) {
     wasm_legacy_mem_scope_t* scope = malloc(sizeof(*scope));
-    if (!scope) keel_rt_fatal_trap("memory scope allocation failed");
+    if (!scope) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("memory scope allocation failed"));
     scope->arena = mgr;
     keel_cleanup_push(&scope->cleanup, KEEL_CLEANUP_KIND_EVIDENCE, wasm_legacy_mem_scope_end, scope);
 }
 
-void keel_mem_pop(void) {
+KEEL_WASM_ABI void keel_mem_pop(void) {
     keel_cleanup_node_t* node = wasm_mem_scope();
     if (!node || node->fn != wasm_legacy_mem_scope_end) return;
     wasm_remove_scope(node);
     free(node->ctx);
 }
 
-keel_chunk_mgr_t* keel_mem_scoped_arena(void) { return keel_mem_current(); }
-bool keel_mem_has_scoped_arena(void) { return keel_mem_current() != NULL; }
+KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_scoped_arena(void) { return keel_mem_current(); }
+KEEL_WASM_ABI bool keel_mem_has_scoped_arena(void) { return keel_mem_current() != NULL; }
 
 typedef struct {
     uint64_t type_id;
@@ -474,20 +468,20 @@ static void wasm_ctx_scope_end(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
 }
 
-void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
+KEEL_WASM_ABI void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             wasm_ctx_entry_t* entry) {
     *frame = (keel_evidence_frame_t){.payload = entry};
     keel_cleanup_push(cleanup, KEEL_CLEANUP_KIND_EVIDENCE, wasm_ctx_scope_end, frame);
 }
 
-void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
     if (!cleanup || cleanup->ctx != frame || cleanup->fn != wasm_ctx_scope_end)
-        keel_trap("invalid context evidence scope");
+        keel_trap(KEEL_RT_TRAP_TEXT("invalid context evidence scope"));
     wasm_remove_scope(cleanup);
 }
 
-const void* keel_ctx_get(uint64_t type_id) {
-    for (keel_cleanup_node_t* node = wasm_cleanup_top; node; node = node->prev) {
+KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
+    for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
         if (node->fn != wasm_ctx_scope_end) continue;
         const keel_evidence_frame_t* frame = node->ctx;
         const wasm_ctx_entry_t* entry = frame->payload;
@@ -496,41 +490,41 @@ const void* keel_ctx_get(uint64_t type_id) {
     return NULL;
 }
 
-int64_t keel_wasm_stack_address(uint64_t type_id) {
+KEEL_WASM_ABI int64_t keel_wasm_stack_address(uint64_t type_id) {
     const void* address = keel_ctx_get(type_id);
-    if (!address) keel_trap("missing Wasm stack evidence");
+    if (!address) keel_trap(KEEL_RT_TRAP_TEXT("missing Wasm stack evidence"));
     return (int64_t)(uintptr_t)address;
 }
 
-void* keel_arena_create(int64_t capacity) {
+KEEL_WASM_ABI void* keel_arena_create(int64_t capacity) {
     keel_chunk_mgr_t* arena = keel_chunk_mgr_create(capacity > 0 ? capacity : KEEL_CHUNK_SIZE);
-    if (!arena) keel_trap("out of memory creating 64KB chunk MemManager");
+    if (!arena) keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating 64KB chunk MemManager"));
     return arena;
 }
 
-void keel_arena_destroy(void* arena) { keel_chunk_mgr_dispose(arena); }
+KEEL_WASM_ABI void keel_arena_destroy(void* arena) { keel_chunk_mgr_dispose(arena); }
 
-int64_t keel_arena_used(void* arena) { return keel_chunk_mgr_stats(arena).used_bytes; }
+KEEL_WASM_ABI int64_t keel_arena_used(void* arena) { return keel_chunk_mgr_stats(arena).used_bytes; }
 
-int64_t keel_arena_live(void* arena) { return keel_chunk_mgr_stats(arena).live_objects; }
+KEEL_WASM_ABI int64_t keel_arena_live(void* arena) { return keel_chunk_mgr_stats(arena).live_objects; }
 
-void* keel_arena_alloc(void* arena, int64_t size) {
+KEEL_WASM_ABI void* keel_arena_alloc(void* arena, int64_t size) {
     static keel_chunk_mgr_t* root;
     if (size <= 0) size = 8;
-    if ((uint64_t)size > SIZE_MAX) keel_trap("MemManager allocation too large");
+    if ((uint64_t)size > SIZE_MAX) keel_trap(KEEL_RT_TRAP_TEXT("MemManager allocation too large"));
     if (!arena) arena = keel_mem_current();
     if (!arena) {
         if (!root) root = keel_arena_create(INT64_MAX);
         arena = root;
     }
     void* ptr = keel_chunk_mgr_alloc_bytes(arena, (size_t)size);
-    if (!ptr) keel_trap("MemManager allocation failed");
+    if (!ptr) keel_trap(KEEL_RT_TRAP_TEXT("MemManager allocation failed"));
     return ptr;
 }
 
-void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* arena, size_t size, size_t alignment) {
+KEEL_WASM_ABI void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* arena, size_t size, size_t alignment) {
     if (size == 0) size = 8;
-    if ((alignment & (alignment - 1)) != 0) keel_trap("invalid scoped allocation alignment");
+    if ((alignment & (alignment - 1)) != 0) keel_trap(KEEL_RT_TRAP_TEXT("invalid scoped allocation alignment"));
     if (alignment <= WASM_HEAP_ALIGN) return keel_chunk_mgr_alloc_bytes(arena, size);
     const size_t padding = alignment - WASM_HEAP_ALIGN;
     if (size > SIZE_MAX - padding) return NULL;
@@ -538,115 +532,19 @@ void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* arena, size_t size, size_t 
     return base ? base + ((-(uintptr_t)base) & (alignment - 1)) : NULL;
 }
 
-void* keel_mem_scoped_alloc(void* arena, size_t size, size_t alignment) {
+KEEL_WASM_ABI void* keel_mem_scoped_alloc(void* arena, size_t size, size_t alignment) {
     return arena ? keel_chunk_mgr_alloc_aligned(arena, size, alignment) : NULL;
 }
 
-char* keel_rt_alloc_cstr(size_t len) {
+KEEL_WASM_ABI char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
     keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
     return arena ? keel_chunk_mgr_alloc_bytes(arena, len + 1) : malloc(len + 1);
 }
 #endif
 
-enum { WASM_WAKER_CAP = 256, WASM_WAKER_MASK = WASM_WAKER_CAP - 1 };
+KEEL_WASM_HOST_EXPORT(keel_wasm_alloc_bytes)
+KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
 
-typedef struct {
-    void* frame;
-    void (*resume)(void*);
-#if defined(__wasm__)
-    keel_cleanup_node_t* cleanup;
-    keel_async_frame_hdr_t* frame_head;
-#endif
-    uint32_t id;
-    bool ready;
-} wasm_waker_t;
-
-static wasm_waker_t wasm_wakers[WASM_WAKER_CAP];
-static unsigned wasm_next_waker;
-static uint8_t wasm_ready[WASM_WAKER_CAP];
-static unsigned wasm_ready_head;
-static unsigned wasm_ready_count;
-
-KEEL_WASM_EXPORT(keel_wasm_register_waker)
-uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*)) {
-    if (!resume_fn) return 0;
-    for (unsigned i = 0; i < WASM_WAKER_CAP; ++i) {
-        unsigned index = (wasm_next_waker + i) & WASM_WAKER_MASK;
-        wasm_waker_t* waker = &wasm_wakers[index];
-        /* The low bits locate the slot. Each reuse advances the generation.
-         * Retire the slot before wrapping so an old host ID stays stale. */
-        if (waker->resume || waker->id > UINT32_MAX - WASM_WAKER_CAP) continue;
-        uint32_t generation = (waker->id & ~(uint32_t)WASM_WAKER_MASK) + WASM_WAKER_CAP;
-        *waker = (wasm_waker_t){.frame = async_frame, .resume = resume_fn, .id = generation | index};
-#if defined(__wasm__)
-        waker->cleanup = wasm_cleanup_top;
-        wasm_cleanup_top = NULL;
-        waker->frame_head = keel_wasm_swap_frame_head(NULL);
-#endif
-        wasm_next_waker = (index + 1) & WASM_WAKER_MASK;
-        return waker->id;
-    }
-    return 0;
-}
-
-KEEL_WASM_EXPORT(keel_wasm_wake)
-void keel_wasm_wake(uint32_t waker_id) {
-    unsigned index = waker_id & WASM_WAKER_MASK;
-    wasm_waker_t* waker = &wasm_wakers[index];
-    if (waker->id != waker_id || !waker->resume || waker->ready) return;
-    waker->ready = true;
-    wasm_ready[(wasm_ready_head + wasm_ready_count) & WASM_WAKER_MASK] = (uint8_t)index;
-    ++wasm_ready_count;
-}
-
-#if defined(__wasm__)
-void keel_wasm_cancel_waker(uint32_t id, void (*resume)(void*)) {
-    wasm_waker_t* entry = &wasm_wakers[id & WASM_WAKER_MASK];
-    if (entry->id != id || entry->resume != resume || entry->ready) return;
-    const wasm_waker_t waker = *entry;
-    *entry = (wasm_waker_t){.id = id};
-    keel_cleanup_node_t* host_cleanup = wasm_cleanup_top;
-    keel_async_frame_hdr_t* host_frame = keel_wasm_swap_frame_head(waker.frame_head);
-    wasm_cleanup_top = waker.cleanup;
-    wasm_canceling = true;
-    keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_CANCEL);
-    wasm_canceling = false;
-    keel_wasm_swap_frame_head(host_frame);
-    wasm_cleanup_top = host_cleanup;
-}
-#endif
-
-KEEL_WASM_EXPORT(keel_wasm_step)
-uint32_t keel_wasm_step(void) {
-    if (wasm_stepping) return 0;
-    wasm_stepping = true;
-    unsigned count = wasm_ready_count;
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned index = wasm_ready[wasm_ready_head];
-        wasm_ready_head = (wasm_ready_head + 1) & WASM_WAKER_MASK;
-        --wasm_ready_count;
-        wasm_waker_t* entry = &wasm_wakers[index];
-        wasm_waker_t waker = *entry;
-        *entry = (wasm_waker_t){.id = waker.id};
-
-#if defined(__wasm__)
-        keel_cleanup_node_t* host_cleanup = wasm_cleanup_top;
-        wasm_cleanup_top = waker.cleanup;
-        keel_async_frame_hdr_t* host_frame = keel_wasm_swap_frame_head(waker.frame_head);
-#endif
-        waker.resume(waker.frame);
-#if defined(__wasm__)
-        keel_wasm_swap_frame_head(host_frame);
-        wasm_cleanup_top = host_cleanup;
-#endif
-    }
-    wasm_stepping = false;
-    return count;
-}
-
-KEEL_WASM_EXPORT(keel_wasm_alloc_bytes)
-void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
-
-KEEL_WASM_EXPORT(keel_wasm_free_bytes)
-void keel_wasm_free_bytes(void* ptr) { free(ptr); }
+KEEL_WASM_HOST_EXPORT(keel_wasm_free_bytes)
+KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }

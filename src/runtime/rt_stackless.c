@@ -1,5 +1,5 @@
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_stackless.h"
+#include "rt_stackless_internal.h"
 #include "keel/runtime/rt_wasm.h"
 
 #if !defined(__wasm__)
@@ -122,149 +122,33 @@ static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task);
 #else
 static KEEL_WASM_TLS keel_async_frame_hdr_t* sl_frame_head;
 
-keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head) {
+KEEL_WASM_ABI keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head) {
     keel_async_frame_hdr_t* previous = sl_frame_head;
     sl_frame_head = head;
     return previous;
 }
 #endif
 
+#if !defined(KEEL_WASM_MINIMAL)
 static KEEL_RT_ATOMIC(int64_t) g_sl_fallbacks;
-static KEEL_RT_ATOMIC(int64_t) g_frame_live;
-static KEEL_RT_ATOMIC(int64_t) g_frame_peak;
 
-static keel_async_frame_hdr_t** sl_frame_slot(void) {
 #if defined(__wasm__)
-    return &sl_frame_head;
+static keel_async_frame_hdr_t** keel_async_frame_slot(void) { return &sl_frame_head; }
 #else
+keel_async_frame_hdr_t** keel_async_frame_slot(void) {
     return sl_current_task ? &sl_current_task->frame_head : NULL;
+}
 #endif
-}
+#endif
 
-static void sl_global_frame_add(size_t bytes) {
-    int64_t live = keel_rt_atomic_add(&g_frame_live, (int64_t)bytes, memory_order_acq_rel) +
-                   (int64_t)bytes;
-    int64_t peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
-    while (live > peak &&
-           !keel_rt_atomic_cas_weak(&g_frame_peak, &peak, live,
-                                                  memory_order_acq_rel, memory_order_relaxed)) {
-    }
-}
-
-static void sl_global_frame_sub(size_t bytes) {
-    keel_rt_atomic_sub(&g_frame_live, (int64_t)bytes, memory_order_acq_rel);
-}
-
-static size_t sl_align16(size_t value) {
-    if (value == 0) return 16;
-    return (value + 15u) & ~(size_t)15u;
-}
-
-#define SLAB_HEADER_SIZE ((sizeof(keel_async_slab_chunk_t) + 15u) & ~(size_t)15u)
-
-static void sl_budget_trap(void) {
-    char message[640] = "async frame budget exceeded: ";
-    const size_t prefix = sizeof("async frame budget exceeded: ") - 1;
-    if (keel_async_backtrace_format(message + prefix, sizeof(message) - prefix) == 0) {
-        message[prefix - 2] = '\0';
-    }
-    keel_rt_fatal_trap(message);
-}
-
-static uint8_t* slab_chunk_data(keel_async_slab_chunk_t* chunk) {
-    return (uint8_t*)chunk + SLAB_HEADER_SIZE;
-}
-
-static keel_async_slab_chunk_t* slab_new_chunk(size_t capacity) {
-    const size_t header = SLAB_HEADER_SIZE;
-    keel_async_slab_chunk_t* chunk = (keel_async_slab_chunk_t*)malloc(header + capacity);
-    if (!chunk) keel_rt_fatal_trap("async frame alloc failed");
-    chunk->prev = NULL;
-    chunk->capacity = capacity;
-    chunk->used = 0;
-    return chunk;
-}
-
-void keel_async_slab_init(keel_async_slab_t* slab, size_t limit) {
-    if (!slab) return;
-    slab->current = NULL;
-    slab->limit = limit ? limit : KEEL_ASYNC_FRAME_LIMIT;
-    slab->live = 0;
-    slab->peak = 0;
-}
-
-void keel_async_slab_destroy(keel_async_slab_t* slab) {
-    if (!slab) return;
-    keel_async_slab_chunk_t* chunk = slab->current;
-    while (chunk) {
-        keel_async_slab_chunk_t* prev = chunk->prev;
-        sl_global_frame_sub(chunk->capacity);
-        free(chunk);
-        chunk = prev;
-    }
-    slab->current = NULL;
-    slab->live = 0;
-}
-
-void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) {
-    if (!slab) return malloc(bytes ? bytes : 1);
-    if (bytes > SIZE_MAX - 15u) {
-        sl_budget_trap();
-        return NULL;
-    }
-    const size_t need = sl_align16(bytes);
-    keel_async_slab_chunk_t* chunk = slab->current;
-    if (chunk && chunk->capacity - chunk->used >= need) {
-        void* result = slab_chunk_data(chunk) + chunk->used;
-        chunk->used += need;
-        return result;
-    }
-
-    size_t capacity = chunk ? chunk->capacity : (size_t)KEEL_ASYNC_FRAME_INITIAL / 2u;
-    if (capacity <= SIZE_MAX / 2u) capacity *= 2u;
-    if (capacity < need) capacity = need;
-    if (slab->live > slab->limit || capacity > slab->limit - slab->live ||
-        capacity > SIZE_MAX - SLAB_HEADER_SIZE) {
-        sl_budget_trap();
-        return NULL;
-    }
-
-    keel_async_slab_chunk_t* next = slab_new_chunk(capacity);
-    next->prev = chunk;
-    slab->current = next;
-    slab->live += capacity;
-    if (slab->live > slab->peak) slab->peak = slab->live;
-    sl_global_frame_add(capacity);
-    void* result = slab_chunk_data(next) + next->used;
-    next->used += need;
-    return result;
-}
-
-void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) {
-    if (!slab || !ptr || bytes > SIZE_MAX - 15u) return;
-    const size_t need = sl_align16(bytes);
-    keel_async_slab_chunk_t* chunk = slab->current;
-    if (!chunk || chunk->used < need) return;
-    if ((uint8_t*)ptr != slab_chunk_data(chunk) + (chunk->used - need)) return;
-    chunk->used -= need;
-    while (chunk->used == 0 && chunk->prev) {
-        keel_async_slab_chunk_t* prev = chunk->prev;
-        slab->current = prev;
-        slab->live -= chunk->capacity;
-        sl_global_frame_sub(chunk->capacity);
-        free(chunk);
-        chunk = prev;
-    }
-}
-
-void* keel_async_frame_alloc(size_t bytes) {
+KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
 #if !defined(__wasm__)
     if (sl_current_task) return keel_async_slab_alloc(&sl_current_task->slab, bytes);
 #endif
     return malloc(bytes ? bytes : 1);
 }
 
-void keel_async_frame_free(void* ptr, size_t bytes) {
+KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
     if (!ptr) return;
 #if defined(__wasm__)
     (void)bytes;
@@ -277,9 +161,29 @@ void keel_async_frame_free(void* ptr, size_t bytes) {
     free(ptr);
 }
 
+#if defined(KEEL_WASM_MINIMAL)
+KEEL_WASM_ABI __attribute__((weak))
+void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) { (void)slab; return keel_async_frame_alloc(bytes); }
+
+KEEL_WASM_ABI __attribute__((weak))
+void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) { (void)slab; keel_async_frame_free(ptr, bytes); }
+
+KEEL_WASM_ABI __attribute__((weak))
+void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
+    (void)hdr;
+    (void)fn_name;
+    (void)frame_size;
+}
+
+KEEL_WASM_ABI __attribute__((weak))
+void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) { (void)hdr; (void)point; }
+
+KEEL_WASM_ABI __attribute__((weak))
+void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) { (void)hdr; }
+#else
 void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
     if (!hdr) return;
-    keel_async_frame_hdr_t** slot = sl_frame_slot();
+    keel_async_frame_hdr_t** slot = keel_async_frame_slot();
     hdr->parent = slot ? *slot : NULL;
     hdr->fn_name = fn_name ? fn_name : "?";
     hdr->suspend_point = 0;
@@ -292,51 +196,13 @@ void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) {
 }
 
 void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) {
-    keel_async_frame_hdr_t** link = sl_frame_slot();
+    keel_async_frame_hdr_t** link = keel_async_frame_slot();
     if (!hdr || !link) return;
     while (*link && *link != hdr) link = &(*link)->parent;
     if (*link == hdr) *link = hdr->parent;
 }
 
-size_t keel_async_backtrace_format(char* out, size_t capacity) {
-    if (!out || capacity == 0) return 0;
-    out[0] = '\0';
-    keel_async_frame_hdr_t** slot = sl_frame_slot();
-    keel_async_frame_hdr_t* hdr = slot ? *slot : NULL;
-    size_t used = 0;
-    const char suffix[] = "@suspend#";
-    while (hdr) {
-        char digits[10];
-        size_t digit_count = 0;
-        if (hdr->parent) {
-            uint32_t point = hdr->suspend_point;
-            do {
-                digits[sizeof(digits) - 1 - digit_count++] = (char)('0' + point % 10);
-                point /= 10;
-            } while (point);
-        }
-        size_t suffix_len = hdr->parent ? sizeof(suffix) - 1 : 0;
-        size_t separator_len = used ? sizeof(" -> ") - 1 : 0;
-        size_t name_len = strlen(hdr->fn_name);
-        size_t extra = suffix_len + separator_len + digit_count;
-        if (extra >= capacity - used || name_len >= capacity - used - extra) break;
-        if (separator_len) {
-            memcpy(out + used, " -> ", separator_len);
-            used += separator_len;
-        }
-        memcpy(out + used, hdr->fn_name, name_len);
-        used += name_len;
-        if (suffix_len) {
-            memcpy(out + used, suffix, suffix_len);
-            used += suffix_len;
-            memcpy(out + used, digits + sizeof(digits) - digit_count, digit_count);
-            used += digit_count;
-        }
-        out[used] = '\0';
-        hdr = hdr->parent;
-    }
-    return used;
-}
+#endif
 
 #if !defined(__wasm__)
 static void sl_lock(keel_sl_sched_t* sched) {
@@ -889,14 +755,15 @@ keel_sl_stats_t keel_sl_sched_stats(keel_sl_sched_t* sched) {
     stats.active = (int64_t)sched->active;
     sl_unlock(sched);
     stats.suspends = keel_rt_atomic_load(&g_sl_suspends, memory_order_relaxed);
-    stats.frame_bytes_live = keel_rt_atomic_load(&g_frame_live, memory_order_relaxed);
-    stats.frame_bytes_peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
+    keel_async_slab_read_stats(&stats);
     stats.stackful_fallbacks = keel_rt_atomic_load(&g_sl_fallbacks, memory_order_relaxed);
     return stats;
 }
 
 #endif
 
+
+#if !defined(KEEL_WASM_MINIMAL)
 keel_sl_stats_t keel_sl_global_stats(void) {
     keel_sl_stats_t stats = {0};
 #if !defined(__wasm__)
@@ -905,8 +772,7 @@ keel_sl_stats_t keel_sl_global_stats(void) {
     stats.active = keel_rt_atomic_load(&g_sl_active, memory_order_relaxed);
     stats.suspends = keel_rt_atomic_load(&g_sl_suspends, memory_order_relaxed);
 #endif
-    stats.frame_bytes_live = keel_rt_atomic_load(&g_frame_live, memory_order_relaxed);
-    stats.frame_bytes_peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
+    keel_async_slab_read_stats(&stats);
     stats.stackful_fallbacks = keel_rt_atomic_load(&g_sl_fallbacks, memory_order_relaxed);
     return stats;
 }
@@ -914,6 +780,8 @@ keel_sl_stats_t keel_sl_global_stats(void) {
 void keel_sl_record_stackful_fallback(void) {
     keel_rt_atomic_add(&g_sl_fallbacks, 1, memory_order_relaxed);
 }
+
+#endif
 
 #if !defined(__wasm__)
 int32_t keel_sl_yield_arm(void) {
@@ -1054,7 +922,7 @@ int64_t keel_sl_last_status(void) {
 
 #endif
 
-int32_t keel_sl_coro_step(void* handle) {
+KEEL_WASM_ABI int32_t keel_sl_coro_step(void* handle) {
     if (!handle) return 0;
     void** words = (void**)handle;
     keel_sl_resume_fn_t resume = (keel_sl_resume_fn_t)words[0];
@@ -1063,15 +931,9 @@ int32_t keel_sl_coro_step(void* handle) {
     return words[0] != NULL;
 }
 
-void keel_sl_coro_destroy(void* handle) {
+KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
     if (!handle) return;
     void** words = (void**)handle;
     keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
     if (destroy) destroy(handle);
 }
-
-#if !defined(__wasm__)
-/* The native runtime source list already owns this translation unit.
- * WASM builds compile the bridge as a separate translation unit. */
-#include "rt_wasm_core.c"
-#endif
