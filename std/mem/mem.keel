@@ -63,6 +63,118 @@ impl ArenaMgr {
     }
 }
 
+extern "c" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
+extern "c" fn keel_island_create_root(budget: i64, size: i64, align: i64) -> *mut void
+extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn keel_island_pin_mut(handle: *mut void, fiber: u64) -> void
+extern "c" fn keel_island_unpin_mut(handle: *mut void, fiber: u64) -> void
+extern "c" fn keel_island_freeze(handle: *mut void) -> *mut void
+extern "c" fn keel_island_import_frozen(dst: *mut void, src: *mut void) -> *mut void
+extern "c" fn keel_island_adopt(parent: *mut void, child: *mut void) -> *mut void
+extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+extern "c" fn keel_island_destroy(handle: *mut void) -> void
+
+// Interior storage for local managers. Aliases must stay within the creating
+// memory scope. Shared use requires synchronization supplied by the caller.
+pub struct UnsafeCell[T] {
+    storage: *mut void,
+}
+
+impl[T] UnsafeCell[T] {
+    pub fn create(value: T) -> UnsafeCell[T] {
+        let storage = unsafe { keel_mem_cell_alloc(sizeof[T](), alignof[T]()) }
+        let pointer = unsafe { storage as *mut T }
+        unsafe { *pointer = value }
+        return UnsafeCell[T] { storage: storage }
+    }
+
+    pub fn get(self) -> T {
+        let pointer = unsafe { self.storage as *mut T }
+        return unsafe { *pointer }
+    }
+
+    pub fn set(self, value: T) -> void {
+        let pointer = unsafe { self.storage as *mut T }
+        unsafe { *pointer = value }
+    }
+}
+
+// The P0 wrappers expose root snapshots while the compiler learns lexical
+// island activations and reference adaptation.
+@unique
+pub struct MutIsland[Root] {
+    handle: *mut void,
+}
+
+@unique
+pub struct FrozenIsland[Root] {
+    handle: *mut void,
+}
+
+impl[Root] MutIsland[Root] {
+    pub fn create(budget: i64, value: Root) -> MutIsland[Root] {
+        let handle = unsafe { keel_island_create_root(budget, sizeof[Root](), alignof[Root]()) }
+        let pointer = unsafe { keel_island_get_root(handle) as *mut Root }
+        unsafe { *pointer = value }
+        return MutIsland[Root] { handle: handle }
+    }
+
+    pub fn root(self) -> Root {
+        let pointer = unsafe { keel_island_get_root(self.handle) as *mut Root }
+        return unsafe { *pointer }
+    }
+
+    pub fn set_root(self, value: Root) -> void {
+        let pointer = unsafe { keel_island_get_root(self.handle) as *mut Root }
+        unsafe { *pointer = value }
+    }
+
+    pub fn pin_mut(self, fiber: u64) -> void {
+        unsafe { keel_island_pin_mut(self.handle, fiber) }
+    }
+
+    pub fn unpin_mut(self, fiber: u64) -> void {
+        unsafe { keel_island_unpin_mut(self.handle, fiber) }
+    }
+
+    pub fn freeze(move self) -> FrozenIsland[Root] {
+        let MutIsland { handle: handle } = move self
+        return FrozenIsland[Root] { handle: unsafe { keel_island_freeze(handle) } }
+    }
+
+    pub fn import_frozen(self, move source: FrozenIsland[Root]) -> Root {
+        let pointer = unsafe { keel_island_import_frozen(self.handle, source.handle) as *mut Root }
+        source.destroy()
+        return unsafe { *pointer }
+    }
+
+    pub fn adopt(self, move child: MutIsland[Root]) -> Root {
+        let MutIsland { handle: handle } = move child
+        let pointer = unsafe { keel_island_adopt(self.handle, handle) as *mut Root }
+        return unsafe { *pointer }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_island_destroy(self.handle) }
+    }
+}
+
+impl[Root] FrozenIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { keel_island_get_root(self.handle) as *mut Root }
+        return unsafe { *pointer }
+    }
+
+    pub fn retain(self) -> FrozenIsland[Root] {
+        return FrozenIsland[Root] { handle: unsafe { keel_island_retain_frozen(self.handle) } }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_island_release_frozen(self.handle) }
+    }
+}
+
 // The object-safe allocation contract used by `with (mem: ...)`, placement
 // `new(mgr) T`, and the custom-memory runtime bridge. `alloc_bytes` returns a
 // non-zero byte address or 0 when the manager rejects the request. The runtime

@@ -438,8 +438,6 @@ static void test_private_arena_reuse() {
     const auto old = keel_chunk_mgr_alloc(first, sizeof(int));
     check(old.ptr, "allocate a warm private chunk");
     auto* header = keel_chunk_from_ptr(old.ptr);
-    // Seed a slot to detect an eager page-wide clear, including on warm growth.
-    header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
     keel_chunk_mgr_destroy(first);
     check(!keel_chunk_mgr_alloc(first, 1).ptr && keel_chunk_mgr_stats(first).live_objects == 0 &&
               !keel_chunk_validate(old), "destroy retains a retired handle for ABI callers");
@@ -455,9 +453,8 @@ static void test_private_arena_reuse() {
         check(arena == first && ref.ptr == old.ptr && ref.generation != old.generation &&
                   reinterpret_cast<uintptr_t>(ref.ptr) % 64 == 0,
               "warm private arenas recycle their aligned chunk and metadata with a new generation");
-        check(header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 12 &&
-                  header->active_borrows == 0 && !header->destroyed,
-              "warm creation resets the used header fields and postpones clearing slots");
+        check(header->active_borrows == 0 && !header->destroyed,
+              "warm creation resets the chunk header");
         *static_cast<int*>(ref.ptr) = cycle;
         keel_arena_destroy(arena);
     }
@@ -481,17 +478,11 @@ static void test_private_arena_promotion() {
         auto* first_hdr = keel_chunk_from_ptr(first.ptr);
         auto* second_hdr = keel_chunk_from_ptr(second.ptr);
         check(first_hdr != second_hdr, "growth uses a second regular chunk");
-        const size_t slot = (reinterpret_cast<uintptr_t>(second.ptr) -
-                             reinterpret_cast<uintptr_t>(second_hdr)) / 64;
-        second_hdr->slot_borrows[slot] = -1;
-        first_hdr->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
         *static_cast<int*>(second.ptr) = 42;
 
         if (first_use == 0) check(keel_chunk_validate(second), "validate promotes a private arena");
         if (first_use == 1) check(keel_borrow_read_begin(second.ptr), "first read borrow promotes");
         if (first_use == 2) check(keel_borrow_write_begin_ref(second), "first write borrow promotes");
-        check(first_hdr->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 0,
-              "promotion clears slots across all private chunks");
         if (first_use == 0) check(keel_borrow_read_begin_ref(second), "borrow promoted reference");
         check(!keel_borrow_write_begin(second.ptr) &&
                   keel_chunk_mgr_stats(arena).active_borrows == 1, "promotion preserves borrow conflicts");
@@ -605,8 +596,6 @@ static void test_cross_thread_arena_sharing() {
         arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
         seed = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
         check(seed.ptr, "allocate the reference published to the foreign thread");
-        auto* header = keel_chunk_from_ptr(seed.ptr);
-        header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
         phase.arrive_and_wait();
         for (auto& ref : local) {
             ref = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
@@ -620,9 +609,8 @@ static void test_cross_thread_arena_sharing() {
                       *static_cast<unsigned*>(foreign[i].ptr) == round + 1,
                   "shared allocation cursors never alias");
         }
-        check(keel_chunk_mgr_stats(arena).live_objects == 2 * allocations + 1 &&
-                  header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 0,
-              "foreign allocation promotes the arena and clears its borrow slots");
+        check(keel_chunk_mgr_stats(arena).live_objects == 2 * allocations + 1,
+              "foreign allocation promotes the arena and preserves the allocation count");
         phase.arrive_and_wait();
         keel_chunk_mgr_destroy(arena);
         phase.arrive_and_wait();
@@ -1113,12 +1101,12 @@ static void test_migrating_context() {
     check(keel_global_chunk_pool_stats().checked_out == baseline, "phase five returns the domain root arena");
 }
 
-static void test_shared_string_arc() {
+static void test_shared_root_string() {
     const char8_t utf8[] = u8"πshared🙂Keel memory across CPU cores漢字";
     constexpr size_t len = sizeof(utf8) - 1;
     bool ok = false;
     keel_str_t shared = keel_str_from_utf8(reinterpret_cast<const uint8_t*>(utf8), len, &ok);
-    check(ok && keel_str_len(shared) == len, "construct a heap-backed UTF-8 string");
+    check(ok && keel_str_len(shared) == len, "construct a process-arena UTF-8 string");
     std::array<std::thread, 4> workers;
     std::atomic<bool> start{false};
     for (auto& worker : workers) {
@@ -1130,7 +1118,7 @@ static void test_shared_string_arc() {
                 auto large_slice = keel_str_slice(clone, 2, len - 6, &sliced);
                 check(sliced && keel_str_len(large_slice) == len - 8 &&
                           keel_str_data(&large_slice) == keel_str_data(&owned) + 2,
-                      "large UTF-8 slice retains the original buffer");
+                      "large UTF-8 slice views the original buffer");
                 keel_str_release(clone);
                 auto short_slice = keel_str_slice(owned, 0, 2, &sliced);
                 check(sliced && keel_str_len(short_slice) == 2 &&
@@ -1736,6 +1724,115 @@ static void test_custom_mem_descriptor_reuse() {
           "destroying all nested custom managers restores the baseline");
 }
 
+static void test_modal_islands() {
+    static_assert(sizeof(keel_chunk_hdr_t) <= 64);
+    keel_mem_set_sanitize(true);
+    auto* parent = keel_island_create(8 * KEEL_CHUNK_SIZE);
+    auto* child = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    auto* source = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    check(parent && child && source, "allocate modal islands");
+
+    auto check_trap = [](keel_isolated_fn fn, void* arg, const char* message) {
+        int64_t trapped = 0;
+        keel_rt_trap_try_call(fn, arg, nullptr, nullptr, &trapped);
+        check(trapped == 1 && std::strcmp(keel_rt_last_trap_message(), message) == 0, message);
+    };
+
+    keel_island_pin_mut(source, 17);
+    keel_island_pin_mut(source, 17);
+    auto root = keel_chunk_mgr_alloc(source->chunk_mgr, 60 * 1024);
+    auto later = keel_chunk_mgr_alloc(source->chunk_mgr, 60 * 1024);
+    auto* source_root = static_cast<unsigned char*>(root.ptr);
+    auto* source_later = static_cast<unsigned char*>(later.ptr);
+    *source_root = 11;
+    *source_later = 12;
+    keel_island_set_root(source, source_root);
+    check(keel_island_is_pinned(source) && source->pin_depth == 2, "same fiber can pin twice");
+    check_trap([](void* arg) -> int64_t {
+        keel_island_pin_mut(static_cast<keel_island_t*>(arg), 18);
+        return 0;
+    }, source, "mutable island is pinned by another fiber");
+    check_trap([](void* arg) -> int64_t {
+        keel_island_unpin_mut(static_cast<keel_island_t*>(arg), 18);
+        return 0;
+    }, source, "invalid mutable island unpin");
+    check_trap([](void* arg) -> int64_t {
+        keel_island_freeze(static_cast<keel_island_t*>(arg));
+        return 0;
+    }, source, "operation requires an unpinned island");
+    check_trap([](void* arg) -> int64_t {
+        keel_island_destroy(static_cast<keel_island_t*>(arg));
+        return 0;
+    }, source, "operation requires an unpinned island");
+    keel_island_unpin_mut(source, 17);
+    std::thread resumed([&] { keel_island_unpin_mut(source, 17); });
+    resumed.join();
+
+    check(keel_island_freeze(source) == source && keel_island_is_frozen(source) &&
+              source->island_refs.load() == 1 && keel_island_get_root(source) == root.ptr,
+          "freeze transfers the mutable owner to one frozen reference");
+    check((keel_chunk_flags(keel_chunk_from_ptr(root.ptr)) & KEEL_CHUNK_FROZEN) &&
+              (keel_chunk_flags(keel_chunk_from_ptr(later.ptr)) & KEEL_CHUNK_FROZEN) &&
+              !keel_chunk_mgr_alloc(source->chunk_mgr, 16).ptr &&
+              !keel_borrow_write_begin(root.ptr), "freeze covers all existing chunks and blocks writes");
+    check(keel_island_import_frozen(parent, source) == root.ptr &&
+              keel_island_import_frozen(parent, source) == root.ptr &&
+              source->island_refs.load() == 2 && parent->import_count == 1,
+          "repeated imports retain once per destination");
+    keel_island_import_frozen(child, source);
+
+    auto* shared = keel_island_create(KEEL_CHUNK_SIZE);
+    keel_island_import_frozen(shared, source);
+    keel_island_freeze(shared);
+    keel_island_import_frozen(child, shared);
+    keel_island_release_frozen(shared);
+    check(source->island_refs.load() == 4, "imports retain a shared DAG leaf through every parent");
+
+    auto child_root = keel_chunk_mgr_alloc(child->chunk_mgr, 60 * 1024);
+    auto child_large = keel_chunk_mgr_alloc(child->chunk_mgr, 72 * 1024);
+    keel_island_set_root(child, child_root.ptr);
+    const auto parent_id = keel_island_mgr_id(parent);
+    const auto parent_used = keel_chunk_mgr_stats(parent->chunk_mgr).used_bytes;
+    const auto child_used = keel_chunk_mgr_stats(child->chunk_mgr).used_bytes;
+    keel_island_pin_mut(child, 22);
+    struct Adoption { keel_island_t* parent; keel_island_t* child; } adoption{parent, child};
+    check_trap([](void* arg) -> int64_t {
+        const auto* state = static_cast<const Adoption*>(arg);
+        keel_island_adopt(state->parent, state->child);
+        return 0;
+    }, &adoption, "operation requires an unpinned island");
+    keel_island_unpin_mut(child, 22);
+    check(keel_island_adopt(parent, child) == child_root.ptr &&
+              keel_chunk_from_ptr(child_root.ptr)->mgr_id == parent_id &&
+              keel_chunk_from_ptr(child_large.ptr)->mgr_id == parent_id &&
+              keel_chunk_validate(child_root) && keel_chunk_validate(child_large) &&
+              keel_chunk_mgr_stats(parent->chunk_mgr).used_bytes == parent_used + child_used &&
+              parent->import_count == 2 && source->island_refs.load() == 3,
+          "adopt joins regular and oversized chunks, budgets and deduplicated imports");
+
+    std::thread reader([handle = keel_island_retain_frozen(source)] {
+        auto* value = static_cast<const unsigned char*>(keel_island_get_root(handle));
+        check(*value == 11, "concurrent frozen owner can read the root");
+        keel_island_release_frozen(handle);
+    });
+    reader.join();
+    keel_island_release_frozen(source);
+    check(*source_root == 11 && *source_later == 12, "import keeps frozen allocations alive");
+    keel_island_destroy(parent);
+    check(!keel_chunk_validate(root) && !keel_chunk_validate(child_large) &&
+              *source_root == KEEL_MEM_POISON_BYTE && *source_later == KEEL_MEM_POISON_BYTE,
+          "destruction invalidates adopted chunks and poisons the released DAG leaf");
+    keel_chunk_pool_reclaim_idle();
+
+    auto* pool = keel_pool_mgr_create(sizeof(int));
+    auto slot = keel_pool_mgr_alloc_raw(pool);
+    *static_cast<unsigned char*>(slot.ptr) = 7;
+    check(keel_pool_mgr_free_raw(pool, slot) && *static_cast<unsigned char*>(slot.ptr) == KEEL_MEM_POISON_BYTE,
+          "debug sanitization poisons recycled slots");
+    keel_pool_mgr_destroy(pool);
+    keel_mem_set_sanitize(false);
+}
+
 int main() {
     test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();
@@ -1760,7 +1857,7 @@ int main() {
     test_slab_generations_and_borrows();
     test_os_task_inherited_arena();
     test_migrating_context();
-    test_shared_string_arc();
+    test_shared_root_string();
     test_manual_clock_and_audit();
     test_deterministic_sim_replay();
     test_trap_isolation();
@@ -1775,4 +1872,5 @@ int main() {
     test_custom_mem_manager();
     test_custom_mem_collection_routing();
     test_custom_mem_descriptor_reuse();
+    test_modal_islands();
 }

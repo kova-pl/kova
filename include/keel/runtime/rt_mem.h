@@ -4,13 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
+#if defined(__cplusplus)
+#include <atomic>
 extern "C" {
+#else
+#include <stdatomic.h>
 #endif
 
 #define KEEL_CHUNK_SIZE 65536ULL
 #define KEEL_CHUNK_MASK (~(KEEL_CHUNK_SIZE - 1ULL))
-#define KEEL_CHUNK_MAX_SLOTS 1024
+enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 
 typedef struct {
     uint64_t mgr_id;
@@ -19,7 +22,7 @@ typedef struct {
     int64_t live_objects;
     int32_t active_borrows;
     bool destroyed;
-    int8_t slot_borrows[KEEL_CHUNK_MAX_SLOTS];  // 0=unborrowed, >0=shared readers, -1=exclusive mut
+    const uint32_t* island_flags;  // modal flags are shared across all chunks
 } keel_chunk_hdr_t;
 
 typedef struct {
@@ -29,6 +32,7 @@ typedef struct {
     int64_t budget_bytes;
 } keel_chunk_mgr_t;
 
+/* Legacy allocator token. Ordinary language refs are bare pointers. */
 typedef struct {
     void* ptr;
     uint64_t generation;
@@ -70,6 +74,52 @@ void keel_borrow_write_end(const void* ptr);
  * borrow with keel_borrow_{read,write}_end(ref.ptr). */
 bool keel_borrow_read_begin_ref(keel_managed_ref_t ref);
 bool keel_borrow_write_begin_ref(keel_managed_ref_t ref);
+
+/* Debug mode overwrites retired storage before it can be reused. */
+void keel_mem_set_sanitize(bool enabled);
+uint32_t keel_chunk_flags(const keel_chunk_hdr_t* chunk);
+
+typedef enum {
+    KEEL_ISLAND_LOCAL_MUT,
+    KEEL_ISLAND_FROZEN_RO,
+} keel_island_mode_t;
+
+typedef struct keel_island {
+    keel_island_mode_t mode;
+    uint64_t mgr_id;
+    keel_chunk_mgr_t* chunk_mgr;
+    uint64_t pinned_fiber;
+    uint32_t pin_depth;
+#if defined(__cplusplus)
+    std::atomic<uint64_t> island_refs;
+#else
+    _Atomic uint64_t island_refs;
+#endif
+    struct keel_island** imports;
+    size_t import_count;
+    size_t import_capacity;
+    void* root;
+    struct keel_island* release_next;
+} keel_island_t;
+
+/* LocalMut operations require exclusive ownership and may follow a logical
+ * fiber across threads. Publication of a frozen handle uses normal external
+ * synchronization. Retain and release may run concurrently on owned handles. */
+keel_island_t* keel_island_create(int64_t budget_bytes);
+void keel_island_pin_mut(keel_island_t* island, uint64_t fiber_id);
+void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_id);
+void keel_island_set_root(keel_island_t* island, void* root);
+void* keel_island_get_root(const keel_island_t* island);
+bool keel_island_is_pinned(const keel_island_t* island);
+bool keel_island_is_frozen(const keel_island_t* island);
+uint64_t keel_island_mgr_id(const keel_island_t* island);
+keel_island_t* keel_island_freeze(keel_island_t* island);
+/* Both return the root of the input island. Adopt consumes child on success. */
+const void* keel_island_import_frozen(keel_island_t* dst_mut, keel_island_t* src_frozen);
+void* keel_island_adopt(keel_island_t* parent_mut, keel_island_t* child_mut);
+keel_island_t* keel_island_retain_frozen(keel_island_t* island);
+void keel_island_release_frozen(keel_island_t* island);
+void keel_island_destroy(keel_island_t* island);
 
 typedef struct keel_pool_mgr keel_pool_mgr_t;
 typedef struct {

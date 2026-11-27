@@ -50,6 +50,8 @@ typedef struct keel_chunk_record {
     struct keel_chunk_record* arena_prev;
     atomic_uint binding;
     arena_lease_t* arena;
+    arena_lease_t* origin;
+    int8_t* legacy_borrows;
 } chunk_record_t;
 
 typedef struct {
@@ -72,6 +74,8 @@ typedef struct {
     arena_lease_t lease;
     chunk_record_t* current;
     uint64_t owner_id;
+    uint32_t island_flags;
+    bool modal;
 } arena_mgr_t;
 
 #define ARENA_CACHE_CAP 8
@@ -93,6 +97,27 @@ typedef struct arena_cache {
 static chunk_record_t* chunk_index[CHUNK_BUCKETS];
 static keel_chunk_pool_t global_chunks;
 static chunk_chain_t cached_arena_chunks;
+static chunk_chain_t retired_island_chunks;
+static chunk_chain_t retired_island_large_chunks;
+
+static atomic_int sanitize_mem;
+
+void keel_mem_set_sanitize(bool enabled) {
+    atomic_store_explicit(&sanitize_mem, enabled ? 2 : 1, memory_order_relaxed);
+}
+
+static bool sanitize_enabled(void) {
+    int state = atomic_load_explicit(&sanitize_mem, memory_order_relaxed);
+    if (!state) {
+        const char* value = getenv("KEEL_SANITIZE_MEM");
+        int initial = value && *value && strcmp(value, "0") != 0 ? 2 : 1;
+        if (atomic_compare_exchange_strong_explicit(&sanitize_mem, &state, initial,
+                                                    memory_order_relaxed, memory_order_relaxed)) {
+            state = initial;
+        }
+    }
+    return state == 2;
+}
 static _Atomic uint64_t next_generation = 1;
 static _Atomic uint64_t next_owner_id = 1;
 static KEEL_THREAD_LOCAL uint64_t owner_id;
@@ -143,6 +168,16 @@ static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
     --chain->count;
 }
 
+static void chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
+    if (!src->first) return;
+    src->first->arena_prev = dst->last;
+    if (dst->last) dst->last->arena_next = src->first;
+    else dst->first = src->first;
+    dst->last = src->last;
+    dst->count += src->count;
+    *src = (chunk_chain_t){0};
+}
+
 static void release_arena_lease(arena_lease_t* lease) {
     if (--lease->refs == 0) free((char*)lease - offsetof(arena_mgr_t, lease));
 }
@@ -150,6 +185,11 @@ static void release_arena_lease(arena_lease_t* lease) {
 static void detach_arena(chunk_record_t* entry) {
     if (!entry->arena) return;
     atomic_store_explicit(&entry->binding, 0, memory_order_relaxed);
+    if (entry->origin) {
+        release_arena_lease(entry->origin);
+        entry->origin = NULL;
+    }
+    ((keel_chunk_hdr_t*)entry->base)->island_flags = NULL;
     release_arena_lease(entry->arena);
     entry->arena = NULL;
 }
@@ -175,6 +215,7 @@ static void detach_chunk(chunk_record_t* entry) {
     *entry->pool_link = entry->pool_next;
     if (entry->pool_next) entry->pool_next->pool_link = entry->pool_link;
     detach_arena(entry);
+    free(entry->legacy_borrows);
     free(entry);
 }
 
@@ -298,6 +339,8 @@ static void drain_arena_cache(void) {
     if (cache && set_cache(NULL)) destroy_thread_cache(cache);
     lock_chunks();
     while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
+    while (retired_island_chunks.first) delete_first_chunk(&retired_island_chunks);
+    while (retired_island_large_chunks.first) delete_first_chunk(&retired_island_large_chunks);
     unlock_chunks();
 }
 
@@ -340,9 +383,10 @@ static uint64_t new_arena_id(arena_cache_t* cache) {
 static chunk_record_t* acquire_chunk(keel_chunk_pool_t* pool) {
     if (pool->closed) return NULL;
     chunk_record_t* entry;
-    if (pool == &global_chunks && cached_arena_chunks.first) {
-        entry = cached_arena_chunks.last;
-        chain_remove(&cached_arena_chunks, entry);
+    if (pool == &global_chunks && (retired_island_chunks.first || cached_arena_chunks.first)) {
+        chunk_chain_t* cache = retired_island_chunks.first ? &retired_island_chunks : &cached_arena_chunks;
+        entry = cache->last;
+        chain_remove(cache, entry);
         detach_arena(entry);
         ++pool->total_reused;
     } else if (pool->free_count) {
@@ -367,6 +411,7 @@ static void release_chunk(chunk_record_t* entry, bool advise_reclaim) {
         entry->state = CHUNK_FROZEN_RETURNED;
         return;
     }
+    if (sanitize_enabled()) memset(entry->base, KEEL_MEM_POISON_BYTE, KEEL_CHUNK_SIZE);
     if (pool->closed || pool->free_count == KEEL_CHUNK_POOL_CAP) {
         delete_chunk(entry);
         return;
@@ -434,7 +479,7 @@ keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
         pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
     };
     if (pool == &global_chunks) {
-        stats.cached_chunks += cached_arena_chunks.count;
+        stats.cached_chunks += cached_arena_chunks.count + retired_island_chunks.count;
         /* Chunks held by a TLS cache remain indexed and reserved from the pool. */
         for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
             unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
@@ -464,13 +509,15 @@ void keel_chunk_pool_reclaim_idle(void) {
     }
     lock_chunks();
     while (cached_arena_chunks.first) delete_first_chunk(&cached_arena_chunks);
+    while (retired_island_chunks.first) delete_first_chunk(&retired_island_chunks);
+    while (retired_island_large_chunks.first) delete_first_chunk(&retired_island_large_chunks);
     unlock_chunks();
 }
 
 size_t keel_chunk_pool_cached_count(void) {
     size_t count;
     lock_chunks();
-    count = cached_arena_chunks.count;
+    count = cached_arena_chunks.count + retired_island_chunks.count;
     for (arena_cache_t* cache = arena_caches; cache; cache = cache->next) {
         count += atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
     }
@@ -543,17 +590,10 @@ static void leave_arena(arena_lease_t* lease, enum arena_state state) {
     if (state == ARENA_SHARED_BUSY) publish_arena(lease, ARENA_SHARED);
 }
 
-/* Chunks are indexed before binding. Exclusive admission is enough to clear
- * the borrow slots and publish the transition on this arena alone. */
+/* Chunks are indexed before binding. Exclusive admission publishes the
+ * transition and gives each indexed chunk one lease reference. */
 static enum arena_state share_arena(arena_lease_t* lease) {
-    const chunk_chain_t* chains[] = {&lease->available, &lease->oversized};
-    for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); ++i) {
-        for (chunk_record_t* entry = chains[i]->first; entry; entry = entry->arena_next) {
-            keel_chunk_hdr_t* hdr = entry->base;
-            memset(hdr->slot_borrows, 0, sizeof(hdr->slot_borrows));
-        }
-        lease->refs += chains[i]->count;
-    }
+    lease->refs += lease->available.count + lease->oversized.count;
     publish_arena(lease, ARENA_SHARED_BUSY);
     return ARENA_SHARED_BUSY;
 }
@@ -565,6 +605,7 @@ static enum arena_state admit_manager(arena_mgr_t* mgr) {
 }
 
 static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
+    delete_first_chunk(&retired_island_large_chunks);
     chunk_record_t* entry;
     if (kind == CHUNK_ARENA) {
         entry = acquire_chunk(&global_chunks);
@@ -584,17 +625,15 @@ static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool share
     hdr->live_objects = 0;
     hdr->active_borrows = 0;
     hdr->destroyed = false;
-    if (shared) {
-        memset(hdr->slot_borrows, 0, sizeof(hdr->slot_borrows));
-        ++mgr->lease.refs;
-    }
+    hdr->island_flags = mgr->modal ? &mgr->island_flags : NULL;
+    if (shared) ++mgr->lease.refs;
     entry->arena = &mgr->lease;
     chain_append(arena_chain(entry), entry);
     if (entry->kind == CHUNK_ARENA) mgr->current = entry;
     atomic_store_explicit(&entry->binding, ARENA_BOUND, memory_order_release);
 }
 
-keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
+static keel_chunk_mgr_t* create_chunk_mgr(int64_t budget_bytes, bool modal) {
     arena_cache_t* cache = thread_cache();
     arena_mgr_t* mgr;
     if (cache && cache->manager_count) {
@@ -614,6 +653,8 @@ keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     }
     if (!owner_id) owner_id = atomic_fetch_add_explicit(&next_owner_id, 1, memory_order_relaxed);
     mgr->owner_id = owner_id;
+    mgr->modal = modal;
+    mgr->island_flags = 0;
     uint64_t id = new_arena_id(cache);
     mgr->public = (keel_chunk_mgr_t){entry->base, id, id,
                                     budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE};
@@ -621,9 +662,29 @@ keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     mgr->lease.oversized = (chunk_chain_t){0};
     mgr->lease.stats = (keel_chunk_mgr_stats_t){.used_bytes = ARENA_START};
     mgr->lease.refs = 1;
-    bind_arena_chunk(mgr, entry, false);
-    publish_arena(&mgr->lease, ARENA_PRIVATE);
+    bind_arena_chunk(mgr, entry, modal);
+    publish_arena(&mgr->lease, modal ? ARENA_SHARED : ARENA_PRIVATE);
     return &mgr->public;
+}
+
+keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
+    return create_chunk_mgr(budget_bytes, false);
+}
+
+uint32_t keel_chunk_flags(const keel_chunk_hdr_t* chunk) {
+    return chunk && chunk->island_flags ? *chunk->island_flags : 0;
+}
+
+static void poison_arena_chunk(chunk_record_t* entry) {
+    keel_chunk_hdr_t* hdr = entry->base;
+    memset((unsigned char*)hdr + ARENA_START, KEEL_MEM_POISON_BYTE,
+           (size_t)hdr->used_bytes - ARENA_START);
+}
+
+static void poison_arena_chain(const chunk_chain_t* chain) {
+    for (chunk_record_t* entry = chain->first; entry; entry = entry->arena_next) {
+        poison_arena_chunk(entry);
+    }
 }
 
 static void clear_arena_handle(arena_mgr_t* mgr) {
@@ -640,6 +701,7 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
         unsigned old = atomic_fetch_and_explicit(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
         pinned |= (old & ARENA_PINNED) != 0;
     }
+    if (sanitize_enabled()) poison_arena_chain(&lease->available);
     clear_arena_handle(mgr);
     lease->refs = 1;
     publish_arena(lease, ARENA_RETIRED_CACHED);
@@ -658,9 +720,18 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
 
 static void retire_shared(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
+    if (sanitize_enabled()) {
+        poison_arena_chain(&lease->available);
+        poison_arena_chain(&lease->oversized);
+    }
     clear_arena_handle(mgr);
     publish_arena(lease, ARENA_RETIRED_SHARED);
     global_chunks.checked_out -= lease->available.count + lease->oversized.count;
+    if (mgr->modal) {
+        chain_splice(&retired_island_chunks, &lease->available);
+        chain_splice(&retired_island_large_chunks, &lease->oversized);
+        return;
+    }
     while (lease->available.first) {
         chunk_record_t* entry = lease->available.first;
         chain_remove(&lease->available, entry);
@@ -681,7 +752,7 @@ static bool try_retire_cached(arena_mgr_t* mgr) {
     enum arena_state state = admit_manager(mgr);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return state == ARENA_RETIRED_CACHED;
     arena_cache_t* cache = current_cache();
-    if (cache && !lease->oversized.count && !lease->stats.active_borrows) {
+    if (!mgr->modal && cache && !lease->oversized.count && !lease->stats.active_borrows) {
         unsigned cached = atomic_load_explicit(&cache->chunk_count, memory_order_relaxed);
         if (cached <= ARENA_CACHE_HOT_CHUNKS &&
             lease->available.count <= ARENA_CACHE_HOT_CHUNKS - cached) {
@@ -697,7 +768,7 @@ static void finish_arena(keel_chunk_mgr_t* mgr, bool dispose) {
     if (!mgr) return;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
-    if (try_retire_cached(impl)) {
+    if (!impl->modal && try_retire_cached(impl)) {
         if (dispose) {
             arena_cache_t* cache = current_cache();
             if (cache && cache->manager_count < ARENA_CACHE_CAP) {
@@ -736,6 +807,7 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
                                       bool shared, bool locked, bool* needs_gate) {
     keel_managed_ref_t ref = {NULL, 0};
     arena_lease_t* lease = &mgr->lease;
+    if (mgr->island_flags & KEEL_CHUNK_FROZEN) return ref;
     chunk_record_t* entry = mgr->current;
     keel_chunk_hdr_t* hdr = entry->base;
     int64_t start = (int64_t)ALIGN_TO((size_t)hdr->used_bytes, alignment);
@@ -839,6 +911,7 @@ typedef struct keel_pool_slot {
     keel_pool_slab_t* slab;
     uint64_t generation;
     bool live;
+    int8_t borrows;
 } pool_slot_t;
 
 struct keel_pool_mgr {
@@ -933,9 +1006,8 @@ bool keel_pool_mgr_free_raw(keel_pool_mgr_t* mgr, keel_managed_ref_t ref) {
     pool_slot_t* slot = live_pool_slot(mgr, ref);
     bool freed = false;
     if (slot) {
-        size_t index = (size_t)(slot - slot->slab->slots);
-        keel_chunk_hdr_t* hdr = slot->slab->entry->base;
-        if (!hdr->slot_borrows[index]) {
+        if (!slot->borrows) {
+            if (sanitize_enabled()) memset(ref.ptr, KEEL_MEM_POISON_BYTE, mgr->stride);
             slot->live = false;
             slot->next_free = mgr->free_slots;
             mgr->free_slots = slot;
@@ -982,38 +1054,44 @@ bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr) {
     return true;
 }
 
-static bool borrow_slot(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
-                        bool ending, size_t* index, enum arena_state* state) {
+static int8_t* borrow_slot(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
+                            bool ending, enum arena_state* state) {
     const keel_chunk_hdr_t* hdr = entry->base;
-    if (is_arena_chunk(entry) && admit_arena_ref(entry, ptr, generation, ending, state)) {
-        *index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
-        return true;
-    }
     if (entry->kind == CHUNK_SLAB) {
         pool_slot_t* slot = slab_slot(entry->slab, ptr);
-        if (slot && slot->live && (!generation || slot->generation == *generation)) {
-            *index = (size_t)(slot - entry->slab->slots);
-            return true;
+        if (slot && slot->live && (!generation || slot->generation == *generation)) return &slot->borrows;
+    } else if (is_arena_chunk(entry) && admit_arena_ref(entry, ptr, generation, ending, state)) {
+        if (hdr->island_flags) {
+            leave_arena(entry->arena, *state);
+            return NULL;
         }
+        if (!entry->legacy_borrows && !ending) {
+            entry->legacy_borrows = calloc(KEEL_CHUNK_SIZE / ARENA_ALIGNMENT, sizeof(int8_t));
+        }
+        if (entry->legacy_borrows) {
+            size_t index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
+            return &entry->legacy_borrows[index];
+        }
+        leave_arena(entry->arena, *state);
     }
-    return false;
+    return NULL;
 }
 
 static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool write, bool ending) {
     if (!ptr) return false;
     lock_chunks();
     chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(ptr));
-    size_t index;
     bool changed = false;
     enum arena_state state = ARENA_RETIRED_SHARED;
-    if (entry && borrow_slot(entry, ptr, generation, ending, &index, &state)) {
+    int8_t* slot = entry ? borrow_slot(entry, ptr, generation, ending, &state) : NULL;
+    if (slot) {
         keel_chunk_hdr_t* hdr = entry->base;
-        int8_t count = hdr->slot_borrows[index];
+        int8_t count = *slot;
         changed = write ? count == (ending ? -1 : 0)
                         : (ending ? count > 0 : count >= 0 && count < INT8_MAX);
         if (changed) {
             int delta = ending ? -1 : 1;
-            hdr->slot_borrows[index] = write ? (ending ? 0 : -1) : count + delta;
+            *slot = write ? (ending ? 0 : -1) : count + delta;
             hdr->active_borrows += delta;
             if (entry->kind == CHUNK_SLAB) {
                 if (ending) --entry->slab->mgr->stats.active_borrows;
@@ -1024,9 +1102,12 @@ static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool writ
                 if (!ending && hdr->active_borrows == 1) {
                     chain_remove(arena_chain(entry), entry);
                 } else if (ending && hdr->active_borrows == 0) {
+                    free(entry->legacy_borrows);
+                    entry->legacy_borrows = NULL;
                     if (state == ARENA_SHARED_BUSY) {
                         chain_append(arena_chain(entry), entry);
                     } else {
+                        if (sanitize_enabled()) poison_arena_chunk(entry);
                         --global_chunks.checked_out;
                         if (entry->kind == CHUNK_ARENA) {
                             chain_append(&cached_arena_chunks, entry);
@@ -1055,6 +1136,291 @@ bool keel_borrow_read_begin_ref(keel_managed_ref_t ref) {
 
 bool keel_borrow_write_begin_ref(keel_managed_ref_t ref) {
     return adjust_borrow(ref.ptr, &ref.generation, true, false);
+}
+
+keel_island_t* keel_island_create(int64_t budget_bytes) {
+    keel_island_t* island = calloc(1, sizeof(*island));
+    if (!island) return NULL;
+    island->chunk_mgr = create_chunk_mgr(budget_bytes, true);
+    if (!island->chunk_mgr) {
+        free(island);
+        return NULL;
+    }
+    island->mgr_id = island->chunk_mgr->mgr_id;
+    atomic_init(&island->island_refs, 0);
+    return island;
+}
+
+static bool island_require_mut(const keel_island_t* island) {
+    if (island && island->mode == KEEL_ISLAND_LOCAL_MUT) return true;
+    keel_trap("operation requires a mutable island");
+    return false;
+}
+
+static bool island_require_frozen(const keel_island_t* island) {
+    if (keel_island_is_frozen(island)) return true;
+    keel_trap("operation requires a frozen island");
+    return false;
+}
+
+static bool island_require_unpinned(const keel_island_t* island) {
+    if (!island->pin_depth) return true;
+    keel_trap("operation requires an unpinned island");
+    return false;
+}
+
+void keel_island_pin_mut(keel_island_t* island, uint64_t fiber_id) {
+    if (!island_require_mut(island)) return;
+    if (island->pin_depth && island->pinned_fiber != fiber_id) {
+        keel_trap("mutable island is pinned by another fiber");
+        return;
+    }
+    if (island->pin_depth == UINT32_MAX) {
+        keel_trap("mutable island pin overflow");
+        return;
+    }
+    island->pinned_fiber = fiber_id;
+    ++island->pin_depth;
+}
+
+void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_id) {
+    if (!island_require_mut(island)) return;
+    if (!island->pin_depth || island->pinned_fiber != fiber_id) {
+        keel_trap("invalid mutable island unpin");
+        return;
+    }
+    if (!--island->pin_depth) island->pinned_fiber = 0;
+}
+
+bool keel_island_is_pinned(const keel_island_t* island) { return island && island->pin_depth != 0; }
+bool keel_island_is_frozen(const keel_island_t* island) {
+    return island && island->mode == KEEL_ISLAND_FROZEN_RO;
+}
+uint64_t keel_island_mgr_id(const keel_island_t* island) { return island ? island->mgr_id : 0; }
+void* keel_island_get_root(const keel_island_t* island) { return island ? island->root : NULL; }
+
+void keel_island_set_root(keel_island_t* island, void* root) {
+    if (!island_require_mut(island)) return;
+    if (root) {
+        lock_chunks();
+        chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(root));
+        arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
+        bool valid = entry && entry->arena == &mgr->lease && arena_contains(entry->base, root);
+        unlock_chunks();
+        if (!valid) {
+            keel_trap("island root must belong to its island");
+            return;
+        }
+    }
+    island->root = root;
+}
+
+keel_island_t* keel_island_freeze(keel_island_t* island) {
+    if (!island_require_mut(island) || !island_require_unpinned(island)) return NULL;
+    arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
+    enum arena_state state = admit_arena(&mgr->lease);
+    mgr->island_flags = KEEL_CHUNK_FROZEN;
+    island->mode = KEEL_ISLAND_FROZEN_RO;
+    atomic_store_explicit(&island->island_refs, 1, memory_order_relaxed);
+    leave_arena(&mgr->lease, state);
+    return island;
+}
+
+keel_island_t* keel_island_retain_frozen(keel_island_t* island) {
+    if (!island_require_frozen(island)) return NULL;
+    uint64_t refs = atomic_load_explicit(&island->island_refs, memory_order_relaxed);
+    do {
+        if (!refs || refs == UINT64_MAX) {
+            keel_trap("invalid frozen island retain");
+            return NULL;
+        }
+    } while (!atomic_compare_exchange_weak_explicit(&island->island_refs, &refs, refs + 1,
+                                                    memory_order_relaxed, memory_order_relaxed));
+    return island;
+}
+
+static size_t island_import_index(const keel_island_t* dst, uint64_t id) {
+    size_t lo = 0;
+    size_t hi = dst->import_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (dst->imports[mid]->mgr_id < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static bool island_reserve_imports(keel_island_t* island, size_t extra) {
+    const size_t limit = SIZE_MAX / sizeof(*island->imports);
+    if (extra > limit - island->import_count) return false;
+    size_t need = island->import_count + extra;
+    if (need <= island->import_capacity) return true;
+    size_t cap = island->import_capacity < 4 ? 4 : island->import_capacity;
+    while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
+    keel_island_t** imports = realloc(island->imports, cap * sizeof(*imports));
+    if (!imports) return false;
+    island->imports = imports;
+    island->import_capacity = cap;
+    return true;
+}
+
+const void* keel_island_import_frozen(keel_island_t* dst, keel_island_t* src) {
+    if (!island_require_mut(dst) || !island_require_frozen(src)) return NULL;
+    size_t pos = island_import_index(dst, src->mgr_id);
+    if (pos == dst->import_count || dst->imports[pos] != src) {
+        if (!island_reserve_imports(dst, 1)) {
+            keel_trap("island import allocation failed");
+            return NULL;
+        }
+        if (!keel_island_retain_frozen(src)) return NULL;
+        memmove(dst->imports + pos + 1, dst->imports + pos,
+                (dst->import_count - pos) * sizeof(*dst->imports));
+        dst->imports[pos] = src;
+        ++dst->import_count;
+    }
+    return src->root;
+}
+
+static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
+                               chunk_chain_t* target, chunk_chain_t* source) {
+    for (chunk_record_t* entry = source->first; entry; entry = entry->arena_next) {
+        keel_chunk_hdr_t* hdr = entry->base;
+        hdr->mgr_id = parent->public.mgr_id;
+        hdr->island_flags = &parent->island_flags;
+        entry->arena = &parent->lease;
+        /* Existing German values keep their allocation origin as a token. */
+        if (!entry->origin) {
+            entry->origin = &child->lease;
+            ++child->lease.refs;
+        }
+    }
+    parent->lease.refs += source->count;
+    child->lease.refs -= source->count;
+    chain_splice(target, source);
+}
+
+static void island_merge_imports(keel_island_t* parent, const keel_island_t* child) {
+    size_t left = parent->import_count;
+    size_t right = child->import_count;
+    if (!right) return;
+    size_t end = left + right;
+    size_t write = end;
+    while (left && right) {
+        keel_island_t* a = parent->imports[left - 1];
+        keel_island_t* b = child->imports[right - 1];
+        if (a->mgr_id >= b->mgr_id) {
+            parent->imports[--write] = a;
+            --left;
+            if (a == b) {
+                keel_island_release_frozen(b);
+                --right;
+            }
+        } else {
+            parent->imports[--write] = b;
+            --right;
+        }
+    }
+    while (right) parent->imports[--write] = child->imports[--right];
+    size_t merged = end - write;
+    memmove(parent->imports + left, parent->imports + write, merged * sizeof(*parent->imports));
+    parent->import_count = left + merged;
+}
+
+void* keel_island_adopt(keel_island_t* parent, keel_island_t* child) {
+    if (!island_require_mut(parent) || !island_require_mut(child) ||
+        !island_require_unpinned(child)) return NULL;
+    if (parent == child) {
+        keel_trap("an island cannot adopt itself");
+        return NULL;
+    }
+
+    arena_mgr_t* dst = (arena_mgr_t*)parent->chunk_mgr;
+    arena_mgr_t* src = (arena_mgr_t*)child->chunk_mgr;
+    int64_t remaining = dst->public.budget_bytes - dst->lease.stats.used_bytes;
+    if (src->lease.stats.used_bytes > remaining) {
+        keel_trap("island adoption exceeds the destination budget");
+        return NULL;
+    }
+    if (!island_reserve_imports(parent, child->import_count)) {
+        keel_trap("island import allocation failed");
+        return NULL;
+    }
+
+    lock_chunks();
+    enum arena_state dst_state = admit_arena(&dst->lease);
+    admit_arena(&src->lease);
+    island_move_chunks(dst, src, &dst->lease.available, &src->lease.available);
+    island_move_chunks(dst, src, &dst->lease.oversized, &src->lease.oversized);
+    dst->lease.stats.used_bytes += src->lease.stats.used_bytes;
+    dst->lease.stats.live_objects += src->lease.stats.live_objects;
+    dst->current = src->current;
+    src->public.chunk = NULL;
+    src->current = NULL;
+    publish_arena(&src->lease, ARENA_RETIRED_SHARED);
+    release_arena_lease(&src->lease);
+    leave_arena(&dst->lease, dst_state);
+    unlock_chunks();
+
+    island_merge_imports(parent, child);
+    void* root = child->root;
+    free(child->imports);
+    free(child);
+    return root;
+}
+
+/* A zero-ref island belongs exclusively to the release worklist. Iteration
+ * permits arbitrary DAG depth with no extra allocations or native recursion. */
+static void island_drop_ref(keel_island_t* island, keel_island_t** pending) {
+    if (atomic_fetch_sub_explicit(&island->island_refs, 1, memory_order_acq_rel) == 1) {
+        island->release_next = *pending;
+        *pending = island;
+    }
+}
+
+static void island_reclaim(keel_island_t* pending) {
+    while (pending) {
+        keel_island_t* island = pending;
+        pending = island->release_next;
+        keel_chunk_mgr_dispose(island->chunk_mgr);
+        for (size_t i = 0; i < island->import_count; ++i) {
+            island_drop_ref(island->imports[i], &pending);
+        }
+        free(island->imports);
+        free(island);
+    }
+}
+
+void keel_island_release_frozen(keel_island_t* island) {
+    if (!island_require_frozen(island)) return;
+    keel_island_t* pending = NULL;
+    island_drop_ref(island, &pending);
+    island_reclaim(pending);
+}
+
+void keel_island_destroy(keel_island_t* island) {
+    if (!island || !island_require_unpinned(island)) return;
+    if (keel_island_is_frozen(island)) keel_island_release_frozen(island);
+    else island_reclaim(island);
+}
+
+/* Pointer ABI used by the typed std.mem building blocks. */
+keel_island_t* keel_island_create_root(int64_t budget, int64_t size, int64_t align) {
+    keel_island_t* island = keel_island_create(budget);
+    if (island && size >= 0 && align > 0) {
+        island->root = keel_chunk_mgr_alloc_aligned(island->chunk_mgr, (size_t)size, (size_t)align);
+        if (island->root) return island;
+    }
+    keel_island_destroy(island);
+    keel_trap("island root allocation failed");
+    return NULL;
+}
+
+void* keel_mem_cell_alloc(int64_t size, int64_t align) {
+    void* cell = size >= 0 && align > 0
+        ? keel_mem_scoped_alloc(keel_mem_current(), (size_t)size, (size_t)align)
+        : NULL;
+    if (!cell) keel_trap("UnsafeCell allocation failed");
+    return cell;
 }
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
