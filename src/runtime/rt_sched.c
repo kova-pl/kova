@@ -5,7 +5,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <malloc.h>
+#else
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -124,6 +126,26 @@ typedef struct {
 #else
 } __attribute__((aligned(64))) ws_worker_t;
 #endif
+
+static ws_worker_t* allocate_workers(size_t count) {
+    if (count > SIZE_MAX / sizeof(ws_worker_t)) return NULL;
+    const size_t bytes = count * sizeof(ws_worker_t);
+#if defined(_WIN32)
+    ws_worker_t* workers = _aligned_malloc(bytes, _Alignof(ws_worker_t));
+#else
+    ws_worker_t* workers = aligned_alloc(_Alignof(ws_worker_t), bytes);
+#endif
+    if (workers) memset(workers, 0, bytes);
+    return workers;
+}
+
+static void free_workers(ws_worker_t* workers) {
+#if defined(_WIN32)
+    _aligned_free(workers);
+#else
+    free(workers);
+#endif
+}
 
 struct ready_sched {
     admission_t admission;
@@ -314,6 +336,12 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint64_t request_tag, const keel_async_frame_hdr_t* frame) {
     ready_task_t* task = obs_task;
     if (!task || keel_task_current_exec() != task->rec) return;
+    uint32_t sites[KEEL_OBS_ASYNC_SITES] = {0};
+    uint32_t depth = 0;
+    while (frame && depth < KEEL_OBS_ASYNC_SITES) {
+        sites[depth++] = frame->suspend_point;
+        frame = frame->parent;
+    }
     keel_sched_obs_worker_t* owner = task->obs_owner;
     keel_os_mutex_lock(&owner->gate);
     task->request_tag = request_tag;
@@ -321,12 +349,8 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
     task->progress.wait_target_id = wait_target_id;
     task->progress.wait_target_gen = wait_target_gen;
     task->progress.last_site_id = last_site_id;
-    task->progress.async_depth = 0;
-    memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
-    while (frame && task->progress.async_depth < KEEL_OBS_ASYNC_SITES) {
-        task->progress.async_sites[task->progress.async_depth++] = frame->suspend_point;
-        frame = frame->parent;
-    }
+    task->progress.async_depth = depth;
+    memcpy(task->progress.async_sites, sites, sizeof(sites));
     keel_os_mutex_unlock(&owner->gate);
     atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
 }
@@ -1062,7 +1086,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         free(manager);
         return NULL;
     }
-    sched->workers = calloc(sched->num_workers, sizeof(*sched->workers));
+    sched->workers = allocate_workers(sched->num_workers);
     size_t initialized = 0, started = 0;
     if (!sched->workers) goto fail;
     for (; initialized < sched->num_workers; ++initialized) {
@@ -1107,7 +1131,7 @@ fail:
         keel_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
         keel_os_mutex_destroy(&sched->workers[i].waiting.gate);
     }
-    free(sched->workers);
+    free_workers(sched->workers);
     ready_sched_destroy(sched);
     free(manager);
     return NULL;
@@ -1138,7 +1162,7 @@ void keel_ws_sched_destroy(keel_ws_sched_t* sched) {
         keel_os_mutex_destroy(&sched->ready.workers[i].frozen_ready.gate);
         keel_os_mutex_destroy(&sched->ready.workers[i].waiting.gate);
     }
-    free(sched->ready.workers);
+    free_workers(sched->ready.workers);
     ready_sched_destroy(&sched->ready);
     free(sched);
 }
