@@ -287,8 +287,8 @@ value
 void test_formatter_milestone_syntax() {
     const keel::SourceFile source("milestone-format.keel", R"(
 struct Fixed[T,const N: usize]{items:[N] T}
-gen fn read(ch:Channel)->yield i64{
-yield select{recv(ch)=>| value |{value catch | _ |0},tick(0)=>1,}
+fn read(ch:Channel)->i64{
+return select{recv(ch)=>| value |{value catch | _ |0},tick(0)=>1,}
 }
 )");
     const auto formatted = format_source(source);

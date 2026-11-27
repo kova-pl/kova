@@ -64,8 +64,6 @@ void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) 
                 }
             } else if (auto* c = std::get_if<ContextPopCleanup>(&item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
-            } else if (auto* generator = std::get_if<GeneratorDropCleanup>(&item)) {
-                out.push_back(std::make_unique<IrStmt>(IrStmt{IrGeneratorDrop{generator->frame}}));
             } else if (std::holds_alternative<MemPopCleanup>(item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrMemPop{}}));
             }
@@ -214,12 +212,6 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
         out.inline_mode = mode == "always" ? IrFunction::Inline::Always :
             mode == "never" ? IrFunction::Inline::Never : IrFunction::Inline::Hint;
     }
-    if (auto found = sema_.generators.find(mangled_name); found != sema_.generators.end()) {
-        const auto& signature = found->second;
-        out.generator = IrGenerator{signature.item, signature.error, {}};
-        for (const auto& [dependency, span] : signature.dependencies)
-            out.generator->dependencies.push_back(dependency);
-    }
     out.ret_type = ret_type;
     current_fn_ret_ = ret_type;
     const auto* signature = sema_.symbols.lookup_fn(mangled_name);
@@ -332,9 +324,6 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     out.push_back(std::make_unique<IrStmt>(IrStmt{IrDeferCapture{capture}}));
                     cleanup_scopes_.back().push_back(DeferCleanup{s.expr, std::move(capture)});
                 }
-            } else if constexpr (std::is_same_v<T, YieldStmt>) {
-                auto value = lower_expr(s.value);
-                out.push_back(std::make_unique<IrStmt>(IrStmt{IrYield{std::move(value), snapshot_cleanups(0)}}));
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;
                 for (const auto& sc : cleanup_scopes_) {
@@ -361,25 +350,6 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                 auto body = lower_loop_body(s.body);
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrWhile{lower_expr(s.cond), std::move(body)}}));
             } else if constexpr (std::is_same_v<T, ForStmt>) {
-                auto iterable = s.iter;
-                if (const auto* attempt = std::get_if<UnaryExpr>(&ast_.exprs.get(iterable.index).kind);
-                    attempt && attempt->op == TokenKind::KwTry) iterable = attempt->operand;
-                const auto target = sema_.call_target(iterable, current_mono_fn_);
-                if (auto generator = sema_.generators.find(target); generator != sema_.generators.end()) {
-                    const auto frame = fresh_tmp("generator");
-                    const auto& signature = generator->second;
-                    auto call = lower_expr(iterable);
-                    auto arguments = std::move(std::get<IrCall>(call->kind).args);
-                    auto on_error = signature.error == sema::kInvalidType
-                        ? std::vector<IrStmtPtr>{} : snapshot_cleanups(0);
-                    cleanup_scopes_.push_back({DeferCleanup{}, GeneratorDropCleanup{frame}});
-                    auto body = lower_block_stmts(std::get<BlockExpr>(ast_.exprs.get(s.body.index).kind), false);
-                    cleanup_scopes_.pop_back();
-                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrForGenerator{target, frame,
-                        s.binding, signature.item, signature.error, std::move(arguments),
-                        std::move(body), std::move(on_error)}}));
-                    return;
-                }
                 IrExprPtr start, end;
                 bool inclusive = false;
                 if (auto* be = std::get_if<BinaryExpr>(&ast_.exprs.get(s.iter.index).kind)) {

@@ -54,7 +54,6 @@ void Parser::sync_to_stmt_boundary() noexcept {
         switch (cur().kind) {
             case TokenKind::KwLet:
             case TokenKind::KwReturn:
-            case TokenKind::KwYield:
             case TokenKind::KwDefer:
             case TokenKind::KwIf:
             case TokenKind::KwWhile:
@@ -81,7 +80,6 @@ void Parser::sync_to_decl_boundary() noexcept {
             case TokenKind::KwTrait:
             case TokenKind::KwImpl:
             case TokenKind::KwFn:
-            case TokenKind::KwGen:
             case TokenKind::KwComptime:
             case TokenKind::KwType:
             case TokenKind::KwTest:
@@ -350,16 +348,6 @@ DeclId Parser::parse_decl() {
         case TokenKind::KwEnum: res = parse_enum(is_pub, std::move(annos), start); break;
         case TokenKind::KwTrait: res = parse_trait(is_pub, std::move(annos), start); break;
         case TokenKind::KwImpl: res = parse_impl(std::move(annos), start); break;
-        case TokenKind::KwGen:
-            advance();
-            if (at(TokenKind::KwFn)) {
-                res = parse_fn(is_pub, is_comptime, std::move(annos), start, true);
-                std::get<FnDecl>(ctx_.decls.get(res.index).kind).is_generator = true;
-            } else {
-                diag_.error("E0106", cur().span(), "expected fn after gen");
-                sync_to_decl_boundary();
-            }
-            break;
         case TokenKind::KwFn: res = parse_fn(is_pub, is_comptime, std::move(annos), start, true); break;
         case TokenKind::KwType: res = parse_type_alias(is_pub, std::move(annos), start); break;
         case TokenKind::KwTest:
@@ -688,7 +676,6 @@ TypeId Parser::parse_return_type() {
     switch (cur().kind) {
         case TokenKind::Ident:
         case TokenKind::KwVoid:
-        case TokenKind::KwYield:
         case TokenKind::LBracket:
         case TokenKind::LParen:
         case TokenKind::KwDyn:
@@ -723,10 +710,6 @@ TypeId Parser::parse_primary_type() {
         const bool is_mut = match(TokenKind::KwMut);
         TypeId elem = parse_primary_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, SliceType{is_mut, elem}});
-    }
-    if (match(TokenKind::KwYield)) {
-        const auto element = parse_primary_type();
-        return ctx_.add_type({{start, cur().offset - start}, YieldType{element}});
     }
     if (match(TokenKind::KwRef)) {
         TypeId inner = parse_primary_type();
@@ -845,11 +828,6 @@ StmtId Parser::parse_stmt() {
     switch (cur().kind) {
         case TokenKind::KwLet: case TokenKind::KwConst: return parse_let_stmt();
         case TokenKind::KwReturn: return parse_return_stmt();
-        case TokenKind::KwYield: {
-            const auto start = advance().offset;
-            auto value = parse_expr(0, true);
-            return ctx_.add_stmt({{start, cur().offset - start}, YieldStmt{value}});
-        }
         case TokenKind::KwDefer: return parse_defer_stmt();
         case TokenKind::KwWhile: return parse_while_stmt();
         case TokenKind::KwFor: return parse_for_stmt();
@@ -1653,8 +1631,6 @@ std::string fmt_type(const AstContext& ctx, TypeId id) {
                 return "<const>";
             } else if constexpr (std::is_same_v<T, RefType>) {
                 return "ref " + fmt_type(ctx, v.inner);
-            } else if constexpr (std::is_same_v<T, YieldType>) {
-                return "yield " + fmt_type(ctx, v.element);
             } else if constexpr (std::is_same_v<T, DynType>) {
                 return std::string(v.is_own ? "own dyn " : "dyn ") + fmt_type(ctx, v.trait_type);
             } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {
@@ -1713,11 +1689,6 @@ void dump_stmt(const AstContext& ctx, StmtId id, std::ostream& out, int depth) {
                     dump_expr(ctx, v.value, out, depth + 1);
                     indent(out, depth);
                 }
-                out << ")\n";
-            } else if constexpr (std::is_same_v<T, YieldStmt>) {
-                out << "(yield\n";
-                dump_expr(ctx, v.value, out, depth + 1);
-                indent(out, depth);
                 out << ")\n";
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 out << "(defer\n";

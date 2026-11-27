@@ -69,7 +69,6 @@ struct DynType {
     TypeId trait_type{};
     bool is_own = false;
 };
-struct YieldType { TypeId element{}; };
 struct RefType {
     TypeId inner{};
 };
@@ -103,7 +102,7 @@ struct ErrorType {};
 
 struct TypeNode {
     Span span{};
-    std::variant<NamedType, SliceType, FixedArrayType, ConstArgumentType, AssociatedArgumentType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
+    std::variant<NamedType, SliceType, FixedArrayType, ConstArgumentType, AssociatedArgumentType, DynType, RefType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
 // ---------------- Match Patterns ----------------
@@ -289,7 +288,6 @@ struct AssignStmt {
 struct ReturnStmt {
     ExprId value{};
 };
-struct YieldStmt { ExprId value{}; };
 struct DeferStmt {
     ExprId expr{};
 };
@@ -311,7 +309,7 @@ struct ExprStmt {
 struct StmtNode {
     Span span{};
     std::variant<
-        LetStmt, AssignStmt, ReturnStmt, YieldStmt, DeferStmt,
+        LetStmt, AssignStmt, ReturnStmt, DeferStmt,
         WhileStmt, ForStmt, BreakStmt, ContinueStmt, ExprStmt>
         kind;
     std::vector<Annotation> annotations{};
@@ -353,6 +351,9 @@ struct EnumDecl {
 };
 
 struct FnDecl {
+    // Build hook validation still reads this flag. The lexer rejects generators.
+    static constexpr bool is_generator = false;
+
     bool is_pub = false;
     bool is_comptime = false;
     bool is_extern = false;
@@ -365,7 +366,6 @@ struct FnDecl {
     ExprId body{};
     bool from_metadata = false;
     std::string comptime_source{};
-    bool is_generator = false;
 };
 
 struct AssociatedType {

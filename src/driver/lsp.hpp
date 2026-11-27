@@ -1062,10 +1062,10 @@ private:
         }
         for (const std::string_view keyword : {
                  "as", "assert", "assert_msg", "break", "catch", "comptime", "const", "continue", "defer",
-                 "dyn", "else", "enum", "extern", "false", "fn", "for", "gen", "if", "impl", "import", "in",
+                 "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "import", "in",
                  "let", "match", "move", "mut", "new", "orelse", "own", "package", "pub", "ref", "return",
                  "select", "sizeof", "alignof", "ptr_load", "ptr_store", "struct", "test", "trait", "true",
-                 "try", "type", "unsafe", "while", "with", "yield"})
+                 "try", "type", "unsafe", "while", "with"})
             append(keyword, 14, "", "");
         for (const std::string_view annotation : {
                  "@derive", "@unique", "@pure", "@no_alloc", "@no_suspend", "@repr", "@deprecated"})
@@ -1445,10 +1445,10 @@ private:
     static bool valid_identifier(std::string_view name) {
         static const std::set<std::string_view> keywords = {
             "as", "assert", "assert_msg", "break", "catch", "comptime", "const", "continue", "defer", "dyn",
-            "else", "enum", "extern", "false", "fn", "for", "gen", "if", "impl", "import", "in", "let",
+            "else", "enum", "extern", "false", "fn", "for", "if", "impl", "import", "in", "let",
             "match", "move", "mut", "new", "orelse", "own", "package", "pub", "ref", "return", "select",
             "sizeof", "alignof", "ptr_load", "ptr_store", "struct", "test", "trait", "true", "try", "type",
-            "unsafe", "while", "with", "yield", "self", "Self", "context", "fuzz", "bench"};
+            "unsafe", "while", "with", "self", "Self", "context", "fuzz", "bench"};
         if (name.empty() || !identifier_start(static_cast<unsigned char>(name.front()))) return false;
         for (const char ch : name)
             if (!identifier_char(static_cast<unsigned char>(ch))) return false;
@@ -1592,10 +1592,10 @@ private:
     static bool keyword_token(std::string_view word) {
         static const std::set<std::string_view> keywords = {
             "as", "assert", "assert_msg", "break", "catch", "comptime", "const", "continue", "defer", "dyn",
-            "else", "enum", "extern", "false", "fn", "for", "gen", "if", "impl", "import", "in", "let",
+            "else", "enum", "extern", "false", "fn", "for", "if", "impl", "import", "in", "let",
             "match", "move", "mut", "new", "orelse", "own", "package", "pub", "ref", "return", "select",
             "sizeof", "alignof", "ptr_load", "ptr_store", "struct", "test", "trait", "true", "try", "type",
-            "unsafe", "while", "with", "yield", "self", "Self"};
+            "unsafe", "while", "with", "self", "Self"};
         return keywords.contains(word);
     }
 

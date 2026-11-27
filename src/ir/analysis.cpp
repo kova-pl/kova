@@ -73,9 +73,8 @@ struct TirVisitor {
                 expr(s.init);
             } else if constexpr (std::is_same_v<T, IrAssign>) {
                 expr(s.target); expr(s.value);
-            } else if constexpr (std::is_same_v<T, IrReturn> || std::is_same_v<T, IrYield>) {
+            } else if constexpr (std::is_same_v<T, IrReturn>) {
                 expr(s.value);
-                if constexpr (std::is_same_v<T, IrYield>) stmts(s.cleanup_on_drop);
             } else if constexpr (std::is_same_v<T, IrExprStmt>) {
                 expr(s.expr);
             } else if constexpr (std::is_same_v<T, IrBlock>) {
@@ -86,8 +85,6 @@ struct TirVisitor {
                 expr(s.cond); stmts(s.body);
             } else if constexpr (std::is_same_v<T, IrForRange>) {
                 expr(s.start); expr(s.end); stmts(s.body);
-            } else if constexpr (std::is_same_v<T, IrForGenerator>) {
-                exprs(s.arguments); stmts(s.body); stmts(s.cleanup_on_error);
             }
         }, node.kind);
     }
@@ -165,8 +162,6 @@ struct TirVisitor {
 class LastUseVisitor : public TirVisitor {
 public:
     TirLastUses analyze(const IrFunction& fn) {
-        // A generator's locals may be observed independently by its drop path.
-        if (fn.generator) return {};
         for (const auto& param : fn.params) bind(param.name);
         if (fn.borrow_mut_self && !fn.params.empty()) deferred_.insert(fn.params.front().name);
         for (const auto& stmt : fn.body) {
@@ -200,14 +195,13 @@ private:
             if constexpr (std::is_same_v<T, IrLetPattern>) {
                 for (const auto& entry : s.plan.bindings) bind(entry.first);
             }
-            if constexpr (std::is_same_v<T, IrForRange> || std::is_same_v<T, IrForGenerator>)
+            if constexpr (std::is_same_v<T, IrForRange>)
                 bind(s.binding);
         }, node.kind);
         const auto* block = std::get_if<IrBlock>(&node.kind);
         const bool defer = block && !block->defer_capture.empty();
         const bool loop = std::holds_alternative<IrWhile>(node.kind) ||
-                          std::holds_alternative<IrForRange>(node.kind) ||
-                          std::holds_alternative<IrForGenerator>(node.kind);
+                          std::holds_alternative<IrForRange>(node.kind);
         defer_depth_ += defer;
         loop_depth_ += loop;
         TirVisitor::statement(node);
@@ -605,7 +599,7 @@ private:
             });
         const auto fn = functions_.find(call.callee);
         if ((local_context || !active_policy_.lifetime_order.empty()) && fn != functions_.end() &&
-            !fn->second->is_extern && !fn->second->generator &&
+            !fn->second->is_extern &&
             std::ranges::find(calls_, fn->second) == calls_.end() &&
             (may_contain_ref(node.type) || is_manager(node.type) ||
              std::ranges::any_of(arguments, [](const auto& arg) { return !arg.refs.empty(); }))) {
@@ -694,10 +688,8 @@ private:
             } else if constexpr (std::is_same_v<T, IrIf>) {
                 expr(st.cond);
                 branches(st.then_stmts, {}, st.else_stmts, {});
-            } else if constexpr (std::is_same_v<T, IrWhile> || std::is_same_v<T, IrForRange> ||
-                                 std::is_same_v<T, IrForGenerator>) {
+            } else if constexpr (std::is_same_v<T, IrWhile> || std::is_same_v<T, IrForRange>) {
                 if constexpr (std::is_same_v<T, IrForRange>) { expr(st.start); expr(st.end); }
-                if constexpr (std::is_same_v<T, IrForGenerator>) exprs(st.arguments);
                 bool changed;
                 do {
                     auto head = scopes_;
@@ -706,7 +698,6 @@ private:
                     changed = join(head, scopes_);
                     scopes_ = std::move(head);
                 } while (changed);
-                if constexpr (std::is_same_v<T, IrForGenerator>) block(st.cleanup_on_error);
             } else {
                 TirVisitor::statement(node);
             }
@@ -776,8 +767,7 @@ struct ContextFacts : TirVisitor {
                 for (const auto& binding : s.plan.bindings) bind(binding.first);
             if constexpr (std::is_same_v<T, IrAssign>)
                 if (const auto* var = std::get_if<IrVar>(&s.target->kind)) writes.insert(var->name);
-            if constexpr (std::is_same_v<T, IrForRange> || std::is_same_v<T, IrForGenerator>) bind(s.binding);
-            if constexpr (std::is_same_v<T, IrForGenerator>) callees.insert(s.target);
+            if constexpr (std::is_same_v<T, IrForRange>) bind(s.binding);
             if constexpr (std::is_same_v<T, IrContextPop>) cleanup_pops.insert(s.context_type_id);
         }, stmt.kind);
         TirVisitor::statement(stmt);

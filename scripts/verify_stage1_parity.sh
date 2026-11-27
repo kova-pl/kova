@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -500,15 +500,6 @@ verify_select() {
     verify check "$fixtures/core_m2_neg_select_arm_types.keel" 1 E0854
 }
 
-verify_generators() {
-    verify run "$fixtures/core_m2_pos_generators.keel" 0
-    verify check "$fixtures/core_m2_neg_generator_yield_outside.keel" 1 E0860
-    verify check "$fixtures/core_m2_neg_generator_return_type.keel" 1 E0861
-    verify check "$fixtures/core_m2_neg_generator_yield_type.keel" 1 E0862
-    verify check "$fixtures/core_m2_neg_generator_unhandled.keel" 1 E0865
-    verify check "$fixtures/core_m2_neg_generator_recursive.keel" 1 E0866
-}
-
 verify_format_roundtrip() {
     local source=$1 formatted="formatter/${1##*/}"
     cp -- "$source" "$formatted" &&
@@ -771,7 +762,6 @@ verify_core() {
     verify_issue40
     verify_issue41
     verify_select
-    verify_generators
     verify_fmt
     verify_runtime
     verify_stdlib_batteries
@@ -1075,7 +1065,6 @@ case "$gate" in
     issue40) verify_issue40 ;;
     issue41) verify_issue41 ;;
     select) verify_select ;;
-    generators) verify_generators ;;
     fmt) verify_fmt ;;
     struct-defaults) verify_struct_field_defaults ;;
     stdlib-batteries) verify_stdlib_batteries ;;
@@ -1144,6 +1133,7 @@ fi
 verify check "$fixtures/neg_import_cycle/a.keel" 1 E0150
 for source in "$fixtures"/neg_*.keel; do
     case "${source##*/}" in
+        neg_v1_gen.keel|neg_v1_yield.keel|neg_v1_yield_type.keel) verify check "$source" 1 E0860 ;;
         neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;

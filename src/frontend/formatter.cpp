@@ -34,7 +34,7 @@ bool is_prefix(Kind kind, Kind before) {
             before == Kind::Comma || before == Kind::Colon || before == Kind::KwAs ||
             before == Kind::KwReturn || before == Kind::LBrace || before == Kind::RBracket ||
             before == Kind::DotDot || before == Kind::DotDotEq || before == Kind::Semi ||
-            before == Kind::KwIf || before == Kind::KwWhile || before == Kind::KwYield ||
+            before == Kind::KwIf || before == Kind::KwWhile ||
             before == Kind::KwMatch || before == Kind::KwIn || before == Kind::Eof);
 }
 
@@ -510,7 +510,6 @@ Layout compute_layout(const SourceFile& src, const std::vector<Piece>& pieces,
                 case Kind::LBrace:
                 case Kind::Comma:
                 case Kind::KwReturn:
-                case Kind::KwYield:
                 case Kind::KwIn:
                 case Kind::KwElse:
                 case Kind::FatArrow:

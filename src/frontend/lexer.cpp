@@ -117,8 +117,6 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwTrait: return "trait";
         case TokenKind::KwImpl: return "impl";
         case TokenKind::KwFn: return "fn";
-        case TokenKind::KwGen: return "gen";
-        case TokenKind::KwYield: return "yield";
         case TokenKind::KwType: return "type";
         case TokenKind::KwComptime: return "comptime";
         case TokenKind::KwLet: return "let";
@@ -216,8 +214,6 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"trait", TokenKind::KwTrait},
         {"impl", TokenKind::KwImpl},
         {"fn", TokenKind::KwFn},
-        {"gen", TokenKind::KwGen},
-        {"yield", TokenKind::KwYield},
         {"type", TokenKind::KwType},
         {"comptime", TokenKind::KwComptime},
         {"let", TokenKind::KwLet},
@@ -311,6 +307,12 @@ Token Lexer::lex_ident_or_keyword() {
         }
     }
     const auto text = src_.slice(Span{start, pos_ - start});
+    if (text == "gen" || text == "yield") {
+        diag_.error("E0860", {start, pos_ - start}, text == "gen"
+            ? "`gen fn` was removed in the v1.0 kernel"
+            : "`yield` was removed in the v1.0 kernel");
+        return Token{TokenKind::Invalid, 0, start, pos_ - start};
+    }
     return Token{lookup_keyword(text), 0, start, pos_ - start};
 }
 

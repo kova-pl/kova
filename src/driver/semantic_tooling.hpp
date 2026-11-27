@@ -254,7 +254,7 @@ private:
         result.doc = strip_doc_prefix(decl.doc_comment);
         result.effects = signature ? signature->effects : effect_mask(fn.annotations);
         result.lifecycle = sema::lifecycle_annotations(program_.ast, fn.annotations);
-        result.signature = fn.is_comptime ? "comptime " : fn.is_generator ? "gen " : "";
+        result.signature = fn.is_comptime ? "comptime " : "";
         if (fn.is_extern && !fn.extern_abi.empty()) result.signature += "extern \"" + fn.extern_abi + "\" ";
         result.signature += "fn " + fn.name + type_params(fn.type_params) + "(";
         result.type = "fn(";
@@ -274,7 +274,7 @@ private:
             result.type += type;
             if (param.type.valid()) result.signature += ": " + type;
         }
-        const auto ret = signature && !fn.is_generator ? sema::spell_type(sema_->types, signature->ret_type)
+        const auto ret = signature ? sema::spell_type(sema_->types, signature->ret_type)
                                                        : sema::spell_type(program_.ast, fn.ret_type);
         result.signature += ") -> " + ret;
         result.type += ") -> " + ret;

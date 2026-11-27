@@ -2537,101 +2537,6 @@ ENDFN
 )", "direct pointer\n", true);
 }
 
-void test_stack_generators() {
-    expect_compile_error("E0860", "fn f() { yield 1 }");
-    expect_compile_error("E0861", "gen fn f() -> i64 { yield 1 }");
-    expect_compile_error("E0862", "gen fn f() -> yield i64 { yield true }");
-    expect_compile_error("E0863", "gen fn f() -> yield i64 { yield 1 }; fn g() { let frame = f() }");
-    expect_compile_error("E0864", "gen fn f() -> yield i64 { defer { yield 1 }; yield 2 }");
-    expect_compile_error("E0864", "@view struct View { n: i64 }; gen fn f(v: View) -> yield i64 { yield 1 }");
-    expect_compile_error("E0865", "gen fn f() -> Result[yield i64, String] { yield 1 }; fn g() { for n in f() {} }");
-    expect_compile_error("E0866", "gen fn f() -> yield i64 { for n in g() { yield n } }; gen fn g() -> yield i64 { for n in f() { yield n } }");
-
-    TestSources sources("generators");
-    const auto path = sources.put("generator.keel", R"(
-const ID: Key[i64] = Key[i64] {}
-
-gen fn count(limit: i64) -> yield i64 {
-    defer { print_i64(9) }
-    with (ID: 5) {
-        defer { print_i64(context.get(ID) orelse 0) }
-        let mut i = 0
-        while i < limit {
-            yield i + (context.get(ID) orelse 0)
-            i += 1
-        }
-    }
-}
-
-gen fn nested() -> yield i64 {
-    for value in count(3) {
-        yield value
-    }
-}
-
-fn check_step(i: i64) -> Result[void, String] {
-    if i >= 2 { return Err("stop") }
-    return Ok(void)
-}
-
-gen fn fallible() -> Result[yield i64, String] {
-    defer { print_i64(8) }
-    for i in 1..=3 {
-        try check_step(i)
-        yield i
-    }
-}
-
-fn consume() -> Result[void, String] {
-    defer { print_i64(7) }
-    for item in try fallible() {
-        print_i64(item)
-    }
-    return Ok(void)
-}
-
-fn leave() -> i64 {
-    for item in count(1) {
-        return item
-    }
-    return 0
-}
-
-fn starting_value() -> i64 { 40 }
-
-gen fn shadowed() -> yield i64 {
-    let value = 11
-    defer { print_i64(value) }
-    let total = starting_value() + { yield 12; 2 }
-    {
-        let value = 99
-        yield total
-    }
-}
-
-fn main() {
-    with (ID: 4) {
-        for item in nested() {
-            assert_eq(context.get(ID) orelse 0, 4)
-            print_i64(item)
-            if item == 6 { break }
-        }
-        assert_eq(context.get(ID) orelse 0, 4)
-    }
-    assert_eq(leave(), 5)
-    consume() catch |e| { println(e) }
-    for item in shadowed() {
-        print_i64(item)
-        if item == 42 { break }
-    }
-}
-)");
-    int status = -1;
-    const auto output = compile_and_run_keel(path, "generators", status);
-    check(status == 0 && output == "5\n6\n5\n9\n5\n9\n1\n8\n7\nstop\n12\n42\n11\n",
-          "generators restore context and run defers LIFO on break, return and propagated failure");
-}
-
 void test_restricted_const_generics() {
     expect_compile_error("E0870", "struct A[const N: f64] { n: i64 }");
     expect_compile_error("E0871", "fn f(x: [2 + 1]i64) {}");
@@ -4059,7 +3964,6 @@ int main() {
     test_kir_spawn_closure();
     test_generic_channels();
     test_kir_channel_slots();
-    test_stack_generators();
     test_restricted_const_generics();
     test_dynamic_trait_contract();
     test_dynamic_trait_metadata();

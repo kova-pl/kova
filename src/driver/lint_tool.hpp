@@ -1737,7 +1737,7 @@ inline bool body_has_io_call(const SourceFileModel& model,
                              const SourceSymbol& symbol) {
     static const std::set<std::string> io_names{
         "println", "print", "eprintln", "eprint", "read", "write", "open",
-        "close", "flush", "sleep", "yield", "spawn", "send", "recv", "request",
+        "close", "flush", "sleep", "spawn", "send", "recv", "request",
         "response", "connect", "listen", "accept", "assert", "assert_eq",
     };
     const auto begin = std::min(symbol.body_first_token + 1, model.tokens.size());

@@ -16,7 +16,6 @@ import annotation_recipes
 import native_select
 import native_spawn
 import native_channel
-import generators
 import const_generics
 import dyn_traits
 
@@ -184,22 +183,22 @@ fn parse_primary(st: CompilerState) -> String {
         return "(bool 0)"
     }
     if at_kw(st, "match") {
-        return materialize_generator_value(st, parse_match(st, 1))
+        return parse_match(st, 1)
     }
     if at_kw(st, "select") {
-        return materialize_generator_value(st, parse_select(st, 1))
+        return parse_select(st, 1)
     }
     if at_kw(st, "if") {
-        return materialize_generator_value(st, parse_if(st, 1))
+        return parse_if(st, 1)
     }
     if consume_kw(st, "with") {
-        return materialize_generator_value(st, parse_with(st))
+        return parse_with(st)
     }
     if consume_kw(st, "context") {
         return parse_context_get(st)
     }
     if k == 123 {
-        return materialize_generator_value(st, parse_block_expr(st))
+        return parse_block_expr(st)
     }
     if at_kw(st, "unsafe") {
         advance(st)
@@ -207,7 +206,7 @@ fn parse_primary(st: CompilerState) -> String {
         write_state_cell(st.unsafe_depth, depth + 1)
         let value: String = parse_block_expr(st)
         write_state_cell(st.unsafe_depth, depth)
-        return materialize_generator_value(st, value)
+        return value
     }
     if k == 124 || k == 16 {
         return parse_closure(st)
@@ -426,11 +425,6 @@ fn parse_primary(st: CompilerState) -> String {
 
 fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> String {
     if id < 0 {
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    if generator_for_function(st, id) != 0 {
-        report_error_at(st, pos, "E0863", "a stack-bound generator must be consumed directly by a for loop")
         set_last_ty(st, -1)
         return "(void)"
     }
@@ -1399,11 +1393,6 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         ret_ty = fn_ret(st, id)
     }
     let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
-    if generator_for_function(st, id) != 0 {
-        report_error_at(st, pos, "E0863", "a stack-bound generator must be consumed directly by a for loop")
-        set_last_ty(st, -1)
-        return "(void)"
-    }
     set_last_ty(st, ret_ty)
     return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
 }
@@ -1621,9 +1610,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_exit: bool = block_exits(st)
     let old_loop: i64 = read_state_cell(st.loop_depth)
     let old_ambient: i64 = read_state_cell(st.ambient_manager_depth)
-    let generator: i64 = read_state_cell(st.current_generator)
     write_state_cell(st.ambient_manager_depth, 0)
-    write_state_cell(st.current_generator, 0)
     write_state_cell(st.closure_captures, captures)
     write_state_cell(st.closure_base, base)
     write_state_cell(st.closure_return_ty, -1)
@@ -1690,7 +1677,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.move_flow, old_flow)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
-    write_state_cell(st.current_generator, generator)
     set_block_exit(st, old_exit)
     let signature: i64 = function_type(st, pos, params, ret, effects)
     let target: String = closure_function_name(id)
@@ -2442,7 +2428,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         return "(void)"
     }
     let signature: i64 = ivec_get(member_types(st, trait_ty), index)
-    record_reference(st, pos, name, ivec_get(signature, 14), name, "fn", ivec_get(signature, 6))
+    record_reference(st, pos, name, ivec_get(signature, 13), name, "fn", ivec_get(signature, 6))
     let guarantees: i64 = effect_mask(trait_method_flags(st, trait_ty, index))
     let caller: i64 = effect_mask(read_state_cell(st.current_fn_flags))
     if !has_decl_flag(guarantees, 1) {
@@ -2748,7 +2734,6 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
     let mut result: String = operand
-    let mut result_ty: i64 = ty
     if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
         report_error_at(st, pos, "E0205", label ++ " requires a Result operand and a Result return type")
         set_last_ty(st, -1)
@@ -2757,7 +2742,6 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         let err: i64 = type_component(st, ty, 1)
         if !can_widen_error(st, target, err) {
             result = convert_try_result(st, pos, ty, target, operand)
-            result_ty = get_last_ty(st)
         }
         set_last_ty(st, type_component(st, ty, 0))
         flow_value_use(st, operand_pos, operand, ty, 9)
@@ -2765,10 +2749,6 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         flow_run_defers(st, 0)
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
-    }
-    if read_state_cell(st.current_generator) != 0 && aggregate_kind(st, ty) == 5 && aggregate_kind(st, ret) == 5 {
-        return "(gen_try " ++ ty_to_kir(st, type_component(st, ty, 0)) ++ " " ++
-            ty_to_kir(st, type_component(st, result_ty, 1)) ++ " " ++ result ++ ")"
     }
     return "(try " ++ result ++ ")"
 }
@@ -3605,7 +3585,6 @@ fn parse_for_stmt(st: CompilerState) {
         parse_meta_for_body(st, binding_pos, second)
         return
     }
-    if !pair && parse_generator_for(st, binding_pos) { return }
     let bounds: i64 = operand_list()
     let start_pos: i64 = cur_pos(st)
     parse_operand(st, bounds)
@@ -4071,11 +4050,7 @@ fn parse_defer_stmt(st: CompilerState) {
     let cleanup: i64 = flow_defer_start(st)
     write_state_cell(st.loop_depth, 0)
     write_state_cell(st.return_ty, -2)
-    let mut form: String = " (defer (block"
-    if read_state_cell(st.current_generator) != 0 && return_ty != -2 {
-        form = " (gen_defer " ++ i64_text(cur_pos(st)) ++ " (block"
-    }
-    emit_control(st, "DEFER", form)
+    emit_control(st, "DEFER", " (defer (block")
     if peek_kind(st) == 123 {
         let _body: String = parse_block(st, false)
     } else {
@@ -4133,10 +4108,6 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     if consume_kw(st, "let") {
         parse_let(st)
-        return ""
-    }
-    if consume_kw(st, "yield") {
-        parse_yield(st, cur_pos(st) - 1)
         return ""
     }
     if consume_kw(st, "defer") {
@@ -4236,18 +4207,13 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             if must_tail != 0 {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct return call")
             }
-            if read_state_cell(st.current_generator) == 0 {
-                if inferring {
-                    record_closure_return(st, pos, 3)
-                } else {
-                    let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
-                }
+            if inferring {
+                record_closure_return(st, pos, 3)
+            } else {
+                let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
             }
             emit_stmt(st, "RET", "ret", "")
         } else {
-            if read_state_cell(st.current_generator) != 0 && ret_ty == 3 {
-                report_error_at(st, pos, "E0861", "an infallible generator return cannot carry a value")
-            }
             let expected: i64 = if inferring { -1 } else { ret_ty }
             let value: String = parse_expected(st, expected)
             let actual: i64 = get_last_ty(st)
@@ -5071,9 +5037,6 @@ fn parse_with(st: CompilerState) -> String {
         let value_pos: i64 = cur_pos(st)
         let mut raw: String = parse_scoped_expr(st, expected)
         let ty: i64 = get_last_ty(st)
-        if read_state_cell(st.current_generator) != 0 && read_state_cell(st.return_ty) != -2 {
-            raw = temporary_value(st, ty, raw)
-        }
         if str_eq(name, "") {
             if is_memory_manager(st, ty) {
                 slot = 9
@@ -5647,10 +5610,7 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
         return false
     }
     if is_extern_c(flags) { adapt_c_signature(st, name_pos, signature) }
-    let id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0, flags)
-    if ivec_get(signature, 12) >= 0 {
-        register_generator(st, id, signature)
-    }
+    let _id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0, flags)
     return true
 }
 
@@ -5755,7 +5715,7 @@ fn starts_arrowless_return(st: CompilerState, close: i64, external: bool) -> boo
     if str_eq(next, "pub") || str_eq(next, "extern") || str_eq(next, "struct") ||
         str_eq(next, "enum") || str_eq(next, "trait") || str_eq(next, "impl") ||
         str_eq(next, "type") || str_eq(next, "const") || str_eq(next, "let") || str_eq(next, "test") ||
-        str_eq(next, "comptime") || str_eq(next, "gen") {
+        str_eq(next, "comptime") {
         return false
     }
     return !str_eq(next, "fn") || peek_kind_at(st, 1) == 40
@@ -5819,14 +5779,8 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     }
     let mut ret_ty: i64 = 3
     let mut return_pos: i64 = -1
-    let mut yield_ty: i64 = -1
     let arrow: bool = consume_kind(st, 10)
-    if !external && str_eq(token_text(st, name_pos - 2), "gen") {
-        return_pos = cur_pos(st)
-        let types: i64 = read_generator_return(st, name_pos, arrow)
-        yield_ty = ivec_get(types, 0)
-        ret_ty = ivec_get(types, 1)
-    } else if arrow || starts_arrowless_return(st, close, external) {
+    if arrow || starts_arrowless_return(st, close, external) {
         return_pos = cur_pos(st)
         if !arrow {
             report_error_at(st, return_pos, "E0701", "insert `->` before the explicit return type")
@@ -5855,7 +5809,6 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     let _return_end: i64 = ivec_push(signature, return_end)
     let _owner: i64 = ivec_push(signature, owner)
     let _moves: i64 = ivec_push(signature, param_moves)
-    let _yield: i64 = ivec_push(signature, yield_ty)
     let _generic: i64 = ivec_push(signature, 0)
     let _name: i64 = ivec_push(signature, name_pos)
     return signature
@@ -5879,7 +5832,7 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
     let _name: i64 = ivec_push(template, name_pos)
     let _params: i64 = ivec_push(template, parameters)
     let _start: i64 = ivec_push(template, start)
-    ivec_set(signature, 13, parameters)
+    ivec_set(signature, 12, parameters)
     let _signature: i64 = ivec_push(template, signature)
     let _impl_type: i64 = ivec_push(template, impl_type)
     let _impl_count: i64 = ivec_push(template, impl_count)
@@ -6109,8 +6062,8 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
             report_error_at(st, method_pos, "E0724", "duplicate trait method `" ++ method ++ "`")
             return false
         }
-        ivec_set(signature, 13, parameters)
-        ivec_set(signature, 14, method_pos)
+        ivec_set(signature, 12, parameters)
+        ivec_set(signature, 13, method_pos)
         let _name: i64 = svec_push(member_names(st, trait_ty), method)
         let _signature: i64 = ivec_push(member_types(st, trait_ty), signature)
         let _flags: i64 = ivec_push(ivec_get(aggregate_entry(st, trait_ty), 8), flags)
@@ -6148,7 +6101,7 @@ fn has_trait_projection(st: CompilerState, ty: i64) -> bool {
 
 fn object_safe_method(st: CompilerState, signature: i64) -> bool {
     if ivec_get(signature, 3) == 0 || ivec_get(ivec_get(signature, 11), 0) != 0 ||
-        ivec_len(ivec_get(signature, 13)) != 0 || has_trait_projection(st, ivec_get(signature, 6)) {
+        ivec_len(ivec_get(signature, 12)) != 0 || has_trait_projection(st, ivec_get(signature, 6)) {
         return false
     }
     let params: i64 = ivec_get(signature, 0)
@@ -6909,13 +6862,8 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
     }
     let mut flags: i64 = comptime_function_prefix(st, annotations)
     if abi == 1 { flags = add_decl_flag(flags, 2048) }
-    let generator: bool = consume_kw(st, "gen")
     if !consume_kw(st, "fn") {
         report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
-        return false
-    }
-    if generator && (external || peek_kind_at(st, 1) == 91) {
-        report_error_at(st, cur_pos(st), "E0861", "a generator requires a concrete Keel function body")
         return false
     }
     return collect_signature(st, external, -1, flags)
@@ -6949,11 +6897,6 @@ fn protocol_place_method(name: String) -> bool {
 
 fn emit_declaration(st: CompilerState, declaration: i64) {
     let id: i64 = ivec_get(declaration, 0)
-    let generator: i64 = generator_for_function(st, id)
-    if generator != 0 {
-        emit_generator(st, generator)
-        return
-    }
     let declaration_signature: i64 = ivec_get(declaration, 1)
     let start: i64 = ivec_get(declaration_signature, 7)
     let ret_ty: i64 = fn_ret(st, id)

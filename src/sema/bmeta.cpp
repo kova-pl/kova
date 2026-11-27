@@ -213,8 +213,6 @@ std::string source_type(const AstContext& ast, TypeId id) {
             return "[" + source_scalar(ast, type.length) + "]" + source_type(ast, type.element);
         } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
             return source_scalar(ast, type.value);
-        } else if constexpr (std::is_same_v<T, YieldType>) {
-            return "yield " + source_type(ast, type.element);
         } else if constexpr (std::is_same_v<T, UnionType>) {
             std::vector<std::string> members;
             for (const auto member : type.members) members.push_back(source_type(ast, member));

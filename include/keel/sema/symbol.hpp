@@ -65,16 +65,6 @@ public:
         return nullptr;
     }
 
-    [[nodiscard]] bool has_suspended_borrow(const TypePool& types) const {
-        return std::ranges::any_of(var_scopes_, [&](const auto& scope) {
-            return std::ranges::any_of(scope, [&](const auto& entry) {
-                const auto& binding = entry.second;
-                return binding.ref_scope || types.contains_view(binding.type) ||
-                       (binding.is_mut && types.contains_ref(binding.type));
-            });
-        });
-    }
-
     void set_ref_scope(std::string_view name, size_t depth) {
         for (auto it = var_scopes_.rbegin(); it != var_scopes_.rend(); ++it) {
             if (auto found = it->find(std::string(name)); found != it->end()) {
