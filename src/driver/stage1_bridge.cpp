@@ -142,17 +142,26 @@ struct BodyFacts {
     bool allocates = false;
     bool suspends = false;
     bool impure = false;
+    bool evacuates = false;
+    bool may_cold_err = false;
     std::set<std::string> dependencies;
     JsonRecords allocations;
 
     bool merge(const BodyFacts& source) {
-        const auto before = std::tuple{allocates, suspends, impure};
+        const auto before = std::tuple{allocates, suspends, impure, evacuates, may_cold_err};
         allocates |= source.allocates;
         suspends |= source.suspends;
         impure |= source.impure;
-        return before != std::tuple{allocates, suspends, impure};
+        evacuates |= source.evacuates;
+        may_cold_err |= source.may_cold_err;
+        return before != std::tuple{allocates, suspends, impure, evacuates, may_cold_err};
     }
 };
+
+bool baseline_output(std::string_view name) {
+    return name == "println" || name == "print_str" || name == "print_i64" ||
+        name == "print_bool" || name == "print_f64";
+}
 
 class SnapshotBody {
 public:
@@ -173,6 +182,7 @@ public:
             facts_.try_emplace(function_);
             const auto* declaration = lookup(function_);
             facts_.at(function_).suspends = declaration && boolean(*declaration, "suspends");
+            facts_.at(function_).evacuates = declaration && boolean(*declaration, "evacuates");
             line_ = declaration ? static_cast<int>(integer(*declaration, "line")) : 0;
             const auto location = locations_.functions.find(function_);
             for (size_t i = 0; i < function.body.size(); ++i) {
@@ -198,6 +208,8 @@ public:
                 ",\"may_allocate\":" + json_bool(facts.allocates) +
                 ",\"may_suspend\":" + json_bool(facts.suspends) +
                 ",\"has_side_effects\":" + json_bool(facts.impure) +
+                ",\"may_evacuate\":" + json_bool(facts.evacuates) +
+                ",\"may_cold_err\":" + json_bool(facts.may_cold_err) +
                 ",\"allocations\":" + facts.allocations.array() + "}");
         }
 
@@ -267,7 +279,28 @@ private:
             ",\"callee\":" + json_quote(display(target)) + ",\"kind\":" + json_quote(kind) +
             ",\"line\":" + std::to_string(line_) + "}";
         if (seen_calls_.insert(record).second) calls_.add(record);
-        if (follows) facts_.at(function_).dependencies.emplace(target);
+        if (!follows) return;
+        auto& facts = facts_.at(function_);
+        if (definitions_.contains(target)) {
+            facts.dependencies.emplace(target);
+            return;
+        }
+        if (target == "keel_cold_err_new" || target == "keel_cold_err_from_report" ||
+            target == "keel_cold_err_context" || target == "keel_cold_err_with_field") {
+            facts.may_cold_err = true;
+        } else if (target == "keel_bytes_evacuate") {
+            facts.evacuates = true;
+        } else {
+            static constexpr std::string_view known_runtime[] = {
+                "keel_cold_err_code", "keel_cold_err_message", "keel_cold_err_root_code",
+                "keel_cold_err_root_message", "keel_cold_err_depth", "keel_cold_err_has_code",
+                "keel_cold_err_format_chain", "keel_cold_err_free", "keel_cold_err_live_count",
+                "malloc", "calloc", "realloc", "keel_arena_create", "keel_arena_alloc",
+                "keel_mem_alloc", "keel_mem_current", "keel_str_concat", "keel_trap",
+            };
+            if (!baseline_output(target) && std::ranges::find(known_runtime, target) == std::end(known_runtime))
+                mark_opaque_effects();
+        }
     }
 
     void node(std::string_view id, std::string_view function, std::string_view kind, std::string_view name) {
@@ -308,6 +341,13 @@ private:
         facts.impure |= std::ranges::find(effects, "pure") == effects.end();
     }
 
+    void mark_opaque_effects() {
+        // The function-type contract cannot rule out either effect.
+        auto& facts = facts_.at(function_);
+        facts.evacuates = true;
+        facts.may_cold_err = true;
+    }
+
     void indirect(const IrExprPtr& target) {
         if (!target) return;
         const IrExpr* callable = target.get();
@@ -320,6 +360,7 @@ private:
             return;
         }
         call(operand(target), "indirect", false);
+        mark_opaque_effects();
         const auto* signature = module_.types->function(callable->type);
         auto& facts = facts_.at(function_);
         facts.allocates |= !signature || !(signature->effects & keel::NoAlloc);
@@ -346,8 +387,7 @@ private:
         call(name, declaration && boolean(*declaration, "method") ? "method" : "direct");
         if (!definitions_.contains(name)) {
             // Baseline runtime builtins have no source declaration.
-            if (name == "println" || name == "print_str" || name == "print_i64" ||
-                name == "print_bool" || name == "print_f64") {
+            if (baseline_output(name)) {
                 facts_.at(function_).impure = true;
             } else if (declaration) {
                 guarantees(strings(*declaration, "effects"));
@@ -467,6 +507,7 @@ private:
                 expr(value.receiver);
                 const auto target = "dyn " + value.trait_name + "#" + std::to_string(value.method_index);
                 call(target, "dyn", false);
+                mark_opaque_effects();
                 if (const auto* declaration = lookup(target)) guarantees(strings(*declaration, "effects"));
                 else guarantees({});
             } else if constexpr (std::is_same_v<T, IrSpawnClosure>) {
@@ -490,6 +531,7 @@ private:
                 if (!value.manager) use("mem", "read");
                 allocation("new", static_cast<bool>(value.manager));
             } else if constexpr (std::is_same_v<T, IrEvacuate>) {
+                facts_.at(function_).evacuates = true;
                 use("mem", "read");
                 allocation("evacuate", false);
             } else if constexpr (std::is_same_v<T, IrTemplate>) {
@@ -536,8 +578,8 @@ private:
     const keel::codegen::KirSourceLocationTable& locations_;
     std::map<std::string, const Json*, std::less<>> declarations_;
     std::map<std::string, std::string> slots_;
-    std::set<std::string> definitions_ = [&] {
-        std::set<std::string> names;
+    std::set<std::string, std::less<>> definitions_ = [&] {
+        std::set<std::string, std::less<>> names;
         for (const auto& function : module_.functions) {
             if (!function.is_extern) names.insert(function.name);
         }
@@ -694,6 +736,8 @@ std::optional<keel::driver::Stage1Snapshot> parse_snapshot(std::string_view text
             facts.may_allocate = boolean(item, "may_allocate");
             facts.may_suspend = boolean(item, "may_suspend");
             facts.has_side_effects = boolean(item, "has_side_effects");
+            facts.evacuates = boolean(item, "may_evacuate");
+            facts.may_cold_err = boolean(item, "may_cold_err");
             for (const auto& site : item.at("allocations").items()) {
                 facts.allocations.push_back({static_cast<int>(integer(site, "line")),
                     site.at("kind").text(), boolean(site, "in_loop"), boolean(site, "managed")});

@@ -1,4 +1,5 @@
 #include "keel/build/lint_tool.hpp"
+#include "keel/driver/stage1_bridge.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -301,6 +302,61 @@ impl ErrorManagerV1 for Policy {
                 return diagnostic.at("code").text() == "E1902";
             }) == int(unsafe));
         }
+    }
+
+    write("effects.keel", R"(package effects
+import std.err.{AnyError, ErrReport}
+import std.mem.{ArenaMgr}
+
+fn pure_value() -> i64 { return 42 }
+fn evacuate_value(arena: ArenaMgr) -> i64 {
+    return with (mem: arena) { arena.evacuate(42) }
+}
+fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
+fn construct() -> AnyError { return AnyError.msg("cold") }
+fn construct_from_report(report: ErrReport) -> AnyError { return AnyError.from_report(report) }
+fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
+fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
+fn access(err: AnyError) -> String { return err.code() }
+fn invoke(callback: fn() -> i64) -> i64 { return callback() }
+trait Read { fn read(self) -> i64 }
+fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
+extern "c" fn opaque() -> i64
+fn invoke_opaque() -> i64 { return unsafe { opaque() } }
+)");
+    const auto effects_json = driver::run_process(compiler.string(),
+        {"check", "effects.keel", "--emit-sema-json"}, root.string());
+    if (effects_json.status != 0) std::cerr << effects_json.out << effects_json.err;
+    check(effects_json.status == 0);
+    const auto effects_snapshot = keel::driver::parse_stage1_snapshot(effects_json.out);
+    check(effects_snapshot && effects_snapshot->has_body_facts);
+    KeelPerfLock effect_lock;
+    std::vector<bool> expected_effects;
+    const auto add_rule = [&](std::string_view name, bool evacuates, bool cold_err) {
+        const auto qualified = "effects." + std::string(name);
+        const auto& all = effects_snapshot->inferred_effects;
+        const auto facts = std::ranges::find(all, qualified, &keel::driver::Stage1Effects::function);
+        if (facts == all.end() || facts->evacuates != evacuates || facts->may_cold_err != cold_err)
+            std::cerr << "unexpected effects for " << qualified << '\n';
+        check(facts != all.end() && facts->evacuates == evacuates && facts->may_cold_err == cold_err);
+        effect_lock.forbid_effects.push_back({qualified, {"evacuate", "cold_err"}});
+        expected_effects.push_back(evacuates);
+        expected_effects.push_back(cold_err);
+    };
+    add_rule("pure_value", false, false);
+    add_rule("access", false, false);
+    add_rule("evacuate_value", true, false);
+    add_rule("caller", true, false);
+    for (const auto name : {"construct", "construct_from_report", "with_context", "with_field"})
+        add_rule(name, false, true);
+    add_rule("invoke", true, true);
+    add_rule("invoke_dyn", true, true);
+    add_rule("invoke_opaque", true, true);
+    const auto effects = effect_lock.check_effects(effects_json.out);
+    check(effects.size() == expected_effects.size());
+    for (size_t i = 0; i < effects.size(); ++i) {
+        const bool expected = expected_effects[i];
+        check(effects[i].observed == expected && effects[i].passed() == !expected);
     }
 
     write("keel.mod", ".{name: \"app\"}\n");
