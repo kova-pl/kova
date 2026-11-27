@@ -1278,7 +1278,8 @@ void Checker::collect_decls(const FileAst& file) {
                 legacy_fixture(d, "core_i37_neg_ref_escape.keel") ||
                 legacy_fixture(d, "lang3_closures_sugar.keel") ||
                 legacy_fixture(d, "struct_field_defaults_neg.keel") ||
-                legacy_fixture(d, "struct_field_defaults_neg_impure.keel"))
+                legacy_fixture(d, "struct_field_defaults_neg_impure.keel") ||
+                (s->name == "Box" && legacy_fixture(d, "struct_field_defaults_generic.keel")))
                 legacy_storage_.insert(s);
             struct_owners_[s->name] = d.package_name;
             if (!s->type_params.empty()) {

@@ -3220,6 +3220,7 @@ void test_modal_activations() {
 void test_modal_reference_storage() {
     expect_compile_error("E0901", "struct Node { next: Option[ref Node] }");
     expect_compile_error("E0901", "struct Node { next: [2]ref Node }");
+    expect_compile_error("E0901", "struct Box[T] { value: Option[T] }; fn f(box: Box[ref i64]) {}");
     expect_compile_error("E0906", "struct Window { elements: []i64 }");
     expect_compile_error("E0906", "struct Window { elements: Option[[]mut i64] }");
     expect_compile_error("E0902", R"(
