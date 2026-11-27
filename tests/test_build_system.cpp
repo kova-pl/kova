@@ -7,6 +7,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/tidy.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
@@ -1822,6 +1823,116 @@ void test_per_symbol_early_cutoff() {
           "parity check actually virtualizes the workspace path");
 }
 
+void test_wasm_chunks() {
+    TempDir shared_cache;
+    TempDir project_a;
+    TempDir project_b;
+    const auto abi = blake3_hex("wasm32-unknown-unknown:keel-wasm-v1");
+    const auto packages = [&](const fs::path& root, std::string entry_name, bool changed_json) {
+        const auto package = [&](std::string name, std::string content,
+                                 std::vector<std::string> eager = {}, std::vector<std::string> lazy = {}) {
+            const auto filename = name + ".keel";
+            write_file(root / filename, content);
+            HostBmeta contract;
+            contract.pkg_name = name;
+            contract.symbols.push_back(make_exported_symbol(ExportKind::Function, "api", "fn api() -> i64", false, false));
+            contract = finalize_bmeta(std::move(contract), blake3_hex(content));
+            return WasmPackage{std::move(name), std::move(contract.semantic_fingerprint),
+                {{filename, read_file(root / filename)}}, std::move(eager), std::move(lazy)};
+        };
+        return std::vector{
+            package("keel_rt_core", "toolchain runtime"),
+            package("std_core", "toolchain std"),
+            package("std.json", changed_json ? "fn private_fn() -> i64 { return 2 }" :
+                                              "fn private_fn() -> i64 { return 1 }"),
+            package("domain_order", "pub struct Order {}", {"std.json"}),
+            package("ui_kit", "pub fn draw() -> void {}", {"domain_order", "std.json"}),
+            package("editor", "pub fn editor() -> void {}", {"ui_kit"}),
+            package("reports", "pub fn reports() -> void {}", {"domain_order"}),
+            package(entry_name, "package " + entry_name, {"std.json"}, {"reports", "editor"}),
+        };
+    };
+
+    const auto sources_a = packages(project_a.path, "app_a", false);
+    auto sources_b = packages(project_b.path, "app_b", false);
+    const auto first = WasmChunkPlanner::plan("app_a", abi, 3, sources_a);
+    const auto second = WasmChunkPlanner::plan("app_b", abi, 3, sources_b);
+    std::ranges::reverse(sources_b);
+    const auto reordered = WasmChunkPlanner::plan("app_b", abi, 3, sources_b);
+    check(second.order == reordered.order && second.importmap_json() == reordered.importmap_json(),
+          "WASM plan is independent of package enumeration order");
+    check(first.chunks.at("keel_rt_core").url == "keel_rt_core." + abi.substr(0, 16) + ".wasm" &&
+          first.chunks.at("std_core").url == "std_core." +
+              first.chunks.at("std_core").package.semantic_fingerprint.substr(0, 16) + ".wasm" &&
+          first.chunks.at("app_a").url.starts_with("entry.") &&
+          first.chunks.at("editor").url.starts_with("chunk_editor."),
+          "WASM plan pins both L0 URLs and names entry and route chunks");
+    const auto& editor = first.chunks.at("editor");
+    std::vector<std::string> closure;
+    for (const auto* name : {"keel_rt_core", "std_core", "std.json", "domain_order", "ui_kit"})
+        closure.push_back(first.chunks.at(name).logical_id);
+    check(editor.layer == WasmLayer::L2 && editor.preload == closure &&
+          first.importmap_json().find(editor.logical_id) != std::string::npos,
+          "lazy route import map pre-expands a dependency-first transitive closure");
+    check(first.chunks.at("app_a").preload.size() == 3 &&
+          first.chunks.at("app_a").preload.back() == first.chunks.at("std.json").logical_id,
+          "entry chunk leaves lazy routes out of its eager closure");
+    check(first.order.front() == "keel_rt_core" && first.order[1] == "std_core", "L0 builds first");
+
+    ActionCache writer(shared_cache.path, project_a.path);
+    ActionCache reader(shared_cache.path, project_b.path);
+    int compiles = 0;
+    const auto compile = [&](const WasmChunk& chunk, std::string& wasm, std::string&) {
+        ++compiles;
+        wasm.assign("\0asm\1\0\0\0", 8);
+        // A valid empty module carrying a key-valued custom section.
+        wasm.append("\0\x42\1k", 4);
+        wasm += chunk.key;
+        return true;
+    };
+    std::string error;
+    for (const auto* name : {"std.json", "ui_kit", "keel_rt_core", "std_core"}) {
+        const auto& a = first.chunks.at(name);
+        const auto& b = second.chunks.at(name);
+        check(a.key == b.key && a.url == b.url, "shared chunk key and URL are cross-project stable");
+        std::string digest_a, digest_b, bytes;
+        check(writer.run_wasm_chunk(a, compile, digest_a, error), error);
+        check(reader.run_wasm_chunk(b, {}, digest_b, error), error);
+        check(digest_a == digest_b && reader.read_blob(digest_b, bytes) && blake3_hex(bytes) == digest_a &&
+              fs::is_regular_file(GlobalCacheLayout(shared_cache.path).action_path(a.key)),
+              "second project reads byte-identical WASM from the global CAS without a compiler");
+    }
+    check(compiles == 4 && reader.metrics().hits == 4, "second project skips all four stable chunks");
+
+    const auto edited = WasmChunkPlanner::plan("app_a", abi, 3, packages(project_a.path, "app_a", true));
+    for (const auto& [name, before] : first.chunks) {
+        const auto& after = edited.chunks.at(name);
+        check(before.logical_id == after.logical_id, "private implementation preserves semantic identity");
+        check((before.key != after.key) == (name == "std.json") &&
+              (before.url != after.url) == (name == "std.json"), "private edit only invalidates std.json");
+    }
+    std::string digest;
+    check(writer.run_wasm_chunk(edited.chunks.at("std.json"), compile, digest, error), error);
+    check(writer.run_wasm_chunk(edited.chunks.at("ui_kit"), {}, digest, error), error);
+    check(compiles == 5, "private edit recompiles only the changed shared chunk");
+
+    const auto string_home = WasmChunkPlanner::assign_mono_home(first, "std_core",
+        {{"std_core", WasmTypeVisibility::Standard}}, "editor");
+    const auto order_home = WasmChunkPlanner::assign_mono_home(first, "std_core",
+        {{"domain_order", WasmTypeVisibility::Public}}, "editor");
+    const auto private_home = WasmChunkPlanner::assign_mono_home(first, "std_core",
+        {{"editor", WasmTypeVisibility::Private}}, "editor");
+    check(string_home.package == "std_core" && string_home.linkage_from("std_core") == WasmMonoLinkage::Export &&
+          string_home.linkage_from("editor") == WasmMonoLinkage::Extern, "Vec[String] shares the std_core home");
+    check(order_home.package == "domain_order" && order_home.linkage_from("editor") == WasmMonoLinkage::Extern,
+          "Vec[Order] is exported by the public type owner");
+    check(private_home.package == "editor" && private_home.linkage_from("editor") == WasmMonoLinkage::Internal,
+          "Vec[PrivateRow] stays internal to its leaf");
+    const auto topmost = WasmChunkPlanner::assign_mono_home(first, "std_core",
+        {{"domain_order", WasmTypeVisibility::Public}, {"ui_kit", WasmTypeVisibility::Public}}, "editor");
+    check(topmost.package == "ui_kit", "topmost public owner can see both type arguments");
+}
+
 }  // namespace
 
 int main() {
@@ -1846,6 +1957,7 @@ int main() {
         test_keelc_tidy();
         test_bmeta_binary_codec();
         test_specialization_cache();
+        test_wasm_chunks();
         test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
         std::cout << "Build system tests passed\n";

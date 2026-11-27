@@ -20,6 +20,7 @@
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
 #include "keel/frontend/formatter.hpp"
@@ -306,7 +307,7 @@ void print_usage(std::ostream& out) {
         << "  keelc init  [dir]\n"
         << "  keelc fetch [project_dir] [--update] [--offline]\n"
         << "  keelc lsp\n"
-        << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization] [--wasm-chunks=single|layered]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -331,7 +332,9 @@ void print_usage(std::ostream& out) {
 
 namespace fs = std::filesystem;
 
-int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay);
+int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
+                 build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single);
+bool write_atomic(const fs::path& path, std::string_view bytes);
 
 // Tier 4 coroutine mode selected on the command line. The driver's Options
 // struct is shared with the build system, so the value is mirrored into the
@@ -537,7 +540,7 @@ std::string resolve_project_entry(const Options& options, const fs::path& root,
     return entry;
 }
 
-int execute_project(Options options, const fs::path& root) {
+int execute_project(Options options, const fs::path& root, build::WasmChunkMode wasm_chunks) {
     build::Manifest mod;
     const auto overlay = load_project_overlay(root, mod);
 
@@ -556,13 +559,14 @@ int execute_project(Options options, const fs::path& root) {
         int result = 0;
         for (const auto& test : layout.test_files) {
             options.input_path = test;
-            if (const auto status = execute_impl(options, &overlay); status != 0) result = status;
+            if (const auto status = execute_impl(options, &overlay, wasm_chunks); status != 0) result = status;
         }
         return result;
     }
     options.input_path = resolve_project_entry(options, ".", mod, layout);
     if (options.input_path.empty()) return 0;
-    if (options.command == Options::Command::Build && options.output_path == "a.out" &&
+    if (wasm_chunks == build::WasmChunkMode::Single &&
+        options.command == Options::Command::Build && options.output_path == "a.out" &&
         !options.output_specified && !options.shared_library) {
         fs::create_directories("keel-out/bin");
         options.output_path = "keel-out/bin/" + mod.name;
@@ -570,7 +574,7 @@ int execute_project(Options options, const fs::path& root) {
         options.output_path += ".exe";
 #endif
     }
-    return execute_impl(options, &overlay);
+    return execute_impl(options, &overlay, wasm_chunks);
 }
 
 }  // namespace
@@ -691,6 +695,7 @@ int run_cli(int argc, char** argv) {
         return 2;
     }
 
+    auto wasm_chunks = build::WasmChunkMode::Single;
     int start_i = 2;
     if (argc >= 3 && std::string_view(argv[2]).size() > 0 && argv[2][0] != '-') {
         opts.input_path = argv[2];
@@ -758,6 +763,14 @@ int run_cli(int argc, char** argv) {
             opts.test_seed = std::stoull(std::string(arg.substr(7)));
         } else if (arg.starts_with("--target=")) {
             opts.target_triple = std::string(arg.substr(9));
+        } else if (arg.starts_with("--wasm-chunks=")) {
+            const auto mode = arg.substr(14);
+            if (mode == "layered") wasm_chunks = build::WasmChunkMode::Layered;
+            else if (mode == "single") wasm_chunks = build::WasmChunkMode::Single;
+            else {
+                std::cerr << "invalid --wasm-chunks (expected single|layered)\n";
+                return 2;
+            }
         } else if (arg.starts_with("--link-lib=")) {
             opts.extra_libs.push_back(std::string(arg.substr(11)));
         } else if (arg.starts_with("-D") && arg.size() > 2) {
@@ -783,12 +796,149 @@ int run_cli(int argc, char** argv) {
             return 2;
         }
     }
-    return execute(opts);
+    return execute_impl(opts, nullptr, wasm_chunks);
 }
 
 namespace {
 
-int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
+bool is_wasm_target(const build::TargetTriple& target) {
+    return target.arch == "wasm32" || target.arch == "wasm64";
+}
+
+struct WasmPackageInput {
+    build::WasmPackage package;
+    FileAst metadata_ast;
+};
+
+std::string wasm_import_package(const SourceImports& source, const ImportDecl& import,
+                                const std::map<fs::path, std::string>& owners,
+                                const std::map<std::string, WasmPackageInput>& packages) {
+    FileAst imported;
+    imported.package_path = import.path;
+    const auto name = package_name(imported);
+    fs::path path = fs::path(source.source_path).parent_path();
+    for (const auto& part : import.path) path /= part;
+    for (const auto extension : {".keel", ".bmeta"}) {
+        const auto found = owners.find(path.string() + extension);
+        if (found != owners.end()) return found->second;
+    }
+    if (packages.contains(name)) return name;
+    if (name == "std.io" || name == "std.build" || name == "std.meta")
+        return std::string(build::WasmChunkPlan::std_core);
+    // Package files can be reached by an import path whose final segment
+    // names the file, even when the declaration names an enclosing package.
+    std::string found;
+    for (const auto& [file, owner] : owners) {
+        if (file.stem() != import.path.back()) continue;
+        if (!found.empty() && found != owner)
+            throw std::runtime_error("ambiguous chunk owner for import `" + name + "`");
+        found = owner;
+    }
+    if (!found.empty()) return found;
+    throw std::runtime_error("no chunk owner for import `" + name + "`");
+}
+
+build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
+                                     std::string_view triple, int opt_level) {
+    const auto abi = build::blake3_hex("keel-wasm-abi.v1\n" + std::string(triple));
+    std::map<std::string, WasmPackageInput> packages;
+    std::map<fs::path, std::string> owners;
+    std::map<std::string_view, const SourceImports*> source_imports;
+    for (const auto& source : program.ast.source_imports) source_imports[source.source_path] = &source;
+    for (const auto& file : program.sources) {
+        const fs::path path(file->path());
+        FileAst metadata_ast;
+        std::string semantic_fp;
+        if (const auto it = source_imports.find(file->path()); it != source_imports.end()) {
+            metadata_ast.package_path = it->second->package_path;
+        } else if (path.extension() == ".bmeta") {
+            build::HostBmeta metadata;
+            std::string error;
+            if (!build::parse_bmeta_json(file->text(), metadata, error)) throw std::runtime_error(error);
+            semantic_fp = std::move(metadata.semantic_fingerprint);
+            std::stringstream parts(metadata.pkg_name);
+            for (std::string part; std::getline(parts, part, '.');) metadata_ast.package_path.push_back(part);
+        }
+        auto name = package_name(metadata_ast);
+        if (name.empty()) name = path.stem().string();
+        owners.emplace(path, name);
+        auto& input = packages[name];
+        input.package.name = name;
+        if (!semantic_fp.empty()) input.package.semantic_fingerprint = std::move(semantic_fp);
+        if (!input.package.sources.emplace(path.filename().generic_string(), file->text()).second)
+            throw std::runtime_error("duplicate source name in chunk `" + name + "`");
+        input.metadata_ast.package_path = std::move(metadata_ast.package_path);
+    }
+    for (const auto id : program.merged_file.decls) {
+        const auto& declaration = program.ast.decls.get(id.index);
+        if (const auto owner = owners.find(declaration.source_path); owner != owners.end())
+            packages.at(owner->second).metadata_ast.decls.push_back(id);
+        else if (const auto owner = packages.find(declaration.package_name); owner != packages.end())
+            owner->second.metadata_ast.decls.push_back(id);
+    }
+    for (const auto& source : program.ast.source_imports) {
+        const auto owner = owners.find(source.source_path);
+        if (owner == owners.end()) continue;
+        auto& package = packages.at(owner->second).package;
+        for (const auto& import : source.imports) {
+            if (import.path.empty()) continue;
+            auto dependency = wasm_import_package(source, import, owners, packages);
+            if (dependency == owner->second) continue;
+            auto& dependencies = import.is_lazy ? package.lazy_imports : package.eager_imports;
+            dependencies.push_back(std::move(dependency));
+        }
+    }
+    std::vector<build::WasmPackage> inputs;
+    for (auto& [name, input] : packages) {
+        if (input.package.semantic_fingerprint.empty()) {
+            const auto metadata = sema::BmetaEmitter::emit(input.metadata_ast, program.ast, sema);
+            build::HostBmeta contract;
+            std::string error;
+            if (!build::parse_bmeta_json(metadata.canonical_json, contract, error)) throw std::runtime_error(error);
+            input.package.semantic_fingerprint = std::move(contract.semantic_fingerprint);
+        }
+        inputs.push_back(std::move(input.package));
+    }
+    // The linker integration provides the toolchain's sealed L0 bytes. A
+    // planning-only invocation can still name these pinned contracts.
+    if (!packages.contains(std::string(build::WasmChunkPlan::runtime)))
+        inputs.push_back({std::string(build::WasmChunkPlan::runtime), abi, {{"abi", abi}}, {}, {}});
+    if (!packages.contains(std::string(build::WasmChunkPlan::std_core))) {
+        const auto fingerprint = build::blake3_hex("keel-std-core.v1\n" + abi);
+        inputs.push_back({std::string(build::WasmChunkPlan::std_core), fingerprint,
+                          {{"abi", fingerprint}}, {}, {}});
+    }
+    return build::WasmChunkPlanner::plan(owners.at(program.sources.front()->path()), abi, opt_level, std::move(inputs));
+}
+
+void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destination,
+                      const build::WasmChunkCompiler& compile) {
+    if (!compile)
+        throw std::runtime_error("layered WASM builds require a chunk code generator (use check to inspect the plan)");
+    build::ActionCache global(build::resolve_global_cache_root());
+    build::ActionCache local(build::resolve_local_cache_root(fs::current_path()) / "wasm");
+    for (const auto& package : plan.order) {
+        const auto& chunk = plan.chunks.at(package);
+        auto& cache = chunk.layer == build::WasmLayer::L2 ? local : global;
+        std::string digest, error, bytes;
+        if (!cache.run_wasm_chunk(chunk, compile, digest, error)) throw std::runtime_error(error);
+        if (!cache.read_blob(digest, bytes) || !write_atomic(destination / chunk.url, bytes))
+            throw std::runtime_error("cannot materialize WASM chunk `" + chunk.url + "`");
+    }
+    if (!write_atomic(destination / "importmap.json", plan.importmap_json()))
+        throw std::runtime_error("cannot write WASM importmap.json");
+}
+
+int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
+                 build::WasmChunkMode wasm_chunks) {
+    const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
+    build::TargetTriple target;
+    const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
+    if (layered && (!is_wasm ||
+        (opts.command != Options::Command::Build && opts.command != Options::Command::Check))) {
+        std::cerr << "--wasm-chunks=layered requires a WASM target and the check or build command\n";
+        return 2;
+    }
     if (opts.command == Options::Command::Lsp) {
 #if defined(_WIN32)
         const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
@@ -831,7 +981,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
             init_project(opts);
             return 0;
         }
-        const bool project_command = opts.command == Options::Command::Build ||
+        const bool project_command = layered || opts.command == Options::Command::Build ||
             opts.command == Options::Command::Run || opts.command == Options::Command::Test;
         if (project_command && !overlay) {
             const bool directory = opts.input_path.empty() || fs::is_directory(opts.input_path);
@@ -839,10 +989,10 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
             auto root = directory ? input : fs::absolute(input).parent_path();
             for (;;) {
                 if (fs::is_regular_file(root / "keel.mod")) {
-                    if (directory) return execute_project(opts, root);
+                    if (directory) return execute_project(opts, root, wasm_chunks);
                     build::Manifest manifest;
                     const auto project_overlay = load_project_overlay(root, manifest);
-                    return execute_impl(opts, &project_overlay);
+                    return execute_impl(opts, &project_overlay, wasm_chunks);
                 }
                 if (root == root.parent_path()) break;
                 root = root.parent_path();
@@ -896,6 +1046,11 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     }
     SemanticQueryOptions query;
     query.config = semantic_config();
+    if (is_wasm) {
+        query.config.target_os = target.os;
+        query.config.target_arch = target.arch;
+        query.config.pointer_width = target.arch == "wasm32" ? 32 : 64;
+    }
     query.target_triple = eff.target_triple;
     query.syntax_only = opts.syntax_only;
     query.dump_ast = opts.dump_ast;
@@ -924,6 +1079,19 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     const auto& sema_res = *analysis->semantics;
 
     if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
+
+    if (layered && !(opts.emit_bmeta && eff.command == Options::Command::Check)) {
+        try {
+            const auto plan = plan_wasm_chunks(prog, sema_res, target.str(),
+                opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
+            if (eff.command == Options::Command::Check) std::cout << plan.importmap_json();
+            else emit_wasm_chunks(plan, has_output ? fs::path(eff.output_path) : fs::path("keel-out/wasm"), {});
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
 
     if (eff.command == Options::Command::Doc) {
         const SemanticTooling tooling(prog, &sema_res, primary_src);
@@ -2653,6 +2821,20 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
 extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
+
+extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, const char* target,
+                                         int64_t opt_level, const char* output, int64_t emit) {
+    Options options;
+    options.command = emit ? Options::Command::Build : Options::Command::Check;
+    options.input_path = input;
+    options.target_triple = target;
+    options.opt_level = static_cast<int>(opt_level);
+    if (*output) {
+        options.output_path = output;
+        options.output_specified = true;
+    }
+    return execute_impl(options, &host_project(handle).overlay, build::WasmChunkMode::Layered);
+}
 
 extern "C" int64_t keel_host_project_input_count(int64_t handle) {
     return static_cast<int64_t>(host_project(handle).inputs.size());

@@ -4,6 +4,7 @@
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/literals.hpp"
@@ -1778,6 +1779,39 @@ bool ActionCache::run_specialization(const SpecializationSpec& spec,
     };
     if (!run_keyed(step, {}, {}, specialization_key(spec), execute, result, err)) return false;
     object_digest = result.artifacts.at(step.outputs.front());
+    return true;
+}
+
+bool ActionCache::run_wasm_chunk(const WasmChunk& chunk, const WasmChunkCompiler& compile,
+                                 std::string& wasm_digest, std::string& err) {
+    wasm_digest.clear();
+    err.clear();
+    if (!valid_digest(chunk.key)) {
+        err = "invalid WASM chunk key for `" + chunk.package.name + "`";
+        return false;
+    }
+    BuildStep step;
+    step.name = "WASM chunk " + chunk.package.name;
+    step.kind = StepKind::CompileLib;
+    step.outputs = {"chunk.wasm"};
+    CachedActionResult result;
+    const auto execute = [&](ActionOutputs& outputs, std::string& error) {
+        if (!compile) {
+            error = "layered WASM builds require a chunk code generator (use check to inspect the plan)";
+            return false;
+        }
+        std::string wasm;
+        if (!compile(chunk, wasm, error)) return false;
+        constexpr std::string_view header{"\0asm\1\0\0\0", 8};
+        if (!std::string_view(wasm).starts_with(header)) {
+            error = "chunk compiler returned invalid WebAssembly for `" + chunk.package.name + "`";
+            return false;
+        }
+        outputs.artifacts.emplace(step.outputs.front(), std::move(wasm));
+        return true;
+    };
+    if (!run_keyed(step, {}, {}, chunk.key, execute, result, err)) return false;
+    wasm_digest = result.artifacts.at(step.outputs.front());
     return true;
 }
 

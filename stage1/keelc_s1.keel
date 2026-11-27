@@ -28,6 +28,8 @@ import syntax
 import fmt_layout
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
+extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
+                                  output: String, emit: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
@@ -289,6 +291,7 @@ struct CliOptions {
     global_cache_dir: String,
     graph: String,
     target: String,
+    wasm_chunks: String,
     definitions: i64,
     libraries: i64,
     opt_level: i64,
@@ -315,7 +318,7 @@ struct CliOptions {
 fn print_usage() {
     println("Usage: keelc <command> [options]")
     println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
-    println("  build [file|project] [-o <out>] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
+    println("  build [file|project] [-o <out>] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [--sanitize=mem] [--timings] [--verify-llvm] [-- <args...>]")
     println("  test  [file|project] [--sanitize=mem] [--doc] [--timings] [--verify-llvm]")
     println("  fmt   [file|dir] [--check] [--stdin]")
@@ -414,7 +417,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
     let mut opts: CliOptions = CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
-        graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
+        graph: "", target: "", wasm_chunks: "single", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, coro_mode: "", sanitize_mem: false, args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
         syntax_only: false, dump_ast: false,
@@ -455,6 +458,9 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.valid = cli_record_option(opts.definitions, option_value(arg, 2))
         } else if str_starts_with(arg, "--target=") && str_len(arg) > 9 {
             opts.target = option_value(arg, 9)
+        } else if str_starts_with(arg, "--wasm-chunks=") {
+            opts.wasm_chunks = option_value(arg, 14)
+            opts.valid = str_eq(opts.wasm_chunks, "single") || str_eq(opts.wasm_chunks, "layered")
         } else if str_starts_with(arg, "--seed=") && str_eq(command, "test") {
             opts.valid = cli_seed(option_value(arg, 7))
         } else if str_eq(arg, "--release") {
@@ -535,7 +541,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
 }
 
 fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
-    return str_eq(command, "build") && !opts.syntax_only && !opts.dump_ast &&
+    return str_eq(command, "build") && str_eq(opts.wasm_chunks, "single") && !opts.syntax_only && !opts.dump_ast &&
         !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
@@ -676,6 +682,10 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
+        return unsafe { keel_host_wasm_chunks(project, input, opts.target, opts.opt_level,
+            opts.output, flag(str_eq(command, "build"))) }
+    }
 
     if !str_eq(opts.kir_path, "") && unsafe { keel_write_file(opts.kir_path, kir) } != 0 {
         cli_error("failed to write KIR file " ++ opts.kir_path)
@@ -766,6 +776,11 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     let opts: CliOptions = parse_cli(argc, command)
     if !opts.valid {
         print_usage()
+        return 2
+    }
+    if str_eq(opts.wasm_chunks, "layered") && ((!str_starts_with(opts.target, "wasm32-") &&
+        !str_starts_with(opts.target, "wasm64-")) || (!str_eq(command, "check") && !str_eq(command, "build"))) {
+        cli_error("--wasm-chunks=layered requires a WASM target and the check or build command")
         return 2
     }
     if opts.help && (!str_eq(command, "build") || str_eq(opts.input, "")) {
