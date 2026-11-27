@@ -1,0 +1,562 @@
+//! End-to-end checks for the modular production-grade std.cli API.
+
+import std.cli
+import std.collections.{Vec}
+import std.text.{contains, parse_i64}
+
+struct CustomPort {
+    value: i64,
+}
+
+impl FromCliValue for CustomPort {
+    fn from_cli_value(raw: String) -> Result[CustomPort, String] {
+        let number = parse_i64(raw) orelse { return Err("expected a port number") }
+        return Ok(CustomPort { value: number })
+    }
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn demo_env(key: String) -> Option[String] {
+    if key == "PORT" {
+        return Some("9000")
+    }
+    if key == "MYAPP_CONFIG" {
+        return Some("env.toml")
+    }
+    return None
+}
+
+fn empty_env(key: String) -> Option[String] {
+    return None
+}
+
+fn vec_args(values: []String) -> Vec[String] {
+    let args = Vec[String].create()
+    let mut index = 0
+    while index < values.len {
+        args.push(values[index])
+        index += 1
+    }
+    return args
+}
+
+fn build_root() -> Command {
+    let serve = Command.new("serve")
+        .alias("s")
+        .about("Start the server")
+        .opt(Opt.str("host").default_val("127.0.0.1").help("Bind host"))
+        .opt(Opt.int("workers").range(1, 64).help("Worker count"))
+        .arg(Arg.optional("file").help("Config file"))
+
+    let add = Command.new("add")
+        .about("Add a remote")
+        .opt(Opt.str("url").help("Remote URL"))
+        .arg(Arg.required("name").help("Remote name"))
+
+    let remove = Command.new("remove")
+        .alias("rm")
+        .about("Remove a remote")
+        .arg(Arg.required("name").help("Remote name"))
+
+    let remote = Command.new("remote")
+        .about("Manage remotes")
+        .subcommand(add)
+        .subcommand(remove)
+
+    let run = Command.new("run")
+        .about("Run a command")
+        .arg(Arg.required_variadic("args").help("Command and arguments"))
+
+    let deploy = Command.new("deploy")
+        .about("Deploy a build")
+        .opt(Opt.str("token").required().help("Deploy token"))
+
+    let echo_cmd = Command.create("echo")
+        .about("Echo a value")
+        .arg(Arg.optional("value").default_val("default").help("Value"))
+
+    let collect = Command.create("collect")
+        .about("Collect items")
+        .arg(Arg.variadic("items").help("Items"))
+
+    return Command.new("myapp")
+        .about("World-class CLI demo")
+        .version("1.2.3")
+        .alias("app")
+        .global_opt(Opt.count("verbose").short("v").help("Increase verbosity"))
+        .global_opt(Opt.flag("quiet").short("q").help("Reduce output"))
+        .global_opt(Opt.str("config").short("c").env("MYAPP_CONFIG").default_val("app.toml")
+            .value_name("FILE").help("Config file"))
+        .global_opt(Opt.int("port").short("p").env("PORT").range(1, 65535).help("Listen port"))
+        .opt(Opt.bool_negatable("color").help("Enable color"))
+        .opt(Opt.float("ratio").short("r").help("Sampling ratio"))
+        .opt(Opt.int("delta").short("d").help("Signed delta"))
+        .opt(Opt.choice("mode", ["fast", "safe"]).default_val("safe").help("Execution mode"))
+        .opt(Opt.multi_str("header").short("H").delimiter(",").help("Request headers"))
+        .opt(Opt.multi_int("ids").delimiter(",").help("Numeric ids"))
+        .opt(Opt.str("secret").hidden().help("internal only"))
+        .opt(Opt.str("legacy").deprecated("use --new").help("Old switch"))
+        .opt(Opt.flag("tls").help("Enable TLS"))
+        .opt(Opt.str("cert").help("Certificate path"))
+        .opt(Opt.str("out").short("o").help("Output path"))
+        .conflicts("quiet", "verbose")
+        .requires("tls", "cert")
+        .example("serve --port 8080")
+        .example("remote add origin --url https://example.com")
+        .subcommand(serve)
+        .subcommand(remote)
+        .subcommand(run)
+        .subcommand(deploy)
+        .subcommand(echo_cmd)
+        .subcommand(collect)
+        .subcommand(Command.completion_cmd())
+}
+
+fn parse_ok(cmd: Command, args: []String, label: String) -> Option[Matches] {
+    return match cmd.parse_slice(args) {
+        Ok(ParseResult.Matched(matches)) => Some(matches),
+        Ok(ParseResult.ExitText(text)) => {
+            println("unexpected exit for " ++ label ++ ": " ++ text)
+            require(label ++ " matched", false)
+            return None
+        },
+        Err(error) => {
+            println(error.render_pretty())
+            require(label ++ " parsed", false)
+            return None
+        },
+    }
+}
+
+fn parse_ok_env(cmd: Command, args: []String, env: fn(String) -> Option[String],
+                label: String) -> Option[Matches] {
+    return match cmd.parse_with_env(vec_args(args), env) {
+        Ok(ParseResult.Matched(matches)) => Some(matches),
+        Ok(ParseResult.ExitText(text)) => {
+            println("unexpected exit for " ++ label ++ ": " ++ text)
+            require(label ++ " matched", false)
+            return None
+        },
+        Err(error) => {
+            println(error.render_pretty())
+            require(label ++ " parsed", false)
+            return None
+        },
+    }
+}
+
+fn parse_err(cmd: Command, args: []String, kind: CommandErrKind, label: String) -> Option[CommandError] {
+    return match cmd.parse_slice(args) {
+        Err(error) => {
+            require(label ++ " kind", error.kind == kind)
+            Some(error)
+        },
+        Ok(_) => {
+            require(label ++ " should fail", false)
+            None
+        },
+    }
+}
+
+fn test_positionals_and_globals(root: Command) -> void {
+    let parsed = parse_ok(root, ["-vvv", "serve", "--port", "9000", "app.toml"], "basic")
+    let matches = match parsed {
+        Some(value) => value,
+        None => { return },
+    }
+    require("global count before subcommand", matches.get_count("verbose") == 3)
+    require("subcommand name", matches.subcommand_name() == "serve")
+    require("subcommand path", matches.subcommand_path() == "serve")
+    require("root sees child global port", matches.get_i64("port") == Some(9000))
+    let sub = match matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("serve matches", false); return },
+    }
+    require("serve default host", sub.get_str("host") == Some("127.0.0.1"))
+    require("serve positional", sub.get_arg("file") == Some("app.toml"))
+    let positional_values = sub.positionals()
+    require("positionals accessor", positional_values.len() == 1 &&
+        positional_values.get(0) == Some("app.toml"))
+    positional_values.destroy()
+    require("fallback accessors", matches.get_bool_or("missing", true) &&
+        matches.get_str_or("missing", "fallback") == "fallback" &&
+        matches.get_i64_or("missing", 7) == 7 && sub.get_arg_or("missing", "none") == "none")
+    require("absent flag", !matches.has_flag("quiet"))
+
+    let alias = parse_ok(root, ["s", "-p8080"], "alias attached")
+    let alias_matches = match alias { Some(value) => value, None => { return } }
+    require("alias routes to serve", alias_matches.subcommand_name() == "serve")
+    require("attached short value", alias_matches.get_i64("port") == Some(8080))
+
+    let equals = parse_ok(root, ["serve", "-p=9090"], "short equals")
+    let equals_matches = match equals { Some(value) => value, None => { return } }
+    require("short equals value", equals_matches.get_i64("port") == Some(9090))
+
+    let cluster = parse_ok(root, ["-vH", "a,b", "serve"], "cluster")
+    let cluster_matches = match cluster { Some(value) => value, None => { return } }
+    let headers = cluster_matches.get_all_str("header")
+    require("clustered flag plus value", cluster_matches.get_count("verbose") == 1)
+    require("delimiter multi_str", headers.len() == 2 && headers.get(0) == Some("a") &&
+        headers.get(1) == Some("b"))
+    headers.destroy()
+
+    let multi = parse_ok(root, ["--header", "x,y", "--ids", "1,2,3", "serve"], "multi")
+    let multi_matches = match multi { Some(value) => value, None => { return } }
+    let ids = multi_matches.get_all_i64("ids")
+    require("delimiter multi_int", ids.len() == 3 && ids.get(2) == Some(3))
+    ids.destroy()
+
+    let nested = parse_ok(root, ["remote", "add", "origin", "--url", "https://example.com"], "nested")
+    let nested_matches = match nested { Some(value) => value, None => { return } }
+    require("nested subcommand name", nested_matches.subcommand_name() == "remote")
+    require("nested subcommand path", nested_matches.subcommand_path() == "remote add")
+    let remote = match nested_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("remote matches", false); return },
+    }
+    require("remote child name", remote.subcommand_name() == "add")
+    let add = match remote.subcommand_matches() {
+        Some(value) => value,
+        None => { require("add matches", false); return },
+    }
+    require("nested required arg", add.get_arg("name") == Some("origin"))
+    require("nested option", add.get_str("url") == Some("https://example.com"))
+
+    let removed = parse_ok(root, ["remote", "rm", "origin"], "alias nested")
+    let removed_matches = match removed { Some(value) => value, None => { return } }
+    let remote_rm = match removed_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("remote rm matches", false); return },
+    }
+    require("nested alias", remote_rm.subcommand_name() == "remove")
+
+    let after = parse_ok(root, ["remote", "add", "origin", "-vvv"], "global after nested")
+    let after_matches = match after { Some(value) => value, None => { return } }
+    require("global count after nested", after_matches.get_count("verbose") == 3)
+
+    let variadic = parse_ok(root, ["run", "echo", "hi"], "variadic")
+    let variadic_matches = match variadic { Some(value) => value, None => { return } }
+    let run = match variadic_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("run matches", false); return },
+    }
+    let run_args = run.get_arg_all("args")
+    require("variadic positionals", run_args.len() == 2 && run_args.get(1) == Some("hi"))
+    run_args.destroy()
+
+    let trailing = parse_ok(root, ["serve", "--", "--not-a-flag", "tail"], "trailing")
+    let trailing_matches = match trailing { Some(value) => value, None => { return } }
+    let serve_after = match trailing_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("trailing matches", false); return },
+    }
+    let tail = serve_after.trailing()
+    require("trailing args", tail.len() == 2 && tail.get(0) == Some("--not-a-flag"))
+    tail.destroy()
+
+    let neg = parse_ok(root, ["--ratio", "-3.5", "--delta", "-42", "serve"], "negative")
+    let neg_matches = match neg { Some(value) => value, None => { return } }
+    require("negative float", neg_matches.get_f64_or("ratio", 0.0) == -3.5)
+    require("negative int", neg_matches.get_i64("delta") == Some(-42))
+    require("missing float fallback", neg_matches.get_f64_or("missing", -1.0) == -1.0)
+
+    let color_true = parse_ok(root, ["--color", "serve"], "color true")
+    let color_false = parse_ok(root, ["--no-color", "serve"], "color false")
+    let color_eq = parse_ok(root, ["--color=false", "serve"], "color equals")
+    require("bool negatable true", match color_true {
+        Some(value) => value.get_bool("color") == Some(true),
+        None => false,
+    })
+    require("bool negatable false", match color_false {
+        Some(value) => value.get_bool("color") == Some(false),
+        None => false,
+    })
+    require("bool negatable equals", match color_eq {
+        Some(value) => value.get_bool("color") == Some(false),
+        None => false,
+    })
+
+    let choice = parse_ok(root, ["--mode", "fast", "serve"], "choice")
+    require("choice value", match choice {
+        Some(value) => value.get_str("mode") == Some("fast"),
+        None => false,
+    })
+
+    let quiet = parse_ok(root, ["-q", "serve"], "quiet flag")
+    require("has_flag true", match quiet {
+        Some(value) => value.has_flag("quiet"),
+        None => false,
+    })
+
+    let echo_parsed = parse_ok(root, ["echo"], "optional arg default")
+    let echo_matches = match echo_parsed { Some(value) => value, None => { return } }
+    let echo_sub = match echo_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("echo matches", false); return },
+    }
+    require("optional arg default", echo_sub.get_arg("value") == Some("default"))
+
+    let empty_variadic = parse_ok(root, ["collect"], "optional variadic empty")
+    let empty_matches = match empty_variadic { Some(value) => value, None => { return } }
+    let empty_sub = match empty_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("collect matches", false); return },
+    }
+    let empty_items = empty_sub.get_arg_all("items")
+    require("optional variadic empty", empty_items.len() == 0)
+    empty_items.destroy()
+
+    let filled_variadic = parse_ok(root, ["collect", "a", "b"], "optional variadic filled")
+    let filled_matches = match filled_variadic { Some(value) => value, None => { return } }
+    let filled_sub = match filled_matches.subcommand_matches() {
+        Some(value) => value,
+        None => { require("collect filled matches", false); return },
+    }
+    let filled_items = filled_sub.get_arg_all("items")
+    require("optional variadic filled", filled_items.len() == 2 && filled_items.get(0) == Some("a"))
+    filled_items.destroy()
+}
+
+fn test_env_defaults(root: Command) -> void {
+    match root.parse(vec_args(["-q", "serve"])) {
+        Ok(ParseResult.Matched(matches)) => {
+            require("parse(Vec) entry point", matches.has_flag("quiet") &&
+                matches.subcommand_name() == "serve")
+        },
+        _ => { require("parse(Vec) entry point", false) },
+    }
+    match root.parse_argv() {
+        Ok(ParseResult.Matched(matches)) => {
+            require("parse_argv empty", matches.get_str("config") == Some("app.toml"))
+        },
+        _ => { require("parse_argv empty", false) },
+    }
+
+    let env_parsed = parse_ok_env(root, ["serve"], demo_env, "env fallback")
+    let env_matches = match env_parsed { Some(value) => value, None => { return } }
+    require("env int fallback", env_matches.get_i64("port") == Some(9000))
+    require("env source", env_matches.value_source("port") == Some(ValueSource.Env))
+    require("env string fallback", env_matches.get_str("config") == Some("env.toml"))
+    require("env config source", env_matches.value_source("config") == Some(ValueSource.Env))
+
+    let cli_parsed = parse_ok_env(root, ["--port", "1234", "serve"], demo_env, "cli override")
+    let cli_matches = match cli_parsed { Some(value) => value, None => { return } }
+    require("cli overrides env", cli_matches.get_i64("port") == Some(1234))
+    require("cli source", cli_matches.value_source("port") == Some(ValueSource.Cli))
+    require("config still env", cli_matches.value_source("config") == Some(ValueSource.Env))
+
+    let default_parsed = parse_ok_env(root, ["serve"], empty_env, "default fallback")
+    let default_matches = match default_parsed { Some(value) => value, None => { return } }
+    require("default string", default_matches.get_str("config") == Some("app.toml"))
+    require("default source", default_matches.value_source("config") == Some(ValueSource.Default))
+    require("missing int stays absent", default_matches.get_i64("port") == None)
+
+    let custom = parse_ok(root, ["--port", "9000", "serve"], "custom from value")
+    let custom_matches = match custom { Some(value) => value, None => { return } }
+    match custom_matches.get_as[CustomPort]("port") {
+        Ok(Some(port)) => { require("FromCliValue custom type", port.value == 9000) },
+        _ => { require("FromCliValue custom type", false) },
+    }
+    match custom_matches.get_as[i64]("port") {
+        Ok(Some(port)) => { require("FromCliValue built-in i64", port == 9000) },
+        _ => { require("FromCliValue built-in i64", false) },
+    }
+}
+
+fn test_errors(root: Command) -> void {
+    let flag_error = parse_err(root, ["--prot", "8080"], CommandErrKind.UnknownFlag, "unknown flag")
+    match flag_error {
+        Some(error) => {
+            require("flag suggestion", error.suggestion == Some("--port"))
+            require("pretty flag suggestion", contains(error.render_pretty(), "did you mean '--port'?"))
+            require("pretty usage", contains(error.render_pretty(), "Usage: myapp"))
+            require("exit code", error.exit_code() == 2)
+        },
+        None => {},
+    }
+
+    let sub_error = parse_err(root, ["serb"], CommandErrKind.UnknownSubcommand, "unknown subcommand")
+    match sub_error {
+        Some(error) => {
+            require("subcommand suggestion", error.suggestion == Some("serve"))
+            require("pretty subcommand suggestion", contains(error.render_pretty(), "did you mean 'serve'?"))
+        },
+        None => {},
+    }
+
+    let range_error = parse_err(root, ["--port", "70000", "serve"], CommandErrKind.OutOfRange, "range")
+    match range_error {
+        Some(error) => { require("range message", contains(error.message, "between 1 and 65535")) },
+        None => {},
+    }
+    match parse_err(root, ["--mode", "turbo", "serve"], CommandErrKind.InvalidChoice, "choice") {
+        Some(error) => { require("choice message", contains(error.message, "possible values")) },
+        None => {},
+    }
+    match parse_err(root, ["--ratio", "abc", "serve"], CommandErrKind.InvalidFloat, "float") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["-q", "-v", "serve"], CommandErrKind.Conflict, "conflict") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["-vq", "serve"], CommandErrKind.Conflict, "clustered conflict") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["--tls", "serve"], CommandErrKind.MissingRequirement, "requires") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["deploy"], CommandErrKind.MissingRequiredOpt, "required opt") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["remote", "add"], CommandErrKind.MissingRequiredArg, "required arg") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["run"], CommandErrKind.MissingRequiredArg, "required variadic") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["serve", "--port"], CommandErrKind.MissingValue, "missing value") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["--port", "1", "--port", "2", "serve"],
+        CommandErrKind.DuplicateOption, "duplicate") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["--port"], CommandErrKind.MissingValue, "missing option value") {
+        Some(_) => {},
+        None => {},
+    }
+    match parse_err(root, ["serve", "one", "two"], CommandErrKind.UnexpectedArg, "unexpected") {
+        Some(_) => {},
+        None => {},
+    }
+    match root.parse_slice(["--tls", "--cert", "c.pem", "serve"]) {
+        Ok(ParseResult.Matched(_)) => { require("requires satisfied", true) },
+        _ => { require("requires satisfied", false) },
+    }
+}
+
+fn test_help_and_completion(root: Command) -> void {
+    let help = root.render_help()
+    require("help usage", contains(help, "Usage: myapp [OPTIONS] <COMMAND>"))
+    require("help arguments section absent on root", !contains(help, "Arguments:"))
+    require("help commands", contains(help, "Commands:") && contains(help, "serve (aliases: s)"))
+    require("help options", contains(help, "Options:") && contains(help, "--color"))
+    require("help global options", contains(help, "Global Options:") && contains(help, "--verbose"))
+    require("help env", contains(help, "[env: PORT]"))
+    require("help default", contains(help, "[default: app.toml]"))
+    require("help value name", contains(help, "--config <FILE>"))
+    require("help choices", contains(help, "[possible values: fast, safe]"))
+    require("help deprecated", contains(help, "[deprecated: use --new]"))
+    require("help hidden option omitted", !contains(help, "internal only"))
+    require("help examples", contains(help, "Examples:") && contains(help, "myapp serve --port 8080"))
+
+    let serve = Command.new("serve")
+        .about("Start")
+        .opt(Opt.str("host").default_val("127.0.0.1").help("Host"))
+        .arg(Arg.optional("file").help("Config file"))
+    let serve_help = serve.render_help()
+    require("positional arguments section", contains(serve_help, "Arguments:") &&
+        contains(serve_help, "[file]"))
+
+    match root.parse_slice(["--help"]) {
+        Ok(ParseResult.ExitText(text)) => { require("--help exit text", contains(text, "Usage: myapp")) },
+        _ => { require("--help exit text", false) },
+    }
+    match root.parse_slice(["-h"]) {
+        Ok(ParseResult.ExitText(text)) => { require("-h exit text", contains(text, "Usage: myapp")) },
+        _ => { require("-h exit text", false) },
+    }
+    match root.parse_slice(["--version"]) {
+        Ok(ParseResult.ExitText(text)) => { require("--version exit text", text == "myapp 1.2.3\n") },
+        _ => { require("--version exit text", false) },
+    }
+    match root.parse_slice(["-V"]) {
+        Ok(ParseResult.ExitText(text)) => { require("-V exit text", text == "myapp 1.2.3\n") },
+        _ => { require("-V exit text", false) },
+    }
+    match root.parse_slice(["serve", "--help"]) {
+        Ok(ParseResult.ExitText(text)) => {
+            require("subcommand help", contains(text, "Usage: serve") && contains(text, "Global Options:"))
+        },
+        _ => { require("subcommand help", false) },
+    }
+    match root.parse_slice(["help", "remote", "add"]) {
+        Ok(ParseResult.ExitText(text)) => {
+            require("help subcommand traversal", contains(text, "Usage: add") && contains(text, "name"))
+        },
+        _ => { require("help subcommand traversal", false) },
+    }
+
+    let bash = root.completion_script(Shell.Bash)
+    let zsh = root.completion_script(Shell.Zsh)
+    let fish = root.completion_script(Shell.Fish)
+    let pwsh = root.completion_script(Shell.PowerShell)
+    require("bash completion", contains(bash, "complete -F") && contains(bash, "myapp") &&
+        contains(bash, "remote") && contains(bash, "--url"))
+    require("zsh completion", contains(zsh, "#compdef myapp") && contains(zsh, "add"))
+    require("fish completion", contains(fish, "complete -c myapp") && contains(fish, "add"))
+    require("powershell completion", contains(pwsh, "Register-ArgumentCompleter") &&
+        contains(pwsh, "pwsh") == false && contains(pwsh, "myapp"))
+
+    match root.parse_slice(["completion", "bash"]) {
+        Ok(ParseResult.ExitText(text)) => {
+            require("completion subcommand", contains(text, "complete -F"))
+        },
+        _ => { require("completion subcommand", false) },
+    }
+    match root.parse_slice(["completion", "pwsh"]) {
+        Ok(ParseResult.ExitText(text)) => {
+            require("completion powershell alias", contains(text, "Register-ArgumentCompleter"))
+        },
+        _ => { require("completion powershell alias", false) },
+    }
+}
+
+fn test_term() -> void {
+    let styled = Ansi.styled("x", "1", true)
+    require("ansi force color emits escape", styled != "x" && contains(styled, "x"))
+    require("ansi bold", contains(Ansi.bold("bold"), "bold"))
+    require("ansi colors", contains(Ansi.red("r"), "r") && contains(Ansi.green("g"), "g") &&
+        contains(Ansi.yellow("y"), "y") && contains(Ansi.blue("b"), "b") &&
+        contains(Ansi.cyan("c"), "c") && contains(Ansi.dim("d"), "d"))
+
+    require("confirm yes", Prompt.parse_confirm_answer("yes", false) == true)
+    require("confirm default", Prompt.parse_confirm_answer("", true) == true)
+    require("confirm no", Prompt.parse_confirm_answer("n", true) == false)
+    require("select valid", Prompt.parse_select_answer("2", 3) == Some(1))
+    require("select invalid", Prompt.parse_select_answer("9", 3) == None)
+    require("select non numeric", Prompt.parse_select_answer("x", 3) == None)
+
+    require("progress half", ProgressBar.render(5, 10, 10) == "[#####-----] 50%")
+    require("progress empty", ProgressBar.render(0, 10, 4) == "[----] 0%")
+    require("progress full", ProgressBar.render(10, 10, 4) == "[####] 100%")
+    require("progress zero total", ProgressBar.render(3, 0, 4) == "[----] 0%")
+    require("spinner frames", Spinner.frame(0) == "|" && Spinner.frame(1) == "/" &&
+        Spinner.frame(2) == "-" && Spinner.frame(3) == "\\" && Spinner.frame(5) == "/")
+}
+
+fn main() -> i64 {
+    let root = build_root()
+    test_positionals_and_globals(root)
+    test_env_defaults(root)
+    test_errors(root)
+    test_help_and_completion(root)
+    test_term()
+    println("std.cli pro demo PASS")
+    return 0
+}
