@@ -116,6 +116,7 @@ struct CodegenTimings {
 [[nodiscard]] bool append_wasm_archive_exports(const std::string& path, std::vector<std::string>& libraries,
                                                std::string& error);
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
+[[nodiscard]] std::optional<uint64_t> measure_gzip_size(std::string_view bytes);
 [[nodiscard]] bool measure_wasm_trace_functions(const std::string& object, build::WasmTraceSymbols& symbols,
                                                  std::string& error);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,

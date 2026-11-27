@@ -44,6 +44,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/CodeGen.h>
+#include <llvm/Support/Compression.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/ModRef.h>
 #include <llvm/Support/TargetSelect.h>
@@ -4752,6 +4753,15 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
     error_out.clear();
     const auto result = lld::lldMain(args, out, errors, {{lld::Wasm, &lld::wasm::link}});
     return result.retCode == 0;
+}
+
+std::optional<uint64_t> measure_gzip_size(std::string_view bytes) {
+    if (!llvm::compression::zlib::isAvailable()) return std::nullopt;
+    llvm::SmallVector<uint8_t, 0> compressed;
+    llvm::compression::zlib::compress(
+        {reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}, compressed);
+    // Both formats use DEFLATE. Replace the 6-byte zlib framing with the 18-byte gzip framing.
+    return compressed.size() + 12;
 }
 
 bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbols& symbols,

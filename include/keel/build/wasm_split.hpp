@@ -58,10 +58,12 @@ struct WasmTracePackage {
     std::string name;
     WasmLayer layer = WasmLayer::L1;
     uint64_t raw_bytes = 0;  // Complete, uninstrumented layered artifact.
+    std::optional<uint64_t> gzip_bytes = std::nullopt;
 
     static constexpr auto fields = std::tuple{
         std::pair{"name", &WasmTracePackage::name}, std::pair{"layer", &WasmTracePackage::layer},
         std::pair{"raw_bytes", &WasmTracePackage::raw_bytes},
+        std::pair{"gzip_bytes", &WasmTracePackage::gzip_bytes},
     };
 };
 
@@ -85,6 +87,7 @@ struct WasmTraceSymbols {
     std::vector<WasmTraceImport> imports;
     std::map<std::string, std::string> source_hashes;  // Project-relative path -> BLAKE3 of exact source bytes.
     std::string target;
+    std::optional<uint64_t> monolithic_wasm_gzip_bytes, layered_loader_gzip_bytes;
 
     static constexpr auto fields = std::tuple{
         std::pair{"build_id", &WasmTraceSymbols::build_id}, std::pair{"entry", &WasmTraceSymbols::entry},
@@ -93,6 +96,8 @@ struct WasmTraceSymbols {
         std::pair{"packages", &WasmTraceSymbols::packages}, std::pair{"functions", &WasmTraceSymbols::functions},
         std::pair{"imports", &WasmTraceSymbols::imports}, std::pair{"source_hashes", &WasmTraceSymbols::source_hashes},
         std::pair{"target", &WasmTraceSymbols::target},
+        std::pair{"monolithic_wasm_gzip_bytes", &WasmTraceSymbols::monolithic_wasm_gzip_bytes},
+        std::pair{"layered_loader_gzip_bytes", &WasmTraceSymbols::layered_loader_gzip_bytes},
     };
 
     [[nodiscard]] std::string json() const;
@@ -187,7 +192,28 @@ struct WasmSplitError {
     };
 };
 
-struct WasmSplitValidation {
+struct WasmSplitSavings {
+    uint64_t estimated_monolith_wasm_gzip_bytes = 0;
+    uint64_t estimated_layered_overhead_gzip_bytes = 0;
+    uint64_t estimated_cold_deferred_bytes = 0;  // In gzip transfer bytes, like overhead and delta.
+    int64_t estimated_first_load_delta_bytes = 0;  // After minus before.
+    bool net_savings_positive = false;
+    std::string recommendation = "keep_monolith", recommendation_reason;
+    std::vector<std::string> warnings;
+
+    static constexpr auto fields = std::tuple{
+        std::pair{"estimated_monolith_wasm_gzip_bytes", &WasmSplitSavings::estimated_monolith_wasm_gzip_bytes},
+        std::pair{"estimated_layered_overhead_gzip_bytes", &WasmSplitSavings::estimated_layered_overhead_gzip_bytes},
+        std::pair{"estimated_cold_deferred_bytes", &WasmSplitSavings::estimated_cold_deferred_bytes},
+        std::pair{"estimated_first_load_delta_bytes", &WasmSplitSavings::estimated_first_load_delta_bytes},
+        std::pair{"net_savings_positive", &WasmSplitSavings::net_savings_positive},
+        std::pair{"recommendation", &WasmSplitSavings::recommendation},
+        std::pair{"recommendation_reason", &WasmSplitSavings::recommendation_reason},
+        std::pair{"warnings", &WasmSplitSavings::warnings},
+    };
+};
+
+struct WasmSplitValidation : WasmSplitSavings {
     bool ok = false;
     std::vector<WasmSplitError> errors;
     uint64_t before_first_load_bytes = 0, after_first_load_bytes = 0;
@@ -200,6 +226,7 @@ struct WasmSplitValidation {
         std::pair{"after_first_load_bytes", &WasmSplitValidation::after_first_load_bytes},
         std::pair{"saved_bytes", &WasmSplitValidation::saved_bytes}, std::pair{"saved_pct", &WasmSplitValidation::saved_pct},
     };
+    static constexpr auto optional_fields = WasmSplitSavings::fields;
 
     [[nodiscard]] std::string json() const;
     [[nodiscard]] static WasmSplitValidation parse(std::string_view json);
@@ -220,7 +247,7 @@ struct WasmPlanEdit {
     };
 };
 
-struct WasmApplyPlanResult {
+struct WasmApplyPlanResult : WasmSplitSavings {
     bool ok = false, dry_run = false;
     std::vector<WasmPlanEdit> edits;
 
@@ -228,6 +255,7 @@ struct WasmApplyPlanResult {
         std::pair{"ok", &WasmApplyPlanResult::ok}, std::pair{"dry_run", &WasmApplyPlanResult::dry_run},
         std::pair{"edits", &WasmApplyPlanResult::edits},
     };
+    static constexpr auto optional_fields = WasmSplitSavings::fields;
 
     [[nodiscard]] std::string json() const;
     [[nodiscard]] static WasmApplyPlanResult parse(std::string_view json);
@@ -283,7 +311,7 @@ struct WasmNoSuspendConstraint {
     };
 };
 
-struct WasmProfileReport {
+struct WasmProfileReport : WasmSplitSavings {
     static constexpr std::string_view schema = "keel.wasm-profile-report.v1";
     std::string build_id, entry;
     std::vector<WasmTracePhase> phases;
@@ -311,6 +339,7 @@ struct WasmProfileReport {
         std::pair{"no_suspend_constraints", &WasmProfileReport::no_suspend_constraints},
         std::pair{"recommended_plan", &WasmProfileReport::recommended_plan}, std::pair{"validation", &WasmProfileReport::validation},
     };
+    static constexpr auto optional_fields = WasmSplitSavings::fields;
 
     [[nodiscard]] std::string json() const;
     [[nodiscard]] static WasmProfileReport parse(std::string_view json);
@@ -377,6 +406,8 @@ void encode(std::string& json, const T& value) {
         };
         if constexpr (requires { T::schema; }) field("schema", T::schema);
         std::apply([&](const auto&... entry) { (field(entry.first, value.*entry.second), ...); }, T::fields);
+        if constexpr (requires { T::optional_fields; })
+            std::apply([&](const auto&... entry) { (field(entry.first, value.*entry.second), ...); }, T::optional_fields);
         json += '}';
     } else if constexpr (requires { typename T::mapped_type; }) {
         json += '{';
@@ -441,6 +472,12 @@ T decode(const Json& json) {
             }
         };
         std::apply([&](const auto&... entry) { (field(entry.first, value.*entry.second), ...); }, T::fields);
+        if constexpr (requires { T::optional_fields; }) {
+            const auto optional_field = [&](const auto& entry) {
+                if (!json.at(entry.first).source.empty()) field(entry.first, value.*entry.second);
+            };
+            std::apply([&](const auto&... entry) { (optional_field(entry), ...); }, T::optional_fields);
+        }
         return value;
     } else if constexpr (requires { typename T::mapped_type; }) {
         const auto* object = std::get_if<Json::Object>(&json.value);
@@ -541,6 +578,11 @@ inline double percent(double numerator, uint64_t total) {
     return total ? 100.0 * (numerator / static_cast<double>(total)) : 0;
 }
 
+inline uint64_t estimate_gzip(uint64_t raw_bytes) {
+    // Older traces only record raw sizes. Assume a 2:1 compression ratio.
+    return raw_bytes / 2 + raw_bytes % 2;
+}
+
 using ImportKey = std::pair<std::string, std::string>;
 
 struct SymbolsIndex {
@@ -548,6 +590,7 @@ struct SymbolsIndex {
     std::map<uint32_t, const WasmTraceFunction*> functions;
     std::map<ImportKey, std::string> import_owners;
     std::map<std::string, std::vector<const WasmTraceImport*>> incoming_imports;
+    std::set<std::string> baseline_first_load, baseline_lazy_packages;
     uint64_t total_function_bytes = 0, total_package_bytes = 0;
 
     explicit SymbolsIndex(const WasmTraceSymbols& symbols) {
@@ -559,6 +602,9 @@ struct SymbolsIndex {
         }
         if (!packages.contains(symbols.entry) || immutable(*packages.at(symbols.entry)))
             invalid("missing or immutable trace entry");
+        std::vector<std::string> pending{symbols.entry};
+        for (const auto& [name, package] : packages)
+            if (static_layer(*package) == WasmLayer::L0 || name == WasmChunkPlan::std_core) pending.push_back(name);
         for (const auto& fn : symbols.functions) {
             if (fn.fn_id == wasm_trace_no_caller || !packages.contains(fn.package) ||
                 !functions.emplace(fn.fn_id, &fn).second) invalid("invalid or duplicate trace function");
@@ -567,10 +613,13 @@ struct SymbolsIndex {
         for (const auto& fn : symbols.functions)
             for (const auto& call : fn.calls)
                 if (!functions.contains(call.callee_fn_id)) invalid("unknown static callee function id");
+        std::map<std::string, std::vector<std::string>> eager_dependencies;
         for (const auto& import : symbols.imports) {
             if (!packages.contains(import.source_package) || !packages.contains(import.target_package))
                 invalid("unknown package in trace import");
             incoming_imports[import.target_package].push_back(&import);
+            if (import.is_lazy) baseline_lazy_packages.insert(import.target_package);
+            else eager_dependencies[import.source_package].push_back(import.target_package);
             if (import.file.empty()) continue;
             if (!project_source(import.file)) invalid("trace import path must be a project-relative .keel file");
             const auto [it, inserted] = import_owners.emplace(ImportKey{import.file, import.target_package},
@@ -581,6 +630,11 @@ struct SymbolsIndex {
             if (!project_source(path) || hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != hash.npos)
                 invalid("invalid trace source fingerprint");
         (void)add_bytes(symbols.monolithic_app_bytes, symbols.eager_std_bytes);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (!baseline_first_load.insert(pending[i]).second) continue;
+            const auto deps = eager_dependencies.find(pending[i]);
+            if (deps != eager_dependencies.end()) pending.insert(pending.end(), deps->second.begin(), deps->second.end());
+        }
     }
 };
 
@@ -648,6 +702,52 @@ struct PlanValidation {
                   "Break the cycle at a safe lazy import boundary.");
     }
 };
+
+inline WasmSplitSavings estimate_split_savings(const WasmTraceSymbols& symbols, const SymbolsIndex& index,
+                                              const std::set<std::string>& first_load,
+                                              const std::set<std::string>& lazy_packages) {
+    constexpr uint64_t loader_gzip_budget = 3000;  // Loader + host budget in test_wasm_cli.mjs.
+    constexpr uint64_t lazy_boundary_gzip_budget = 256;  // Reserve for eager-side imports and suspension stubs per new route.
+    WasmSplitSavings savings;
+    savings.estimated_monolith_wasm_gzip_bytes = symbols.monolithic_wasm_gzip_bytes.value_or(
+        estimate_gzip(add_bytes(symbols.monolithic_app_bytes, symbols.eager_std_bytes)));
+    const bool already_layered = !index.baseline_lazy_packages.empty();
+    const auto gzip = [&](const std::string& name) {
+        const auto& package = *index.packages.at(name);
+        return package.gzip_bytes.value_or(estimate_gzip(package.raw_bytes));
+    };
+    uint64_t baseline_layered_gzip = 0;
+    auto& deferred = savings.estimated_cold_deferred_bytes;
+    auto& overhead = savings.estimated_layered_overhead_gzip_bytes;
+    for (const auto& name : index.baseline_first_load) {
+        const auto bytes = gzip(name);
+        baseline_layered_gzip = add_bytes(baseline_layered_gzip, bytes);
+        if (!first_load.contains(name)) deferred = add_bytes(deferred, bytes);
+        if (lazy_packages.contains(name) && !index.baseline_lazy_packages.contains(name))
+            overhead = add_bytes(overhead, lazy_boundary_gzip_budget);
+    }
+    for (const auto& name : first_load)
+        if (!index.baseline_first_load.contains(name)) overhead = add_bytes(overhead, gzip(name));
+    if (!already_layered) {
+        // Charge for the measured eager-layout premium (dylink.0, separate modules and their ABI)
+        // and for the loader/host. Ignore any eager-layout discount when recommending a lazy cut.
+        if (baseline_layered_gzip > savings.estimated_monolith_wasm_gzip_bytes)
+            overhead = add_bytes(overhead, baseline_layered_gzip - savings.estimated_monolith_wasm_gzip_bytes);
+        overhead = add_bytes(overhead, symbols.layered_loader_gzip_bytes.value_or(loader_gzip_budget));
+    }
+    savings.estimated_first_load_delta_bytes = static_cast<int64_t>(overhead) - static_cast<int64_t>(deferred);
+    savings.net_savings_positive = savings.estimated_first_load_delta_bytes < 0;
+    if (savings.net_savings_positive) {
+        savings.recommendation = "split";
+        savings.recommendation_reason = "Deferred gzip bytes exceed the estimated first-load overhead.";
+    } else {
+        savings.recommendation = already_layered ? "keep_monolith" : "keep_standalone";
+        savings.recommendation_reason = deferred == 0 ? "The plan defers no first-load bytes." :
+            "Deferred gzip bytes do not exceed the estimated first-load overhead.";
+        savings.warnings.push_back(savings.recommendation_reason);
+    }
+    return savings;
+}
 
 inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbols& symbols,
                                  const SymbolsIndex& index,
@@ -793,6 +893,7 @@ inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbo
     result.saved_bytes = static_cast<int64_t>(result.before_first_load_bytes) -
         static_cast<int64_t>(result.after_first_load_bytes);
     result.saved_pct = percent(static_cast<double>(result.saved_bytes), result.before_first_load_bytes);
+    static_cast<WasmSplitSavings&>(result) = estimate_split_savings(symbols, index, checked.first_load, lazy);
     result.ok = true;
     return checked;
 }
@@ -910,9 +1011,7 @@ inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbo
     recommended.build_id = symbols.build_id;
     recommended.entry = symbols.entry;
     recommended.rationale = "Defer unobserved boot imports at validated route boundaries.";
-    std::set<std::string> existing_routes;
-    for (const auto& import : symbols.imports)
-        if (import.is_lazy) existing_routes.insert(import.target_package);
+    const auto& existing_routes = index.baseline_lazy_packages;
     recommended.lazy_packages.assign(existing_routes.begin(), existing_routes.end());
     auto validated = check_plan(recommended, symbols, index, report.no_suspend_constraints);
     if (!validated.result.ok) invalid("invalid baseline WASM layout: " + validated.result.errors.front().message);
@@ -966,6 +1065,8 @@ inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbo
     finalize_pct(report.boot_hot_packages, index.total_package_bytes);
     finalize_pct(report.cold_never_called_packages, index.total_package_bytes);
     for (auto& [phase, size] : report.deferred_packages_by_phase) finalize_pct(size, index.total_package_bytes);
+    static_cast<WasmSplitSavings&>(report) = validated.result;
+    if (!report.net_savings_positive) recommended.rationale = report.recommendation_reason;
     report.validation = std::move(validated.result);
     return report;
 }
@@ -1058,7 +1159,7 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
                                                                WasmSplitSources* preview_sources = nullptr) {
     using namespace wasm_split_detail;
     const auto validation = validate_wasm_split_plan(plan, symbols);
-    WasmApplyPlanResult result{validation.ok, dry_run, {}};
+    WasmApplyPlanResult result{validation, validation.ok, dry_run, {}};
     if (plan.rewrite_imports.empty()) return result;
 
     std::map<std::string, std::map<std::string, bool>> requests;
