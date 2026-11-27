@@ -439,6 +439,13 @@ fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
     })
 }
 
+fn place() -> i64 {
+    let global_node = new Node { value: 1 }
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    let holder = new(arena) RetainedWrapper { interior: Some(global_node) }
+    return if holder.interior.is_some() { 1 } else { 0 }
+}
 )");
     const auto managed_json = driver::run_process(compiler.string(),
         {"check", "retention.keel", "--emit-sema-json"}, root.string());
@@ -459,6 +466,14 @@ fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
     check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
         return edge.function == "retention.reassign_cycle" && edge.field == "interior" &&
             edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
+    }));
+    check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
+        return edge.function == "retention.place" && edge.field == "interior" &&
+            edge.from == "manager:Request" && edge.to == "manager:Global" && edge.kind == "may-hold";
+    }));
+    check(std::ranges::none_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
+        return edge.function == "retention.place" && edge.field == "interior" &&
+            edge.from == "manager:Unknown" && edge.to == "manager:Global";
     }));
 
     write("keel.mod", ".{name: \"app\"}\n");
