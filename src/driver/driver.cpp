@@ -720,7 +720,11 @@ int run_cli(int argc, char** argv) {
                 return 2;
             }
             g_coro_mode_flag = std::string(value);
+#if defined(_WIN32)
+            _putenv_s("KEEL_CORO_MODE", g_coro_mode_flag.c_str());
+#else
             ::setenv("KEEL_CORO_MODE", g_coro_mode_flag.c_str(), 1);
+#endif
         } else if (arg == "-O0" || arg == "-O2" || arg == "-O3" ||
                    arg == "--opt=0" || arg == "--opt=2" || arg == "--opt=3") {
             opts.opt_level = arg.back() - '0';
