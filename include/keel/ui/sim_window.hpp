@@ -54,7 +54,7 @@ struct HirHostBindings {
 
 class SimWindow {
 public:
-    explicit SimWindow(Viewport viewport);
+    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
     SimWindow& operator=(const SimWindow&) = delete;

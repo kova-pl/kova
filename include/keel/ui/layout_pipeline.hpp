@@ -77,6 +77,9 @@ struct ShapedText {
     bool operator==(const ShapedText&) const = default;
 };
 
+using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token,
+                                   float font_size, float width);
+
 struct ShapedGlyph {
     uint32_t scalar; // Unicode scalar ID used by the deterministic fallback.
     size_t byte_offset;
@@ -117,7 +120,9 @@ struct TextFingerprint {
 
 class ShapedTextCache {
 public:
-    explicit ShapedTextCache(size_t capacity = 256);
+    // The callback supplies layout metrics on cache misses. shape() continues
+    // to use the deterministic glyph cursor and its own cached metrics.
+    explicit ShapedTextCache(size_t capacity = 256, TextMeasure measure = nullptr);
     [[nodiscard]] ShapedText measure(std::string_view text, uint32_t font_token,
                                      float font_size, float width);
     [[nodiscard]] ShapedText measure(std::string_view text, TextFingerprint content,
@@ -136,6 +141,7 @@ private:
         uint32_t font_token;
         float font_size;
         uint32_t width_bucket;
+        bool native;
         bool operator==(const Key&) const = default;
     };
     struct Entry {
@@ -145,10 +151,14 @@ private:
     };
 
     [[nodiscard]] size_t bucket(const Key& key) const noexcept;
+    [[nodiscard]] ShapedText measure_impl(std::string_view text, TextFingerprint content,
+                                          uint32_t font_token, float font_size, float width,
+                                          TextMeasure measure);
     void promote(size_t index) noexcept;
 
     std::vector<Entry> entries_;
     std::vector<size_t> buckets_;
+    TextMeasure measure_;
     size_t size_ = 0, newest_ = none, oldest_ = none;
     uint64_t hits_ = 0, misses_ = 0;
 };
@@ -169,7 +179,8 @@ struct FrameTrace {
 
 class LayoutPipeline {
 public:
-    explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256);
+    explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
+                            TextMeasure measure = nullptr);
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 

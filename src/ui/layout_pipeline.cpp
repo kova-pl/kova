@@ -209,8 +209,8 @@ TextFingerprint TextFingerprint::of(std::string_view text) noexcept {
     return {hash, text.size()};
 }
 
-ShapedTextCache::ShapedTextCache(size_t capacity)
-    : entries_(capacity), buckets_(std::max(size_t{1}, capacity) * 2, none) {}
+ShapedTextCache::ShapedTextCache(size_t capacity, TextMeasure measure)
+    : entries_(capacity), buckets_(std::max(size_t{1}, capacity) * 2, none), measure_(measure) {}
 
 size_t ShapedTextCache::bucket(const Key& k) const noexcept {
     uint64_t hash = k.content.hash;
@@ -218,7 +218,7 @@ size_t ShapedTextCache::bucket(const Key& k) const noexcept {
                           uint64_t{std::bit_cast<uint32_t>(k.font_size)}, uint64_t{k.width_bucket}}) {
         hash = (hash ^ part) * 1099511628211ull;
     }
-    return hash % buckets_.size();
+    return (hash ^ k.native) % buckets_.size();
 }
 
 void ShapedTextCache::promote(size_t index) noexcept {
@@ -240,7 +240,13 @@ ShapedText ShapedTextCache::measure(std::string_view text, uint32_t font, float 
 
 ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint content,
                                    uint32_t font, float size, float width) {
-    const Key key{content, font, size, width_bucket(width)};
+    return measure_impl(text, content, font, size, width, measure_);
+}
+
+ShapedText ShapedTextCache::measure_impl(std::string_view text, TextFingerprint content,
+                                        uint32_t font, float size, float width,
+                                        TextMeasure measure) {
+    const Key key{content, font, size, width_bucket(width), measure != nullptr};
     const auto bucket_id = bucket(key);
     for (size_t i = buckets_[bucket_id]; i != none; i = entries_[i].bucket_next) {
         if (entries_[i].key == key) {
@@ -250,11 +256,14 @@ ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint conte
         }
     }
     ++misses_;
-    ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, bucket_width(key.width_bucket));
+    const float constraint = bucket_width(key.width_bucket);
     ShapedText shape{};
-    ShapedGlyph glyph{};
-    while (run.next(glyph)) shape.w = std::max(shape.w, glyph.x + glyph.advance);
-    if (!text.empty()) {
+    if (measure) {
+        shape = measure(text, font, size, constraint);
+    } else if (!text.empty()) {
+        ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, constraint);
+        ShapedGlyph glyph{};
+        while (run.next(glyph)) shape.w = std::max(shape.w, glyph.x + glyph.advance);
         shape.lines = run.line_ + 1;
         shape.h = static_cast<float>(shape.lines) * run.line_height_;
     }
@@ -281,7 +290,7 @@ ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint conte
 ShapedTextRun ShapedTextCache::shape(std::string_view text, TextFingerprint content,
                                     uint32_t font, float size, float width) {
     ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, bucket_width(width_bucket(width)));
-    run.bounds_ = measure(text, content, font, size, width);
+    run.bounds_ = measure_impl(text, content, font, size, width, nullptr);
     return run;
 }
 
@@ -295,11 +304,11 @@ void LayoutPipeline::FrameMemory::do_deallocate(void* p, size_t bytes, size_t al
     std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
 }
 
-LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity)
+LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure)
     : viewport_(viewport),
       dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
-      text_cache_(cache_capacity) {
+      text_cache_(cache_capacity, measure) {
     validate_viewport(viewport);
 }
 

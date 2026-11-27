@@ -270,7 +270,7 @@ struct SimWindow::State {
         std::vector<std::vector<PlannedNode>> instances;
     };
 
-    explicit State(Viewport viewport) : layout(viewport) {}
+    State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure) {}
 
     LayoutPipeline layout;
     HirHostBindings host;
@@ -656,7 +656,8 @@ void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     if (handler && layout.contains(event.node_id)) (*handler)(sim, event);
 }
 
-SimWindow::SimWindow(Viewport viewport) : state_(std::make_unique<State>(viewport)) {}
+SimWindow::SimWindow(Viewport viewport, TextMeasure measure)
+    : state_(std::make_unique<State>(viewport, measure)) {}
 SimWindow::~SimWindow() = default;
 
 void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
