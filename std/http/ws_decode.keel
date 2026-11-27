@@ -1,0 +1,124 @@
+//! RFC 6455 WebSocket frame decoding.
+
+package std.http
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.text
+import std.internal.rt
+import types
+import ws
+
+pub struct WsDecoded {
+    pub frame: WsFrame,
+    pub consumed: i64,
+}
+
+pub fn ws_decode_frame(buf: ByteBuffer, offset: i64) -> Result[WsDecoded, WsErr] {
+    let size = buf.len()
+    if offset < 0 {
+        return Err(WsErr.BufferError)
+    }
+    if offset >= size {
+        return Err(WsErr.IncompleteFrame)
+    }
+    if offset + 2 > size {
+        return Err(WsErr.IncompleteFrame)
+    }
+    let first = buf.at(offset) orelse 0
+    let second = buf.at(offset + 1) orelse 0
+    if (first & 0x70) != 0 {
+        return Err(WsErr.ReservedBitsSet)
+    }
+    let fin = (first & 0x80) != 0
+    let opcode = try ws_opcode_parse((first & 15) as i64)
+    let masked = (second & 0x80) != 0
+    let short_length = (second & 127) as i64
+    let mut cursor = offset + 2
+    let mut payload_size = short_length
+    if short_length == 126 {
+        if cursor + 2 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        payload_size = (((buf.at(cursor) orelse 0) as i64) << 8) | ((buf.at(cursor + 1) orelse 0) as i64)
+        cursor += 2
+        if payload_size < 126 {
+            return Err(WsErr.NonMinimalLength)
+        }
+    } else if short_length == 127 {
+        if cursor + 8 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        let mut length: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            length = (length << 8) | ((buf.at(cursor + index) orelse 0) as u64)
+            index += 1
+        }
+        if length > 9223372036854775807 {
+            return Err(WsErr.BufferError)
+        }
+        payload_size = length as i64
+        cursor += 8
+        if payload_size < 65536 {
+            return Err(WsErr.NonMinimalLength)
+        }
+    }
+    if ws_control_opcode(opcode) {
+        if !fin {
+            return Err(WsErr.ControlFrameFragmented)
+        }
+        if payload_size > 125 {
+            return Err(WsErr.ControlFrameTooLarge)
+        }
+    }
+    let mut mask_key: u32 = 0
+    if masked {
+        if cursor + 4 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        mask_key = (((buf.at(cursor) orelse 0) as u32) << 24) |
+            (((buf.at(cursor + 1) orelse 0) as u32) << 16) |
+            (((buf.at(cursor + 2) orelse 0) as u32) << 8) |
+            ((buf.at(cursor + 3) orelse 0) as u32)
+        cursor += 4
+    }
+    if payload_size > size - cursor {
+        return Err(WsErr.IncompleteFrame)
+    }
+    let payload = Bytes.with_capacity(payload_size) catch |_| { return Err(WsErr.BufferError) }
+    let mut index = 0
+    while index < payload_size {
+        let mut byte = buf.at(cursor + index) orelse 0
+        if masked {
+            let shift = ((3 - index % 4) * 8) as u32
+            byte = byte ^ (((mask_key >> shift) & 255) as u8)
+        }
+        payload.push_byte(byte) catch |_| {
+            payload.destroy()
+            return Err(WsErr.BufferError)
+        }
+        index += 1
+    }
+    if opcode == WsOpcode.Close {
+        match ws_validate_close_payload(payload) {
+            Ok(_) => {},
+            Err(error) => {
+                payload.destroy()
+                return Err(error)
+            },
+        }
+    } else if opcode == WsOpcode.Text && fin && !ws_valid_utf8(payload) {
+        payload.destroy()
+        return Err(WsErr.InvalidUtf8)
+    }
+    return Ok(WsDecoded {
+        frame: WsFrame {
+            fin: fin, opcode: opcode, masked: masked, mask_key: mask_key, payload: payload,
+        },
+        consumed: cursor + payload_size - offset,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory net/http/httptest-style client
+

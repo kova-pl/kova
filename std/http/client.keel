@@ -1,0 +1,370 @@
+//! HTTP client connections, URL parsing, and in-memory test client.
+
+package std.http
+
+import std.net
+import std.tls
+import std.fmt
+import std.text
+import std.internal.rt
+import types
+import parse
+import wire
+import router
+
+pub struct HttpClientConn {
+    socket: HttpSocket,
+    port: i64,
+}
+
+impl HttpClientConn {
+    fn open(stream: TcpStream, tls: i64, host: String, port: i64) -> Result[HttpClientConn, HttpErr] {
+        let socket = HttpSocket.open(stream, tls, host)
+        try socket.check()
+        return Ok(HttpClientConn { socket: socket, port: port })
+    }
+
+    pub fn connect(host: String, port: i64) -> Result[HttpClientConn, HttpErr] {
+        if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+        if !is_field_value(host) { return Err(HttpErr.Malformed) }
+        let mut stream = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+        return HttpClientConn.open(stream, 0, host, port)
+    }
+
+    pub fn connect_loopback(port: i64) -> Result[HttpClientConn, HttpErr] {
+        return HttpClientConn.open(try http_connect_http_stream(port), 0, "127.0.0.1", port)
+    }
+
+    // The config hostname is used for SNI and peer identity verification.
+    // host is the TCP destination and the HTTP Host header.
+    pub fn connect_tls(host: String, port: i64, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
+        if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+        if !is_field_value(host) { return Err(HttpErr.Malformed) }
+        let mut stream = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+        let tls = TlsStream.connect(stream, config) catch |error| {
+            stream.close()
+            return Err(http_tls_error(error))
+        }
+        return HttpClientConn.open(stream, tls.runtime_handle(), host, port)
+    }
+
+    pub fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
+        self.socket.set_timeouts(timeouts)
+    }
+
+    fn receive(self, method: String) -> Result[HttpResponse, HttpErr] {
+        let head_only = method == "HEAD"
+        while true {
+            let raw = try self.socket.receive(if head_only { 2 } else { 1 })
+            if raw == "" { return Err(HttpErr.Incomplete) }
+            let head = try split_head(raw)
+            let status = try status_from_line(head.line)
+            let mut body = try response_body(raw, head, status, head_only)
+            if status >= 200 || status == 101 {
+                if !head_only && !no_content(status) && !head.fields.chunked && head.fields.content_length < 0 {
+                    if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
+                    body = try self.socket.receive_to_close()
+                }
+                if head.fields.close_connection || status == 101 { self.socket.disconnect() }
+                return Ok(HttpResponse { status: status, content_type: head.fields.content_type, body: body })
+            }
+        }
+        return Err(HttpErr.Incomplete)
+    }
+
+    fn request_head(self, content_type: String) -> Result[String, HttpErr] {
+        if !is_field_value(content_type) { return Err(HttpErr.Malformed) }
+        let host = unsafe { keel_http_wire_host(self.socket.handle) }
+        let headers = host ++ fmt_i64(self.port)
+        return Ok(if content_type == "" { headers } else { headers ++ "\r\nContent-Type: " ++ content_type })
+    }
+
+    fn request_headers(self, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
+        let base = try self.request_head(content_type)
+        let mut end = byte_len(extra_headers)
+        while end >= 2 && http_byte(extra_headers, end - 2) == 13 && http_byte(extra_headers, end - 1) == 10 {
+            end -= 2
+        }
+        let extra = if end == byte_len(extra_headers) { extra_headers } else { http_slice(extra_headers, 0, end) }
+        let headers = if extra == "" { base } else { base ++ "\r\n" ++ extra }
+        try inspect_headers(headers)
+        return Ok(headers)
+    }
+
+    fn exchange(self, wire: String, method: String) -> Result[HttpResponse, HttpErr] {
+        try self.socket.send(wire)
+        let response = self.receive(method) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        return Ok(response)
+    }
+
+    fn request_with_connection(self, method: String, path: String, content_type: String,
+        body: String, keep_alive: bool) -> Result[HttpResponse, HttpErr] {
+        try self.socket.check()
+        let headers = try self.request_head(content_type)
+        let parts = split_target(path)
+        let request = HttpRequest { method: method, path: parts.path, query: parts.query, headers: headers, body: body }
+        return self.exchange(try format_http_request_with_connection(request, keep_alive), method)
+    }
+
+    pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        return self.request_with_connection(method, path, content_type, body, true)
+    }
+
+    // extra_headers contains pre-formatted `Name: Value\r\n` lines. A single
+    // trailing CRLF is optional. Invalid lines are rejected before I/O.
+    pub fn request_with_headers(self, method: String, path: String, extra_headers: String,
+        content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        try self.socket.check()
+        let headers = try self.request_headers(extra_headers, content_type)
+        let parts = split_target(path)
+        let request = HttpRequest { method: method, path: parts.path, query: parts.query, headers: headers, body: body }
+        return self.exchange(try format_http_request_with_connection(request, true), method)
+    }
+
+    pub fn request_chunked(self, method: String, path: String, content_type: String,
+        chunks: []String) -> Result[HttpResponse, HttpErr] {
+        try self.socket.check()
+        let parts = split_target(path)
+        if !is_token(method) || !valid_target(method, parts.path, parts.query) { return Err(HttpErr.Malformed) }
+        let headers = try self.request_head(content_type)
+        let head = method ++ " " ++ path ++ " HTTP/1.1\r\n" ++ headers ++
+            "\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+        try inspect_headers(headers)
+        return self.exchange(try join_http_chunks(head, try encode_http_chunks(chunks)), method)
+    }
+
+    pub fn get(self, path: String) -> Result[HttpResponse, HttpErr] {
+        return self.request("GET", path, "", "")
+    }
+
+    pub fn post(self, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        return self.request("POST", path, content_type, body)
+    }
+
+    pub fn close(self) -> void {
+        self.socket.close()
+    }
+}
+
+pub struct HttpClient {}
+
+struct HttpUrl {
+    secure: bool,
+    host: String,
+    port: i64,
+    path: String,
+}
+
+fn http_url_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn http_url_port(text: String) -> Result[i64, HttpErr] {
+    if text == "" {
+        return Err(HttpErr.InvalidPort)
+    }
+    let size = byte_len(text)
+    if size > 5 {
+        return Err(HttpErr.InvalidPort)
+    }
+    let mut value = 0
+    let mut i = 0
+    while i < size {
+        let ch = http_byte(text, i)
+        if !http_url_digit(ch) {
+            return Err(HttpErr.InvalidPort)
+        }
+        value = value * 10 + (ch - 48)
+        i += 1
+    }
+    if value <= 0 || value > 65535 {
+        return Err(HttpErr.InvalidPort)
+    }
+    return Ok(value)
+}
+
+fn http_url_safe(text: String) -> bool {
+    let size = byte_len(text)
+    let mut i = 0
+    while i < size {
+        let ch = http_byte(text, i)
+        if ch <= 32 || ch == 127 || ch == 35 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Parse http://host[:port][/path][?query] and https:// equivalents.
+fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
+    if !http_url_safe(url) {
+        return Err(HttpErr.Malformed)
+    }
+    let secure = starts_with(url, "https://")
+    let start = if secure { 8 } else if starts_with(url, "http://") { 7 } else { return Err(HttpErr.Malformed) }
+    let size = byte_len(url)
+    if start == size {
+        return Err(HttpErr.Malformed)
+    }
+    let slash = find_byte_offset(url, "/", start) orelse size
+    let question = find_byte_offset(url, "?", start) orelse size
+    let authority_end = if slash < question { slash } else { question }
+    let authority = http_slice(url, start, authority_end)
+    if authority == "" {
+        return Err(HttpErr.Malformed)
+    }
+    let mut host = authority
+    let mut port = if secure { 443 } else { 80 }
+    if starts_with(authority, "[") {
+        let bracket = find_byte_offset(authority, "]", 1) orelse { return Err(HttpErr.Malformed) }
+        host = http_slice(authority, 1, bracket)
+        if host == "" {
+            return Err(HttpErr.Malformed)
+        }
+        if bracket + 1 < byte_len(authority) {
+            if http_byte(authority, bracket + 1) != 58 {
+                return Err(HttpErr.Malformed)
+            }
+            port = try http_url_port(http_slice(authority, bracket + 2, byte_len(authority)))
+        }
+    } else {
+        let colon = find_byte_offset(authority, ":", 0) orelse byte_len(authority)
+        host = http_slice(authority, 0, colon)
+        if host == "" {
+            return Err(HttpErr.Malformed)
+        }
+        if colon < byte_len(authority) {
+            port = try http_url_port(http_slice(authority, colon + 1, byte_len(authority)))
+        }
+    }
+    let tail = http_slice(url, authority_end, size)
+    let path = if tail == "" { "/" } else if starts_with(tail, "?") { "/" ++ tail } else { tail }
+    return Ok(HttpUrl { secure: secure, host: host, port: port, path: path })
+}
+
+impl HttpClient {
+    fn exchange(port: i64, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        let conn = try HttpClientConn.connect_loopback(port)
+        defer conn.close()
+        return conn.request_with_connection(method, path, content_type, body, false)
+    }
+
+    pub fn get_loopback(port: i64, path: String) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.exchange(port, "GET", path, "", "")
+    }
+
+    pub fn post_loopback(port: i64, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.exchange(port, "POST", path, content_type, body)
+    }
+
+    fn open_url(url: String) -> Result[HttpUrl, HttpErr] {
+        return parse_http_url(url)
+    }
+
+    pub fn get_url(url: String) -> Result[HttpResponse, HttpErr] {
+        let target = try HttpClient.open_url(url)
+        if target.secure {
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
+            defer conn.close()
+            return conn.request("GET", target.path, "", "")
+        }
+        let conn = try HttpClientConn.connect(target.host, target.port)
+        defer conn.close()
+        return conn.request("GET", target.path, "", "")
+    }
+
+    pub fn post_url(url: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        let target = try HttpClient.open_url(url)
+        if target.secure {
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
+            defer conn.close()
+            return conn.request("POST", target.path, content_type, body)
+        }
+        let conn = try HttpClientConn.connect(target.host, target.port)
+        defer conn.close()
+        return conn.request("POST", target.path, content_type, body)
+    }
+}
+
+// An accepted connection has one owner. Respond or close it once.
+
+
+fn http_test_default_recover(state: MiddlewareContext, error: HttpErr) -> HttpResponse {
+    return HttpResponse.internal_error("Internal Server Error")
+}
+
+pub struct HttpTestClient {
+    router: Router,
+    chain: MiddlewareChain,
+    static_handler: Option[HttpRouteHandler],
+}
+
+impl HttpTestClient {
+    pub fn create(router: Router, chain: MiddlewareChain) -> HttpTestClient {
+        return HttpTestClient { router: router, chain: chain, static_handler: None }
+    }
+
+    // Static HttpRouter.create tables carry route ids instead of closures.
+    // Supply the same handler that dispatch() would receive in production.
+    pub fn create_with_handler(router: Router, chain: MiddlewareChain,
+        handler: HttpRouteHandler) -> HttpTestClient {
+        return HttpTestClient { router: router, chain: chain, static_handler: Some(handler) }
+    }
+
+    pub fn simple(router: Router) -> HttpTestClient {
+        let hooks: []HttpMiddleware = []
+        return HttpTestClient.create(router, MiddlewareChain.create(hooks, http_test_default_recover))
+    }
+
+    pub fn simple_with_handler(router: Router, handler: HttpRouteHandler) -> HttpTestClient {
+        let hooks: []HttpMiddleware = []
+        return HttpTestClient.create_with_handler(
+            router, MiddlewareChain.create(hooks, http_test_default_recover), handler)
+    }
+
+    pub fn get(self, path: String) -> RoutedResponse {
+        return self.request("GET", path, "", "")
+    }
+
+    pub fn delete(self, path: String) -> RoutedResponse {
+        return self.request("DELETE", path, "", "")
+    }
+
+    pub fn post_json(self, path: String, body: String) -> RoutedResponse {
+        return self.request("POST", path, "application/json", body)
+    }
+
+    pub fn put_json(self, path: String, body: String) -> RoutedResponse {
+        return self.request("PUT", path, "application/json", body)
+    }
+
+    pub fn request(self, method: String, path: String, content_type: String, body: String) -> RoutedResponse {
+        let target = split_target(path)
+        let mut headers = "Host: localhost\r\n"
+        if content_type != "" {
+            headers = headers ++ "Content-Type: " ++ content_type ++ "\r\n"
+        }
+        if body != "" {
+            headers = headers ++ "Content-Length: " ++ fmt_i64(byte_len(body)) ++ "\r\n"
+        }
+        let request = HttpRequest {
+            method: method, path: target.path, query: target.query, headers: headers, body: body,
+        }
+        if self.router.dyn_routes == None {
+            match self.static_handler {
+                Some(handler) => { return self.router.dispatch(request, self.chain, handler) },
+                None => {
+                    return RoutedResponse {
+                        response: HttpResponse.internal_error("static router requires a handler"),
+                        allow: "",
+                    }
+                },
+            }
+        }
+        return self.router.handle_with_middleware(request, self.chain)
+    }
+}

@@ -1,0 +1,479 @@
+//! Shared HTTP types, status responses, and header validation.
+
+package std.http
+
+import std.net
+import std.tls
+import std.text
+import std.internal.rt
+
+extern "c" fn strspn(s: String, accept: String) -> i64
+extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
+extern "c" fn keel_http_field_value_valid(value: String) -> i32
+extern "c" fn keel_http_header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32
+extern "c" fn keel_http_conn_send_response(handle: i64, status: i64, status_text: String, content_type: String, body: String, keep_alive: i32) -> i64
+extern "c" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
+extern "c" fn keel_http_wire_tcp_writer(handle: i64) -> i64
+extern "c" fn keel_http_wire_host(handle: i64) -> String
+extern "c" fn keel_http_wire_recv(handle: i64, max_bytes: i64, response: i32) -> String
+extern "c" fn keel_http_wire_recv_tail(handle: i64, max_bytes: i64) -> String
+extern "c" fn keel_http_wire_wait_readable(handle: i64) -> i32
+extern "c" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
+extern "c" fn keel_http_wire_send_response(handle: i64, status: i64, reason: String,
+    content_type: String, body: String, keep_alive: i32, head_only: i32,
+    extra_headers: String, allow: String) -> i64
+extern "c" fn keel_http_wire_tail(text: String, start: i64) -> String
+extern "c" fn keel_http_wire_flags(handle: i64) -> i64
+extern "c" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
+extern "c" fn keel_http_wire_opened(handle: i64) -> i32
+extern "c" fn keel_http_wire_empty(frame: String) -> i32
+extern "c" fn keel_http_wire_error(handle: i64) -> i32
+extern "c" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
+extern "c" fn keel_http_wire_disconnect(handle: i64) -> void
+extern "c" fn keel_http_wire_destroy(handle: i64) -> void
+
+extern "c" fn keel_http_wire_slice(text: String, start: i64, end: i64) -> String
+extern "c" fn keel_http_wire_octet(text: String, offset: i64) -> i64
+extern "c" fn keel_http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64
+extern "c" fn keel_http_wire_copy_chunk(buffer: i64, at: i64, text: String, start: i64, size: i64) -> i32
+extern "c" fn keel_http_wire_chunk_text(buffer: i64, bytes: i64) -> String
+
+extern "c" fn keel_http_shutdown_open() -> i64
+extern "c" fn keel_http_shutdown_close(handle: i64) -> void
+extern "c" fn keel_http_shutdown_signal(handle: i64, deadline_ns: i64) -> void
+extern "c" fn keel_http_shutdown_active(handle: i64) -> i64
+extern "c" fn keel_http_shutdown_wait(handle: i64) -> i32
+extern "c" fn keel_http_shutdown_accept(handle: i64, listener: i64) -> i64
+extern "c" fn keel_http_peer_fd(peer: i64) -> i64
+extern "c" fn keel_http_peer_close(peer: i64) -> void
+extern "c" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
+extern "c" fn keel_http_wire_claim(handle: i64) -> i32
+extern "c" fn keel_http_wire_can_keep_alive(handle: i64) -> i32
+extern "c" fn keel_http_wire_complete(handle: i64) -> i32
+
+pub enum HttpErr {
+    Malformed,
+    Incomplete,
+    TrailingData,
+    UnsupportedTransferEncoding,
+    MessageTooLarge,
+    InvalidPort,
+    Network(NetErr),
+    TimedOut,
+    Tls(TlsErr),
+}
+
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    // Raw header lines joined by CRLF, with no trailing CRLF.
+    pub headers: String,
+    pub body: String,
+}
+
+pub struct HttpResponse {
+    pub status: i64,
+    pub content_type: String,
+    pub body: String,
+}
+
+// Extra response headers are carried separately so the historical
+// HttpResponse { status, content_type, body } literals stay source compatible.
+// Use HttpResponse.with_header(), HttpResponse.redirect(), and the
+// respond_with_headers()/format_http_response_with_headers() entry points.
+pub struct HttpResponseWithHeaders {
+    pub response: HttpResponse,
+    // Pre-formatted `Name: Value\r\n` lines, with a trailing CRLF.
+    pub extra_headers: String,
+}
+
+impl HttpResponse {
+    pub fn ok(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "text/plain; charset=utf-8", body: body }
+    }
+
+    pub fn json(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "application/json", body: body }
+    }
+
+    pub fn json_with_status(status: i64, body: String) -> HttpResponse {
+        return HttpResponse { status: status, content_type: "application/json", body: body }
+    }
+
+    pub fn text(status: i64, body: String) -> HttpResponse {
+        return HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: body }
+    }
+
+    pub fn not_found(msg: String) -> HttpResponse {
+        return HttpResponse { status: 404, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn bad_request(msg: String) -> HttpResponse {
+        return HttpResponse { status: 400, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn created(body: String) -> HttpResponse {
+        return HttpResponse { status: 201, content_type: "text/plain; charset=utf-8", body: body }
+    }
+
+    // JSON builders use an explicit charset for new call sites. The historical
+    // json()/json_with_status() content types remain unchanged.
+    pub fn ok_json(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "application/json; charset=utf-8", body: body }
+    }
+
+    pub fn created_json(body: String) -> HttpResponse {
+        return HttpResponse { status: 201, content_type: "application/json; charset=utf-8", body: body }
+    }
+
+    pub fn no_content() -> HttpResponse {
+        return HttpResponse { status: 204, content_type: "text/plain; charset=utf-8", body: "" }
+    }
+
+    pub fn unauthorized(msg: String) -> HttpResponse {
+        return HttpResponse { status: 401, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn forbidden(msg: String) -> HttpResponse {
+        return HttpResponse { status: 403, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn internal_error(msg: String) -> HttpResponse {
+        return HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn sse(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: body }
+    }
+
+    pub fn try_redirect(status: i64, location: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if status < 300 || status > 399 || !is_field_value(location) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: "" },
+            extra_headers: "Location: " ++ location ++ "\r\n",
+        })
+    }
+
+    // Invalid redirect targets produce a safe 400 response. Use
+    // try_redirect() when the caller needs to observe the rejection.
+    pub fn redirect(status: i64, location: String) -> HttpResponseWithHeaders {
+        return HttpResponse.try_redirect(status, location) catch |_| {
+            HttpResponseWithHeaders {
+                response: HttpResponse.bad_request("invalid redirect target"),
+                extra_headers: "",
+            }
+        }
+    }
+
+    pub fn try_with_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if !is_token(name) || !is_field_value(value) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: self,
+            extra_headers: name ++ ": " ++ value ++ "\r\n",
+        })
+    }
+
+    // Invalid header names or values are ignored. Use try_with_header() when
+    // the caller must distinguish a rejected header from an accepted one.
+    pub fn with_header(self, name: String, value: String) -> HttpResponseWithHeaders {
+        return self.try_with_header(name, value) catch |_| {
+            HttpResponseWithHeaders { response: self, extra_headers: "" }
+        }
+    }
+}
+
+impl HttpResponseWithHeaders {
+    pub fn try_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if !is_token(name) || !is_field_value(value) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: self.response,
+            extra_headers: self.extra_headers ++ name ++ ": " ++ value ++ "\r\n",
+        })
+    }
+
+    // Invalid header names or values are ignored.
+    pub fn header(self, name: String, value: String) -> HttpResponseWithHeaders {
+        return self.try_header(name, value) catch |_| { self }
+    }
+}
+
+fn max_head_bytes() -> i64 { return 32768 }
+fn max_body_bytes() -> i64 { return 1048576 }
+fn tcp_chunk_bytes() -> i64 { return 4096 }
+fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
+
+fn http_slice(s: String, start: i64, end: i64) -> String {
+    return unsafe { keel_http_slice(s, start, end) }
+}
+
+fn http_byte(s: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(s, index) }
+}
+
+fn is_token(s: String) -> bool {
+    let size = byte_len(s)
+    return size > 0 && unsafe {
+        strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~")
+    } == size
+}
+
+fn is_field_value(s: String) -> bool {
+    return unsafe { keel_http_field_value_valid(s) } != 0
+}
+
+fn trim_ows(s: String) -> String {
+    let mut start = 0
+    let mut end = byte_len(s)
+    while start < end && (http_byte(s, start) == 32 || http_byte(s, start) == 9) {
+        start += 1
+    }
+    while end > start && (http_byte(s, end - 1) == 32 || http_byte(s, end - 1) == 9) {
+        end -= 1
+    }
+    if start == 0 && end == byte_len(s) {
+        return s
+    }
+    return http_slice(s, start, end)
+}
+
+fn same_header(name: String, lower: String) -> bool {
+    let size = byte_len(name)
+    if size != byte_len(lower) {
+        return false
+    }
+    let mut i = 0
+    while i < size {
+        let ch = http_byte(name, i)
+        let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if folded != http_byte(lower, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn same_header_ci(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) {
+        return false
+    }
+    let mut i = 0
+    while i < size {
+        let a = http_byte(left, i)
+        let b = http_byte(right, i)
+        let folded_a = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let folded_b = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if folded_a != folded_b {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn http_hex_digit(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn valid_percent_encoding(s: String) -> bool {
+    let size = byte_len(s)
+    let mut pos = 0
+    while true {
+        let percent = find_byte_offset(s, "%", pos) orelse { return true }
+        if percent + 2 >= size || !http_hex_digit(http_byte(s, percent + 1)) || !http_hex_digit(http_byte(s, percent + 2)) {
+            return false
+        }
+        pos = percent + 3
+    }
+    return true
+}
+
+fn is_target_component(s: String, query: bool) -> bool {
+    let path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/%"
+    let chars = if query { path_chars ++ "?" } else { path_chars }
+    return unsafe { strspn(s, chars) } == byte_len(s) && valid_percent_encoding(s)
+}
+
+fn valid_target(method: String, path: String, query: String) -> bool {
+    if method == "OPTIONS" && path == "*" {
+        return query == ""
+    }
+    return starts_with(path, "/") && is_target_component(path, false) &&
+        (query == "" || is_target_component(query, true))
+}
+
+struct RequestTarget {
+    path: String,
+    query: String,
+}
+
+fn split_target(target: String) -> RequestTarget {
+    let question = find_byte_offset(target, "?", 0) orelse {
+        return RequestTarget { path: target, query: "" }
+    }
+    return RequestTarget {
+        path: http_slice(target, 0, question),
+        query: http_slice(target, question + 1, byte_len(target)),
+    }
+}
+
+fn parse_content_length(s: String) -> Result[i64, HttpErr] {
+    let size = byte_len(s)
+    if size == 0 {
+        return Err(HttpErr.Malformed)
+    }
+    let mut length = 0
+    let mut i = 0
+    while i < size {
+        let digit = http_byte(s, i) - 48
+        if digit < 0 || digit > 9 {
+            return Err(HttpErr.Malformed)
+        }
+        length = length * 10 + digit
+        if length > max_body_bytes() {
+            return Err(HttpErr.MessageTooLarge)
+        }
+        i += 1
+    }
+    return Ok(length)
+}
+
+fn valid_host(s: String) -> bool {
+    let size = byte_len(s)
+    if size == 0 {
+        return false
+    }
+    let mut end = size
+    if starts_with(s, "[") {
+        let bracket = find_byte_offset(s, "]", 1) orelse { return false }
+        let literal = http_slice(s, 1, bracket)
+        // A bracketed IP literal may contain IPv6 punctuation.
+        if literal == "" || unsafe {
+            strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=")
+        } != byte_len(literal) {
+            return false
+        }
+        end = bracket + 1
+    } else {
+        end = find_byte_offset(s, ":", 0) orelse size
+        let name = http_slice(s, 0, end)
+        if name == "" || unsafe {
+            strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+;=%")
+        } != byte_len(name) || !valid_percent_encoding(name) {
+            return false
+        }
+    }
+    if end == size {
+        return true
+    }
+    if http_byte(s, end) != 58 {
+        return false
+    }
+    let port = http_slice(s, end + 1, size)
+    return port != "" && unsafe { strspn(port, "0123456789") } == byte_len(port)
+}
+
+struct HeaderFields {
+    content_length: i64,
+    chunked: bool,
+    content_type: String,
+    has_content_type: bool,
+    has_host: bool,
+    has_connection: bool,
+    close_connection: bool,
+}
+
+fn connection_closes(value: String) -> bool {
+    let size = byte_len(value)
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(value, ",", offset) orelse size
+        if same_header(trim_ows(http_slice(value, offset, end)), "close") {
+            return true
+        }
+        offset = end + 1
+    }
+    return false
+}
+
+fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
+    if byte_len(headers) > max_head_bytes() {
+        return Err(HttpErr.MessageTooLarge)
+    }
+    let mut fields = HeaderFields {
+        content_length: -1, chunked: false, content_type: "", has_content_type: false,
+        has_host: false, has_connection: false, close_connection: false,
+    }
+    let mut encoding = false
+    let size = byte_len(headers)
+    let mut offset = 0
+    while offset < size {
+        let lf = unsafe { keel_http_wire_find_octet(headers, offset, size, 10) }
+        let mut end = size
+        if lf >= 0 {
+            if lf == offset || unsafe { keel_http_wire_octet(headers, lf - 1) } != 13 || lf + 1 == size {
+                return Err(HttpErr.Malformed)
+            }
+            end = lf - 1
+        }
+        let colon = unsafe { keel_http_wire_find_octet(headers, offset, end, 58) }
+        if colon <= offset { return Err(HttpErr.Malformed) }
+        // The runtime validates the line and classifies fields without copying it.
+        let kind = unsafe { keel_http_header_kind(headers, offset, colon, end) }
+        offset = end + 2
+        if kind < 0 { return Err(HttpErr.Malformed) }
+        if kind == 0 { continue }
+        let value = http_slice(headers, colon + 1, end)
+        if kind == 1 {
+            if fields.content_length >= 0 || encoding {
+                return Err(HttpErr.Malformed)
+            }
+            fields.content_length = try parse_content_length(trim_ows(value))
+        } else if kind == 2 {
+            if encoding || fields.content_length >= 0 { return Err(HttpErr.Malformed) }
+            encoding = true
+            fields.chunked = same_header(trim_ows(value), "chunked")
+        } else if kind == 3 {
+            if fields.has_host || !valid_host(trim_ows(value)) {
+                return Err(HttpErr.Malformed)
+            }
+            fields.has_host = true
+        } else if kind == 4 {
+            if fields.has_content_type {
+                return Err(HttpErr.Malformed)
+            }
+            fields.has_content_type = true
+            fields.content_type = trim_ows(value)
+        } else if kind == 5 {
+            fields.has_connection = true
+            if connection_closes(value) {
+                fields.close_connection = true
+            }
+        }
+    }
+    if encoding && !fields.chunked { return Err(HttpErr.UnsupportedTransferEncoding) }
+    return Ok(fields)
+}
+
+
+// Monotonic durations. Zero disables the relevant deadline. The header
+// deadline starts when reading the initial request or once the first byte
+// arrives on a reused connection. Idle bounds waits for traffic and body progress.
+pub struct HttpTimeouts {
+    pub read_header_ns: u64,
+    pub idle_ns: u64,
+}
+
+pub struct RoutedResponse {
+    pub response: HttpResponse,
+    pub allow: String,
+}
+

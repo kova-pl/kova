@@ -1,0 +1,261 @@
+//! Server-Sent Events parsing and response helpers.
+
+package std.http
+
+import std.collections.{Vec}
+import std.fmt
+import std.text
+import types
+
+pub struct SseEvent {
+    pub event: String,
+    pub data: String,
+    pub id: String,
+    pub retry_ms: Option[i64],
+}
+
+struct SseLine {
+    text: String,
+    next: i64,
+}
+
+// Event-stream fields are line-oriented. Treat LF, CRLF, and a standalone CR
+// as equivalent terminators so one spelling cannot smuggle an extra field.
+fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
+    let size = byte_len(raw)
+    if start < 0 || start >= size {
+        return None
+    }
+    let mut end = start
+    while end < size {
+        let ch = http_byte(raw, end)
+        if ch == 10 || ch == 13 {
+            break
+        }
+        end += 1
+    }
+    let mut next = end
+    if end < size {
+        next = if http_byte(raw, end) == 13 && end + 1 < size && http_byte(raw, end + 1) == 10 {
+            end + 2
+        } else {
+            end + 1
+        }
+    }
+    return Some(SseLine { text: http_slice(raw, start, end), next: next })
+}
+
+fn sse_ends_with_terminator(raw: String) -> bool {
+    let size = byte_len(raw)
+    if size == 0 {
+        return false
+    }
+    let last = http_byte(raw, size - 1)
+    return last == 10 || last == 13
+}
+
+fn sse_sanitize_field(value: String, strip_nul: bool) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = byte_len(value)
+    let mut index = 0
+    while index < size {
+        let ch = http_byte(value, index)
+        if ch != 10 && ch != 13 && !(strip_nul && ch == 0) {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn sse_data_lines(data: String) -> String {
+    let size = byte_len(data)
+    if size == 0 {
+        return "data: \n"
+    }
+    let mut output = ""
+    let mut position = 0
+    while position < size {
+        let line = sse_line_at(data, position) orelse { break }
+        output = output ++ "data: " ++ line.text ++ "\n"
+        position = line.next
+    }
+    if sse_ends_with_terminator(data) {
+        output = output ++ "data: \n"
+    }
+    return output
+}
+
+impl SseEvent {
+    pub fn data_only(data: String) -> SseEvent {
+        return SseEvent { event: "", data: data, id: "", retry_ms: None }
+    }
+
+    pub fn named(event: String, data: String) -> SseEvent {
+        return SseEvent { event: event, data: data, id: "", retry_ms: None }
+    }
+
+    pub fn with_id(self, id: String) -> SseEvent {
+        return SseEvent { event: self.event, data: self.data, id: id, retry_ms: self.retry_ms }
+    }
+
+    pub fn with_retry_ms(self, retry_ms: i64) -> SseEvent {
+        return SseEvent { event: self.event, data: self.data, id: self.id, retry_ms: Some(retry_ms) }
+    }
+
+    pub fn format(self) -> String {
+        let mut output = ""
+        let id = sse_sanitize_field(self.id, true)
+        let event = sse_sanitize_field(self.event, false)
+        if id != "" {
+            output = output ++ "id: " ++ id ++ "\n"
+        }
+        if event != "" {
+            output = output ++ "event: " ++ event ++ "\n"
+        }
+        match self.retry_ms {
+            Some(retry_ms) => {
+                if retry_ms >= 0 {
+                    output = output ++ "retry: " ++ fmt_i64(retry_ms) ++ "\n"
+                }
+            },
+            None => {},
+        }
+        output = output ++ sse_data_lines(self.data)
+        return output ++ "\n"
+    }
+}
+
+pub struct SseStream {
+    body: String,
+}
+
+impl SseStream {
+    pub fn create() -> SseStream {
+        return SseStream { body: "" }
+    }
+
+    pub fn push(mut self, ev: SseEvent) -> void {
+        self.body = self.body ++ ev.format()
+    }
+
+    pub fn push_data(mut self, data: String) -> void {
+        self.body = self.body ++ SseEvent.data_only(data).format()
+    }
+
+    pub fn push_comment(mut self, comment: String) -> void {
+        let size = byte_len(comment)
+        if size == 0 {
+            self.body = self.body ++ ": \n\n"
+            return
+        }
+        let mut position = 0
+        while position < size {
+            let line = sse_line_at(comment, position) orelse { break }
+            self.body = self.body ++ ": " ++ line.text ++ "\n"
+            position = line.next
+        }
+        if sse_ends_with_terminator(comment) {
+            self.body = self.body ++ ": \n"
+        }
+        self.body = self.body ++ "\n"
+    }
+
+    pub fn finish(self) -> String {
+        return self.body
+    }
+
+    pub fn to_response(self) -> HttpResponse {
+        return HttpResponse.sse(self.body)
+    }
+
+    pub fn destroy(self) -> void {
+    }
+}
+
+fn sse_parse_retry(value: String) -> Option[i64] {
+    let size = byte_len(value)
+    if size == 0 {
+        return None
+    }
+    let mut parsed = 0
+    let mut index = 0
+    while index < size {
+        let ch = http_byte(value, index)
+        if ch < 48 || ch > 57 {
+            return None
+        }
+        let digit = ch - 48
+        if parsed > 922337203685477580 || (parsed == 922337203685477580 && digit > 7) {
+            return None
+        }
+        parsed = parsed * 10 + digit
+        index += 1
+    }
+    return Some(parsed)
+}
+
+// Parse an event-stream body back into events. Comments are ignored. Field
+// values lose exactly one optional leading space, per WHATWG parsing rules.
+pub fn sse_parse(raw: String) -> Vec[SseEvent] {
+    let mut events = Vec[SseEvent].create()
+    let mut event = ""
+    let mut data = ""
+    let mut id = ""
+    let mut retry: Option[i64] = None
+    let mut has_data = false
+    let mut has_fields = false
+    let mut position = 0
+    while true {
+        let line = sse_line_at(raw, position) orelse { break }
+        position = line.next
+        if line.text == "" {
+            if has_fields {
+                events.push(SseEvent { event: event, data: data, id: id, retry_ms: retry })
+                event = ""
+                data = ""
+                id = ""
+                retry = None
+                has_data = false
+                has_fields = false
+            }
+            continue
+        }
+        if starts_with(line.text, ":") {
+            continue
+        }
+        let size = byte_len(line.text)
+        let colon = find_byte_offset(line.text, ":", 0) orelse size
+        let field = http_slice(line.text, 0, colon)
+        let mut value = if colon < size { http_slice(line.text, colon + 1, size) } else { "" }
+        if starts_with(value, " ") {
+            value = http_slice(value, 1, byte_len(value))
+        }
+        if field == "data" {
+            data = if has_data { data ++ "\n" ++ value } else { value }
+            has_data = true
+            has_fields = true
+        } else if field == "event" {
+            event = value
+            has_fields = true
+        } else if field == "id" {
+            id = value
+            has_fields = true
+        } else if field == "retry" {
+            match sse_parse_retry(value) {
+                Some(parsed) => {
+                    retry = Some(parsed)
+                    has_fields = true
+                },
+                None => {},
+            }
+        }
+    }
+    // A truncated stream without a blank line is not a dispatched event.
+    return events
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 WebSocket handshake and framing
+
