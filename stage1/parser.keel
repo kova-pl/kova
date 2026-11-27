@@ -173,6 +173,7 @@ fn parse_primary(st: CompilerState) -> String {
         let t: String = peek_text(st)
         advance(st)
         set_last_ty(st, 1)
+        write_state_cell(st.evacuated_from, read_state_cell(st.island_frame))
         return "(str \"" ++ t ++ "\")"
     }
     if at_kw(st, "true") {
@@ -244,6 +245,7 @@ fn parse_primary(st: CompilerState) -> String {
                 ty = 5
             }
             set_last_ty(st, ty)
+            write_state_cell(st.evacuated_from, read_state_cell(st.island_frame))
             return "(wrap none " ++ ty_to_kir(st, ty) ++ ")"
         }
         if str_eq(name, "void") {
@@ -486,6 +488,8 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
         payload = parse_expected(st, payload_ty)
     }
     let actual: i64 = get_last_ty(st)
+    let frame = read_state_cell(st.island_frame)
+    let crossing = frame != 0 && activation_buffer_crosses(st, frontend_hir_type_facts(st, actual))
     flow_value_use(st, payload_pos, payload, actual, 8)
     let _comma: bool = consume_kind(st, 44)
     let _close: bool = expect_kind(st, 41, "`)` after the " ++ name ++ " payload")
@@ -500,6 +504,7 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
         ty = result_type(st, pos, 3, actual)
     }
     set_last_ty(st, ty)
+    if crossing { write_state_cell(st.evacuated_from, frame) }
     return "(wrap " ++ tag ++ " " ++ ty_to_kir(st, ty) ++ " " ++ payload ++ ")"
 }
 
@@ -2840,8 +2845,9 @@ fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand
 }
 
 fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
-    if read_state_cell(st.island_return) != 0 {
-        report_error_at(st, pos, "E0905", "propagate the Result from the activation explicitly")
+    let activation = read_state_cell(st.island_return)
+    if activation != 0 {
+        return lower_activation_try(st, activation, pos, operand_pos, operand, true)
     }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
@@ -2876,8 +2882,9 @@ fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
 }
 
 fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
-    if read_state_cell(st.island_return) != 0 {
-        report_error_at(st, pos, "E0905", "propagate the Option from the activation explicitly")
+    let activation = read_state_cell(st.island_return)
+    if activation != 0 {
+        return lower_activation_try(st, activation, pos, pos, operand, false)
     }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
@@ -8165,28 +8172,83 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
     } else {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
+    flow_activation_exit(st, state, result, pos)
+    if result.ty != TY_VOID {
+        emit_stmt(st, "SET", "set", activation_result_assignment(result, value))
+    }
+    emit_stmt(st, "BREAK", "break", "")
+    set_block_exit(st, true)
+}
+
+fn activation_result_assignment(result: IslandReturn, value: String) -> String {
+    return " (var " ++ result.slot ++ ") (wrap some " ++ result.storage ++ " " ++ value ++ ")"
+}
+
+fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64) {
     if read_state_cell(st.loop_depth) != result.loop_depth {
         report_error_at(st, pos, "E0202", "activation return cannot cross a loop; use a break and return the block result")
-    }
-    if result.ty != TY_VOID {
-        emit_stmt(st, "SET", "set", " (var " ++ result.slot ++ ") (wrap some " ++ result.storage ++ " " ++ value ++ ")")
     }
     flow_run_defers(st, result.defers)
     flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
     flow_link(st, flow_current(st), result.join)
     flow_select(st, -1)
     ivec_set(state, 6, 1)
-    emit_stmt(st, "BREAK", "break", "")
-    set_block_exit(st, true)
+}
+
+fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i64, operand: String,
+                        is_result: bool) -> String {
+    let ty = get_last_ty(st)
+    let activation = island_return_state(state)
+    let ret = activation.ty
+    let kind = if is_result { AGG_RESULT } else { AGG_OPTION }
+    if aggregate_kind(st, ty) != kind || aggregate_kind(st, ret) != kind {
+        report_error_at(st, pos, "E0205", "the operand and activation result must use the same Result or Option wrapper")
+        set_last_ty(st, -1)
+        return operand
+    }
+    let wrapped = ty_to_kir(st, ret)
+    let mut input = operand
+    let mut failure = "none"
+    let mut returned = "(wrap none " ++ wrapped ++ ")"
+    if is_result {
+        let err_ty = type_component(st, ty, 1)
+        let expected = type_component(st, ret, 1)
+        let facts = frontend_hir_type_facts(st, err_ty)
+        if !hir_modal_type_can_cross(facts) || (facts & HIR_MODAL_BUFFER) != 0 {
+            report_error_at(st, pos, "E0905", "the propagated error cannot cross the activation")
+        }
+        if !assignable(st, expected, err_ty) {
+            input = convert_try_result(st, pos, ty, expected, operand)
+        }
+        let err = type_component(st, get_last_ty(st), 1)
+        let name = if err == TY_VOID { "_" } else { new_temporary(st) }
+        let value = if err == TY_VOID { "(void)" } else { "(var " ++ name ++ ")" }
+        failure = "err:" ++ name ++ ":" ++ ty_to_kir(st, err)
+        returned = "(wrap err " ++ wrapped ++ " " ++ value ++ ")"
+        flow_value_use(st, operand_pos, operand, ty, 9)
+    }
+    let ok = type_component(st, ty, 0)
+    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
+    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " ++ ok_name ++ ")" }
+    let tag = if is_result { "ok" } else { "some" }
+    let success = flow_split(st, "")
+    flow_activation_exit(st, state, activation, pos)
+    flow_select(st, success)
+    set_last_ty(st, ok)
+    return "(match_expr " ++ ty_to_kir(st, ok) ++ " " ++ input ++
+        " (arm " ++ tag ++ ":" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " " ++ ok_value ++ ")" ++
+        " (arm " ++ failure ++ " (block (set" ++ activation_result_assignment(activation, returned) ++ ") (break))))"
+}
+
+fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
+    return (facts & HIR_MODAL_BUFFER) == 0 ||
+        (read_state_cell(st.evacuated_from) != 0 && read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame))
 }
 
 fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
     if ty < 0 { return }
     let facts = frontend_hir_type_facts(st, ty)
-    let evacuated = read_state_cell(st.evacuated_from) != 0 &&
-        read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame)
-    if !hir_modal_type_can_cross(facts) ||
-        ((facts & HIR_MODAL_BUFFER) != 0 && ivec_get(st.tok_kinds, pos) != TOK_STR && !evacuated) {
+    if !hir_modal_type_can_cross(facts) || !activation_buffer_crosses(st, facts) {
         report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
     }
 }
@@ -8247,6 +8309,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let prior_return = read_state_cell(st.island_return)
     let old_expected = read_state_cell(st.expected_expr_ty)
     let old_mode = read_state_cell(st.inline_mode)
+    let old_arena = read_state_cell(st.arena_context)
     let result_slot = new_temporary(st)
     let result_storage = if result_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, result_ty)) }
     let names = svec_new()
@@ -8262,6 +8325,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let _defers = ivec_push(state, flow_defer_count(st))
     let _explicit = ivec_push(state, 0)
     write_state_cell(st.island_frame, frame)
+    if writable { write_state_cell(st.arena_context, 1) }
     write_state_cell(st.island_return, state)
     write_state_cell(st.expected_expr_ty, result_ty)
     write_state_cell(st.inline_mode, 1)
@@ -8270,13 +8334,13 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let exits = block_exits(st)
     if !str_eq(tail, "") {
         check_activation_result(st, cur_pos(st) - 2, get_last_ty(st))
-        flow_transfer_return(st, cur_pos(st) - 1, tail, get_last_ty(st))
         tail = coerce_value(st, cur_pos(st) - 1, result_ty, tail, "activation body")
     } else if result_ty != TY_VOID && !exits {
         report_error_at(st, pos, "E0202", "activation must produce its declared result")
     }
     let captured = end_capture(st, previous)
     write_state_cell(st.island_frame, prior_frame)
+    write_state_cell(st.arena_context, old_arena)
     write_state_cell(st.island_return, prior_return)
     write_state_cell(st.loop_depth, prior_loop)
     write_state_cell(st.expected_expr_ty, old_expected)
