@@ -1135,6 +1135,7 @@ for source in "$fixtures"/neg_*.keel; do
     case "${source##*/}" in
         neg_v1_gen.keel|neg_v1_yield.keel|neg_v1_yield_type.keel) verify check "$source" 1 E0860 ;;
         neg_v1_unbound_generic.keel|neg_v1_unbound_none.keel) verify check "$source" 1 E0202 ;;
+        neg_v1_derive_copy_from.keel) verify check "$source" 1 E0827 ;;
         neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;

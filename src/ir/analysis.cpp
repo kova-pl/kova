@@ -408,7 +408,7 @@ private:
                     diag_.error("E0241", span, "@mgr_policy violation: longer-lived `" + from +
                                 "` cannot hold reference to shorter-lived `" + to +
                                 "` in `" + fn + "` via " + chain,
-                                "use `copy_from` into the destination MemManager");
+                                "copy the value explicitly into the destination MemManager");
                 }
             }
         }
@@ -680,7 +680,7 @@ private:
                     const auto& fn = calls_.back()->name;
                     if (reported_.insert(fn + "|return|" + ref.chain).second)
                         diag_.error("E0240", {}, "cannot return managed reference allocated in local arena from `" +
-                                    fn + "` via " + ref.chain, "use `copy_from` into the caller's MemManager");
+                                    fn + "` via " + ref.chain, "copy the value explicitly into the caller's MemManager");
                 }
                 returned_.merge(result);
             } else if constexpr (std::is_same_v<T, IrBlock>) {

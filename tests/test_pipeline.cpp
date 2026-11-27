@@ -516,7 +516,7 @@ fn allowed_copy(global: ArenaMgr) {
         ++violations;
         check(d.message.find("new(req) -> tmp -> item -> ") != std::string::npos &&
               d.message.find("identity() -> alias -> global_cache.slot") != std::string::npos &&
-              d.hint.find("copy_from") != std::string::npos,
+              d.hint.find("copy the value explicitly") != std::string::npos,
               "policy diagnostic includes the allocation, alias chain, destination and copy guidance");
     }
     check(violations == 1, "Global holding Request through a call is rejected and a fresh copy is accepted");
@@ -895,7 +895,7 @@ struct Audited { count: i64 = 1, description: String }
 @Audited(description: "recipe fixture")
 @Audited(1 + 1, "second")
 fn audited() {}
-@derive(Eq, Debug, copy_from)
+@derive(Eq, Debug)
 @invariant(self.minimum < 0)
 struct Config {
     @validate(min: 2, max: 10)
@@ -922,9 +922,9 @@ fn main() -> i64 {
         Ok => { return 1 },
         Err(message) => { print_str(message) },
     };
-    let clone = invalid.copy_from()
-    if !clone.eq(invalid) { return 2 }
-    println(clone.debug())
+    let other = Config { minimum: 1, label: "" }
+    if !invalid.eq(other) { return 2 }
+    println(invalid.debug())
     println(Fault.Invalid(42).error_message())
     println(Fault.Other.error_message())
     assert_eq(Cli.cli_spec_count(), 2)
@@ -949,7 +949,7 @@ fn main() -> i64 {
              {R"(@cli struct C { @arg(long: "same") first: i64, @arg(long: "same") second: i64 })", "E0823"},
              {R"(@cli struct C { @arg(short: "bad") first: i64 })", "E0824"},
              {R"(@config(env_prefix: "BAD-") struct C { first: i64 })", "E0824"},
-             {"@derive(copy_from) struct S {} impl S { fn copy_from(self) -> S { return self } }", "E0825"},
+             {"@derive(copy_from) struct S {}", "E0827"},
              {"@derive(Debug) struct S { next: ref S }", "E0826"},
              {"@derive(Unsupported) struct S {}", "E0827"},
          }) {
@@ -1268,7 +1268,7 @@ void test_m1_m2_closure_e2e() {
               "BmetaReader preserves fingerprint and pure contract");
     }
 
-    // 2. Comptime meta.builder, @derive(copy_from), and static SQL validator (#7)
+    // 2. Comptime meta.builder and static SQL validator (#7)
     {
         const std::string code =
             "struct User {\n"
@@ -1289,8 +1289,6 @@ void test_m1_m2_closure_e2e() {
         check(!mb.set_field("id", err), "meta.builder rejects duplicate field");
         check(!mb.finish(err), "meta.builder rejects missing field");
         check(mb.set_field("name", err) && mb.finish(err), "meta.builder finishes when all fields set");
-        std::string derived = ct.expand_derive_copy_from(file, "User");
-        check(derived.find("pub fn copy_from(self) User") != std::string::npos, "derive copy_from expands impl");
         std::string sql = ct.build_static_sql_select(file, "User", "users", err);
         check(sql == "SELECT id, name FROM users", "static SQL select generated");
         check(ct.build_static_sql_select(file, "User", "users; DROP TABLE x", err).empty(),

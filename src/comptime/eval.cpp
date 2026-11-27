@@ -72,18 +72,6 @@ ComptimeEngine::MetaBuilder ComptimeEngine::make_builder(const FileAst& file,
     return b;
 }
 
-std::string ComptimeEngine::expand_derive_copy_from(const FileAst& file,
-                                                    const std::string& struct_name) const {
-    auto fields = meta_fields(file, struct_name);
-    if (fields.empty()) return {};
-    std::string out = "impl " + struct_name + " {\n    pub fn copy_from(self) " + struct_name + " {\n        return " + struct_name + " {\n";
-    for (const auto& f : fields) {
-        out += "            " + f + ": self." + f + ",\n";
-    }
-    out += "        }\n    }\n}\n";
-    return out;
-}
-
 bool ComptimeEngine::validate_sql_identifier(std::string_view ident) noexcept {
     if (ident.empty()) return false;
     unsigned char first = static_cast<unsigned char>(ident[0]);

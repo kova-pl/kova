@@ -391,7 +391,9 @@ private:
             if (a.arguments.empty()) diag_.error("E0827", a.span, "@derive requires a recipe name");
             for (const auto& arg : a.arguments) {
                 const auto recipe = annotation_word(&ast_.exprs.get(arg.value.index));
-                if (recipe != "Debug" && recipe != "Eq" && recipe != "copy_from") {
+                if (recipe == "copy_from") {
+                    diag_.error("E0827", a.span, "`@derive(copy_from)` was removed in the v1.0 kernel");
+                } else if (recipe != "Debug" && recipe != "Eq") {
                     diag_.error("E0827", a.span, "unknown derive recipe `" + std::string(recipe) + "`");
                 }
             }

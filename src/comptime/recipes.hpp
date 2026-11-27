@@ -452,9 +452,6 @@ private:
                         method(generated, span, "debug", named("String", span),
                             block({}, expression(span, std::move(render)), span));
                     }
-                } else if (recipe == "copy_from") {
-                    const auto copy = ident("self", span);
-                    method(generated, span, "copy_from", generated.target_type, block({}, copy, span));
                 }
             }
         }

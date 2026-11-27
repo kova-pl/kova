@@ -52,9 +52,6 @@ public:
 
     [[nodiscard]] MetaBuilder make_builder(const FileAst& file, const std::string& struct_name) const;
 
-    // Expands `@derive(copy_from)` into canonical Keel source for `impl T { pub fn copy_from(self) T }`.
-    [[nodiscard]] std::string expand_derive_copy_from(const FileAst& file, const std::string& struct_name) const;
-
     // Static SQL fragment helper: validates identifier safety and generates `SELECT ... FROM table`.
     [[nodiscard]] static bool validate_sql_identifier(std::string_view ident) noexcept;
     [[nodiscard]] std::string build_static_sql_select(const FileAst& file, const std::string& struct_name,
