@@ -19,6 +19,12 @@ int64_t keel_backend_compile_kir(const char* kir_text, const char* out_exe_path,
 int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries);
+// Same inputs as keel_backend_link_kir_ex, but emits a native shared library
+// without a C `main` trampoline.
+int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
+                                       const char* keep_obj_path, int64_t opt_level,
+                                       int64_t link_self_backend, const char* link_libraries,
+                                       int64_t verify_llvm, int64_t retain_debug_obj);
 // Emit the requested analysis products from KIR. Empty graph/header strings
 // disable those outputs. Text products other than the header go to stdout.
 int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,

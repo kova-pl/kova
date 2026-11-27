@@ -221,11 +221,13 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
-                bool verify_llvm, bool internalize, int shard_index = -1, int shard_count = 1,
+                bool verify_llvm, bool internalize, bool shared_library, int shard_index = -1,
+                int shard_count = 1,
                 const KirSourceLocationTable* locations = nullptr,
                 std::string split_dwarf_file = {})
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
-          internalize_(internalize), verify_llvm_(verify_llvm), shard_index_(shard_index),
+          internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
+          shard_index_(shard_index),
           shard_count_(shard_count), locations_(locations) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
@@ -257,7 +259,7 @@ public:
             if (!fn.is_extern && !fn.generator) emit_function(fn);
         }
 
-        if (has_main) {
+        if (has_main && !shared_library_) {
             emit_c_main_wrapper(main_ret);
         }
         promote_read_only_arrays();
@@ -281,6 +283,7 @@ private:
     llvm::IRBuilder<> builder_;
     bool release_opt_;
     bool internalize_;
+    bool shared_library_;
     bool verify_llvm_;
     int shard_index_;
     int shard_count_;
@@ -847,10 +850,11 @@ private:
             // optimization. Sharded Debug builds still need cross-CGU symbols.
             // The runtime dispatch and Stage-1 analyzer entries are resolved
             // from C, so they must stay externally visible.
-            const bool host_entry = fn.name == "main" || fn.name == "keel_vthread_entry" ||
+            const bool host_entry = !shared_library_ && (fn.name == "main" || fn.name == "keel_vthread_entry" ||
                 fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_analyzer_available" ||
-                fn.name == "stage1_format_source" || fn.name == "stage1_format_available";
-            const bool internal = internalize_ && shard_count_ <= 1 && !fn.is_extern && !host_entry &&
+                fn.name == "stage1_format_source" || fn.name == "stage1_format_available");
+            const bool internal = internalize_ && !shared_library_ && shard_count_ <= 1 &&
+                !fn.is_extern && !host_entry &&
                 fn.export_symbol.empty();
             auto* lfn = llvm::Function::Create(ft,
                                                internal ? llvm::GlobalValue::InternalLinkage
@@ -859,11 +863,10 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
-            if (shard_count_ > 1 && fn.export_symbol.empty() &&
+            if ((shared_library_ || shard_count_ > 1) && fn.export_symbol.empty() &&
                 (!fn.is_extern || fn.from_metadata)) {
-                // Keel-internal definitions move behind hidden visibility so
-                // separate CGUs never publish duplicate global symbols. C
-                // `main` and `@export` wrappers stay default-visible.
+                // Shared libraries publish only their @export C wrappers.
+                // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
             }
             if (fn.borrow_mut_self) mut_receiver_functions_.insert(lfn);
@@ -3863,10 +3866,11 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                CoroMode coro_mode = CoroMode::Auto,
                                                int opt_level = -1,
                                                bool release_opt = false,
-                                               std::string split_dwarf_file = {}) {
+                                               std::string split_dwarf_file = {},
+                                               bool shared_library = false) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
-    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize,
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize, shared_library,
                               shard_index, shard_count, locations,
                               std::move(split_dwarf_file)).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
@@ -3988,7 +3992,7 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/false, -1, 1, locations, opts.coro_mode,
-                                      opts.opt_level, opts.release_opt);
+                                      opts.opt_level, opts.release_opt, {}, opts.shared_library);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -4027,7 +4031,8 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/true, shard_index, shard_count, locations,
-                                      opts.coro_mode, opts.opt_level, opts.release_opt, split);
+                                      opts.coro_mode, opts.opt_level, opts.release_opt, split,
+                                      opts.shared_library);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -4271,6 +4276,190 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Gnu, &lld::elf::link}});
     if (res.retCode != 0) {
         error_out = "embedded lld failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool LlvmBackend::link_shared_library(const std::string& obj_path,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs) {
+    return link_shared_library(std::vector<std::string>{obj_path}, lib_path, error_out, extra_libs);
+}
+
+bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs) {
+    if (obj_paths.empty()) {
+        error_out = "link_shared_library requires at least one object file";
+        return false;
+    }
+    const std::string basename = std::filesystem::path(lib_path).filename().string();
+#if defined(__APPLE__)
+    const std::string sdk_path = find_first_existing({
+#ifdef KEEL_MACOS_SDK_PATH
+        std::string(KEEL_MACOS_SDK_PATH),
+#endif
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    });
+
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("ld64.lld");
+    arg_storage.push_back("-dylib");
+    arg_storage.push_back("-arch");
+#if defined(__aarch64__) || defined(__arm64__)
+    arg_storage.push_back("arm64");
+#else
+    arg_storage.push_back("x86_64");
+#endif
+    arg_storage.push_back("-platform_version");
+    arg_storage.push_back("macos");
+    arg_storage.push_back(KEEL_MACOS_PROGRAM_MIN_VERSION);
+    arg_storage.push_back(KEEL_MACOS_PROGRAM_MIN_VERSION);
+    if (!sdk_path.empty()) {
+        arg_storage.push_back("-syslibroot");
+        arg_storage.push_back(sdk_path);
+    }
+    arg_storage.push_back("-install_name");
+    arg_storage.push_back("@rpath/" + basename);
+    arg_storage.push_back("-dead_strip");
+    arg_storage.push_back("-o");
+    arg_storage.push_back(lib_path);
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& lib : extra_libs) {
+        if (lib.rfind("-Wl,-rpath,", 0) == 0) {
+            arg_storage.push_back("-rpath");
+            arg_storage.push_back(lib.substr(11));
+        } else {
+            arg_storage.push_back(lib);
+        }
+    }
+    arg_storage.push_back(runtime_library());
+    arg_storage.push_back("-lSystem");
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Darwin, &lld::macho::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld (Mach-O dylib) failed (exit " + std::to_string(res.retCode) +
+            "): " + err_buf;
+        return false;
+    }
+    return true;
+#elif defined(_WIN32)
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("lld-link");
+    arg_storage.push_back("/nologo");
+    arg_storage.push_back("/machine:x64");
+    arg_storage.push_back("/DLL");
+    arg_storage.push_back("/OPT:REF");
+    arg_storage.push_back("/out:" + lib_path);
+    if (const char* lib_env = std::getenv("LIB")) {
+        std::string libs(lib_env);
+        size_t start = 0;
+        while (start < libs.size()) {
+            size_t sep = libs.find(';', start);
+            std::string dir = (sep == std::string::npos) ? libs.substr(start) : libs.substr(start, sep - start);
+            if (!dir.empty()) arg_storage.push_back("/libpath:" + dir);
+            if (sep == std::string::npos) break;
+            start = sep + 1;
+        }
+    }
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    arg_storage.push_back(runtime_library());
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    arg_storage.push_back("msvcrtd.lib");
+    arg_storage.push_back("vcruntimed.lib");
+    arg_storage.push_back("ucrtd.lib");
+#else
+    arg_storage.push_back("msvcrt.lib");
+    arg_storage.push_back("vcruntime.lib");
+    arg_storage.push_back("ucrt.lib");
+#endif
+    arg_storage.push_back("legacy_stdio_definitions.lib");
+    arg_storage.push_back("kernel32.lib");
+    arg_storage.push_back("ws2_32.lib");
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::WinLink, &lld::coff::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld (COFF dll) failed (exit " + std::to_string(res.retCode) +
+            "): " + err_buf;
+        return false;
+    }
+    return true;
+#else
+    const std::string crti = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/crti.o",
+        "/usr/lib/aarch64-linux-gnu/crti.o",
+        "/usr/lib64/crti.o",
+        "/usr/lib/crti.o",
+    });
+    const std::string crtn = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "/usr/lib/aarch64-linux-gnu/crtn.o",
+        "/usr/lib64/crtn.o",
+        "/usr/lib/crtn.o",
+    });
+    const std::string lib_dir = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+    });
+
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("ld.lld");
+    arg_storage.push_back("-shared");
+    arg_storage.push_back("--eh-frame-hdr");
+    arg_storage.push_back("--gc-sections");
+    arg_storage.push_back("-soname");
+    arg_storage.push_back(basename);
+    arg_storage.push_back("-o");
+    arg_storage.push_back(lib_path);
+    if (!crti.empty()) arg_storage.push_back(crti);
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    arg_storage.push_back(runtime_library());
+    if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
+    arg_storage.push_back("-lpthread");
+#if defined(KEEL_LINK_LIBDL)
+    arg_storage.push_back("-ldl");
+#endif
+    arg_storage.push_back("-lm");
+    arg_storage.push_back("-lc");
+    if (!crtn.empty()) arg_storage.push_back(crtn);
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Gnu, &lld::elf::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld (ELF shared) failed (exit " + std::to_string(res.retCode) +
+            "): " + err_buf;
         return false;
     }
     return true;
@@ -7081,7 +7270,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 }
 
 std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations,
-                             CoroMode coro_mode) {
+                             CoroMode coro_mode, bool shared_library) {
     std::string target = llvm::sys::getDefaultTargetTriple();
 #if defined(__APPLE__)
     target += ";macosx-min=" KEEL_MACOS_PROGRAM_MIN_VERSION;
@@ -7092,6 +7281,7 @@ std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_loca
     material += "triple=" + target + "\n";
     material += "opt=" + std::to_string(opt_level) + "\n";
     material += std::string("coro=") + std::string(coro_mode_name(coro_mode)) + "\n";
+    material += std::string("shared=") + (shared_library ? "1" : "0") + "\n";
     material += "debug=1\n";
     material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
     material += shard.key_source;
@@ -7285,7 +7475,8 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     for (size_t index = 0; index < shards.size(); ++index) {
         shards[index].key = keel::build::blake3_hex(
             cgu_key_material(shards[index], opts.opt_level >= 0 ? opts.opt_level : 0,
-                             !source.locations.functions.empty(), effective_coro_mode(opts.coro_mode)));
+                             !source.locations.functions.empty(), effective_coro_mode(opts.coro_mode),
+                             opts.shared_library));
         keys[index] = shards[index].key;
         if (const auto hit = cache.lookup(keys[index], split_dwarf)) {
             result.objects[index] = *hit;
@@ -7464,10 +7655,11 @@ extern "C" const char* keel_backend_last_timings_json(void) {
     return json.c_str();
 }
 
-extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
-                                           const char* keep_obj_path, int64_t opt_level,
-                                           int64_t link_self_backend, const char* link_libraries,
-                                           int64_t verify_llvm, int64_t retain_debug_obj) {
+static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
+                             const char* keep_obj_path, int64_t opt_level,
+                             int64_t link_self_backend, const char* link_libraries,
+                             int64_t verify_llvm, int64_t retain_debug_obj,
+                             bool shared_library) {
     if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
     g_last_kir_link_timings = {};
     sema::TypePool tp;
@@ -7498,6 +7690,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
     CodegenOptions opts;
     opts.opt_level = static_cast<int>(opt_level);
     opts.verify_llvm = verify_llvm != 0;
+    opts.shared_library = shared_library;
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
     if (const char* value = std::getenv("KEEL_CGU_COUNT")) {
@@ -7557,7 +7750,9 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         objects.reserve(cgu.objects.size());
         for (const auto& path : cgu.objects) objects.push_back(path.string());
         const int64_t link_start = monotonic_now_ns();
-        const bool ok = LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+        const bool ok = shared_library
+            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
+            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
         g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
         for (const auto& path : cgu.scratch) {
             // Mach-O debug maps (and ELF split-DWARF sidecars) reference these
@@ -7567,7 +7762,8 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
             std::filesystem::remove(path, ec);
         }
         if (!ok) {
-            fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
+            fprintf(stderr, "kir %s error: %s\n", shared_library ? "link_shared_library" : "link_executable",
+                    err.c_str());
             return 4;
         }
         return 0;
@@ -7606,14 +7802,33 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
     g_last_kir_link_timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
 
     const int64_t link_start = monotonic_now_ns();
-    const bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    const bool ok = shared_library
+        ? LlvmBackend::link_shared_library(obj_path, out_exe_path, err, extra_libs)
+        : LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
     g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
     remove_scratch();
     if (!ok) {
-        fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
+        fprintf(stderr, "kir %s error: %s\n", shared_library ? "link_shared_library" : "link_executable",
+                err.c_str());
         return 4;
     }
     return 0;
+}
+
+extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
+                                           const char* keep_obj_path, int64_t opt_level,
+                                           int64_t link_self_backend, const char* link_libraries,
+                                           int64_t verify_llvm, int64_t retain_debug_obj) {
+    return link_kir_impl(kir_text, out_exe_path, keep_obj_path, opt_level, link_self_backend,
+                         link_libraries, verify_llvm, retain_debug_obj, false);
+}
+
+extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
+                                                  const char* keep_obj_path, int64_t opt_level,
+                                                  int64_t link_self_backend, const char* link_libraries,
+                                                  int64_t verify_llvm, int64_t retain_debug_obj) {
+    return link_kir_impl(kir_text, out_lib_path, keep_obj_path, opt_level, link_self_backend,
+                         link_libraries, verify_llvm, retain_debug_obj, true);
 }
 
 extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,

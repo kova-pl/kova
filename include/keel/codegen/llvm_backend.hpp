@@ -45,6 +45,9 @@ struct CodegenOptions {
     // Tier 4 coroutine lowering. Debug builds stay stackful under `Auto` so
     // incremental -O0 builds pay nothing for stackless analysis.
     CoroMode coro_mode = CoroMode::Auto;
+    // Shared-library objects never emit the C `main` trampoline and hide every
+    // non-exported definition from the dynamic symbol table.
+    bool shared_library = false;
 };
 
 struct CodegenTimings {
@@ -117,6 +120,14 @@ public:
                                               const std::string& exe_path,
                                               std::string& error_out,
                                               const std::vector<std::string>& extra_libs = {});
+    [[nodiscard]] static bool link_shared_library(const std::string& obj_path,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs = {});
+    [[nodiscard]] static bool link_shared_library(const std::vector<std::string>& obj_paths,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs = {});
 
     [[nodiscard]] const CodegenTimings& last_timings() const noexcept { return timings_; }
 

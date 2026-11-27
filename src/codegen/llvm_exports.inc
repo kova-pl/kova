@@ -221,6 +221,10 @@
         }
         auto* signature = llvm::FunctionType::get(ret, abi_params, false);
         auto* wrapper = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, fn.export_symbol, llvm_mod_.get());
+        wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
+#if defined(_WIN32)
+        wrapper->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+#endif
         function_annotations(*wrapper, fn);
         const auto& module_layout = llvm_mod_->getDataLayout();
         if (result.indirect) {
