@@ -193,3 +193,50 @@ fn frontend_verify_activation(st: CompilerState, activation: FrontendActivation)
     hir_verify_modal(activation.hir, activation.function, cfg, reachable, diagnostics)
     report_hir_diagnostics(st, diagnostics)
 }
+
+fn frontend_island_operand(hir: HirModule, func: HirFn, ty: HirTypeId, world: HirIslandId,
+                           pos: i64, name: String, consuming: bool) -> HirExprId {
+    let binding = hir_add_binding(func, HirBinding {
+        name: name, type_id: ty, span_pos: pos, island_id: world,
+        is_param: true, is_borrowed: !consuming,
+    })
+    let input = hir_var(hir, func, binding, pos)
+    if !consuming { return input }
+    let mut moved = hir_expr(HIR_EXPR_MOVE, ty, pos)
+    moved.operand = input
+    return hir_add_expr(hir, moved)
+}
+
+fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, target: i64,
+                                   source: i64, result: i64, same_owner: bool, consuming: bool) {
+    let hir = hir_module("island transfer")
+    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let result_id = frontend_hir_type(st, types, result)
+    let id = hir_add_fn(hir, "island transfer", result_id)
+    let func = hir.functions.index_get(id.slot)
+    let destination = hir_add_island(hir, HirIsland {
+        parent: HirIslandId { slot: -1 }, mode: HIR_WORLD_LOCAL_MUT, span_pos: pos,
+    })
+    let origin = if same_owner { destination } else {
+        hir_add_island(hir, HirIsland {
+            parent: HirIslandId { slot: -1 }, span_pos: pos,
+            mode: if frontend_hir_kind(st, source) == HIR_TY_FROZEN_ISLAND { HIR_WORLD_FROZEN_RO } else { HIR_WORLD_LOCAL_MUT },
+        })
+    }
+    let from = frontend_island_operand(hir, func, frontend_hir_type(st, types, source), origin, pos, "source", consuming)
+    let mut operation = hir_expr(kind, result_id, pos)
+    if kind == HIR_EXPR_FREEZE {
+        operation.operand = from
+    } else {
+        operation.operand = frontend_island_operand(hir, func, frontend_hir_type(st, types, target), destination, pos, "destination", false)
+        operation.right = from
+    }
+    let mut ret = hir_stmt(HIR_STMT_RETURN, pos)
+    ret.value = hir_add_expr(hir, operation)
+    let _ret = hir_add_stmt(hir, func.body, ret)
+    let issues = Vec[HirDiagnostic].new()
+    let cfg = hir_build_cfg(hir, func, issues)
+    let reachable = hir_verify_cfg(hir, func, cfg, issues)
+    hir_verify_modal(hir, func, cfg, reachable, issues)
+    report_hir_diagnostics(st, issues)
+}

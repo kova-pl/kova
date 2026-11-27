@@ -1375,6 +1375,10 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         return "(void)"
     }
     let template: i64 = lookup_function_template(st, name)
+    if str_eq(name, "freeze") && template == 0 && type_args == 0 && lookup_fn(st, name) < 0 &&
+        lookup_aggregate_template(st, "MutIsland") != 0 {
+        return parse_island_freeze(st, pos)
+    }
     if template != 0 {
         return parse_specialized_call(st, pos, name, template, type_args, -1, operands, false)
     }
@@ -2344,6 +2348,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         if (mut_island || frozen_island) && explicit == 0 {
             if str_eq(name, "with_mut") || str_eq(name, "with_ref") {
                 return parse_island_activation(st, pos, receiver_ty, receiver, mut_island, str_eq(name, "with_mut"))
+            }
+            if str_eq(name, "import") || (str_eq(name, "adopt") && modal_package(st, pos)) {
+                return parse_island_transfer(st, pos, receiver_ty, receiver, str_eq(name, "adopt"))
             }
             if str_eq(name, "collect") {
                 let owner = operand_binding(st, receiver, false)
@@ -8226,4 +8233,69 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let root_id = activation.function.bindings.index_get(activation.scope.binding.slot).type_id
     return hir_kir_activation(activation.hir, activation.scope, activation.diagnostics, root, root_id,
         handle, ticket, receiver, lookup_member(st, receiver_ty, "handle"), mutable_island && !already_pinned, manager, body)
+}
+
+fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
+    enable_modal_package(st, pos)
+    let start_errors = error_count(st)
+    let source_pos = cur_pos(st)
+    let value = parse_expected(st, -1)
+    let source = get_last_ty(st)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after freeze operand")
+    if !declaration_in_package(st, source, "std.mem", "MutIsland") {
+        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland")
+    }
+    if error_count(st) != start_errors {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let result = instantiate_aggregate(st, pos, "FrozenIsland", aggregate_arguments(st, source))
+    if result < 0 {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    frontend_verify_island_transfer(st, pos, HIR_EXPR_FREEZE, -1, source, result, false, explicit_move(st, source_pos))
+    let handle = hir_kir_island_handle(value, lookup_member(st, source, "handle"))
+    let call = hir_kir_island_transfer(HIR_EXPR_FREEZE, "", handle)
+    set_last_ty(st, result)
+    return "(struct " ++ aggregate_name(st, result) ++ " handle=" ++ call ++ ")"
+}
+
+fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver: String, adopt: bool) -> String {
+    enable_modal_package(st, pos)
+    let start_errors = error_count(st)
+    let owner = operand_binding(st, receiver, false)
+    let frame = active_mutable_frame(st)
+    if owner < 0 || frame == 0 || ivec_get(st.var_positions, owner) != ivec_get(frame, 1) {
+        report_error_at(st, pos, "E0908", "island transfer requires the active mutable destination")
+    }
+    if !adopt {
+        let _borrow = expect_kind(st, TOK_AMP, "`&` before the frozen island to import")
+    }
+    let source_pos = cur_pos(st)
+    let source_value = parse_expected(st, -1)
+    let source = get_last_ty(st)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after the transferred island")
+    let expected = if adopt { "MutIsland" } else { "FrozenIsland" }
+    if !declaration_in_package(st, source, "std.mem", expected) {
+        report_error_at(st, source_pos, "E0908", "island transfer requires a " ++ expected)
+    }
+    if !adopt && operand_binding(st, source_value, false) < 0 {
+        report_error_at(st, source_pos, "E0908", "import requires a borrowed frozen island binding")
+    }
+    if error_count(st) != start_errors {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let qualifier = if adopt { HIR_REF_MUT } else { HIR_REF_FROZEN }
+    let type_arg = ivec_get(aggregate_arguments(st, source), 0)
+    let result = managed_ref_type(st, pos, type_arg, qualifier)
+    let kind = if adopt { HIR_EXPR_ADOPT } else { HIR_EXPR_IMPORT_FROZEN }
+    frontend_verify_island_transfer(st, pos, kind, destination, source, result,
+        owner == operand_binding(st, source_value, false), adopt && explicit_move(st, source_pos))
+    let call = hir_kir_island_transfer(kind,
+        hir_kir_island_handle(receiver, lookup_member(st, destination, "handle")),
+        hir_kir_island_handle(source_value, lookup_member(st, source, "handle")))
+    set_last_ty(st, result)
+    return hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), call, ty_to_kir(st, result))
 }
