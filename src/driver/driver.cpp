@@ -344,7 +344,7 @@ void print_usage(std::ostream& out) {
         << "  keelc build [dir_or_file] [-o <output>] [optimization] [--release-symbols=none|line-tables]\n"
         << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered] [--wasm-trace]\n"
         << "              [--wasm-split-plan=<path> [--apply-plan] [--dry-run]]\n"
-        << "              [--verify-perf-lock] [--obs-anchors=explicit|service-boundaries]\n"
+        << "              [--verify-perf-lock] [--obs-anchors=explicit]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -384,6 +384,16 @@ int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  const WasmSplitBuild* split = nullptr);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
+
+bool validate_obs_anchors(std::string_view mode) {
+    if (mode == "explicit") return true;
+    if (mode == "service-boundaries") {
+        std::cerr << "--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted\n";
+    } else {
+        std::cerr << "invalid --obs-anchors (expected explicit)\n";
+    }
+    return false;
+}
 std::string wasm_stage1_compiler();
 int run_bench(const Options& opts, const std::string& compiler);
 int run_profile(const Options& opts, const std::string& compiler);
@@ -966,10 +976,7 @@ int run_cli(int argc, char** argv) {
             opts.verify_perf_lock = true;
         } else if (arg.starts_with("--obs-anchors=") && opts.command == Options::Command::Build) {
             opts.obs_anchors = arg.substr(14);
-            if (opts.obs_anchors != "explicit" && opts.obs_anchors != "service-boundaries") {
-                std::cerr << "invalid --obs-anchors (expected explicit|service-boundaries)\n";
-                return 2;
-            }
+            if (!validate_obs_anchors(opts.obs_anchors)) return 2;
         } else if (arg.starts_with("--wasm-split-plan=") && arg.size() > 18) {
             opts.wasm_split_plan = arg.substr(18);
         } else if (arg == "--apply-plan") {
@@ -2272,7 +2279,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
     const auto root = wasm_project_root(opts.input_path, project);
     build::ObsManifest manifest;
-    manifest.anchor_mode = opts.obs_anchors.empty() ? "explicit" : opts.obs_anchors;
+    manifest.anchor_mode = "explicit";
     manifest.target = opts.target_triple.empty()
         ? std::string(native_target_arch) + "-" + std::string(native_target_os) : opts.target_triple;
     manifest.build_id = codegen::executable_build_id(output);
@@ -2294,7 +2301,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     std::set<uint32_t> ids;
     for (const auto& anchor : sema.at("obs_anchors").items()) {
         const auto tier = anchor.at("tier").number<unsigned>().value_or(1);
-        if (tier == 2 && manifest.anchor_mode != "service-boundaries") continue;
+        if (tier == 2) continue;
         const auto id = anchor.at("site_id").number<uint32_t>();
         if (!id || !ids.insert(*id).second) continue;
         manifest.sites.push_back({.site_id = *id, .tier = tier, .symbol = anchor.at("qualified_name").text(),
@@ -2445,6 +2452,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
     const bool observe = opts.verify_perf_lock || !opts.obs_anchors.empty();
+    if (!opts.obs_anchors.empty() && !validate_obs_anchors(opts.obs_anchors)) return 2;
     if (observe && (is_wasm || opts.shared_library || opts.command != Options::Command::Build)) {
         std::cerr << "--obs-anchors and --verify-perf-lock require a native executable build\n";
         return 2;
@@ -5180,6 +5188,7 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
 extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
     const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    if (*anchors && !validate_obs_anchors(anchors)) return 2;
     const auto& project = host_project(handle);
     try {
         Options options;

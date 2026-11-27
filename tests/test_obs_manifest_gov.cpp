@@ -554,6 +554,9 @@ pub fn build_batch(items: i64) -> String {
         return driver::run_process(compiler.string(), {"build", "observed.keel", "-O3", std::move(option),
             "-o", "observed"}, root.string());
     };
+    const auto unsupported_anchors = build_observed("--obs-anchors=service-boundaries");
+    check(unsupported_anchors.status == 2 && unsupported_anchors.err.contains("Tier 2 probes"));
+    check(!fs::exists(root / "observed.obs-manifest.json"));
     const auto initial = build_observed("--obs-anchors=explicit");
     if (initial.status) std::cerr << initial.err;
     check(initial.status == 0);
