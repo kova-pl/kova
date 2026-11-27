@@ -2100,6 +2100,7 @@ void Checker::check_stmt(StmtId id) {
                 const auto old_write_only = std::exchange(write_only_, s.op == TokenKind::Eq ? s.target : ExprId{});
                 SemTypeId lhs_t = check_expr(s.target);
                 write_only_ = old_write_only;
+                check_pinned(s.target, node.span);
                 (void)is_lvalue_mutable(s.target, node.span);
                 note_mutation(s.target);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
@@ -2425,6 +2426,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
                 }
                 const auto inner = check_expr(e.operand);
+                const auto destination = local_ref_scopes_[id.index];
+                const auto source = local_ref_scopes_[e.operand.index];
+                if (!activations_.empty() && source && source != destination) {
+                    if (res_.types.contains_ref(inner))
+                        diag_.error("E0908", node.span, "allocation would store a reference from a different island");
+                    else if (res_.types.contains_island_buffer(inner))
+                        diag_.error("E0905", node.span, "allocation would store an island-bound buffer from a different scope");
+                }
                 inherit_ref_scope(id, e.operand);
                 if (res_.types.contains_any_error(inner))
                     diag_.error("E0907", node.span, "AnyError cannot be stored in an arena allocation",
@@ -2443,7 +2452,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 const auto* target = res_.types.heap_ref(expected);
-                return res_.types.make_heap_ref(inner, (target && target->cap == RefCap::Mut) || active_mut_island()
+                const auto* active = active_mut_island();
+                const bool in_active_island = active && destination == active->depth;
+                if (active && !in_active_island && target && target->cap == RefCap::Mut)
+                    diag_.error("E0908", node.span, "`ref mut` allocation requires the active mutable island");
+                return res_.types.make_heap_ref(inner, (target && target->cap == RefCap::Mut) || in_active_island
                     ? RefCap::Mut : RefCap::Any);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::Star) {
@@ -2767,6 +2780,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (sym) {
                                 check_call_effects(sym->effects, fe->field, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span);
+                                if (fe->field == "create" && res_.types.island(method_self) && e.args.size() == 2) {
+                                    const auto value = e.args[1];
+                                    const auto initial = res_.type_of(value, current_mono_fn_);
+                                    if (local_ref_scopes_[value.index] && (res_.types.contains_ref(initial) ||
+                                        res_.types.contains_island_buffer(initial))) {
+                                        diag_.error(res_.types.contains_ref(initial) ? "E0908" : "E0905", node.span,
+                                                    "island initializer borrows from a different memory scope",
+                                                    "initialize the graph inside the new island's `with_mut`");
+                                    }
+                                }
                                 if (res_.types.unsafe_cell(method_self) && fe->field == "get") {
                                     if (const auto access = reference_access(fe->base))
                                         return adapt_field_type(sym->ret_type, *access);

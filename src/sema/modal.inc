@@ -167,6 +167,12 @@ std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr&
         return check_evacuate(id, field.base, call.args.front(), expected);
     if (field.field == "create" && res_.types.contains_any_error(root))
         diag_.error("E0907", span, "AnyError cannot be stored in an arena allocation");
+    if ((field.field == "root" || field.field == "set_root" || field.field == "import_frozen") &&
+        (!mode_crossing(root) || res_.types.contains_island_buffer(root))) {
+        diag_.error("E0905", span, "island-bound roots require lexical activation",
+                    "use `with_mut` or `with_ref` to access the root");
+        return error;
+    }
     if (field.field == "with_mut" || field.field == "with_ref") {
         if (call.args.size() != 1) {
             diag_.error("E0202", span, "island activation takes one closure");
@@ -230,7 +236,8 @@ void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Spa
     } else if (destination && source != destination && res_.types.contains_ref(type)) {
         diag_.error("E0908", span, "cross-island or parallel-pool reference write",
                     "import frozen references into the destination or adopt the source island");
-    } else if (destination && source > destination && res_.types.contains_island_buffer(type)) {
-        diag_.error("E0905", span, "island-bound buffer outlives its allocation", "evacuate the value first");
+    } else if (destination && source && source != destination && res_.types.contains_island_buffer(type)) {
+        diag_.error("E0905", span, "island-bound buffer belongs to a different memory scope",
+                    "evacuate the value into the destination");
     }
 }
