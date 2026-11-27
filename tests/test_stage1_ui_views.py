@@ -76,6 +76,7 @@ def check_diagnostics():
     cases = {
         "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
         "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
+        "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
         "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
         "kind": ("E0801", 1, 2, "`@view` cannot target enum"),
