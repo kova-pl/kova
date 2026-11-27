@@ -59,6 +59,7 @@ int32_t keel_bytes_has_text(const char* text);
  * power-of-two alignment. Headers and data use the scoped arena at creation,
  * or the heap. A zero handle represents failure or absence. */
 int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap);
+int64_t keel_typed_buf_create_owned(int64_t elem_size, int64_t elem_align, int64_t initial_cap);
 /* Returns the storage base when capacity is positive, including at length 0. */
 int64_t keel_typed_buf_data(int64_t handle);
 int64_t keel_typed_buf_len(int64_t handle);

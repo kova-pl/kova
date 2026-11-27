@@ -1,0 +1,200 @@
+//! SQLite connections, SQL execution, and transaction helpers.
+
+package x.sqlite
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.internal.rt.{keel_sqlite_backend_status, keel_sqlite_open, keel_sqlite_is_open, keel_sqlite_close, keel_sqlite_busy_timeout,
+    keel_sqlite_prepare, keel_sqlite_prepare_next, keel_sqlite_next_offset,
+    keel_sqlite_errcode, keel_sqlite_get_autocommit, keel_sqlite_text_view}
+
+// One owner serializes exchanges and closes the connection. Closing it
+// invalidates every copy of the handle and all its statements.
+pub struct SqliteDb {
+    handle: i64,
+}
+
+impl SqliteDb {
+    pub fn open(path: String) -> Result[SqliteDb, SqliteError] {
+        return SqliteDb.open_with_config(SqliteConfig.create(path))
+    }
+
+    pub fn open_memory() -> Result[SqliteDb, SqliteError] { return SqliteDb.open(":memory:") }
+
+    pub fn open_with_config(config: SqliteConfig) -> Result[SqliteDb, SqliteError] {
+        let backend = unsafe { keel_sqlite_backend_status() }
+        if backend != 0 {
+            return Err(sqlite_error(SqliteErrorKind.BackendUnavailable, backend, "SQLite backend unavailable"))
+        }
+        // SQLite OPEN_URI and exactly one access mode.
+        let flags: i32 = if config.read_only { 65 } else if config.create { 70 } else { 66 }
+        let handle = unsafe { keel_sqlite_open(config.path, flags) }
+        if handle == 0 { return Err(sqlite_diagnostic(0, true)) }
+        let db = SqliteDb { handle: handle }
+        db.configure(config) catch |error| {
+            db.close() catch |_| {}
+            return Err(error)
+        }
+        return Ok(db)
+    }
+
+    fn configure(self, config: SqliteConfig) -> Result[void, SqliteError] {
+        try self.set_busy_timeout(config.busy_timeout_ms)
+        if config.wal {
+            let rows = try self.pragma("PRAGMA journal_mode=WAL")
+            defer rows.destroy()
+            if rows.get_str(0, 0) != Some("wal") {
+                return Err(sqlite_error(SqliteErrorKind.Io, 1, "SQLite did not enable WAL mode"))
+            }
+        }
+        if config.foreign_keys {
+            let _result = try self.exec("PRAGMA foreign_keys=ON")
+        }
+        return Ok(void)
+    }
+
+    fn require_open(self) -> Result[i64, SqliteError] {
+        if !self.is_open() { return Err(sqlite_closed()) }
+        return Ok(self.handle)
+    }
+
+    fn failure(self) -> SqliteError {
+        let error = sqlite_diagnostic(self.handle, false)
+        if error.kind == SqliteErrorKind.OutOfMemory {
+            self.close() catch |_| {}
+        }
+        return error
+    }
+
+    fn memory(self) -> SqliteError {
+        self.close() catch |_| {}
+        return sqlite_error(SqliteErrorKind.OutOfMemory, 7, "SQLite buffer allocation failed")
+    }
+
+    fn check(self, status: i32) -> Result[void, SqliteError] {
+        if status == -2 { return Err(sqlite_closed()) }
+        if status != 0 { return Err(self.failure()) }
+        return Ok(void)
+    }
+
+    pub fn is_open(self) -> bool { return unsafe { keel_sqlite_is_open(self.handle) } != 0 }
+
+    pub fn close(self) -> Result[void, SqliteError] {
+        let db = self.handle
+        if unsafe { keel_sqlite_close(db) } != 0 { return Err(sqlite_diagnostic(db, false)) }
+        return Ok(void)
+    }
+
+    pub fn set_busy_timeout(self, ms: i64) -> Result[void, SqliteError] {
+        let db = try self.require_open()
+        return self.check(unsafe { keel_sqlite_busy_timeout(db, ms) })
+    }
+
+    pub fn autocommit(self) -> Result[bool, SqliteError] {
+        let db = try self.require_open()
+        return Ok(unsafe { keel_sqlite_get_autocommit(db) } != 0)
+    }
+
+    pub fn prepare(self, sql: String) -> Result[SqliteStmt, SqliteError] {
+        let stmt = try self.prepare_handle(sql)
+        return Ok(SqliteStmt { db: self, handle: stmt })
+    }
+
+    fn prepare_handle(self, sql: String) -> Result[i64, SqliteError] {
+        let db = try self.require_open()
+        let stmt = unsafe { keel_sqlite_prepare(db, sql) }
+        if stmt == 0 { return Err(self.failure()) }
+        return Ok(stmt)
+    }
+
+    // Run each statement in order and return the last statement's result.
+    // Wrap scripts in an explicit transaction to group their writes.
+    pub fn exec(self, sql: String) -> Result[SqliteExecResult, SqliteError] {
+        let rows = try self.script(sql, false)
+        return Ok(rows.result)
+    }
+
+    pub fn query(self, sql: String) -> Result[SqliteRows, SqliteError] {
+        return self.script(sql, true)
+    }
+
+    pub fn exec_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
+        let rows = try self.parameterized(sql, params, false)
+        return Ok(rows.result)
+    }
+
+    pub fn query_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
+        return self.parameterized(sql, params, true)
+    }
+
+    // Execute a complete PRAGMA statement and return its result.
+    pub fn pragma(self, sql: String) -> Result[SqliteRows, SqliteError] { return self.query(sql) }
+
+    fn parameterized(self, sql: String, params: Vec[SqliteValue], want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        let handle = try self.prepare_handle(sql)
+        let cursor = SqliteCursor { db: self, stmt: handle }
+        defer { cursor.close() catch |_| {} }
+        try cursor.bind_all(params)
+        return cursor.run(want_rows)
+    }
+
+    fn script(self, sql: String, want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        let db = try self.require_open()
+        let mut rows = SqliteRows.empty()
+        let mut offset: i64 = 0
+        while true {
+            let handle = unsafe { keel_sqlite_prepare_next(db, sql, offset) }
+            if handle == 0 {
+                if unsafe { keel_sqlite_errcode(db) } == 0 { return Ok(rows) }
+                rows.destroy()
+                return Err(self.failure())
+            }
+            offset = unsafe { keel_sqlite_next_offset(handle) }
+            rows.destroy()
+            let cursor = SqliteCursor { db: self, stmt: handle }
+            defer { cursor.close() catch |_| {} }
+            rows = try cursor.run(want_rows)
+        }
+        return Ok(rows)
+    }
+
+    pub fn begin(self) -> Result[void, SqliteError] { return self.command("BEGIN") }
+    pub fn begin_immediate(self) -> Result[void, SqliteError] { return self.command("BEGIN IMMEDIATE") }
+    pub fn commit(self) -> Result[void, SqliteError] { return self.command("COMMIT") }
+    pub fn rollback(self) -> Result[void, SqliteError] { return self.command("ROLLBACK") }
+
+    fn command(self, sql: String) -> Result[void, SqliteError] {
+        let _result = try self.exec(sql)
+        return Ok(void)
+    }
+
+    pub fn savepoint(self, name: String) -> Result[void, SqliteError] {
+        return self.named_command("SAVEPOINT \"", name)
+    }
+
+    pub fn rollback_to(self, name: String) -> Result[void, SqliteError] {
+        return self.named_command("ROLLBACK TO \"", name)
+    }
+
+    pub fn release_savepoint(self, name: String) -> Result[void, SqliteError] {
+        return self.named_command("RELEASE SAVEPOINT \"", name)
+    }
+
+    fn named_command(self, prefix: String, name: String) -> Result[void, SqliteError] {
+        let _db = try self.require_open()
+        let sql = Bytes.owned_from_str(prefix) catch |_| { return Err(self.memory()) }
+        defer sql.destroy()
+        let bytes = ByteString.from_str(name)
+        let mut i = 0
+        while i < bytes.len() {
+            let byte = bytes.at(i) orelse 0
+            if byte == 34 { sql.push_byte(34) catch |_| { return Err(self.memory()) } }
+            sql.push_byte(byte) catch |_| { return Err(self.memory()) }
+            i += 1
+        }
+        sql.push_byte(34) catch |_| { return Err(self.memory()) }
+        sql.push_byte(0) catch |_| { return Err(self.memory()) }
+        return self.command(unsafe { keel_sqlite_text_view(sql.runtime_handle()) })
+    }
+}

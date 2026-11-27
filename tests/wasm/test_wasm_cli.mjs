@@ -64,6 +64,21 @@ async function standalone(compiler, work) {
   assert.throws(() => exports.trap_with_mutable_cleanup(pointer), WebAssembly.RuntimeError)
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
   exports.keel_wasm_free_bytes(pointer)
+
+  const sqlite = join(work, "sqlite-unavailable.keel")
+  const sqliteOutput = join(work, "sqlite-unavailable.wasm")
+  await writeFile(sqlite, `import x.sqlite
+fn main() -> i64 {
+    return match SqliteDb.open_memory() {
+        Err(error) => if error.kind == SqliteErrorKind.BackendUnavailable && error.code == -1 { 42 } else { 0 },
+        Ok(db) => { db.close() catch |_| {}; 0 },
+    }
+}
+`)
+  build(compiler, sqlite, sqliteOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
+  const sqliteModule = await WebAssembly.compile(await readFile(sqliteOutput))
+  assert.deepEqual(WebAssembly.Module.imports(sqliteModule), [])
+  assert.equal((await WebAssembly.instantiate(sqliteModule)).exports.keel_fn_main(), 42n)
 }
 
 async function standaloneBridge(compiler, work) {

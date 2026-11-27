@@ -189,6 +189,9 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
+            if(pack STREQUAL "micro")
+                list(APPEND sources src/runtime/rt_sqlite_dyn.c)
+            endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
@@ -230,6 +233,7 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
+    src/runtime/rt_sqlite_dyn.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -667,6 +671,13 @@ keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
+keel_add_runtime_test(sqlite)
+set_tests_properties(keelc_rt_sqlite_tests PROPERTIES SKIP_RETURN_CODE 77)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME keelc_x_sqlite_demo COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/x_sqlite_demo.keel")
+    set_tests_properties(keelc_x_sqlite_demo PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)

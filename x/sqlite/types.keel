@@ -1,0 +1,204 @@
+//! Configuration, diagnostics, and owned query results.
+
+package x.sqlite
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.internal.rt.{keel_sqlite_errcode, keel_sqlite_extended_errcode, keel_sqlite_error_message,
+    keel_sqlite_text_view}
+
+pub struct SqliteConfig {
+    pub path: String,
+    pub read_only: bool,
+    pub create: bool,
+    pub wal: bool,
+    pub busy_timeout_ms: i64,
+    pub foreign_keys: bool,
+}
+
+impl SqliteConfig {
+    pub fn create(path: String) -> SqliteConfig {
+        return SqliteConfig {
+            path: path, read_only: false, create: true, wal: false,
+            busy_timeout_ms: 0, foreign_keys: false,
+        }
+    }
+}
+
+pub enum SqliteErrorKind {
+    BackendUnavailable,
+    OpenFailed,
+    Constraint,
+    Busy,
+    Locked,
+    Syntax,
+    Mismatch,
+    Misuse,
+    Corrupt,
+    OutOfMemory,
+    Closed,
+    Io,
+}
+
+// The message String lives in the active memory scope at the time of the error.
+pub struct SqliteError {
+    pub kind: SqliteErrorKind,
+    pub code: i32,
+    pub extended_code: i32,
+    pub message: String,
+}
+
+fn sqlite_error(kind: SqliteErrorKind, code: i32, message: String) -> SqliteError {
+    return SqliteError { kind: kind, code: code, extended_code: code, message: message }
+}
+
+fn sqlite_diagnostic(db: i64, opening: bool) -> SqliteError {
+    let code = unsafe { keel_sqlite_errcode(db) }
+    if code == -2 { return sqlite_closed() }
+    let extended = unsafe { keel_sqlite_extended_errcode(db) }
+    let kind = match code {
+        -1 => SqliteErrorKind.BackendUnavailable,
+        5 => SqliteErrorKind.Busy,
+        6 => SqliteErrorKind.Locked,
+        7 => SqliteErrorKind.OutOfMemory,
+        11 => SqliteErrorKind.Corrupt,
+        14 => SqliteErrorKind.OpenFailed,
+        19 => SqliteErrorKind.Constraint,
+        20 => SqliteErrorKind.Mismatch,
+        21 => SqliteErrorKind.Misuse,
+        25 => SqliteErrorKind.Misuse,
+        26 => SqliteErrorKind.Corrupt,
+        _ => {
+            if opening { SqliteErrorKind.OpenFailed }
+            else if code == 1 { SqliteErrorKind.Syntax }
+            else { SqliteErrorKind.Io }
+        },
+    }
+    return SqliteError {
+        kind: kind, code: code, extended_code: extended,
+        message: unsafe { keel_sqlite_error_message(db) },
+    }
+}
+
+fn sqlite_closed() -> SqliteError {
+    return sqlite_error(SqliteErrorKind.Closed, 21, "SQLite handle is closed")
+}
+
+pub enum SqliteValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Blob(ByteBuffer),
+}
+
+pub struct SqliteExecResult {
+    pub affected_rows: i64,
+    pub last_insert_rowid: i64,
+}
+
+// TEXT and column names own NUL-terminated buffers for the Keel String ABI.
+// BLOB buffers retain their exact byte length, including embedded zeros.
+enum SqliteCell {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(ByteBuffer),
+    Blob(ByteBuffer),
+}
+
+struct SqliteColumns {
+    names: Vec[ByteBuffer],
+    cells: Vec[SqliteCell],
+}
+
+// Owns a snapshot independent of its statement, connection, and memory scope.
+// Column names, Text strings, and Blob buffers borrow the snapshot. Destroy the
+// owning SqliteRows once, after the last use of those views.
+pub struct SqliteRows {
+    columns: Option[SqliteColumns],
+    count: i64,
+    result: SqliteExecResult,
+}
+
+impl SqliteRows {
+    fn empty() -> SqliteRows {
+        return SqliteRows {
+            columns: None, count: 0,
+            result: SqliteExecResult { affected_rows: 0, last_insert_rowid: 0 },
+        }
+    }
+
+    pub fn row_count(self) -> i64 { return self.count }
+    pub fn col_count(self) -> i64 {
+        let columns = self.columns orelse { return 0 }
+        return columns.names.len()
+    }
+
+    pub fn col_name(self, col: i64) -> Option[String] {
+        let columns = self.columns orelse { return None }
+        let name = columns.names.get(col) orelse { return None }
+        return Some(unsafe { keel_sqlite_text_view(name.runtime_handle()) })
+    }
+
+    pub fn affected_rows(self) -> i64 { return self.result.affected_rows }
+    pub fn last_insert_rowid(self) -> i64 { return self.result.last_insert_rowid }
+
+    pub fn get(self, row: i64, col: i64) -> Option[SqliteValue] {
+        let width = self.col_count()
+        if row < 0 || row >= self.count || col < 0 || col >= width { return None }
+        let columns = self.columns orelse { return None }
+        let cell = columns.cells.get(row * width + col) orelse { return None }
+        return Some(match cell {
+            SqliteCell.Null => SqliteValue.Null,
+            SqliteCell.Int(value) => SqliteValue.Int(value),
+            SqliteCell.Float(value) => SqliteValue.Float(value),
+            SqliteCell.Text(value) => SqliteValue.Text(unsafe { keel_sqlite_text_view(value.runtime_handle()) }),
+            SqliteCell.Blob(value) => SqliteValue.Blob(value),
+        })
+    }
+
+    pub fn is_null(self, row: i64, col: i64) -> bool {
+        return match self.get(row, col) { Some(SqliteValue.Null) => true, _ => false }
+    }
+
+    pub fn get_i64(self, row: i64, col: i64) -> Option[i64] {
+        return match self.get(row, col) { Some(SqliteValue.Int(n)) => Some(n), _ => None }
+    }
+
+    pub fn get_f64(self, row: i64, col: i64) -> Option[f64] {
+        return match self.get(row, col) { Some(SqliteValue.Float(n)) => Some(n), _ => None }
+    }
+
+    pub fn get_str(self, row: i64, col: i64) -> Option[String] {
+        return match self.get(row, col) { Some(SqliteValue.Text(text)) => Some(text), _ => None }
+    }
+
+    pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
+        return match self.get(row, col) { Some(SqliteValue.Blob(blob)) => Some(blob), _ => None }
+    }
+
+    pub fn destroy(self) -> void {
+        let columns = self.columns orelse { return }
+        let names = columns.names
+        let cells = columns.cells
+        let mut i = 0
+        while i < names.len() {
+            if let Some(name) = names.get(i) { name.destroy() }
+            i += 1
+        }
+        i = 0
+        while i < cells.len() {
+            if let Some(cell) = cells.get(i) {
+                match cell {
+                    SqliteCell.Text(text) => { text.destroy() },
+                    SqliteCell.Blob(blob) => { blob.destroy() },
+                    _ => {},
+                }
+            }
+            i += 1
+        }
+        names.destroy()
+        cells.destroy()
+    }
+}

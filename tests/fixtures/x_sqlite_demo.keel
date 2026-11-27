@@ -1,0 +1,518 @@
+//! SQLite integration fixture for Stage-0 and Stage-1.
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.internal.rt.{keel_bytes_data, keel_sqlite_backend_status, keel_sqlite_text_view}
+import std.mem.{ArenaMgr}
+import x.sqlite
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+extern "c" fn keel_rt_audit_oom_arm(countdown: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+// These POSIX pointers are compared as ABI words in this 64-bit fixture.
+extern "c" fn opendir(path: String) -> i64
+extern "c" fn readdir(dir: i64) -> i64
+extern "c" fn closedir(dir: i64) -> i32
+extern "c" fn mkdtemp(template: *mut u8) -> i64
+extern "c" fn unlink(path: String) -> i32
+extern "c" fn rmdir(path: String) -> i32
+
+fn require(label: String, condition: bool) -> void {
+    assert_msg(condition, label)
+}
+
+fn fd_count() -> i64 {
+    let dir = unsafe { opendir("/dev/fd") }
+    require("enumerate file descriptors", dir != 0)
+    defer { let _status = unsafe { closedir(dir) } }
+    let mut count = 0
+    while unsafe { readdir(dir) } != 0 { count += 1 }
+    return count
+}
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+    fds: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+            fds: fd_count(),
+        }
+    }
+
+    fn unchanged(self) -> void {
+        let after = Audit.read()
+        require("live_bytes_delta == 0", after.bytes == self.bytes)
+        require("live_handles_delta == 0", after.handles == self.handles)
+        require("fd_delta == 0", after.fds == self.fds)
+    }
+}
+
+fn binary_sample() -> ByteBuffer {
+    let bytes = Bytes.owned_with_capacity(4) catch |_| { assert_msg(false, "allocate input blob"); return binary_sample() }
+    bytes.push_byte(0) catch |_| { assert_msg(false, "blob byte 0") }
+    bytes.push_byte(255) catch |_| { assert_msg(false, "blob byte 1") }
+    bytes.push_byte(0) catch |_| { assert_msg(false, "blob byte 2") }
+    bytes.push_byte(127) catch |_| { assert_msg(false, "blob byte 3") }
+    return bytes
+}
+
+fn scalar(db: SqliteDb, sql: String) -> Result[i64, SqliteError] {
+    let rows = try db.query(sql)
+    defer rows.destroy()
+    let value = rows.get_i64(0, 0) orelse { require("scalar integer", false); return Ok(0) }
+    return Ok(value)
+}
+
+fn memory_work() -> Result[SqliteRows, SqliteError] {
+    let db = try SqliteDb.open_memory()
+    defer { db.close() catch |_| {} }
+    let _disable_fk = try db.exec("PRAGMA foreign_keys=OFF")
+    require("reject multi-statement PRAGMA before SQLite prepares it", match db.prepare("PRAGMA foreign_keys=ON; SELECT 1") {
+        Err(error) => error.kind == SqliteErrorKind.Syntax,
+        Ok(stmt) => { stmt.close() catch |_| {}; false },
+    })
+    require("rejected PRAGMA leaves foreign keys disabled", try scalar(db, "PRAGMA foreign_keys") == 0)
+    let _create = try db.exec("CREATE TABLE typed(n, low, high, real, text, blob); -- comment")
+    let params = Vec[SqliteValue].with_capacity(6)
+    defer params.destroy()
+    let blob = binary_sample()
+    defer blob.destroy()
+    params.push(SqliteValue.Null)
+    params.push(SqliteValue.Int(-9223372036854775807 - 1))
+    params.push(SqliteValue.Int(9223372036854775807))
+    params.push(SqliteValue.Float(-12.375))
+    params.push(SqliteValue.Text("Keel 猫 🛶"))
+    params.push(SqliteValue.Blob(blob))
+    let insert = try db.exec_params("INSERT INTO typed VALUES (?, ?, ?, ?, ?, ?); /* allowed tail */", params)
+    require("insert metadata", insert.affected_rows == 1 && insert.last_insert_rowid == 1)
+    let read = try db.exec("SELECT * FROM typed")
+    require("SELECT does not inherit previous affected rows", read.affected_rows == 0)
+    let empty = try db.query("SELECT n AS empty_column FROM typed WHERE 0")
+    require("empty rows preserve column metadata", empty.row_count() == 0 && empty.col_name(0) == Some("empty_column"))
+    empty.destroy()
+
+    params.clear()
+    params.push(SqliteValue.Int(1))
+    require("parameterized SQL tail rejected before executing any statements", match db.exec_params(
+        "INSERT INTO typed(n) VALUES (?); DELETE FROM typed", params
+    ) {
+        Err(error) => error.kind == SqliteErrorKind.Syntax,
+        Ok(_) => false,
+    })
+    require("only the original row was saved", try scalar(db, "SELECT count(*) FROM typed") == 1)
+    let snapshot = try db.query_params("SELECT * FROM typed WHERE low < ?", params)
+    let borrowed_stmt = try db.prepare("SELECT ? AS value")
+    try borrowed_stmt.bind_int(1, 123)
+    require("prepared SELECT reaches ROW", try borrowed_stmt.step())
+    let single = try borrowed_stmt.row()
+    defer single.destroy()
+    require("prepared row value", single.get_i64(0, 0) == Some(123))
+    let alias = borrowed_stmt
+    try db.close()
+    require("close invalidates outstanding statement aliases", match alias.step() {
+        Err(error) => error.kind == SqliteErrorKind.Closed,
+        Ok(_) => false,
+    })
+    try borrowed_stmt.close()
+    try db.close()
+
+    return Ok(snapshot)
+}
+
+fn scoped_memory() -> Result[void, SqliteError] {
+    let arena = ArenaMgr.create(65536)
+    let result: Result[SqliteRows, SqliteError] = with (mem: arena) {
+        match memory_work() {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                println(error.message)
+                Err(SqliteError { kind: error.kind, code: error.code, extended_code: error.extended_code,
+                    message: "scoped SQLite operation failed" })
+            },
+        }
+    }
+    arena.destroy()
+    let rows = try result
+    defer rows.destroy()
+    validate_snapshot(rows)
+    return Ok(void)
+}
+
+fn validate_snapshot(rows: SqliteRows) -> void {
+    require("snapshot shape", rows.row_count() == 1 && rows.col_count() == 6)
+    require("snapshot name", rows.col_name(5) == Some("blob"))
+    require("typed NULL", rows.is_null(0, 0) && !rows.is_null(1, 0))
+    require("minimum i64", rows.get_i64(0, 1) == Some(-9223372036854775807 - 1))
+    require("maximum i64", rows.get_i64(0, 2) == Some(9223372036854775807))
+    require("f64", (rows.get_f64(0, 3) orelse 0.0) == -12.375)
+    require("UTF-8", rows.get_str(0, 4) == Some("Keel 猫 🛶"))
+    let blob = rows.get_bytes(0, 5) orelse { require("blob in snapshot", false); return }
+    let expected = binary_sample()
+    defer expected.destroy()
+    require("owned binary data survives arena and connection", !blob.is_arena_backed() && blob.eq(expected))
+}
+
+fn insert_loop(db: SqliteDb) -> Result[void, SqliteError] {
+    let stmt = try db.prepare("INSERT INTO items(value) VALUES (?)")
+    defer { stmt.close() catch |_| {} }
+    let mut i = 0
+    while i < 50 {
+        try stmt.bind_int(1, i)
+        let more = try stmt.step()
+        require("insert step reaches DONE", !more)
+        try stmt.reset()
+        try stmt.clear_bindings()
+        i += 1
+    }
+    try stmt.close()
+    return Ok(void)
+}
+
+fn wal_work(path: String) -> Result[void, SqliteError] {
+    let mut config = SqliteConfig.create(path)
+    config.wal = true
+    config.foreign_keys = true
+    config.busy_timeout_ms = 1
+    let writer = try SqliteDb.open_with_config(config)
+    defer { writer.close() catch |_| {} }
+    let _schema = try writer.exec("CREATE TABLE items(value INTEGER UNIQUE); CREATE TABLE refs(item REFERENCES items(value))")
+    require("foreign_keys configured", try scalar(writer, "PRAGMA foreign_keys") == 1)
+    let journal = try writer.pragma("PRAGMA journal_mode")
+    require("WAL configured", journal.get_str(0, 0) == Some("wal"))
+    journal.destroy()
+
+    config.create = false
+    let peer = try SqliteDb.open_with_config(config)
+    defer { peer.close() catch |_| {} }
+    try writer.begin_immediate()
+    require("writer in transaction", !(try writer.autocommit()))
+    try insert_loop(writer)
+    require("WAL reader sees committed snapshot", try scalar(peer, "SELECT count(*) FROM items") == 0)
+    require("second writer receives SQLITE_BUSY", match peer.begin_immediate() {
+        Err(error) => error.kind == SqliteErrorKind.Busy && error.code == 5 && error.extended_code == 5,
+        Ok(_) => false,
+    })
+
+    let savepoint = "nested \"quoted\"; SELECT 9"
+    try writer.savepoint(savepoint)
+    let _discarded = try writer.exec("INSERT INTO items VALUES (100)")
+    try writer.rollback_to(savepoint)
+    try writer.release_savepoint(savepoint)
+    try writer.commit()
+    require("reader sees committed writes", try scalar(peer, "SELECT count(*) FROM items") == 50)
+    try peer.begin()
+    let _rolled_back = try peer.exec("INSERT INTO items VALUES (200)")
+    try peer.rollback()
+
+    let message = match writer.exec("INSERT INTO items VALUES (1)") {
+        Err(error) => {
+            require("UNIQUE diagnostic", error.kind == SqliteErrorKind.Constraint &&
+                error.code == 19 && error.extended_code == 2067)
+            error.message
+        },
+        Ok(_) => { require("duplicate insert was unexpectedly accepted", false); "" },
+    }
+    return wal_recovery(writer, peer, path, message)
+}
+
+fn wal_recovery(writer: SqliteDb, peer: SqliteDb, path: String, message: String) -> Result[void, SqliteError] {
+    let sentinel = try writer.query("SELECT 0; /* skip */ SELECT 'after constraint' AS sentinel;")
+    defer sentinel.destroy()
+    require("last result and sentinel after UNIQUE error", sentinel.get_str(0, 0) == Some("after constraint"))
+    require("diagnostic survives subsequent calls", message == "UNIQUE constraint failed: items.value")
+    require("same connection rejects orphan FK", match writer.exec("INSERT INTO refs VALUES (999)") {
+        Err(error) => error.kind == SqliteErrorKind.Constraint && error.extended_code == 787,
+        Ok(_) => false,
+    })
+    require("savepoint and transaction rollback", try scalar(writer, "SELECT sum(value) FROM items") == 1225)
+
+    try writer.begin_immediate()
+    let _write = try writer.exec("INSERT INTO items VALUES (300)")
+    let idle_stmt = try writer.prepare("SELECT 1")
+    unsafe { keel_rt_audit_oom_arm(4) }
+    match writer.query("SELECT value FROM items") {
+        Err(error) => require("injected OOM", error.kind == SqliteErrorKind.OutOfMemory),
+        Ok(rows) => { rows.destroy(); require("query unexpectedly survived OOM", false) },
+    }
+    require("OOM closes writer and leaves the other connection usable", unsafe { keel_rt_audit_oom_hits() } == 1 &&
+        !writer.is_open() && peer.is_open())
+    try idle_stmt.close()
+    require("OOM close rolls back uncommitted write", try scalar(peer, "SELECT count(*) FROM items") == 50)
+    try peer.close()
+
+    let mut read_only = SqliteConfig.create(path)
+    read_only.read_only = true
+    let reader = try SqliteDb.open_with_config(read_only)
+    defer { reader.close() catch |_| {} }
+    require("read-only reopen", try scalar(reader, "SELECT max(value) FROM items") == 49)
+    require("read-only flag enforced", match reader.exec("DELETE FROM items") {
+        Err(error) => error.kind == SqliteErrorKind.Io && error.code == 8,
+        Ok(_) => false,
+    })
+    return Ok(void)
+}
+
+fn returning_work(path: String) -> Result[void, SqliteError] {
+    let writer = try SqliteDb.open(path)
+    defer { writer.close() catch |_| {} }
+    let _schema = try writer.exec("CREATE TABLE returned_items(value)")
+    require("RETURNING starts in autocommit", try writer.autocommit())
+    // Let prepare, SAVEPOINT, and the first step succeed. Fail while allocating
+    // column metadata, after SQLite has already executed the INSERT.
+    unsafe { keel_rt_audit_oom_arm(3) }
+    let failed = match writer.query("INSERT INTO returned_items VALUES (17) RETURNING value") {
+        Err(error) => error.kind == SqliteErrorKind.OutOfMemory && error.message == "SQLite buffer allocation failed",
+        Ok(rows) => { rows.destroy(); false },
+    }
+    require("RETURNING fails during result collection", failed && unsafe { keel_rt_audit_oom_hits() } == 1)
+    require("OOM closed the writer", !writer.is_open())
+
+    let reopened = try SqliteDb.open(path)
+    defer { reopened.close() catch |_| {} }
+    require("autocommit RETURNING OOM left zero inserted rows", try scalar(reopened, "SELECT count(*) FROM returned_items") == 0)
+    require("unrepresentable RETURNING value is a mismatch", match reopened.query(
+        "INSERT INTO returned_items VALUES (23) RETURNING char(0)"
+    ) {
+        Err(error) => error.kind == SqliteErrorKind.Mismatch,
+        Ok(rows) => { rows.destroy(); false },
+    })
+    require("collection error restored autocommit", try reopened.autocommit())
+    require("collection error reverted the insert", try scalar(reopened, "SELECT count(*) FROM returned_items") == 0)
+
+    let params = Vec[SqliteValue].with_capacity(1)
+    defer params.destroy()
+    params.push(SqliteValue.Int(42))
+    let rows = try reopened.query_params(
+        "WITH input(x) AS (VALUES (?)) INSERT INTO returned_items SELECT x FROM input RETURNING value", params
+    )
+    defer rows.destroy()
+    require("successful RETURNING result", rows.get_i64(0, 0) == Some(42) && rows.affected_rows() == 1)
+    require("successful RETURNING restored autocommit", try reopened.autocommit())
+    require("successful RETURNING committed", try scalar(reopened, "SELECT sum(value) FROM returned_items") == 42)
+    return Ok(void)
+}
+
+fn manual_returning_work(path: String) -> Result[void, SqliteError] {
+    let initial = Audit.read()
+    let db = try SqliteDb.open(path)
+    defer { db.close() catch |_| {} }
+    let _schema = try db.exec("CREATE TABLE manual_items(value)")
+
+    let mismatch = try db.prepare("INSERT INTO manual_items VALUES (1) RETURNING char(0)")
+    require("manual write reaches ROW", try mismatch.step())
+    require("savepoint stays active while reading the row", !(try db.autocommit()))
+    require("manual row rejects embedded NUL", match mismatch.row() {
+        Err(error) => error.kind == SqliteErrorKind.Mismatch,
+        Ok(rows) => { rows.destroy(); false },
+    })
+    require("row error restored autocommit", try db.autocommit())
+    require("row error invalidated the cursor", match mismatch.row() {
+        Err(error) => error.kind == SqliteErrorKind.Misuse,
+        Ok(rows) => { rows.destroy(); false },
+    })
+    try mismatch.close()
+
+    let sql = "INSERT INTO manual_items VALUES (2) RETURNING value"
+    let unfinished = try db.prepare(sql)
+    require("manual write before reset", try unfinished.step())
+    try unfinished.reset()
+    require("reset restored autocommit", try db.autocommit())
+    require("reset rolled back before reuse", try scalar(db, "SELECT count(*) FROM manual_items") == 0)
+    require("manual write before statement close", try unfinished.step())
+    try unfinished.close()
+    require("statement close restored autocommit", try db.autocommit())
+    require("statement close rolled back", try scalar(db, "SELECT count(*) FROM manual_items") == 0)
+
+    let abandoned = try db.prepare(sql)
+    require("manual write before database close", try abandoned.step())
+    try db.close()
+    try abandoned.close()
+    initial.unchanged()
+
+    let writer = try SqliteDb.open(path)
+    defer { writer.close() catch |_| {} }
+    require("database close left no rows on disk", try scalar(writer, "SELECT count(*) FROM manual_items") == 0)
+    let exhausted = try writer.prepare(sql)
+    require("manual write before injected row OOM", try exhausted.step())
+    unsafe { keel_rt_audit_oom_arm(0) }
+    require("manual row reports injected OOM", match exhausted.row() {
+        Err(error) => error.kind == SqliteErrorKind.OutOfMemory,
+        Ok(rows) => { rows.destroy(); false },
+    })
+    require("manual row OOM closed the writer", unsafe { keel_rt_audit_oom_hits() } == 1 && !writer.is_open())
+    try exhausted.close()
+    initial.unchanged()
+
+    let retry = try SqliteDb.open(path)
+    defer { retry.close() catch |_| {} }
+    require("manual row OOM left no rows on disk", try scalar(retry, "SELECT count(*) FROM manual_items") == 0)
+    let release_failure = try retry.prepare(sql)
+    require("manual write before injected release OOM", try release_failure.step())
+    // Let the native step reach DONE, then fail the savepoint release.
+    unsafe { keel_rt_audit_oom_arm(1) }
+    require("manual step reports injected release OOM", match release_failure.step() {
+        Err(error) => error.kind == SqliteErrorKind.OutOfMemory,
+        Ok(_) => false,
+    })
+    require("manual step OOM closed the writer", unsafe { keel_rt_audit_oom_hits() } == 1 && !retry.is_open())
+    try release_failure.close()
+    initial.unchanged()
+
+    let reopened = try SqliteDb.open(path)
+    defer { reopened.close() catch |_| {} }
+    require("manual step OOM left no rows on disk", try scalar(reopened, "SELECT count(*) FROM manual_items") == 0)
+    let completed = try reopened.prepare("INSERT INTO manual_items VALUES (3), (4) RETURNING value")
+    let mut value = 3
+    while value <= 4 {
+        require("manual write returns each row", try completed.step())
+        let rows = try completed.row()
+        require("manual snapshot value", rows.get_i64(0, 0) == Some(value))
+        rows.destroy()
+        value += 1
+    }
+    require("manual write reaches DONE", !(try completed.step()))
+    require("DONE restored autocommit", try reopened.autocommit())
+    try completed.close()
+    require("DONE committed both rows", try scalar(reopened, "SELECT sum(value) FROM manual_items") == 7)
+    try reopened.close()
+    initial.unchanged()
+    return Ok(void)
+}
+
+fn oom_work() -> Result[void, SqliteError] {
+    let initial = Audit.read()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    match SqliteDb.open_memory() {
+        Ok(db) => { try db.close(); require("open unexpectedly survived OOM", false) },
+        Err(error) => require("open OOM typed error", error.kind == SqliteErrorKind.OutOfMemory),
+    }
+    require("open injection hit", unsafe { keel_rt_audit_oom_hits() } == 1)
+    initial.unchanged()
+
+    let sql = "SELECT 'first' AS t, x'00ff00' AS b UNION ALL SELECT 'second', x'0000'"
+    let db = try SqliteDb.open_memory()
+    defer { db.close() catch |_| {} }
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let rows = try db.query(sql)
+    let attempts = unsafe { keel_rt_audit_alloc_total() } - before
+    require("exercise allocations across both rows", rows.row_count() == 2 && attempts > 10)
+    rows.destroy()
+    try db.close()
+    initial.unchanged()
+
+    let mut index = 0
+    while index < attempts {
+        let trial = try SqliteDb.open_memory()
+        defer { trial.close() catch |_| {} }
+        unsafe { keel_rt_audit_oom_arm(index) }
+        match trial.query(sql) {
+            Err(error) => require("partial result allocation reports OOM", error.kind == SqliteErrorKind.OutOfMemory),
+            Ok(unexpected) => { unexpected.destroy(); require("every allocation is injectable", false) },
+        }
+        require("partial result and connection released", !trial.is_open() && unsafe { keel_rt_audit_oom_hits() } == 1)
+        unsafe { keel_rt_audit_oom_disarm() }
+        initial.unchanged()
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn handle_churn(arena: ArenaMgr) -> Result[void, SqliteError] {
+    let initial = Audit.read()
+    let used = arena.used()
+    let mut i = 0
+    while i < 6000 {
+        let db = try SqliteDb.open_memory()
+        let stmt = try db.prepare("SELECT 1")
+        try stmt.close()
+        let next = try db.prepare("SELECT 2")
+        require("stale statement alias stays closed after slot reuse", match stmt.step() {
+            Err(error) => error.kind == SqliteErrorKind.Closed,
+            Ok(_) => false,
+        })
+        try db.close()
+        require("database close invalidates its statements", match next.step() {
+            Err(error) => error.kind == SqliteErrorKind.Closed,
+            Ok(_) => false,
+        })
+        if i == 0 {
+            let fresh = try SqliteDb.open_memory()
+            require("stale database alias stays closed after table recreation", !db.is_open() && match db.begin() {
+                Err(error) => error.kind == SqliteErrorKind.Closed,
+                Ok(_) => false,
+            })
+            try db.close()
+            require("stale close leaves fresh connection open", fresh.is_open())
+            try fresh.close()
+        }
+        i += 1
+    }
+    require("handle churn consumes no arena storage", arena.used() == used)
+    initial.unchanged()
+    return Ok(void)
+}
+
+fn run() -> Result[void, SqliteError] {
+    let initial = Audit.read()
+    try scoped_memory()
+    initial.unchanged()
+
+    {
+        let template = Bytes.owned_from_str("./.keel-sqlite-XXXXXX") catch |_| {
+            require("allocate fixture path", false)
+            return Ok(void)
+        }
+        defer template.destroy()
+        template.push_byte(0) catch |_| { require("terminate fixture path", false) }
+        require("make fixture directory", unsafe { mkdtemp(keel_bytes_data(template.runtime_handle())) } != 0)
+        let dir = unsafe { keel_sqlite_text_view(template.runtime_handle()) }
+        defer { require("remove empty fixture directory", unsafe { rmdir(dir) } == 0) }
+        let path = dir ++ "/demo.sqlite3"
+        // A read-only final connection can leave WAL sidecars after close.
+        defer {
+            let _wal = unsafe { unlink(path ++ "-wal") }
+            let _shm = unsafe { unlink(path ++ "-shm") }
+            require("remove database file", unsafe { unlink(path) } == 0)
+        }
+        let before = Audit.read()
+        try wal_work(path)
+        before.unchanged()
+        try returning_work(path)
+        before.unchanged()
+        try manual_returning_work(path)
+        before.unchanged()
+    }
+
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        try handle_churn(arena)
+        try oom_work()
+    }
+    initial.unchanged()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    if unsafe { keel_sqlite_backend_status() } != 0 {
+        println("SQLite3 runtime library unavailable")
+        return 77
+    }
+    run() catch |error| {
+        println(error.message)
+        require("SQLite demo", false)
+        return 1
+    }
+    println("x.sqlite PASS")
+    return 0
+}

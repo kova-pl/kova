@@ -1,0 +1,457 @@
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_sqlite_dyn.h"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr int32_t read_write = KEEL_SQLITE_OPEN_READWRITE | KEEL_SQLITE_OPEN_CREATE;
+constexpr int32_t unique_constraint = KEEL_SQLITE_CONSTRAINT | (8 << 8);
+
+void check(bool condition, const char* expression, int line) {
+    if (condition) return;
+    std::cerr << "line " << line << ": " << expression << " failed\n";
+    std::abort();
+}
+
+#define CHECK(...) check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
+
+struct Audit {
+    int64_t bytes = keel_rt_audit_live_bytes();
+    int64_t handles = keel_rt_audit_live_handles();
+
+    void unchanged() const {
+        CHECK(keel_rt_audit_live_bytes() == bytes);
+        CHECK(keel_rt_audit_live_handles() == handles);
+    }
+};
+
+struct TempDir {
+    fs::path path = fs::temp_directory_path() /
+        ("keel-rt-sqlite-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+    TempDir() { CHECK(fs::create_directory(path)); }
+    ~TempDir() {
+        std::error_code error;
+        fs::remove_all(path, error);
+        CHECK(!error);
+    }
+};
+
+int64_t open(const char* path = ":memory:", int32_t flags = read_write) {
+    const int64_t db = keel_sqlite_open(path, flags);
+    if (!db) std::cerr << keel_sqlite_errmsg(0) << '\n';
+    CHECK(db != 0);
+    return db;
+}
+
+int64_t prepare(int64_t db, const char* sql) {
+    const int64_t stmt = keel_sqlite_prepare(db, sql);
+    if (!stmt) std::cerr << keel_sqlite_errmsg(db) << '\n';
+    CHECK(stmt != 0);
+    return stmt;
+}
+
+void exec(int64_t db, const char* sql) {
+    const int64_t stmt = prepare(db, sql);
+    const int32_t status = keel_sqlite_step(stmt);
+    if (status != KEEL_SQLITE_DONE) std::cerr << keel_sqlite_errmsg(db) << '\n';
+    CHECK(status == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(stmt) == KEEL_SQLITE_OK);
+}
+
+int64_t scalar_int(int64_t db, const char* sql) {
+    const int64_t stmt = prepare(db, sql);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_column_type(stmt, 0) == KEEL_SQLITE_INTEGER);
+    const int64_t result = keel_sqlite_column_int64(stmt, 0);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(stmt) == KEEL_SQLITE_OK);
+    return result;
+}
+
+std::string scalar_text(int64_t db, const char* sql) {
+    const int64_t stmt = prepare(db, sql);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_column_type(stmt, 0) == KEEL_SQLITE_TEXT);
+    const int64_t buffer = keel_bytes_create_owned(0);
+    CHECK(buffer && keel_sqlite_column_text_into(stmt, 0, buffer) == 0);
+    CHECK(buffer != 0);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(stmt) == KEEL_SQLITE_OK);
+    const std::string result(keel_sqlite_text_view(buffer));
+    keel_bytes_destroy(buffer);
+    return result;
+}
+
+void test_typed_memory() {
+    const Audit initial;
+    const int64_t db = open();
+    CHECK(keel_rt_audit_live_handles() == initial.handles + 1);
+    CHECK(keel_rt_audit_live_bytes() > initial.bytes);
+    exec(db, "CREATE TABLE valueset (missing, low, high, real, utf8, binary, empty, empty_text)");
+
+    const int64_t insert = prepare(db, "INSERT INTO valueset VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    CHECK(keel_rt_audit_live_handles() == initial.handles + 2);
+    CHECK(keel_sqlite_bind_parameter_count(insert) == 8);
+    constexpr auto low = std::numeric_limits<int64_t>::min();
+    constexpr auto high = std::numeric_limits<int64_t>::max();
+    std::string text = "Keel \xe7\x8c\xab";
+    const std::array<uint8_t, 5> raw{0, 0xff, 1, 0, 0x7f};
+    const int64_t binary = keel_bytes_create_owned(raw.size());
+    const int64_t empty = keel_bytes_create_owned(0);
+    CHECK(binary != 0 && empty != 0);
+    std::memcpy(keel_bytes_data(binary), raw.data(), raw.size());
+    keel_bytes_commit(binary, raw.size());
+
+    CHECK(keel_sqlite_bind_null(insert, 1) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_int64(insert, 2, low) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_int64(insert, 3, high) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_double(insert, 4, -3.125) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_text(insert, 5, text.c_str()) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_blob(insert, 6, binary) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_blob(insert, 7, empty) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_text(insert, 8, "") == KEEL_SQLITE_OK);
+    text[0] = 'X';
+    std::memset(keel_bytes_data(binary), 0, raw.size());
+    keel_bytes_destroy(binary);
+    keel_bytes_destroy(empty);
+    CHECK(keel_sqlite_step(insert) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_changes(db) == 1 && keel_sqlite_total_changes(db) == 1);
+    CHECK(keel_sqlite_last_insert_rowid(db) == 1);
+    CHECK(keel_sqlite_reset(insert) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_clear_bindings(insert) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(insert) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(insert) == KEEL_SQLITE_OK);
+
+    const int64_t select = prepare(db, "SELECT * FROM valueset ORDER BY rowid; -- trailing comment");
+    CHECK(keel_sqlite_column_count(select) == 8);
+    CHECK(keel_sqlite_step(select) == KEEL_SQLITE_ROW);
+    const int64_t name = keel_bytes_create_owned(0);
+    CHECK(name && keel_sqlite_column_name_into(select, 5, name) == 0);
+    CHECK(name != 0 && std::string_view(keel_sqlite_text_view(name)) == "binary");
+    CHECK(keel_sqlite_column_type(select, 0) == KEEL_SQLITE_NULL);
+    CHECK(keel_sqlite_column_type(select, 1) == KEEL_SQLITE_INTEGER);
+    CHECK(keel_sqlite_column_int64(select, 1) == low);
+    CHECK(keel_sqlite_column_int64(select, 2) == high);
+    CHECK(keel_sqlite_column_type(select, 3) == KEEL_SQLITE_FLOAT);
+    CHECK(keel_sqlite_column_double(select, 3) == -3.125);
+    const int64_t stored_text = keel_bytes_create_owned(0);
+    CHECK(stored_text && keel_sqlite_column_text_into(select, 4, stored_text) == 0);
+    CHECK(stored_text != 0);
+    CHECK(keel_sqlite_column_type(select, 5) == KEEL_SQLITE_BLOB);
+    const int64_t stored_blob = keel_bytes_create_owned(0);
+    CHECK(stored_blob && keel_sqlite_column_blob_into(select, 5, stored_blob) == 0);
+    CHECK(stored_blob != 0);
+    CHECK(keel_sqlite_column_type(select, 6) == KEEL_SQLITE_BLOB);
+    const int64_t stored_empty = keel_bytes_create_owned(0);
+    CHECK(stored_empty && keel_sqlite_column_blob_into(select, 6, stored_empty) == 0);
+    CHECK(stored_empty != 0 && keel_bytes_len(stored_empty) == 0);
+    CHECK(keel_sqlite_column_type(select, 7) == KEEL_SQLITE_TEXT);
+    const int64_t stored_empty_text = keel_bytes_create_owned(0);
+    CHECK(stored_empty_text && keel_sqlite_column_text_into(select, 7, stored_empty_text) == 0);
+    CHECK(stored_empty_text != 0 && std::string_view(keel_sqlite_text_view(stored_empty_text)).empty());
+    CHECK(keel_sqlite_step(select) == KEEL_SQLITE_ROW);
+    for (int64_t i = 0; i < 8; ++i) CHECK(keel_sqlite_column_type(select, i) == KEEL_SQLITE_NULL);
+    CHECK(keel_sqlite_step(select) == KEEL_SQLITE_DONE);
+
+    // Close owns the outstanding SELECT; the copied cells remain valid.
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    CHECK(std::string_view(keel_sqlite_text_view(stored_text)) == "Keel \xe7\x8c\xab");
+    CHECK(keel_bytes_len(stored_blob) == static_cast<int64_t>(raw.size()));
+    CHECK(std::memcmp(keel_bytes_data(stored_blob), raw.data(), raw.size()) == 0);
+    CHECK(keel_bytes_is_arena_backed(stored_blob) == 0);
+    for (auto buffer : {name, stored_text, stored_blob, stored_empty, stored_empty_text}) {
+        keel_bytes_destroy(buffer);
+    }
+    initial.unchanged();
+}
+
+void test_sql_errors_and_scripts() {
+    const Audit initial;
+    const int64_t db = open("file::memory:?cache=private", read_write | KEEL_SQLITE_OPEN_URI);
+    CHECK(keel_sqlite_prepare(db, "CREATE TABLE t(x); SELECT 1") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR);
+    CHECK(scalar_int(db, "SELECT count(*) FROM sqlite_master") == 0);
+    CHECK(keel_sqlite_prepare(db, "SELECT FROM") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR);
+    CHECK(std::string_view(keel_sqlite_errmsg(db)).find("syntax error") != std::string_view::npos);
+
+    const char* script = "; CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES (1); -- done";
+    int64_t offset = 0;
+    for (int i = 0; i < 2; ++i) {
+        const int64_t stmt = keel_sqlite_prepare_next(db, script, offset);
+        CHECK(stmt != 0 && keel_sqlite_next_offset(stmt) > offset);
+        offset = keel_sqlite_next_offset(stmt);
+        CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_DONE);
+        CHECK(keel_sqlite_finalize(stmt) == KEEL_SQLITE_OK);
+    }
+    CHECK(keel_sqlite_prepare_next(db, script, offset) == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_OK);
+
+    CHECK(keel_sqlite_get_autocommit(db) == 1);
+    exec(db, "BEGIN");
+    CHECK(keel_sqlite_get_autocommit(db) == 0);
+    exec(db, "SAVEPOINT hold");
+    exec(db, "INSERT INTO t VALUES (2)");
+    exec(db, "ROLLBACK TO hold");
+    exec(db, "RELEASE hold");
+    const int64_t insert = prepare(db, "INSERT INTO t VALUES (?)");
+    CHECK(keel_sqlite_bind_int64(insert, 1, 1) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(insert) == unique_constraint);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_CONSTRAINT);
+    CHECK(keel_sqlite_extended_errcode(db) == unique_constraint);
+    CHECK(std::string_view(keel_sqlite_errmsg(db)).find("t.x") != std::string_view::npos);
+    CHECK(keel_sqlite_reset(insert) == unique_constraint);
+    CHECK(keel_sqlite_bind_int64(insert, 1, 3) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(insert) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(insert) == KEEL_SQLITE_OK);
+    exec(db, "COMMIT");
+    CHECK(keel_sqlite_get_autocommit(db) == 1);
+    CHECK(scalar_int(db, "SELECT sum(x) FROM t") == 4);
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_single_statement_preflight() {
+    const Audit initial;
+    const int64_t db = open();
+    exec(db, "PRAGMA foreign_keys=OFF");
+    CHECK(keel_sqlite_prepare(db, "PRAGMA foreign_keys=ON; SELECT 1") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR);
+    CHECK(scalar_int(db, "PRAGMA foreign_keys") == 0);
+
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_prepare(db, "\xef\xbb\xbf ;/* lead ; */ pRaGmA foreign_keys=ON; -- tail\nSELECT 1") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR && keel_rt_audit_oom_hits() == 0);
+    keel_rt_audit_oom_disarm();
+    CHECK(scalar_int(db, "PRAGMA foreign_keys") == 0);
+
+    CHECK(scalar_text(db, "SELECT 'it''s; quoted' AS \"a\"\";b\"; /* tail ; */") == "it's; quoted");
+    CHECK(scalar_int(db, "SELECT 7 AS `a``;b`; ; -- tail") == 7);
+    CHECK(scalar_int(db, "SELECT 8 AS [a;b]") == 8);
+    CHECK(scalar_int(db, "SELECT 1;\v") == 1);
+    const int64_t param = prepare(db, "SELECT $slot(a;b);");
+    CHECK(keel_sqlite_bind_int64(param, 1, 9) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(param) == KEEL_SQLITE_ROW && keel_sqlite_column_int64(param, 0) == 9);
+    CHECK(keel_sqlite_finalize(param) == KEEL_SQLITE_OK);
+
+    exec(db, "CREATE TABLE source (x)");
+    exec(db, "CREATE TABLE log (x)");
+    exec(db, "CREATE TEMPORARY TRIGGER log_it AFTER INSERT ON source BEGIN "
+             "INSERT INTO log VALUES (CASE WHEN new.x = 1 THEN 10 ELSE 0 END); "
+             "INSERT INTO log VALUES (20); /* end of body */ END; -- tail");
+    exec(db, "INSERT INTO source VALUES (1)");
+    CHECK(scalar_int(db, "SELECT sum(x) FROM log") == 30);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_prepare(db, "CREATE TEMP TRIGGER extra AFTER INSERT ON source BEGIN "
+                                  "INSERT INTO log VALUES (1); END; SELECT 1") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR && keel_rt_audit_oom_hits() == 0);
+    keel_rt_audit_oom_disarm();
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_handle_reuse() {
+    const Audit initial;
+    keel_rt_audit_oom_arm(1);
+    CHECK(keel_sqlite_open(":memory:", read_write) == 0);
+    CHECK(keel_sqlite_errcode(0) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    initial.unchanged();
+
+    const int64_t db = open();
+    std::array<int64_t, 7> statements;
+    for (auto& stmt : statements) stmt = prepare(db, "SELECT 1");
+    const Audit full;
+    keel_rt_audit_oom_arm(1);
+    CHECK(keel_sqlite_prepare(db, "SELECT 2") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    full.unchanged();
+    const int64_t extra = prepare(db, "SELECT 2");
+    CHECK(keel_sqlite_finalize(extra) == KEEL_SQLITE_OK);
+    const int64_t reused = prepare(db, "SELECT 3");
+    CHECK(reused != extra && keel_sqlite_step(extra) == KEEL_SQLITE_CLOSED);
+    CHECK(keel_sqlite_finalize(extra) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(reused) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_column_int64(reused, 0) == 3);
+
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    initial.unchanged();
+    const int64_t fresh = open();
+    CHECK(fresh != db && keel_sqlite_is_open(db) == 0 && keel_sqlite_is_open(fresh) == 1);
+    CHECK(keel_sqlite_busy_timeout(db, 0) == KEEL_SQLITE_CLOSED);
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    for (const auto stmt : statements) {
+        CHECK(keel_sqlite_stmt_is_open(stmt) == 0);
+        CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_CLOSED);
+    }
+    CHECK(keel_sqlite_close(fresh) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_wal_and_busy(const std::string& path) {
+    const Audit initial;
+    CHECK(keel_sqlite_open(path.c_str(), KEEL_SQLITE_OPEN_READWRITE) == 0);
+    CHECK(keel_sqlite_errcode(0) == KEEL_SQLITE_CANTOPEN);
+    CHECK(std::string_view(keel_sqlite_errmsg(0)).find("open") != std::string_view::npos);
+    initial.unchanged();
+    const int64_t writer = open(path.c_str());
+    CHECK(scalar_text(writer, "PRAGMA journal_mode=WAL") == "wal");
+    exec(writer, "CREATE TABLE data (x)");
+    exec(writer, "INSERT INTO data VALUES (1)");
+    const int64_t reader = open(path.c_str(), KEEL_SQLITE_OPEN_READWRITE);
+    CHECK(keel_sqlite_busy_timeout(reader, 1) == KEEL_SQLITE_OK);
+
+    exec(writer, "BEGIN IMMEDIATE");
+    exec(writer, "INSERT INTO data VALUES (2)");
+    CHECK(scalar_int(reader, "SELECT count(*) FROM data") == 1);
+    const int64_t begin = prepare(reader, "BEGIN IMMEDIATE");
+    CHECK(keel_sqlite_step(begin) == KEEL_SQLITE_BUSY);
+    CHECK(keel_sqlite_errcode(reader) == KEEL_SQLITE_BUSY);
+    CHECK(keel_sqlite_reset(begin) == KEEL_SQLITE_BUSY);
+    exec(writer, "COMMIT");
+    CHECK(keel_sqlite_step(begin) == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(begin) == KEEL_SQLITE_OK);
+    exec(reader, "ROLLBACK");
+    CHECK(scalar_int(reader, "SELECT sum(x) FROM data") == 3);
+
+    // A blocked step on one connection must not hold the handle registry
+    // or prevent a different connection from releasing the writer lock.
+    CHECK(keel_sqlite_busy_timeout(reader, 2000) == KEEL_SQLITE_OK);
+    exec(writer, "BEGIN IMMEDIATE");
+    const int64_t waiting = prepare(reader, "BEGIN IMMEDIATE");
+    std::promise<void> starting;
+    auto started = starting.get_future();
+    auto step = std::async(std::launch::async, [&] {
+        starting.set_value();
+        return keel_sqlite_step(waiting);
+    });
+    started.wait();
+    CHECK(step.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout);
+    exec(writer, "COMMIT");
+    CHECK(step.get() == KEEL_SQLITE_DONE);
+    CHECK(keel_sqlite_finalize(waiting) == KEEL_SQLITE_OK);
+    exec(reader, "ROLLBACK");
+    CHECK(keel_sqlite_close(reader) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_close(writer) == KEEL_SQLITE_OK);
+
+    const int64_t readonly = open(path.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_int(readonly, "SELECT count(*) FROM data") == 2);
+    CHECK(keel_sqlite_close(readonly) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_oom_rollback(const std::string& path) {
+    const Audit initial;
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_open(":memory:", read_write) == 0);
+    CHECK(keel_sqlite_errcode(0) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    initial.unchanged();
+
+    const int64_t db = open(path.c_str());
+    exec(db, "BEGIN IMMEDIATE");
+    exec(db, "INSERT INTO data VALUES (99)");
+    const Audit active;
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_prepare(db, "SELECT 1") == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    active.unchanged();
+
+    const int64_t stmt = prepare(db, "SELECT x'010002' UNION ALL SELECT ?");
+    const Audit prepared;
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_bind_text(stmt, 1, "hello") == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1);
+    prepared.unchanged();
+    CHECK(keel_sqlite_bind_text(stmt, 1, "hello") == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_ROW);
+    const int64_t buffer = keel_bytes_create_owned(0);
+    CHECK(buffer != 0);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_column_blob_into(stmt, 0, buffer) == -1);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    CHECK(keel_bytes_len(buffer) == 0);
+    keel_bytes_destroy(buffer);
+    prepared.unchanged();
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_step(stmt) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    keel_rt_audit_oom_disarm();
+    initial.unchanged();
+
+    const int64_t reopened = open(path.c_str());
+    CHECK(scalar_int(reopened, "SELECT sum(x) FROM data") == 3);
+    CHECK(keel_sqlite_close(reopened) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_returning_rollback(const std::string& path) {
+    const Audit initial;
+    const int64_t db = open(path.c_str());
+    exec(db, "CREATE TABLE returned_values (x)");
+    const int64_t unrelated = prepare(db, "COMMIT");
+    const int64_t insert = prepare(db, "INSERT INTO returned_values VALUES (99) RETURNING x");
+    CHECK(keel_sqlite_get_autocommit(db) == 1);
+    CHECK(keel_sqlite_begin_rows(insert) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_get_autocommit(db) == 0);
+    CHECK(keel_sqlite_step(insert) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_column_int64(insert, 0) == 99);
+    CHECK(keel_sqlite_step(unrelated) == KEEL_SQLITE_BUSY);
+
+    const int64_t name = keel_bytes_create_owned(0);
+    CHECK(name != 0);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_column_name_into(insert, 0, name) == -1);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    keel_bytes_destroy(name);
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    initial.unchanged();
+
+    const int64_t reopened = open(path.c_str());
+    CHECK(scalar_int(reopened, "SELECT count(*) FROM returned_values") == 0);
+    const int64_t retry = prepare(reopened, "INSERT INTO returned_values VALUES (99) RETURNING x");
+    CHECK(keel_sqlite_begin_rows(retry) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_step(retry) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_step(retry) == KEEL_SQLITE_DONE);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_finish_rows(retry) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+    CHECK(keel_sqlite_abort_rows(retry) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_get_autocommit(reopened) == 1);
+    CHECK(scalar_int(reopened, "SELECT count(*) FROM returned_values") == 0);
+    CHECK(keel_sqlite_finalize(retry) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_close(reopened) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+} // namespace
+
+int main() {
+    if (keel_sqlite_backend_status() == KEEL_SQLITE_UNAVAILABLE) {
+        std::cout << "SQLite3 runtime library unavailable\n";
+        return 77;
+    }
+    const Audit audit;
+    CHECK(audit.bytes == 0 && audit.handles == 0);
+    test_typed_memory();
+    test_sql_errors_and_scripts();
+    test_single_statement_preflight();
+    test_handle_reuse();
+    const TempDir temp;
+    const auto path = (temp.path / "wal.sqlite3").string();
+    test_wal_and_busy(path);
+    test_oom_rollback(path);
+    test_returning_rollback(path);
+    audit.unchanged();
+}

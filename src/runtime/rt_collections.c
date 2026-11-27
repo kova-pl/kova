@@ -96,13 +96,13 @@ static void typed_heap_free(void* data, size_t size) {
     keel_rt_audit_resize(size, 0);
 }
 
-KEEL_WASM_ABI int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
+static int64_t typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap,
+                                void* arena) {
     if (elem_size <= 0 || (uint64_t)elem_size > byte_limit() || elem_align <= 0 ||
         (elem_align & (elem_align - 1)) != 0 || elem_size % elem_align != 0 || initial_cap < 0) {
         return 0;
     }
 
-    void* arena = scoped_arena();
     typed_buf_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
                                : keel_rt_audit_malloc(sizeof(*buffer));
     if (!buffer) return 0;
@@ -115,6 +115,14 @@ KEEL_WASM_ABI int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_alig
         return 0;
     }
     return handle;
+}
+
+KEEL_WASM_ABI int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
+    return typed_buf_create(elem_size, elem_align, initial_cap, scoped_arena());
+}
+
+KEEL_WASM_ABI int64_t keel_typed_buf_create_owned(int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
+    return typed_buf_create(elem_size, elem_align, initial_cap, NULL);
 }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) {

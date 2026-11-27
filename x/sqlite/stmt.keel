@@ -1,0 +1,284 @@
+//! Prepared statements, positional bindings, and typed row snapshots.
+
+package x.sqlite
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.internal.rt.{keel_sqlite_stmt_is_open, keel_sqlite_bind_parameter_count, keel_sqlite_bind_null, keel_sqlite_bind_int64,
+    keel_sqlite_bind_double, keel_sqlite_bind_text, keel_sqlite_bind_blob, keel_sqlite_step, keel_sqlite_step_rows,
+    keel_sqlite_reset, keel_sqlite_clear_bindings, keel_sqlite_finalize, keel_sqlite_column_count,
+    keel_sqlite_column_name_into, keel_sqlite_column_type, keel_sqlite_column_int64, keel_sqlite_column_double,
+    keel_sqlite_column_text_into, keel_sqlite_column_blob_into, keel_sqlite_changes, keel_sqlite_total_changes,
+    keel_sqlite_last_insert_rowid, keel_sqlite_begin_rows, keel_sqlite_finish_rows, keel_sqlite_abort_rows}
+
+// Closing a statement invalidates all copies of its handle. Serialize
+// related statement and connection operations together.
+pub struct SqliteStmt {
+    db: SqliteDb,
+    handle: i64,
+}
+
+impl SqliteStmt {
+    fn require_open(self) -> Result[i64, SqliteError] {
+        if unsafe { keel_sqlite_stmt_is_open(self.handle) } == 0 { return Err(sqlite_closed()) }
+        return Ok(self.handle)
+    }
+
+    // Bindings are one-based and copied by SQLite. Blobs remain caller-owned.
+    pub fn bind_null(self, index: i64) -> Result[void, SqliteError] {
+        return self.bind(index, SqliteValue.Null)
+    }
+
+    pub fn bind_int(self, index: i64, value: i64) -> Result[void, SqliteError] {
+        return self.bind(index, SqliteValue.Int(value))
+    }
+
+    pub fn bind_float(self, index: i64, value: f64) -> Result[void, SqliteError] {
+        return self.bind(index, SqliteValue.Float(value))
+    }
+
+    pub fn bind_text(self, index: i64, value: String) -> Result[void, SqliteError] {
+        return self.bind(index, SqliteValue.Text(value))
+    }
+
+    pub fn bind_blob(self, index: i64, value: ByteBuffer) -> Result[void, SqliteError] {
+        return self.bind(index, SqliteValue.Blob(value))
+    }
+
+    pub fn bind(self, index: i64, value: SqliteValue) -> Result[void, SqliteError] {
+        let stmt = try self.require_open()
+        return SqliteCursor { db: self.db, stmt: stmt }.bind(index, value)
+    }
+
+    // True means a row is available. False means execution finished.
+    // Autocommit RETURNING writes commit when execution finishes. Abandoning
+    // the statement or failing to read a row rolls back its write.
+    // Call reset before executing the statement again.
+    pub fn step(self) -> Result[bool, SqliteError] {
+        let stmt = try self.require_open()
+        let cursor = SqliteCursor { db: self.db, stmt: stmt }
+        let status = unsafe { keel_sqlite_step_rows(stmt) }
+        let has_row = cursor.step_result(status) catch |error| {
+            cursor.abort_rows()
+            return Err(error)
+        }
+        return Ok(has_row)
+    }
+
+    // Resets the cursor and keeps its bindings. SQLite may report a previous
+    // step error even though the cursor has been successfully reset.
+    pub fn reset(self) -> Result[void, SqliteError] {
+        let stmt = try self.require_open()
+        return self.db.check(unsafe { keel_sqlite_reset(stmt) })
+    }
+
+    pub fn clear_bindings(self) -> Result[void, SqliteError] {
+        let stmt = try self.require_open()
+        return self.db.check(unsafe { keel_sqlite_clear_bindings(stmt) })
+    }
+
+    pub fn close(self) -> Result[void, SqliteError] {
+        return SqliteCursor { db: self.db, stmt: self.handle }.close()
+    }
+
+    // Snapshot the current row after a successful step. Destroy it after use.
+    pub fn row(self) -> Result[SqliteRows, SqliteError] {
+        let stmt = try self.require_open()
+        let cursor = SqliteCursor { db: self.db, stmt: stmt }
+        let rows = cursor.row() catch |error| {
+            cursor.abort_rows()
+            return Err(error)
+        }
+        return Ok(rows)
+    }
+}
+
+enum SqliteColumnCopy { Name, Text, Blob }
+
+// A short-lived cursor for internal exchanges. Its owner always finalizes it.
+struct SqliteCursor {
+    db: SqliteDb,
+    stmt: i64,
+}
+
+impl SqliteCursor {
+    fn close(self) -> Result[void, SqliteError] {
+        return self.db.check(unsafe { keel_sqlite_finalize(self.stmt) })
+    }
+
+    fn step(self) -> Result[bool, SqliteError] {
+        return self.step_result(unsafe { keel_sqlite_step(self.stmt) })
+    }
+
+    fn step_result(self, status: i32) -> Result[bool, SqliteError] {
+        if status == 100 { return Ok(true) }
+        if status == 101 { return Ok(false) }
+        if status == -2 { return Err(sqlite_closed()) }
+        return Err(self.db.failure())
+    }
+
+    fn abort_rows(self) -> void {
+        if unsafe { keel_sqlite_abort_rows(self.stmt) } != 0 {
+            self.db.close() catch |_| {}
+        }
+    }
+
+    fn row(self) -> Result[SqliteRows, SqliteError] {
+        let mut rows = try self.describe()
+        self.append_row(rows) catch |error| {
+            rows.destroy()
+            return Err(error)
+        }
+        rows.count = 1
+        return Ok(rows)
+    }
+
+    fn bind_all(self, params: Vec[SqliteValue]) -> Result[void, SqliteError] {
+        let expected = unsafe { keel_sqlite_bind_parameter_count(self.stmt) } as i64
+        if expected < 0 { return Err(sqlite_closed()) }
+        if params.len() != expected {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite parameter count does not match"))
+        }
+        let mut i = 0
+        while i < expected {
+            let value = params.get(i) orelse { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite parameter is missing")) }
+            try self.bind(i + 1, value)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn bind(self, index: i64, value: SqliteValue) -> Result[void, SqliteError] {
+        let stmt = self.stmt
+        let status = unsafe {
+            match value {
+                SqliteValue.Null => keel_sqlite_bind_null(stmt, index),
+                SqliteValue.Int(n) => keel_sqlite_bind_int64(stmt, index, n),
+                SqliteValue.Float(n) => keel_sqlite_bind_double(stmt, index, n),
+                SqliteValue.Text(text) => keel_sqlite_bind_text(stmt, index, text),
+                SqliteValue.Blob(blob) => keel_sqlite_bind_blob(stmt, index, blob.runtime_handle()),
+            }
+        }
+        return self.db.check(status)
+    }
+
+    fn describe(self) -> Result[SqliteRows, SqliteError] {
+        let mut rows = SqliteRows.empty()
+        let width = unsafe { keel_sqlite_column_count(self.stmt) } as i64
+        if width < 0 { return Err(sqlite_closed()) }
+        if width == 0 { return Ok(rows) }
+        let names = Vec[ByteBuffer].try_owned_with_capacity(width) orelse { return Err(self.db.memory()) }
+        let cells = Vec[SqliteCell].try_owned_with_capacity(0) orelse {
+            names.destroy()
+            return Err(self.db.memory())
+        }
+        rows.columns = Some(SqliteColumns { names: names, cells: cells })
+        let mut col = 0
+        while col < width {
+            let name = self.read_bytes(col, SqliteColumnCopy.Name) catch |error| {
+                rows.destroy()
+                return Err(error)
+            }
+            names.push(name)
+            col += 1
+        }
+        return Ok(rows)
+    }
+
+    fn append_row(self, rows: SqliteRows) -> Result[void, SqliteError] {
+        let columns = rows.columns orelse {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite statement has no current row"))
+        }
+        let cells = columns.cells
+        let width = columns.names.len()
+        if !cells.try_reserve(cells.len() + width) { return Err(self.db.memory()) }
+        let mut col = 0
+        while col < width {
+            cells.push(try self.read_cell(col))
+            col += 1
+        }
+        return Ok(void)
+    }
+
+    fn read_cell(self, col: i64) -> Result[SqliteCell, SqliteError] {
+        let stmt = self.stmt
+        let kind = unsafe { keel_sqlite_column_type(stmt, col) }
+        match kind {
+            1 => { return Ok(SqliteCell.Int(unsafe { keel_sqlite_column_int64(stmt, col) })) },
+            2 => { return Ok(SqliteCell.Float(unsafe { keel_sqlite_column_double(stmt, col) })) },
+            3 => {
+                let text = try self.read_bytes(col, SqliteColumnCopy.Text)
+                return Ok(SqliteCell.Text(text))
+            },
+            4 => {
+                let blob = try self.read_bytes(col, SqliteColumnCopy.Blob)
+                return Ok(SqliteCell.Blob(blob))
+            },
+            5 => { return Ok(SqliteCell.Null) },
+            -2 => { return Err(sqlite_closed()) },
+            _ => { return Err(self.db.failure()) },
+        }
+    }
+
+    fn read_bytes(self, col: i64, content: SqliteColumnCopy) -> Result[ByteBuffer, SqliteError] {
+        let bytes = Bytes.owned_with_capacity(0) catch |_| { return Err(self.db.memory()) }
+        let buffer = bytes.runtime_handle()
+        let status = unsafe {
+            match content {
+                SqliteColumnCopy.Name => keel_sqlite_column_name_into(self.stmt, col, buffer),
+                SqliteColumnCopy.Text => keel_sqlite_column_text_into(self.stmt, col, buffer),
+                SqliteColumnCopy.Blob => keel_sqlite_column_blob_into(self.stmt, col, buffer),
+            }
+        }
+        if status != 0 {
+            bytes.destroy()
+            if unsafe { keel_sqlite_stmt_is_open(self.stmt) } == 0 { return Err(sqlite_closed()) }
+            return Err(self.db.failure())
+        }
+        return Ok(bytes)
+    }
+
+    fn run(self, want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        if want_rows {
+            try self.db.check(unsafe { keel_sqlite_begin_rows(self.stmt) })
+        }
+        let rows = self.collect(want_rows) catch |error| {
+            if want_rows { self.abort_rows() }
+            return Err(error)
+        }
+        return Ok(rows)
+    }
+
+    fn collect(self, want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        let db = try self.db.require_open()
+        let before = unsafe { keel_sqlite_total_changes(db) }
+        let mut has_row = try self.step()
+        // Stepping may recompile the statement if its schema has changed.
+        let mut rows = if want_rows { try self.describe() } else { SqliteRows.empty() }
+        while has_row {
+            if want_rows {
+                self.append_row(rows) catch |error| {
+                    rows.destroy()
+                    return Err(error)
+                }
+                rows.count += 1
+            }
+            has_row = self.step() catch |error| {
+                rows.destroy()
+                return Err(error)
+            }
+        }
+        let after = unsafe { keel_sqlite_total_changes(db) }
+        rows.result = SqliteExecResult {
+            affected_rows: if before == after { 0 } else { unsafe { keel_sqlite_changes(db) } },
+            last_insert_rowid: unsafe { keel_sqlite_last_insert_rowid(db) },
+        }
+        if want_rows {
+            self.db.check(unsafe { keel_sqlite_finish_rows(self.stmt) }) catch |error| {
+                rows.destroy()
+                return Err(error)
+            }
+        }
+        return Ok(rows)
+    }
+}
