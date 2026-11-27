@@ -173,6 +173,7 @@ struct State {
             then_view: || Canvas(CanvasProps {}),
             else_view: || Canvas(CanvasProps {}),
         }),
+        Text(TextProps { text: Rx.const(Rx[String].from_signal(state.label, "initial").peek_once()) }),
     ] })
 }
 """)
@@ -181,7 +182,10 @@ struct State {
         (9, 1, 4, 8, 4),
         (9, 2, 12, 8, 4),
     ]
-    root, label = unit["templates"][0]["nodes"]
+    root, label, snapshot = unit["templates"][0]["nodes"]
+    assert not snapshot["rx_bindings"]
+    initial, = [p["value"]["text"] for p in snapshot["props"] if p["property_id"] == 9]
+    assert initial == "initial"
     read, = label["rx_bindings"][0]["expression"]
     assert read["op"] == 2 and read["import_idx"] == 0
     branch, = [edge for edge in root["children"] if edge["kind"] == 1]
