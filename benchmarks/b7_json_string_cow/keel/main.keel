@@ -1,0 +1,251 @@
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.fs.{OsFs}
+import std.internal.rt.{keel_str_address}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.mem.{ArenaMgr}
+import std.os.{args}
+import std.task.{monotonic_now_ns}
+import std.text.{parse_i64}
+
+struct Item {
+    sku: String,
+    qty: i64,
+    keep: bool,
+    payload: String,
+}
+
+struct Record {
+    id: i64,
+    status: String,
+    currency: String,
+    description: String,
+    active: bool,
+    tags: Vec[String],
+    items: Vec[Item],
+}
+
+fn field(cursor: JsonCursor, key: String) -> Result[void, JsonDecodeErr] {
+    let actual = (try cursor.next_object_field()) orelse { return Err(JsonDecodeErr.InvalidSyntax) }
+    if actual != key { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(void)
+}
+
+fn end_object(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    if (try cursor.next_object_field()).is_some() { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(void)
+}
+
+fn read_item(cursor: JsonCursor) -> Result[Item, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    try field(cursor, "sku")
+    let sku = try cursor.read_string()
+    try field(cursor, "qty")
+    let qty = try cursor.read_i64()
+    try field(cursor, "keep")
+    let keep = try cursor.read_bool()
+    try field(cursor, "payload")
+    let payload = try cursor.read_string()
+    try end_object(cursor)
+    return Ok(Item { sku: sku, qty: qty, keep: keep, payload: payload })
+}
+
+fn read_record(cursor: JsonCursor) -> Result[Record, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    try field(cursor, "id")
+    let id = try cursor.read_i64()
+    try field(cursor, "status")
+    let status = try cursor.read_string()
+    try field(cursor, "currency")
+    let currency = try cursor.read_string()
+    try field(cursor, "description")
+    let description = try cursor.read_string()
+    try field(cursor, "active")
+    let active = try cursor.read_bool()
+    try field(cursor, "tags")
+    try cursor.expect_array_start()
+    let tags = Vec[String].with_capacity(4)
+    while try cursor.next_array_elem() {
+        tags.push(try cursor.read_string())
+    }
+    try field(cursor, "items")
+    try cursor.expect_array_start()
+    let items = Vec[Item].with_capacity(8)
+    while try cursor.next_array_elem() {
+        items.push(try read_item(cursor))
+    }
+    try end_object(cursor)
+    return Ok(Record {
+        id: id, status: status, currency: currency, description: description,
+        active: active, tags: tags, items: items,
+    })
+}
+
+fn transform(mut record: Record) -> i64 {
+    record.status = if record.status == "new" && record.active { "processed" } else { "queued" }
+    record.description = record.description ++ " | validated"
+    record.active = !record.active
+    record.tags.push("audited")
+    let mut sum = record.id
+    let mut kept = 0
+    let count = record.items.len()
+    for i in 0..count {
+        let mut item = record.items[i]
+        if item.keep {
+            item.qty += record.id % 7
+            item.payload = item.payload ++ " | checked"
+            sum += item.qty
+            let _written = record.items.set(kept, item)
+            kept += 1
+        }
+    }
+    for _removed in kept..count {
+        let _dropped = record.items.pop()
+    }
+    record.items.push(Item { sku: "audit", qty: 1, keep: true, payload: record.description })
+    return sum + 1
+}
+
+fn serialize(record: Record) -> String {
+    let mut tags = JsonBuilder.create()
+    defer tags.close()
+    tags.begin_array()
+    for i in 0..record.tags.len() {
+        tags.elem_str(record.tags[i])
+    }
+    tags.end_array()
+
+    let mut items = JsonBuilder.create()
+    defer items.close()
+    items.begin_array()
+    for i in 0..record.items.len() {
+        let item = record.items[i]
+        items.begin_object()
+        items.field_str("sku", item.sku)
+        items.field_i64("qty", item.qty)
+        items.field_bool("keep", item.keep)
+        items.field_str("payload", item.payload)
+        items.end_object()
+    }
+    items.end_array()
+
+    let mut out = JsonBuilder.create()
+    defer out.close()
+    out.begin_object()
+    out.field_i64("id", record.id)
+    out.field_str("status", record.status)
+    out.field_str("currency", record.currency)
+    out.field_str("description", record.description)
+    out.field_bool("active", record.active)
+    out.field_raw("tags", tags.finish())
+    out.field_raw("items", items.finish())
+    out.end_object()
+    return out.finish()
+}
+
+fn hash_line(text: String, initial: u64) -> u64 {
+    let address = unsafe { keel_str_address(text) }
+    let mut hash = initial
+    for i in 0..text.len() {
+        let byte = unsafe { ptr_load[u8](address, i) }
+        hash = (hash ^ byte as u64).wrapping_mul(1099511628211)
+    }
+    return (hash ^ 10).wrapping_mul(1099511628211)
+}
+
+fn json_work(path: String, count: i64) -> i64 {
+    let start = monotonic_now_ns()
+    let fs = OsFs.open(".") catch |_| { return 1 }
+    defer fs.destroy()
+    let fixture = fs.read_to_string(path, 128 * 1024 * 1024) catch |_| { return 1 }
+    let cursor = JsonCursor.create(fixture)
+    let mut hash: u64 = 14695981039346656037
+    let mut sum = 0
+    for i in 0..count {
+        let arena = ArenaMgr.create(65536)
+        defer arena.destroy()
+        with (mem: arena) {
+            let mut record = read_record(cursor) catch |_| {
+                println("JSON decode failed at record " ++ fmt_i64(i))
+                return 1
+            }
+            sum += transform(mut record)
+            hash = hash_line(serialize(record), hash)
+        }
+    }
+    cursor.expect_eof() catch |_| { return 1 }
+    let elapsed = monotonic_now_ns() - start
+    println("json " ++ fmt_u64(hash) ++ " " ++ fmt_i64(sum) ++ " " ++ fmt_i64(elapsed) ++ " -1")
+    return 0
+}
+
+fn sample(values: Vec[i64], payload: Vec[String], index: i64) -> i64 {
+    let s = payload[index % 256]
+    return values[index] + s.len() + (s[s.len() - 1] as i64)
+}
+
+fn increment(mut values: Vec[i64], index: i64, delta: i64) -> void {
+    values[index] = values[index] + delta
+}
+
+fn cow_work(phase: String, count: i64) -> i64 {
+    let unique = phase == "unique_inplace"
+    let shared = phase == "shared_read"
+    if !(unique || shared || phase == "fork_write") { return 1 }
+
+    let arena = ArenaMgr.create(262144)
+    defer arena.destroy()
+    let mut sum = 0
+    let mut elapsed = 0
+    with (mem: arena) {
+        let mut values = Vec[i64].with_capacity(1024)
+        for i in 0..1024 { values.push(3 * i + 1) }
+        let payload = Vec[String].with_capacity(256)
+        for i in 0..256 {
+            let label = "slot-" ++ fmt_i64(i)
+            let suffix = "-retained warehouse payload for inventory reconciliation and carrier handoff"
+            payload.push(if i % 2 == 0 { label } else { label ++ suffix })
+        }
+        let used = arena.used()
+        let start = monotonic_now_ns()
+        for i in 0..count {
+            let index = (i * 17 + 5) % 1024
+            let delta = i % 13 + 1
+            if unique {
+                increment(mut values, index, delta)
+                sum += sample(values, payload, index)
+            } else if shared {
+                for consumer in 0..4 {
+                    sum += sample(values, payload, (index + consumer * 257) % 1024)
+                }
+            } else {
+                let original = values[index]
+                // Use owned storage so the snapshot can be destroyed after this write.
+                let mut snapshot = Vec[i64].try_owned_with_capacity(1024) orelse { return 1 }
+                snapshot.extend(values)
+                increment(mut snapshot, index, delta)
+                sum += sample(snapshot, payload, index) + snapshot[(index + 1) % 1024] + values[index]
+                snapshot.destroy()
+                if values[index] != original { return 1 }
+            }
+        }
+        elapsed = monotonic_now_ns() - start
+        if (unique || shared) && arena.used() != used { return 1 }
+    }
+    println(phase ++ " " ++ fmt_i64(sum) ++ " " ++ fmt_i64(elapsed) ++ " -1")
+    return 0
+}
+
+fn main() -> i64 {
+    assert_eq(sizeof[String](), 24)
+    let argv = args()
+    defer argv.destroy()
+    let phase = argv.get(1) orelse { return 1 }
+    let count = parse_i64(argv.get(2) orelse { return 1 }) orelse { return 1 }
+    if count <= 0 { return 1 }
+    if phase == "json" {
+        let path = argv.get(3) orelse { return 1 }
+        return json_work(path, count)
+    }
+    return cow_work(phase, count)
+}
