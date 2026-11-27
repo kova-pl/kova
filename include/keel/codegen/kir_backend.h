@@ -56,6 +56,9 @@ int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_
 int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                    const char* graph_format, const char* header_path, int64_t dump_ir,
                                    const char* target_triple);
+int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                       const char* graph_format, const char* header_path, int64_t dump_ir,
+                                       const char* target_triple, int64_t wasm_debug);
 int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc);
 
 int64_t keel_host_dispatch_tool(int argc, char** argv);

@@ -4504,8 +4504,8 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
                                      "--export-if-defined=keel_wasm_last_trap_message"});
         }
     }
-    if (!opts.wasm_debug && (opts.shared_library || opts.opt_level > 0 || opts.release_opt))
-        args.push_back("--strip-all");
+    const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
+    if (!opts.wasm_debug && (opts.shared_library || optimized)) args.push_back("--strip-all");
     args.insert(args.end(), {"-o", out_path.c_str()});
     for (const auto& object : obj_paths) args.push_back(object.c_str());
     for (const auto& library : extra_libs) args.push_back(library.c_str());
@@ -4594,7 +4594,8 @@ bool append_wasm_archive_exports(const std::string& path, std::vector<std::strin
 }
 
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries) {
-    if (normalized_target(target_triple).getOS() == llvm::Triple::WASIp2) {
+    const auto triple = normalized_target(target_triple);
+    if (triple.isWasm() && !triple.isArch64Bit() && triple.getOS() == llvm::Triple::WASIp2) {
         if (auto wasi = find_wasm_archive("libkeel_rt_wasip2.a"); !wasi.empty())
             libraries.push_back(std::move(wasi));
     }
@@ -8505,6 +8506,13 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
 extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                                const char* graph_format, const char* header_path, int64_t dump_ir,
                                                const char* target_triple) {
+    return keel_backend_inspect_kir_target(kir_text, opt_level, emit_llvm, graph_format, header_path, dump_ir,
+                                           target_triple, 0);
+}
+
+extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                                   const char* graph_format, const char* header_path, int64_t dump_ir,
+                                                   const char* target_triple, int64_t wasm_debug) {
     sema::TypePool types;
     std::optional<sema::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
@@ -8533,6 +8541,7 @@ extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt
         std::string llvm_ir;
         const CodegenOptions options{.opt_level = static_cast<int>(opt_level),
                                      .target_triple = target_triple ? target_triple : "",
+                                     .wasm_debug = wasm_debug != 0,
                                      .contracts = &source.contracts};
         if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, options, &source.locations)) {
             std::cerr << "error[E0300]: " << error << '\n';
