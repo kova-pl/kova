@@ -376,6 +376,102 @@ void test_scheduler_destroy_releases_parked_task() {
             "destroying a parked task must release its frame slab");
 }
 
+void test_scheduler_destroy_drains_ready_and_timer_tasks() {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    std::atomic<int> destroyed{0};
+    std::atomic<int> ready_resumed{0};
+    struct ReadyCoro {
+        keel_sl_resume_fn_t resume;
+        keel_sl_destroy_fn_t destroy;
+        std::atomic<int>* resumed;
+    };
+    ReadyCoro ready_task{
+        [](void* handle) {
+            static_cast<ReadyCoro*>(handle)->resumed->fetch_add(1, std::memory_order_relaxed);
+        },
+        [](void*) {},
+        &ready_resumed,
+    };
+    auto* timer_task =
+        new ParkedCoro{parked_coro_resume, parked_coro_destroy, &destroyed};
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(sched != nullptr, "local scheduler creation failed");
+    require(keel_sl_sched_spawn(sched, parked_coro_entry, timer_task) == KEEL_SPAWN_OK,
+            "timer task spawn failed");
+    const std::int64_t arm_deadline =
+        static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000);
+    require(keel_sl_sched_wait_idle(sched, arm_deadline) == 0,
+            "five-second sleep must remain timer-parked");
+
+    require(keel_sl_sched_spawn(sched, parked_coro_entry, &ready_task) == KEEL_SPAWN_OK,
+            "ready task spawn failed");
+    keel_sl_sched_destroy(sched);
+
+    require(ready_resumed.load() == 0, "scheduler destroy must not start a ready task");
+    require(destroyed.load() == 1,
+            "scheduler destroy must release the started timer-parked coroutine");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "destroying ready and timer tasks must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "destroying ready and timer tasks must release their frame slabs");
+}
+
+struct ChannelParkedCoro {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_mpmc_chan_t* channel;
+    int64_t received;
+    std::atomic<int>* destroyed;
+};
+
+void channel_parked_coro_resume(void* handle) {
+    auto* task = static_cast<ChannelParkedCoro*>(handle);
+    require(keel_sl_chan_recv_arm(reinterpret_cast<std::intptr_t>(task->channel),
+                                  reinterpret_cast<std::intptr_t>(&task->received)) ==
+                KEEL_SL_PENDING,
+            "channel receiver must park");
+}
+
+void channel_parked_coro_destroy(void* handle) {
+    auto* task = static_cast<ChannelParkedCoro*>(handle);
+    task->destroyed->fetch_add(1, std::memory_order_relaxed);
+    delete task;
+}
+
+void* channel_parked_coro_entry(void* arg) { return arg; }
+
+void test_scheduler_destroy_cancels_channel_wait() {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    std::atomic<int> destroyed{0};
+    keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+    require(channel != nullptr, "unbuffered channel creation failed");
+    auto* task = new ChannelParkedCoro{
+        channel_parked_coro_resume, channel_parked_coro_destroy, channel, 0, &destroyed};
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(sched != nullptr, "local scheduler creation failed");
+    require(keel_sl_sched_spawn(sched, channel_parked_coro_entry, task) == KEEL_SPAWN_OK,
+            "channel-parked task spawn failed");
+    const std::int64_t arm_deadline =
+        static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000);
+    require(keel_sl_sched_wait_idle(sched, arm_deadline) == 0,
+            "receiver must be parked on the channel");
+
+    keel_sl_sched_destroy(sched);
+    require(destroyed.load() == 1,
+            "scheduler destroy must release the channel-parked coroutine");
+    keel_wait_status_t status = KEEL_WAIT_PENDING;
+    (void)keel_mpmc_chan_try_send_status(channel, 7, &status);
+    keel_mpmc_chan_close(channel);
+    keel_mpmc_chan_destroy(channel);
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "canceling a channel wait must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "canceling a channel wait must release the task frame slab");
+}
+
 void test_negative_sleep_status() {
     require(keel_sl_sleep_try(-1) == KEEL_IO_OTHER,
             "negative sleep try must return KEEL_IO_OTHER");
@@ -767,6 +863,8 @@ int main(int argc, char** argv) {
     test_unbuffered_channel_ping_pong();
     test_buffered_close_drains_and_wakes();
     test_scheduler_destroy_releases_parked_task();
+    test_scheduler_destroy_drains_ready_and_timer_tasks();
+    test_scheduler_destroy_cancels_channel_wait();
     test_negative_sleep_status();
     test_manager_destroy_drains_native_tasks();
     test_ten_thousand_sleeping_tasks();

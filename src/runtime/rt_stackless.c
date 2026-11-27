@@ -42,6 +42,8 @@ struct keel_sl_sched {
 #endif
     keel_sl_task_t* ready_head;
     keel_sl_task_t* ready_tail;
+    keel_sl_task_t* channel_wait_head;
+    keel_sl_task_t* channel_wait_tail;
     keel_sl_task_t** timers;
     size_t timer_len;
     size_t timer_cap;
@@ -81,6 +83,9 @@ struct keel_sl_task {
     keel_carrier_wait_node_t wait_node;
     sl_wait_target_t wait_target;
     keel_sl_task_t* next_ready;
+    keel_sl_task_t* prev_channel_wait;
+    keel_sl_task_t* next_channel_wait;
+    int channel_wait_linked;
 };
 
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
@@ -431,6 +436,27 @@ static keel_sl_task_t* ready_pop(keel_sl_sched_t* sched) {
     return task;
 }
 
+static void channel_wait_link_locked(keel_sl_sched_t* sched, keel_sl_task_t* task) {
+    if (task->channel_wait_linked) return;
+    task->prev_channel_wait = sched->channel_wait_tail;
+    task->next_channel_wait = NULL;
+    if (sched->channel_wait_tail) sched->channel_wait_tail->next_channel_wait = task;
+    else sched->channel_wait_head = task;
+    sched->channel_wait_tail = task;
+    task->channel_wait_linked = 1;
+}
+
+static void channel_wait_unlink_locked(keel_sl_sched_t* sched, keel_sl_task_t* task) {
+    if (!task->channel_wait_linked) return;
+    if (task->prev_channel_wait) task->prev_channel_wait->next_channel_wait = task->next_channel_wait;
+    else sched->channel_wait_head = task->next_channel_wait;
+    if (task->next_channel_wait) task->next_channel_wait->prev_channel_wait = task->prev_channel_wait;
+    else sched->channel_wait_tail = task->prev_channel_wait;
+    task->prev_channel_wait = NULL;
+    task->next_channel_wait = NULL;
+    task->channel_wait_linked = 0;
+}
+
 static void sl_wait_retain(keel_wake_target_t* target) { (void)target; }
 
 static void sl_wait_release(keel_wake_target_t* target) { (void)target; }
@@ -447,6 +473,7 @@ static void sl_wait_wake(keel_wake_target_t* target) {
     keel_sl_sched_t* sched = task->sched;
     sl_lock(sched);
     task->wait_armed = 0;
+    channel_wait_unlink_locked(sched, task);
     if (!task->destroying) {
         if (task->state == KEEL_SL_RUNNING) {
             task->rearm_ready = 1;
@@ -548,7 +575,7 @@ static void* sl_worker_main(void* arg) {
             int64_t now = sl_now_ns();
             move_due_timers(sched, now);
             if (sched->ready_head) break;
-            if (sched->shutting_down && sched->active == 0) {
+            if (sched->shutting_down) {
                 sl_unlock(sched);
                 return NULL;
             }
@@ -569,7 +596,7 @@ static DWORD WINAPI sl_worker_main(LPVOID arg) {
             int64_t now = sl_now_ns();
             move_due_timers(sched, now);
             if (sched->ready_head) break;
-            if (sched->shutting_down && sched->active == 0) {
+            if (sched->shutting_down) {
                 sl_unlock(sched);
                 return 0;
             }
@@ -642,12 +669,13 @@ keel_sl_sched_t* keel_sl_sched_create_local(size_t max_tasks) {
     return sched_create_common(max_tasks, true);
 }
 
-static void task_destroy_idle(keel_sl_task_t* task) {
+static void task_destroy_idle(keel_sl_sched_t* sched, keel_sl_task_t* task) {
     if (!task) return;
-    keel_sl_sched_t* sched = task->sched;
     sl_lock(sched);
     task->destroying = 1;
+    channel_wait_unlink_locked(sched, task);
     int wait_armed = task->wait_armed;
+    task->wait_armed = 0;
     sl_unlock(sched);
     if (wait_armed) {
         if (task->wait_is_send) {
@@ -657,16 +685,17 @@ static void task_destroy_idle(keel_sl_task_t* task) {
             keel_mpmc_chan_wait_op_cancel_recv((keel_mpmc_chan_t*)(intptr_t)task->wait_channel,
                                                &task->wait_op, &task->wait_node);
         }
-        task->wait_armed = 0;
     }
+    keel_sl_task_t* previous = sl_current_task;
     sl_current_task = task;
     if (task->handle) {
         keel_sl_coro_destroy(task->handle);
         task->handle = NULL;
     }
-    sl_current_task = NULL;
+    sl_current_task = previous;
     keel_async_slab_destroy(&task->slab);
     atomic_fetch_sub_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    if (sched->active > 0) sched->active -= 1;
     free(task);
 }
 
@@ -685,8 +714,8 @@ void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
             }
         }
         free(sched->workers);
+        sched->workers = NULL;
     }
-    DeleteCriticalSection(&sched->lock);
 #else
     if (sched->workers) {
         sl_lock(sched);
@@ -697,13 +726,37 @@ void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
             pthread_join(sched->workers[i], NULL);
         }
         free(sched->workers);
+        sched->workers = NULL;
     }
+#endif
+    while (sched->channel_wait_head) {
+        keel_sl_task_t* task = sched->channel_wait_head;
+        sl_lock(sched);
+        task->destroying = 1;
+        channel_wait_unlink_locked(sched, task);
+        int wait_armed = task->wait_armed;
+        task->wait_armed = 0;
+        sl_unlock(sched);
+        if (wait_armed) {
+            if (task->wait_is_send) {
+                keel_mpmc_chan_wait_op_cancel_send((keel_mpmc_chan_t*)(intptr_t)task->wait_channel,
+                                                   &task->wait_op, &task->wait_node);
+            } else {
+                keel_mpmc_chan_wait_op_cancel_recv((keel_mpmc_chan_t*)(intptr_t)task->wait_channel,
+                                                   &task->wait_op, &task->wait_node);
+            }
+        }
+        task_destroy_idle(sched, task);
+    }
+    while (sched->ready_head) task_destroy_idle(sched, ready_pop(sched));
+    while (sched->timer_len > 0) task_destroy_idle(sched, timer_pop(sched));
+    free(sched->timers);
+#if defined(_WIN32)
+    DeleteCriticalSection(&sched->lock);
+#else
     pthread_cond_destroy(&sched->cond);
     pthread_mutex_destroy(&sched->lock);
 #endif
-    while (sched->ready_head) task_destroy_idle(ready_pop(sched));
-    while (sched->timer_len > 0) task_destroy_idle(timer_pop(sched));
-    free(sched->timers);
     free(sched);
 }
 
@@ -892,11 +945,15 @@ static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
         return KEEL_SYNC_WAIT_INIT_FAILED;
     }
 
+    keel_sl_sched_t* sched = task->sched;
     sl_wait_op_reset(task);
+    sl_lock(sched);
     task->wait_channel = channel;
     task->wait_is_send = send ? 1 : 0;
     task->wait_armed = 1;
     task->last_status = KEEL_WAIT_PENDING;
+    channel_wait_link_locked(sched, task);
+    sl_unlock(sched);
 
     keel_wait_status_t status = KEEL_SYNC_WAIT_CLOSED;
     bool immediate =
@@ -906,9 +963,12 @@ static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
                                                &task->wait_op, &task->wait_node,
                                                (int64_t*)(intptr_t)argument, &status);
     if (immediate) {
+        sl_lock(sched);
         sl_last_status = status;
         task->last_status = status;
         task->wait_armed = 0;
+        channel_wait_unlink_locked(sched, task);
+        sl_unlock(sched);
         return 0;
     }
     atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
