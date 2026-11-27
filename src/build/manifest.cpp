@@ -59,6 +59,11 @@ bool valid_relative_path(std::string_view text, bool allow_parent = false, bool 
     return true;
 }
 
+bool valid_wasm_package_path(std::string_view text) {
+    // URL resolution strips leading spaces before recognizing a network-path reference.
+    return valid_relative_path(text) && text.front() != ' ';
+}
+
 bool json_string(std::string_view raw, std::string& value) {
     value.clear();
     const auto hex_code = [&](size_t start, uint32_t& code) {
@@ -1287,7 +1292,7 @@ WasmStaticManifest WasmStaticManifest::parse(std::string_view json) {
                 return (has_preload && fingerprint(package.semantic_fingerprint) &&
                     package.logical_id == "keel:" + name + "@" + package.semantic_fingerprint.substr(0, 16) &&
                     package.key.size() == 64 && fingerprint(package.key) &&
-                    valid_relative_path(package.url) &&
+                    valid_wasm_package_path(package.url) &&
                     package.sha256.size() == 64 && fingerprint(package.sha256) &&
                     package.integrity == sri(package.sha256)) || reader.fail("invalid base package `" + name + "`");
             });
@@ -1314,7 +1319,7 @@ void WasmChunkPlan::apply_static_manifest(const WasmStaticManifest& manifest, st
         if (chunk.key != package.key || chunk.logical_id != package.logical_id ||
             chunk.package.semantic_fingerprint != package.semantic_fingerprint || chunk.preload != package.preload)
             throw std::invalid_argument("WASM static manifest mismatch for `" + name + "`");
-        if (!valid_relative_path(package.url))
+        if (!valid_wasm_package_path(package.url))
             throw std::invalid_argument("invalid WASM static manifest URL for `" + name + "`");
         external.emplace_back(&chunk, &package);
     }

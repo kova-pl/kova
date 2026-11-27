@@ -2027,14 +2027,16 @@ void test_wasm_static_manifest() {
     reject_mismatch();
 
     auto absolute_url = manifest;
-    absolute_url.packages.at("std.json").url = "https://elsewhere.example/std_json.wasm";
-    rejected = false;
-    try {
-        (void)WasmStaticManifest::parse(absolute_url.json());
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    for (const auto url : {"https://elsewhere.example/std_json.wasm", " //elsewhere.example/std_json.wasm"}) {
+        absolute_url.packages.at("std.json").url = url;
+        rejected = false;
+        try {
+            (void)WasmStaticManifest::parse(absolute_url.json());
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "absolute package URL is rejected");
     }
-    check(rejected, "absolute package URL is rejected");
 
     auto selective = round_trip;
     selective.packages.erase("std.json");
