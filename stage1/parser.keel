@@ -518,7 +518,9 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     }
     set_last_ty(st, ty)
     if crossing { write_state_cell(st.evacuated_from, frame) }
-    return "(wrap " ++ tag ++ " " ++ ty_to_kir(st, ty) ++ " " ++ payload ++ ")"
+    let wrapped = "(wrap " ++ tag ++ " " ++ ty_to_kir(st, ty) ++ " " ++ payload ++ ")"
+    remember_island_value(st, wrapped, island_value_origin(st, ty, wrapped))
+    return wrapped
 }
 
 // A later operand with statements forces earlier operands to evaluate
@@ -984,7 +986,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     }
     buf_push_str(out, ")")
     set_last_ty(st, ty)
-    return buf_as_str(out)
+    let value = buf_as_str(out)
+    remember_island_value(st, value, island_value_origin(st, ty, value))
+    return value
 }
 
 fn tuple_index_segments(field: String) -> i64 {
@@ -1868,6 +1872,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         flow_binding_event(st, binding, 1, pos)
         flow_binding_event(st, binding, 8, pos)
         if type_contains_view(st, ty) { stack_only = true }
+        if spawning { check_spawn_buffer_capture(st, pos, binding, ty) }
         if isolating && var_mutable(st, binding) {
             report_error_at(st, pos, "E0911", "isolate cannot capture outer mutable binding `" ++
                 token_text(st, ivec_get(st.var_positions, binding)) ++ "`")
@@ -2040,6 +2045,9 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
             check_channel_transfer(st, ivec_get(positions, 0), ivec_get(types, 1), svec_get(ivec_get(operands, 0), 1))
         }
         args = emit_arguments(st, operands)
+    }
+    if has_receiver(st, id) {
+        check_island_collection_arguments(st, pos, owner, operands)
     }
     if owner >= 0 {
         let expressions: i64 = ivec_get(operands, 0)
@@ -2613,6 +2621,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     write_state_cell(st.receiver_loans, previous)
     if instance {
+        check_island_collection_arguments(st, pos, owner, operands)
         let receiver_depth: i64 = expression_arena_depth(st, receiver)
         let expressions: i64 = ivec_get(operands, 0)
         let types: i64 = ivec_get(operands, 2)
@@ -2865,6 +2874,11 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
     }
     if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
     check_placement_escape(st, pos, placement_depth(st, get_last_ty(st), value), expression_arena_depth(st, receiver))
+    if read_state_cell(st.island_frame) != 0 {
+        let destination = island_value_origin(st, owner, receiver)
+        check_island_store(st, pos, island_value_origin(st, ivec_get(fn_param_types(st, id), 1), key), destination)
+        check_island_store(st, pos, island_value_origin(st, get_last_ty(st), value), destination)
+    }
     let call: String = container_call(st, id, receiver, " " ++ key ++ " " ++ value)
     check_discard(st, pos, call, fn_ret(st, id))
     emit_stmt(st, "EXPR", "expr", " " ++ call)
@@ -3299,6 +3313,80 @@ fn contains_expression(value: String, expression: String) -> bool {
         i += 1
     }
     return false
+}
+
+fn merge_island_origins(left: i64, right: i64) -> i64 {
+    if right == 0 || left == right { return left }
+    if left == 0 { return right }
+    return -1
+}
+
+fn remember_island_value(st: CompilerState, value: String, origin: i64) {
+    if origin == 0 { return }
+    let _value = svec_push(st.island_values, value)
+    let _origin = ivec_push(st.island_origins, origin)
+}
+
+fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
+    let frame = read_state_cell(st.island_frame)
+    if frame == 0 || (ty != TY_STRING && ty < first_aggregate_type()) { return 0 }
+    let facts = frontend_hir_type_facts(st, ty)
+    let closure = aggregate_kind(st, ty) == AGG_CLOSURE
+    if !closure && (facts & (HIR_MODAL_BUFFER | HIR_MODAL_WRITABLE | HIR_MODAL_RAW_REF)) == 0 { return 0 }
+    let binding = operand_binding(st, value, false)
+    if binding >= 0 { return ivec_get(st.var_island_origins, binding) }
+    if str_starts_with(value, "(str ") || str_starts_with(value, "(wrap none ") { return 0 }
+    let mut origin = 0
+    let mut i = svec_len(st.island_values)
+    while i > 0 {
+        i -= 1
+        let known = svec_get(st.island_values, i)
+        let recorded = ivec_get(st.island_origins, i)
+        if str_eq(value, known) { return recorded }
+        if contains_expression(value, known) {
+            origin = merge_island_origins(origin, recorded)
+        }
+    }
+    i = 0
+    while i < var_count(st) {
+        let recorded = ivec_get(st.var_island_origins, i)
+        if recorded != 0 && contains_expression(value, var_kir_value(st, i)) {
+            origin = merge_island_origins(origin, recorded)
+        }
+        i += 1
+    }
+    let memory = read_state_cell(st.island_memory)
+    if memory != 0 && (str_starts_with(value, "(bin ++ ") || str_starts_with(value, "(new ")) {
+        origin = merge_island_origins(origin, memory)
+    }
+    if origin != 0 || closure { return origin }
+    if (facts & HIR_MODAL_BUFFER) != 0 && read_state_cell(st.evacuated_from) == frame {
+        return ivec_get(frame, 0)
+    }
+    return frame
+}
+
+fn check_island_store(st: CompilerState, pos: i64, source: i64, destination: i64) {
+    if source != 0 && (source < 0 || source != destination) {
+        report_error_at(st, pos, "E0908", "cannot store an island-bound value in a different memory scope")
+    }
+}
+
+fn check_island_collection_arguments(st: CompilerState, pos: i64, owner: i64, operands: i64) {
+    if read_state_cell(st.island_frame) == 0 || !frontend_collection_type(st, owner) { return }
+    let name = token_text(st, pos)
+    if !str_eq(name, "push") && !str_eq(name, "insert") && !str_eq(name, "push_back") &&
+        !str_eq(name, "push_front") && !str_eq(name, "set") && !str_eq(name, "extend") &&
+        !str_eq(name, "index_set") { return }
+    let values = ivec_get(operands, 0)
+    let types = ivec_get(operands, 2)
+    let destination = island_value_origin(st, owner, svec_get(values, 0))
+    let mut i = 1
+    while i < svec_len(values) {
+        let source = island_value_origin(st, ivec_get(types, i), svec_get(values, i))
+        check_island_store(st, pos, source, destination)
+        i += 1
+    }
 }
 
 fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
@@ -4189,8 +4277,10 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
+    let origin = island_value_origin(st, ty, init)
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    ivec_set(st.var_island_origins, binding, origin)
     flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let manager_depth: i64 = placement_depth(st, ty, init)
@@ -4364,15 +4454,20 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let prelude: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
     let actual_qualifier = managed_ref_kind(st, get_last_ty(st))
+    let source = island_value_origin(st, get_last_ty(st), rhs)
     let frame = read_state_cell(st.island_frame)
     if !whole_binding && actual_qualifier == HIR_REF_TEMP_RO {
         report_error_at(st, rhs_pos, "E0903", "cannot store a temporarily downgraded reference")
     } else if !whole_binding && modal_package(st, pos) && actual_qualifier == HIR_REF_ANY {
         report_error_at(st, rhs_pos, "E0901", "cannot store a universal reference in a field")
-    } else if frame != 0 && id >= 0 && id < ivec_get(frame, 2) && writable {
-        let facts = frontend_hir_type_facts(st, get_last_ty(st))
-        if (facts & HIR_MODAL_RAW_REF) != 0 || !activation_buffer_crosses(st, facts) {
-            report_error_at(st, rhs_pos, "E0908", "cannot write an island-bound value into an outer binding")
+    } else if frame != 0 && id >= 0 && writable {
+        if through_heap {
+            check_island_store(st, rhs_pos, source, ivec_get(st.var_island_origins, id))
+        } else if id < ivec_get(frame, 2) {
+            check_island_store(st, rhs_pos, source, ivec_get(st.var_island_origins, id))
+        } else if source != 0 {
+            let prior = ivec_get(st.var_island_origins, id)
+            ivec_set(st.var_island_origins, id, merge_island_origins(prior, source))
         }
     }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
@@ -4796,6 +4891,7 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
     }
     let _close: bool = expect_kind(st, 125, "`}`")
     if !str_eq(tail, "") {
+        remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_depth(st, get_last_ty(st), tail)
         check_placement_escape(st, cur_pos(st) - 1, origin, depth)
         remember_placement(st, tail, origin)
@@ -5773,6 +5869,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     if ty == 3 {
         report_error_at(st, pos, "E0844", "cannot match a void value")
     }
+    let origin = island_value_origin(st, ty, scrutinee)
     let subject: String = pattern_save_subject(st, ty, scrutinee)
     let plans: i64 = ivec_new()
     let coverage: i64 = ivec_new()
@@ -5804,6 +5901,11 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             binding_index += 1
         }
         let commit_move: bool = register_pattern_bindings(st, group.bindings)
+        let mut local = base
+        while origin != 0 && local < var_count(st) {
+            ivec_set(st.var_island_origins, local, origin)
+            local += 1
+        }
         let mut guard: String = ""
         if guarded {
             // The guard reads initialized pattern bindings without moving the subject.
@@ -8504,6 +8606,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let destination = evacuation_destination()
     let _destination = ivec_push(frame, destination)
     let root = flow_reg_var(st, root_pos, root_ty, 0)
+    ivec_set(st.var_island_origins, base, frame)
     let handle = new_temporary(st)
     let ticket = new_temporary(st)
     let mut manager = "none"

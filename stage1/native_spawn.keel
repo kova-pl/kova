@@ -52,6 +52,13 @@ fn parse_spawn_operand(st: CompilerState, signature: i64) -> String {
     return value
 }
 
+fn check_spawn_buffer_capture(st: CompilerState, pos: i64, binding: i64, ty: i64) {
+    if ivec_get(st.var_island_origins, binding) != 0 &&
+        (frontend_hir_type_facts(st, ty) & HIR_MODAL_BUFFER) != 0 {
+        report_error_at(st, pos, "E0908", "spawn cannot capture an island-bound buffer; evacuate it first")
+    }
+}
+
 fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, receiver: String, method: i64) -> String {
     let flags: i64 = ivec_get(st.fn_flags, method)
     check_decl_access(st, pos, ivec_get(st.fn_positions, method), flags, "method", "call")
@@ -75,7 +82,7 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
         report_error_at(st, arg_pos, "E0905", "spawn result must satisfy ModeCrossing")
     }
     let valid: bool = crossing && require_type(st, arg_pos, signature, actual, "spawn callable")
-    if has_env && modal_package(st, pos) {
+    if has_env && (modal_package(st, pos) || read_state_cell(st.island_frame) != 0) {
         let captures = member_types(st, ty)
         let mut i = 2
         while i < ivec_len(captures) {
@@ -86,6 +93,9 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
             }
             i += 1
         }
+    }
+    if has_env && island_value_origin(st, ty, value) != 0 {
+        report_error_at(st, arg_pos, "E0908", "spawn closure contains an island-bound capture")
     }
     if has_env && !explicit_move(st, arg_pos) {
         report_error_at(st, arg_pos, "E0202", "spawn closure with captures requires `move`")
