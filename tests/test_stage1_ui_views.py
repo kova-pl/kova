@@ -78,9 +78,108 @@ def check_basic(temp):
         assert label == text
 
 
+def check_flex_boundaries(temp):
+    source = temp / "flex_boundaries.keel"
+    source.write_text("""import std.ui
+
+@view fn centered_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+        Container(ContainerProps { style: Style { flex: 1.0 }, children: [
+            Text(TextProps { text: Rx.const("nested") }),
+        ] }),
+        Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, height: 20 } }),
+    ] })
+}
+
+@view fn centered_column() -> UiNode {
+    return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+        Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, width: 20 } }),
+    ] })
+}
+
+@view fn stretched_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160, height: 80 }, children: [
+        Text(TextProps { text: Rx.const("stretched"), style: Style { flex: 1.0 } }),
+    ] })
+}
+
+@view fn intrinsic_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160 }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+    ] })
+}
+""")
+    units = emit_view(source, temp / "flex_boundaries.jsonl")
+    assert {
+        unit["fn_name"]: [node["boundary_flags"] for node in unit["templates"][0]["nodes"]]
+        for unit in units
+    } == {
+        "centered_row": [1, 0, 0, 0, 1],
+        "centered_column": [1, 0, 1],
+        "stretched_row": [1, 1],
+        "intrinsic_row": [0, 0],
+    }
+
+
+def check_color_tokens(temp):
+    source = temp / "colors.keel"
+    source.write_text("""import std.ui
+
+@view fn colors() -> UiNode {
+    return Column(ColumnProps { children: [
+        Text(TextProps { text: Rx.const("default") }),
+        Text(TextProps {
+            text: Rx.const("accent"),
+            color: ColorToken.Accent,
+            style: Style { bg: ColorToken.Accent, border_color: ColorToken.BorderSubtle },
+        }),
+    ] })
+}
+""")
+    unit, = emit_view(source, temp / "colors.jsonl")
+    _, default, accent = unit["templates"][0]["nodes"]
+    for node, expected in [(default, 0x172033FF), (accent, 0x2563EBFF)]:
+        color, = [p["value"] for p in node["props"] if p["property_id"] == 5]
+        assert color == {"codec_id": 4, "bits": expected, "text": ""}
+    style = unit["style_constants"][accent["style_idx"]]["props"]
+    colors = {p["property_id"]: p["value"] for p in style if p["property_id"] in (4, 6)}
+    assert colors == {
+        4: {"codec_id": 4, "bits": 0x2563EBFF, "text": ""},
+        6: {"codec_id": 4, "bits": 0xDCE2ECFF, "text": ""},
+    }
+
+
+def check_call_spans(temp):
+    source = temp / "spans.keel"
+    source.write_text("""import std.ui
+
+@view fn spans() -> UiNode {
+    return Column(ColumnProps { children: [
+        Text(TextProps { text: Rx.const("same") }),
+        Text(TextProps { text: Rx.const("same") }),
+        When(WhenProps {
+            cond: Rx.const(true),
+            then_view: || Text(TextProps { text: Rx.const("same") }),
+            else_view: || Text(TextProps { text: Rx.const("same") }),
+        }),
+    ] })
+}
+""")
+    unit, = emit_view(source, temp / "spans.jsonl")
+    spans = [
+        (node["source_span"]["line"], node["source_span"]["col"])
+        for template in unit["templates"]
+        for node in template["nodes"]
+        if node["primitive"] == 1
+    ]
+    assert spans == [(5, 9), (6, 9), (9, 27), (10, 27)], spans
+
+
 def check_diagnostics():
     cases = {
-        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
+        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 11, 23, "`create_effect` compute closure cannot write a signal"),
         "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
@@ -97,6 +196,8 @@ def check_diagnostics():
         ))["diagnostics"]
         actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
         assert actual == [expected], (name, actual)
+
+    compile_source("check", FIXTURES / "ui_view_pure_setter.keel")
 
     for name in ("core_i5_pos_view_local", "ui_view_tracked"):
         fixture = FIXTURES / f"{name}.keel"
@@ -240,6 +341,9 @@ def check_unrepresentable(temp):
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
+    check_flex_boundaries(temp)
+    check_color_tokens(temp)
+    check_call_spans(temp)
     check_diagnostics()
     check_child_contract(temp)
     check_reactive_fields(temp)

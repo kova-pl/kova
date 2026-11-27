@@ -15,6 +15,7 @@ import snapshot_forms
 import scalar_literals
 import const_generics
 import std.collections.{Vec}
+import std.ui.style.{ColorToken}
 
 // Read Stage-1's typed KIR forms after semantic validation. Environments
 // hold immutable bindings and closure captures of this view only.
@@ -22,6 +23,7 @@ struct UiTerm {
     form: SnapshotForm,
     at: i64,
     env: i64,
+    owner: String = "",
 }
 
 struct UiBinding {
@@ -33,6 +35,17 @@ struct UiBinding {
 struct UiPrograms {
     index: i64,
     bodies: i64,
+}
+
+struct UiChildLayout {
+    row: bool = false,
+    flex_main: bool = false,
+    stretch_cross: bool = false,
+}
+
+struct UiLayout {
+    flags: i64,
+    children: UiChildLayout,
 }
 
 struct UiLowering {
@@ -48,7 +61,6 @@ struct UiLowering {
     signature: i64,
     child_indices: i64,
     slots: StateCell,
-    owner: i64,
     pos: i64,
 }
 
@@ -59,7 +71,7 @@ fn ui_empty() -> UiTerm {
 }
 
 fn ui_at(term: UiTerm, i: i64) -> UiTerm {
-    return UiTerm { form: term.form, at: i, env: term.env }
+    return UiTerm { form: term.form, at: i, env: term.env, owner: term.owner }
 }
 
 fn ui_token(term: UiTerm, offset: i64) -> String {
@@ -162,7 +174,7 @@ fn ui_return(ctx: UiLowering, name: String, args: UiTerm, first_arg: i64) -> UiT
     }
     let mut limit = svec_len(form.tokens)
     if str_eq(body_token(form, i), "EXPR") && str_eq(body_token(form, i + 2), "with_expr") {
-        let wrapper = UiTerm { form: form, at: i + 1, env: env }
+        let wrapper = UiTerm { form: form, at: i + 1, env: env, owner: name }
         let block = ui_operand(wrapper, 2)
         if !str_eq(ui_head(block), "block") { return ui_empty() }
         i = block.at + 2
@@ -173,11 +185,12 @@ fn ui_return(ctx: UiLowering, name: String, args: UiTerm, first_arg: i64) -> UiT
         let head = if nested { i + 1 } else { i }
         let op = body_token(form, head)
         if str_eq(op, "RET") || str_eq(op, "ret") || str_eq(op, "tail") {
-            return UiTerm { form: form, at: head + 1, env: env }
+            return UiTerm { form: form, at: head + 1, env: env, owner: name }
         }
         if !str_eq(op, "LET") && !str_eq(op, "let") { return ui_empty() }
         let value = body_next(form, head + 2)
-        env = ui_binding(ctx, env, body_token(form, head + 1), UiTerm { form: form, at: value, env: env })
+        env = ui_binding(ctx, env, body_token(form, head + 1),
+            UiTerm { form: form, at: value, env: env, owner: name })
         i = if nested { body_next(form, i) } else { body_next(form, value) }
     }
     return ui_empty()
@@ -285,11 +298,26 @@ fn ui_quote_kir(text: String) -> String {
     return buf_as_str(out)
 }
 
-fn ui_scalar(term: UiTerm, codec: i64) -> String {
+fn ui_color_token(variant: String) -> Option[ColorToken] {
+    if str_eq(variant, "Transparent") { return Some(ColorToken.Transparent) }
+    if str_eq(variant, "FgPrimary") { return Some(ColorToken.FgPrimary) }
+    if str_eq(variant, "FgSecondary") { return Some(ColorToken.FgSecondary) }
+    if str_eq(variant, "Surface") { return Some(ColorToken.Surface) }
+    if str_eq(variant, "SurfaceCard") { return Some(ColorToken.SurfaceCard) }
+    if str_eq(variant, "BorderSubtle") { return Some(ColorToken.BorderSubtle) }
+    if str_eq(variant, "Accent") { return Some(ColorToken.Accent) }
+    return None
+}
+
+fn ui_scalar(st: CompilerState, term: UiTerm, codec: i64) -> String {
     let head = ui_head(term)
     if codec == 8 && str_eq(head, "str") { return ui_literal(codec, 0, ui_quote_kir(ui_token(term, 2))) }
     if codec == 1 && str_eq(head, "bool") { return ui_literal(codec, ui_int(ui_token(term, 2)), "\"\"") }
     if (codec == 4 || codec == 10) && str_eq(head, "enum") {
+        if codec == 4 && declaration_in_package(st, lookup_aggregate(st, ui_token(term, 2)), "std.ui", "ColorToken") {
+            let color = ui_color_token(ui_token(term, 3)) orelse { return "" }
+            return ui_literal(codec, color.rgba() as i64, "\"\"")
+        }
         return ui_literal(codec, ui_int(ui_token(term, 4)), "\"\"")
     }
     if str_eq(head, "int") || str_eq(head, "scalar") {
@@ -331,7 +359,7 @@ fn ui_edges(st: CompilerState, ctx: UiLowering, term: UiTerm) -> String {
         if str_eq(name, "$method.Edges.all") ||
             (str_eq(name, "$method.Edges.symmetric") &&
             ui_number(st, ctx, ui_operand(value, 1)) == ui_number(st, ctx, ui_operand(value, 2))) {
-            return ui_scalar(ui_resolve(st, ctx, ui_operand(value, 1), 0), 6)
+            return ui_scalar(st, ui_resolve(st, ctx, ui_operand(value, 1), 0), 6)
         }
     }
     if !str_eq(head, "struct") && !str_eq(head, "struct_spread") { return "" }
@@ -340,7 +368,7 @@ fn ui_edges(st: CompilerState, ctx: UiLowering, term: UiTerm) -> String {
     if size != ui_number(st, ctx, ui_field(st, ctx, value, "left", 0)) ||
         size != ui_number(st, ctx, ui_field(st, ctx, value, "right", 0)) ||
         size != ui_number(st, ctx, ui_field(st, ctx, value, "bottom", 0)) { return "" }
-    return ui_scalar(ui_resolve(st, ctx, top, 0), 6)
+    return ui_scalar(st, ui_resolve(st, ctx, top, 0), 6)
 }
 
 fn ui_add_style(ctx: UiLowering, props: String) -> i64 {
@@ -376,7 +404,7 @@ fn ui_style(st: CompilerState, ctx: UiLowering, props: UiTerm, builder: String, 
                 literal = ui_literal(10, if str_eq(builder, "Column") { 1 } else { 0 }, "\"\"")
             } else if value.at >= 0 {
                 literal = if id == 16 || id == 17 { ui_edges(st, ctx, value) }
-                    else { ui_scalar(ui_resolve(st, ctx, value, 0), ui_property_codec(id)) }
+                    else { ui_scalar(st, ui_resolve(st, ctx, value, 0), ui_property_codec(id)) }
                 if str_eq(literal, "") { ui_fail(st, pos, "style field `" ++ name ++ "`") }
             }
             if !str_eq(literal, "") { let _prop = svec_push(writes, ui_prop(id, literal)) }
@@ -392,17 +420,29 @@ fn ui_style(st: CompilerState, ctx: UiLowering, props: UiTerm, builder: String, 
     return ui_add_style(ctx, "{\"props\":[" ++ bmeta_join(writes, ",") ++ "]}")
 }
 
-fn ui_boundary(st: CompilerState, ctx: UiLowering, props: UiTerm, primitive: i64) -> i64 {
-    let style = ui_field(st, ctx, props, "style", 0)
-    let layer = primitive == 3 || primitive == 4
-    // Flex needs a definite cross extent from the child or its parent. Only
-    // emit boundaries that can be established without the mounted parent.
-    let rigid = layer || primitive == 7 ||
-        (ui_number(st, ctx, ui_field(st, ctx, style, "width", 0)) >= 0.0 &&
-         ui_number(st, ctx, ui_field(st, ctx, style, "height", 0)) >= 0.0) ||
+fn ui_layout(st: CompilerState, ctx: UiLowering, style: UiTerm, builder: String,
+             primitive: i64, parent: UiChildLayout) -> UiLayout {
+    let scroll = primitive == 3 || primitive == 4
+    // Intrinsic sizing can affect an ancestor even when layout stretches the
+    // node later. Count the parent's offers only on its definite axes.
+    let flex = parent.flex_main && ui_number(st, ctx, ui_field(st, ctx, style, "flex", 0)) > 0.0
+    let width = ui_number(st, ctx, ui_field(st, ctx, style, "width", 0)) >= 0.0 ||
+        (if parent.row { flex } else { parent.stretch_cross })
+    let height = ui_number(st, ctx, ui_field(st, ctx, style, "height", 0)) >= 0.0 ||
+        (if parent.row { parent.stretch_cross } else { flex })
+    let rigid = scroll || primitive == 7 || (width && height) ||
         ui_number(st, ctx, ui_field(st, ctx, style, "sized_by_parent", 0)) == 1.0
-    let repaint = layer || ui_number(st, ctx, ui_field(st, ctx, style, "repaint_boundary", 0)) == 1.0
-    return (if rigid { 1 } else { 0 }) + (if repaint { 2 } else { 0 })
+    let repaint = scroll || ui_number(st, ctx, ui_field(st, ctx, style, "repaint_boundary", 0)) == 1.0
+
+    let direction = ui_resolve(st, ctx, ui_field(st, ctx, style, "direction", 0), 0)
+    let row = str_eq(builder, "Row") || (!str_eq(builder, "Column") && str_eq(ui_token(direction, 3), "Row"))
+    let align = ui_resolve(st, ctx, ui_field(st, ctx, style, "align", 0), 0)
+    let children = UiChildLayout {
+        row: row,
+        flex_main: !scroll && (if row { width } else { height }),
+        stretch_cross: str_eq(ui_token(align, 3), "Stretch") && (if row { height } else { width }),
+    }
+    return UiLayout { flags: (if rigid { 1 } else { 0 }) + (if repaint { 2 } else { 0 }), children: children }
 }
 
 fn ui_span(st: CompilerState, pos: i64, end: i64) -> String {
@@ -424,7 +464,7 @@ fn ui_platform(st: CompilerState, ctx: UiLowering, props: UiTerm, pos: i64) -> S
             let bag = ui_operand(value, 2)
             let member = if i == 4 { "window_drag" } else { "backdrop" }
             let id = ui_property_id(member)
-            let literal = ui_scalar(ui_resolve(st, ctx, ui_field(st, ctx, bag, member, 0), 0), ui_property_codec(id))
+            let literal = ui_scalar(st, ui_resolve(st, ctx, ui_field(st, ctx, bag, member, 0), 0), ui_property_codec(id))
             let unsupported = match i { 0 => "vibrancy", 1 => "mica_alt", 2 => "gtk_css_class", 3 => "href", _ => "focusable" }
             let flag = ui_number(st, ctx, ui_field(st, ctx, bag, unsupported, 0))
             if str_eq(literal, "") || (i == 4 && flag != 1.0) || (i < 2 && flag != 0.0) {
@@ -485,7 +525,7 @@ fn ui_expr_literal(literal: String) -> String {
 fn ui_template(st: CompilerState, ctx: UiLowering, root: UiTerm, depth: i64) -> i64 {
     let id = svec_push(ctx.templates, "")
     let nodes = svec_new()
-    let _root = ui_node(st, ctx, nodes, root, depth)
+    let _root = ui_node(st, ctx, nodes, root, depth, UiChildLayout {})
     svec_set(ctx.templates, id, "{\"template_id\":" ++ i64_text(id) ++
         ",\"nodes\":[" ++ bmeta_join(nodes, ",") ++ "]}")
     return id
@@ -529,9 +569,14 @@ fn ui_builder(st: CompilerState, id: i64) -> String {
     return token_text(st, pos)
 }
 
-fn ui_call_key(id: i64, form: SnapshotForm, start: i64, end: i64) -> String {
+struct UiCallKey {
+    normalized: String,
+    occurrence: i64,
+}
+
+fn ui_normalized_call(owner: String, form: SnapshotForm, start: i64, end: i64) -> String {
     let key = buf_new()
-    buf_push_str(key, i64_text(id))
+    buf_push_str(key, owner)
     let mut i = start
     while i < end {
         buf_push_byte(key, 32)
@@ -541,24 +586,48 @@ fn ui_call_key(id: i64, form: SnapshotForm, start: i64, end: i64) -> String {
     return buf_as_str(key)
 }
 
-fn ui_record_call(st: CompilerState, id: i64, text: String, start: i64, end: i64) {
+fn ui_call_key(call: UiTerm) -> UiCallKey {
+    let form = call.form
+    let end = body_next(form, call.at)
+    let length = end - call.at
+    let mut occurrence = 0
+    let mut i = 0
+    while i < call.at {
+        if str_eq(body_token(form, i), "(") && str_eq(body_token(form, i + 1), "call") &&
+            body_next(form, i) - i == length {
+            let mut j = 2
+            while j < length && str_eq(body_token(form, i + j), body_token(form, call.at + j)) { j += 1 }
+            if j == length { occurrence += 1 }
+        }
+        i += 1
+    }
+    return UiCallKey { normalized: ui_normalized_call(call.owner, form, call.at, end), occurrence: occurrence }
+}
+
+fn ui_record_call(st: CompilerState, id: i64, owner: String, text: String, start: i64, end: i64) {
     if !fn_is_view(st, id) && ui_primitive(ui_builder(st, id)) < 0 { return }
     let form = snapshot_form(text)
     if !form.valid { return }
-    let owner = read_state_cell(st.current_fn_id)
-    let key = ui_call_key(owner, form, 0, svec_len(form.tokens))
+    let key = ui_normalized_call(owner, form, 0, svec_len(form.tokens))
     let index = read_state_cell(st.ui_source_index)
-    if sym_index_find(index, key) >= 0 { return }
+    let mut occurrences = sym_index_find(index, key)
+    if occurrences < 0 {
+        occurrences = ivec_new()
+        sym_index_insert(index, key, occurrences)
+    }
     let spans = read_state_cell(st.ui_source_spans)
     let offset = ivec_push(spans, start)
     let _end = ivec_push(spans, end)
-    sym_index_insert(index, key, offset)
+    // Each offset's position in this list is its source occurrence ordinal.
+    let _occurrence = ivec_push(occurrences, offset)
 }
 
-fn ui_call_span(st: CompilerState, ctx: UiLowering, call: UiTerm) -> i64 {
-    if call.at < 0 { return -1 }
-    let key = ui_call_key(ctx.owner, call.form, call.at, body_next(call.form, call.at))
-    return sym_index_find(read_state_cell(st.ui_source_index), key)
+fn ui_call_span(st: CompilerState, call: UiTerm) -> i64 {
+    if str_eq(call.owner, "") || !str_eq(ui_head(call), "call") { return -1 }
+    let key = ui_call_key(call)
+    let occurrences = sym_index_find(read_state_cell(st.ui_source_index), key.normalized)
+    if occurrences < 0 || key.occurrence >= ivec_len(occurrences) { return -1 }
+    return ivec_get(occurrences, key.occurrence)
 }
 
 // This layout subset admits plain struct fields whose complete prefix has a
@@ -644,7 +713,7 @@ fn ui_primitive_prop(st: CompilerState, ctx: UiLowering, props: UiTerm, writes: 
         if str_eq(ui_token(value, 2), "none") { return }
         value = ui_resolve(st, ctx, ui_operand(value, 2), 0)
     }
-    let literal = ui_scalar(value, codec)
+    let literal = ui_scalar(st, value, codec)
     if !str_eq(literal, "") {
         let _prop = svec_push(writes, ui_prop(id, literal))
         return
@@ -689,7 +758,7 @@ fn ui_event(st: CompilerState, ctx: UiLowering, props: UiTerm, name: String, eve
 
 fn ui_when(st: CompilerState, ctx: UiLowering, props: UiTerm, pos: i64, depth: i64) -> String {
     let cond = ui_resolve(st, ctx, ui_field(st, ctx, props, "cond", 0), 0)
-    let literal = ui_scalar(cond, 1)
+    let literal = ui_scalar(st, cond, 1)
     let expression = if str_eq(literal, "") { ui_rx_signal(st, ctx, cond, 1) } else { ui_expr_literal(literal) }
     if str_eq(expression, "") { ui_fail(st, pos, "When condition") }
     let yes = ui_branch(st, ctx, ui_field(st, ctx, props, "then_view", 0), depth + 1)
@@ -709,7 +778,7 @@ fn ui_each(st: CompilerState, ctx: UiLowering, props: UiTerm, pos: i64, virtual:
     if str_eq(ui_head(len), "cast") && str_eq(ui_token(len, 2), "i64") {
         len = ui_resolve(st, ctx, ui_operand(len, 1), 0)
     }
-    let count = ui_scalar(len, 4)
+    let count = ui_scalar(st, len, 4)
     if str_eq(count, "") || ui_number(st, ctx, len) < 0.0 || ui_number(st, ctx, len) >= 4294967296.0 {
         ui_fail(st, pos, "dynamic list items")
     }
@@ -729,27 +798,29 @@ fn ui_invocation(st: CompilerState, ctx: UiLowering, call: UiTerm, callee: i64, 
     return ui_child(3, child, UI_NO_INDEX, ui_slot(ctx), "")
 }
 
-fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm, depth: i64) -> String {
+fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm,
+                 depth: i64, parent: UiChildLayout) -> String {
     let call = ui_resolve(st, ctx, term, 0)
     if str_eq(ui_head(call), "call") {
         let callee = lookup_fn(st, ui_token(call, 2))
         let builder = ui_builder(st, callee)
-        let span = ui_call_span(st, ctx, call)
+        let span = ui_call_span(st, call)
         let pos = if span < 0 { ctx.pos } else { ivec_get(read_state_cell(st.ui_source_spans), span) }
         if callee >= 0 && fn_is_view(st, callee) { return ui_invocation(st, ctx, call, callee, pos) }
         if str_eq(builder, "When") { return ui_when(st, ctx, ui_operand(call, 1), pos, depth) }
         if str_eq(builder, "Each") { return ui_each(st, ctx, ui_operand(call, 1), pos, false, depth) }
     }
-    return ui_child(0, ui_node(st, ctx, nodes, term, depth), UI_NO_INDEX, 0, "")
+    return ui_child(0, ui_node(st, ctx, nodes, term, depth, parent), UI_NO_INDEX, 0, "")
 }
 
-fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: i64) -> i64 {
+fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm,
+           depth: i64, parent: UiChildLayout) -> i64 {
     if depth >= 1024 {
         ui_fail(st, ctx.pos, "view nesting deeper than 1024")
         return -1
     }
     let call = ui_resolve(st, ctx, root, 0)
-    let span = ui_call_span(st, ctx, call)
+    let span = ui_call_span(st, call)
     let spans = read_state_cell(st.ui_source_spans)
     let pos = if span < 0 { ctx.pos } else { ivec_get(spans, span) }
     let end = if span < 0 { pos } else { ivec_get(spans, span + 1) }
@@ -779,7 +850,9 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: 
             ui_fail(st, pos, "dynamic primitive props")
         }
         style = ui_style(st, ctx, props, builder, pos)
-        boundary = ui_boundary(st, ctx, props, primitive)
+        let layout = ui_layout(st, ctx, ui_field(st, ctx, props, "style", 0),
+            builder, primitive, parent)
+        boundary = layout.flags
         bags = ui_platform(st, ctx, props, pos)
         let role = ui_resolve(st, ctx, ui_field(st, ctx, props, "role", 0), 0)
         if role.at >= 0 && !(str_eq(ui_head(role), "enum") && str_eq(ui_token(role, 4), "0")) {
@@ -806,7 +879,7 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: 
                 let mut i = 1
                 let mut child = ui_operand(list, i)
                 while child.at >= 0 {
-                    let edge = ui_node_child(st, ctx, nodes, child, depth + 1)
+                    let edge = ui_node_child(st, ctx, nodes, child, depth + 1, layout.children)
                     let _edge = svec_push(children, edge)
                     if !str_starts_with(edge, "{\"kind\":0,") { tier = 3 }
                     i += 1
@@ -857,7 +930,7 @@ fn emit_ui_view_hir(st: CompilerState, kir: String, path: String, catalog: UiSta
                     styles: svec_new(), imports: svec_new(), child_indices: sym_index_new(),
                     fields: svec_new(), field_indices: sym_index_new(), signature: ivec_get(decl, 1),
                     callbacks: svec_new(), callback_indices: sym_index_new(),
-                    slots: new_state_cell(1), owner: id, pos: pos,
+                    slots: new_state_cell(1), pos: pos,
                 }
                 let _template = ui_template(st, ctx, ui_return(ctx, name, ui_empty(), 0), 0)
                 let hash = ui_hex_u64(bmeta_fingerprint(ui_view_identity(st, id)))
