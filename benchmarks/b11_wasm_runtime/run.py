@@ -731,7 +731,7 @@ def verify_sync(directory: Path) -> None:
     require(report.get("schema_version") == "1.0", "results.json has an unsupported schema_version")
     require(report.get("suite") == "b11_wasm_runtime", "results.json belongs to another suite")
     match = re.search(
-        r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`$",
+        r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`\n\Z",
         markdown,
         re.M | re.S,
     )
