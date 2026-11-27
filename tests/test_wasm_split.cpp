@@ -104,6 +104,12 @@ void test_json() {
         {{"tools", {"charts", "pdf"}}}, {{"settings", {"route", "pdf"}}}, {{"main.keel", "route", true}},
         "quotes \" slashes \\ and control\n"};
     round_trip(plan);
+    const auto old_validation = WasmSplitValidation::parse(R"({"ok":true,"errors":[],
+        "before_first_load_bytes":1000,"after_first_load_bytes":300,"saved_bytes":700,"saved_pct":70})");
+    check(old_validation.ok && old_validation.saved_bytes == 700 && !old_validation.net_savings_positive,
+          "legacy validation must remain readable without a gzip estimate");
+    check(WasmApplyPlanResult::parse(R"({"ok":true,"dry_run":true,"edits":[]})").ok,
+          "legacy apply result must remain readable");
     rejects([] { (void)WasmSplitPlan::parse(R"({"schema":"keel.wasm-split-plan.v2"})"); });
     rejects([] { (void)WasmRuntimeTrace::parse(R"({"schema":"keel.wasm-trace.v1","build_id":"id",
         "phases":[],"hits":[],"total_unique_functions":-1})"); });
@@ -152,6 +158,55 @@ void test_analysis() {
     trace.build_id = symbols.build_id;
     trace.hits.front().fn_id = 1000;
     rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+}
+
+void test_net_savings() {
+    WasmTraceSymbols symbols;
+    symbols.build_id = "net-savings";
+    symbols.entry = "app";
+    symbols.packages = {{"app", WasmLayer::L2, 1000, 500}, {"cold", WasmLayer::L1, 180, 90}};
+    symbols.imports = {{"main.keel", "app", "cold", false}};
+    symbols.monolithic_app_bytes = 1140;
+    symbols.monolithic_wasm_gzip_bytes = 570;
+    symbols.layered_loader_gzip_bytes = 2850;
+    const WasmRuntimeTrace trace{symbols.build_id, {{"boot", 0, 1}}, {}, 0};
+
+    const auto tiny = analyze_wasm_trace(symbols, trace);
+    check(tiny.recommended_plan.lazy_packages == std::vector<std::string>{"cold"} &&
+          tiny.validation.ok && tiny.validation.errors.empty(), "tiny cut should pass structural validation");
+    check(tiny.estimated_monolith_wasm_gzip_bytes == 570 &&
+          tiny.estimated_layered_overhead_gzip_bytes == 3126 && tiny.estimated_cold_deferred_bytes == 90 &&
+          tiny.estimated_first_load_delta_bytes == 3036 && !tiny.net_savings_positive &&
+          tiny.recommendation == "keep_standalone" && !tiny.warnings.empty(), tiny.json());
+
+    symbols.packages.back().raw_bytes = 8000;
+    symbols.packages.back().gzip_bytes = 4000;
+    symbols.monolithic_app_bytes = 8960;
+    symbols.monolithic_wasm_gzip_bytes = 4480;
+    const auto substantial = analyze_wasm_trace(symbols, trace);
+    check(substantial.validation.ok && substantial.net_savings_positive &&
+          substantial.estimated_first_load_delta_bytes == -874 && substantial.recommendation == "split" &&
+          substantial.warnings.empty(), substantial.json());
+    check(validate_wasm_split_plan(substantial.recommended_plan, symbols).json() == substantial.validation.json(),
+          "validated plan and trace analysis disagree on net savings");
+    round_trip(substantial);
+
+    symbols.packages.back().gzip_bytes = 3126;
+    symbols.monolithic_wasm_gzip_bytes = 3606;
+    const auto even = analyze_wasm_trace(symbols, trace);
+    check(even.validation.ok && even.estimated_first_load_delta_bytes == 0 && !even.net_savings_positive,
+          "break-even split must not be recommended");
+
+    symbols.packages.push_back({"already", WasmLayer::L2, 1000, 500});
+    symbols.imports.push_back({"main.keel", "app", "already", true});
+    const auto layered = analyze_wasm_trace(symbols, trace);
+    check(layered.validation.ok && layered.estimated_layered_overhead_gzip_bytes == 256 &&
+          layered.estimated_cold_deferred_bytes == 3126 && layered.net_savings_positive, layered.json());
+    auto prefetched = layered.recommended_plan;
+    prefetched.prefetch_hints["app"] = {"cold"};
+    const auto startup = validate_wasm_split_plan(prefetched, symbols);
+    check(startup.ok && startup.estimated_cold_deferred_bytes == 0 &&
+          !startup.net_savings_positive && startup.recommendation == "keep_monolith", startup.json());
 }
 
 void test_phase_indices() {
@@ -283,6 +338,8 @@ void test_apply() {
     const auto verified = [](const WasmSplitSources&) { return std::string{}; };
     project.write(".keel-cache", "unavailable lock directory");
     const auto preview = apply_wasm_split_plan(plan, symbols, project.root, true, verified);
+    check(!preview.net_savings_positive && preview.recommendation == "keep_monolith" &&
+          !preview.warnings.empty(), "dry-run did not report the size warning");
     check(preview.ok && preview.dry_run && preview.edits.size() == 3, preview.json());
     round_trip(preview);
     check(project.read("main.keel") == source, "dry run changed source bytes");
@@ -391,7 +448,7 @@ void test_concurrent_apply() {
 int main() {
     try {
         for (const auto& [name, run] : {std::pair{"JSON codecs", &test_json}, std::pair{"analysis", &test_analysis},
-                std::pair{"phase indices", &test_phase_indices},
+                std::pair{"phase indices", &test_phase_indices}, std::pair{"net savings", &test_net_savings},
                 std::pair{"validation", &test_validation}, std::pair{"source application", &test_apply},
                 std::pair{"concurrent application", &test_concurrent_apply}}) {
             run();

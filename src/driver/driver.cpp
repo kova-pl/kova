@@ -1309,8 +1309,11 @@ int finish_wasm_split(const build::WasmChunkPlan& chunks, const fs::path& destin
         if (!edits.ok) return 1;
     }
     std::cout << report.json();
-    std::cerr << "WASM first load: " << report.before_first_load_bytes << " B before, "
+    std::cerr << "WASM first load: " << report.before_first_load_bytes << " B raw before, "
               << report.after_first_load_bytes << " B after (" << report.saved_bytes << " B saved)\n";
+    std::cerr << "Estimated first-load gzip delta (after minus before): "
+              << report.estimated_first_load_delta_bytes << " B. "
+              << report.recommendation << ". " << report.recommendation_reason << '\n';
     return 0;
 }
 
@@ -1331,8 +1334,14 @@ void populate_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmCh
 
 void measure_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChunkPlan& plan,
                           const fs::path& destination) {
-    for (auto& package : symbols.packages)
-        package.raw_bytes = fs::file_size(destination / plan.chunks.at(package.name).url);
+    for (auto& package : symbols.packages) {
+        const auto bytes = read_wasm_input(destination / plan.chunks.at(package.name).url);
+        package.raw_bytes = bytes.size();
+        package.gzip_bytes = codegen::measure_gzip_size(bytes);
+    }
+    const auto loader = codegen::measure_gzip_size(read_wasm_input(destination / "keel-loader.mjs"));
+    const auto host = codegen::measure_gzip_size(read_wasm_input(destination / "keel-wasm-host.mjs"));
+    if (loader && host) symbols.layered_loader_gzip_bytes = *loader + *host;
 }
 
 void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& program,
@@ -1914,7 +1923,9 @@ void build_wasm_trace(const ir::IrModule& program, build::WasmTraceSymbols& symb
     if (!backend.compile_object(program, object, error, codegen_options, locations) ||
         !codegen::measure_wasm_trace_functions(object, symbols, error) ||
         !backend.link_wasm({object}, baseline, error, codegen_options, libraries)) throw std::runtime_error(error);
-    symbols.monolithic_app_bytes = fs::file_size(baseline);
+    const auto baseline_bytes = read_wasm_input(baseline);
+    symbols.monolithic_app_bytes = baseline_bytes.size();
+    symbols.monolithic_wasm_gzip_bytes = codegen::measure_gzip_size(baseline_bytes);
     for (auto& package : symbols.packages) {
         if (package.raw_bytes != 0) continue;
         for (const auto& fn : symbols.functions)
