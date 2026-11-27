@@ -1,6 +1,8 @@
 package keelc_stage1
 
 import runtime_abi
+import hir_modal
+import std.collections.{HashKey}
 
 // CompilerState is passed by value. A cell shares its one-element storage
 // across copies so the cursor, flags, and replaceable handles remain mutable.
@@ -173,9 +175,6 @@ fn write_state_cell(cell: StateCell, value: i64) {
     ivec_set(cell.storage, 0, value)
 }
 
-extern "c" fn keel_collection_hash_string(s: String) -> i64
-extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
-
 // Deterministic open-addressed indexes. Header layout:
 // [capacity, used, indexed_source_count, slots, keys, values, pattern_count].
 // Slots store key_number + 1 so zero remains the empty marker.
@@ -223,7 +222,7 @@ fn sym_index_rehash(index: i64, capacity: i64) {
     let mask: i64 = capacity - 1
     i = 0
     while i < svec_len(keys) {
-        let hash: i64 = unsafe { keel_collection_hash_string(svec_get(keys, i)) }
+        let hash: i64 = svec_get(keys, i).hash()
         let mut slot: i64 = hash & mask
         while ivec_get(slots, slot) != 0 {
             slot = (slot + 1) & mask
@@ -245,7 +244,7 @@ fn sym_index_insert(index: i64, key: String, value: i64) {
     let slots: i64 = ivec_get(index, 3)
     let keys: i64 = ivec_get(index, 4)
     let values: i64 = ivec_get(index, 5)
-    let hash: i64 = unsafe { keel_collection_hash_string(key) }
+    let hash: i64 = key.hash()
     let mut slot: i64 = hash & mask
     while true {
         let dense: i64 = ivec_get(slots, slot)
@@ -270,7 +269,7 @@ fn sym_index_find(index: i64, key: String) -> i64 {
     let slots: i64 = ivec_get(index, 3)
     let keys: i64 = ivec_get(index, 4)
     let values: i64 = ivec_get(index, 5)
-    let hash: i64 = unsafe { keel_collection_hash_string(key) }
+    let hash: i64 = key.hash()
     let mut slot: i64 = hash & mask
     while true {
         let dense: i64 = ivec_get(slots, slot)
@@ -300,8 +299,10 @@ fn pair_index_new() -> i64 {
 }
 
 fn pair_index_hash(first: i64, second: i64) -> i64 {
-    let combined: i64 = unsafe { keel_collection_mix_hash(first * 1000003 + second) }
-    return combined
+    let mut bits = (first * 1000003 + second) as u64
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return (bits ^ (bits >> 31)) as i64
 }
 
 fn pair_index_rehash(index: i64, capacity: i64) {
@@ -1020,6 +1021,9 @@ fn type_name(st: CompilerState, ty: i64) -> String {
     if aggregate_kind(st, ty) >= 1 && aggregate_kind(st, ty) <= 3 {
         return aggregate_name(st, ty)
     }
+    if aggregate_kind(st, ty) == AGG_REF {
+        return managed_ref_prefix(managed_ref_kind(st, ty)) ++ type_name(st, pointee_type(st, ty))
+    }
     return ty_to_kir(st, ty)
 }
 
@@ -1028,8 +1032,15 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
         return false
     }
     if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) ||
-        pointer_compatible(st, expected, actual) {
+        pointer_compatible(st, expected, actual) || managed_ref_compatible(st, expected, actual) {
         return true
+    }
+    if aggregate_kind(st, expected) == AGG_REF && aggregate_kind(st, actual) == AGG_REF &&
+        pointee_type(st, expected) == pointee_type(st, actual) {
+        let qualifier = managed_ref_kind(st, actual)
+        let code = if qualifier == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
+        report_error_at(st, pos, code, "cannot use " ++ type_name(st, actual) ++ " as " ++ type_name(st, expected) ++ " in " ++ site)
+        return false
     }
     if same_function_shape(st, expected, actual) {
         report_error_at(st, pos, "E0729", "function value in " ++ site ++ " lacks required effect guarantees")
@@ -1281,6 +1292,35 @@ fn slice_type(st: CompilerState, pos: i64, element: i64, writable: bool) -> i64 
 
 fn slice_is_mutable(st: CompilerState, ty: i64) -> bool {
     return aggregate_kind(st, ty) == 18 && ivec_len(member_types(st, ty)) == 2
+}
+
+fn managed_ref_kind(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_REF { return HIR_REF_NONE }
+    let parts = member_types(st, ty)
+    if ivec_len(parts) == 1 { return HIR_REF_ANY }
+    return ivec_get(parts, 1)
+}
+
+fn managed_ref_type(st: CompilerState, pos: i64, element: i64, qualifier: i64) -> i64 {
+    if qualifier == HIR_REF_ANY || element < 0 {
+        return unary_type(st, pos, AGG_REF, element)
+    }
+    let parts = ivec_new()
+    let _element = ivec_push(parts, element)
+    let _qualifier = ivec_push(parts, qualifier)
+    return intern_type(st, pos, AGG_REF, parts)
+}
+
+fn managed_ref_prefix(qualifier: i64) -> String {
+    if qualifier == HIR_REF_MUT { return "ref mut " }
+    if qualifier == HIR_REF_FROZEN { return "ref frozen " }
+    return "ref "
+}
+
+fn managed_ref_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return aggregate_kind(st, expected) == AGG_REF && aggregate_kind(st, actual) == AGG_REF &&
+        pointee_type(st, expected) == pointee_type(st, actual) &&
+        hir_ref_subtype(managed_ref_kind(st, actual), managed_ref_kind(st, expected))
 }
 
 fn pointee_type(st: CompilerState, ty: i64) -> i64 {
@@ -1707,7 +1747,7 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     return expected == actual || key_compatible(st, expected, actual) ||
         function_compatible(st, expected, actual) || pointer_compatible(st, expected, actual) ||
-        error_member_index(st, expected, actual) >= 0
+        managed_ref_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
 }
 
 fn can_widen_error(st: CompilerState, expected: i64, actual: i64) -> bool {
@@ -1736,6 +1776,10 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    if expected != actual && managed_ref_compatible(st, expected, actual) {
+        set_last_ty(st, expected)
+        return value
+    }
     if expected != actual && pointer_compatible(st, expected, actual) {
         set_last_ty(st, expected)
         return "(cast " ++ ty_to_kir(st, expected) ++ " " ++ value ++ ")"

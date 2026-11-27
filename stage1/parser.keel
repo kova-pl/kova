@@ -9,6 +9,7 @@ import generics
 import scalar_literals
 import value_equality
 import move_flow
+import hir_modal
 import patterns
 import templates
 import comptime_vm
@@ -975,7 +976,8 @@ fn tuple_index_segments(field: String) -> i64 {
 }
 
 fn parse_field(st: CompilerState, base: String) -> String {
-    let ty: i64 = pointee_type(st, get_last_ty(st))
+    let receiver = get_last_ty(st)
+    let ty: i64 = pointee_type(st, receiver)
     let pos: i64 = cur_pos(st)
     let field: String = peek_text(st)
     let tuple: bool = aggregate_kind(st, ty) == 22
@@ -1051,7 +1053,14 @@ fn parse_field(st: CompilerState, base: String) -> String {
     if !same_package(st, token_package(st, pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
         report_error_at(st, pos, "E0212", "cannot access private field `" ++ field ++ "` on `" ++ aggregate_name(st, ty) ++ "` from package `" ++ svec_get(st.module_packages, owner) ++ "`")
     }
-    set_last_ty(st, ivec_get(member_types(st, ty), index))
+    let member = ivec_get(member_types(st, ty), index)
+    let qualifier = managed_ref_kind(st, member)
+    let adapted = hir_adapt_ref(managed_ref_kind(st, receiver), qualifier)
+    if adapted == qualifier {
+        set_last_ty(st, member)
+    } else {
+        set_last_ty(st, managed_ref_type(st, pos, pointee_type(st, member), adapted))
+    }
     return "(field " ++ base ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
 }
 
@@ -2924,7 +2933,8 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let mut value: String = resolve_numeric(st, parse_primary(st), inner_expected)
     write_state_cell(st.expected_expr_ty, expected)
     let inner: i64 = get_last_ty(st)
-    let ref_ty: i64 = unary_type(st, pos, 9, inner)
+    let qualifier = if managed_ref_kind(st, expected) == HIR_REF_MUT { HIR_REF_MUT } else { HIR_REF_ANY }
+    let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
     if type_contains_view(st, inner) {
         report_error_at(st, pos, "E0712", "`" ++ type_name(st, inner) ++ "` contains an `@view` and cannot be allocated with `new`")
     } else if type_is_unique(st, inner) {
@@ -3985,16 +3995,22 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
+    let mut read_only_ref = HIR_REF_NONE
     let mut indexed: bool = false
     let mut array_places: i64 = 0
     while true {
         let base_ty: i64 = get_last_ty(st)
         if consume_kind(st, 46) {
-            through_heap = through_heap || aggregate_kind(st, base_ty) == 9
+            let qualifier = managed_ref_kind(st, base_ty)
+            if qualifier != HIR_REF_NONE {
+                through_heap = true
+                if qualifier == HIR_REF_MUT && read_only_ref == HIR_REF_NONE { writable = true }
+                if qualifier != HIR_REF_MUT && read_only_ref != HIR_REF_TEMP_RO { read_only_ref = qualifier }
+            }
             place = parse_field(st, place)
         } else if peek_kind(st) == 91 {
             if is_struct_type(st, pointee_type(st, base_ty)) && peek_kind_at(st, after_subscript(st, 0)) == op {
-                parse_container_set(st, place, base_ty, writable && !through_heap, op)
+                parse_container_set(st, place, base_ty, writable && read_only_ref == HIR_REF_NONE, op)
                 write_fixed_array_places(st, array_places)
                 return
             }
@@ -4007,7 +4023,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
             place = parse_index_place(st, place, array_places)
         } else { break }
     }
-    if through_heap {
+    if read_only_ref == HIR_REF_TEMP_RO {
+        report_error_at(st, pos, "E0903", "cannot mutate through a temporarily downgraded reference")
+    } else if read_only_ref == HIR_REF_FROZEN {
+        report_error_at(st, pos, "E0902", "cannot mutate through `ref frozen`")
+    } else if read_only_ref == HIR_REF_ANY {
         report_error_at(st, pos, "E0706", "cannot mutate through a shared-read `ref`")
     } else if id >= 0 && !writable {
         report_error_at(st, pos, "E0203", "cannot assign through immutable variable or field `" ++ name ++ "`")
@@ -6200,6 +6220,7 @@ fn same_trait_type(st: CompilerState, expected: i64, actual: i64, implementation
         return type_component(st, expected, 1) == type_component(st, actual, 1) &&
             same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
     }
+    if kind == AGG_REF && managed_ref_kind(st, expected) != managed_ref_kind(st, actual) { return false }
     if kind == 4 || kind == 9 || kind == 11 {
         return same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
     }
