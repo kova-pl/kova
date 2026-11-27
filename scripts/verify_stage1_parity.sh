@@ -601,6 +601,7 @@ verify_struct_field_defaults() {
     verify run "$fixture_dir/main.keel" 0
     verify check "$fixture_dir/neg_private.keel" 1 E0212
     verify_struct_field_defaults_bmeta
+    verify run "$fixtures/struct_field_defaults_scope_cross_pkg/main.keel" 0
 
     if $stage0_only; then
         return

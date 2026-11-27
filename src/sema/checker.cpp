@@ -258,6 +258,11 @@ void Checker::record_call_target(ExprId id, std::string target) {
     }
 }
 
+const VarSymbol* Checker::lookup_variable(std::string_view name) const {
+    if (checking_field_default_) return nullptr;
+    return res_.symbols.lookup_var(name);
+}
+
 namespace {
 
 void set_layout(const AstContext& ast, const std::vector<Annotation>& annotations, StructTypeSem& type) {
@@ -1648,14 +1653,22 @@ bool Checker::pure_field_default(ExprId id) const {
 }
 
 bool Checker::validate_field_default(ExprId id, SemTypeId expected, Span span,
-                                     std::unordered_map<uint32_t, SemTypeId>* expr_types) {
+                                     std::unordered_map<uint32_t, SemTypeId>* expr_types,
+                                     std::string_view defining_pkg) {
     if (!id.valid()) return true;
+    const auto saved_pkg = current_pkg_;
+    const auto saved_default = std::exchange(checking_field_default_, true);
+    if (!defining_pkg.empty()) current_pkg_ = defining_pkg;
     if (!active_field_defaults_.insert(id.index).second) {
+        checking_field_default_ = saved_default;
+        current_pkg_ = saved_pkg;
         invalid_field_defaults_.insert(id.index);
         diag_.error("E0804", span, "cyclic struct field default");
         return false;
     }
     const auto finish = [&](bool valid) {
+        checking_field_default_ = saved_default;
+        current_pkg_ = saved_pkg;
         active_field_defaults_.erase(id.index);
         if (!valid) invalid_field_defaults_.insert(id.index);
         return valid;
@@ -2174,7 +2187,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (expected != kInvalidType && res_.types.is_option(expected)) return expected;
                         return res_.types.make_option(res_.types.unknown_type());
                     }
-                    if (const auto* var = res_.symbols.lookup_var(name)) {
+                    if (const auto* var = lookup_variable(name)) {
                         record_spawn_capture(*var, node.span);
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
@@ -2632,7 +2645,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             res_.sizeof_types[current_mono_fn_][id.index] = subject;
                             return res_.types.i64_type();
                         }
-                        if (const auto* local = res_.symbols.lookup_var(name)) {
+                        if (const auto* local = lookup_variable(name)) {
                             const auto callee = check_expr(e.callee);
                             if (const auto* signature = res_.types.function(callee)) return check_indirect_call(id, e, *signature, node.span);
                             diag_.error("E0202", node.span, "called value `" + local->name + "` is not a function");
@@ -2738,7 +2751,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     const auto& kind = ast_.exprs.get(expr.index).kind;
                     if (const auto* ident = std::get_if<IdentExpr>(&kind)) {
                         const auto& root = ident->path.front();
-                        return res_.symbols.lookup_var(root) || lookup_type(root) ? "" : join_path(ident->path);
+                        return lookup_variable(root) || lookup_type(root) ? "" : join_path(ident->path);
                     }
                     if (const auto* field = std::get_if<FieldExpr>(&kind)) {
                         auto parent = self(self, field->base);
@@ -2864,7 +2877,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         resolved.name = sf.name;
                         resolved.value = sf.default_value;
                         resolved.type = sf.type;
-                        (void)validate_field_default(sf.default_value, sf.type, node.span, &resolved.expr_types);
+                        (void)validate_field_default(sf.default_value, sf.type, node.span,
+                                                     &resolved.expr_types, st ? st->defining_pkg : "");
                         if (const auto found = resolved.expr_types.find(sf.default_value.index);
                             found != resolved.expr_types.end() &&
                             sf.type != kInvalidType && !res_.types.is_error(found->second) &&
