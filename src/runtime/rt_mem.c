@@ -1749,6 +1749,18 @@ keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc) {
     return gc ? gc->stats : (keel_local_gc_stats_t){0};
 }
 
+uint64_t keel_local_gc_used_bytes(const keel_local_gc_t* gc) {
+    return keel_local_gc_stats(gc).live_bytes;
+}
+
+uint64_t keel_local_gc_live_objects(const keel_local_gc_t* gc) {
+    return keel_local_gc_stats(gc).live_objects;
+}
+
+uint64_t keel_local_gc_reclaimed_objects(const keel_local_gc_t* gc) {
+    return keel_local_gc_stats(gc).total_reclaimed_objects;
+}
+
 static void* sys_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
     (void)ctx;
     if (layout.size == 0 || !is_pow2(layout.align)) {

@@ -163,6 +163,10 @@ const void* keel_local_gc_import_frozen(keel_local_gc_t* gc, keel_island_t* src_
 void keel_local_gc_collect(keel_local_gc_t* gc);
 void keel_local_gc_maybe_collect(keel_local_gc_t* gc);
 keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc);
+/* Scalar ABI for std.mem. */
+uint64_t keel_local_gc_used_bytes(const keel_local_gc_t* gc);
+uint64_t keel_local_gc_live_objects(const keel_local_gc_t* gc);
+uint64_t keel_local_gc_reclaimed_objects(const keel_local_gc_t* gc);
 
 typedef struct keel_pool_mgr keel_pool_mgr_t;
 typedef struct {
