@@ -40,6 +40,8 @@ using keel::sema::Json;
 using keel::sema::JsonReader;
 namespace fs = std::filesystem;
 
+constexpr std::string_view empty_wasm{"\0asm\x01\0\0\0", 8};
+
 void check(bool condition, std::string_view message,
            std::source_location where = std::source_location::current()) {
     if (!condition) throw std::runtime_error("line " + std::to_string(where.line()) + ": " + std::string(message));
@@ -184,6 +186,32 @@ void stale_trace_sidecar() {
     check(report.chunks.front().package == "app" && report.packages.at("helper") == 2,
           "matching trace sidecar should attribute the chunk and function body");
     reject_stale_sidecar(wasm);
+}
+
+void mapped_chunk_layers() {
+    const TempDir temp;
+    write_file(temp.path / "entry.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "chunk_helpers.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "chunk_tools_preview.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "importmap.json", R"({
+        "entry": "keel:app@1",
+        "imports": {
+            "keel:app@1": "entry.0123456789abcdef.wasm",
+            "keel:chunk_helpers@2": "chunk_helpers.0123456789abcdef.wasm",
+            "keel:tools.preview@3": "chunk_tools_preview.0123456789abcdef.wasm"
+        },
+        "preload": {"keel:app@1": ["keel:chunk_helpers@2"]}
+    })");
+
+    const auto report = analyze_wasm_size(temp.path);
+    const auto expect = [&](std::string_view package, WasmLayer layer, bool initial) {
+        const auto chunk = std::ranges::find(report.chunks, package, &WasmSizeChunk::package);
+        check(chunk != report.chunks.end(), "missing chunk for " + std::string(package));
+        check(chunk->layer == layer && chunk->initial == initial, "wrong layer or startup status for " + std::string(package));
+    };
+    expect("app", WasmLayer::L2, true);
+    expect("chunk_helpers", WasmLayer::L1, true);
+    expect("tools.preview", WasmLayer::L2, false);
 }
 
 void real_trace_module(const fs::path& wasm_path) {
@@ -447,6 +475,7 @@ int main(int argc, char** argv) {
     run("section framing, name fallback, and malformed input", section_edge_cases);
     run("build timings JSON, table, and Chrome trace round-trip", timings_formats);
     run("matching and stale WASM trace sidecars", stale_trace_sidecar);
+    run("mapped eager and lazy WASM chunk layers", mapped_chunk_layers);
     if (argc == 3) {
         run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
         run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });

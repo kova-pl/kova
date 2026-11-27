@@ -534,10 +534,15 @@ inline std::string chunk_package(std::string_view id) {
     return std::string(id.substr(5, end - 5));
 }
 
-inline std::string inferred_package(std::string stem) {
+inline std::string chunk_stem(std::string stem) {
     const auto dot = stem.rfind('.');
     if (dot != std::string::npos && stem.size() - dot == 17 &&
         stem.find_first_not_of("0123456789abcdef", dot + 1) == std::string::npos) stem.erase(dot);
+    return stem;
+}
+
+inline std::string inferred_package(std::string stem) {
+    stem = chunk_stem(std::move(stem));
     if (stem.starts_with("chunk_")) stem.erase(0, 6);
     for (const auto name : wasm_standard_packages) {
         auto filename = std::string(name);
@@ -604,7 +609,10 @@ inline void write_gzip(std::ostream& output, std::optional<uint64_t> gzip) {
                 throw std::runtime_error("invalid local WASM chunk URL: " + url);
             if (!files.insert(relative.lexically_normal()).second)
                 throw std::runtime_error("duplicate local WASM chunk URL: " + url);
-            const auto layer = classify(package, id == entry || relative.filename().string().starts_with("chunk_"));
+            auto normalized_package = package;
+            std::ranges::replace(normalized_package, '.', '_');
+            const auto stem = chunk_stem(relative.stem().string());
+            const auto layer = classify(package, id == entry || stem == "chunk_" + normalized_package);
             report.chunks.push_back({url, package, id, layer, initial.contains(id), 0, {}, {}});
         }
         report.external_urls.assign(external.begin(), external.end());
