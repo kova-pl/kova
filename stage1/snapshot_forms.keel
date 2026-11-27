@@ -1,0 +1,102 @@
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+
+// Production KIR operands are string-backed. Decode the shape of each emitted
+// form locally, without rebuilding the module's types or instruction tree.
+struct SnapshotForm {
+    tokens: i64,
+    after: i64,
+    valid: bool,
+}
+
+fn snapshot_form_space(ch: i64) -> bool {
+    return ch == 32 || (ch >= 9 && ch <= 13)
+}
+
+fn snapshot_form(text: String) -> SnapshotForm {
+    let tokens = svec_new()
+    let after = ivec_new()
+    let opens = ivec_new()
+    let mut i = 0
+    let len = str_len(text)
+    let mut valid = true
+    let mut depth = 0
+    while i < len && valid {
+        let start = i
+        let ch = str_at(text, i)
+        i += 1
+        if snapshot_form_space(ch) { continue }
+        if ch == 34 {
+            while i < len && str_at(text, i) != 34 {
+                if str_at(text, i) == 92 { i += 1 }
+                i += 1
+            }
+            valid = i < len
+            i += 1
+        } else if ch != 40 && ch != 41 {
+            while i < len && !snapshot_form_space(str_at(text, i)) && str_at(text, i) != 40 && str_at(text, i) != 41 {
+                i += 1
+            }
+        }
+        if !valid { break }
+        let slot = svec_push(tokens, str_slice(text, start, i))
+        let _after = ivec_push(after, slot + 1)
+        if ch == 40 {
+            if depth == ivec_len(opens) { let _open = ivec_push(opens, slot) }
+            else { ivec_set(opens, depth, slot) }
+            depth += 1
+        } else if ch == 41 {
+            if depth == 0 { valid = false }
+            else {
+                depth -= 1
+                ivec_set(after, ivec_get(opens, depth), slot + 1)
+            }
+        }
+    }
+    return SnapshotForm { tokens: tokens, after: after, valid: valid && depth == 0 }
+}
+
+fn body_token(form: SnapshotForm, i: i64) -> String {
+    return svec_get(form.tokens, i)
+}
+
+fn body_next(form: SnapshotForm, i: i64) -> i64 {
+    return ivec_get(form.after, i)
+}
+
+fn body_first_space(text: String) -> i64 {
+    let mut i = 0
+    while i < str_len(text) && !snapshot_form_space(str_at(text, i)) { i += 1 }
+    return i
+}
+
+struct SnapshotInstruction {
+    head: String,
+    form: SnapshotForm,
+}
+
+fn snapshot_append_forms(forms: Vec[SnapshotInstruction], text: String, in_function: bool) -> bool {
+    let mut inside = in_function
+    let mut start = 0
+    let mut end = 0
+    let len = str_len(text)
+    while end <= len {
+        if end == len || str_at(text, end) == 10 {
+            if end > start {
+                let line = str_slice(text, start, end)
+                let head = str_slice(line, 0, body_first_space(line))
+                if str_eq(head, "FN") { inside = true }
+                if (inside && !str_eq(head, ";")) || str_starts_with(line, "; @loc ") ||
+                    str_eq(head, "EXT") || str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") {
+                    forms.push(SnapshotInstruction { head: head, form: snapshot_form(line) })
+                }
+                if str_eq(head, "ENDFN") { inside = false }
+            }
+            start = end + 1
+        }
+        end += 1
+    }
+    return inside
+}

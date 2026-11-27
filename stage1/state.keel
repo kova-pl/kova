@@ -2,6 +2,7 @@ package keelc_stage1
 
 import runtime_abi
 import hir_modal
+import snapshot_forms
 import std.collections.{Vec}
 
 extern "c" fn keel_host_pointer_width() -> i64
@@ -91,6 +92,10 @@ struct CompilerState {
     deprecated_names: i64,
     overlay_handle: StateCell,
     snapshot_schema: StateCell,
+    snapshot_body_buffer: StateCell,
+    snapshot_body_forms: Vec[SnapshotInstruction],
+    snapshot_body_inside: StateCell,
+    snapshot_body_complete: StateCell,
     emit_lints: StateCell,
     diagnostic_strings: i64,
     diagnostic_spans: i64,
@@ -522,6 +527,10 @@ fn st_new(running_tests: bool) -> CompilerState {
         deprecated_names: svec_new(),
         overlay_handle: new_state_cell(0),
         snapshot_schema: new_state_cell(1),
+        snapshot_body_buffer: new_state_cell(0),
+        snapshot_body_forms: Vec[SnapshotInstruction].new(),
+        snapshot_body_inside: new_state_cell(0),
+        snapshot_body_complete: new_state_cell(0),
         emit_lints: new_state_cell(1),
         diagnostic_strings: svec_new(),
         diagnostic_spans: ivec_new(),
@@ -653,6 +662,7 @@ fn st_new(running_tests: bool) -> CompilerState {
 }
 
 fn emit_line(st: CompilerState, s: String) {
+    record_snapshot_body_chunk(st, s)
     buf_push_str(read_state_cell(st.kir_buf), s)
     buf_push_byte(read_state_cell(st.kir_buf), 10)
 }
@@ -2082,7 +2092,17 @@ fn end_capture(st: CompilerState, previous: i64) -> String {
 }
 
 fn emit_statements(st: CompilerState, statements: String) {
+    record_snapshot_body_chunk(st, statements)
     buf_push_str(read_state_cell(st.kir_buf), statements)
+}
+
+// A capture is observed only once it is attached to a finalized form.
+fn record_snapshot_body_chunk(st: CompilerState, text: String) {
+    let buffer = read_state_cell(st.snapshot_body_buffer)
+    if buffer != 0 && buffer == read_state_cell(st.kir_buf) {
+        let inside = snapshot_append_forms(st.snapshot_body_forms, text, read_state_cell(st.snapshot_body_inside) != 0)
+        write_state_cell(st.snapshot_body_inside, if inside { 1 } else { 0 })
+    }
 }
 
 fn new_temporary(st: CompilerState) -> String {
