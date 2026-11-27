@@ -95,7 +95,10 @@ endfunction()
 # self-contained native archive consumed by generated programs.
 set(_keel_rt_core_sources
     src/runtime/rt_mem.c
-    src/runtime/rt_types.c
+    src/runtime/rt_types_core.c
+    src/runtime/rt_types_legacy.c
+    src/runtime/rt_err_cold.c
+    src/runtime/rt_bytes.c
     src/runtime/rt_collections.c
     src/runtime/rt_stackless.c
 )
@@ -112,7 +115,8 @@ find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DI
 set(_keel_wasm_archives "")
 if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h")
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
         set(triple "${arch}-unknown-unknown")

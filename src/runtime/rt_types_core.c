@@ -1,0 +1,360 @@
+#include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_types.h"
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
+#include "keel/runtime/rt_audit_internal.h"
+#include "rt_strbuf_internal.h"
+
+#if !defined(__wasm__)
+#include "keel/runtime/rt_internal.h"
+#include <stdlib.h>
+#include <string.h>
+#endif
+
+KEEL_WASM_ABI int64_t keel_str_address(const char* str) { return (int64_t)(uintptr_t)str; }
+
+_Static_assert(sizeof(keel_str_t) == 24, "keel_str_t must be exactly 24 bytes");
+_Static_assert(sizeof(keel_german_bytes_t) == 24, "German bytes must be exactly 24 bytes");
+_Static_assert(_Alignof(keel_str_t) == 8, "German values must be 8-byte aligned");
+_Static_assert(offsetof(keel_str_t, u.view.ptr) == 0, "data slot must start at byte 0");
+_Static_assert(offsetof(keel_str_t, u.view.owner_island) == 8, "owner slot must start at byte 8");
+_Static_assert(offsetof(keel_str_t, u.view.len) == 16, "view length must be at byte 16");
+_Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "SSO tag must be at byte 23");
+_Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "view tag must be at byte 23");
+
+static KEEL_RT_ATOMIC(keel_chunk_mgr_t*) process_text_arena;
+
+static keel_chunk_mgr_t* text_root_arena(void) {
+    keel_chunk_mgr_t* arena = keel_rt_atomic_load(&process_text_arena, memory_order_acquire);
+    if (arena) return arena;
+    keel_chunk_mgr_t* created = keel_chunk_mgr_create(INT64_MAX);
+    if (!created) return NULL;
+    if (keel_rt_atomic_cas(&process_text_arena, &arena, created,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        return created;
+    }
+    keel_chunk_mgr_dispose(created);
+    return arena;
+}
+
+KEEL_WASM_ABI bool keel_utf8_validate(const uint8_t* s, size_t len) {
+    if (!s && len) return false;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = s[i];
+        if (c <= 0x7F) {
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 >= len || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0)) return false;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 >= len || c > 0xF4 || (s[i + 1] & 0xC0) != 0x80 ||
+                (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return false;
+            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] >= 0x90)) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_utf8_boundary(const uint8_t* data, size_t len, size_t idx) {
+    if (idx == 0 || idx == len) return true;
+    if (idx > len) return false;
+    return (data[idx] & 0xC0) != 0x80;
+}
+
+static keel_str_t inline_text(const uint8_t* data, size_t len) {
+    keel_str_t out = {0};
+    if (len) memcpy(out.u.sso.buf, data, len);
+    out.u.sso.meta = (uint8_t)len;
+    return out;
+}
+
+static keel_str_t text_view(const uint8_t* data, uint32_t len,
+                            keel_chunk_mgr_t* owner, uint8_t tag) {
+    return (keel_str_t){.u.view = {.ptr = data, .owner_island = owner, .len = len, .meta = tag}};
+}
+
+static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok) {
+    if (ok) *ok = false;
+    if (len == SIZE_MAX || len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
+    if (len <= KEEL_STR_INLINE_CAP) {
+        if (ok) *ok = true;
+        return inline_text(data, len);
+    }
+    if (!arena) arena = text_root_arena();
+    uint8_t* copy = arena ? keel_mem_scoped_alloc(arena, len + 1, 16) : NULL;
+    if (!copy) return (keel_str_t){0};
+    memcpy(copy, data, len);
+    copy[len] = 0;
+    if (ok) *ok = true;
+    return text_view(copy, (uint32_t)len, arena, KEEL_STR_TAG_ISLAND);
+}
+
+KEEL_WASM_ABI keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok) {
+    if (len > UINT32_MAX || !keel_utf8_validate(data, len)) {
+        if (ok) *ok = false;
+        return (keel_str_t){0};
+    }
+    return copy_text(data, len, keel_mem_scoped_arena(), ok);
+}
+
+KEEL_WASM_ABI keel_str_t keel_str_from_static(const char* lit, size_t len) {
+    if (!lit || len > UINT32_MAX) {
+        keel_trap(KEEL_RT_TRAP_TEXT("invalid static string"));
+        return (keel_str_t){0};
+    }
+    return text_view((const uint8_t*)lit, (uint32_t)len, NULL, KEEL_STR_TAG_STATIC);
+}
+
+KEEL_WASM_ABI keel_str_t keel_str_evacuate(keel_str_t s, keel_chunk_mgr_t* dst_island) {
+    if (!keel_str_is_island(s)) return s;
+    bool ok;
+    keel_str_t copy = copy_text(s.u.view.ptr, s.u.view.len, dst_island, &ok);
+    if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string evacuation allocation failed"));
+    return copy;
+}
+
+#if !defined(KEEL_WASM_MINIMAL)
+keel_str_t keel_str_retain(keel_str_t s) { return s; }
+void keel_str_release(keel_str_t s) { (void)s; }
+#endif
+
+bool keel_str_is_sso(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO;
+}
+
+#if !defined(KEEL_WASM_MINIMAL)
+bool keel_str_is_static(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_STATIC;
+}
+#endif
+
+bool keel_str_is_island(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND;
+}
+
+KEEL_WASM_ABI size_t keel_str_len(keel_str_t s) {
+    return keel_str_is_sso(s) ? (size_t)(s.u.sso.meta & 0x3f) : s.u.view.len;
+}
+
+KEEL_WASM_ABI const uint8_t* keel_str_data(const keel_str_t* s) {
+    return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO ? s->u.sso.buf : s->u.view.ptr;
+}
+
+KEEL_WASM_ABI keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok) {
+    size_t len = keel_str_len(s);
+    const uint8_t* ptr = keel_str_data(&s);
+    if (start > end || end > len || !is_utf8_boundary(ptr, len, start) || !is_utf8_boundary(ptr, len, end)) {
+        if (ok) *ok = false;
+        return (keel_str_t){0};
+    }
+    if (ok) *ok = true;
+    size_t sub_len = end - start;
+    if (sub_len <= KEEL_STR_INLINE_CAP) return inline_text(ptr + start, sub_len);
+    s.u.view.ptr = ptr + start;
+    s.u.view.len = (uint32_t)sub_len;
+    return s;
+}
+
+KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) {
+    size_t len = keel_str_len(a);
+    return len == keel_str_len(b) && (!len || memcmp(keel_str_data(&a), keel_str_data(&b), len) == 0);
+}
+
+KEEL_WASM_ABI keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len) {
+    bool ok;
+    keel_german_bytes_t out = copy_text(data, len, keel_mem_scoped_arena(), &ok);
+    if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("byte value allocation failed"));
+    return out;
+}
+
+KEEL_WASM_ABI keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t* dst_island) {
+    return keel_str_evacuate(b, dst_island);
+}
+
+KEEL_WASM_ABI size_t keel_gbytes_len(keel_german_bytes_t b) { return keel_str_len(b); }
+KEEL_WASM_ABI const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b) { return keel_str_data(b); }
+
+/* Minimal byte/string/buffer primitives for pure-Keel std.json / std.net / std.sql */
+KEEL_WASM_ABI const char* keel_str_concat(const char* a, const char* b) {
+    const size_t la = a && *a ? strlen(a) : 0;
+    const size_t lb = b && *b ? strlen(b) : 0;
+    if (la > SIZE_MAX - lb) keel_trap(KEEL_RT_TRAP_TEXT("out of memory concatenating string"));
+    char* out = keel_rt_alloc_cstr(la + lb);
+    if (!out) keel_trap(KEEL_RT_TRAP_TEXT("out of memory concatenating string"));
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+
+KEEL_WASM_ABI int64_t keel_str_byte_len(const char* s) {
+    return s ? (int64_t)strlen(s) : 0;
+}
+
+KEEL_WASM_ABI int64_t keel_str_byte_at(const char* s, int64_t idx) {
+    if (!s || idx < 0) return -1;
+    size_t n = strlen(s);
+    if ((size_t)idx >= n) return -1;
+    return (int64_t)(uint8_t)s[idx];
+}
+
+KEEL_WASM_ABI int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx) {
+    if (!s || len < 0 || idx < 0 || idx >= len) return -1;
+    return (int64_t)(uint8_t)s[idx];
+}
+
+KEEL_WASM_ABI const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end) {
+    if (!s || start < 0 || end < start) return "";
+    size_t n = strlen(s);
+    if ((size_t)start > n) start = (int64_t)n;
+    if ((size_t)end > n) end = (int64_t)n;
+    size_t len = (size_t)(end - start);
+    char* out = keel_rt_alloc_cstr(len);
+    if (!out) return "";
+    if (len > 0) memcpy(out, s + start, len);
+    out[len] = '\0';
+    return out;
+}
+
+KEEL_WASM_ABI int64_t keel_str_eq_cstr(const char* a, const char* b) {
+    if (!a || !b) return (a == b) ? 1 : 0;
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+
+KEEL_WASM_ABI int64_t keel_buf_new(void) {
+    void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
+    keel_c_strbuf_t* b;
+    if (arena) {
+        const size_t cap = 512;
+        b = keel_mem_scoped_alloc(arena, sizeof(*b) + cap, 16);
+        if (!b) {
+            keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating scoped string buffer"));
+            return 0;
+        }
+        *b = (keel_c_strbuf_t){.data = (char*)(b + 1), .cap = cap, .arena = arena};
+    } else {
+        b = keel_rt_audit_calloc(sizeof(*b));
+        if (!b) return 0;
+        b->cap = 64;
+        b->data = keel_rt_audit_malloc(b->cap);
+        if (!b->data) {
+            keel_rt_audit_free(b, sizeof(*b));
+            return 0;
+        }
+        keel_rt_audit_change_handles(1);
+    }
+    b->data[0] = '\0';
+    return (int64_t)(uintptr_t)b;
+}
+
+static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
+    if (extra < b->cap - b->len) return true;
+    if (extra >= SIZE_MAX - b->len) keel_trap(KEEL_RT_TRAP_TEXT("out of memory growing string buffer"));
+    size_t need = b->len + extra + 1;
+    size_t cap = b->cap;
+    while (cap < need) cap = cap > SIZE_MAX / 2 ? need : cap * 2;
+    char* data;
+    if (b->arena) {
+        data = keel_mem_scoped_alloc(b->arena, cap, 16);
+        if (!data) keel_trap(KEEL_RT_TRAP_TEXT("out of memory growing string buffer"));
+        memcpy(data, b->data, b->len + 1);
+    } else {
+        /* The void ABI traps on real OOM. An injected failure leaves the
+         * buffer intact and is observable through the audit or the _r ABI. */
+        if (!keel_rt_audit_allow_alloc()) return false;
+        data = realloc(b->data, cap);
+        if (!data) keel_trap(KEEL_RT_TRAP_TEXT("out of memory growing string buffer"));
+        keel_rt_audit_resize(b->cap, cap);
+    }
+    b->data = data;
+    b->cap = cap;
+    return true;
+}
+
+KEEL_WASM_ABI void keel_buf_push_byte(int64_t h, int64_t ch) {
+    (void)keel_strbuf_push_byte(h, ch);
+}
+
+static int64_t keel_buf_append(keel_c_strbuf_t* b, const char* s, size_t n) {
+    if (n >= b->cap - b->len) {
+        uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
+        if (!keel_buf_ensure(b, n)) return -1;
+        if (offset < b->len) s = b->data + offset;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) {
+    (void)keel_strbuf_push_str(h, s);
+}
+
+KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
+    (void)keel_strbuf_push_i64(h, v);
+}
+
+KEEL_WASM_ABI const char* keel_buf_as_str(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    return (b && b->data) ? b->data : "";
+}
+
+#if !defined(KEEL_WASM_MINIMAL)
+const char* keel_buf_take_str(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b || !b->data) return "";
+    if (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc()) return "";
+    char* out = keel_rt_alloc_cstr(b->len);
+    if (!out) return "";
+    memcpy(out, b->data, b->len);
+    out[b->len] = '\0';
+    return out;
+}
+#endif
+
+KEEL_WASM_ABI void keel_buf_free(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b || b->arena) return;
+    keel_rt_audit_free(b->data, b->cap);
+    keel_rt_audit_free(b, sizeof(*b));
+    keel_rt_audit_change_handles(-1);
+}
+
+
+KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_byte(int64_t h, int64_t ch) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return 0;
+    if (!keel_buf_ensure(b, 1)) return -1;
+    b->data[b->len++] = (char)(ch & 0xFF);
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_str(int64_t h, const char* s) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    return b && s ? keel_buf_append(b, s, strlen(s)) : 0;
+}
+
+KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_i64(int64_t h, int64_t v) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return 0;
+    char digits[20];
+    char* end = digits + sizeof(digits);
+    char* start = end;
+    uint64_t magnitude = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do {
+        *--start = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (v < 0) *--start = '-';
+    return keel_buf_append(b, start, (size_t)(end - start));
+}

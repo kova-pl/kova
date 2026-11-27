@@ -8,6 +8,26 @@
 #include "keel/runtime/rt_mem.h"
 #endif
 
+#if defined(KEEL_WASM_LAYERED)
+#define KEEL_WASM_ABI __attribute__((visibility("default")))
+#else
+#define KEEL_WASM_ABI
+#endif
+
+/* Keep the host bridge and trap diagnostics visible in standalone modules. */
+#if defined(__wasm__)
+#define KEEL_WASM_HOST_EXPORT __attribute__((visibility("default")))
+#else
+#define KEEL_WASM_HOST_EXPORT
+#endif
+
+/* For internal checks only. User-provided trap messages bypass this helper. */
+#if defined(KEEL_WASM_MINIMAL)
+#define KEEL_RT_TRAP_TEXT(message) ""
+#else
+#define KEEL_RT_TRAP_TEXT(message) (message)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

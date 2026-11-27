@@ -9,9 +9,20 @@
 #include <stdlib.h>
 #endif
 
+#if defined(KEEL_WASM_MINIMAL)
+static inline bool keel_rt_audit_allow_alloc(void) { return true; }
+
+static inline void keel_rt_audit_resize(size_t old_size, size_t new_size) {
+    (void)old_size;
+    (void)new_size;
+}
+
+static inline void keel_rt_audit_change_handles(int delta) { (void)delta; }
+#else
 bool keel_rt_audit_allow_alloc(void);
 void keel_rt_audit_resize(size_t old_size, size_t new_size);
 void keel_rt_audit_change_handles(int delta);
+#endif
 
 static inline void* keel_rt_audit_malloc(size_t size) {
     if (!keel_rt_audit_allow_alloc()) return NULL;
