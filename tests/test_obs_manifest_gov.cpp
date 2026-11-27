@@ -528,6 +528,33 @@ pub fn build_batch(items: i64) -> String {
 
     const auto governance = driver::run_process(compiler.string(), {"check", "--ci-governance", "--ack-all", "--json"}, root.string());
     check(governance.status == 1 && governance.out.find("E1901") != std::string::npos);
+
+    write("test-evidence.keel", R"keel(
+import std.os.{env_get}
+
+extern "c" fn keel_write_file(path: String, content: String) -> i64
+
+test "large evidence" {
+    let path = match env_get("KEEL_TEST_EVIDENCE_OUT") { Some(value) => value, None => "" }
+    let mut payload = "x"
+    let mut power = 0
+    while power < 20 {
+        payload = payload ++ payload
+        power += 1
+    }
+    let records = "{\"kind\":\"kept\"}\n{\"kind\":\"dropped\",\"data\":\"" ++ payload ++ "\"}\n"
+    assert_eq(unsafe { keel_write_file(path, records) }, 0)
+}
+)keel");
+    const auto test = driver::run_process(compiler.string(), {"test", "test-evidence.keel", "--json"}, root.string());
+    check(test.status == 0);
+    const auto report = keel::sema::JsonReader(test.out).read();
+    const auto& evidence = report.at("data").at("evidence").items();
+    const auto& coverage = report.at("coverage");
+    check(report.at("status").text() == "partial" && coverage.at("dropped").number<int>() == 1);
+    const auto& missing = coverage.at("missing").items();
+    check(missing.size() == 1 && missing.front().text() == "test_evidence_truncated");
+    check(evidence.size() == 1 && evidence.front().at("kind").text() == "kept");
 }
 
 }  // namespace

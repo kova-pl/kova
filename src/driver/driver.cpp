@@ -3111,6 +3111,7 @@ int run_test_json(int argc, char** argv) {
     std::string output;
     std::string error;
     bool output_truncated = false;
+    bool evidence_truncated = false;
     try {
         ScratchDirectory scratch(fs::temp_directory_path(), "keel-test-json-");
         const auto stdout_path = (scratch.path / "stdout").string();
@@ -3135,12 +3136,26 @@ int run_test_json(int argc, char** argv) {
         for (std::string id; std::getline(ids, id);) build_ids.insert(std::move(id));
         constexpr std::size_t output_limit = 1024 * 1024;
         if (fs::is_regular_file(evidence_path)) {
-            std::istringstream records(read_binary_file(evidence_path, output_limit));
-            for (std::string line; std::getline(records, line);) {
+            std::ifstream records(evidence_path, std::ios::binary);
+            if (!records) throw std::runtime_error("cannot open test evidence");
+            std::string line;
+            const auto keep_record = [&] {
                 if (!std::holds_alternative<sema::Json::Object>(sema::JsonReader(line).read().value))
                     throw std::runtime_error("invalid test evidence record");
                 evidence.push_back(std::move(line));
+                line.clear();
+            };
+            for (std::size_t consumed = 0; consumed < output_limit; ++consumed) {
+                const auto byte = records.get();
+                if (byte == std::ifstream::traits_type::eof()) break;
+                if (byte == '\n') keep_record();
+                else line.push_back(static_cast<char>(byte));
             }
+            evidence_truncated = records.peek() != std::ifstream::traits_type::eof();
+            if (records.bad()) throw std::runtime_error("cannot read test evidence");
+            // At EOF a final JSON object can omit its newline. At the byte
+            // limit only newline-terminated records are known to be complete.
+            if (!evidence_truncated && !line.empty()) keep_record();
         }
         std::ifstream test_output(stdout_path, std::ios::binary);
         output.resize(output_limit);
@@ -3154,13 +3169,15 @@ int run_test_json(int argc, char** argv) {
     std::vector<std::string> missing;
     if (build_ids.empty()) missing.emplace_back("test_build_id");
     if (output_truncated) missing.emplace_back("test_stdout_tail");
+    if (evidence_truncated) missing.emplace_back("test_evidence_truncated");
     if (!error.empty()) missing.emplace_back("test_execution");
     auto& out = std::cout;
     out << "{\"schema_version\":1,\"build_id\":"
         << (build_ids.size() == 1 ? json_quote(*build_ids.begin()) : "null")
         << ",\"status\":" << json_quote(missing.empty() ? "ok" : "partial")
         << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << start << ",\"end_mono_ns\":" << now_ns()
-        << "},\"dropped\":" << (output_truncated ? 1 : 0) << ",\"missing\":";
+        << "},\"dropped\":" << (static_cast<int>(output_truncated) + static_cast<int>(evidence_truncated))
+        << ",\"missing\":";
     write_json_strings(out, missing);
     out << "},\"data\":{\"exit_code\":" << status << ",\"build_ids\":";
     write_json_strings(out, build_ids);
