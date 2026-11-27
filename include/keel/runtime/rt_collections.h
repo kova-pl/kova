@@ -51,6 +51,9 @@ int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix);
 /* Returns -1 if the start is out of bounds or the byte is absent. */
 int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start);
 int32_t keel_bytes_valid_text(int64_t handle);
+/* Borrows a NUL-terminated buffer suffix, or returns NULL if it is out of
+ * bounds or lacks a terminator. The caller validates text encoding. */
+const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start);
 /* Returns a Keel-runtime string or NULL on invalid text or allocation failure. */
 const char* keel_bytes_to_str(int64_t handle);
 int32_t keel_bytes_has_text(const char* text);

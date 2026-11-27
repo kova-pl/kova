@@ -229,6 +229,13 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
             keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));
 }
 
+const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
+    const bytes_t* buffer = bytes(handle);
+    if (!buffer || start < 0 || (uint64_t)start >= buffer->len || buffer->ptr[buffer->len - 1] != '\0')
+        return NULL;
+    return buffer->ptr + start;
+}
+
 KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {
     if (!keel_bytes_valid_text(handle)) return NULL;
     const bytes_t* buffer = bytes(handle);

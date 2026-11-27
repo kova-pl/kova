@@ -115,11 +115,11 @@ fn empty_tags(out: ByteBuffer, compact: bool) -> Result[void, KafkaError] {
 }
 
 extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
+extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 pub extern "c" fn keel_bytes_destroy(handle: i64) -> void
 
-// Keel Strings use NUL-terminated native storage. Keep the owned byte
-// buffer's handle just before the string so the value can travel in public
-// records and be released by their destructor.
+// Keep the owned byte buffer's handle just before its NUL-terminated text
+// so public Kafka records can release it through their destructors.
 fn text_at(input: ByteBuffer, start: i64, end: i64) -> Result[String, KafkaError] {
     if start < 0 || end < start || end > input.len() { return Err(protocol("invalid Kafka text range")) }
     if start == end { return Ok("") }
@@ -152,11 +152,10 @@ fn finish_name(bytes: ByteBuffer) -> Result[String, KafkaError] {
         bytes.destroy()
         return Err(protocol("invalid Kafka UTF-8 string"))
     }
-    let view = unsafe { data(bytes) as *mut String }
-    let name = unsafe { *view }
     let owner = unsafe { data(bytes) as *mut i64 }
     unsafe { *owner = bytes.runtime_handle() }
-    return Ok(name)
+    // Let the C ABI bridge construct a Keel String from the borrowed pointer.
+    return Ok(unsafe { keel_bytes_borrow_cstr(bytes.runtime_handle(), 8) })
 }
 
 fn free_text(text: String) -> void {

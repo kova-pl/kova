@@ -283,6 +283,11 @@ void test_heap_bytes() {
               keel_bytes_index_of_byte(buffer, 0, -1) == -1 && keel_bytes_index_of_byte(buffer, 0, 12) == -1 &&
               keel_bytes_index_of_byte(buffer, 256, 0) == -1 && !keel_bytes_to_str(buffer),
           "byte search handles unsigned and NUL bytes, bounds, and missing matches");
+    const char* borrowed = keel_bytes_borrow_cstr(buffer, 7);
+    check(borrowed == keel_bytes_data(buffer) + 7 && std::strcmp(borrowed, "keel") == 0 &&
+              !keel_bytes_borrow_cstr(prefix, 1) && !keel_bytes_borrow_cstr(buffer, -1) &&
+              !keel_bytes_borrow_cstr(buffer, 12) && !keel_bytes_borrow_cstr(0, 0),
+          "borrow only an in-bounds NUL-terminated suffix without copying");
     const char* text = keel_bytes_to_str(text_bytes);
     check(text && std::strcmp(text, "keel") == 0, "heap conversion produces an independent string");
     std::free(const_cast<char*>(text));
