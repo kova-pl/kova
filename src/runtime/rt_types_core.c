@@ -84,6 +84,12 @@ static keel_str_t text_view(const uint8_t* data, uint32_t len,
     return (keel_str_t){.u.view = {.ptr = data, .owner_island = owner, .len = len, .meta = tag}};
 }
 
+static uint8_t* allocate_text(size_t len, keel_chunk_mgr_t** arena) {
+    if (len == SIZE_MAX || len > UINT32_MAX) return NULL;
+    if (!*arena) *arena = text_root_arena();
+    return *arena ? keel_mem_scoped_alloc(*arena, len + 1, 16) : NULL;
+}
+
 static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok) {
     if (ok) *ok = false;
     if (len == SIZE_MAX || len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
@@ -91,8 +97,7 @@ static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* a
         if (ok) *ok = true;
         return inline_text(data, len);
     }
-    if (!arena) arena = text_root_arena();
-    uint8_t* copy = arena ? keel_mem_scoped_alloc(arena, len + 1, 16) : NULL;
+    uint8_t* copy = allocate_text(len, &arena);
     if (!copy) return (keel_str_t){0};
     memcpy(copy, data, len);
     copy[len] = 0;
@@ -150,12 +155,20 @@ bool keel_str_is_island(keel_str_t s) {
     return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND;
 }
 
+static bool text_is_inline(const keel_str_t* s) {
+    return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO;
+}
+
+static size_t text_length(const keel_str_t* s) {
+    return text_is_inline(s) ? s->u.sso.meta : s->u.view.len;
+}
+
 KEEL_WASM_ABI size_t keel_str_len(keel_str_t s) {
-    return keel_str_is_sso(s) ? (size_t)(s.u.sso.meta & 0x3f) : s.u.view.len;
+    return text_length(&s);
 }
 
 KEEL_WASM_ABI const uint8_t* keel_str_data(const keel_str_t* s) {
-    return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO ? s->u.sso.buf : s->u.view.ptr;
+    return text_is_inline(s) ? s->u.sso.buf : s->u.view.ptr;
 }
 
 KEEL_WASM_ABI keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok) {
@@ -174,8 +187,69 @@ KEEL_WASM_ABI keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, 
 }
 
 KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) {
-    size_t len = keel_str_len(a);
-    return len == keel_str_len(b) && (!len || memcmp(keel_str_data(&a), keel_str_data(&b), len) == 0);
+    return keel_str_value_eq(&a, &b);
+}
+
+KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
+    size_t len = text_length(a);
+    return len == text_length(b) && (!len || memcmp(keel_str_data(a), keel_str_data(b), len) == 0);
+}
+
+KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len) {
+    bool ok;
+    *out = copy_text(data, len, keel_mem_scoped_arena(), &ok);
+    if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
+}
+
+KEEL_WASM_ABI void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b) {
+    size_t left = text_length(a), right = text_length(b);
+    if (left > UINT32_MAX - right) keel_trap(KEEL_RT_TRAP_TEXT("string length overflow"));
+    size_t len = left + right;
+    if (len <= KEEL_STR_INLINE_CAP) {
+        keel_str_t value = {0};
+        if (left) memcpy(value.u.sso.buf, keel_str_data(a), left);
+        if (right) memcpy(value.u.sso.buf + left, keel_str_data(b), right);
+        value.u.sso.meta = (uint8_t)len;
+        *out = value;
+        return;
+    }
+    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    uint8_t* data = allocate_text(len, &arena);
+    if (!data) keel_trap(KEEL_RT_TRAP_TEXT("string concatenation allocation failed"));
+    if (left) memcpy(data, keel_str_data(a), left);
+    if (right) memcpy(data + left, keel_str_data(b), right);
+    data[len] = 0;
+    *out = text_view(data, (uint32_t)len, arena, KEEL_STR_TAG_ISLAND);
+}
+
+KEEL_WASM_ABI void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s) {
+    *out = keel_str_evacuate(*s, keel_mem_scoped_arena());
+}
+
+KEEL_WASM_ABI void keel_str_value_borrow_cstr(keel_str_t* out, const char* s) {
+    size_t len = s ? strlen(s) : 0;
+    if (len > UINT32_MAX) keel_trap(KEEL_RT_TRAP_TEXT("foreign string length overflow"));
+    *out = text_view((const uint8_t*)s, (uint32_t)len, NULL, KEEL_STR_TAG_ISLAND);
+}
+
+KEEL_WASM_ABI const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]) {
+    if (!text_is_inline(s)) return (const char*)s->u.view.ptr;
+    size_t len = text_length(s);
+    if (len) memcpy(scratch, s->u.sso.buf, len);
+    scratch[len] = 0;
+    return scratch;
+}
+
+KEEL_WASM_ABI const char* keel_str_value_address(const keel_str_t* s) {
+    if (!text_is_inline(s)) return (const char*)s->u.view.ptr;
+    size_t len = text_length(s);
+    if (!len) return "";
+    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    uint8_t* data = allocate_text(len, &arena);
+    if (!data) keel_trap(KEEL_RT_TRAP_TEXT("string address allocation failed"));
+    memcpy(data, s->u.sso.buf, len);
+    data[len] = 0;
+    return (const char*)data;
 }
 
 KEEL_WASM_ABI keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len) {

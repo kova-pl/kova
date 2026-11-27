@@ -66,6 +66,19 @@ bool keel_str_is_sso(keel_str_t s);
 bool keel_str_is_static(keel_str_t s);
 bool keel_str_is_island(keel_str_t s);
 
+/* Compiler entry points use explicit addresses on every target. */
+void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
+void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len);
+void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
+bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
+/* Borrow a C result for the lifetime promised by its FFI function. A null
+ * owner distinguishes this view from storage allocated in a Keel island. */
+void keel_str_value_borrow_cstr(keel_str_t* out, const char* s);
+/* The scratch buffer must outlive the foreign call. */
+const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]);
+/* Address-taking FFI can hold the pointer beyond a single call. */
+const char* keel_str_value_address(const keel_str_t* s);
+
 /* Arbitrary bytes. An invalid span or allocation failure traps. */
 keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len);
 keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t* dst_island);
