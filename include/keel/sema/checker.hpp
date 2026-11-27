@@ -383,7 +383,7 @@ private:
         SemTypeId root, IslandCall::Kind kind, SemTypeId expected);
     SemTypeId check_freeze(ExprId id, ExprId operand);
     SemTypeId check_evacuate(ExprId id, ExprId receiver, ExprId operand, SemTypeId expected);
-    void check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span);
+    void check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span, bool heap_storage = false);
     std::unordered_set<uint64_t> used_key_ids_;
     std::unordered_set<std::string> private_keys_;
     std::string current_fn_name_;
@@ -494,7 +494,7 @@ private:
     void collect_key(const GlobalDecl& global, Span span);
     SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name, bool local, uint64_t imported = 0);
     std::optional<SemTypeId> lookup_key(std::string_view name, Span span);
-    void inherit_ref_scope(ExprId target, ExprId source);
+    void inherit_ref_scope(ExprId target, ExprId source, bool inherit_view = true);
     void check_viewpoint_value(ExprId value, SemTypeId type, Span span);
     void check_ref_return(ExprId value, Span span);
     std::string canonical_name(std::string_view name) const;

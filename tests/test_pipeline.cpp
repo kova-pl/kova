@@ -3212,6 +3212,10 @@ void test_modal_activations() {
     check(status == 0 && copied == std::string(std::istreambuf_iterator<char>(expected), {}),
           "evacuated map keys and values, set elements and deque entries survive source destruction");
     expect_hardening_error("opaque_evacuation", "E0905");
+    expect_hardening_error("read_escape", "E0905");
+    expect_hardening_error("array_escape", "E0905");
+    expect_hardening_error("collection_escape", "E0905");
+    expect_hardening_error("spawn_escape", "E0908");
     const auto projected = compile_and_run_keel((fixture_dir / "v1_p0_s0_mvs.keel").string(), "mvs", status);
     check(status == 0 && projected == "mutable projections and UnsafeCell PASS\n",
           "disjoint borrowed projections write back and shared UnsafeCell aliases observe updates");

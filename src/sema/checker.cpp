@@ -923,12 +923,13 @@ void Checker::collect_key(const GlobalDecl& global, Span span) {
     if (!global.is_pub) private_keys_.insert(name);
 }
 
-void Checker::inherit_ref_scope(ExprId target, ExprId source) {
+void Checker::inherit_ref_scope(ExprId target, ExprId source, bool inherit_view) {
     if (source.valid()) {
         if (auto scope = local_ref_scopes_.find(source.index); scope != local_ref_scopes_.end()) {
             auto& depth = local_ref_scopes_[target.index];
             depth = std::max(depth, scope->second);
         }
+        if (!inherit_view) return;
         const auto& kind = ast_.exprs.get(target.index).kind;
         const auto* unary = std::get_if<UnaryExpr>(&kind);
         const auto type = res_.type_of(source, current_mono_fn_);
@@ -2288,7 +2289,12 @@ void Checker::check_stmt(StmtId id) {
                     check_modal_store(s.target, s.value, rhs_t, node.span);
                 check_viewpoint_value(s.value, rhs_t, node.span);
                 ExprId base = s.target;
-                while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(base.index).kind)) base = field->base;
+                for (;;) {
+                    const auto& place = ast_.exprs.get(base.index).kind;
+                    if (const auto* field = std::get_if<FieldExpr>(&place)) base = field->base;
+                    else if (const auto* index = std::get_if<IndexExpr>(&place)) base = index->base;
+                    else break;
+                }
                 if (const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(base.index).kind)) {
                     const auto& name = target->path.back();
                     const auto* var = res_.symbols.lookup_var(name);
@@ -3026,6 +3032,23 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 if (receiver && !(res_.types.unsafe_cell(method_self) && fe->field == "get"))
                                     check_viewpoint_value(fe->base, method_self, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span, sym->effect_parameters);
+                                if (receiver && res_.types.heap_collection(method_self)) {
+                                    const auto& method = fe->field;
+                                    const bool stores = method == "push" || method == "push_front" ||
+                                        method == "push_back" || method == "push_max" || method == "try_push" ||
+                                        method == "insert" || method == "get_or_insert" || method == "extend" ||
+                                        method == "set" || method == "index_set";
+                                    if (stores || method.starts_with("pop") || method == "remove" ||
+                                        method == "swap_remove" || method == "clear" || method == "destroy" ||
+                                        method == "reverse" || method == "sort_by" || method == "reserve") {
+                                        if (const auto cap = reference_access(fe->base)) check_reference_write(*cap, node.span);
+                                    }
+                                    if (stores) {
+                                        for (const auto arg : e.args)
+                                            check_modal_store(fe->base, arg, res_.type_of(arg, current_mono_fn_),
+                                                              ast_.exprs.get(arg.index).span, true);
+                                    }
+                                }
                                 if (fe->field == "create" && res_.types.island(method_self) && e.args.size() == 2) {
                                     const auto value = e.args[1];
                                     const auto initial = res_.type_of(value, current_mono_fn_);
@@ -3742,8 +3765,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         }
     }
     const auto carries_ref = res_.types.contains_ref(out);
-    const auto carries_buffer = activations_.empty() && memory_scopes_.empty() ? res_.types.contains_string(out) :
-        res_.types.contains_island_buffer(out);
+    const auto carries_buffer = res_.types.contains_island_buffer(out);
     const auto* call = std::get_if<CallExpr>(&node.kind);
     if (!memory_scopes_.empty() && res_.types.heap_collection(out) && res_.types.contains_any_error(out) &&
         (call || std::holds_alternative<StructLitExpr>(node.kind))) {
@@ -3762,11 +3784,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (carries_ref || carries_buffer) {
         if (call) {
             if (wraps_payload) inherit_ref_scope(id, call->args.front());
-            if (carries_ref && !activations_.empty() && !res_.island_call(id, current_mono_fn_)) {
+            if ((carries_buffer || (carries_ref && !activations_.empty())) &&
+                !res_.island_call(id, current_mono_fn_)) {
                 for (auto arg : call->args)
-                    local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], local_ref_scopes_[arg.index]);
+                    inherit_ref_scope(id, arg, false);
                 if (const auto* member = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind))
-                    local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], local_ref_scopes_[member->base.index]);
+                    inherit_ref_scope(id, member->base, false);
             }
         } else if (const auto* unary = std::get_if<UnaryExpr>(&node.kind)) {
             inherit_ref_scope(id, unary->operand);

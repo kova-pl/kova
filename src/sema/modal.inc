@@ -261,12 +261,12 @@ std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr&
     return res_.types.make_heap_ref(source->type_arguments.front(), importing ? RefCap::Frozen : RefCap::Mut);
 }
 
-void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span) {
-    if (activations_.empty()) return;
+void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span, bool heap_storage) {
+    if (activations_.empty() && (!heap_storage || memory_scopes_.empty())) return;
     const bool temp = res_.types.contains_temp_ref(type) || downgraded_places_.contains(value.index);
     const auto source = local_ref_scopes_[value.index];
     const auto destination = local_ref_scopes_[target.index];
-    if (destination && source && source != destination && res_.types.contains_ref(type)) {
+    if ((destination || heap_storage) && source && source != destination && res_.types.contains_ref(type)) {
         diag_.error("E0908", span, "cross-island or parallel-pool reference write",
                     "import frozen references into the destination or adopt the source island");
     } else if (temp && (res_.types.contains_ref(type) || res_.types.contains_unsafe_cell(type))) {
@@ -277,7 +277,7 @@ void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Spa
     } else if (destination && source != destination && res_.types.contains_ref(type)) {
         diag_.error("E0908", span, "cross-island or parallel-pool reference write",
                     "import frozen references into the destination or adopt the source island");
-    } else if (destination && source && source != destination && res_.types.contains_island_buffer(type)) {
+    } else if ((destination || heap_storage) && source && source != destination && res_.types.contains_island_buffer(type)) {
         diag_.error("E0905", span, "island-bound buffer belongs to a different memory scope",
                     "evacuate the value into the destination");
     }
