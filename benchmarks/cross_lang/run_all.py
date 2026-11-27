@@ -126,8 +126,8 @@ def toolchain():
     archive, _ = command(["git", "-C", ROOT, "archive", revision, "std"])
     command(["/usr/bin/tar", "-xf", "-", "-C", WORK], data=archive)
     if native_http:
-        http = (WORK / "std/http/http.keel").read_text()
-        require("pub struct HttpKeepAliveConn" in http, "runtime supports HTTP framing but the std snapshot lacks HttpKeepAliveConn")
+        http_sources = "\n".join(p.read_text() for p in sorted((WORK / "std/http").glob("*.keel")))
+        require("pub struct HttpKeepAliveConn" in http_sources, "runtime supports HTTP framing but the std snapshot lacks HttpKeepAliveConn")
     # Pre-Wave-2 keelc rejects --version. Keep the exact executable and archive
     # digests as identifiers even when a later compiler also reports a version.
     probe = subprocess.run([KEEL, "--version"], cwd=WORK, capture_output=True, text=True, timeout=10)
