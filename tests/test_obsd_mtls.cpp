@@ -10,6 +10,8 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -240,53 +242,110 @@ struct Daemon {
     }
 };
 
+constexpr std::uint64_t alpha_poll_id = 900;
+constexpr std::uint64_t beta_poll_id = 901;
+constexpr std::uint64_t alpha_close_id = 902;
+constexpr std::uint64_t beta_close_id = 903;
+
+Frame exchange_request(Transport& transport, Opcode opcode, std::uint64_t id,
+                       std::span<const std::byte> payload, std::span<std::byte> response) {
+    std::array<std::byte, header_size + sizeof(keel_obs_poll_req_t)> request;
+    const auto length = encode_frame({opcode, 0, id, Status::ok, payload}, request);
+    CHECK(length);
+    const auto count = transport.exchange(std::span(request).first(*length), response);
+    CHECK(count);
+    const auto frame = decode_frame(response.first(*count));
+    CHECK(frame && frame->opcode == opcode && !frame->flags && frame->request_id == id &&
+          frame->status == Status::ok);
+    return *frame;
+}
+
 void verify_ring(MtlsClientTransport& transport, const Credentials& auth, std::uint64_t lease,
-                 std::uint64_t expected_entity) {
+                 std::uint64_t request_id, std::uint64_t expected_entity) {
     keel_obs_poll_req_t payload{};
     std::memcpy(payload.auth.build_id, auth.build_id.data(), auth.build_id.size());
     std::memcpy(payload.auth.token, auth.token.data(), auth.token.size());
     payload.lease_id = lease;
     payload.limit = KEEL_OBS_PAGE_MAX;
-    constexpr auto request_id = 900;
-    std::array<std::byte, header_size + sizeof(payload)> request;
-    const auto length = encode_frame({Opcode::poll_ring, 0, request_id, Status::ok,
-                                      std::as_bytes(std::span(&payload, 1))}, request);
-    CHECK(length);
 
     std::array<std::byte, max_frame> response;
-    const auto count = transport.exchange(std::span(request).first(*length), response);
-    CHECK(count);
-    const auto frame = decode_frame(std::span(response).first(*count));
-    CHECK(frame && frame->opcode == Opcode::poll_ring && !frame->flags &&
-          frame->request_id == request_id && frame->status == Status::ok);
+    const auto frame = exchange_request(transport, Opcode::poll_ring, request_id,
+                                        std::as_bytes(std::span(&payload, 1)), response);
     keel_obs_page_t page{};
-    CHECK(frame->payload.size() == offsetof(keel_obs_page_t, records) + sizeof(page.records[0]));
-    std::memcpy(&page, frame->payload.data(), frame->payload.size());
+    CHECK(frame.payload.size() == offsetof(keel_obs_page_t, records) + sizeof(page.records[0]));
+    std::memcpy(&page, frame.payload.data(), frame.payload.size());
     CHECK(page.count == 1 && page.dropped == 0 && page.records[0].entity_id == expected_entity);
 }
 
-void check_audit(const fs::path& file) {
-    std::ifstream log(file);
-    CHECK(log);
-    std::string line;
-    bool pending = false;
-    bool admitted = false;
-    bool closed = false;
-    bool polled = false;
-    while (std::getline(log, line)) {
-        CHECK(line.starts_with("{\"timestamp_ns\":") && line.ends_with('}'));
-        CHECK(line.contains("\"peer_cn\":\"keel-agent\"") && line.contains("\"request_id\":"));
-        if (line.contains("\"instance_id\":\"alpha.sock\"") && line.contains("\"opcode\":\"OpenLease\"")) {
-            pending |= line.contains("\"status\":\"pending\"");
-            admitted |= line.contains("\"status\":\"ok\"");
+void verify_close(MtlsClientTransport& transport, const Credentials& auth, std::uint64_t lease,
+                  std::uint64_t request_id) {
+    keel_obs_close_req_t payload{};
+    std::memcpy(payload.auth.build_id, auth.build_id.data(), auth.build_id.size());
+    std::memcpy(payload.auth.token, auth.token.data(), auth.token.size());
+    payload.lease_id = lease;
+    std::array<std::byte, header_size> response;
+    CHECK(exchange_request(transport, Opcode::close_lease, request_id,
+                           std::as_bytes(std::span(&payload, 1)), response).payload.empty());
+}
+
+bool check_audit(std::istream& log) {
+    std::map<std::uint64_t, std::set<std::string>> pending;
+    std::set<std::string> admitted;
+    std::set<std::pair<std::string, std::uint64_t>> closed;
+    std::set<std::pair<std::string, std::uint64_t>> polled;
+    try {
+        for (std::string line; std::getline(log, line);) {
+            if (log.eof()) return false;
+            const auto record = JsonReader(line).read();
+            const auto id = record.at("request_id").number<std::uint64_t>();
+            const auto opcode = record.at("opcode").text();
+            const auto status = record.at("status").text();
+            const auto instance = record.at("instance_id").text();
+            if (!id || !record.at("timestamp_ns").number<std::uint64_t>() ||
+                record.at("peer_cn").text() != "keel-agent" || opcode.empty() || status.empty() ||
+                !std::holds_alternative<std::string>(record.at("instance_id").value)) return false;
+
+            if (opcode == "OpenLease") {
+                if (status == "pending") {
+                    pending[*id].insert(instance);
+                } else {
+                    const auto paired = pending[*id].erase(instance);
+                    if (status == "ok") {
+                        if (!paired) return false;
+                        admitted.insert(instance);
+                    }
+                }
+            }
+            if (opcode == "CloseLease" && status == "ok") closed.emplace(instance, *id);
+            if (opcode == "PollRing" && status == "ok") polled.emplace(instance, *id);
         }
-        polled |= line.contains("\"instance_id\":\"beta.sock\"") &&
-                  line.contains("\"opcode\":\"PollRing\"") && line.contains("\"request_id\":900") &&
-                  line.contains("\"status\":\"ok\"");
-        closed |= line.contains("\"instance_id\":\"alpha.sock\"") &&
-                  line.contains("\"opcode\":\"CloseLease\"") && line.contains("\"status\":\"ok\"");
+    } catch (const std::runtime_error&) {
+        return false;
     }
-    CHECK(pending && admitted && closed && polled);
+
+    return log.eof() && admitted.contains("alpha.sock") && admitted.contains("beta.sock") &&
+           closed == decltype(closed){{"alpha.sock", alpha_close_id}, {"beta.sock", beta_close_id}} &&
+           polled.contains({"alpha.sock", alpha_poll_id}) && polled.contains({"beta.sock", beta_poll_id});
+}
+
+void verify_audit_pairing() {
+    const auto record = [](std::string_view instance, std::string_view opcode, std::uint64_t id,
+                           std::string_view status) {
+        return "{\"timestamp_ns\":1,\"peer_cn\":\"keel-agent\",\"instance_id\":\"" + std::string(instance) +
+               "\",\"opcode\":\"" + std::string(opcode) + "\",\"request_id\":" + std::to_string(id) +
+               ",\"status\":\"" + std::string(status) + "\"}\n";
+    };
+    const auto audit = record("alpha.sock", "OpenLease", 1, "pending") +
+                       record("beta.sock", "OpenLease", 2, "pending") +
+                       record("beta.sock", "OpenLease", 2, "ok") +
+                       record("alpha.sock", "PollRing", alpha_poll_id, "ok") +
+                       record("beta.sock", "PollRing", beta_poll_id, "ok") +
+                       record("alpha.sock", "CloseLease", alpha_close_id, "ok") +
+                       record("beta.sock", "CloseLease", beta_close_id, "ok");
+    std::istringstream matching(audit + record("alpha.sock", "OpenLease", 1, "ok"));
+    std::istringstream mismatched(audit + record("alpha.sock", "OpenLease", 3, "ok"));
+    CHECK(check_audit(matching));
+    CHECK(!check_audit(mismatched));
 }
 
 void verify_retry_after_audit_failure(ObsdConfig config, const Certs& certs,
@@ -502,6 +561,7 @@ void verify_utf8_instance_names(ObsdConfig config, const Certs& certs) {
 }
 
 void run_suite() {
+    verify_audit_pairing();
     const TempDir temp;
     const Certs certs(temp.path);
     const auto uds_dir = temp.path / "uds";
@@ -566,14 +626,14 @@ void run_suite() {
     CHECK(drill.status == Status::ok && drill.tokens_used <= 1500 && drill.json.contains("\"entity_id\":17"));
     const auto slice = first.causal_slice(first_lease.lease_id, 42, 1500);
     CHECK(slice.status == Status::ok && slice.tokens_used <= 1500 && slice.json.contains("task_handoff"));
-    verify_ring(alpha_tls, alpha.credentials, first_lease.lease_id, 17);
-    verify_ring(beta_tls, beta.credentials, second_lease.lease_id, 99);
-    CHECK(first.close_lease(first_lease.lease_id).status == Status::ok);
+    verify_ring(alpha_tls, alpha.credentials, first_lease.lease_id, alpha_poll_id, 17);
+    verify_ring(beta_tls, beta.credentials, second_lease.lease_id, beta_poll_id, 99);
+    verify_close(alpha_tls, alpha.credentials, first_lease.lease_id, alpha_close_id);
     CHECK(alpha.emit(18) == KEEL_OBS_EMIT_INACTIVE && beta.emit(100) == KEEL_OBS_EMIT_RECORDED);
     const auto ring_slice = second.causal_slice(second_lease.lease_id, 42, 2000);
     CHECK(ring_slice.status == Status::partial && ring_slice.tokens_used <= 2000 &&
           ring_slice.json.contains("scheduler_snapshot"));
-    CHECK(second.close_lease(second_lease.lease_id).status == Status::ok);
+    verify_close(beta_tls, beta.credentials, second_lease.lease_id, beta_close_id);
 
     MtlsClientTransport untrusted(daemon.endpoint, certs.credentials("untrusted"));
     MtlsClientTransport no_cert(daemon.endpoint, {{}, {}, certs.file("trusted-ca.pem")});
@@ -584,7 +644,8 @@ void run_suite() {
     // A valid exchange after the failures synchronizes with the serial listener.
     CHECK(cluster_overview(alpha_tls, 8192).status == Status::ok);
     CHECK(daemon.rejected == 3);
-    check_audit(config.audit_log);
+    std::ifstream audit(config.audit_log);
+    CHECK(check_audit(audit));
 
     verify_retry_after_audit_failure(config, certs, alpha);
     verify_expired_translated_replay(config, certs, alpha);
