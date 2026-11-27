@@ -684,6 +684,8 @@ void define_poll(Function& poll, CloneContext& lowered) {
     auto* slot_type = poll_slot_type(*lowered.original, sink);
     auto* slot = poll.getArg(poll.arg_size() - 1);
     auto* start = BasicBlock::Create(sink.ctx, "entry", &poll);
+    auto* unfinished = BasicBlock::Create(sink.ctx, "unfinished", &poll);
+    auto* completed = BasicBlock::Create(sink.ctx, "completed", &poll);
     auto* create = BasicBlock::Create(sink.ctx, "start", &poll);
     auto* step = BasicBlock::Create(sink.ctx, "step", &poll);
     auto* ready = BasicBlock::Create(sink.ctx, "ready", &poll);
@@ -691,7 +693,15 @@ void define_poll(Function& poll, CloneContext& lowered) {
     IRBuilder<> builder(start);
     auto* state = builder.CreateStructGEP(slot_type, slot, 0);
     auto* existing = builder.CreateLoad(sink.ptr_ty, state);
+    auto* sentinel = ConstantExpr::getIntToPtr(ConstantInt::get(sink.word_ty, 1), sink.ptr_ty);
+    builder.CreateCondBr(builder.CreateICmpEQ(existing, sentinel), completed, unfinished);
+
+    builder.SetInsertPoint(unfinished);
     builder.CreateCondBr(builder.CreateIsNull(existing), create, step);
+
+    // A completed slot still holds its original result.
+    builder.SetInsertPoint(completed);
+    builder.CreateRet(builder.getInt32(0));
 
     builder.SetInsertPoint(create);
     SmallVector<Value*, 8> args;
@@ -705,14 +715,14 @@ void define_poll(Function& poll, CloneContext& lowered) {
 
     builder.SetInsertPoint(step);
     auto* handle = builder.CreatePHI(sink.ptr_ty, 2);
-    handle->addIncoming(existing, start);
+    handle->addIncoming(existing, unfinished);
     handle->addIncoming(fresh, create);
     auto* status = builder.CreateCall(sink.coro_step, {handle});
     builder.CreateCondBr(builder.CreateIsNull(status), ready, pending);
 
     builder.SetInsertPoint(ready);
     builder.CreateCall(sink.coro_destroy, {handle});
-    builder.CreateStore(ConstantPointerNull::get(sink.ptr_ty), state);
+    builder.CreateStore(sentinel, state);
     builder.CreateRet(builder.getInt32(0));
     builder.SetInsertPoint(pending);
     builder.CreateRet(builder.getInt32(1));

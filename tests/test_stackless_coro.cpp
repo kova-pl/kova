@@ -3,6 +3,7 @@
 // Covers the per-task bump slab, async backtrace records, the scheduler's
 // 10k-task sleep/wake path, the switched-resume {resume, destroy} ABI, and an
 // end-to-end stackful/stackless parity run of the demo fixture.
+#include "keel/codegen/llvm_backend.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
@@ -36,6 +37,33 @@ namespace fs = std::filesystem;
 
 void require(bool condition, const std::string& message) {
     if (!condition) fail(message);
+}
+
+void test_completed_poll_slot_ir() {
+    using namespace keel::codegen;
+    constexpr std::string_view kir = R"KIR(KIR 2
+FN once i64
+RET (int 42)
+ENDFN
+ATTR fn once may_suspend
+)KIR";
+    keel::sema::TypePool types;
+    keel::ir::IrModule module;
+    KirModuleContracts contracts;
+    std::string error, ir;
+    const bool parsed = deserialize_kir_module(kir, types, module, error, nullptr, &contracts);
+    require(parsed, error);
+    const bool emitted = LlvmBackend().emit_llvm_ir(module, ir, error,
+                                                   {.opt_level = 0, .contracts = &contracts});
+    require(emitted, error);
+    const auto start = ir.find("define i32 @keel_sl_fn_once(");
+    require(start != std::string::npos, "generated poll function is missing");
+    const auto poll = ir.substr(start, ir.find("\n}", start) - start);
+    require(poll.find("icmp eq ptr") != std::string::npos &&
+            poll.find("label %completed, label %unfinished") != std::string::npos &&
+            poll.find("completed:") < poll.find("ret i32 0") &&
+            poll.find("store ptr inttoptr (i64 1 to ptr)") != std::string::npos,
+            "Ready preserves the result and repolling returns before creating a new frame");
 }
 
 std::size_t align16(std::size_t value) {
@@ -857,6 +885,7 @@ fn main() -> i64 {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_completed_poll_slot_ir();
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
     test_async_backtrace_chain();

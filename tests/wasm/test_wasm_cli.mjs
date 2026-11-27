@@ -334,6 +334,18 @@ async function nestedSuspension(compiler, work) {
     },
   })
   assert.equal(await loader.run(), 42n)
+  const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+  const poll = loader.ensureLoaded(provider).keel_sl_fn_mount
+  const slot = runtime.keel_wasm_alloc_bytes(16) >>> 0
+  new Uint8Array(loader.memory.buffer, slot, 16).fill(0)
+  assert.equal(poll(0, 0, slot), 0)
+  const view = new DataView(loader.memory.buffer, slot, 16)
+  assert.equal(view.getUint32(0, true), 1)
+  assert.equal(view.getBigInt64(8, true), 41n)
+  view.setBigInt64(8, 99n, true)
+  assert.equal(poll(0, 0, slot), 0)
+  assert.equal(view.getBigInt64(8, true), 99n, "re-poll preserves the completed result")
+  runtime.keel_wasm_free_bytes(slot)
 }
 
 async function entryResultLayouts(compiler, work) {
