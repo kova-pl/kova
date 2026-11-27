@@ -640,7 +640,7 @@ verify_struct_field_defaults() {
     verify run "$fixtures/struct_field_defaults_generic.keel" 0
     verify run "$fixtures/struct_field_defaults_forward_const.keel" 0
     verify run "$fixtures/struct_field_defaults_wrapped.keel" 0
-    verify check "$fixtures/struct_field_defaults_result.keel" 0
+    verify run "$fixtures/struct_field_defaults_result.keel" 0
     verify run "$fixtures/struct_field_defaults_nested.keel" 0
     verify run "$fixtures/struct_field_defaults_array.keel" 0
     verify check "$fixtures/struct_field_defaults_neg.keel" 1 E0202
