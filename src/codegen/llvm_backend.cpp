@@ -6036,8 +6036,9 @@ private:
             const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) || source == tp_.bool_type();
             const bool numeric_target = tp_.is_int_type(type) || tp_.is_float_type(type);
             const bool pointer_cast = tp_.raw_pointer(type) && tp_.raw_pointer(source);
+            const bool ref_cast = tp_.is_heap_ref(type) && tp_.is_heap_ref(source);
             if (type != source && !(numeric_target && (integral || tp_.is_float_type(source))) &&
-                !(tp_.is_char_type(type) && integral) && !pointer_cast) {
+                !(tp_.is_char_type(type) && integral) && !pointer_cast && !ref_cast) {
                 line.fail("unsupported cast from " + tp_.to_string(source) + " to " + tp_.to_string(type));
             }
             return expr(type, ir::IrCast{std::move(val), type});
