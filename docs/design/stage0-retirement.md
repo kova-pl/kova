@@ -40,9 +40,9 @@ and check source spans where the fixture specifies them.
 | `--gate=all` fixture loops | Positive and negative cases from `tests/stage1_conformance/`, examples, `tests/pass/`, and `tests/fail/`, plus the RFC 2 import/context and path-with-spaces cases |
 
 Keep these cases as a migration sentinel while the source seed is supported.
-The full 503-case gate also includes Stage-1 conformance, formatter checks,
-and dedicated metadata checks. Put new frontend feature coverage in the
-Stage-1 conformance or tooling suites.
+The report's static count of 503 covers the broader gate, which includes
+Stage-1 conformance, formatter checks, and dedicated metadata checks.
+Put new frontend feature coverage in the Stage-1 conformance or tooling suites.
 
 ---
 
