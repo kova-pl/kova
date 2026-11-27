@@ -24,7 +24,7 @@ private:
     size_t return_scope_base_ = 0;
     std::vector<IrFunction> spawn_bodies_;
 
-    struct DeferCleanup { ExprId expr; std::string capture{}; };
+    struct DeferCleanup { std::string name; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
     struct MemPopCleanup {};
     using CleanupItem = std::variant<DeferCleanup, ContextPopCleanup, MemPopCleanup>;
@@ -48,7 +48,8 @@ private:
     IrExprPtr island_handle(ExprId island);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
     IrExprPtr maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type);
-    void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out);
+    void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out,
+                       const std::string& result = {}, bool error = false);
     std::vector<IrStmtPtr> snapshot_cleanups(size_t from_scope_idx);
 };
 

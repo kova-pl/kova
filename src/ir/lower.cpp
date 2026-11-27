@@ -21,6 +21,10 @@ bool lower_lifetime_order(const AstContext& ast, const ExprNode* node, std::vect
            lower_lifetime_order(ast, &ast.exprs.get(binary->rhs.index), roles);
 }
 
+std::string using_cleanup(StmtId binding) {
+    return "$using." + std::to_string(binding.index);
+}
+
 }  // namespace
 
 std::string Lowerer::fresh_tmp(std::string_view prefix) {
@@ -51,17 +55,14 @@ IrExprPtr Lowerer::maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type)
     return expr;
 }
 
-void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) {
+void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out,
+                            const std::string& result, bool error) {
     for (size_t s = cleanup_scopes_.size(); s > from_scope_idx; --s) {
         for (size_t i = cleanup_scopes_[s - 1].size(); i > 0; --i) {
-            // Lowering a deferred expression can push more cleanup scopes.
-            const auto item = cleanup_scopes_[s - 1][i - 1];
+            const auto& item = cleanup_scopes_[s - 1][i - 1];
             if (auto* d = std::get_if<DeferCleanup>(&item)) {
-                if (d->expr.valid()) {
-                    IrBlock cleanup{{}, d->capture};
-                    cleanup.stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
-                    out.push_back(std::make_unique<IrStmt>(IrStmt{std::move(cleanup)}));
-                }
+                if (!d->name.empty())
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrCleanupRun{d->name, error, result}}));
             } else if (auto* c = std::get_if<ContextPopCleanup>(&item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
             } else if (std::holds_alternative<MemPopCleanup>(item)) {
@@ -73,7 +74,7 @@ void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) 
 
 std::vector<IrStmtPtr> Lowerer::snapshot_cleanups(size_t from_scope_idx) {
     std::vector<IrStmtPtr> out;
-    emit_cleanups(from_scope_idx, out);
+    emit_cleanups(from_scope_idx, out, {}, true);
     return out;
 }
 
@@ -327,7 +328,7 @@ std::vector<IrStmtPtr> Lowerer::lower_block_stmts(const BlockExpr& blk, bool is_
                 const std::string tmp = fresh_tmp("_ret");
                 const auto rt = val->type;
                 stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{tmp, rt, false, std::move(val)}}));
-                emit_cleanups(return_scope_base_, stmts);
+                emit_cleanups(return_scope_base_, stmts, sema_.types.is_result(rt) ? tmp : std::string{});
                 stmts.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
             } else {
@@ -350,7 +351,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
     const auto& node = ast_.stmts.get(id.index);
     const auto is_loop_boundary = [](const std::vector<CleanupItem>& scope) {
         const auto* marker = scope.empty() ? nullptr : std::get_if<DeferCleanup>(&scope.front());
-        return marker && !marker->expr.valid();
+        return marker && marker->name.empty();
     };
     const auto lower_loop_body = [this](ExprId body) {
         std::vector<IrStmtPtr> stmts;
@@ -374,17 +375,29 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                 if (auto dit = sema_.let_declared_types.find(id.index); dit != sema_.let_declared_types.end()) {
                     init = maybe_coerce_dyn(std::move(init), dit->second);
                 }
-                out.push_back(std::make_unique<IrStmt>(
-                    IrStmt{IrLet{s.name, init->type, s.is_mut, std::move(init)}}));
+                const auto type = init->type;
+                out.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{s.name, type, s.is_mut, std::move(init)}}));
+                if (s.is_using) {
+                    auto target = sema_.using_destructors.at(current_mono_fn_).at(id.index);
+                    IrCall destroy{std::move(target), {}};
+                    destroy.args.push_back(std::make_unique<IrExpr>(IrExpr{type, IrVar{s.name}}));
+                    const auto name = using_cleanup(id);
+                    auto body = std::make_unique<IrExpr>(IrExpr{sema_.types.void_type(), std::move(destroy)});
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{
+                        IrCleanupPush{name, IrCleanupPush::Kind::Using, std::move(body)}}));
+                    cleanup_scopes_.back().push_back(DeferCleanup{name});
+                }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 out.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrAssign{s.op, lower_expr(s.target),
                         maybe_coerce_dyn(lower_expr(s.value), sema_.type_of(s.target, current_mono_fn_)), node.span}}));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 if (!cleanup_scopes_.empty()) {
-                    auto capture = fresh_tmp("defer");
-                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrDeferCapture{capture}}));
-                    cleanup_scopes_.back().push_back(DeferCleanup{s.expr, std::move(capture)});
+                    const auto name = fresh_tmp("$defer");
+                    const auto kind = s.error_only ? IrCleanupPush::Kind::Errdefer : IrCleanupPush::Kind::Defer;
+                    auto body = lower_expr(s.expr);
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrCleanupPush{name, kind, std::move(body)}}));
+                    cleanup_scopes_.back().push_back(DeferCleanup{name});
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;
@@ -397,7 +410,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     const std::string tmp = fresh_tmp("_ret");
                     const auto rt = val->type;
                     out.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{tmp, rt, false, std::move(val)}}));
-                    emit_cleanups(return_scope_base_, out);
+                    emit_cleanups(return_scope_base_, out, sema_.types.is_result(rt) ? tmp : std::string{});
                     out.push_back(std::make_unique<IrStmt>(
                         IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
                 } else {
@@ -594,6 +607,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     if (!target.empty()) return std::make_unique<IrExpr>(IrExpr{ty, IrFnAddr{std::move(target)}});
                 }
                 const std::string name = e.path.empty() ? "_" : e.path.back();
+                if (const auto moves = sema_.using_moves.find(current_mono_fn_); moves != sema_.using_moves.end()) {
+                    if (const auto binding = moves->second.find(id.index); binding != moves->second.end()) {
+                        auto value = std::make_unique<IrExpr>(IrExpr{ty, IrVar{name}});
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrDisarm{std::move(value), using_cleanup(binding->second)}});
+                    }
+                }
                 if (name == "None") {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::None, nullptr}});
                 }
@@ -867,7 +886,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         w.body_tail = std::make_unique<IrExpr>(IrExpr{type, IrVar{name}});
                     }
                 }
-                emit_cleanups(scope, w.body_stmts);
+                const auto* result = w.body_tail && sema_.types.is_result(w.body_tail->type)
+                    ? std::get_if<IrVar>(&w.body_tail->kind) : nullptr;
+                emit_cleanups(scope, w.body_stmts, result ? result->name : std::string{});
                 cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else if constexpr (std::is_same_v<T, IfExpr>) {
@@ -962,7 +983,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         w.body_tail = std::make_unique<IrExpr>(IrExpr{tail_type, IrVar{std::move(name)}});
                     }
                 }
-                emit_cleanups(defer_scope, w.body_stmts);
+                const auto* result = w.body_tail && sema_.types.is_result(w.body_tail->type)
+                    ? std::get_if<IrVar>(&w.body_tail->kind) : nullptr;
+                emit_cleanups(defer_scope, w.body_stmts, result ? result->name : std::string{});
                 cleanup_scopes_.pop_back();
                 cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});

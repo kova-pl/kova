@@ -10,7 +10,7 @@ namespace {
 
 class OwnershipFlow {
 public:
-    OwnershipFlow(const AstContext& ast, DiagEngine& diag, const SemaResult& sema, const std::string& fn)
+    OwnershipFlow(const AstContext& ast, DiagEngine& diag, SemaResult& sema, const std::string& fn)
         : ast_(ast), diag_(diag), sema_(sema), fn_(fn) {}
 
     void check(const FnDecl& fn, const FnSymbol& signature) {
@@ -39,6 +39,7 @@ private:
         bool owned;
         bool captures_view;
         bool is_view;
+        StmtId using_stmt;
     };
     struct Node {
         Op op = Op::Nop;
@@ -50,6 +51,7 @@ private:
     struct Deferred {
         ExprId expr;
         std::unordered_map<std::string, BindingId> captures;
+        bool error_only;
     };
     struct Scope {
         std::unordered_map<std::string, BindingId> names;
@@ -60,7 +62,7 @@ private:
 
     const AstContext& ast_;
     DiagEngine& diag_;
-    const SemaResult& sema_;
+    SemaResult& sema_;
     const std::string& fn_;
     std::vector<Scope> scopes_;
     std::vector<Binding> bindings_;
@@ -170,13 +172,14 @@ private:
         return Obligation::None;
     }
 
-    void bind(const std::string& name, SemTypeId id, Span span, bool owned = true, bool captures_view = false) {
+    void bind(const std::string& name, SemTypeId id, Span span, bool owned = true,
+              bool captures_view = false, StmtId using_stmt = {}) {
         if (name == "_" || name.empty()) {
             if (owned && cursor_ && obligation(id) != Obligation::None) discarded(id, span);
             return;
         }
         const auto binding = bindings_.size();
-        bindings_.push_back({name, id, owned, captures_view, sema_.types.contains_view(id)});
+        bindings_.push_back({name, id, owned, captures_view, sema_.types.contains_view(id), using_stmt});
         auto& scope = scopes_.back();
         scope.names[name] = binding;
         scope.locals.push_back(binding);
@@ -185,11 +188,27 @@ private:
 
     void enter_scope() { scopes_.emplace_back(); }
 
-    void exit_scopes(size_t base, Span span) {
+    enum class Exit { Normal, Error, Result };
+
+    Exit result_exit(ExprId id) const {
+        if (!id.valid() || !sema_.types.is_result(type(id))) return Exit::Normal;
+        if (const auto* call = std::get_if<CallExpr>(&ast_.exprs.get(id.index).kind)) {
+            if (const auto* name = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);
+                name && name->path.size() == 1) {
+                if (name->path.front() == "Ok") return Exit::Normal;
+                if (name->path.front() == "Err") return Exit::Error;
+            }
+        }
+        return Exit::Result;
+    }
+
+    void exit_scopes(size_t base, Span span, Exit reason = Exit::Normal) {
         if (!cursor_) return;
         for (size_t i = scopes_.size(); i > base; --i) {
             const auto defers = scopes_[i - 1].defers;
             for (auto item = defers.rbegin(); item != defers.rend(); ++item) {
+                if (item->error_only && reason == Exit::Normal) continue;
+                const auto skip = item->error_only && reason == Exit::Result ? cursor_ : std::nullopt;
                 enter_scope();
                 scopes_.back().names = item->captures;
                 const bool saved = replaying_defer_;
@@ -197,13 +216,19 @@ private:
                 expr(item->expr, Use::Discard);
                 replaying_defer_ = saved;
                 scopes_.pop_back();
+                if (skip) {
+                    const auto join = node();
+                    edge(skip, join);
+                    edge(cursor_, join);
+                    cursor_ = join;
+                }
             }
             for (auto binding : scopes_[i - 1].locals) event(Op::Drop, binding, span);
         }
     }
 
-    void leave_scope(Span span) {
-        exit_scopes(scopes_.size() - 1, span);
+    void leave_scope(Span span, Exit reason = Exit::Normal) {
+        exit_scopes(scopes_.size() - 1, span, reason);
         scopes_.pop_back();
     }
 
@@ -243,8 +268,8 @@ private:
         event(op, binding, span, std::move(projection));
     }
 
-    void exit_function(Span span) {
-        if (!replaying_defer_) exit_scopes(function_base_, span);
+    void exit_function(Span span, Exit reason) {
+        if (!replaying_defer_) exit_scopes(function_base_, span, reason);
         if (activation_exit_) edge(cursor_, *activation_exit_);
         cursor_.reset();
     }
@@ -351,7 +376,10 @@ private:
         const auto paths = pattern_moves(pattern, projection(subject));
         if (paths.size() == 1) {
             for (const auto& [name, type] : paths.front())
-                use_place(*original, Use::Move, type, span, name);
+                if (bindings_[*original].using_stmt.valid())
+                    error("E0910", span, "use `move` on the entire `using` binding before destructuring");
+                else
+                    use_place(*original, Use::Move, type, span, name);
             return;
         }
         const auto start = cursor_;
@@ -359,7 +387,10 @@ private:
         for (const auto& alternative : paths) {
             cursor_ = start;
             for (const auto& [name, type] : alternative)
-                use_place(*original, Use::Move, type, span, name);
+                if (bindings_[*original].using_stmt.valid())
+                    error("E0910", span, "use `move` on the entire `using` binding before destructuring");
+                else
+                    use_place(*original, Use::Move, type, span, name);
             edge(cursor_, join);
         }
         cursor_ = join;
@@ -378,12 +409,15 @@ private:
                     return;
                 }
                 expr(s.init, s.name == "_" ? Use::Discard : Use::Copy);
-                if (s.name != "_") bind(s.name, type(s.init), node.span, true, carries_view_closure(s.init));
+                if (s.name != "_") bind(s.name, type(s.init), node.span, true, carries_view_closure(s.init),
+                                         s.is_using ? id : StmtId{});
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 const auto binding = place(s.target);
                 const auto path = projection(s.target);
                 const bool replaces_place = binding && s.op == TokenKind::Eq;
                 if (replaces_place) {
+                    if (path.empty() && bindings_[*binding].using_stmt.valid())
+                        error("E0910", node.span, "cannot replace an armed `using` binding");
                     if (!path.empty()) event(Op::ReadParent, *binding, node.span, path);
                 } else {
                     expr(s.target, Use::Read);
@@ -396,9 +430,9 @@ private:
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 expr(s.value, Use::Return);
-                exit_function(node.span);
+                exit_function(node.span, result_exit(s.value));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
-                Deferred item{s.expr, {}};
+                Deferred item{s.expr, {}, s.error_only};
                 for (const auto& scope : scopes_) {
                     for (const auto& [name, binding] : scope.names) item.captures[name] = binding;
                 }
@@ -430,6 +464,9 @@ private:
                     if (capture_base_ && *binding < *capture_base_) {
                         captures_view_ |= bindings_[*binding].is_view || bindings_[*binding].captures_view;
                     }
+                    if (use == Use::Move && bindings_[*binding].using_stmt.valid())
+                        sema_.using_moves[sema_.using_destructors.contains(fn_) ? fn_ : std::string{}][id.index] =
+                            bindings_[*binding].using_stmt;
                     use_place(*binding, use, ty, node.span);
                 } else if (use == Use::Discard) {
                     discarded(ty, node.span);
@@ -437,6 +474,8 @@ private:
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
                 if (const auto binding = place(id)) {
                     if (capture_base_ && *binding < *capture_base_) captures_view_ |= bindings_[*binding].is_view;
+                    if (use == Use::Move && bindings_[*binding].using_stmt.valid())
+                        error("E0910", node.span, "move the entire `using` binding before moving a field");
                     use_place(*binding, use, ty, node.span, projection(id));
                 } else {
                     expr(e.base, Use::Read);
@@ -452,7 +491,7 @@ private:
                 } else if (e.op == TokenKind::KwTry) {
                     expr(e.operand, Use::Observe);
                     const auto ok = cursor_;
-                    exit_function(node.span);
+                    exit_function(node.span, Exit::Error);
                     cursor_ = ok;
                     if (use == Use::Discard) discarded(ty, node.span);
                 } else {
@@ -561,7 +600,9 @@ private:
                 if (const auto* field = std::get_if<FieldExpr>(&callee)) {
                     if (signature && !signature->param_names.empty() && signature->param_names.front() == "self") {
                         receiver = 1;
+                        const auto binding = place(field->base);
                         const bool moves_self = field->field == "destroy" ||
+                            (field->field == "close" && binding && bindings_[*binding].using_stmt.valid()) ||
                             (!signature->param_moves.empty() && signature->param_moves.front());
                         expr(field->base, moves_self ? Use::Move : Use::Read);
                     } else {
@@ -581,7 +622,7 @@ private:
                 for (auto statement : e.stmts) stmt(statement);
                 expr(e.tail, use);
                 if (carries_view_closure(e.tail)) view_closures_.insert(id.index);
-                leave_scope(node.span);
+                leave_scope(node.span, result_exit(e.tail));
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 expr(e.cond, Use::Read);
                 branch(e.then_branch, e.else_branch, use);
@@ -711,7 +752,7 @@ private:
         if (state == State::Uninitialized) return state;
         const auto name = binding.name + location.projection;
         if (operation == Op::Drop) {
-            if (state == State::Live && binding.owned) {
+            if (state == State::Live && binding.owned && !binding.using_stmt.valid()) {
                 if (location.kind == Obligation::Unique) {
                     error("E0709", span, "live `@unique` resource `" + name + "` would be lost");
                 } else if (location.kind == Obligation::Result) {
@@ -721,7 +762,7 @@ private:
             return state;
         }
         if (state == State::Moved) {
-            error("E0208", span, "use of moved value `" + name + "`");
+            error(binding.using_stmt.valid() ? "E0910" : "E0208", span, "use of moved value `" + name + "`");
             return state;
         }
         if (operation == Op::Move) {
@@ -746,6 +787,9 @@ private:
         for (BindingId id = 0; id < bindings_.size(); ++id) {
             std::unordered_set<SemTypeId> active;
             collect_places(bindings_[id].type, {}, locations[id], active);
+            if (bindings_[id].using_stmt.valid() &&
+                std::ranges::none_of(locations[id], [](const auto& place) { return place.projection.empty(); }))
+                locations[id].push_back({{}, Obligation::Unique});
         }
         for (const auto& node : graph_) {
             if (node.op != Op::Move) continue;
@@ -775,7 +819,7 @@ private:
 
 };
 
-void check_ownership(const AstContext& ast, DiagEngine& diag, const SemaResult& sema,
+void check_ownership(const AstContext& ast, DiagEngine& diag, SemaResult& sema,
                      const FnDecl& fn, const std::string& name) {
     if (const auto* signature = sema.symbols.lookup_fn(name)) {
         OwnershipFlow(ast, diag, sema, name).check(fn, *signature);

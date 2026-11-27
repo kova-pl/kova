@@ -322,11 +322,11 @@ private:
         llvm::Value* cleanup;
     };
     std::vector<Evidence> evidence_;
+    std::unordered_map<std::string, llvm::Value*> cleanup_nodes_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
     using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
     std::vector<LocalScope> scopes_;
-    std::unordered_map<std::string, std::vector<LocalScope>> defer_captures_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
 
     llvm::Function* cur_llvm_fn_ = nullptr;
@@ -787,9 +787,112 @@ private:
         return builder_.CreateCall(callee, args);
     }
 
+    llvm::StructType* cleanup_layout() {
+        return llvm::StructType::get(ctx_, {ptr_ty(), ptr_ty(), ptr_ty(), i32_ty(), i32_ty()});
+    }
+
     llvm::Value* cleanup_node() {
-        return create_entry_alloca(llvm::StructType::get(ctx_,
-            {ptr_ty(), ptr_ty(), ptr_ty(), i32_ty(), i32_ty()}), "cleanup.node");
+        return create_entry_alloca(cleanup_layout(), "cleanup.node");
+    }
+
+    void disarm_cleanup(const std::string& name) {
+        island_runtime("keel_cleanup_disarm", void_ty(), {cleanup_nodes_.at(name)});
+    }
+
+    void run_cleanup(const ir::IrCleanupRun& cleanup) {
+        auto* node = cleanup_nodes_.at(cleanup.name);
+        auto* previous = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(cleanup_layout(), node, 0));
+        llvm::Value* reason = builder_.getInt32(cleanup.error ? KEEL_CLEANUP_ERROR : KEEL_CLEANUP_NORMAL);
+        if (!cleanup.result.empty()) {
+            const auto [slot, type] = *lookup_var(cleanup.result);
+            auto* layout = llvm_type(type);
+            auto* ok = builder_.CreateLoad(i1_ty(), builder_.CreateStructGEP(layout, slot, 0));
+            reason = builder_.CreateSelect(ok, builder_.getInt32(KEEL_CLEANUP_NORMAL),
+                                          builder_.getInt32(KEEL_CLEANUP_ERROR));
+        }
+        island_runtime("keel_cleanup_unwind_to", void_ty(), {previous, reason});
+    }
+
+    void push_cleanup(const ir::IrCleanupPush& cleanup) {
+        const auto used = ir::analyze_cleanup_captures(*cleanup.body);
+        LocalScope locals;
+        std::vector<std::string> names;
+        for (const auto& name : used.locals) {
+            if (const auto* local = lookup_var(name)) {
+                locals.emplace(name, *local);
+                names.push_back(name);
+            }
+        }
+        std::ranges::sort(names);
+        std::vector<std::string> nodes;
+        for (const auto& name : used.nodes)
+            if (cleanup_nodes_.contains(name)) nodes.push_back(name);
+        std::ranges::sort(nodes);
+
+        const auto count = names.size() + nodes.size() + evacuation_destinations_.size();
+        auto* environment_type = llvm::ArrayType::get(ptr_ty(), count);
+        llvm::Value* environment = llvm::ConstantPointerNull::get(ptr_ty());
+        const auto field = [&](llvm::Value* base, size_t index) {
+            return builder_.CreateInBoundsGEP(environment_type, base, {builder_.getInt64(0), builder_.getInt64(index)});
+        };
+        if (count) {
+            environment = create_entry_alloca(environment_type, "cleanup.captures");
+            size_t index = 0;
+            for (const auto& name : names) builder_.CreateStore(locals.at(name).first, field(environment, index++));
+            for (const auto& name : nodes) builder_.CreateStore(cleanup_nodes_.at(name), field(environment, index++));
+            for (auto* manager : evacuation_destinations_)
+                builder_.CreateStore(manager, field(environment, index++));
+        }
+        auto* thunk = llvm::Function::Create(llvm::FunctionType::get(void_ty(), {ptr_ty(), i32_ty()}, false),
+            llvm::GlobalValue::InternalLinkage, cur_llvm_fn_->getName() + ".cleanup", llvm_mod_.get());
+        thunk->addFnAttr(llvm::Attribute::NoUnwind);
+
+        {
+            llvm::IRBuilderBase::InsertPointGuard insert_point(builder_);
+            builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", thunk));
+            builder_.SetCurrentDebugLocation({});
+            auto* saved_function = std::exchange(cur_llvm_fn_, thunk);
+            const auto saved_return_type = std::exchange(cur_fn_ret_, tp_.void_type());
+            auto saved_scopes = std::exchange(scopes_, {});
+            auto saved_nodes = std::exchange(cleanup_nodes_, {});
+            auto saved_context = std::exchange(lexical_context_, {});
+            auto saved_evidence = std::exchange(evidence_, {});
+            auto saved_loops = std::exchange(loop_stack_, {});
+            auto saved_activation = std::exchange(activation_return_, {});
+            auto saved_destinations = std::exchange(evacuation_destinations_, {});
+            auto* saved_subprogram = std::exchange(cur_di_subprogram_, nullptr);
+            push_scope();
+            auto* captures = thunk->getArg(0);
+            size_t index = 0;
+            for (const auto& name : names) {
+                const auto type = locals.at(name).second;
+                scopes_.back()[name] = {builder_.CreateLoad(ptr_ty(), field(captures, index++)), type};
+            }
+            for (const auto& name : nodes)
+                cleanup_nodes_[name] = builder_.CreateLoad(ptr_ty(), field(captures, index++));
+            for (size_t i = 0; i < saved_destinations.size(); ++i)
+                evacuation_destinations_.push_back(builder_.CreateLoad(ptr_ty(), field(captures, index++)));
+            (void)emit_expr(*cleanup.body);
+            if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateRetVoid();
+
+            cur_llvm_fn_ = saved_function;
+            cur_fn_ret_ = saved_return_type;
+            scopes_ = std::move(saved_scopes);
+            cleanup_nodes_ = std::move(saved_nodes);
+            lexical_context_ = std::move(saved_context);
+            evidence_ = std::move(saved_evidence);
+            loop_stack_ = std::move(saved_loops);
+            activation_return_ = saved_activation;
+            evacuation_destinations_ = std::move(saved_destinations);
+            cur_di_subprogram_ = saved_subprogram;
+        }
+
+        using Kind = ir::IrCleanupPush::Kind;
+        const auto kind = cleanup.kind == Kind::Using ? KEEL_CLEANUP_KIND_USING :
+                          cleanup.kind == Kind::Errdefer ? KEEL_CLEANUP_KIND_ERRDEFER : KEEL_CLEANUP_KIND_DEFER;
+        auto* node = cleanup_node();
+        cleanup_nodes_[cleanup.name] = node;
+        island_runtime("keel_cleanup_push", void_ty(), {node, builder_.getInt32(kind), thunk, environment});
     }
 
     Evidence push_evidence(uint64_t key, llvm::StringRef slot, llvm::Value* payload) {
@@ -868,9 +971,7 @@ private:
                                                internal ? llvm::GlobalValue::InternalLinkage
                                                         : llvm::GlobalValue::ExternalLinkage,
                                                sym_name, llvm_mod_.get());
-            if (fn.is_extern) {
-                lfn->addFnAttr(llvm::Attribute::NoUnwind);
-            }
+            lfn->addFnAttr(llvm::Attribute::NoUnwind);
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 if (tp_.is_heap_ref(fn.params[i].type))
                     lfn->addParamAttr(static_cast<unsigned>(i), llvm::Attribute::NonNull);
@@ -997,6 +1098,7 @@ private:
     void emit_function(const ir::IrFunction& fn) {
         last_uses_ = ir::analyze_last_uses(fn);
         borrowed_array_slots_.clear();
+        cleanup_nodes_.clear();
         cur_llvm_fn_ = fn_map_[fn.name];
         cur_fn_ret_ = fn.ret_type;
         cur_di_subprogram_ = debug_subprogram(fn);
@@ -1051,6 +1153,13 @@ private:
     }
 
     llvm::Value* emit_lvalue_ptr(const ir::IrExpr& e) {
+        if (const auto* move = std::get_if<ir::IrDisarm>(&e.kind)) {
+            if (auto* address = emit_lvalue_ptr(*move->value)) {
+                disarm_cleanup(move->cleanup);
+                return address;
+            }
+            return nullptr;
+        }
         if (const auto* unary = std::get_if<ir::IrUnary>(&e.kind); unary && unary->op == TokenKind::Star) {
             return emit_expr(*unary->operand);
         }
@@ -1231,18 +1340,14 @@ private:
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
                     (void)emit_expr(*s.expr);
-                } else if constexpr (std::is_same_v<T, ir::IrDeferCapture>) {
-                    defer_captures_.insert_or_assign(s.name, scopes_);
+                } else if constexpr (std::is_same_v<T, ir::IrCleanupPush>) {
+                    push_cleanup(s);
+                } else if constexpr (std::is_same_v<T, ir::IrCleanupRun>) {
+                    run_cleanup(s);
                 } else if constexpr (std::is_same_v<T, ir::IrBlock>) {
-                    std::vector<LocalScope> enclosing;
-                    if (!s.defer_capture.empty()) {
-                        enclosing = std::move(scopes_);
-                        scopes_ = defer_captures_.at(s.defer_capture);
-                    }
                     push_scope();
                     emit_stmts(s.stmts);
                     pop_scope();
-                    if (!s.defer_capture.empty()) scopes_ = std::move(enclosing);
                 } else if constexpr (std::is_same_v<T, ir::IrIf>) {
                     llvm::Value* cond = emit_expr(*s.cond);
                     auto* then_bb = llvm::BasicBlock::Create(ctx_, "if.then", cur_llvm_fn_);
@@ -2626,6 +2731,10 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrWidenError>) {
                     llvm::Value* inner = emit_expr(*e.inner);
                     return pack_error_union(expr.type, e.member_index, inner);
+                } else if constexpr (std::is_same_v<T, ir::IrDisarm>) {
+                    auto* value = emit_expr(*e.value);
+                    disarm_cleanup(e.cleanup);
+                    return value;
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
                     if (e.op == TokenKind::Star)
@@ -2837,6 +2946,7 @@ private:
                     return builder_.CreateLoad(wt, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrTry>) {
                     llvm::Value* rv = emit_expr(*e.expr);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "try.is_ok");
                     auto* ok_bb = llvm::BasicBlock::Create(ctx_, "try.ok", cur_llvm_fn_);
                     auto* err_bb = llvm::BasicBlock::Create(ctx_, "try.err", cur_llvm_fn_);
@@ -4480,11 +4590,7 @@ class KirDeserializer {
         Type type;
     };
     using Variables = std::unordered_map<std::string, Binding>;
-    struct DeferredBlock {
-        std::variant<size_t, KirLine> start;
-        Variables vars;
-    };
-    using Cleanup = std::variant<DeferredBlock, ir::IrMemPop, ir::IrContextPop>;
+    using Cleanup = std::variant<ir::IrCleanupRun, ir::IrMemPop, ir::IrContextPop>;
     struct Scope {
         Variables vars;
         std::vector<Cleanup> cleanups;
@@ -6343,18 +6449,19 @@ private:
         return expr(type, ir::IrIfExpr{expr(tp_.bool_type(), ir::IrBoolLit{true}), std::move(taken), {}, {}, {}});
     }
 
+    void register_defer(Scope& scope, Body& out, Body deferred) {
+        const auto name = "$kir.defer." + std::to_string(next_binding_++);
+        ir::IrWithExpr block;
+        block.body_stmts = std::move(deferred);
+        append(out, ir::IrCleanupPush{name, ir::IrCleanupPush::Kind::Defer, expr(tp_.void_type(), std::move(block))});
+        scope.cleanups.push_back(ir::IrCleanupRun{name});
+    }
+
     void emit_cleanups(const Scope& scope, size_t base, Body& out) {
         for (size_t i = scope.cleanups.size(); i > base; --i) {
             const auto& cleanup = scope.cleanups[i - 1];
-            if (const auto* deferred = std::get_if<DeferredBlock>(&cleanup)) {
-                Scope saved{deferred->vars, {}, std::nullopt, true};
-                if (const auto* index = std::get_if<size_t>(&deferred->start)) {
-                    auto start = *index;
-                    append(out, ir::IrBlock{parse_block(start, std::move(saved), {"ENDDEFER"})});
-                } else {
-                    auto start = std::get<KirLine>(deferred->start);
-                    append(out, ir::IrBlock{statement_block(start, saved)});
-                }
+            if (const auto* deferred = std::get_if<ir::IrCleanupRun>(&cleanup)) {
+                append(out, *deferred);
             } else if (const auto* pop = std::get_if<ir::IrContextPop>(&cleanup)) {
                 append(out, *pop);
             } else {
@@ -6496,10 +6603,8 @@ private:
         } else if (key == "match") {
             append(body, ir::IrExprStmt{inline_match(line, scope)});
         } else if (key == "defer") {
-            const auto start = line;
             Scope deferred{scope.vars, {}, std::nullopt, true};
-            (void)statement_block(line, deferred);
-            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
+            register_defer(scope, body, statement_block(line, deferred));
         } else {
             line.fail("unexpected inline statement " + key);
         }
@@ -6649,12 +6754,10 @@ private:
             append(body, std::move(range));
         } else if (key == "DEFER") {
             line.end();
-            const auto start = i;
             Scope deferred{scope.vars, {}, std::nullopt, true};
-            // Validate the entire deferred body even if declaration is unreachable.
-            (void)parse_block(i, std::move(deferred), {"ENDDEFER"});
+            auto statements = parse_block(i, std::move(deferred), {"ENDDEFER"});
             expect_directive(i, "ENDDEFER");
-            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
+            register_defer(scope, body, std::move(statements));
         } else if (key == "WITH_MEM" || key == "WITH_CTX") {
             auto inner = scope;
             ir::IrWithExpr with;
@@ -6754,6 +6857,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 ir::IrWidenError copy{value.member_index, nullptr};
                 copy.inner = clone_ir_expr_optional(value.inner);
                 result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrDisarm>) {
+                result->kind = ir::IrDisarm{clone_ir_expr(*value.value), value.cleanup};
             } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                 ir::IrUnary copy{value.op, nullptr};
                 copy.operand = clone_ir_expr_optional(value.operand);
@@ -6936,8 +7041,10 @@ ir::IrStmtPtr clone_ir_stmt(const ir::IrStmt& source) {
                 ir::IrExprStmt copy{nullptr};
                 copy.expr = clone_ir_expr_optional(value.expr);
                 result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrCleanupPush>) {
+                result->kind = ir::IrCleanupPush{value.name, value.kind, clone_ir_expr(*value.body)};
             } else if constexpr (std::is_same_v<T, ir::IrBlock>) {
-                ir::IrBlock copy{{}, value.defer_capture};
+                ir::IrBlock copy;
                 copy.stmts = clone_stmts(value.stmts);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrIf>) {

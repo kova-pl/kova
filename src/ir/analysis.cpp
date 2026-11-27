@@ -77,6 +77,8 @@ struct TirVisitor {
                 expr(s.value);
             } else if constexpr (std::is_same_v<T, IrExprStmt>) {
                 expr(s.expr);
+            } else if constexpr (std::is_same_v<T, IrCleanupPush>) {
+                expr(s.body);
             } else if constexpr (std::is_same_v<T, IrBlock>) {
                 stmts(s.stmts);
             } else if constexpr (std::is_same_v<T, IrIf>) {
@@ -98,6 +100,8 @@ struct TirVisitor {
                 expr(e.operand);
             } else if constexpr (std::is_same_v<T, IrCast>) {
                 expr(e.expr);
+            } else if constexpr (std::is_same_v<T, IrDisarm>) {
+                expr(e.value);
             } else if constexpr (std::is_same_v<T, IrCall> || std::is_same_v<T, IrIndirectCall> ||
                                  std::is_same_v<T, IrDynCall>) {
                 if constexpr (std::is_same_v<T, IrIndirectCall>) expr(e.callee);
@@ -203,8 +207,7 @@ private:
             if constexpr (std::is_same_v<T, IrForRange>)
                 bind(s.binding);
         }, node.kind);
-        const auto* block = std::get_if<IrBlock>(&node.kind);
-        const bool defer = block && !block->defer_capture.empty();
+        const bool defer = std::holds_alternative<IrCleanupPush>(node.kind);
         const bool loop = std::holds_alternative<IrWhile>(node.kind) ||
                           std::holds_alternative<IrForRange>(node.kind);
         defer_depth_ += defer;
@@ -237,6 +240,19 @@ private:
 };
 
 }  // namespace
+
+CleanupCaptures analyze_cleanup_captures(const IrExpr& body) {
+    struct Visitor final : TirVisitor {
+        CleanupCaptures captures;
+        void expression(const IrExpr& expr) override {
+            if (const auto* var = std::get_if<IrVar>(&expr.kind)) captures.locals.insert(var->name);
+            if (const auto* move = std::get_if<IrDisarm>(&expr.kind)) captures.nodes.insert(move->cleanup);
+            TirVisitor::expression(expr);
+        }
+    } visitor;
+    visitor.expression(body);
+    return std::move(visitor.captures);
+}
 
 TirLastUses analyze_last_uses(const IrFunction& fn) {
     return LastUseVisitor().analyze(fn);

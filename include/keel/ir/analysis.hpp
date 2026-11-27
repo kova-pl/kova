@@ -56,6 +56,11 @@ struct TirAnalysisResult {
 // Final reads eligible for storage reuse. The expressions belong to the input module.
 using TirLastUses = std::unordered_set<const IrExpr*>;
 [[nodiscard]] TirLastUses analyze_last_uses(const IrFunction& fn);
+struct CleanupCaptures {
+    std::unordered_set<std::string> locals;
+    std::unordered_set<std::string> nodes;
+};
+[[nodiscard]] CleanupCaptures analyze_cleanup_captures(const IrExpr& body);
 
 class TirAnalyzer {
 public:

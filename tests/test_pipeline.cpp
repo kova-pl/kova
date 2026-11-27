@@ -3294,6 +3294,33 @@ fn escaped() -> Container {
     expect_compile_error("E0733", "fn f() { let id = 1; with (id: 1) {} }");
 }
 
+void test_p1_cleanup() {
+    const auto path = std::string(KEELC_FIXTURE_DIR) + "/stage1_conformance/v1_p1_s0_cleanup.keel";
+    int status = -1;
+    const auto output = compile_and_run_keel(path, "p1_cleanup", status);
+    std::ifstream expected(path.substr(0, path.size() - 5) + ".stdout");
+    check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "using disarms on the moved branch and errdefer runs only on errors");
+    expect_compile_error("E0910", R"(
+struct Handle { value: i64 }
+impl Handle { fn destroy(self) {} }
+fn use(consume: bool) {
+    using let handle = Handle { value: 1 }
+    if consume { let other = move handle; other.destroy() }
+    print_i64(handle.value)
+}
+)");
+    expect_compile_error("E0910", R"(
+struct Handle { value: i64 }
+impl Handle { fn close(self) {} }
+fn use() {
+    using let handle = Handle { value: 1 }
+    handle.close()
+    handle.close()
+}
+)");
+}
+
 void test_p1_stack_evidence() {
     TestSources sources("p1_stack_evidence");
     const auto path = sources.put("evidence.keel", R"(
@@ -4078,6 +4105,7 @@ int main() {
     test_wave1_placement_and_context_errors();
     test_wave1_placement_and_context();
     test_p1_stack_evidence();
+    test_p1_cleanup();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

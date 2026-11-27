@@ -106,6 +106,40 @@ fn overwrite(value: ref mut Choice, alias: ref mut Choice) -> i64 {
           "enum match snapshots the tag and payload into stack storage");
 }
 
+void test_cleanup_llvm() {
+    const keel::SourceFile source("cleanup_codegen.keel", R"(
+struct Resource { id: i64 }
+impl Resource { fn destroy(self) { print_i64(self.id) } }
+fn release(consume: bool) -> Result[void, i64] {
+    using let resource = Resource { id: 1 }
+    errdefer print_i64(2)
+    if consume { resource.destroy(); return Err(3) }
+    return Ok(void)
+}
+)");
+    keel::DiagEngine diagnostics;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+    const auto sema = keel::sema::Checker(ast, diagnostics).check(file);
+    if (diagnostics.has_errors()) {
+        diagnostics.emit_human(source, std::cerr);
+        check(false, "Stage-0 checks cleanup codegen fixture");
+        return;
+    }
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    keel::codegen::LlvmBackend backend;
+    std::string llvm, error;
+    check(backend.emit_llvm_ir(module, llvm, error), "cleanup LLVM verifies " + error);
+    check(llvm.find("alloca { ptr, ptr, ptr, i32, i32 }") != std::string::npos &&
+          llvm.find("call void @keel_cleanup_push") != std::string::npos &&
+          llvm.find("call void @keel_cleanup_disarm") != std::string::npos &&
+          llvm.find("call void @keel_cleanup_unwind_to") != std::string::npos,
+          "using and errdefer use intrusive runtime cleanup nodes");
+    check(llvm.find("landingpad") == std::string::npos && llvm.find("@malloc(") == std::string::npos &&
+          llvm.find("nounwind") != std::string::npos, "cleanup thunks use stack storage and nounwind");
+}
+
 std::string build_synthetic_kir(bool mutate_helper) {
     std::ostringstream kir;
     kir << "KIR 2\n";
@@ -386,6 +420,7 @@ void test_cgu_locations_key(const std::filesystem::path& work) {
 
 int main() {
     test_modal_reference_llvm();
+    test_cleanup_llvm();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /
         ("keel-cgu-test-" + std::to_string(static_cast<long long>(KEEL_GETPID())));

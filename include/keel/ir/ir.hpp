@@ -25,6 +25,7 @@ struct IrBoolLit { bool value = false; };
 struct IrVoidLit {};
 struct IrSizeOf { sema::SemTypeId subject = sema::kInvalidType; };
 struct IrVar { std::string name; };
+struct IrDisarm { IrExprPtr value; std::string cleanup; };
 struct IrEnumLit {
     std::string enum_name;
     std::string variant;
@@ -189,7 +190,7 @@ struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
-        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
+        IrVar, IrDisarm, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
         IrSpawnClosure, IrHeapBox, IrChannelSlot, IrField,
         IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrEvacuate, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
@@ -214,10 +215,19 @@ struct IrReturn {
 struct IrExprStmt {
     IrExprPtr expr;
 };
-struct IrDeferCapture { std::string name; };
+struct IrCleanupPush {
+    enum class Kind { Defer, Errdefer, Using };
+    std::string name;
+    Kind kind;
+    IrExprPtr body;
+};
+struct IrCleanupRun {
+    std::string name;
+    bool error = false;
+    std::string result{};
+};
 struct IrBlock {
     std::vector<IrStmtPtr> stmts;
-    std::string defer_capture{};
 };
 struct IrIf {
     IrExprPtr cond;
@@ -243,7 +253,7 @@ struct IrContextPop {
 struct IrMemPop {};
 
 struct IrStmt {
-    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrDeferCapture, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
+    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrCleanupPush, IrCleanupRun, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
 };
 
 struct IrParam {

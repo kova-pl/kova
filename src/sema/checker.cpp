@@ -2087,6 +2087,33 @@ void Checker::check_stmt(StmtId id) {
                     res_.patterns[current_mono_fn_][s.pattern.index] = std::move(plan);
                     return;
                 }
+                const FnSymbol* destructor = nullptr;
+                if (s.is_using && !res_.types.is_error(final_t)) {
+                    const auto owner = res_.types.mangle(final_t);
+                    for (const auto* method : {"destroy", "close"}) {
+                        auto target = owner + "__" + method;
+                        if (!res_.symbols.lookup_fn(target)) target = instantiate_generic_impl_method(final_t, method);
+                        if (target.empty()) {
+                            const auto impl = trait_method_targets_.find(res_.types.nominal_name(final_t) + "." + method);
+                            if (impl != trait_method_targets_.end() && impl->second.size() == 1)
+                                target = impl->second.front();
+                        }
+                        const auto* candidate = res_.symbols.lookup_fn(target);
+                        if (candidate && candidate->param_names == std::vector<std::string>{"self"} &&
+                            candidate->param_types.front() == final_t && candidate->ret_type == res_.types.void_type() &&
+                            (candidate->is_pub || candidate->defining_pkg == current_pkg_)) {
+                            destructor = candidate;
+                            break;
+                        }
+                    }
+                    if (!destructor || res_.types.heap_ref(final_t)) {
+                        diag_.error("E0910", node.span, "`using let` requires an owned value with a visible `destroy()` or `close()`");
+                    } else {
+                        check_call_effects(destructor->effects, destructor->name, node.span);
+                        res_.using_destructors[current_mono_fn_][id.index] = destructor->name;
+                        ++pending_cleanups_;
+                    }
+                }
                 if (s.name != "_") {
                     const size_t ref_scope = s.init.valid() ? local_ref_scopes_[s.init.index] : 0;
                     if (ref_scope > res_.symbols.scope_depth()) {
@@ -2099,6 +2126,10 @@ void Checker::check_stmt(StmtId id) {
                             binding.borrowed_view = access;
                     }
                     define_local(std::move(binding));
+                    if (destructor) {
+                        const auto* local = res_.symbols.lookup_var(s.name);
+                        if (local && local->lint_binding) local_lints_[local->lint_binding - 1].used = true;
+                    }
                 }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 const auto old_write_only = std::exchange(write_only_, s.op == TokenKind::Eq ? s.target : ExprId{});
@@ -2130,6 +2161,7 @@ void Checker::check_stmt(StmtId id) {
                                     res_.types.to_string(lhs_t) + "`");
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+                if (in_defer_) diag_.error("E0216", node.span, "cannot return from a cleanup body");
                 SemTypeId val_t = s.value.valid() ? check_expr(s.value, current_fn_ret_)
                                                   : res_.types.void_type();
                 if (const auto* annotation = find_annotation(node.annotations, "must_tail")) {
@@ -2167,9 +2199,10 @@ void Checker::check_stmt(StmtId id) {
                                     "`, found `" + res_.types.to_string(val_t) + "`");
                 }
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
-                bool prev_defer = in_defer_;
-                in_defer_ = true;
+                const auto prev_defer = std::exchange(in_defer_, true);
+                const auto prev_loop = std::exchange(loop_depth_, 0);
                 (void)check_expr(s.expr);
+                loop_depth_ = prev_loop;
                 in_defer_ = prev_defer;
                 ++pending_cleanups_;
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
@@ -2193,6 +2226,8 @@ void Checker::check_stmt(StmtId id) {
                 --loop_depth_;
                 res_.symbols.pop_scope();
             } else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
+                if (in_defer_ && loop_depth_ == 0)
+                    diag_.error("E0216", node.span, "loop control cannot leave a cleanup body");
                 if (!activations_.empty() && loop_depth_ == 0)
                     diag_.error("E0905", node.span, "loop control cannot cross an activation boundary");
             } else if constexpr (std::is_same_v<T, ExprStmt>) {

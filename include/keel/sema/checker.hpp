@@ -139,6 +139,8 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
     std::unordered_map<uint32_t, uint64_t> builtin_context_get;
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> using_destructors;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, StmtId>> using_moves;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, ConstantValue> constant_uses;
     std::unordered_map<uint32_t, ConstantValue> folded_field_defaults;
