@@ -1,0 +1,410 @@
+import assert from "node:assert/strict"
+import {spawnSync} from "node:child_process"
+import {existsSync} from "node:fs"
+import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises"
+import {dirname, join, resolve} from "node:path"
+import test from "node:test"
+import {fileURLToPath} from "node:url"
+import {gzipSync} from "node:zlib"
+
+const root = fileURLToPath(new URL("../../", import.meta.url))
+const buildDir = resolve(process.argv[2] ?? join(root, "build/wave-sprint-d-wasip2-stdlib"))
+const wasmTarget = "wasm32-unknown-unknown"
+const wasiTarget = "wasm32-wasip2"
+const suffix = process.platform === "win32" ? ".exe" : ""
+const monotonic = "wasi:clocks/monotonic-clock@0.2.0"
+const wall = "wasi:clocks/wall-clock@0.2.0"
+const random = "wasi:random/random@0.2.0"
+const monotonicImport = `${monotonic}/now`
+const wallImport = `${wall}/now`
+const randomImport = `${random}/get-random-bytes`
+
+function run(command, args, cwd, expected = 0) {
+  const child = spawnSync(command, args, {
+    cwd, encoding: "utf8", timeout: 60_000,
+    env: {...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd,
+      KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"), KEEL_LOCAL_CACHE_DIR: join(cwd, "local")},
+  })
+  assert.ifError(child.error)
+  const message = `${command} ${args.join(" ")}\n${child.stdout}${child.stderr}`
+  if (expected === "failure") {
+    assert.ok(child.status > 0 && child.signal === null, message)
+  } else {
+    assert.equal(child.status, expected, message)
+  }
+  return child
+}
+
+function cacheValue(cache, key) {
+  const entry = cache.split("\n").find(line => line.startsWith(`${key}:`))
+  if (!entry) return undefined
+  const path = entry.slice(entry.indexOf("=") + 1)
+  return path.endsWith("-NOTFOUND") ? undefined : path
+}
+
+function tool(name, siblingDir) {
+  const candidate = siblingDir && join(siblingDir, name + suffix)
+  return candidate && existsSync(candidate) ? candidate : name
+}
+
+async function loadModule(path, imports = []) {
+  const module = await WebAssembly.compile(await readFile(path))
+  const actual = WebAssembly.Module.imports(module).map(({module, name, kind}) => {
+    assert.equal(kind, "function")
+    return `${module}/${name}`
+  })
+  assert.deepEqual(actual.sort(), [...imports].sort())
+  return module
+}
+
+const float = new DataView(new ArrayBuffer(8))
+const signBit = 1n << 63n
+
+function floatBits(value) {
+  float.setFloat64(0, value)
+  return float.getBigUint64(0)
+}
+
+function fromBits(bits) {
+  float.setBigUint64(0, bits)
+  return float.getFloat64(0)
+}
+
+function orderedBits(x) {
+  const bits = floatBits(x)
+  return bits & signBit ? signBit - (bits ^ signBit) : signBit + bits
+}
+
+function compareMath(wasm, name, args, expected) {
+  const actual = wasm[name](...args)
+  if (Object.is(actual, expected)) return
+  const label = `${name}(${args.map(x => Object.is(x, -0) ? "-0" : x).join(", ")})`
+  if (!Number.isFinite(expected) || expected === 0 || actual === 0) {
+    assert.ok(Object.is(actual, expected), `${label}: expected ${expected}, got ${actual}`)
+    return
+  }
+  assert.ok(Number.isFinite(actual), `${label}: expected ${expected}, got ${actual}`)
+  const ulps = orderedBits(actual) - orderedBits(expected)
+  assert.ok(ulps >= -8n && ulps <= 8n, `${label}: ${ulps} ULP for ${actual} vs ${expected}`)
+  if (Math.abs(expected) >= 2 ** -1022) {
+    assert.ok(Math.abs((actual - expected) / expected) <= 1e-12, label)
+  }
+}
+
+function copySign(x, y) {
+  return fromBits((floatBits(x) & (signBit - 1n)) | (floatBits(y) & signBit))
+}
+
+function roundAway(x) {
+  return copySign(Math.round(Math.abs(x)), x)
+}
+
+function powReference(x, y) {
+  // C libm specifies these identities. JavaScript returns NaN.
+  if (x === 1 || (x === -1 && Math.abs(y) === Infinity)) return 1
+  return Math.pow(x, y)
+}
+
+function verifyMath(wasm) {
+  const unary = {
+    sin: Math.sin, cos: Math.cos, tan: Math.tan,
+    asin: Math.asin, acos: Math.acos, atan: Math.atan,
+    exp: Math.exp, log: Math.log, log2: Math.log2, log10: Math.log10,
+    sqrt: Math.sqrt, floor: Math.floor, ceil: Math.ceil, round: roundAway,
+    trunc: Math.trunc, fabs: Math.abs, cbrt: Math.cbrt,
+    sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
+  }
+  const binary = {atan2: Math.atan2, pow: powReference, copysign: copySign, fmod: (x, y) => x % y,
+    hypot: Math.hypot}
+  const inputs = [
+    NaN, Infinity, -Infinity, 0, -0, Number.MIN_VALUE, -Number.MIN_VALUE,
+    2 ** -1022, -(2 ** -1022), Number.MAX_VALUE, -Number.MAX_VALUE,
+    -746, -745, -710, -709, 709, 710, 711,
+    -1, 1, -2, 2, -0.5, 0.5, -1.5, 1.5, 2 ** 52 - 0.5,
+    ...[1, 0.5, Math.PI / 4, Math.PI / 2, Math.PI, 1e20, 1e100, 1e300].flatMap(x => {
+      const bits = floatBits(x)
+      const below = fromBits(bits - 1n), above = fromBits(bits + 1n)
+      return [below, x, above, -below, -x, -above]
+    }),
+  ]
+  for (const [name, reference] of Object.entries(unary)) {
+    for (const x of inputs) compareMath(wasm, name, [x], reference(x))
+  }
+  for (const [name, reference] of Object.entries(binary)) {
+    for (const x of inputs) {
+      for (const y of inputs) compareMath(wasm, name, [x, y], reference(x, y))
+    }
+  }
+
+  // Exercise the full exponent range and intervals important for reduction
+  // accuracy, including near-unity bases with large exponents.
+  let state = 0x8ec9a147
+  function randomWord() {
+    state ^= state << 13
+    state ^= state >>> 17
+    state ^= state << 5
+    return state >>> 0
+  }
+  const unit = () => randomWord() / 2 ** 32
+  const signedUnit = () => unit() * 2 - 1
+  const randomDouble = () => fromBits(BigInt(randomWord()) << 32n | BigInt(randomWord()))
+  for (let i = 0; i < 4096; i++) {
+    const x = randomDouble(), y = randomDouble()
+    for (const [name, reference] of Object.entries(unary)) {
+      compareMath(wasm, name, [x], reference(x))
+    }
+    for (const [name, reference] of Object.entries(binary)) {
+      compareMath(wasm, name, [x, y], reference(x, y))
+    }
+    const angle = signedUnit(), exponential = signedUnit() * 746
+    const base = 1 + signedUnit() * 2 ** -16, exponent = signedUnit() * 2 ** 26
+    compareMath(wasm, "asin", [angle], Math.asin(angle))
+    compareMath(wasm, "acos", [angle], Math.acos(angle))
+    compareMath(wasm, "hypot", [angle, exponential], Math.hypot(angle, exponential))
+    for (const name of ["exp", "sinh", "cosh", "tanh"]) {
+      compareMath(wasm, name, [exponential], Math[name](exponential))
+    }
+    compareMath(wasm, "pow", [base, exponent], Math.pow(base, exponent))
+  }
+}
+
+async function instantiateWasi(module) {
+  let wasm
+  const state = {ticks: 0n, seconds: 4_294_967_300n, nanoseconds: 123_456_789, shortList: false, lengths: []}
+  const imports = {
+    [monotonic]: {now() {
+      state.ticks += 10n
+      return state.ticks
+    }},
+    [wall]: {now(result) {
+      assert.equal(result % 8, 0)
+      const datetime = new DataView(wasm.memory.buffer, result, 16)
+      datetime.setBigUint64(0, state.seconds, true)
+      datetime.setUint32(8, state.nanoseconds, true)
+    }},
+    [random]: {"get-random-bytes"(length, result) {
+      assert.equal(typeof length, "bigint")
+      assert.equal(result % 4, 0)
+      const count = Number(length)
+      state.lengths.push(count)
+      const returned = state.shortList ? count - 1 : count
+      const ptr = wasm.cabi_realloc(0, 0, 1, returned)
+      const bytes = new Uint8Array(wasm.memory.buffer, ptr, returned)
+      for (let i = 0; i < returned; ++i) bytes[i] = (i + 1) % 256
+      const list = new DataView(wasm.memory.buffer, result, 8)
+      list.setUint32(0, ptr, true)
+      list.setUint32(4, returned, true)
+    }},
+  }
+  wasm = (await WebAssembly.instantiate(module, imports)).exports
+  return {wasm, state}
+}
+
+async function verifyWasiShim(path) {
+  const module = await loadModule(path, [monotonicImport, wallImport, randomImport])
+  const {wasm, state} = await instantiateWasi(module)
+  state.ticks = 2n ** 63n
+  assert.equal(BigInt.asUintN(64, wasm.keel_monotonic_now_ns()), 2n ** 63n + 10n)
+  assert.equal(BigInt.asUintN(64, wasm.keel_monotonic_now_ns()), 2n ** 63n + 20n)
+  assert.equal(wasm.keel_wall_now_ns(), 4_294_967_300_123_456_789n)
+  state.seconds = 9_223_372_036n
+  state.nanoseconds = 854_775_806
+  assert.equal(wasm.keel_wall_now_ns(), 2n ** 63n - 2n)
+  ++state.nanoseconds
+  assert.equal(wasm.keel_wall_now_ns(), 2n ** 63n - 1n)
+  ++state.nanoseconds
+  assert.equal(wasm.keel_wall_now_ns(), 2n ** 63n - 1n)
+  state.seconds = 2n ** 64n - 1n
+  assert.equal(wasm.keel_wall_now_ns(), 2n ** 63n - 1n)
+
+  const ptr = wasm.cabi_realloc(0, 0, 64, 3)
+  assert.equal(ptr % 64, 0)
+  new Uint8Array(wasm.memory.buffer, ptr, 3).set([7, 8, 9])
+  const grown = wasm.cabi_realloc(ptr, 3, 64, 80_000)
+  assert.equal(grown % 64, 0)
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, grown, 3), Uint8Array.of(7, 8, 9))
+  const shrunk = wasm.cabi_realloc(grown, 80_000, 64, 2)
+  assert.equal(shrunk % 64, 0)
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, shrunk, 2), Uint8Array.of(7, 8))
+  const empty = wasm.cabi_realloc(shrunk, 2, 64, 0)
+  assert.equal(empty % 64, 0)
+  const fromEmpty = wasm.cabi_realloc(empty, 0, 64, 1)
+  wasm.cabi_realloc(fromEmpty, 1, 64, 0)
+
+  assert.equal(wasm.keel_crypto_random_buffer(0n), -1)
+  const emptyBuffer = wasm.keel_bytes_create_owned(0n)
+  assert.notEqual(emptyBuffer, 0n)
+  assert.equal(wasm.keel_crypto_random_buffer(emptyBuffer), 0)
+  assert.equal(wasm.keel_bytes_len(emptyBuffer), 0n)
+  wasm.keel_bytes_destroy(emptyBuffer)
+
+  const count = 70_001
+  const buffer = wasm.keel_bytes_create_owned(BigInt(count))
+  assert.notEqual(buffer, 0n)
+  const data = wasm.keel_bytes_data(buffer)
+  assert.equal(wasm.keel_crypto_random_buffer(buffer), 0)
+  assert.equal(wasm.keel_bytes_len(buffer), BigInt(count))
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, data, count),
+    Uint8Array.from({length: count}, (_, i) => (i + 1) % 256))
+  state.shortList = true
+  assert.equal(wasm.keel_crypto_random_buffer(buffer), -2)
+  assert.equal(wasm.keel_bytes_len(buffer), 0n)
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, data, count), new Uint8Array(count))
+  wasm.keel_bytes_destroy(buffer)
+  assert.deepEqual(state.lengths, [count, count])
+}
+
+const pureFixture = `
+import std.math.{sin, sqrt, pow, total_cmp_f64, Decimal}
+import std.rand.{Rng}
+import std.time.{Duration, DateTime}
+
+fn main() -> i64 {
+    if unsafe { sqrt(81.0) } != 9.0 || unsafe { sin(0.0) } != 0.0 || unsafe { pow(2.0, 10.0) } != 1024.0 {
+        return 1
+    }
+    if total_cmp_f64(-0.0, 0.0) != -1 { return 2 }
+    let decimal = Decimal.parse("42.010") catch |_| { return 3 }
+    let one = Decimal.parse("1") catch |_| { return 4 }
+    let product = decimal.mul(one) catch |_| { return 5 }
+    if product.format() != "42.010" { return 6 }
+    let sum = product.add(one) catch |_| { return 7 }
+    if sum.format() != "43.010" { return 8 }
+    let mut rng = Rng.seeded(1)
+    if rng.next_u64() != 0xb3f2af6d0fc710c5 { return 9 }
+    if Duration.from_micros(-1500).as_millis() != -1 { return 10 }
+    let calendar = DateTime.parse_rfc3339("2000-02-29T23:59:59.123Z") catch |_| { return 11 }
+    if calendar.format_rfc3339() != "2000-02-29T23:59:59.123Z" { return 12 }
+    return 0
+}
+`
+
+const servicesFixture = `
+import std.rand.{Csprng}
+import std.time.{Instant, unix_now_ms}
+
+fn main() -> i64 {
+    let instant = Instant.now()
+    let future = instant.checked_add_ns(3000000000) orelse { return 1 }
+    if future.elapsed_ns() != 0 { return 2 }
+    if unix_now_ms() < 1600000000000 { return 3 }
+    let random = Csprng.bytes(10) catch |_| { return 4 }
+    defer random.destroy()
+    if random.len() != 10 { return 5 }
+    Csprng.fill(random) catch |_| { return 6 }
+    if random.len() != 10 { return 7 }
+    let _ = Csprng.next_u64() catch |_| { return 8 }
+    return 0
+}
+`
+
+const uuidFixture = `
+import std.rand.{Rng}
+import std.uuid.{Uuid, Ulid}
+
+fn main() -> i64 {
+    let seeded = Uuid.v4_seeded(1)
+    if seeded.version() != 4 || seeded.variant() != 2 { return 1 }
+    let (from_rng, _) = Uuid.v4_with_rng(Rng.seeded(1))
+    if !from_rng.eq(seeded) { return 2 }
+    let v7 = Uuid.v7_at(1469918176385, 0xabc, 0x123456789abcdef)
+    if v7.to_string() != "01563df3-6481-7abc-8123-456789abcdef" { return 3 }
+    let parsed = Uuid.parse(v7.to_simple()) catch |_| { return 4 }
+    if !parsed.eq(v7) { return 5 }
+    let ulid = Ulid.from_parts(1469918176385, 0x1234, 0x56789abcdef01234)
+    if ulid.to_string() != "01ARYZ6S4128T5CY4TQKFF04HM" { return 6 }
+    let parsed_ulid = Ulid.parse(ulid.to_string()) catch |_| { return 7 }
+    if !parsed_ulid.eq(ulid) { return 8 }
+    return 0
+}
+`
+
+const uuidServicesFixture = `
+import std.uuid.{Uuid, Ulid}
+
+fn main() -> i64 {
+    let v4 = Uuid.v4() catch |_| { return 1 }
+    if v4.version() != 4 || v4.variant() != 2 { return 2 }
+    let v7 = Uuid.v7() catch |_| { return 3 }
+    if (v7.timestamp_ms() orelse 0) < 1600000000000 { return 4 }
+    let ulid = Ulid.generate() catch |_| { return 5 }
+    if ulid.timestamp_ms() < 1600000000000 { return 6 }
+    return 0
+}
+`
+
+async function verifyFixture(work, compiler, name, imports) {
+  const source = join(work, `${name}.keel`)
+  const executable = join(work, name + suffix)
+  run(compiler, ["build", source, "-o", executable], work)
+  run(executable, [], work)
+  const wasmPath = join(work, `${name}.wasm`)
+  run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", "-o", wasmPath], work)
+  const {wasm, state} = await instantiateWasi(await loadModule(wasmPath, imports))
+  assert.equal(wasm.keel_fn_main(), 0n, `${name} fixture`)
+  return state
+}
+
+test("Tier 2 WebAssembly stdlib", async t => {
+  const work = await mkdtemp(join(buildDir, "wasm-stdlib-tier2-"))
+  t.after(() => rm(work, {recursive: true, force: true}))
+  const cache = await readFile(join(buildDir, "CMakeCache.txt"), "utf8")
+  const clang = process.env.KEEL_WASM_CLANG ?? cacheValue(cache, "KEEL_WASM_CLANG") ?? "clang"
+  const lldConfig = cacheValue(cache, "LLD_DIR")
+  const linker = process.env.KEEL_WASM_LD ?? tool("wasm-ld", lldConfig && resolve(lldConfig, "../../../bin"))
+  const strip = process.env.KEEL_LLVM_STRIP ?? tool("llvm-strip", dirname(clang))
+  const mathObject = join(work, "rt_wasm_math.o")
+  const wasmFlags = [`--target=${wasmTarget}`, "-std=c11", "-ffreestanding", "-fno-builtin", "-Oz",
+    "-Wall", "-Wextra", "-Werror", "-pedantic", "-ffunction-sections", "-fdata-sections"]
+  await t.test("freestanding binary64 math and stripped object budget", async t => {
+    const stripped = join(work, "rt_wasm_math.stripped.o")
+    const wasmPath = join(work, "math.wasm")
+    run(clang, [...wasmFlags, "-c", join(root, "src/runtime/rt_wasm_math.c"), "-o", mathObject], work)
+    run(strip, ["--strip-all", "-o", stripped, mathObject], work)
+    const size = gzipSync(await readFile(stripped), {level: 9}).length
+    t.diagnostic(`stripped rt_wasm_math.o gzip size is ${size} bytes`)
+    assert.ok(size <= 5_000, `${size} bytes exceeds the 5 KB budget`)
+    run(linker, ["--no-entry", "--export-all", mathObject, "-o", wasmPath], work)
+    const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+    verifyMath(exports)
+  })
+  await t.test("canonical WASIp2 clock, randomness and allocator ABI", async () => {
+    const wasiObject = join(work, "rt_wasip2.o")
+    const wasmPath = join(work, "wasi-shim.wasm")
+    run(clang, [...wasmFlags, `-I${join(root, "include")}`, "-c",
+      join(root, "src/runtime/rt_wasip2.c"), "-o", wasiObject], work)
+    const exports = ["keel_monotonic_now_ns", "keel_wall_now_ns", "keel_crypto_random_buffer",
+      "keel_bytes_create_owned", "keel_bytes_destroy", "keel_bytes_len", "keel_bytes_data"]
+    run(linker, ["--no-entry", ...exports.map(name => `--export=${name}`), wasiObject,
+      ...["bytes", "micro"].map(pack => join(buildDir, `libkeel_rt_${pack}_wasm32.a`)), "-o", wasmPath], work)
+    await verifyWasiShim(wasmPath)
+  })
+
+  const stage0 = join(buildDir, "keelc-bootstrap" + suffix)
+  const stage1 = join(buildDir, "keelc" + suffix)
+  for (const [compiler, label] of [[stage0, "Stage-0"], [stage1, "Stage-1"]]) {
+    await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
+      const fixtures = await mkdtemp(join(work, "fixtures-"))
+      await writeFile(join(fixtures, "pure.keel"), pureFixture)
+      await writeFile(join(fixtures, "services.keel"), servicesFixture)
+      await verifyFixture(fixtures, compiler, "pure", [])
+      const state = await verifyFixture(fixtures, compiler, "services", [monotonicImport, wallImport, randomImport])
+      assert.deepEqual(state.lengths, [10, 10, 8])
+    })
+  }
+  await t.test("Stage-1 UUID and ULID on native and WASIp2", async () => {
+    const fixtures = await mkdtemp(join(work, "fixtures-"))
+    await writeFile(join(fixtures, "uuid.keel"), uuidFixture)
+    await writeFile(join(fixtures, "uuid-services.keel"), uuidServicesFixture)
+    await verifyFixture(fixtures, stage1, "uuid", [])
+    const state = await verifyFixture(fixtures, stage1, "uuid-services", [wallImport, randomImport])
+    assert.deepEqual(state.lengths, [8, 8, 8, 8, 10])
+  })
+  await t.test("Stage-0 reports its tuple syntax limitation in std.uuid", async () => {
+    const source = join(work, "uuid-stage0.keel")
+    await writeFile(source, "import std.uuid.{Uuid}\nfn main() -> i64 { return Uuid.nil().version() }\n")
+    const {stderr} = run(stage0, ["check", source], work, "failure")
+    assert.match(stderr, /error\[E0101\]: expected `\)`, found `,`/)
+    assert.match(stderr, /pub fn v4_with_rng\(mut rng: Rng\) -> \(Uuid, Rng\)/)
+  })
+})

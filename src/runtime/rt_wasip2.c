@@ -1,10 +1,94 @@
 #define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_wasm.h"
 
 #include <float.h>
 
 #define WASI_IMPORT(module, name) __attribute__((import_module(module), import_name(name)))
+
+WASI_IMPORT("wasi:clocks/monotonic-clock@0.2.0", "now")
+uint64_t wasi_monotonic_now(void);
+
+typedef struct {
+    uint64_t seconds;
+    uint32_t nanoseconds;
+} wasi_datetime_t;
+_Static_assert(offsetof(wasi_datetime_t, nanoseconds) == 8 && _Alignof(wasi_datetime_t) == 8,
+               "canonical ABI datetime layout");
+
+WASI_IMPORT("wasi:clocks/wall-clock@0.2.0", "now")
+void wasi_wall_now(wasi_datetime_t* result);
+
+typedef struct {
+    uint32_t address;
+    uint32_t length;
+} wasi_byte_list_t;
+_Static_assert(sizeof(wasi_byte_list_t) == 8 && offsetof(wasi_byte_list_t, length) == 4,
+               "canonical ABI list layout");
+
+WASI_IMPORT("wasi:random/random@0.2.0", "get-random-bytes")
+void wasi_get_random_bytes(uint64_t count, wasi_byte_list_t* result);
+
+uint64_t keel_monotonic_now_ns(void) { return wasi_monotonic_now(); }
+
+int64_t keel_wall_now_ns(void) {
+    const uint64_t nanos_per_second = UINT64_C(1000000000);
+    wasi_datetime_t now;
+    wasi_wall_now(&now);
+    if (now.seconds > (INT64_MAX - now.nanoseconds) / nanos_per_second) return INT64_MAX;
+    return (int64_t)(now.seconds * nanos_per_second + now.nanoseconds);
+}
+
+/* Canonical ABI list storage comes from the same heap as the Keel runtime. */
+KEEL_WASM_HOST_EXPORT(cabi_realloc)
+void* cabi_realloc(void* old, size_t old_size, size_t alignment, size_t new_size) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        keel_trap("invalid canonical ABI allocation alignment");
+    }
+    if (new_size == 0) {
+        if (old_size) free(old);
+        return (void*)(uintptr_t)alignment; /* aligned sentinel for empty lists */
+    }
+    if (old_size == new_size) return old;
+    void* bytes = keel_wasm_aligned_alloc(alignment, new_size);
+    if (!bytes) keel_trap("canonical ABI allocation failed");
+    if (old_size) {
+        memcpy(bytes, old, old_size < new_size ? old_size : new_size);
+        free(old);
+    }
+    return bytes;
+}
+
+static void wipe_bytes(void* bytes, size_t count) {
+    volatile unsigned char* p = bytes;
+    while (count--) *p++ = 0;
+}
+
+/* The buffer entry point shares its status ABI with native rt_os_crypto.h. */
+enum { KEEL_CRYPTO_INVALID = -1, KEEL_CRYPTO_SYSTEM = -2 };
+
+int32_t keel_crypto_random_buffer(int64_t out) {
+    if (!out) return KEEL_CRYPTO_INVALID;
+    char* bytes = keel_bytes_data(out);
+    const size_t count = (size_t)keel_bytes_capacity(out);
+    wipe_bytes(bytes, (size_t)keel_bytes_len(out));
+    keel_bytes_commit(out, 0);
+    if (count == 0) return 0;
+
+    wasi_byte_list_t random;
+    wasi_get_random_bytes(count, &random);
+    void* result = (void*)(uintptr_t)random.address;
+    const bool complete = result && random.length == count;
+    if (result && random.length) {
+        if (complete) memcpy(bytes, result, count);
+        wipe_bytes(result, random.length);
+        free(result);
+    }
+    if (!complete) return KEEL_CRYPTO_SYSTEM;
+    keel_bytes_commit(out, (int64_t)count);
+    return 0;
+}
 
 WASI_IMPORT("wasi:cli/stdout@0.2.0", "get-stdout")
 uint32_t wasi_get_stdout(void);
@@ -71,3 +155,9 @@ void keel_print_f64(double value) {
     else if (value < -DBL_MAX) keel_println("-inf");
     else keel_println(keel_json_format_f64(value, (int64_t)(uintptr_t)buffer));
 }
+
+/* The minimal WASIp2 runtime archive is built from this translation unit.
+ * Standalone builds can compile libm as a separate object. */
+#if defined(__wasip2__) && defined(KEEL_WASM_MINIMAL)
+#include "rt_wasm_math.c"
+#endif
