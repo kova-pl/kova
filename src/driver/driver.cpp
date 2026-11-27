@@ -3295,6 +3295,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
         ScopedEnvironment env;
         env.set("KEEL_BENCH_COUNTERS_OUT", nullptr);
         env.set("KEEL_BENCH_PMU", nullptr);
+        env.set("KEEL_BENCH_BUILD", "1");
         int compile_status;
         {
             RedirectStdout redirect(compile_output.c_str());
@@ -3304,6 +3305,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
             std::cerr << read_binary_file(compile_output, 1024 * 1024);
             throw std::runtime_error("benchmark compilation failed");
         }
+        env.set("KEEL_BENCH_BUILD", nullptr);
         RedirectStdout redirect(discard);
         for (uint64_t i = 0; i < opts.bench_warmup; ++i) {
             if (run_child(program) != 0) throw std::runtime_error("benchmark warmup failed");

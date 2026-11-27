@@ -37,9 +37,9 @@ install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
 runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
-for wasm_archive in "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
-    if [[ -f "$wasm_archive" ]]; then
-        install -m 644 "$wasm_archive" "$package/lib/${wasm_archive##*/}"
+for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
+    if [[ -f "$archive" ]]; then
+        install -m 644 "$archive" "$package/lib/${archive##*/}"
     fi
 done
 cp -R "$root/std" "$root/x" "$root/include" "$root/README.md" "$package/"

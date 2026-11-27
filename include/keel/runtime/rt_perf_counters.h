@@ -52,6 +52,8 @@ void keel_perf_counters_snapshot(keel_perf_counters_t* out);
 int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap);
 /* Write a snapshot if KEEL_BENCH_COUNTERS_OUT is set. Returns -1 on I/O error. */
 int keel_perf_counters_dump_env(void);
+/* Full native runtime startup enables counters for instrumented fixtures. */
+void keel_perf_counters_start_from_env(void);
 
 /* Runtime instrumentation. */
 typedef enum {

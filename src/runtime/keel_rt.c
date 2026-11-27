@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_types.h"
 
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#include "keel/runtime/rt_perf_counters.h"
 #include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
@@ -43,6 +44,7 @@ void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        keel_perf_counters_start_from_env();
         (void)keel_debug_install_crash_handlers(NULL);
 #endif
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);

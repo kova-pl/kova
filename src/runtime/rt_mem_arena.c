@@ -174,17 +174,11 @@ int keel_perf_counters_dump_env(void) {
 #if !defined(__wasm__)
 static void perf_dump_at_exit(void) { (void)keel_perf_counters_dump_env(); }
 
-#if defined(_MSC_VER)
-static void __cdecl perf_init(void);
-#pragma section(".CRT$XCU", read)
-__declspec(allocate(".CRT$XCU")) void (__cdecl *const keel_perf_init_entry)(void) = perf_init;
-static void __cdecl perf_init(void)
-#else
-__attribute__((constructor)) static void perf_init(void)
-#endif
-{
+void keel_perf_counters_start_from_env(void) {
+    static bool started;
     const char* path = getenv("KEEL_BENCH_COUNTERS_OUT");
-    if (!path || !*path || atexit(perf_dump_at_exit) != 0) return;
+    if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
+    started = true;
     keel_perf_counters_reset();
     const char* pmu = getenv("KEEL_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {

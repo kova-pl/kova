@@ -4962,7 +4962,8 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     std::string compact_runtime;
     if (optimized && !release_sidecar) {
         const char* crash_output = std::getenv("KEEL_CRASH_OUT");
-        if (!crash_output || !*crash_output) {
+        const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
+        if ((!crash_output || !*crash_output) && (!collect_counters || std::string_view(collect_counters) != "1")) {
             compact_runtime = native_runtime_archive(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a");
         }
     }
