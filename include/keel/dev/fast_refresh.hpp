@@ -2,6 +2,7 @@
 
 #include "keel/dev/redbox_stream.hpp"
 
+#include <compare>
 #include <map>
 #include <mutex>
 
@@ -50,5 +51,60 @@ private:
     mutable std::mutex mutex_;
     std::map<uint64_t, std::weak_ptr<const Image>> images_;
 };
+
+struct InstanceKey {
+    uint64_t component_id = 0;
+    std::optional<std::string> row_key;
+    auto operator<=>(const InstanceKey&) const = default;
+};
+
+struct SnapshotField {
+    InstanceKey instance_key;
+    std::string declaring_type;
+    std::string field_name;
+    uint32_t codec_id = 0;
+    bool is_signal = false;
+    // Snapshot-local identity. A signal without an ID owns an independent slot.
+    std::optional<uint64_t> shared_signal_id;
+    // Owned, canonical codec bytes. Signal fields encode the current value.
+    std::vector<uint8_t> value_bytes;
+};
+
+struct StateSnapshot {
+    std::vector<SnapshotField> fields;
+};
+
+struct StateSchemaField {
+    InstanceKey instance_key;
+    std::string declaring_type;
+    std::string field_name;
+    uint32_t codec_id = 0;
+    bool is_signal = false;
+    bool required = true;
+    std::optional<std::vector<uint8_t>> default_value;
+};
+
+struct StateSchema {
+    // The target schema is expanded over concrete instances, including row keys.
+    std::vector<StateSchemaField> fields;
+};
+
+enum class MigrationError : uint8_t {
+    None,
+    MissingRequiredDefault,
+    InvalidSnapshot,
+    InvalidSchema,
+};
+
+struct StateMigrationResult {
+    StateSnapshot snapshot;
+    MigrationError error = MigrationError::None;
+    std::string diagnostic;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return error == MigrationError::None; }
+};
+
+[[nodiscard]] StateMigrationResult migrate_state_snapshot(const StateSnapshot& source,
+                                                          const StateSchema& target);
 
 } // namespace keel::dev
