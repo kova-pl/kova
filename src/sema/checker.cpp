@@ -2831,14 +2831,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         resolved.name = sf.name;
                         resolved.value = sf.default_value;
                         resolved.type = sf.type;
-                        (void)validate_field_default(sf.default_value, sf.type, node.span,
-                                                     &resolved.expr_types, st ? st->defining_pkg : "");
-                        if (const auto found = resolved.expr_types.find(sf.default_value.index);
-                            found != resolved.expr_types.end() &&
-                            sf.type != kInvalidType && !res_.types.is_error(found->second) &&
-                            (value_compatible(sf.type, found->second, node.span) ||
-                             (res_.types.is_float(sf.type) && res_.types.is_int(found->second)))) {
-                            found->second = sf.type;
+                        if (!validate_field_default(sf.default_value, sf.type, node.span,
+                                                    &resolved.expr_types, st ? st->defining_pkg : "")) {
+                            continue;
                         }
                         res_.struct_literal_defaults[id.index].push_back(
                             std::move(resolved));
