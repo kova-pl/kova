@@ -864,9 +864,9 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
-            const bool hide_definition = shared_library_
+            const bool hide_definition = !internal && (shared_library_
                 ? !fn.is_extern
-                : shard_count_ > 1 && fn.export_symbol.empty() && (!fn.is_extern || fn.from_metadata);
+                : shard_count_ > 1 && fn.export_symbol.empty() && (!fn.is_extern || fn.from_metadata));
             if (hide_definition) {
                 // Shared libraries publish only their @export C wrappers.
                 // Keel-internal definitions also stay hidden between CGUs.

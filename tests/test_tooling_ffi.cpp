@@ -349,7 +349,7 @@ pub trait Contract { type Item }
             "libkeel_demo.so";
 #endif
         const auto shared_header = fixtures.path / "keel_demo.h";
-        check({"build", "--shared", shared_fixture.string(), "-o", library.string(),
+        check({"build", "--shared", "--verify-llvm", shared_fixture.string(), "-o", library.string(),
                "--emit-c-header=" + shared_header.string()});
         require(fs::is_regular_file(library) && fs::is_regular_file(shared_header),
                 "build --shared must emit both the native library and C header");
@@ -380,7 +380,7 @@ pub trait Contract { type Item }
             "libkeel_demo_stage0.so";
 #endif
         const auto stage0_header = fixtures.path / "keel_demo_stage0.h";
-        const auto stage0 = cli({"build", "--shared", shared_fixture.string(), "-o",
+        const auto stage0 = cli({"build", "--shared", "--verify-llvm", shared_fixture.string(), "-o",
                                  stage0_library.string(), "--emit-c-header", stage0_header.string()});
         require(stage0.status == 0 && fs::is_regular_file(stage0_library) &&
                     fs::is_regular_file(stage0_header),
