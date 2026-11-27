@@ -39,6 +39,7 @@ struct CompilerState {
     evacuated_from: StateCell,
     var_evacuation: i64,
     projection_place: StateCell,
+    projection_view: StateCell,
     receiver_loans: StateCell,
     tok_texts: i64,
     tok_files: i64,
@@ -456,6 +457,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         evacuated_from: new_state_cell(0),
         var_evacuation: ivec_new(),
         projection_place: new_state_cell(0),
+        projection_view: new_state_cell(HIR_REF_NONE),
         receiver_loans: new_state_cell(0),
         tok_texts: svec_new(),
         tok_files: svec_new(),
@@ -970,6 +972,7 @@ fn expect_kind(st: CompilerState, kind: i64, what: String) -> bool {
 fn set_last_ty(st: CompilerState, ty: i64) {
     if read_state_cell(st.evacuated_from) != 0 { write_state_cell(st.evacuated_from, 0) }
     if read_state_cell(st.projection_place) != 0 { write_state_cell(st.projection_place, 0) }
+    if read_state_cell(st.projection_view) != HIR_REF_NONE { write_state_cell(st.projection_view, HIR_REF_NONE) }
     write_state_cell(st.last_expr_ty, ty)
 }
 
@@ -1146,6 +1149,11 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
         report_error_at(st, pos, code, "cannot use " ++ type_name(st, actual) ++ " as " ++ type_name(st, expected) ++ " in " ++ site)
         return false
     }
+    let qualifier = modal_wrapper_mismatch(st, expected, actual)
+    if qualifier != HIR_REF_NONE {
+        report_error_at(st, pos, modal_view_error(qualifier), "cannot use a read-only payload in " ++ site)
+        return false
+    }
     if same_function_shape(st, expected, actual) {
         report_error_at(st, pos, "E0729", "function value in " ++ site ++ " lacks required effect guarantees")
         return false
@@ -1253,14 +1261,21 @@ fn active_mutable_frame(st: CompilerState) -> i64 {
     return 0
 }
 
+fn modal_binding_downgraded(st: CompilerState, binding: i64) -> bool {
+    let frame = active_mutable_frame(st)
+    let isolated = read_state_cell(st.isolate_base)
+    return (frame != 0 && binding < ivec_get(frame, 2)) || (isolated >= 0 && binding < isolated)
+}
+
 fn modal_var_type(st: CompilerState, pos: i64, binding: i64) -> i64 {
     let ty = var_type(st, binding)
     let kind = managed_ref_kind(st, ty)
-    if kind != HIR_REF_MUT && kind != HIR_REF_FROZEN { return ty }
-    let frame = active_mutable_frame(st)
-    if frame != 0 && (binding < ivec_get(frame, 2) ||
-        hir_isolate_downgrades(kind, binding, read_state_cell(st.isolate_base))) {
+    if !modal_binding_downgraded(st, binding) { return ty }
+    if kind == HIR_REF_MUT || (kind == HIR_REF_FROZEN && active_mutable_frame(st) != 0) {
         return managed_ref_type(st, pos, pointee_type(st, ty), HIR_REF_TEMP_RO)
+    }
+    if kind == HIR_REF_NONE && modal_contains_writable(st, ty) {
+        return adapt_modal_value(st, pos, ty, HIR_REF_TEMP_RO, continues_projection(st))
     }
     return ty
 }

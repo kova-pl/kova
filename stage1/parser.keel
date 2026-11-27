@@ -431,7 +431,7 @@ fn parse_primary(st: CompilerState) -> String {
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
-        set_last_ty(st, modal_var_type(st, pos, var_id))
+        set_modal_binding_type(st, pos, var_id)
         let evacuation = ivec_get(st.var_evacuation, var_id)
         if evacuation != 0 && !var_mutable(st, var_id) { write_state_cell(st.evacuated_from, evacuation) }
         if str_eq(name, "self") && var_mutable(st, var_id) && is_struct_type(st, get_last_ty(st)) {
@@ -859,7 +859,7 @@ fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, fiel
     record_closure_capture(st, id)
     flow_binding_event(st, id, 1, pos)
     record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
-    set_last_ty(st, var_type(st, id))
+    set_last_ty(st, modal_var_type(st, pos, id))
     return var_kir_value(st, id)
 }
 
@@ -1002,8 +1002,84 @@ fn tuple_index_segments(field: String) -> i64 {
     return segments
 }
 
+fn modal_view_error(view: i64) -> String {
+    return if view == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
+}
+
+fn modal_contains_writable(st: CompilerState, ty: i64) -> bool {
+    return ty >= first_aggregate_type() && (frontend_hir_type_facts(st, ty) & HIR_MODAL_WRITABLE) != 0
+}
+
+fn continues_projection(st: CompilerState) -> bool {
+    return (peek_kind(st) == TOK_DOT && peek_kind_at(st, 2) != TOK_LPAREN &&
+        peek_kind_at(st, 2) != TOK_LBRACKET) || peek_kind(st) == TOK_LBRACKET
+}
+
+fn modal_wrapper_mismatch(st: CompilerState, expected: i64, actual: i64) -> i64 {
+    let target = managed_ref_kind(st, expected)
+    let source = managed_ref_kind(st, actual)
+    if target == HIR_REF_MUT && source != HIR_REF_NONE && source != target &&
+        pointee_type(st, expected) == pointee_type(st, actual) { return source }
+    let kind = aggregate_kind(st, actual)
+    if kind != aggregate_kind(st, expected) { return HIR_REF_NONE }
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        let first = modal_wrapper_mismatch(st, type_component(st, expected, 0), type_component(st, actual, 0))
+        if first != HIR_REF_NONE || kind == AGG_OPTION { return first }
+        return modal_wrapper_mismatch(st, type_component(st, expected, 1), type_component(st, actual, 1))
+    }
+    return HIR_REF_NONE
+}
+
+fn adapt_modal_value(st: CompilerState, pos: i64, ty: i64, view: i64, projection: bool) -> i64 {
+    if view == HIR_REF_NONE || view == HIR_REF_MUT { return ty }
+    let qualifier = managed_ref_kind(st, ty)
+    if qualifier != HIR_REF_NONE {
+        let adapted = hir_adapt_ref(view, qualifier)
+        if adapted == qualifier { return ty }
+        return managed_ref_type(st, pos, pointee_type(st, ty), adapted)
+    }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION {
+        let payload = adapt_modal_value(st, pos, type_component(st, ty, 0), view, false)
+        return option_type(st, pos, payload)
+    }
+    if kind == AGG_RESULT {
+        let ok = adapt_modal_value(st, pos, type_component(st, ty, 0), view, false)
+        let err = adapt_modal_value(st, pos, type_component(st, ty, 1), view, false)
+        return result_type(st, pos, ok, err)
+    }
+    if !modal_contains_writable(st, ty) { return ty }
+    if projection && !declaration_in_package(st, ty, "std.mem", "UnsafeCell") { return ty }
+    report_error_at(st, pos, modal_view_error(view), "cannot extract a writable aggregate through a read-only view")
+    return -1
+}
+
+fn projection_capability(st: CompilerState, ty: i64) -> i64 {
+    let view = read_state_cell(st.projection_view)
+    return if view != HIR_REF_NONE { view } else { managed_ref_kind(st, ty) }
+}
+
+fn set_modal_projection(st: CompilerState, pos: i64, ty: i64, view: i64, continues: bool) {
+    let adapted = adapt_modal_value(st, pos, ty, view, continues)
+    set_last_ty(st, adapted)
+    if continues && adapted == ty && view != HIR_REF_NONE && view != HIR_REF_MUT &&
+        managed_ref_kind(st, ty) == HIR_REF_NONE && modal_contains_writable(st, ty) {
+        write_state_cell(st.projection_view, view)
+    }
+}
+
+fn set_modal_binding_type(st: CompilerState, pos: i64, binding: i64) {
+    let ty = modal_var_type(st, pos, binding)
+    set_last_ty(st, ty)
+    if managed_ref_kind(st, ty) == HIR_REF_NONE && modal_binding_downgraded(st, binding) &&
+        modal_contains_writable(st, ty) {
+        write_state_cell(st.projection_view, HIR_REF_TEMP_RO)
+    }
+}
+
 fn parse_field(st: CompilerState, base: String) -> String {
     let receiver = get_last_ty(st)
+    let view = projection_capability(st, receiver)
     let projection = read_state_cell(st.projection_place)
     let ty: i64 = pointee_type(st, receiver)
     let pos: i64 = cur_pos(st)
@@ -1052,7 +1128,7 @@ fn parse_field(st: CompilerState, base: String) -> String {
             cursor_ty = type_component(st, cursor_ty, index)
             i += 1
         }
-        set_last_ty(st, cursor_ty)
+        set_modal_projection(st, pos, cursor_ty, view, continues_projection(st))
         return cursor
     }
     if aggregate_kind(st, ty) == 20 && str_eq(field, "len") {
@@ -1083,12 +1159,7 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     let member = ivec_get(member_types(st, ty), index)
     let qualifier = managed_ref_kind(st, member)
-    let adapted = hir_adapt_ref(managed_ref_kind(st, receiver), qualifier)
-    if adapted == qualifier {
-        set_last_ty(st, member)
-    } else {
-        set_last_ty(st, managed_ref_type(st, pos, pointee_type(st, member), adapted))
-    }
+    set_modal_projection(st, pos, member, view, continues_projection(st))
     if projection != 0 && qualifier == HIR_REF_NONE {
         let _field = ivec_push(projection, pos)
         let _type = ivec_push(projection, member)
@@ -1186,20 +1257,29 @@ fn parse_open_slice_range(st: CompilerState, pos: i64, base_ty: i64, pair: i64, 
 fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     let pos: i64 = cur_pos(st)
     let base_ty: i64 = get_last_ty(st)
+    let view = projection_capability(st, base_ty)
     if is_struct_type(st, pointee_type(st, base_ty)) {
-        return parse_container_index(st, pos, base, base_ty)
+        let indexed = parse_container_index(st, pos, base, base_ty)
+        set_modal_projection(st, pos, get_last_ty(st), view, continues_projection(st))
+        return indexed
     }
     advance(st)
     let pair: i64 = operand_list()
     add_operand(pair, base, "", base_ty)
-    if peek_kind(st) == 20 { return parse_open_slice_range(st, pos, base_ty, pair, places) }
+    if peek_kind(st) == 20 {
+        let _adapted = adapt_modal_value(st, pos, base_ty, view, false)
+        return parse_open_slice_range(st, pos, base_ty, pair, places)
+    }
     parse_typed_operand(st, pair, 0)
-    if consume_kind(st, 20) { return parse_slice_range(st, pos, base_ty, pair, places) }
+    if consume_kind(st, 20) {
+        let _adapted = adapt_modal_value(st, pos, base_ty, view, false)
+        return parse_slice_range(st, pos, base_ty, pair, places)
+    }
     let _close: bool = expect_kind(st, 93, "`]` after slice index")
     let _index: bool = require_type(st, pos, 0, get_last_ty(st), "slice index")
     if aggregate_kind(st, base_ty) == 20 {
         let values: i64 = ivec_get(pair, 0)
-        set_last_ty(st, type_component(st, base_ty, 0))
+        set_modal_projection(st, pos, type_component(st, base_ty, 0), view, continues_projection(st))
         if places != 0 {
             emit_statements(st, svec_get(ivec_get(pair, 1), 1))
             return save_fixed_array_place(st, pos, places, base_ty, base, svec_get(values, 1))
@@ -1792,7 +1872,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
             report_error_at(st, pos, "E0911", "isolate cannot capture outer mutable binding `" ++
                 token_text(st, ivec_get(st.var_positions, binding)) ++ "`")
         }
-        if !spawning && !isolating && read_state_cell(st.island_frame) != 0 && managed_ref_kind(st, ty) != HIR_REF_NONE {
+        if !spawning && !isolating && read_state_cell(st.island_frame) != 0 &&
+            (frontend_hir_type_facts(st, ty) & (HIR_MODAL_RAW_REF | HIR_MODAL_WRITABLE)) != 0 {
             report_error_at(st, pos, "E0905", "closure cannot capture a reference from an activation")
         }
         let scope: i64 = ivec_get(st.var_managers, binding)
@@ -2682,7 +2763,11 @@ fn receiver_binding_name(value: String) -> String {
 fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String, receiver: i64) {
     let binding = operand_binding(st, value, true)
     let qualifier = managed_ref_kind(st, receiver)
-    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, modal_var_type(st, pos, binding)) }
+    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(st, binding)) }
+    if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(st, binding)) {
+        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded binding")
+        return
+    }
     if qualifier == HIR_REF_TEMP_RO || root == HIR_REF_TEMP_RO {
         report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded reference")
         return
@@ -3077,7 +3162,7 @@ fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) 
         }
         let raw = raw_pointer_type(st, pos, element, qualifier == HIR_REF_MUT)
         let place = stack_reinterpret(st, pos, "managed_deref", operand, ty_to_kir(st, raw))
-        set_last_ty(st, element)
+        set_modal_projection(st, pos, element, qualifier, continues_projection(st))
         return "(un * " ++ place ++ ")"
     }
     if aggregate_kind(st, pointer) != 21 || element == 3 {
@@ -4203,7 +4288,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
         report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
     } else {
         place = var_kir_value(st, id)
-        set_last_ty(st, modal_var_type(st, pos, id))
+        set_modal_binding_type(st, pos, id)
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
@@ -4212,8 +4297,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mut array_places: i64 = 0
     while true {
         let base_ty: i64 = get_last_ty(st)
+        let qualifier = projection_capability(st, base_ty)
         if consume_kind(st, 46) {
-            let qualifier = managed_ref_kind(st, base_ty)
             if qualifier != HIR_REF_NONE {
                 through_heap = true
                 if qualifier == HIR_REF_MUT && read_only_ref == HIR_REF_NONE { writable = true }
@@ -4227,6 +4312,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
                 return
             }
             indexed = true
+            if qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT { read_only_ref = qualifier }
             if aggregate_kind(st, base_ty) != 20 {
                 through_heap = false
                 writable = slice_is_mutable(st, base_ty)
@@ -5636,8 +5722,14 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
     let subject_pos: i64 = cur_pos(st)
-    let scrutinee: String = parse_expected(st, -1)
-    let ty: i64 = get_last_ty(st)
+    let mut scrutinee: String = parse_expected(st, -1)
+    let mut ty = get_last_ty(st)
+    let view = managed_ref_kind(st, ty)
+    if view != HIR_REF_NONE && aggregate_kind(st, pointee_type(st, ty)) == AGG_ENUM {
+        ty = pointee_type(st, ty)
+        let raw = raw_pointer_type(st, subject_pos, ty, false)
+        scrutinee = "(un * " ++ stack_reinterpret(st, subject_pos, "enum_snapshot", scrutinee, ty_to_kir(st, raw)) ++ ")"
+    }
     if !expect_kind(st, 123, "`{` before match arms") {
         set_last_ty(st, -1)
         return "(void)"
@@ -5668,6 +5760,13 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
 
         let guarded: bool = consume_kw(st, "if")
+        let mut binding_index = 0
+        while view != HIR_REF_NONE && view != HIR_REF_MUT && binding_index < ivec_len(group.bindings) {
+            let binding = ivec_get(group.bindings, binding_index)
+            let adapted = adapt_modal_value(st, ivec_get(binding, 0), ivec_get(binding, 1), view, false)
+            ivec_set(binding, 1, adapted)
+            binding_index += 1
+        }
         let commit_move: bool = register_pattern_bindings(st, group.bindings)
         let mut guard: String = ""
         if guarded {
