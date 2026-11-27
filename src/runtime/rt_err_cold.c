@@ -1,3 +1,6 @@
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#endif
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
@@ -193,6 +196,9 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const 
     }
     cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
     keel_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_cold_err_allocs_total, 1);
+#endif
     return (keel_cold_err_t)(uintptr_t)&packet->root;
 }
 

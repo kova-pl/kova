@@ -1,0 +1,71 @@
+#pragma once
+
+#if !defined(KEEL_WASM_MINIMAL)
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KEEL_PERF_EVENT_TOTALS(X) \
+    X(evacuate_calls) \
+    X(evacuate_bytes) \
+    X(chunk_acquires) \
+    X(chunk_slow_path_growth) \
+    X(chunk_slow_path_oversized) \
+    X(island_creates) \
+    X(island_freezes) \
+    X(island_adopts) \
+    X(local_gc_collections) \
+    X(local_gc_reclaimed_objects) \
+    X(cold_err_allocs_total) \
+    X(stackless_suspends) \
+    X(stackless_fallbacks)
+
+#define KEEL_PERF_PEAKS(X) X(stackless_frame_bytes_peak)
+#define KEEL_PERF_TOTALS(X) KEEL_PERF_EVENT_TOTALS(X) X(heap_alloc_total)
+#define KEEL_PERF_FINAL_VALUES(X) \
+    X(cold_err_live_final) \
+    X(heap_live_bytes_final) \
+    X(heap_live_handles_final)
+
+typedef struct {
+#define KEEL_PERF_FIELD(name) uint64_t name;
+    /* Since reset (or process startup with KEEL_BENCH_COUNTERS_OUT set). */
+    KEEL_PERF_TOTALS(KEEL_PERF_FIELD)
+    /* Maximum requested size of a successfully allocated async frame. */
+    KEEL_PERF_PEAKS(KEEL_PERF_FIELD)
+#undef KEEL_PERF_FIELD
+#define KEEL_PERF_FIELD(name) int64_t name;
+    /* Absolute live values at snapshot time. */
+    KEEL_PERF_FINAL_VALUES(KEEL_PERF_FIELD)
+#undef KEEL_PERF_FIELD
+} keel_perf_counters_t;
+
+/* Start a fresh collection window at a quiescent boundary. Take the final
+ * snapshot after all workers under measurement have finished. */
+void keel_perf_counters_reset(void);
+void keel_perf_counters_snapshot(keel_perf_counters_t* out);
+/* snprintf semantics: returns required length, excluding the terminator. */
+int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap);
+/* Write a snapshot if KEEL_BENCH_COUNTERS_OUT is set. Returns -1 on I/O error. */
+int keel_perf_counters_dump_env(void);
+
+/* Runtime instrumentation. */
+typedef enum {
+#define KEEL_PERF_EVENT(name) KEEL_PERF_##name,
+    KEEL_PERF_EVENT_TOTALS(KEEL_PERF_EVENT)
+#undef KEEL_PERF_EVENT
+    KEEL_PERF_EVENT_COUNT
+} keel_perf_event_t;
+
+void keel_perf_count(keel_perf_event_t event, uint64_t amount);
+void keel_perf_record_frame_size(size_t bytes);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

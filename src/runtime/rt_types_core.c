@@ -1,3 +1,6 @@
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#endif
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
@@ -114,10 +117,17 @@ KEEL_WASM_ABI keel_str_t keel_str_from_static(const char* lit, size_t len) {
 }
 
 KEEL_WASM_ABI keel_str_t keel_str_evacuate(keel_str_t s, keel_chunk_mgr_t* dst_island) {
+#if !defined(KEEL_WASM_MINIMAL)
+    /* German Bytes delegates here, so both ABI entry points count once. */
+    keel_perf_count(KEEL_PERF_evacuate_calls, 1);
+#endif
     if (!keel_str_is_island(s)) return s;
     bool ok;
     keel_str_t copy = copy_text(s.u.view.ptr, s.u.view.len, dst_island, &ok);
     if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string evacuation allocation failed"));
+#if !defined(KEEL_WASM_MINIMAL)
+    if (ok) keel_perf_count(KEEL_PERF_evacuate_bytes, s.u.view.len);
+#endif
     return copy;
 }
 

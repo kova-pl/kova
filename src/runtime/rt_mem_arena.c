@@ -1,4 +1,185 @@
+#if !defined(KEEL_WASM_MINIMAL) && defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "rt_mem_internal.h"
+
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_types.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+
+#if defined(__linux__)
+#include <errno.h>
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+static KEEL_RT_ATOMIC(bool) perf_enabled;
+static KEEL_RT_ATOMIC(uint64_t) perf_totals[KEEL_PERF_EVENT_COUNT];
+static KEEL_RT_ATOMIC(uint64_t) perf_frame_peak;
+static KEEL_RT_ATOMIC(uint64_t) perf_heap_alloc_start;
+
+void keel_perf_count(keel_perf_event_t event, uint64_t amount) {
+    if (keel_rt_atomic_load(&perf_enabled, memory_order_relaxed)) {
+        keel_rt_atomic_add(&perf_totals[event], amount, memory_order_relaxed);
+    }
+}
+
+void keel_perf_record_frame_size(size_t bytes) {
+    if (!keel_rt_atomic_load(&perf_enabled, memory_order_relaxed)) return;
+    uint64_t peak = keel_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
+    while (bytes > peak &&
+           !keel_rt_atomic_cas_weak(&perf_frame_peak, &peak, (uint64_t)bytes,
+                                    memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+void keel_perf_counters_reset(void) {
+    for (size_t i = 0; i < KEEL_PERF_EVENT_COUNT; ++i) {
+        keel_rt_atomic_store(&perf_totals[i], 0, memory_order_relaxed);
+    }
+    keel_rt_atomic_store(&perf_frame_peak, 0, memory_order_relaxed);
+    keel_rt_atomic_store(&perf_heap_alloc_start, (uint64_t)keel_rt_audit_alloc_total(), memory_order_relaxed);
+    keel_rt_atomic_store(&perf_enabled, true, memory_order_relaxed);
+}
+
+void keel_perf_counters_snapshot(keel_perf_counters_t* out) {
+#define KEEL_PERF_READ(name) out->name = keel_rt_atomic_load(&perf_totals[KEEL_PERF_##name], memory_order_relaxed);
+    KEEL_PERF_EVENT_TOTALS(KEEL_PERF_READ)
+#undef KEEL_PERF_READ
+    out->stackless_frame_bytes_peak = keel_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
+    out->heap_alloc_total = (uint64_t)keel_rt_audit_alloc_total() -
+        keel_rt_atomic_load(&perf_heap_alloc_start, memory_order_relaxed);
+    out->cold_err_live_final = keel_cold_err_live_count();
+    out->heap_live_bytes_final = keel_rt_audit_live_bytes();
+    out->heap_live_handles_final = keel_rt_audit_live_handles();
+}
+
+int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap) {
+#define KEEL_PERF_JSON_UNSIGNED(name) "\"" #name "\":%" PRIu64 ","
+#define KEEL_PERF_JSON_VALUE(name) snap->name,
+    return snprintf(out, cap, "{" KEEL_PERF_TOTALS(KEEL_PERF_JSON_UNSIGNED)
+                    KEEL_PERF_PEAKS(KEEL_PERF_JSON_UNSIGNED)
+                    "\"cold_err_live_final\":%" PRId64 ",\"heap_live_bytes_final\":%" PRId64
+                    ",\"heap_live_handles_final\":%" PRId64 "}",
+                    KEEL_PERF_TOTALS(KEEL_PERF_JSON_VALUE) KEEL_PERF_PEAKS(KEEL_PERF_JSON_VALUE)
+                    snap->cold_err_live_final, snap->heap_live_bytes_final, snap->heap_live_handles_final);
+#undef KEEL_PERF_JSON_VALUE
+#undef KEEL_PERF_JSON_UNSIGNED
+}
+
+#if !defined(__wasm__)
+static const char* perf_pmu_reason;
+#if defined(__linux__)
+static int perf_pmu_fd = -1;
+
+static void perf_pmu_start(void) {
+    struct perf_event_attr event = {
+        .type = PERF_TYPE_HARDWARE,
+        .size = sizeof(event),
+        .config = PERF_COUNT_HW_INSTRUCTIONS,
+        .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
+        .disabled = 1,
+        .exclude_kernel = 1,
+        .exclude_hv = 1,
+    };
+    perf_pmu_fd = (int)syscall(SYS_perf_event_open, &event, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+    if (perf_pmu_fd < 0) {
+        perf_pmu_reason = errno == EACCES || errno == EPERM
+            ? "perf_event_open permission denied" : "perf_event_open could not open instructions event";
+    } else if (ioctl(perf_pmu_fd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
+        close(perf_pmu_fd);
+        perf_pmu_fd = -1;
+        perf_pmu_reason = "could not enable instructions event";
+    }
+}
+
+static bool perf_pmu_stop(uint64_t* instructions) {
+    if (perf_pmu_fd < 0) return false;
+    struct { uint64_t count, enabled, running; } measurement;
+    const int stopped = ioctl(perf_pmu_fd, PERF_EVENT_IOC_DISABLE, 0);
+    const ssize_t size = read(perf_pmu_fd, &measurement, sizeof(measurement));
+    close(perf_pmu_fd);
+    perf_pmu_fd = -1;
+    if (stopped != 0 || size != sizeof(measurement)) {
+        perf_pmu_reason = "could not read instructions event";
+        return false;
+    }
+    if (!measurement.running || measurement.running != measurement.enabled) {
+        perf_pmu_reason = "instructions event did not run for the entire window";
+        return false;
+    }
+    *instructions = measurement.count;
+    perf_pmu_reason = "instructions event already read";
+    return true;
+}
+#endif
+#endif
+
+int keel_perf_counters_dump_env(void) {
+#if defined(__wasm__)
+    return 0;
+#else
+    const char* path = getenv("KEEL_BENCH_COUNTERS_OUT");
+    if (!path || !*path) return 0;
+
+    keel_perf_counters_t snap;
+    char json[1024];
+#if defined(__linux__)
+    uint64_t instructions;
+    const bool measured = perf_pmu_stop(&instructions);
+#endif
+    keel_perf_counters_snapshot(&snap);
+    const int length = keel_perf_counters_format_json(&snap, json, sizeof(json));
+    if (length < 0 || (size_t)length >= sizeof(json)) return -1;
+
+    FILE* output = fopen(path, "w");
+    if (!output) return -1;
+    bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
+#if defined(__linux__)
+    if (measured) {
+        ok &= fprintf(output, ",\"pmu\":{\"status\":\"ok\",\"instructions_retired\":%" PRIu64
+                      ",\"scope\":\"main_thread_user_space\"}", instructions) >= 0;
+    } else
+#endif
+    if (perf_pmu_reason) {
+        ok &= fprintf(output, ",\"pmu\":{\"status\":\"unavailable\",\"reason\":\"%s\"}", perf_pmu_reason) >= 0;
+    }
+    ok &= fputs("}\n", output) >= 0;
+    return fclose(output) == 0 && ok ? 0 : -1;
+#endif
+}
+
+#if !defined(__wasm__)
+static void perf_dump_at_exit(void) { (void)keel_perf_counters_dump_env(); }
+
+#if defined(_MSC_VER)
+static void __cdecl perf_init(void);
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) void (__cdecl *const keel_perf_init_entry)(void) = perf_init;
+static void __cdecl perf_init(void)
+#else
+__attribute__((constructor)) static void perf_init(void)
+#endif
+{
+    const char* path = getenv("KEEL_BENCH_COUNTERS_OUT");
+    if (!path || !*path || atexit(perf_dump_at_exit) != 0) return;
+    keel_perf_counters_reset();
+    const char* pmu = getenv("KEEL_BENCH_PMU");
+    if (pmu && strcmp(pmu, "1") == 0) {
+#if defined(__linux__)
+        perf_pmu_start();
+#else
+        perf_pmu_reason = "thread hardware counters require Linux perf_event_open";
+#endif
+    }
+}
+#endif
+#endif
 
 KEEL_WASM_ABI keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
     return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
@@ -472,6 +653,9 @@ static chunk_record_t* take_cached_chunk(arena_cache_t* cache) {
     keel_rt_atomic_store(&cache->chunk_count, count - 1, memory_order_relaxed);
     uint64_t reused = keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
     keel_rt_atomic_store(&cache->reused, reused + 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+#endif
     return cache->chunks[count - 1];
 }
 
@@ -506,6 +690,9 @@ chunk_record_t* keel_mem_acquire_chunk(keel_chunk_pool_t* pool) {
     entry->kind = CHUNK_RAW;
     entry->state = CHUNK_LEASED;
     ++pool->checked_out;
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+#endif
     return entry;
 }
 
@@ -585,7 +772,12 @@ static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
         entry = keel_mem_acquire_chunk(&keel_mem_global_chunks);
     } else {
         entry = allocate_chunk(&keel_mem_global_chunks, size);
-        if (entry) ++keel_mem_global_chunks.checked_out;
+        if (entry) {
+            ++keel_mem_global_chunks.checked_out;
+#if !defined(KEEL_WASM_MINIMAL)
+            keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+#endif
+        }
     }
     if (entry) entry->kind = kind;
     return entry;
@@ -790,6 +982,9 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
             entry = acquire_arena_chunk(oversized ? CHUNK_ARENA_LARGE : CHUNK_ARENA, block);
             if (!entry) return ref;
         }
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_perf_count(oversized ? KEEL_PERF_chunk_slow_path_oversized : KEEL_PERF_chunk_slow_path_growth, 1);
+#endif
         bind_arena_chunk(mgr, entry, shared);
         hdr = entry->base;
         start = ARENA_START;

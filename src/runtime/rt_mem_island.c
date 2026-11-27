@@ -1,3 +1,6 @@
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#endif
 #include "rt_mem_internal.h"
 
 KEEL_WASM_ABI keel_island_t* keel_island_create(int64_t budget_bytes) {
@@ -14,6 +17,9 @@ KEEL_WASM_ABI keel_island_t* keel_island_create(int64_t budget_bytes) {
     }
     island->mgr_id = island->chunk_mgr->mgr_id;
     keel_rt_atomic_init(&island->island_refs, 0);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_island_creates, 1);
+#endif
     return island;
 }
 
@@ -81,6 +87,9 @@ KEEL_WASM_ABI keel_island_t* keel_island_freeze(keel_island_t* island) {
     island->mode = KEEL_ISLAND_FROZEN_RO;
     keel_rt_atomic_store(&island->island_refs, 1, memory_order_relaxed);
     keel_mem_leave_arena(&mgr->lease, state);
+#endif
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_island_freezes, 1);
 #endif
     return island;
 }
@@ -207,6 +216,9 @@ KEEL_WASM_ABI void* keel_island_adopt(keel_island_t* parent, keel_island_t* chil
     void* root = child->root;
     free(child->imports);
     free(child);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_island_adopts, 1);
+#endif
     return root;
 }
 
