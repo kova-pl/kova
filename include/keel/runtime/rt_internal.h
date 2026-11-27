@@ -38,6 +38,23 @@ typedef pthread_t keel_os_thread_id_t;
 #define KEEL_THREAD_LOCAL _Thread_local
 #endif
 
+/* Copying a live stack slice is incompatible with fiber-backed coroutines and
+ * with sanitizer fiber bookkeeping. Both paths keep the feature compiled but
+ * permanently disabled, with zero added latency on the hot path. */
+#if defined(_WIN32)
+#define KEEL_CORO_FREEZE_SUPPORTED 0
+#elif defined(__SANITIZE_ADDRESS__)
+#define KEEL_CORO_FREEZE_SUPPORTED 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KEEL_CORO_FREEZE_SUPPORTED 0
+#else
+#define KEEL_CORO_FREEZE_SUPPORTED 1
+#endif
+#else
+#define KEEL_CORO_FREEZE_SUPPORTED 1
+#endif
+
 typedef void (*keel_os_thread_fn_t)(void* arg);
 bool keel_os_mutex_init(keel_os_mutex_t* mutex);
 void keel_os_mutex_destroy(keel_os_mutex_t* mutex);
@@ -186,12 +203,15 @@ typedef enum {
 
 #define KEEL_WAIT_NO_ARM SIZE_MAX
 
-typedef struct {
+typedef struct keel_wait_op {
     keel_os_mutex_t gate;
     keel_wait_outcome_t outcome;
     size_t winning_arm;
     uintptr_t result;
     keel_carrier_waker_t waker;
+    /* Engine-private back pointer for wait-op users (rt_sync stores its
+     * request there instead of relying on strict-aliasing tricks). */
+    void* user;
 } keel_wait_op_t;
 
 typedef struct keel_carrier_wait_queue keel_carrier_wait_queue_t;
@@ -201,6 +221,9 @@ typedef struct keel_carrier_wait_node {
     keel_carrier_wait_queue_t* queue;
     keel_wait_op_t* op;
     size_t arm_index;
+    /* Engine-private owner of the node. Queues only carry nodes, so this
+     * recovers the enclosing waiter from a foreign thread. */
+    void* owner_ctx;
 } keel_carrier_wait_node_t;
 
 struct keel_carrier_wait_queue {
@@ -252,7 +275,22 @@ void keel_stack_pool_destroy(keel_stack_pool_t* pool);
 keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool);
 keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool);
 void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack);
+/* Reclaim the physical pages of every cached stack. */
+size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool);
+/* Tier 2: evict physical pages strictly below the page containing SP. The
+ * active page and everything above it are never touched. */
+size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp);
+void* keel_stack_usable_top(const keel_stack_t* stack);
+void* keel_stack_usable_low(const keel_stack_t* stack);
+void* keel_stack_sp(const keel_machine_ctx_t* ctx);
+/* Remember the freeze/thaw telemetry in the owning pool. */
+void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes);
+void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes);
+void keel_stack_pool_note_pin_promotion(keel_stack_pool_t* pool);
+void keel_stack_pool_note_reclaim(keel_stack_pool_t* pool, size_t pages);
 void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx);
+/* Rebind a machine context to a stack without resetting its saved registers. */
+void keel_stack_attach(keel_stack_t* stack, keel_machine_ctx_t* ctx);
 bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted);
 void keel_stack_leave_thread(bool converted);
 void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting);
@@ -285,7 +323,33 @@ typedef struct {
 } keel_exec_scheduler_ops_t;
 
 keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
+/* Spawn path for freeze mode: no stack is acquired until the first dispatch. */
+keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
 void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);
+/* Tier 3 bindings. `home` is the owning worker or local scheduler; the flag
+ * distinguishes a worker home from the local scheduler home. */
+void keel_exec_bind_shared(keel_exec_rec_t* rec, keel_stack_t* stack, void* home, bool worker_home);
+bool keel_exec_is_frozen(const keel_exec_rec_t* rec);
+bool keel_exec_thaw(keel_exec_rec_t* rec, keel_stack_t* stack);
+void keel_exec_promote(keel_exec_rec_t* rec);
+bool keel_exec_on_shared_stack(const keel_exec_rec_t* rec);
+int32_t keel_exec_freeze_pin_depth(const keel_exec_rec_t* rec);
+void* keel_exec_home(const keel_exec_rec_t* rec);
+bool keel_exec_home_is_worker(const keel_exec_rec_t* rec);
+bool keel_exec_freezable(const keel_exec_rec_t* rec);
+keel_stack_t* keel_exec_stack(const keel_exec_rec_t* rec);
+/* Tier 3 pin hooks: keep a task on its fixed-VA stack while stack pointers
+ * may be observed by an external thread. */
+void keel_coro_pin_freeze(void);
+void keel_coro_unpin_freeze(void);
+/* Tier 4 helpers: engine-resident wait state for stackless interop. */
+keel_wait_op_t* keel_carrier_acquire_wait_op(bool* is_inline);
+void keel_carrier_release_wait_op(keel_wait_op_t* op, bool is_inline);
+keel_carrier_wait_node_t* keel_carrier_inline_wait_node(void);
+bool keel_carrier_is_coroutine(void);
+/* True only when the current task was spawned into freeze mode, so callers
+ * can keep the ordinary stack-resident wait path at zero extra allocation. */
+bool keel_carrier_may_freeze(void);
 keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
 /* Returns true when the task has terminated, granting permission to dispose.

@@ -1016,6 +1016,8 @@ typedef struct reactor_wait reactor_wait_t;
 
 struct reactor_wait {
     keel_carrier_waker_t waker;
+    keel_io_waker_cb_t async_cb;
+    void* async_ctx;
     reactor_shard_t* shard;
     reactor_watch_t* watch;
     reactor_wait_t* watch_next;
@@ -1104,11 +1106,20 @@ static bool reactor_valid_fd(intptr_t fd) {
 
 static void reactor_wake_waiters(reactor_wait_t* list) {
     while (list) {
-        keel_carrier_waker_t waker = list->waker;
+        reactor_wait_t* wait = list;
         list = list->wake_next;
-        keel_waker_retain(waker);
-        keel_waker_wake(waker);
-        keel_waker_release(waker);
+        if (wait->async_cb) {
+            keel_io_waker_cb_t cb = wait->async_cb;
+            void* ctx = wait->async_ctx;
+            keel_io_err_t result = wait->result;
+            free(wait);
+            cb(ctx, result);
+        } else {
+            keel_carrier_waker_t waker = wait->waker;
+            keel_waker_retain(waker);
+            keel_waker_wake(waker);
+            keel_waker_release(waker);
+        }
     }
 }
 
@@ -1699,59 +1710,77 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
         deadline = (uint64_t)cancel->deadline_ns;
         timer_result = KEEL_IO_WOULD_BLOCK;
     }
-    reactor_wait_t wait = {
+    /* A waiting coroutine may freeze its stack. The shard's timer and watch
+     * lists are reachable from the driver thread, so a coroutine's wait state
+     * lives on the heap instead of inside the freezable slice. */
+    bool may_freeze = keel_carrier_may_freeze();
+    /* A cancellation token can live on the coroutine stack, so a freezable
+     * caller keeps its fixed-VA stack instead of copying it away. */
+    bool pin = may_freeze && cancel;
+    bool heap = may_freeze && !pin;
+    reactor_wait_t local;
+    reactor_wait_t* wait = heap ? calloc(1, sizeof(*wait)) : &local;
+    if (!wait) return KEEL_IO_OTHER;
+    *wait = (reactor_wait_t){
         .shard = shard, .deadline = deadline, .events = events, .timer_result = timer_result
     };
-    wait.waker = keel_coro_arm_waker();
-    if (!wait.waker.target) return KEEL_IO_OTHER;
+    if (pin) keel_coro_pin_freeze();
+    wait->waker = keel_coro_arm_waker();
+    if (!wait->waker.target) {
+        if (pin) keel_coro_unpin_freeze();
+        if (heap) free(wait);
+        return KEEL_IO_OTHER;
+    }
 
     reactor_wait_t* wakes = NULL;
     keel_os_mutex_lock(&shard->gate);
     if (shard->stopping) {
         keel_os_mutex_unlock(&shard->gate);
-        keel_coro_disarm_waker(wait.waker);
-        keel_waker_release(wait.waker);
+        keel_coro_disarm_waker(wait->waker);
+        keel_waker_release(wait->waker);
+        if (pin) keel_coro_unpin_freeze();
+        if (heap) free(wait);
         return KEEL_IO_CLOSED;
     }
     ++shard->users;
     /* Publish the wait before releasing the gate. A close cannot retire
      * this descriptor and replace its generation halfway through admission. */
     if (cancel && keel_cancel_is_canceled(cancel)) {
-        reactor_complete(&wait, KEEL_IO_CANCELED, &wakes);
+        reactor_complete(wait, KEEL_IO_CANCELED, &wakes);
     } else if (deadline && deadline <= keel_monotonic_now_ns()) {
-        reactor_complete(&wait, timer_result, &wakes);
+        reactor_complete(wait, timer_result, &wakes);
 #if defined(_WIN32)
     } else if (events && reactor_fd_closing(shard, fd)) {
-        reactor_complete(&wait, KEEL_IO_CLOSED, &wakes);
+        reactor_complete(wait, KEEL_IO_CLOSED, &wakes);
 #endif
     } else if (events) {
         reactor_watch_t* watch = reactor_find_fd(shard, fd);
         if (!watch) watch = reactor_add_watch(shard, fd);
         if (watch) {
-            wait.watch = watch;
-            wait.watch_next = watch->waiters;
-            watch->waiters = &wait;
+            wait->watch = watch;
+            wait->watch_next = watch->waiters;
+            watch->waiters = wait;
             if (watch->ready_events & events) {
                 watch->ready_events &= ~events;
-                reactor_complete(&wait, KEEL_IO_OK, &wakes);
+                reactor_complete(wait, KEEL_IO_OK, &wakes);
             } else {
-                if (deadline) reactor_add_timer(shard, &wait);
+                if (deadline) reactor_add_timer(shard, wait);
                 reactor_refresh_watch(shard, watch, &wakes);
             }
         } else {
-            reactor_complete(&wait, KEEL_IO_OTHER, &wakes);
+            reactor_complete(wait, KEEL_IO_OTHER, &wakes);
         }
     } else {
-        reactor_add_timer(shard, &wait);
+        reactor_add_timer(shard, wait);
     }
-    bool pending = wait.watch || wait.timer_link;
+    bool pending = wait->watch || wait->timer_link;
 #if defined(_WIN32)
     /* A WSAPoll snapshot must be rebuilt for new interest. */
     if (pending) reactor_signal(shard);
 #else
     /* epoll and kqueue observe interest changes directly. Only an earlier
      * timer needs to interrupt their current kernel wait. */
-    if (wait.timer_link == &shard->timers) reactor_signal(shard);
+    if (wait->timer_link == &shard->timers) reactor_signal(shard);
 #endif
     keel_os_mutex_unlock(&shard->gate);
     reactor_wake_waiters(wakes);
@@ -1759,15 +1788,18 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
     /* Subscribe observes cancellation that raced with publishing the wait.
      * A concurrent readiness or close may already own the outcome. */
     keel_cancel_subscription_t* subscription = pending && cancel
-        ? keel_cancel_subscribe(cancel, reactor_cancel_wait, &wait) : NULL;
-    keel_coro_park_with_waker(wait.waker, 0);
-    keel_coro_disarm_waker(wait.waker);
-    keel_waker_release(wait.waker);
+        ? keel_cancel_subscribe(cancel, reactor_cancel_wait, wait) : NULL;
+    keel_coro_park_with_waker(wait->waker, 0);
+    keel_coro_disarm_waker(wait->waker);
+    keel_waker_release(wait->waker);
     keel_cancel_unsubscribe(subscription);
     keel_os_mutex_lock(&shard->gate);
     if (--shard->users == 0) keel_waker_wake(shard->drain_waker);
     keel_os_mutex_unlock(&shard->gate);
-    return wait.result;
+    keel_io_err_t result = wait->result;
+    if (heap) free(wait);
+    if (pin) keel_coro_unpin_freeze();
+    return result;
 }
 
 keel_io_err_t keel_reactor_wait_fd(keel_reactor_t* reactor, intptr_t fd, unsigned events,
@@ -1783,6 +1815,57 @@ keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
     uint64_t now = keel_monotonic_now_ns();
     uint64_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     return reactor_wait(&reactor->shards[0], -1, 0, cancel, deadline ? deadline : 1);
+}
+
+keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, unsigned events,
+                                         uint64_t deadline_ns, keel_io_waker_cb_t cb, void* ctx) {
+    if (!reactor || !cb || !events || events & ~(KEEL_REACTOR_READ | KEEL_REACTOR_WRITE) ||
+        !reactor_valid_fd(fd)) {
+        return KEEL_IO_OTHER;
+    }
+    reactor_shard_t* shard = reactor_shard_for(reactor, fd);
+    reactor_wait_t* wait = calloc(1, sizeof(*wait));
+    if (!wait) return KEEL_IO_OTHER;
+    *wait = (reactor_wait_t){
+        .async_cb = cb, .async_ctx = ctx, .shard = shard,
+        .deadline = deadline_ns, .events = events, .timer_result = KEEL_IO_WOULD_BLOCK,
+    };
+    reactor_wait_t* wakes = NULL;
+    keel_os_mutex_lock(&shard->gate);
+    if (shard->stopping) {
+        reactor_complete(wait, KEEL_IO_CLOSED, &wakes);
+#if defined(_WIN32)
+    } else if (reactor_fd_closing(shard, fd)) {
+        reactor_complete(wait, KEEL_IO_CLOSED, &wakes);
+#endif
+    } else if (deadline_ns && deadline_ns <= keel_monotonic_now_ns()) {
+        reactor_complete(wait, KEEL_IO_WOULD_BLOCK, &wakes);
+    } else {
+        reactor_watch_t* watch = reactor_find_fd(shard, fd);
+        if (!watch) watch = reactor_add_watch(shard, fd);
+        if (!watch) {
+            reactor_complete(wait, KEEL_IO_OTHER, &wakes);
+        } else {
+            wait->watch = watch;
+            wait->watch_next = watch->waiters;
+            watch->waiters = wait;
+            if (deadline_ns) reactor_add_timer(shard, wait);
+            if (watch->ready_events & events) {
+                watch->ready_events &= ~events;
+                reactor_complete(wait, KEEL_IO_OK, &wakes);
+            } else {
+                reactor_refresh_watch(shard, watch, &wakes);
+            }
+        }
+#if defined(_WIN32)
+        if (wait->watch) reactor_signal(shard);
+#else
+        if (wait->timer_link == &shard->timers) reactor_signal(shard);
+#endif
+    }
+    keel_os_mutex_unlock(&shard->gate);
+    reactor_wake_waiters(wakes);
+    return KEEL_IO_OK;
 }
 
 keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {

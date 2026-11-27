@@ -11,6 +11,7 @@
 #include <functional>
 #include <semaphore>
 #include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <csignal>
@@ -23,6 +24,18 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr uint64_t second_ns = 1'000'000'000;
+
+#if defined(_WIN32) || defined(__SANITIZE_ADDRESS__)
+#define TEST_ASAN_FIBERS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_ASAN_FIBERS 1
+#endif
+#endif
+#if !defined(TEST_ASAN_FIBERS)
+#define TEST_ASAN_FIBERS 0
+#endif
+constexpr bool freeze_supported = TEST_ASAN_FIBERS == 0;
 
 void require(bool check, const char* message) {
     if (check) return;
@@ -74,8 +87,8 @@ void test_wait_arbitration() {
     require(keel_wait_op_init(&op), "wait operation failed to arm");
     keel_carrier_wait_queue_t queue;
     keel_carrier_wait_queue_init(&queue);
-    keel_carrier_wait_node_t first{nullptr, nullptr, nullptr, &op, 0};
-    keel_carrier_wait_node_t second{nullptr, nullptr, nullptr, &op, 1};
+    keel_carrier_wait_node_t first{nullptr, nullptr, nullptr, &op, 0, nullptr};
+    keel_carrier_wait_node_t second{nullptr, nullptr, nullptr, &op, 1, nullptr};
     keel_carrier_wait_queue_push(&queue, &first);
     keel_carrier_wait_queue_push(&queue, &second);
     require(queue.head == &first && queue.tail == &second && queue.count == 2,
@@ -669,6 +682,240 @@ void test_worker_idle_sleep() {
     keel_ws_sched_destroy(defaults);
 }
 
+#if !defined(_WIN32)
+struct ReclaimProbe {
+    uint64_t magic = UINT64_C(0x9e3779b97f4a7c15);
+    size_t reclaimed = 0;
+};
+
+void deep_touch(unsigned depth, volatile char* sink) {
+    volatile char block[2048];
+    block[0] = static_cast<char>(depth);
+    block[sizeof(block) - 1] = static_cast<char>(depth >> 1);
+    if (depth) deep_touch(depth - 1, sink);
+    *sink = static_cast<char>(*sink ^ block[0]);
+}
+
+void reclaim_probe_task(void* arg) {
+    auto& probe = *static_cast<ReclaimProbe*>(arg);
+    volatile char sink = 0;
+    deep_touch(96, &sink);
+    uint64_t live = probe.magic;
+    uint64_t* live_ptr = &live;
+    auto* rec = keel_current_carrier().carrier;
+    probe.reclaimed = keel_stack_reclaim_below_sp(keel_exec_stack(rec), &live);
+    require(*live_ptr == probe.magic, "live local above SP did not survive page reclaim");
+    *live_ptr ^= 1;
+    require(*live_ptr == (probe.magic ^ 1), "reclaimed page clobbered a live local");
+}
+
+void test_below_sp_reclaim() {
+    auto* ws = keel_ws_sched_create(1, 0);
+    ReclaimProbe probe;
+    require(ws && keel_ws_sched_spawn(ws, reclaim_probe_task, &probe) == KEEL_SPAWN_OK,
+            "could not spawn reclaim probe");
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 5 * second_ns),
+            "reclaim probe did not drain");
+    if (freeze_supported) {
+        require(probe.reclaimed > 0, "deep-then-shallow stack reported no reclaimable pages");
+    }
+    check_drained(keel_ws_sched_stats(ws), 1);
+    keel_ws_sched_destroy(ws);
+}
+#endif
+
+struct FreezeTask {
+    keel_completion_t* gate;
+    uint64_t index;
+    std::atomic<unsigned>* resumed;
+};
+
+constexpr unsigned freeze_tasks = 5000;
+
+void freeze_task(void* arg) {
+    auto& task = *static_cast<FreezeTask*>(arg);
+    volatile uint64_t local = UINT64_C(0x5a5a000000000000) ^ task.index;
+    volatile uint64_t* local_ptr = &local;
+    require(keel_completion_wait(task.gate, nullptr, 0) == KEEL_WAIT_OK,
+            "frozen task did not observe completion");
+    require(*local_ptr == (UINT64_C(0x5a5a000000000000) ^ task.index),
+            "frozen stack local was corrupted across thaw");
+    *local_ptr ^= task.index;
+    require(local == (UINT64_C(0x5a5a000000000000) ^ task.index ^ task.index),
+            "thawed local address no longer aliases its slot");
+    task.resumed->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_ws_freeze_scale() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    require(ws != nullptr, "could not create freeze scheduler");
+    keel_ws_sched_set_freeze(ws, true);
+    keel_completion_t gate;
+    keel_completion_init(&gate);
+    std::vector<FreezeTask> tasks(freeze_tasks);
+    std::atomic<unsigned> resumed{0};
+    for (unsigned i = 0; i < freeze_tasks; ++i) {
+        tasks[i] = FreezeTask{&gate, i, &resumed};
+        require(keel_ws_sched_spawn(ws, freeze_task, &tasks[i]) == KEEL_SPAWN_OK,
+                "could not spawn freeze task");
+    }
+    auto limit = std::chrono::steady_clock::now() + 30s;
+    while (keel_ws_sched_stack_stats(ws).freeze_count < freeze_tasks) {
+        require(std::chrono::steady_clock::now() < limit, "tasks did not freeze on park");
+        std::this_thread::yield();
+    }
+    auto frozen = keel_ws_sched_stack_stats(ws);
+    require(frozen.frozen_live == freeze_tasks, "frozen live count did not match the parked set");
+    require(frozen.live_stacks <= 4, "freeze mode allocated a stack per task");
+    require(frozen.frozen_bytes_peak / freeze_tasks < 4096,
+            "frozen live slice exceeded the 4 KiB per-task budget");
+    keel_completion_signal(&gate);
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 30 * second_ns),
+            "frozen tasks did not thaw and drain");
+    auto drained = keel_ws_sched_stack_stats(ws);
+    require(drained.thaw_count == freeze_tasks && drained.frozen_live == 0 &&
+                resumed.load(std::memory_order_relaxed) == freeze_tasks,
+            "thaw accounting or task resumption was incomplete");
+    check_drained(keel_ws_sched_stats(ws), freeze_tasks);
+    keel_ws_sched_destroy(ws);
+}
+
+struct PromotionTask {
+    keel_completion_t never;
+    volatile int local = 7;
+    bool resumed = false;
+};
+
+void promotion_task(void* arg) {
+    auto& task = *static_cast<PromotionTask*>(arg);
+    volatile int* local_ptr = &task.local;
+    keel_select_arm_t arms[2]{};
+    arms[0].kind = KEEL_SELECT_COMPLETION;
+    arms[0].as.completion = &task.never;
+    arms[1].kind = KEEL_SELECT_DEADLINE;
+    arms[1].as.deadline_ns =
+        static_cast<int64_t>(keel_monotonic_now_ns() + 50'000'000);
+    size_t winner = KEEL_SELECT_NO_ARM;
+    require(keel_select_wait(arms, 2, nullptr, 0, &winner) == KEEL_SYNC_WAIT_TIMED_OUT,
+            "select deadline did not fire");
+    require(winner == 1 && *local_ptr == 7, "promoted task lost its stack local");
+    task.resumed = true;
+}
+
+void test_pin_freeze_promotion() {
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws != nullptr, "could not create promotion scheduler");
+    keel_ws_sched_set_freeze(ws, true);
+    PromotionTask task;
+    keel_completion_init(&task.never);
+    require(keel_ws_sched_spawn(ws, promotion_task, &task) == KEEL_SPAWN_OK,
+            "could not spawn promotion task");
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns) && task.resumed,
+            "promotion task did not complete");
+    auto stats = keel_ws_sched_stack_stats(ws);
+    require(stats.pin_promotions >= 1, "pinned mid-flight task was not promoted");
+    check_drained(keel_ws_sched_stats(ws), 1);
+    keel_ws_sched_destroy(ws);
+}
+
+constexpr unsigned local_freeze_tasks = 1000;
+
+void local_freeze_task(void* arg) {
+    auto& task = *static_cast<FreezeTask*>(arg);
+    volatile uint64_t local = UINT64_C(0x1234000000000000) ^ task.index;
+    volatile uint64_t* local_ptr = &local;
+    require(keel_completion_wait(task.gate, nullptr, 0) == KEEL_WAIT_OK,
+            "local frozen task did not observe completion");
+    require(*local_ptr == (UINT64_C(0x1234000000000000) ^ task.index),
+            "local frozen stack local was corrupted");
+    task.resumed->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_local_freeze_scale() {
+    auto* local = keel_local_sched_create(0);
+    require(local != nullptr, "could not create local freeze scheduler");
+    keel_local_sched_set_freeze(local, true);
+    keel_completion_t gate;
+    keel_completion_init(&gate);
+    std::vector<FreezeTask> tasks(local_freeze_tasks);
+    std::atomic<unsigned> resumed{0};
+    for (unsigned i = 0; i < local_freeze_tasks; ++i) {
+        tasks[i] = FreezeTask{&gate, i, &resumed};
+        require(keel_local_sched_spawn(local, local_freeze_task, &tasks[i]) == KEEL_SPAWN_OK,
+                "could not spawn local freeze task");
+    }
+    auto limit = std::chrono::steady_clock::now() + 20s;
+    while (keel_local_sched_stack_stats(local).freeze_count < local_freeze_tasks) {
+        require(std::chrono::steady_clock::now() < limit, "local tasks did not freeze on park");
+        (void)keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10'000'000);
+    }
+    auto frozen = keel_local_sched_stack_stats(local);
+    require(frozen.freeze_count == local_freeze_tasks && frozen.frozen_live == local_freeze_tasks,
+            "local tasks did not freeze on the shared home stack");
+    require(frozen.live_stacks == 1, "local freeze mode did not share a single execution stack");
+    keel_completion_signal(&gate);
+    require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 20 * second_ns) &&
+                resumed.load(std::memory_order_relaxed) == local_freeze_tasks,
+            "local frozen tasks did not thaw and drain");
+    auto drained = keel_local_sched_stack_stats(local);
+    require(drained.thaw_count == local_freeze_tasks && drained.frozen_live == 0,
+            "local thaw accounting was incomplete");
+    check_drained(keel_local_sched_stats(local), local_freeze_tasks);
+    keel_local_sched_destroy(local);
+}
+
+constexpr unsigned channel_freeze_tasks = 500;
+
+struct ChannelFreezeTask {
+    keel_mpmc_chan_t* channel;
+    uint64_t index;
+    std::atomic<unsigned>* resumed;
+};
+
+void channel_freeze_task(void* arg) {
+    auto& task = *static_cast<ChannelFreezeTask*>(arg);
+    volatile uint64_t local = UINT64_C(0x0f0f000000000000) ^ task.index;
+    volatile uint64_t* local_ptr = &local;
+    int64_t received = -1;
+    require(keel_mpmc_chan_recv_wait(task.channel, &received, nullptr, 0) == KEEL_WAIT_OK,
+            "channel frozen task did not receive");
+    require(received >= 1 && received <= static_cast<int64_t>(channel_freeze_tasks),
+            "channel frozen task received an out-of-range value");
+    require(*local_ptr == (UINT64_C(0x0f0f000000000000) ^ task.index),
+            "channel frozen task lost its stack local across thaw");
+    task.resumed->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_channel_freeze() {
+    keel_mpmc_chan_t* channel = keel_mpmc_chan_create(channel_freeze_tasks);
+    require(channel != nullptr, "could not create frozen channel");
+    auto* ws = keel_ws_sched_create(4, 0);
+    require(ws != nullptr, "could not create channel freeze scheduler");
+    keel_ws_sched_set_freeze(ws, true);
+    std::vector<ChannelFreezeTask> tasks(channel_freeze_tasks);
+    std::atomic<unsigned> resumed{0};
+    for (unsigned i = 0; i < channel_freeze_tasks; ++i) {
+        tasks[i] = ChannelFreezeTask{channel, i, &resumed};
+        require(keel_ws_sched_spawn(ws, channel_freeze_task, &tasks[i]) == KEEL_SPAWN_OK,
+                "could not spawn channel freeze task");
+    }
+    auto limit = std::chrono::steady_clock::now() + 30s;
+    while (keel_ws_sched_stack_stats(ws).freeze_count < channel_freeze_tasks) {
+        require(std::chrono::steady_clock::now() < limit, "channel tasks did not freeze on park");
+        std::this_thread::yield();
+    }
+    for (unsigned i = 0; i < channel_freeze_tasks; ++i) {
+        require(keel_mpmc_chan_try_send(channel, static_cast<int64_t>(i + 1)),
+                "frozen channel rejected a buffered send");
+    }
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 30 * second_ns) &&
+                resumed.load(std::memory_order_relaxed) == channel_freeze_tasks,
+            "channel frozen tasks did not thaw and drain");
+    check_drained(keel_ws_sched_stats(ws), channel_freeze_tasks);
+    keel_ws_sched_destroy(ws);
+    keel_mpmc_chan_destroy(channel);
+}
+
 } // namespace
 
 int main() {
@@ -683,4 +930,13 @@ int main() {
     test_local_affinity();
     test_os_manager();
     test_worker_idle_sleep();
+#if !defined(_WIN32)
+    test_below_sp_reclaim();
+#endif
+    if (freeze_supported) {
+        test_ws_freeze_scale();
+        test_channel_freeze();
+        test_pin_freeze_promotion();
+        test_local_freeze_scale();
+    }
 }

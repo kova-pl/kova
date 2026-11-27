@@ -3,6 +3,7 @@
 
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -41,6 +42,10 @@ typedef struct {
     size_t index;
     keel_os_thread_t thread;
     ready_queue_t deque;
+    /* Tier 3: tasks bound to this worker thaw here, never on a thief. */
+    ready_queue_t frozen_ready;
+    /* Lazily acquired fixed-VA execution stack for freeze mode. */
+    keel_stack_t* shared_stack;
     keel_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
     uint32_t pops;
@@ -57,13 +62,16 @@ struct ready_sched {
     atomic_int sleeping_workers;
     atomic_size_t deadline_count;
     ready_queue_t injection;
+    ready_queue_t local_frozen;
     keel_deadline_queue_t deadlines;
     keel_stack_pool_t stacks;
+    keel_stack_t* local_shared_stack;
     ws_worker_t* workers;
     size_t num_workers;
     size_t started;
     bool startup_failed;
     bool stopped;
+    bool freeze_enabled;
 };
 
 struct keel_ws_sched { ready_sched_t ready; };
@@ -176,13 +184,27 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!admission_init(&sched->admission, max_tasks)) return false;
     if (!keel_os_cond_init(&sched->work_changed)) goto fail_admission;
     if (!keel_os_mutex_init(&sched->injection.gate)) goto fail_work;
+    if (!keel_os_mutex_init(&sched->local_frozen.gate)) goto fail_injection;
     atomic_init(&sched->work_epoch, 0);
     atomic_init(&sched->sleeping_workers, 0);
     atomic_init(&sched->deadline_count, 0);
-    if (!keel_stack_pool_init(&sched->stacks, 64, 8)) goto fail_queue;
+    size_t watermark = 8;
+    const char* env_watermark = getenv("KEEL_STACK_RECLAIM_WATERMARK");
+    if (env_watermark && *env_watermark) {
+        char* end = NULL;
+        unsigned long parsed = strtoul(env_watermark, &end, 10);
+        if (end && end != env_watermark) watermark = (size_t)parsed;
+    }
+    if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_frozen;
+#if KEEL_CORO_FREEZE_SUPPORTED
+    const char* env_freeze = getenv("KEEL_CORO_FREEZE");
+    sched->freeze_enabled = env_freeze && *env_freeze && strcmp(env_freeze, "0") != 0;
+#endif
     return true;
 
-fail_queue:
+fail_frozen:
+    keel_os_mutex_destroy(&sched->local_frozen.gate);
+fail_injection:
     keel_os_mutex_destroy(&sched->injection.gate);
 fail_work:
     keel_os_cond_destroy(&sched->work_changed);
@@ -192,7 +214,12 @@ fail_admission:
 }
 
 static void ready_sched_destroy(ready_sched_t* sched) {
+    if (sched->local_shared_stack) {
+        keel_stack_release(&sched->stacks, sched->local_shared_stack);
+        sched->local_shared_stack = NULL;
+    }
     keel_stack_pool_destroy(&sched->stacks);
+    keel_os_mutex_destroy(&sched->local_frozen.gate);
     keel_os_mutex_destroy(&sched->injection.gate);
     keel_os_cond_destroy(&sched->work_changed);
     admission_destroy(&sched->admission);
@@ -227,12 +254,20 @@ static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool r
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     ready_task_t* task = owner;
     ready_sched_t* sched = task->sched;
-    (void)rec;
     /* Destruction closes admission and waits for active tasks under this
      * gate. Keep the whole publication visible to that check so a worker
      * cannot finish the task and let the scheduler be freed mid-wake. */
     keel_os_mutex_lock(&sched->admission.gate);
-    publish_task_locked(sched, task, true);
+    void* home = keel_exec_home(rec);
+    if (home) {
+        /* A frozen or promoted task is bound to its home fixed-VA stack, so
+         * only that worker (or the local owner) may dispatch it. */
+        if (keel_exec_home_is_worker(rec)) ready_push(&((ws_worker_t*)home)->frozen_ready, task, true);
+        else ready_push(&sched->local_frozen, task, true);
+        publish_work_locked(sched);
+    } else {
+        publish_task_locked(sched, task, true);
+    }
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
@@ -271,7 +306,11 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
     keel_spawn_err_t status = admission_status(admission);
     if (status == KEEL_SPAWN_OK) {
         ready_task_t* task = calloc(1, sizeof(*task));
-        if (task) task->rec = keel_exec_create(fn, arg, &sched->stacks);
+        if (task) {
+            task->rec = sched->freeze_enabled
+                ? keel_exec_create_deferred(fn, arg, &sched->stacks)
+                : keel_exec_create(fn, arg, &sched->stacks);
+        }
         if (task && task->rec) {
             task->sched = sched;
             keel_exec_attach(task->rec, task, &ready_ops);
@@ -286,19 +325,59 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
     return status;
 }
 
-static void dispatch_task(ready_sched_t* sched, ready_task_t* task, keel_machine_ctx_t* machine) {
+static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_t* task,
+                          keel_machine_ctx_t* machine) {
     keel_exec_rec_t* rec = task->rec;
+    keel_stack_t** shared = worker ? &worker->shared_stack : &sched->local_shared_stack;
+    /* Eligibility is captured at spawn. Toggling the scheduler flag only
+     * changes future spawns, so an in-flight deferred task never reaches the
+     * dispatcher without a stack. */
+    if (keel_exec_freezable(rec)) {
+        if (!keel_exec_home(rec)) {
+            if (!*shared) *shared = keel_stack_acquire(&sched->stacks);
+            if (!*shared) {
+                ready_queue_t* queue = worker ? &worker->frozen_ready : &sched->local_frozen;
+                ready_push(queue, task, true);
+                return;
+            }
+            keel_exec_bind_shared(rec, *shared, worker ? (void*)worker : (void*)sched,
+                                  worker != NULL);
+        } else if (keel_exec_is_frozen(rec)) {
+            if (!*shared) *shared = keel_stack_acquire(&sched->stacks);
+            if (!*shared || !keel_exec_thaw(rec, *shared)) {
+                /* The home stack is still leased to a promoted task. Keep the
+                 * frozen slice intact and retry on a later turn. */
+                ready_queue_t* queue = worker ? &worker->frozen_ready : &sched->local_frozen;
+                ready_push(queue, task, true);
+                return;
+            }
+        }
+    }
     if (keel_exec_dispatch(rec, machine)) {
         keel_exec_dispose(rec);
         free(task);
         admission_complete(&sched->admission);
+        return;
+    }
+    if (keel_exec_freezable(rec) && keel_exec_on_shared_stack(rec) &&
+        keel_exec_freeze_pin_depth(rec) > 0) {
+        /* Pinned mid-flight: the task keeps its fixed-VA stack and the worker
+         * acquires a fresh one for subsequent tasks. Zero copies, zero VA
+         * shift, so live frame pointers remain valid. */
+        if (*shared) {
+            keel_exec_promote(rec);
+            *shared = keel_stack_acquire(&sched->stacks);
+            keel_stack_pool_note_pin_promotion(&sched->stacks);
+        }
     }
 }
 
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ready_sched_t* sched = worker->sched;
-    ready_task_t* task = NULL;
-    if ((worker->pops++ & 31) == 0) task = ready_pop(&sched->injection, true);
+    /* Thawing own frozen tasks first keeps every home stack hot and avoids a
+     * task being stranded behind stealable work. */
+    ready_task_t* task = ready_pop(&worker->frozen_ready, true);
+    if (!task && (worker->pops++ & 31) == 0) task = ready_pop(&sched->injection, true);
     if (!task) task = ready_pop(&worker->deque, false);
     if (!task) task = ready_pop(&sched->injection, true);
     if (task) return task;
@@ -388,7 +467,7 @@ static void worker_main(void* arg) {
         ready_task_t* task = worker_wait_for_work(worker, &expired);
         if (!task && !expired) break;
         if (expired) keel_deadline_deliver(expired);
-        if (task) dispatch_task(sched, task, &machine);
+        if (task) dispatch_task(sched, worker, task, &machine);
     }
     current_worker = NULL;
     keel_stack_leave_thread(converted);
@@ -432,6 +511,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         worker->sched = sched;
         worker->index = initialized;
         if (!keel_os_mutex_init(&worker->deque.gate)) goto fail;
+        if (!keel_os_mutex_init(&worker->frozen_ready.gate)) goto fail;
     }
     for (; started < sched->num_workers; ++started) {
         ws_worker_t* worker = &sched->workers[started];
@@ -447,7 +527,10 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
 
 fail:
     if (started) workers_stop(sched, started);
-    for (size_t i = 0; i < initialized; ++i) keel_os_mutex_destroy(&sched->workers[i].deque.gate);
+    for (size_t i = 0; i < initialized; ++i) {
+        keel_os_mutex_destroy(&sched->workers[i].deque.gate);
+        keel_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
+    }
     free(sched->workers);
     ready_sched_destroy(sched);
     free(manager);
@@ -469,7 +552,12 @@ void keel_ws_sched_destroy(keel_ws_sched_t* sched) {
     if (!keel_ws_sched_wait_idle(sched, 0)) abort();
     workers_stop(&sched->ready, sched->ready.num_workers);
     for (size_t i = 0; i < sched->ready.num_workers; ++i) {
+        if (sched->ready.workers[i].shared_stack) {
+            keel_stack_release(&sched->ready.stacks, sched->ready.workers[i].shared_stack);
+            sched->ready.workers[i].shared_stack = NULL;
+        }
         keel_os_mutex_destroy(&sched->ready.workers[i].deque.gate);
+        keel_os_mutex_destroy(&sched->ready.workers[i].frozen_ready.gate);
     }
     free(sched->ready.workers);
     ready_sched_destroy(&sched->ready);
@@ -486,6 +574,20 @@ keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched) {
 
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
     return sched ? sched->ready.num_workers : 0;
+}
+
+void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled) {
+    if (!sched) return;
+#if KEEL_CORO_FREEZE_SUPPORTED
+    sched->ready.freeze_enabled = enabled;
+#else
+    (void)enabled;
+    sched->ready.freeze_enabled = false;
+#endif
+}
+
+size_t keel_ws_sched_reclaim_idle_stacks(keel_ws_sched_t* sched) {
+    return sched ? keel_stack_pool_reclaim_all(&sched->ready.stacks) : 0;
 }
 
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out) {
@@ -531,10 +633,11 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             keel_os_mutex_lock(&sched->admission.gate);
             continue;
         }
-        ready_task_t* task = ready_pop(&sched->injection, true);
+        ready_task_t* task = ready_pop(&sched->local_frozen, true);
+        if (!task) task = ready_pop(&sched->injection, true);
         if (task) {
             keel_os_mutex_unlock(&sched->admission.gate);
-            dispatch_task(sched, task, &machine);
+            dispatch_task(sched, NULL, task, &machine);
             keel_os_mutex_lock(&sched->admission.gate);
         } else {
             uint64_t next = keel_deadline_next(&sched->deadlines);
@@ -542,11 +645,12 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
             /* A publisher may have observed zero sleepers and skipped the
              * gate, so recheck after announcing this sleeper. */
-            task = ready_pop(&sched->injection, true);
+            task = ready_pop(&sched->local_frozen, true);
+            if (!task) task = ready_pop(&sched->injection, true);
             if (task) {
                 atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
                 keel_os_mutex_unlock(&sched->admission.gate);
-                dispatch_task(sched, task, &machine);
+                dispatch_task(sched, NULL, task, &machine);
                 keel_os_mutex_lock(&sched->admission.gate);
                 continue;
             }
@@ -575,6 +679,16 @@ keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched) {
 
 keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched) {
     return sched ? keel_stack_pool_stats(&sched->ready.stacks) : (keel_stack_stats_t){0};
+}
+
+void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled) {
+    if (!sched) return;
+#if KEEL_CORO_FREEZE_SUPPORTED
+    sched->ready.freeze_enabled = enabled;
+#else
+    (void)enabled;
+    sched->ready.freeze_enabled = false;
+#endif
 }
 
 typedef struct {

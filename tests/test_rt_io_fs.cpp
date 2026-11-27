@@ -745,6 +745,68 @@ void test_reactor_watch_rehash_stress() {
     keel_reactor_destroy(reactor);
 }
 
+struct AsyncWatch {
+    std::atomic<int> calls{0};
+    keel_io_err_t result = KEEL_IO_OTHER;
+    std::binary_semaphore done{0};
+};
+
+void async_watch_cb(void* ctx, keel_io_err_t status) {
+    auto* watch = static_cast<AsyncWatch*>(ctx);
+    watch->result = status;
+    watch->calls.fetch_add(1, std::memory_order_relaxed);
+    watch->done.release();
+}
+
+void test_reactor_async_watch() {
+    auto* reactor = keel_reactor_create();
+    require(reactor, "create async watch reactor");
+    auto pair = make_io_pair();
+
+    AsyncWatch readable;
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &readable) == KEEL_IO_OK,
+            "async watch registration failed");
+    write_payload(pair.writer, reactor_payload);
+    require(readable.done.try_acquire_for(2s) && readable.result == KEEL_IO_OK &&
+                readable.calls.load() == 1,
+            "async watch did not report readiness exactly once");
+    read_payload(pair.reader);
+
+    AsyncWatch timeout;
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ,
+                                       keel_monotonic_now_ns() + 20'000'000,
+                                       async_watch_cb, &timeout) == KEEL_IO_OK,
+            "async deadline watch registration failed");
+    require(!timeout.done.try_acquire_for(5ms), "async watch fired before its deadline");
+    require(timeout.done.try_acquire_for(2s) && timeout.result == KEEL_IO_WOULD_BLOCK &&
+                timeout.calls.load() == 1,
+            "async watch deadline did not report a single timeout");
+
+    AsyncWatch closed;
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &closed) == KEEL_IO_OK,
+            "async close watch registration failed");
+    require(keel_reactor_close_fd(reactor, pair.reader) == KEEL_IO_OK,
+            "async close watch could not retire its descriptor");
+    require(closed.done.try_acquire_for(2s) && closed.result == KEEL_IO_CLOSED &&
+                closed.calls.load() == 1,
+            "async watch did not observe descriptor closure");
+    require(keel_reactor_close_fd(reactor, pair.writer) == KEEL_IO_OK,
+            "async watch writer close failed");
+
+    auto drained_pair = make_io_pair();
+    AsyncWatch drained;
+    require(keel_reactor_watch_fd_async(reactor, drained_pair.reader, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &drained) == KEEL_IO_OK,
+            "async drain watch registration failed");
+    require(keel_reactor_close_fd(reactor, drained_pair.writer) == KEEL_IO_OK,
+            "async drain writer close failed");
+    keel_reactor_destroy(reactor);
+    require(drained.calls.load() == 1 && drained.result == KEEL_IO_CLOSED,
+            "reactor destroy leaked an async watch callback");
+}
+
 #if defined(_WIN32)
 void test_reactor_socket_close_during_poll(keel_reactor_t* reactor) {
     require(reactor, "create Windows socket reactor");
@@ -1447,6 +1509,7 @@ int main() {
     test_sharded_http_keep_alive();
     test_reactor_deadlines_and_cancel();
     test_reactor_watch_rehash_stress();
+    test_reactor_async_watch();
     auto* standalone = keel_reactor_create();
     for (auto* reactor : {standalone, keel_default_reactor()}) {
 #if defined(_WIN32)

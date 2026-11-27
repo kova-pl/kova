@@ -1713,6 +1713,73 @@ static void test_supervisor_drain() {
     }
 }
 
+static void test_mpmc_wait_op_arm() {
+    auto* buffered = keel_mpmc_chan_create(1);
+    check(buffered != nullptr, "create buffered arm channel");
+    check(keel_mpmc_chan_try_send(buffered, 11), "seed buffered arm channel");
+    keel_wait_op_t op;
+    check(keel_wait_op_init(&op), "arm wait op");
+    keel_carrier_wait_node_t node{};
+    int64_t value = -1;
+    keel_wait_status_t status = KEEL_SYNC_WAIT_CLOSED;
+    check(keel_mpmc_chan_wait_op_arm_recv(buffered, &op, &node, &value, &status) &&
+              status == KEEL_WAIT_OK && value == 11,
+          "buffered arm recv did not complete immediately");
+    check(keel_mpmc_chan_wait_op_arm_send(buffered, 12, &op, &node, &status) &&
+              status == KEEL_WAIT_OK,
+          "buffered arm send did not complete immediately");
+    check(keel_mpmc_chan_try_recv(buffered, &value) && value == 12,
+          "buffered arm send published the wrong value");
+    keel_wait_op_destroy(&op);
+    keel_mpmc_chan_destroy(buffered);
+
+    auto* channel = keel_mpmc_chan_create(0);
+    check(channel != nullptr, "create unbuffered arm channel");
+    check(keel_wait_op_init(&op), "arm wait op for rendezvous");
+    keel_carrier_wait_node_t rendezvous{};
+    value = 0;
+    check(!keel_mpmc_chan_wait_op_arm_recv(channel, &op, &rendezvous, &value, &status) &&
+              status == KEEL_WAIT_PENDING,
+          "unbuffered arm recv did not park on the waiter queue");
+    std::thread sender([&] {
+        check(keel_mpmc_chan_send_wait(channel, 42, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+              "rendezvous send failed");
+    });
+    check(keel_wait_op_park(&op, static_cast<uint64_t>(after(5 * second))) == KEEL_WAIT_COMPLETED &&
+              value == 42,
+          "armed recv did not receive the rendezvous value");
+    keel_mpmc_chan_wait_op_cancel_recv(channel, &op, &rendezvous);
+    sender.join();
+    keel_wait_op_destroy(&op);
+
+    check(keel_wait_op_init(&op), "arm wait op for cancel");
+    keel_carrier_wait_node_t cancelled{};
+    value = 0;
+    check(!keel_mpmc_chan_wait_op_arm_recv(channel, &op, &cancelled, &value, &status),
+          "cancel arm unexpectedly completed");
+    keel_mpmc_chan_wait_op_cancel_recv(channel, &op, &cancelled);
+    check(keel_wait_op_park(&op, static_cast<uint64_t>(after(second))) == KEEL_WAIT_CANCELED,
+          "cancel arm did not retire the wait operation");
+    keel_wait_op_destroy(&op);
+
+    check(keel_wait_op_init(&op), "arm wait op for send rendezvous");
+    keel_carrier_wait_node_t send_node{};
+    check(!keel_mpmc_chan_wait_op_arm_send(channel, 77, &op, &send_node, &status),
+          "send arm unexpectedly completed");
+    std::thread receiver([&] {
+        int64_t received = 0;
+        check(keel_mpmc_chan_recv_wait(channel, &received, nullptr, after(5 * second)) == KEEL_WAIT_OK &&
+                  received == 77,
+              "send arm rendezvous value was wrong");
+    });
+    check(keel_wait_op_park(&op, static_cast<uint64_t>(after(5 * second))) == KEEL_WAIT_COMPLETED,
+          "send arm did not complete");
+    keel_mpmc_chan_wait_op_cancel_send(channel, &op, &send_node);
+    receiver.join();
+    keel_wait_op_destroy(&op);
+    keel_mpmc_chan_destroy(channel);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -1747,5 +1814,6 @@ int main() {
     test_scope_deadlines();
     test_scope_exit_races();
     test_supervisor_drain();
+    test_mpmc_wait_op_arm();
     return 0;
 }

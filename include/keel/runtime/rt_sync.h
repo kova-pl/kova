@@ -11,6 +11,10 @@ extern "C" {
 // Carrier-agnostic 2-word Waker + stack-intrusive WaitNode
 typedef void (*keel_wake_fn_t)(void* carrier_ctx);
 
+/* Engine-private wait primitives, also available to stackless interop. */
+typedef struct keel_wait_op keel_wait_op_t;
+typedef struct keel_carrier_wait_node keel_carrier_wait_node_t;
+
 typedef struct {
     void* carrier_ctx;
     keel_wake_fn_t wake_fn;
@@ -63,6 +67,22 @@ keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,
                                           keel_cancel_state_t* cancel, int64_t deadline_ns);
 keel_wait_status_t keel_mpmc_chan_recv_wait(keel_mpmc_chan_t* ch, int64_t* out,
                                           keel_cancel_state_t* cancel, int64_t deadline_ns);
+
+/* Non-blocking waker hooks for stackless (Tier 4) consumers. Arm registers a
+ * waiter without parking the caller's OS stack. Both return true when the
+ * operation completed immediately and false when the caller must wait for the
+ * wait operation's carrier waker. Cancel unlinks and releases the arm; it is
+ * safe to call after completion. */
+bool keel_mpmc_chan_wait_op_arm_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
+                                    keel_carrier_wait_node_t* node, int64_t* out_val,
+                                    keel_wait_status_t* out_status);
+void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
+                                       keel_carrier_wait_node_t* node);
+bool keel_mpmc_chan_wait_op_arm_send(keel_mpmc_chan_t* ch, int64_t value, keel_wait_op_t* op,
+                                    keel_carrier_wait_node_t* node,
+                                    keel_wait_status_t* out_status);
+void keel_mpmc_chan_wait_op_cancel_send(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
+                                       keel_carrier_wait_node_t* node);
 
 // 1. oneshot.Channel[i64]
 typedef struct {

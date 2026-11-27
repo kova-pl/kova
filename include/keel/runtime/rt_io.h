@@ -68,6 +68,15 @@ keel_io_err_t keel_reactor_wait_fd(keel_reactor_t* reactor, intptr_t fd, unsigne
                                   keel_cancel_state_t* cancel, uint64_t deadline_ns);
 keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
                                    keel_cancel_state_t* cancel);
+/* Non-blocking watch for stackless (Tier 4) consumers. The callback runs
+ * exactly once after the registration is unlinked. Asynchronous results are
+ * delivered on the reactor driver thread; a result that is already final at
+ * registration time (closed shard, expired deadline, watch failure) is
+ * delivered on the calling thread. Closing the fd or destroying the reactor
+ * reports KEEL_IO_CLOSED; an expired deadline reports KEEL_IO_WOULD_BLOCK. */
+typedef void (*keel_io_waker_cb_t)(void* ctx, keel_io_err_t status);
+keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, unsigned events,
+                                         uint64_t deadline_ns, keel_io_waker_cb_t cb, void* ctx);
 /* Retire all watches before releasing the descriptor number to the OS. Use
  * this instead of a raw close on a watched fd, and serialize ownership of the
  * fd against new waits and replacement (including dup2). */

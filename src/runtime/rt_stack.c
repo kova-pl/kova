@@ -164,6 +164,103 @@ static void stack_reclaim(keel_stack_t* stack) {
 #endif
 }
 
+void* keel_stack_usable_low(const keel_stack_t* stack) {
+    return (char*)stack->base + stack->guard;
+}
+
+void* keel_stack_usable_top(const keel_stack_t* stack) {
+    return (char*)stack->base + stack->bytes;
+}
+
+void* keel_stack_sp(const keel_machine_ctx_t* ctx) {
+#if defined(_WIN32)
+    (void)ctx;
+    return NULL;
+#elif defined(__aarch64__) || defined(__arm64__)
+    return ctx->coro.ctx.sp;
+#else
+    return ctx->coro.ctx.rsp;
+#endif
+}
+
+size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
+#if KEEL_CORO_FREEZE_SUPPORTED == 0
+    (void)stack;
+    (void)current_sp;
+    return 0;
+#else
+    if (!stack || !current_sp || stack->guard < 4096) return 0;
+    uintptr_t low = (uintptr_t)keel_stack_usable_low(stack);
+    uintptr_t top = (uintptr_t)keel_stack_usable_top(stack);
+    uintptr_t sp = (uintptr_t)current_sp;
+    if (sp <= low) return 0;
+    if (sp > top) sp = top;
+    /* Floor to the OS page boundary. The page containing SP is always kept
+     * because it may hold live locals addressed below the saved frame. */
+    uintptr_t sp_page = sp & ~(uintptr_t)(stack->guard - 1);
+    if (sp_page <= low) return 0;
+    size_t bytes = (size_t)(sp_page - low);
+    size_t pages = bytes / stack->guard;
+    if (!pages) return 0;
+#ifdef MADV_FREE
+    if (madvise((void*)low, bytes, MADV_FREE) == 0) return pages;
+#endif
+    if (madvise((void*)low, bytes, MADV_DONTNEED) == 0) return pages;
+    return 0;
+#endif
+}
+
+size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
+    if (!pool) return 0;
+    keel_os_mutex_lock(&pool->gate);
+    size_t reclaimed = 0;
+    for (keel_stack_t* stack = pool->head; stack; stack = stack->next) {
+        stack_reclaim(stack);
+#if !defined(_WIN32)
+        if (stack->guard) pool->stats.reclaimed_pages += (stack->bytes - stack->guard) / stack->guard;
+#endif
+        ++reclaimed;
+    }
+    keel_os_mutex_unlock(&pool->gate);
+    return reclaimed;
+}
+
+void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
+    if (!pool) return;
+    keel_os_mutex_lock(&pool->gate);
+    ++pool->stats.freeze_count;
+    ++pool->stats.frozen_live;
+    pool->stats.frozen_bytes_live += bytes;
+    if (pool->stats.frozen_bytes_live > pool->stats.frozen_bytes_peak) {
+        pool->stats.frozen_bytes_peak = pool->stats.frozen_bytes_live;
+    }
+    keel_os_mutex_unlock(&pool->gate);
+}
+
+void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes) {
+    if (!pool) return;
+    keel_os_mutex_lock(&pool->gate);
+    ++pool->stats.thaw_count;
+    if (pool->stats.frozen_live) --pool->stats.frozen_live;
+    pool->stats.frozen_bytes_live =
+        pool->stats.frozen_bytes_live > bytes ? pool->stats.frozen_bytes_live - bytes : 0;
+    keel_os_mutex_unlock(&pool->gate);
+}
+
+void keel_stack_pool_note_pin_promotion(keel_stack_pool_t* pool) {
+    if (!pool) return;
+    keel_os_mutex_lock(&pool->gate);
+    ++pool->stats.pin_promotions;
+    keel_os_mutex_unlock(&pool->gate);
+}
+
+void keel_stack_pool_note_reclaim(keel_stack_pool_t* pool, size_t pages) {
+    if (!pool || !pages) return;
+    keel_os_mutex_lock(&pool->gate);
+    pool->stats.reclaimed_pages += pages;
+    keel_os_mutex_unlock(&pool->gate);
+}
+
 bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark) {
     memset(pool, 0, sizeof(*pool));
     pool->capacity = capacity;
@@ -293,6 +390,17 @@ void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
 #endif
 #endif
     save_fp_env(ctx);
+#endif
+}
+
+void keel_stack_attach(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
+    ctx->coro.stack_size = stack->bytes;
+#if defined(_WIN32)
+    ctx->coro.ctx.fiber = stack->base;
+#else
+    ctx->coro.stack_base = stack->base;
+    ctx->stack_bottom = (char*)stack->base + stack->guard;
+    ctx->stack_bytes = stack->bytes - stack->guard;
 #endif
 }
 

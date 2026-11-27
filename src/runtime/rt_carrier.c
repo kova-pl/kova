@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define NS_PER_SEC UINT64_C(1000000000)
@@ -207,6 +208,22 @@ struct keel_exec_rec {
     keel_scope_stacks_t scopes;
     keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
+    /* Tier 3 home-worker fixed-VA freeze state. */
+    bool freeze_eligible;
+    bool on_shared_stack;
+    bool frozen;
+    bool home_is_worker;
+    int32_t freeze_pin_depth;
+    void* home;
+    keel_stack_t* frozen_stack;
+    void* frozen_base;
+    void* frozen_buf;
+    size_t frozen_bytes;
+    /* Engine-resident wait state for coroutines. External wakers may hold
+     * these addresses while the coroutine's own stack is not mapped to it. */
+    keel_wait_op_t inline_wait_op;
+    keel_carrier_wait_node_t inline_wait_node;
+    bool inline_wait_op_used;
 };
 
 _Static_assert(sizeof(keel_carrier_waker_t) == 2 * sizeof(void*), "two-word waker");
@@ -528,6 +545,7 @@ bool keel_wait_op_init(keel_wait_op_t* op) {
     op->outcome = KEEL_WAIT_PENDING;
     op->winning_arm = KEEL_WAIT_NO_ARM;
     op->result = 0;
+    op->user = NULL;
     op->waker = keel_coro_arm_waker();
     if (op->waker.target) return true;
     keel_os_mutex_destroy(&op->gate);
@@ -635,6 +653,53 @@ keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_
     return rec;
 }
 
+keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool) {
+    keel_exec_rec_t* rec = exec_create(true, fn, arg);
+    if (!rec) return NULL;
+    rec->pool = pool;
+    rec->freeze_eligible = true;
+    rec->stack = NULL;
+    return rec;
+}
+
+void keel_exec_bind_shared(keel_exec_rec_t* rec, keel_stack_t* stack, void* home, bool worker_home) {
+    rec->home = home;
+    rec->home_is_worker = worker_home;
+    rec->stack = stack;
+    rec->on_shared_stack = true;
+    keel_stack_prepare(stack, &rec->machine);
+}
+
+bool keel_exec_is_frozen(const keel_exec_rec_t* rec) { return rec && rec->frozen; }
+bool keel_exec_on_shared_stack(const keel_exec_rec_t* rec) { return rec && rec->on_shared_stack; }
+int32_t keel_exec_freeze_pin_depth(const keel_exec_rec_t* rec) { return rec ? rec->freeze_pin_depth : 0; }
+void* keel_exec_home(const keel_exec_rec_t* rec) { return rec ? rec->home : NULL; }
+bool keel_exec_home_is_worker(const keel_exec_rec_t* rec) { return rec && rec->home_is_worker; }
+bool keel_exec_freezable(const keel_exec_rec_t* rec) { return rec && rec->freeze_eligible; }
+keel_stack_t* keel_exec_stack(const keel_exec_rec_t* rec) { return rec ? rec->stack : NULL; }
+
+void keel_exec_promote(keel_exec_rec_t* rec) {
+    if (!rec || !rec->on_shared_stack) return;
+    /* The running frames stay at the same virtual addresses; only ownership
+     * changes, so no copy or pointer fixup is needed. */
+    rec->on_shared_stack = false;
+}
+
+bool keel_exec_thaw(keel_exec_rec_t* rec, keel_stack_t* stack) {
+    if (!rec || !rec->frozen || !stack || rec->frozen_stack != stack) return false;
+    memcpy(rec->frozen_base, rec->frozen_buf, rec->frozen_bytes);
+    free(rec->frozen_buf);
+    size_t bytes = rec->frozen_bytes;
+    rec->frozen_buf = NULL;
+    rec->frozen_bytes = 0;
+    rec->frozen = false;
+    rec->stack = stack;
+    rec->on_shared_stack = true;
+    keel_stack_attach(stack, &rec->machine);
+    keel_stack_pool_note_thaw(rec->pool, bytes);
+    return true;
+}
+
 void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops) {
     rec->owner = owner;
     rec->scheduler_ops = ops;
@@ -656,7 +721,17 @@ void keel_exec_run_thread(keel_exec_rec_t* rec) {
 }
 
 void keel_exec_dispose(keel_exec_rec_t* rec) {
-    if (rec->coroutine) keel_stack_release(rec->pool, rec->stack);
+    if (rec->coroutine) {
+        if (rec->frozen_buf) {
+            free(rec->frozen_buf);
+            rec->frozen_buf = NULL;
+            rec->frozen = false;
+        }
+        /* A shared fixed-VA stack stays owned by its home worker until the
+         * scheduler is destroyed. */
+        if (!rec->on_shared_stack && rec->stack) keel_stack_release(rec->pool, rec->stack);
+        rec->stack = NULL;
+    }
     exec_release(rec);
 }
 
@@ -674,6 +749,57 @@ void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
         ctx->stack_bottom = bound_rec->machine.stack_bottom;
         ctx->stack_bytes = bound_rec->machine.stack_bytes;
     }
+}
+
+/* Copy the live slice of a parked fixed-VA execution stack into the heap. The
+ * caller holds the carrier gate, so no foreign waker can publish the task
+ * READY while the copy is in flight. */
+static bool freeze_record(keel_exec_rec_t* rec) {
+#if KEEL_CORO_FREEZE_SUPPORTED
+    if (!rec->stack) return false;
+    void* sp = keel_stack_sp(&rec->machine);
+    if (!sp) return false;
+    uintptr_t low = (uintptr_t)keel_stack_usable_low(rec->stack);
+    uintptr_t top = (uintptr_t)keel_stack_usable_top(rec->stack);
+    uintptr_t start = (uintptr_t)sp;
+#if defined(__x86_64__)
+    /* The SysV red zone may hold live locals below the saved stack pointer. */
+    const size_t redzone = 128;
+#else
+    const size_t redzone = 64;
+#endif
+    start = start > low + redzone ? start - redzone : low;
+    start &= ~(uintptr_t)15;
+    if (start > top) return false;
+    size_t used = (size_t)(top - start);
+    if (!used) return false;
+    void* copy = malloc(used);
+    if (!copy) return false;
+    memcpy(copy, (void*)start, used);
+    rec->frozen_stack = rec->stack;
+    rec->frozen_base = (void*)start;
+    rec->frozen_buf = copy;
+    rec->frozen_bytes = used;
+    rec->frozen = true;
+    rec->stack = NULL;
+    rec->on_shared_stack = false;
+    keel_stack_pool_note_freeze(rec->pool, used);
+    return true;
+#else
+    (void)rec;
+    return false;
+#endif
+}
+
+static bool reclaim_on_park_enabled(void) {
+    static _Atomic int cached = -1;
+    int value = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (value < 0) {
+        const char* env = getenv("KEEL_STACK_RECLAIM_WATERMARK");
+        value = env && *env ? 1 : 0;
+        atomic_store_explicit(&cached, value, memory_order_relaxed);
+    }
+    return value != 0;
 }
 
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
@@ -698,6 +824,14 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     bool ready = true;
     if (rec->phase == KEEL_CARRIER_PARKING && !rec->pending_wake) {
         if (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns) {
+            if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0 &&
+                !rec->isolation.isolation_top) {
+                (void)freeze_record(rec);
+            } else if (rec->stack && !rec->on_shared_stack && reclaim_on_park_enabled()) {
+                void* sp = keel_stack_sp(&rec->machine);
+                size_t pages = keel_stack_reclaim_below_sp(rec->stack, sp);
+                if (pages) keel_stack_pool_note_reclaim(rec->pool, pages);
+            }
             rec->phase = KEEL_CARRIER_PARKED;
             ready = false;
             if (rec->deadline_ns) {
@@ -727,6 +861,67 @@ void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg
     keel_exec_rec_t* rec = keel_current_carrier().carrier;
     rec->observer = observer;
     rec->observer_arg = arg;
+}
+
+bool keel_carrier_is_coroutine(void) {
+    keel_current_carrier_t current = keel_current_carrier();
+    return current.hooks->is_coro;
+}
+
+bool keel_carrier_may_freeze(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    return rec && rec->coroutine && rec->freeze_eligible;
+}
+
+void keel_coro_pin_freeze(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec || !rec->coroutine) return;
+    ++rec->freeze_pin_depth;
+}
+
+void keel_coro_unpin_freeze(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec || !rec->coroutine || rec->freeze_pin_depth <= 0) return;
+    --rec->freeze_pin_depth;
+}
+
+keel_wait_op_t* keel_carrier_acquire_wait_op(bool* is_inline) {
+    *is_inline = false;
+    keel_exec_rec_t* rec = bound_rec;
+    keel_wait_op_t* op;
+    if (rec && rec->coroutine && !rec->inline_wait_op_used) {
+        rec->inline_wait_op_used = true;
+        op = &rec->inline_wait_op;
+        *is_inline = true;
+    } else {
+        op = calloc(1, sizeof(*op));
+        if (!op) return NULL;
+    }
+    if (!keel_wait_op_init(op)) {
+        if (*is_inline) rec->inline_wait_op_used = false;
+        else free(op);
+        return NULL;
+    }
+    return op;
+}
+
+void keel_carrier_release_wait_op(keel_wait_op_t* op, bool is_inline) {
+    if (!op) return;
+    keel_wait_op_destroy(op);
+    if (is_inline) {
+        keel_exec_rec_t* rec = bound_rec;
+        if (rec && op == &rec->inline_wait_op) rec->inline_wait_op_used = false;
+    } else {
+        free(op);
+    }
+}
+
+keel_carrier_wait_node_t* keel_carrier_inline_wait_node(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec || !rec->coroutine) return NULL;
+    keel_carrier_wait_node_t* node = &rec->inline_wait_node;
+    *node = (keel_carrier_wait_node_t){0};
+    return node;
 }
 
 keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker) {

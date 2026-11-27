@@ -135,6 +135,15 @@ typedef struct {
     uint64_t pool_reused;
     size_t live_stacks;        /* Checked out by active tasks, including parked tasks. */
     size_t cached_stacks;
+    /* Tier 2 below-SP physical-page reclaim. */
+    uint64_t reclaimed_pages;
+    /* Tier 3 home-worker fixed-VA stack freeze/thaw. */
+    uint64_t freeze_count;
+    uint64_t thaw_count;
+    size_t frozen_live;
+    size_t frozen_bytes_live;
+    size_t frozen_bytes_peak;
+    uint64_t pin_promotions;
 } keel_stack_stats_t;
 
 typedef struct keel_ws_sched keel_ws_sched_t;
@@ -161,6 +170,14 @@ keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched);
 keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
+/* Tier 3 opt-in: a worker lazily reserves one fixed-VA execution stack and
+ * freezes parked tasks' live slices into heap buffers so the stack can serve
+ * the next task. The default is off, and the feature is disabled on fibers
+ * and sanitizer builds. */
+void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled);
+/* Drop cached stack mappings and their physical pages. Returns the number of
+ * cached stacks that were reclaimed. */
+size_t keel_ws_sched_reclaim_idle_stacks(keel_ws_sched_t* sched);
 
 /* Local tasks run only when the creating OS thread calls wait_idle or
  * destroy. Foreign threads may spawn and wake tasks. Only the owner can
@@ -171,6 +188,7 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* sched, uint64_t deadline_ns)
 void keel_local_sched_destroy(keel_local_sched_t* sched);
 keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched);
 keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched);
+void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled);
 
 keel_os_sched_t* keel_os_sched_create(size_t max_tasks);
 keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg);
