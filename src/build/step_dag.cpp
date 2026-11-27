@@ -1643,6 +1643,21 @@ fs::path early_index_path(const fs::path& global_root, std::string_view key) {
 
 }  // namespace
 
+std::string specialization_key(const SpecializationSpec& spec) {
+    std::string material = "keel.specialization.v1";
+    pack(material, spec.fn_id);
+    pack(material, std::to_string(spec.concrete_type_args.size()));
+    for (const auto& type : spec.concrete_type_args) pack(material, type);
+    pack(material, spec.target_abi_fingerprint);
+    pack(material, std::to_string(spec.spec_abi_rev));
+    pack(material, std::to_string(spec.bmeta_deps.size()));
+    for (const auto& [identity, digest] : spec.bmeta_deps) {
+        pack(material, identity);
+        pack(material, digest);
+    }
+    return blake3_hex(material);
+}
+
 std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec) {
     return action_key(step, spec, PathVirtualizer{});
 }
@@ -1728,9 +1743,49 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         return false;
     }
 
-    const GlobalCacheLayout layout(global_root_);
     const auto virtualizer = path_virtualizer();
-    const auto key = action_key(step, spec, virtualizer);
+    return run_keyed(step, spec, virtualizer, action_key(step, spec, virtualizer), execute, out, err);
+}
+
+bool ActionCache::run_specialization(const SpecializationSpec& spec,
+                                     const SpecializationCompiler& compile,
+                                     std::string& object_digest, std::string& err) {
+    object_digest.clear();
+    err.clear();
+    if (!valid_digest(spec.fn_id) || spec.target_abi_fingerprint.empty() || spec.spec_abi_rev == 0 ||
+        spec.concrete_type_args.empty() ||
+        !std::ranges::all_of(spec.concrete_type_args, [](const auto& type) { return !type.empty(); }) ||
+        !std::ranges::all_of(spec.bmeta_deps, [](const auto& dep) {
+            return !dep.first.empty() && valid_digest(dep.second);
+        })) {
+        err = "specialization requires a function content ID, concrete types, an ABI, and valid .bmeta digests";
+        return false;
+    }
+    BuildStep step;
+    step.name = "generic specialization";
+    step.kind = StepKind::CompileLib;
+    step.outputs = {"specialization.o"};
+    CachedActionResult result;
+    const auto execute = [&](ActionOutputs& outputs, std::string& error) {
+        std::string object;
+        if (!compile(object, error)) return false;
+        if (object.empty()) {
+            error = "specialization compiler returned an empty object";
+            return false;
+        }
+        outputs.artifacts.emplace(step.outputs.front(), std::move(object));
+        return true;
+    };
+    if (!run_keyed(step, {}, {}, specialization_key(spec), execute, result, err)) return false;
+    object_digest = result.artifacts.at(step.outputs.front());
+    return true;
+}
+
+bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
+                             const PathVirtualizer& virtualizer, const std::string& key,
+                             const Executor& execute, CachedActionResult& out, std::string& err) {
+    const bool cacheable = !step.side_effect && step.kind != StepKind::UpdateSourceFiles;
+    const GlobalCacheLayout layout(global_root_);
     const auto action = layout.action_path(key);
     std::unique_lock lock(mutex_);
     if (cacheable) {
@@ -1781,11 +1836,12 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         }
     }
 
-    const auto early = early_index_path(global_root_,
-        compose_action_key(step, spec, virtualizer, true));
+    const bool supports_cutoff = cacheable && !spec.upstreams.empty();
+    const auto early = supports_cutoff
+        ? early_index_path(global_root_, compose_action_key(step, spec, virtualizer, true))
+        : fs::path{};
     const auto publish = [&] {
-        if (cacheable && !spec.upstreams.empty() &&
-            try_early_cutoff(step, spec, action, early, out)) {
+        if (supports_cutoff && try_early_cutoff(step, spec, action, early, out)) {
             return true;
         }
         ActionOutputs outputs;

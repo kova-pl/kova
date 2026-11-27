@@ -1473,6 +1473,73 @@ void test_struct_layout_early_cutoff() {
           "the struct layout change is counted as an Early Cutoff invalidation");
 }
 
+void test_specialization_cache() {
+    TempDir root;
+    ActionCache consumer_a(root.path / "global", root.path / "worktree-a" / ".keel-cache");
+    ActionCache consumer_b(root.path / "global", root.path / "worktree-b" / ".keel-cache");
+    const SpecializationSpec original{
+        .fn_id = blake3_hex("collections.map:fn[T,U](Slice[T],fn(T)->U)->Vec[U]:body-v1"),
+        .concrete_type_args = {"i64", "String"},
+        .target_abi_fingerprint = "aarch64-darwin-v1",
+        .bmeta_deps = {{"collections", blake3_hex("collections contracts v1")}},
+    };
+    std::atomic<int> compilations{0};
+    const std::string artifact("object\0bytes", 12);
+    const auto compile = [&](std::string& out, std::string&) {
+        ++compilations;
+        out = artifact;
+        return true;
+    };
+    const auto request = [&](ActionCache& cache, const SpecializationSpec& spec) {
+        std::string digest, error;
+        check(cache.run_specialization(spec, compile, digest, error), error);
+        return digest;
+    };
+    auto first = std::async(std::launch::async, [&] { return request(consumer_a, original); });
+    auto second = std::async(std::launch::async, [&] { return request(consumer_b, original); });
+    const auto digest = first.get();
+    check(digest == second.get() && compilations == 1,
+          "worktrees sharing a specialization key execute one compile");
+    check(digest == request(consumer_b, original) && compilations == 1,
+          "a second package can load an existing specialization");
+    std::string bytes;
+    check(consumer_b.read_blob(digest, bytes) && bytes == artifact,
+          "the matching specialization restores the compiled bytes from the global CAS");
+
+    auto changed = original;
+    changed.fn_id = blake3_hex("collections.map:fn[T,U](Slice[T],fn(T)->U)->Option[Vec[U]]:body-v1");
+    check(specialization_key(changed) != specialization_key(original), "signature changes invalidate the key");
+    (void)request(consumer_b, changed);
+    changed = original;
+    changed.fn_id = blake3_hex("collections.map:fn[T,U](Slice[T],fn(T)->U)->Vec[U]:body-v2");
+    (void)request(consumer_b, changed);
+    changed = original;
+    changed.target_abi_fingerprint = "x86_64-linux-v1";
+    (void)request(consumer_b, changed);
+    changed = original;
+    ++changed.spec_abi_rev;
+    (void)request(consumer_b, changed);
+    changed = original;
+    changed.bmeta_deps["collections"] = blake3_hex("collections contracts v2");
+    (void)request(consumer_b, changed);
+    changed = original;
+    std::swap(changed.concrete_type_args[0], changed.concrete_type_args[1]);
+    (void)request(consumer_b, changed);
+    check(compilations == 7, "function implementation, ABI, headers and ordered types invalidate the artifact");
+
+    changed.concrete_type_args = {"i", "64String"};
+    const auto failed = [](std::string&, std::string& error) {
+        error = "compiler failed";
+        return false;
+    };
+    std::string unpublished, error;
+    check(!consumer_a.run_specialization(changed, failed, unpublished, error) &&
+              unpublished.empty() && error == "compiler failed",
+          "an unsuccessful compile publishes no specialization");
+    (void)request(consumer_a, changed);
+    check(compilations == 8, "a failed specialization can be retried from a new request");
+}
+
 void test_bmeta_binary_codec() {
     const auto meta = make_bmeta_fixture("obj-archive-v1");
     check(meta.semantic_fingerprint.size() == 64 && meta.link_fingerprint.size() == 64,
@@ -1778,6 +1845,7 @@ int main() {
         test_cache_cli();
         test_keelc_tidy();
         test_bmeta_binary_codec();
+        test_specialization_cache();
         test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
         std::cout << "Build system tests passed\n";

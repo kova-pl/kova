@@ -208,6 +208,12 @@ public:
                                                 const PathVirtualizer& virtualizer);
     [[nodiscard]] bool run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
                            CachedActionResult& out, std::string& err);
+    // Cache one independently linkable specialization object in the global CAS.
+    // The executor is invoked by the writer only, including across worktrees.
+    using SpecializationCompiler = std::function<bool(std::string&, std::string&)>;
+    [[nodiscard]] bool run_specialization(const SpecializationSpec& spec,
+                                          const SpecializationCompiler& compile,
+                                          std::string& object_digest, std::string& err);
     [[nodiscard]] bool read_blob(std::string_view digest, std::string& out) const;
     // Retain up to max_actions in descending key order and reclaim unreferenced blobs.
     [[nodiscard]] bool trim(size_t max_actions, std::string& err);
@@ -220,6 +226,9 @@ public:
     [[nodiscard]] const std::filesystem::path& local_root() const noexcept { return local_root_; }
 
 private:
+    [[nodiscard]] bool run_keyed(const BuildStep& step, const ActionSpec& spec,
+                                  const PathVirtualizer& virtualizer, const std::string& key,
+                                  const Executor& execute, CachedActionResult& out, std::string& err);
     [[nodiscard]] bool try_early_cutoff(const BuildStep& step, const ActionSpec& spec,
                                         const std::filesystem::path& action_path,
                                         const std::filesystem::path& early_path,

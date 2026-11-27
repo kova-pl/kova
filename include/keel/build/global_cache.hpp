@@ -13,6 +13,22 @@ namespace keel::build {
 
 struct CachedActionResult;
 
+inline constexpr uint32_t kSpecializationAbiRevision = 1;
+
+struct SpecializationSpec {
+    // Content identity of the defining function, including its signature and
+    // transitive implementation inputs used by the compiled specialization.
+    std::string fn_id;
+    // Canonical type spellings, in generic declaration order.
+    std::vector<std::string> concrete_type_args;
+    std::string target_abi_fingerprint;
+    // Logical package or symbol identity -> public contract digest.
+    std::map<std::string, std::string> bmeta_deps;
+    uint32_t spec_abi_rev = kSpecializationAbiRevision;
+};
+
+[[nodiscard]] std::string specialization_key(const SpecializationSpec& spec);
+
 // Canonical on-disk layout of the shared user cache:
 //   cas/<2>/<digest>          immutable content-addressed blobs
 //   ac/<2>/<key>              action cache records
