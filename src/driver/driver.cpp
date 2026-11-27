@@ -858,7 +858,132 @@ std::string read_wasm_input(const fs::path& path) {
     return std::move(bytes).str();
 }
 
-build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
+struct WasmProgramPlan {
+    build::WasmChunkPlan chunks;
+    std::map<std::string, build::WasmMonoHome> specializations;
+};
+
+void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& program,
+                            const sema::SemaResult& sema, const std::map<fs::path, std::string>& source_owners) {
+    auto& plan = program_plan.chunks;
+    const auto package_for = [&](std::string_view name) {
+        if (name.empty()) return plan.entry;
+        if (name == wasm_core_package) return std::string(build::WasmChunkPlan::std_core);
+        return std::string(name);
+    };
+    std::set<std::pair<std::string, std::string>> public_types;
+    for (const auto id : program.merged_file.decls) {
+        const auto& decl = program.ast.decls.get(id.index);
+        const auto owner = source_owners.find(decl.source_path);
+        if (owner == source_owners.end()) continue;
+        if (const auto* type = std::get_if<StructDecl>(&decl.kind); type && type->is_pub)
+            public_types.emplace(owner->second, type->name);
+        if (const auto* type = std::get_if<EnumDecl>(&decl.kind); type && type->is_pub)
+            public_types.emplace(owner->second, type->name);
+    }
+    std::map<std::string, std::set<std::string>> callers;
+    const auto record_callers = [&](const auto& calls) {
+        for (const auto& [id, name] : calls) {
+            const auto scope = program.ast.exprs.get(id).import_scope;
+            if (scope) {
+                const auto& path = program.ast.source_imports[scope - 1].source_path;
+                if (const auto found = source_owners.find(path); found != source_owners.end())
+                    callers[name].insert(found->second);
+            }
+        }
+    };
+    record_callers(sema.resolved_calls);
+    for (const auto& [_, calls] : sema.mono_resolved_calls) record_callers(calls);
+
+    std::map<std::string, std::map<std::string, std::string>> additions;
+    for (const auto& mono : sema.mono_fns) {
+        if (!mono.ast_fn || mono.ast_fn->is_extern || mono.ast_fn->from_metadata ||
+            std::ranges::none_of(mono.type_subst, [](const auto& item) { return item.first != "Self"; }))
+            continue;
+        const auto* symbol = sema.symbols.lookup_fn(mono.mangled_name);
+        const auto definition = package_for(symbol->defining_pkg);
+
+        std::vector<build::WasmTypeOwner> types;
+        std::unordered_set<sema::SemTypeId> visited;
+        const auto collect = [&](auto&& self, sema::SemTypeId id) -> void {
+            if (id >= sema.types.size() || !visited.insert(id).second) return;
+            std::visit([&](const auto& type) {
+                using T = std::decay_t<decltype(type)>;
+                if constexpr (std::is_same_v<T, sema::StructTypeSem> || std::is_same_v<T, sema::EnumTypeSem>) {
+                    const auto owner = package_for(type.defining_pkg);
+                    const auto& name = type.generic_name.empty() ? type.name : type.generic_name;
+                    if (plan.chunks.contains(owner)) {
+                        const auto visibility = owner == build::WasmChunkPlan::std_core || owner.starts_with("std.")
+                            ? build::WasmTypeVisibility::Standard
+                            : public_types.contains({owner, name}) ? build::WasmTypeVisibility::Public
+                                                                  : build::WasmTypeVisibility::Private;
+                        types.push_back({owner, visibility});
+                    }
+                    for (auto arg : type.type_arguments) self(self, arg);
+                } else if constexpr (std::is_same_v<T, sema::HeapRefSem> || std::is_same_v<T, sema::OptionTypeSem>) {
+                    self(self, type.inner);
+                } else if constexpr (std::is_same_v<T, sema::SliceTypeSem> || std::is_same_v<T, sema::FixedArraySem>) {
+                    self(self, type.element);
+                } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
+                    self(self, type.pointee);
+                } else if constexpr (std::is_same_v<T, sema::ResultTypeSem>) {
+                    self(self, type.ok);
+                    self(self, type.err);
+                } else if constexpr (std::is_same_v<T, sema::KeyTypeSem>) {
+                    self(self, type.payload);
+                } else if constexpr (std::is_same_v<T, sema::FnTypeSem>) {
+                    for (auto arg : type.params) self(self, arg);
+                    self(self, type.ret);
+                } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
+                    for (auto member : type.members) self(self, member);
+                } else if constexpr (std::is_same_v<T, sema::DynTraitSem>) {
+                    for (auto arg : type.arguments) self(self, arg);
+                    for (const auto& [_, member] : type.associated) self(self, member);
+                }
+            }, sema.types.get(id).kind);
+        };
+        for (const auto& [name, type] : mono.type_subst)
+            if (name != "Self") collect(collect, type);
+        std::ranges::sort(types, {}, &build::WasmTypeOwner::package);
+
+        auto callers_of_mono = callers.find(mono.mangled_name);
+        if (callers_of_mono == callers.end()) {
+            // Trait witnesses can instantiate a body without a direct call.
+            // Keep that case local to the chunk whose vtable references it.
+            program_plan.specializations.emplace(mono.mangled_name, build::WasmMonoHome{definition, true});
+            continue;
+        }
+        std::optional<build::WasmMonoHome> home;
+        for (const auto& caller : callers_of_mono->second) {
+            auto candidate = build::WasmChunkPlanner::assign_mono_home(plan, definition, types, caller);
+            if (!home || !candidate.internal) home = std::move(candidate);
+        }
+        program_plan.specializations.emplace(mono.mangled_name, *home);
+        if (home->internal) continue;
+
+        // The specialization's body travels with its home. Include its
+        // defining sources in the key without changing logical import IDs.
+        const auto& defining_chunk = plan.chunks.at(definition);
+        auto& keys = additions[home->package];
+        keys.emplace(mono.mangled_name, defining_chunk.key);
+        if (home->package == build::WasmChunkPlan::std_core && home->package != definition) {
+            for (const auto& [name, chunk] : plan.chunks) {
+                if (std::ranges::find(defining_chunk.preload, chunk.logical_id) != defining_chunk.preload.end())
+                    keys.emplace("source:" + name, chunk.key);
+            }
+        }
+    }
+    for (auto& [name, keys] : additions) {
+        auto& chunk = plan.chunks.at(name);
+        keys.emplace("base", chunk.key);
+        chunk.key = build::WasmChunkPlanner::chunk_key(plan.target_abi_fingerprint,
+            chunk.layer == build::WasmLayer::L0 ? 3 : plan.opt_level, keys, {});
+        const auto suffix = chunk.url.find('.');
+        chunk.url.replace(suffix + 1, 16, chunk.key.substr(0, 16));
+    }
+}
+
+WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
                                       std::string_view triple, int opt_level) {
     auto material = "keel-wasm-abi.v4\n" + std::string(triple);
     if (auto runtime = codegen::wasm_runtime_library(triple); !runtime.empty())
@@ -938,7 +1063,10 @@ build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::
     }
     if (!packages.contains(std::string(build::WasmChunkPlan::runtime)))
         inputs.push_back({std::string(build::WasmChunkPlan::runtime), abi, {{"abi", abi}}, {}, {}});
-    return build::WasmChunkPlanner::plan(owners.at(program.sources.front()->path()), abi, opt_level, std::move(inputs));
+    WasmProgramPlan result{build::WasmChunkPlanner::plan(
+        owners.at(program.sources.front()->path()), abi, opt_level, std::move(inputs)), {}};
+    assign_wasm_mono_homes(result, program, sema, owners);
+    return result;
 }
 
 void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destination,
@@ -967,8 +1095,9 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
         throw std::runtime_error("cannot write WASM importmap.json");
 }
 
-void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& program,
+void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& program,
                        const sema::SemaResult& sema, const fs::path& destination, const fs::path& root) {
+    const auto& plan = program_plan.chunks;
     const auto runtime = codegen::wasm_runtime_library(wasm32_target_triple);
     if (runtime.empty()) throw std::runtime_error("missing libkeel_rt_core_wasm32.a");
     const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
@@ -979,13 +1108,18 @@ void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& pro
             ? std::string(build::WasmChunkPlan::std_core) : fn.package_name;
         owners.emplace(fn.name, owner.empty() ? plan.entry : owner);
     }
-    for (const auto& mono : sema.mono_fns) {
-        if (std::ranges::none_of(mono.type_subst, [](const auto& item) { return item.first != "Self"; }))
-            continue;
-        // Generic bodies are available to each chunk. They have private
-        // linkage so the linker retains only the locally used instantiations.
-        owners.erase(mono.mangled_name);
-        owners.erase(mono.mangled_name + ".$place");
+    std::unordered_set<std::string> mono_exports;
+    for (const auto& [name, home] : program_plan.specializations) {
+        for (const auto& symbol : {name, name + ".$place"}) {
+            const auto owner = owners.find(symbol);
+            if (owner == owners.end()) continue;
+            if (home.internal) {
+                owners.erase(owner);
+            } else {
+                owner->second = home.package;
+                mono_exports.insert(symbol);
+            }
+        }
     }
     std::unordered_map<std::string, std::string> lazy_modules;
     std::unordered_set<std::string> routes;
@@ -1041,14 +1175,28 @@ void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& pro
             codegen::LlvmBackend backend;
             if (!backend.compile_object(core, object, error, options)) return false;
             objects.push_back(object);
+            linkage.exports.clear();
+            for (const auto& name : mono_exports)
+                if (owners.at(name) == chunk.package.name) linkage.exports.insert(name);
+            if (!linkage.exports.empty()) {
+                const auto specializations = (scratch.path / "specializations.o").string();
+                contracts.may_suspend = effects.may_suspend;
+                if (!backend.compile_object(program, specializations, error, options)) return false;
+                objects.push_back(specializations);
+            }
         } else {
             for (const auto& [name, owner] : owners) {
                 if (owner == chunk.package.name) {
                     const auto base = std::string_view(name).ends_with(".$place")
                         ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
                     const auto* symbol = sema.symbols.lookup_fn(base);
-                    if (name == "main" || (symbol && symbol->is_pub)) linkage.exports.insert(name);
+                    if (name == "main" || mono_exports.contains(name) || (symbol && symbol->is_pub))
+                        linkage.exports.insert(name);
                 } else if (const auto it = plan.chunks.find(owner); it != plan.chunks.end()) {
+                    const auto base = std::string_view(name).ends_with(".$place")
+                        ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
+                    const auto* symbol = sema.symbols.lookup_fn(base);
+                    if (!mono_exports.contains(name) && !(symbol && symbol->is_pub)) continue;
                     const auto& id = it->second.logical_id;
                     const auto& lazy = chunk.package.lazy_imports;
                     linkage.imports.emplace(name, std::ranges::find(lazy, owner) != lazy.end()
@@ -1230,7 +1378,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         try {
             const auto plan = plan_wasm_chunks(prog, sema_res, target.str(),
                 opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
-            std::cout << plan.importmap_json();
+            std::cout << plan.chunks.importmap_json();
             return 0;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';

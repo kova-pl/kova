@@ -391,6 +391,42 @@ fn main() -> i64 {
   }
 }
 
+async function genericHomes(compiler, work) {
+  const input = join(work, "homes.keel")
+  await writeFile(join(work, "generic.keel"), `package generic
+pub fn identity[T](value: T) -> T { return value }
+`)
+  await writeFile(join(work, "orders.keel"), `package orders
+import generic.{identity}
+pub struct Order { value: i64 }
+pub fn make() -> Order { return identity[Order](Order { value: 23 }) }
+`)
+  await writeFile(input, `package homes
+import generic.{identity}
+import orders.{Order, make}
+fn main() -> i64 {
+    let order = identity[Order](make())
+    return identity[i64](19) + order.value
+}
+`)
+  const output = join(work, "homes-output")
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  const entryImports = WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
+  for (const [owner, suffix] of [["generic", "i64"], ["orders", "Order"]]) {
+    const id = logicalId(bundle, owner)
+    const exports = WebAssembly.Module.exports(bundle.modules[id].module)
+    const symbol = exports.find(({name}) => name.startsWith("keel_fn_identity__") && name.endsWith(suffix))
+    assert.ok(symbol, `expected identity[${suffix}] in ${owner}`)
+    assert.ok(entryImports.some(({module, name}) => module === id && name === symbol.name))
+  }
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 async function entryResultLayouts(compiler, work) {
   const source = join(work, "layout.keel")
   await writeFile(join(work, "layout_dep.keel"),
@@ -491,6 +527,7 @@ for (const compiler of compilers) {
         await layered(compiler, work, t)
         await nestedSuspension(compiler, work)
         await selectiveLazyType(compiler, work)
+        await genericHomes(compiler, work)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
       } else {
