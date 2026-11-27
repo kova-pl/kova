@@ -313,6 +313,7 @@ separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
     ${LLVM_DEFINITIONS_LIST}
     KEEL_HAS_LLD_WASM=1
+    KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
 )
 
@@ -658,6 +659,13 @@ target_compile_definitions(keelc_dwarf_debug_tests PRIVATE KEEL_VERIFY_LLVM_IR=1
 keel_enable_warnings(keelc_dwarf_debug_tests)
 keel_apply_rpath(keelc_dwarf_debug_tests)
 add_test(NAME keelc_dwarf_debug_tests COMMAND keelc_dwarf_debug_tests)
+
+add_executable(keelc_debug_decode_tests tests/test_debug_decode.cpp)
+target_link_libraries(keelc_debug_decode_tests PRIVATE keel_codegen)
+target_include_directories(keelc_debug_decode_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+keel_enable_warnings(keelc_debug_decode_tests)
+keel_apply_rpath(keelc_debug_decode_tests)
+add_test(NAME keelc_debug_decode_tests COMMAND keelc_debug_decode_tests)
 
 add_executable(keelc_llvm_perf_tests tests/test_llvm_perf.cpp)
 target_link_libraries(keelc_llvm_perf_tests PRIVATE keel_driver)

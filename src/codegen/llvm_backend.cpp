@@ -260,11 +260,14 @@ public:
                 int shard_index = -1,
                 int shard_count = 1,
                 const KirSourceLocationTable* locations = nullptr,
-                std::string split_dwarf_file = {})
+                std::string split_dwarf_file = {},
+                bool line_tables = false,
+                const build::PathVirtualizer* path_virtualizer = nullptr)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
-          shard_count_(shard_count), locations_(locations), contracts_(contracts) {
+          shard_count_(shard_count), locations_(locations), contracts_(contracts),
+          line_tables_(line_tables), path_virtualizer_(path_virtualizer) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -277,7 +280,7 @@ public:
         const auto target = describe_target(llvm_mod_->getTargetTriple(), llvm_mod_->getDataLayout());
         llvm_mod_->addModuleFlag(llvm::Module::Error, "keel.abi.fingerprint",
                                  llvm::ConstantInt::get(i64_ty(), target_abi_fingerprint(target)));
-        if (!release_opt_) init_debug_info(std::move(split_dwarf_file));
+        if (!release_opt_ || line_tables_) init_debug_info(std::move(split_dwarf_file));
     }
 
     std::unique_ptr<llvm::Module> build(std::string& error_out) {
@@ -334,6 +337,8 @@ private:
     int shard_count_;
     const KirSourceLocationTable* locations_ = nullptr;
     const KirModuleContracts* contracts_;
+    bool line_tables_;
+    const build::PathVirtualizer* path_virtualizer_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -419,7 +424,7 @@ private:
                     break;
                 }
             }
-            if (source == "module.keel") {
+            if (source == "module.keel" && !line_tables_) {
                 for (const auto& [name, function] : locations_->functions) {
                     if (!function.file.empty()) {
                         source = function.file;
@@ -430,19 +435,41 @@ private:
         }
         di_main_file_ = debug_file(source);
         di_cu_ = dib_->createCompileUnit(llvm::dwarf::DW_LANG_C11, di_main_file_,
-                                         "keelc 0.1 (LLVM 23)", false, "", 0,
-                                         std::move(split_dwarf_file));
+                                         "keelc 0.1 (LLVM 23)", line_tables_, "", 0,
+                                         std::move(split_dwarf_file), line_tables_
+                                            ? llvm::DICompileUnit::LineTablesOnly
+                                            : llvm::DICompileUnit::FullDebug);
+    }
+
+    std::filesystem::path virtual_debug_path(std::string_view raw) const {
+        namespace fs = std::filesystem;
+        build::PathVirtualizer fallback;
+        const auto mapped = path_virtualizer_ ? path_virtualizer_->virtualize(raw)
+                                              : fallback.virtualize(raw);
+        if (mapped.starts_with("/keel-ws/") || mapped.starts_with("/keel-pkg/")) return mapped;
+
+        fs::path path(mapped);
+        if (path.has_root_path() || mapped == ".." || mapped.starts_with("../"))
+            path = path.filename();
+        if (path.empty() || path == "." || path == "..") path = "module.keel";
+        const auto package = fs::path(llvm_mod_->getName().str()).filename().generic_string();
+        const auto workspace = package.empty() || package == "." || package == ".."
+            ? "keel_module" : package;
+        constexpr std::string_view source_root = "/__keel_source__";
+        fallback.add_mapping(std::string(source_root), build::workspace_virtual_prefix(workspace));
+        return fallback.virtualize((fs::path(source_root) / path).generic_string());
     }
 
     llvm::DIFile* debug_file(std::string_view raw) {
         std::string key = raw.empty() ? std::string("module.keel") : std::string(raw);
         if (const auto found = di_files_.find(key); found != di_files_.end()) return found->second;
 
-        std::filesystem::path path(key);
+        auto path = line_tables_ ? virtual_debug_path(key) : std::filesystem::path(key);
         std::string filename = path.filename().string();
         if (filename.empty()) filename = key;
-        std::string directory = path.parent_path().string();
-        if (path.is_absolute()) {
+        std::string directory = line_tables_ ? path.parent_path().generic_string()
+                                             : path.parent_path().string();
+        if (!line_tables_ && path.is_absolute()) {
             // Keep cached CGU objects byte-identical across checkouts: name
             // absolute sources with their final two path components only.
             directory = path.parent_path().filename().string();
@@ -476,18 +503,23 @@ private:
         if (locations_) {
             if (const auto found = locations_->functions.find(fn.name);
                 found != locations_->functions.end()) {
-                file = found->second.file;
+                    file = found->second.file;
                 if (found->second.first.line) line = found->second.first.line;
             }
         }
         auto* scope_file = file.empty() ? di_cu_->getFile() : debug_file(file);
-        std::vector<llvm::Metadata*> parameters{debug_type(fn.ret_type)};
-        parameters.reserve(fn.params.size() + 1);
-        for (const auto& param : fn.params) parameters.push_back(debug_type(param.type));
+        std::vector<llvm::Metadata*> parameters;
+        if (!line_tables_) {
+            parameters.reserve(fn.params.size() + 1);
+            parameters.push_back(debug_type(fn.ret_type));
+            for (const auto& param : fn.params) parameters.push_back(debug_type(param.type));
+        }
         auto* type = dib_->createSubroutineType(dib_->getOrCreateTypeArray(parameters));
         auto* subprogram = dib_->createFunction(
             di_cu_, fn.name, fn.name, scope_file, line, type, line,
-            llvm::DINode::FlagZero, llvm::DISubprogram::SPFlagDefinition);
+            llvm::DINode::FlagZero, line_tables_
+                ? llvm::DISubprogram::SPFlagDefinition | llvm::DISubprogram::SPFlagOptimized
+                : llvm::DISubprogram::SPFlagDefinition);
         di_subprograms_.emplace(fn.name, subprogram);
         return subprogram;
     }
@@ -499,6 +531,7 @@ private:
         if (!dib_ || !cur_di_subprogram_) return;
         unsigned line = 1;
         unsigned column = 1;
+        llvm::DILocalScope* scope = cur_di_subprogram_;
         if (cur_di_locations_) {
             const auto& locations = cur_di_locations_->instructions;
             if (!locations.empty()) {
@@ -507,13 +540,21 @@ private:
                 if (di_location_cursor_ < locations.size()) ++di_location_cursor_;
                 if (location.line) line = location.line;
                 if (location.column) column = location.column;
+                if (line_tables_) {
+                    if (const auto* path = locations_->file(location.file_id);
+                        path && !path->empty()) {
+                        auto* file = debug_file(*path);
+                        if (file != cur_di_subprogram_->getFile())
+                            scope = llvm::DILexicalBlockFile::get(ctx_, scope, file, 0);
+                    }
+                }
             } else if (cur_di_locations_->first.line) {
                 line = cur_di_locations_->first.line;
                 if (cur_di_locations_->first.column) column = cur_di_locations_->first.column;
             }
         }
         builder_.SetCurrentDebugLocation(
-            llvm::DILocation::get(ctx_, line, column, cur_di_subprogram_));
+            llvm::DILocation::get(ctx_, line, column, scope));
     }
 
     void clear_debug_location() {
@@ -1383,9 +1424,21 @@ private:
         auto* main_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "main", llvm_mod_.get());
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
         builder_.SetInsertPoint(entry);
+        auto* keel_main = fn_map_["main"];
+        if (line_tables_) {
+            // LLVM can inline the Keel entry into the C trampoline.
+            const auto* source = keel_main->getSubprogram();
+            auto* file = source ? source->getFile() : di_main_file_;
+            unsigned line = source ? source->getLine() : 1;
+            auto* type = dib_->createSubroutineType(dib_->getOrCreateTypeArray({}));
+            auto* scope = dib_->createFunction(
+                di_cu_, "main", "main", file, line, type, line, llvm::DINode::FlagArtificial,
+                llvm::DISubprogram::SPFlagDefinition | llvm::DISubprogram::SPFlagOptimized);
+            main_fn->setSubprogram(scope);
+            builder_.SetCurrentDebugLocation(llvm::DILocation::get(ctx_, line, 1, scope));
+        }
         builder_.CreateCall(fn_map_["keel_rt_set_args"], {main_fn->getArg(0), main_fn->getArg(1)});
         builder_.CreateCall(fn_map_["keel_rt_domain_boot"], {});
-        auto* keel_main = fn_map_["main"];
         if (main_ret == tp_.i64_type()) {
             llvm::Value* r = builder_.CreateCall(keel_main, {});
             builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
@@ -1395,6 +1448,7 @@ private:
             builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
             builder_.CreateRet(llvm::ConstantInt::get(i32_ty(), 0));
         }
+        if (line_tables_) clear_debug_location();
     }
 
     void emit_return(llvm::Value* value) {
@@ -4210,6 +4264,11 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
     }
 }
 
+bool use_release_line_tables(const CodegenOptions& opts) {
+    return opts.release_symbols == CodegenOptions::ReleaseSymbols::LineTables &&
+           (opts.opt_level == 2 || opts.opt_level == 3 || (opts.opt_level == -1 && opts.release_opt));
+}
+
 // LLVM 23 switched-resume coroutines need these passes even at -O0 so CI can
 // exercise stackless parity with fast debug builds.
 void run_coroutine_passes(llvm::Module& module, llvm::ModuleAnalysisManager& mam) {
@@ -4223,23 +4282,19 @@ void run_coroutine_passes(llvm::Module& module, llvm::ModuleAnalysisManager& mam
 
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
-                                               std::string& error_out, bool verify_llvm,
+                                               std::string& error_out, const CodegenOptions& opts,
                                                CodegenTimings* timings, bool internalize,
-                                               int shard_index = -1,
-                                               int shard_count = 1,
-                                               const KirSourceLocationTable* locations = nullptr,
-                                               CoroMode coro_mode = CoroMode::Auto,
-                                               int opt_level = -1,
-                                               bool release_opt = false,
-                                               std::string split_dwarf_file = {},
-                                               bool shared_library = false,
-                                               const KirModuleContracts* contracts = nullptr,
-                                               bool wasm_debug = false) {
+                                               int shard_index, int shard_count,
+                                               const KirSourceLocationTable* locations,
+                                               std::string split_dwarf_file = {}) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
+    const bool line_tables = use_release_line_tables(opts);
+    const auto* contracts = opts.contracts;
+    const auto opt_level = opts.opt_level;
     const int64_t lower_start = monotonic_now_ns();
-    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize, shared_library, contracts,
-                              shard_index, shard_count, locations,
-                              std::move(split_dwarf_file)).build(error_out);
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
+                             opts.shared_library, contracts, shard_index, shard_count, locations,
+                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     // String indexing and explicit byte-length calls share this runtime
@@ -4289,9 +4344,9 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    const bool legacy_stackless = coro_mode_enables_stackless(coro_mode, opt_level, release_opt);
+    const bool legacy_stackless = coro_mode_enables_stackless(opts.coro_mode, opt_level, opts.release_opt);
     const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
-    if (has_effect_contracts && effective_coro_mode(coro_mode) == CoroMode::Stackful &&
+    if (has_effect_contracts && effective_coro_mode(opts.coro_mode) == CoroMode::Stackful &&
         std::ranges::any_of(contracts->may_suspend, [](const auto& entry) { return entry.second; })) {
         error_out = "KIR may_suspend contracts require stackless lowering";
         return nullptr;
@@ -4306,7 +4361,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     }
     if (legacy_stackless || has_effect_contracts) {
         const auto* chunk = contracts ? contracts->wasm_chunk : nullptr;
-        const bool compact_wasm = module->getTargetTriple().isWasm() && optimize_size && !wasm_debug;
+        const bool compact_wasm = module->getTargetTriple().isWasm() && optimize_size && !opts.wasm_debug;
         if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out,
                                         chunk && chunk->exports.contains("main"), compact_wasm)) return nullptr;
         run_coroutine_passes(*module, mam);
@@ -4340,9 +4395,14 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
     const int64_t codegen_start = monotonic_now_ns();
+    const auto mark_nounwind = [&] {
+        for (auto& function : *module) function.addFnAttr(llvm::Attribute::NoUnwind);
+    };
+    if (line_tables) mark_nounwind();
     pipeline.run(*module, mam);
+    if (line_tables) mark_nounwind(); // Include functions synthesized by the optimizer.
     if (timings) timings->llvm_codegen_us = elapsed_us(codegen_start);
-    if (verify_llvm) {
+    if (opts.verify_llvm) {
         std::string verify_error;
         llvm::raw_string_ostream diagnostics(verify_error);
         if (llvm::verifyModule(*module, &diagnostics)) {
@@ -4413,9 +4473,8 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/false, -1, 1, locations, opts.coro_mode,
-                                      opts.opt_level, opts.release_opt, {}, opts.shared_library, opts.contracts, opts.wasm_debug);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts, &timings_,
+                                      /*internalize=*/false, -1, 1, locations);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -4453,10 +4512,8 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/true, shard_index, shard_count, locations,
-                                      opts.coro_mode, opts.opt_level, opts.release_opt, split,
-                                      opts.shared_library, opts.contracts, opts.wasm_debug);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts, &timings_,
+                                      /*internalize=*/true, shard_index, shard_count, locations, split);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -4653,21 +4710,60 @@ std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
     return libraries;
 }
 
+namespace {
+#if !defined(_WIN32)
+bool run_symbol_tool(llvm::StringRef name, llvm::StringRef fallback,
+                     llvm::ArrayRef<llvm::StringRef> args, std::string& error) {
+    auto tool = llvm::sys::findProgramByName(name, {KEEL_LLVM_TOOLS_DIR});
+    if (!tool) tool = llvm::sys::findProgramByName(name);
+    if (!tool && !fallback.empty()) tool = llvm::sys::findProgramByName(fallback);
+    if (!tool) {
+        error = "release symbols require " + name.str();
+        return false;
+    }
+    llvm::SmallVector<llvm::StringRef> argv{*tool};
+    argv.append(args.begin(), args.end());
+    std::string detail;
+    const int result = llvm::sys::ExecuteAndWait(*tool, argv, std::nullopt, {}, 0, 0, &detail);
+    if (result == 0) return true;
+    error = "release symbol tool " + *tool + " failed (exit " + std::to_string(result) + ")";
+    if (!detail.empty()) error += ": " + detail;
+    return false;
+}
+
+bool write_release_sidecar(const std::string& executable, std::string& error) {
+#if defined(__APPLE__)
+    const auto sidecar = executable + ".dSYM";
+    return run_symbol_tool("dsymutil", "", {executable, "-o", sidecar}, error) &&
+           run_symbol_tool("llvm-strip", "strip", {"-S", executable}, error);
+#else
+    const auto sidecar = executable + ".debug";
+    const auto link = "--add-gnu-debuglink=" + sidecar;
+    return run_symbol_tool("llvm-objcopy", "objcopy", {"--only-keep-debug", executable, sidecar}, error) &&
+           run_symbol_tool("llvm-objcopy", "objcopy", {"--strip-debug", link, executable}, error);
+#endif
+}
+#endif
+}  // namespace
+
 bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
                                   std::string& error_out,
-                                  const std::vector<std::string>& extra_libs) {
-    return link_executable(std::vector<std::string>{obj_path}, exe_path, error_out, extra_libs);
+                                  const std::vector<std::string>& extra_libs,
+                                  const CodegenOptions& opts) {
+    return link_executable(std::vector<std::string>{obj_path}, exe_path, error_out, extra_libs, opts);
 }
 
 bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
                                   const std::string& exe_path,
                                   std::string& error_out,
-                                  const std::vector<std::string>& extra_libs) {
+                                  const std::vector<std::string>& extra_libs,
+                                  const CodegenOptions& opts) {
     if (obj_paths.empty()) {
         error_out = "link_executable requires at least one object file";
         return false;
     }
+    const bool release_sidecar = use_release_line_tables(opts);
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -4721,8 +4817,12 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "embedded lld (Mach-O) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
-    return true;
+    return !release_sidecar || write_release_sidecar(exe_path, error_out);
 #elif defined(_WIN32)
+    if (release_sidecar) {
+        error_out = "release line-table sidecars require a Mach-O or ELF executable";
+        return false;
+    }
     std::vector<std::string> arg_storage;
     arg_storage.push_back("lld-link");
     arg_storage.push_back("/nologo");
@@ -4807,6 +4907,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-pie");
     arg_storage.push_back("--eh-frame-hdr");
     arg_storage.push_back("--gc-sections");
+    if (release_sidecar) arg_storage.push_back("--build-id=sha1");
     if (!dyn_linker.empty()) {
         arg_storage.push_back("-dynamic-linker");
         arg_storage.push_back(dyn_linker);
@@ -4838,7 +4939,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "embedded lld failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
-    return true;
+    return !release_sidecar || write_release_sidecar(exe_path, error_out);
 #endif
 }
 
@@ -8315,7 +8416,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              int64_t link_self_backend, const char* link_libraries,
                              int64_t verify_llvm, int64_t retain_debug_obj,
                              bool shared_library, std::string_view target_triple = {},
-                             bool wasm_debug = false) {
+                             bool wasm_debug = false,
+                             CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None) {
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     g_last_kir_link_timings = {};
     sema::TypePool tp;
@@ -8350,13 +8452,14 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.target_triple = target_triple;
     opts.wasm_debug = wasm_debug;
     opts.contracts = &source.contracts;
+    opts.release_symbols = release_symbols;
     const bool wasm = normalized_target(target_triple).isWasm();
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
     const auto link = [&](const std::vector<std::string>& objects) {
         if (wasm) return LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs);
         return shared_library
             ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
-            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs, opts);
     };
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
@@ -8480,6 +8583,23 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
                                            int64_t verify_llvm, int64_t retain_debug_obj) {
     return link_kir_impl(kir_text, out_exe_path, keep_obj_path, opt_level, link_self_backend,
                          link_libraries, verify_llvm, retain_debug_obj, false);
+}
+
+extern "C" int64_t keel_backend_link_kir_with_symbols(
+    const char* kir_text, const char* out_exe_path, const char* keep_obj_path, int64_t opt_level,
+    int64_t link_self_backend, const char* link_libraries, int64_t verify_llvm,
+    int64_t retain_debug_obj, int64_t release_symbols) {
+    using ReleaseSymbols = CodegenOptions::ReleaseSymbols;
+    if (release_symbols == KEEL_RELEASE_SYMBOLS_NONE)
+        return keel_backend_link_kir_ex(kir_text, out_exe_path, keep_obj_path, opt_level,
+                                       link_self_backend, link_libraries, verify_llvm, retain_debug_obj);
+    if (release_symbols != KEEL_RELEASE_SYMBOLS_LINE_TABLES || (opt_level != 2 && opt_level != 3)) {
+        fprintf(stderr, "error: release line tables require optimization level 2 or 3\n");
+        return 1;
+    }
+    return link_kir_impl(kir_text, out_exe_path, keep_obj_path, opt_level, link_self_backend,
+                         link_libraries, verify_llvm, retain_debug_obj, false, {}, false,
+                         ReleaseSymbols::LineTables);
 }
 
 extern "C" int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
