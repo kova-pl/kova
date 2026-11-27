@@ -5106,8 +5106,7 @@ fn mark_suspend_root(st: CompilerState) {
 fn record_suspend_edge(st: CompilerState, callee: i64) {
     let scope: i64 = current_suspend_scope(st)
     if scope == -1 || callee < 0 { return }
-    let _from: i64 = ivec_push(st.suspend_edges, scope)
-    let _to: i64 = ivec_push(st.suspend_edges, callee)
+    st.suspend_edges.push(SuspendEdge { caller: scope, callee: callee })
 }
 
 fn err_boundary_active(st: CompilerState) -> bool {
@@ -5131,9 +5130,7 @@ fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
 fn check_err_boundary_callee(st: CompilerState, pos: i64, name: String, callee: i64) {
     record_suspend_edge(st, callee)
     if callee < 0 || !err_boundary_active(st) { return }
-    let _pos: i64 = ivec_push(st.suspend_sites, pos)
-    let _callee: i64 = ivec_push(st.suspend_site_callees, callee)
-    let _name: i64 = svec_push(st.suspend_site_names, name)
+    st.suspend_sites.push(LegacySuspendSite { pos: pos, callee: callee, name: name })
 }
 
 fn propagate_may_suspend(st: CompilerState) {
@@ -5141,15 +5138,14 @@ fn propagate_may_suspend(st: CompilerState) {
     while changed {
         changed = false
         let mut i: i64 = 0
-        while i + 1 < ivec_len(st.suspend_edges) {
-            let caller: i64 = ivec_get(st.suspend_edges, i)
-            let callee: i64 = ivec_get(st.suspend_edges, i + 1)
-            if contains_number(st.suspend_roots, callee) &&
-                !contains_number(st.suspend_roots, caller) {
-                let _root: i64 = ivec_push(st.suspend_roots, caller)
+        while i < st.suspend_edges.len() {
+            let edge = st.suspend_edges.index_get(i)
+            if contains_number(st.suspend_roots, edge.callee) &&
+                !contains_number(st.suspend_roots, edge.caller) {
+                let _root = ivec_push(st.suspend_roots, edge.caller)
                 changed = true
             }
-            i += 2
+            i += 1
         }
     }
 }
@@ -5157,13 +5153,11 @@ fn propagate_may_suspend(st: CompilerState) {
 fn check_with_err_suspension(st: CompilerState) {
     propagate_may_suspend(st)
     let mut i: i64 = 0
-    while i < ivec_len(st.suspend_sites) {
-        let callee: i64 = ivec_get(st.suspend_site_callees, i)
-        if contains_number(st.suspend_roots, callee) {
-            report_error_at(st, ivec_get(st.suspend_sites, i), "E0220",
-                "`with (err: ...)` body cannot call suspendable function `" ++
-                svec_get(st.suspend_site_names, i) ++
-                "` because trap dispatch cannot cross a suspension point")
+    while i < st.suspend_sites.len() {
+        let site = st.suspend_sites.index_get(i)
+        if contains_number(st.suspend_roots, site.callee) {
+            report_error_at(st, site.pos, "E0220",
+                "legacy `with (err: ...)` body cannot call suspendable function `" ++ site.name ++ "`")
         }
         i += 1
     }
