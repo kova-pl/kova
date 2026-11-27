@@ -244,6 +244,65 @@ void test_flex_layout() {
     check(!pipeline.has_layout_overflow() && !pipeline.has_overlapping_hitboxes());
 }
 
+void test_flex_intrinsic_cross_relayout() {
+    constexpr std::string_view wrapped = "abcdefghijklmnopqrst";
+    for (const bool nested : {false, true}) {
+        LayoutPipeline pipeline({50, 100});
+        NodeSpec row;
+        row.style.direction = Direction::Row;
+        row.style.align = Align::Center;
+        const auto root = pipeline.create_node(kNoNode, row);
+        (void)pipeline.create_node(root, box(15, 20));
+        auto label = text("short");
+        label.style.font_size = 10;
+        auto flex = nested ? NodeSpec{} : label;
+        flex.style.flex = 1;
+        flex.boundary_flags = BOUNDARY_RELAYOUT_RIGID; // Legacy ViewHIR flag.
+        const auto flex_child = pipeline.create_node(root, flex);
+        const auto leaf = nested ? pipeline.create_node(flex_child, label) : flex_child;
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 44, 35, 12});
+        check(!(pipeline.node(flex_child).boundary_flags & BOUNDARY_RELAYOUT_RIGID));
+
+        pipeline.set_text(leaf, wrapped);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 32, 35, 36});
+        check(pipeline.visited_in_last_layout(root));
+
+        auto style = pipeline.node(leaf).style;
+        style.font_size = 5;
+        pipeline.set_style(leaf, style);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 44, 35, 12});
+        check(pipeline.visited_in_last_layout(root));
+
+        row.style.align = Align::Stretch;
+        pipeline.set_style(root, row.style);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 0, 35, 100});
+        check(pipeline.node(flex_child).boundary_flags & BOUNDARY_RELAYOUT_RIGID);
+        pipeline.set_text(leaf, "short");
+        (void)pipeline.commit();
+        check(!pipeline.visited_in_last_layout(root) && pipeline.visited_in_last_layout(flex_child));
+    }
+
+    LayoutPipeline pipeline({35, 100});
+    const auto root = pipeline.create_node(kNoNode, {});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto container = pipeline.create_node(root, row);
+    auto label = text("short");
+    label.style.flex = 1;
+    label.style.font_size = 10;
+    const auto leaf = pipeline.create_node(container, label);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds.h == 12);
+    pipeline.set_text(leaf, wrapped);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds.h == 36, "stretch must follow its parent's intrinsic height");
+    check(pipeline.visited_in_last_layout(root));
+}
+
 void test_text_cache() {
     ShapedTextCache cache(2);
     const auto a = cache.measure("alpha", 0, 14, 80.06f);
@@ -565,6 +624,7 @@ int main() {
     test_mount_abi();
     test_dirty_tiers();
     test_flex_layout();
+    test_flex_intrinsic_cross_relayout();
     test_text_cache();
     test_text_run();
     test_sim_events_and_invariants();
