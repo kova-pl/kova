@@ -1,6 +1,9 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
+#include "keel/common/target.hpp"
+
+#include <llvm/Support/Program.h>
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/ir/lower.hpp"
@@ -21,11 +24,6 @@
 #include <unistd.h>
 #define KEEL_GETPID getpid
 #endif
-
-extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
-                                            const char* keep_obj_path, int64_t opt_level,
-                                            int64_t link_self_backend, const char* link_libraries,
-                                            int64_t verify_llvm, int64_t retain_debug_obj);
 
 namespace {
 
@@ -79,7 +77,8 @@ struct SourceResult {
 };
 
 SourceResult build_source(const std::filesystem::path& source, const std::filesystem::path& work,
-                          std::string_view name, int level, bool link) {
+                          std::string_view name, int level, bool link,
+                          std::string_view triple = {}, bool layered = false) {
     SourceResult result;
     result.executable = work / name;
     keel::DiagEngine diag;
@@ -101,15 +100,20 @@ SourceResult build_source(const std::filesystem::path& source, const std::filesy
     }
     auto module = keel::ir::Lowerer(program.ast, sema).lower(program.merged_file);
     keel::codegen::LlvmBackend backend;
-    if (!backend.emit_llvm_ir(module, result.ir, result.error, {.opt_level = level})) return result;
+    const keel::codegen::CodegenOptions opts{
+        .opt_level = level, .shared_library = layered, .target_triple = std::string(triple)};
+    if (!backend.emit_llvm_ir(module, result.ir, result.error, opts)) return result;
     if (!link) {
         result.ok = true;
         return result;
     }
     const auto object = work / (std::string(name) + ".o");
-    if (!backend.compile_object(module, object.string(), result.error, {.opt_level = level})) return result;
-    if (!keel::codegen::LlvmBackend::link_executable(object.string(), result.executable.string(), result.error))
-        return result;
+    if (!backend.compile_object(module, object.string(), result.error, opts)) return result;
+    using Backend = keel::codegen::LlvmBackend;
+    const auto dest = result.executable.string();
+    const bool linked = triple.empty() ? Backend::link_executable(object.string(), dest, result.error)
+                                       : Backend::link_wasm({object.string()}, dest, result.error, opts);
+    if (!linked) return result;
     std::error_code ignored;
     std::filesystem::remove(object, ignored);
     result.ok = true;
@@ -259,6 +263,131 @@ ENDFN
     std::string output;
     const int code = run_and_capture(executable, output);
     check(code == 0 && output == "20\n77\n", "packed struct array program runs cleanly");
+}
+
+void test_wasm_libc_declarations() {
+    constexpr std::string_view kir = R"KIR(KIR 2
+EXT malloc i64 i64
+EXT calloc i64 i64 i64
+EXT memcpy i64 i64 i64 i64
+EXT memmove i64 i64 i64 i64
+FN alloc_copy i64 n:i64
+LET src i64 (call malloc (var n))
+LET dst i64 (call calloc (int 1) (var n))
+EXPR (call memcpy (var dst) (var src) (var n))
+RET (call memmove (var dst) (var src) (var n))
+ENDFN
+)KIR";
+    keel::sema::TypePool types;
+    keel::ir::IrModule module;
+    std::string error;
+    if (!keel::codegen::deserialize_kir_module(kir, types, module, error)) {
+        check(false, "legacy libc fixture parses " + error);
+        return;
+    }
+    for (const auto triple : {keel::wasm32_target_triple, keel::wasm64_target_triple}) {
+        const std::string word = triple == keel::wasm32_target_triple ? "i32" : "i64";
+        std::string ir;
+        const bool ok = keel::codegen::LlvmBackend().emit_llvm_ir(module, ir, error,
+            {.target_triple = std::string(triple)});
+        check(ok && ir.contains("@malloc(" + word + ")") &&
+              ir.contains("@calloc(" + word + ", " + word + ")") &&
+              ir.contains("@memcpy(ptr, ptr, " + word + ")") &&
+              ir.contains("@memmove(ptr, ptr, " + word + ")"),
+              std::string(triple) + " adapts legacy libc declarations to C size_t " + error);
+    }
+}
+
+void test_wasm_layout_and_execution(const std::filesystem::path& work) {
+    const auto source = work / "portable.keel";
+    {
+        std::ofstream output(source);
+        output << R"KEL(
+struct Defaults { value: i32 = 17 }
+enum Choice { Hit(i32), Miss }
+
+fn slice_length(values: []u8) -> i64 { return values.len() }
+
+@export(symbol: "answer")
+fn answer() -> i32 {
+    let value = Defaults {}
+    let choice = Choice.Hit(value.value + 25)
+    return match choice { Choice.Hit(n) => n, Choice.Miss => 0 }
+}
+
+@export(symbol: "length")
+fn length() -> i64 {
+    let bytes: []u8 = []
+    return slice_length(bytes)
+}
+
+@export(symbol: "word")
+fn word(x: usize) -> usize { return x }
+)KEL";
+    }
+    const auto wasm32 = build_source(source, work, "portable32.wasm", 2, true, keel::wasm32_target_triple);
+    const auto wasm64 = build_source(source, work, "portable64.wasm", 2, true, keel::wasm64_target_triple);
+    const auto wasi = build_source(source, work, "portable-wasip2.wasm", 2, true, keel::wasip2_target_triple);
+    const auto chunk = build_source(source, work, "portable-chunk.wasm", 2, true, keel::wasm32_target_triple, true);
+    for (const auto* result : {&wasm32, &wasm64, &wasi, &chunk}) {
+        check(result->ok && read_text(result->executable).starts_with(std::string_view("\0asm", 4)),
+              "embedded LLD links " + result->executable.filename().string() + " " + result->error);
+    }
+    check(wasm32.ir.contains("i32 @word(i32") && wasm32.ir.contains("{ ptr, i32 }") &&
+          wasm64.ir.contains("i64 @word(i64") && wasm64.ir.contains("{ ptr, i64 }"),
+          "LLVM word and slice fields track the target pointer width");
+    check(wasi.ir.contains("wasm32-unknown-wasip2"), "WASIp2 spelling normalizes to LLVM's triple");
+
+    constexpr const char* slice_kir = R"KIR(KIR 2
+STRUCT $array.u8.4
+ATTR struct $array.u8.4 c_array 4 (u8)
+FN length i64
+LET bytes struct:$array.u8.4 (ARRAY_LIT $array.u8.4 (scalar u8 1) (scalar u8 2) (scalar u8 3) (scalar u8 4))
+LET middle slice:u8 (ARRAY_SUB (var bytes) (int 1) (int 3))
+RET (SLICE_LEN (var middle))
+ENDFN
+ATTR fn length export "length"
+)KIR";
+    const auto slice_path = (work / "slice.wasm").string();
+    const auto slice_status = keel_backend_link_wasm_kir(slice_kir, slice_path.c_str(), nullptr, 2,
+                                                         keel::wasm32_target_triple.data(), 0, nullptr);
+    check(slice_status == 0, "KIR array subrange links on wasm32");
+    if (!wasm32.ok || !wasm64.ok || !chunk.ok || slice_status != 0) return;
+    const auto node = llvm::sys::findProgramByName("node");
+    if (!node) {
+        check(read_text(chunk.executable).contains("dylink.0"), "shared WebAssembly contains dylink.0");
+        std::cout << "SKIP live WebAssembly execution (node unavailable)\n";
+        return;
+    }
+    const auto script = work / "check-wasm.cjs";
+    {
+        std::ofstream js(script);
+        js << R"JS(
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+(async () => {
+    for (const path of process.argv.slice(2, 4)) {
+        const {instance} = await WebAssembly.instantiate(fs.readFileSync(path));
+        assert.equal(instance.exports.answer(), 42);
+        assert.equal(instance.exports.length(), 0n);
+        if (path.endsWith("32.wasm")) assert.equal(instance.exports.word(19), 19);
+        else assert.equal(instance.exports.word(0x1_0000_0001n), 0x1_0000_0001n);
+    }
+    const chunk = await WebAssembly.compile(fs.readFileSync(process.argv[4]));
+    const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[5]));
+    assert.equal(instance.exports.length(), 2n);
+    assert.equal(WebAssembly.Module.customSections(chunk, "dylink.0").length, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+)JS";
+    }
+    const auto script_arg = script.string();
+    const auto path32 = wasm32.executable.string();
+    const auto path64 = wasm64.executable.string();
+    const auto chunk_path = chunk.executable.string();
+    std::string error;
+    const int status = llvm::sys::ExecuteAndWait(*node, {*node, script_arg, path32, path64, chunk_path, slice_path},
+                                                 std::nullopt, {}, 30, 0, &error);
+    check(status == 0, "Node executes wasm32 and wasm64 and validates the layered chunk " + error);
 }
 
 void test_release_size_and_strip(const std::filesystem::path& work) {
@@ -557,6 +686,8 @@ int main() {
     test_array_bounds_and_constant_fold(work);
     test_packed_struct_array_alignment(work);
     test_release_size_and_strip(work);
+    test_wasm_layout_and_execution(work);
+    test_wasm_libc_declarations();
     test_inline_select(work);
     test_invariant_and_context_hoisting(work);
     test_logical_short_circuit(work);

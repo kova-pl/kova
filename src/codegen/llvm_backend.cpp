@@ -366,6 +366,8 @@ private:
     llvm::IntegerType* i8_ty() { return llvm::Type::getInt8Ty(ctx_); }
     llvm::IntegerType* i32_ty() { return llvm::Type::getInt32Ty(ctx_); }
     llvm::IntegerType* i64_ty() { return llvm::Type::getInt64Ty(ctx_); }
+    llvm::IntegerType* intptr_ty() { return llvm_mod_->getDataLayout().getIntPtrType(ctx_); }
+    llvm::ConstantInt* intptr(uint64_t value) { return llvm::ConstantInt::get(intptr_ty(), value); }
     llvm::Type* f64_ty() { return llvm::Type::getDoubleTy(ctx_); }
     llvm::Type* void_ty() { return llvm::Type::getVoidTy(ctx_); }
 
@@ -587,7 +589,7 @@ private:
         if (mask) size = builder_.CreateAdd(size, builder_.getInt64(mask));
         auto* allocation = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {manager, size});
         if (!mask) return allocation;
-        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+        auto* word = intptr_ty();
         auto* raw = builder_.CreatePtrToInt(allocation, word);
         auto* address = builder_.CreateAnd(builder_.CreateAdd(raw, llvm::ConstantInt::get(word, mask)),
             llvm::ConstantInt::get(word, ~mask));
@@ -626,7 +628,7 @@ private:
                         case sema::PrimType::Kind::U64: return i64_ty();
                         case sema::PrimType::Kind::ISize:
                         case sema::PrimType::Kind::USize:
-                            return llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+                            return intptr_ty();
                         case sema::PrimType::Kind::I128:
                         case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
                         case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
@@ -637,11 +639,11 @@ private:
                         default: return i64_ty();
                     }
                 } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
-                    return llvm::StructType::get(ctx_, {ptr_ty(), i64_ty()});
+                    return llvm::StructType::get(ctx_, {ptr_ty(), intptr_ty()});
                 } else if constexpr (std::is_same_v<T, sema::FixedArraySem>) {
                     return llvm::ArrayType::get(llvm_type(v.element), v.length);
                 } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
-                    return ptr_ty();  // 8-byte managed heap reference
+                    return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
                     return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
@@ -948,7 +950,7 @@ private:
     }
 
     llvm::StructType* trap_info_layout() {
-        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
+        auto* word = intptr_ty();
         return llvm::StructType::get(ctx_, {i32_ty(), ptr_ty(), llvm::ArrayType::get(word, 8), i32_ty(), i8_ty()});
     }
 
@@ -1160,6 +1162,50 @@ private:
 
 #include "llvm_exports.inc"
 
+    llvm::Function* wasm_libc_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
+        if (!fn.is_extern || fn.from_metadata || !llvm_mod_->getTargetTriple().isWasm()) return nullptr;
+        auto* word = intptr_ty();
+        auto* ptr = ptr_ty();
+        llvm::FunctionType* c_type = nullptr;
+        if (fn.name == "malloc") c_type = llvm::FunctionType::get(ptr, {word}, false);
+        else if (fn.name == "calloc") c_type = llvm::FunctionType::get(ptr, {word, word}, false);
+        else if (fn.name == "realloc") c_type = llvm::FunctionType::get(ptr, {ptr, word}, false);
+        else if (fn.name == "free") c_type = llvm::FunctionType::get(void_ty(), {ptr}, false);
+        else if (fn.name == "memcpy" || fn.name == "memmove")
+            c_type = llvm::FunctionType::get(ptr, {ptr, ptr, word}, false);
+        else if (fn.name == "memset") c_type = llvm::FunctionType::get(ptr, {ptr, i32_ty(), word}, false);
+        else if (fn.name == "memcmp") c_type = llvm::FunctionType::get(i32_ty(), {ptr, ptr, word}, false);
+        else if (fn.name == "strlen") c_type = llvm::FunctionType::get(word, {ptr}, false);
+        if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
+
+        const auto convertible = [](llvm::Type* src, llvm::Type* dst) {
+            return src == dst || ((src->isIntegerTy() || src->isPointerTy()) &&
+                                  (dst->isIntegerTy() || dst->isPointerTy()));
+        };
+        if (!convertible(c_type->getReturnType(), kir_type->getReturnType())) return nullptr;
+        for (unsigned i = 0; i < c_type->getNumParams(); ++i) {
+            if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
+        }
+
+        auto callee = llvm_mod_->getOrInsertFunction(fn.name, c_type);
+        if (kir_type == c_type) return llvm::cast<llvm::Function>(callee.getCallee());
+        auto* adapter = llvm::Function::Create(kir_type, llvm::GlobalValue::InternalLinkage,
+                                               "keel.libc." + fn.name, llvm_mod_.get());
+        llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+        const auto cast = [&](llvm::Value* value, llvm::Type* type, bool signed_integer = false) {
+            if (value->getType() == type) return value;
+            if (type->isPointerTy()) return entry.CreateIntToPtr(value, type);
+            if (value->getType()->isPointerTy()) return entry.CreatePtrToInt(value, type);
+            return entry.CreateIntCast(value, type, signed_integer);
+        };
+        llvm::SmallVector<llvm::Value*> args;
+        for (auto& arg : adapter->args()) args.push_back(cast(&arg, c_type->getParamType(arg.getArgNo())));
+        auto* result = entry.CreateCall(callee, args);
+        if (kir_type->getReturnType()->isVoidTy()) entry.CreateRetVoid();
+        else entry.CreateRet(cast(result, kir_type->getReturnType(), fn.name == "memcmp"));
+        return adapter;
+    }
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
@@ -1177,6 +1223,10 @@ private:
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
+            if (auto* libc = wasm_libc_adapter(fn, ft)) {
+                fn_map_[fn.name] = libc;
+                continue;
+            }
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
             // Single-module builds can keep every non-exported Keel function
             // internal, enabling LLD dead stripping and stronger local
@@ -1518,7 +1568,7 @@ private:
                                 const auto& layout = llvm_mod_->getDataLayout();
                                 const auto align = layout.getABITypeAlign(ty);
                                 auto* copy = builder_.CreateMemCpy(slot, align, source, align,
-                                                                   layout.getTypeAllocSize(ty));
+                                                                   intptr(layout.getTypeAllocSize(ty).getFixedValue()));
                                 // KIR does not carry declaration mutability. The
                                 // emitted use graph proves whether storage is read-only.
                                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(slot))
@@ -2083,7 +2133,7 @@ private:
 #include "llvm_patterns.inc"
 
     llvm::FunctionCallee heap_allocator() {
-        return llvm_mod_->getOrInsertFunction("malloc", ptr_ty(), i64_ty());
+        return llvm_mod_->getOrInsertFunction("malloc", ptr_ty(), intptr_ty());
     }
 
     llvm::FunctionCallee heap_deallocator() {
@@ -2092,10 +2142,15 @@ private:
 
     llvm::Value* heap_allocate(llvm::Type* layout) {
         const auto bytes = llvm_mod_->getDataLayout().getTypeAllocSize(layout).getFixedValue();
-        return builder_.CreateCall(heap_allocator(), {builder_.getInt64(std::max(uint64_t{1}, bytes))}, "env");
+        return builder_.CreateCall(heap_allocator(), {intptr(std::max(uint64_t{1}, bytes))}, "env");
     }
 
     llvm::Value* checked_slice_length(llvm::Value* start, llvm::Value* end, llvm::Value* limit) {
+        // KIR2 range endpoints are i64. Check before converting to an address
+        // so an out-of-range index cannot wrap into wasm32 linear memory.
+        start = builder_.CreateZExtOrTrunc(start, i64_ty());
+        end = builder_.CreateZExtOrTrunc(end, i64_ty());
+        limit = builder_.CreateZExtOrTrunc(limit, i64_ty());
         auto* outside = builder_.CreateICmpUGT(end, limit);
         auto* reversed = builder_.CreateICmpUGT(start, end);
         emit_trap_branch(builder_.CreateOr(outside, reversed), "slice range out of bounds");
@@ -2218,7 +2273,12 @@ private:
         auto* length = checked_slice_length(start, end, limit);
         require_utf8_boundary(data, start, limit);
         require_utf8_boundary(data, end, limit);
-        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {i64_ty()}), {length});
+        if (intptr_ty() != i64_ty()) {
+            emit_trap_branch(builder_.CreateICmpUGE(length, builder_.getInt64(intptr_ty()->getBitMask())),
+                             "String slice is too large for target memory");
+            length = builder_.CreateTrunc(length, intptr_ty());
+        }
+        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {intptr_ty()}), {length});
         emit_trap_branch(builder_.CreateIsNull(dest), "out of memory slicing String");
         auto* first = builder_.CreateGEP(i8_ty(), data, start);
         builder_.CreateMemCpy(dest, llvm::Align(1), first, llvm::Align(1), length);
@@ -2330,7 +2390,7 @@ private:
             if (constant->isNullValue()) {
                 auto* slot = create_entry_alloca(array_type, "array.repeat");
                 builder_.CreateMemSet(slot, builder_.getInt8(0),
-                    llvm_mod_->getDataLayout().getTypeAllocSize(array_type).getFixedValue(),
+                    intptr(llvm_mod_->getDataLayout().getTypeAllocSize(array_type).getFixedValue()),
                     natural_alignment(array_type));
                 return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
             }
@@ -2911,8 +2971,11 @@ private:
                     return emit_slice(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
                     auto* value = emit_expr(*e.base);
-                    if (const auto* array = tp_.fixed_array(e.base->type)) return builder_.getInt64(array->length);
-                    return slice_value(value, e.base->type).length;
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                    auto* length_type = llvm::cast<llvm::IntegerType>(llvm_type(expr.type));
+                    if (const auto* array = tp_.fixed_array(e.base->type))
+                        return llvm::ConstantInt::get(length_type, array->length);
+                    return builder_.CreateZExtOrTrunc(slice_value(value, e.base->type).length, length_type);
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
                     auto* address = slice_element_address(e, /*read_only=*/true);
                     return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address,
@@ -3350,7 +3413,7 @@ private:
                                     break;
                                 case ir::IrMatchArm::PatKind::Int:
                                     matched = builder_.CreateICmpEQ(
-                                        scr_val, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(arm.int_val), true));
+                                        scr_val, llvm::ConstantInt::get(scr_t, static_cast<uint64_t>(arm.int_val), true));
                                     break;
                                 case ir::IrMatchArm::PatKind::Bool:
                                     matched = builder_.CreateICmpEQ(
@@ -3945,24 +4008,21 @@ private:
     std::unordered_map<const llvm::Function*, bool> safe_functions_;
 };
 
-// The runtime and target machine are both built for the native platform. Use
-// the bundled carrier declaration for the field offset and lower its two-word
-// C return according to the platform ABI.
+// Lower the runtime's two-pointer C result according to the target ABI.
 class RuntimeCarrierQuery {
 public:
     explicit RuntimeCarrierQuery(llvm::Module& module) : module_(module) {
         static_assert(sizeof(keel_current_carrier_t) == 2 * sizeof(void*));
         static_assert(offsetof(keel_current_carrier_t, hooks) == sizeof(void*));
-        if (module_.getDataLayout().getPointerSizeInBits() != 64) return;
         const auto& triple = module_.getTargetTriple();
         auto& ctx = module_.getContext();
         auto* ptr = llvm::PointerType::getUnqual(ctx);
         if (triple.isAArch64())
-            result_ = llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx), 2);
-        else if (triple.getArch() == llvm::Triple::x86_64)
+            result_ = llvm::ArrayType::get(module_.getDataLayout().getIntPtrType(ctx), 2);
+        else if (triple.getArch() == llvm::Triple::x86_64 || triple.isWasm())
             result_ = llvm::StructType::get(ctx, {ptr, ptr});
         if (!result_) return;
-        indirect_ = triple.isOSWindows() && !triple.isAArch64();
+        indirect_ = triple.isWasm() || (triple.isOSWindows() && !triple.isAArch64());
         type_ = indirect_ ? llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr}, false)
                           : llvm::FunctionType::get(result_, false);
     }
@@ -3994,8 +4054,9 @@ public:
             if (hooks->getType()->isIntegerTy()) hooks = builder.CreateIntToPtr(hooks, builder.getPtrTy());
         }
         static_assert(sizeof(keel_carrier_hooks_t::is_coro) == 1);
-        auto* kind = builder.CreateConstGEP1_64(builder.getInt8Ty(), hooks,
-                                               offsetof(keel_carrier_hooks_t, is_coro));
+        static_assert(offsetof(keel_carrier_hooks_t, is_coro) == 4 * sizeof(void*));
+        const auto target = describe_target(module_.getTargetTriple(), module_.getDataLayout());
+        auto* kind = builder.CreateConstGEP1_32(builder.getInt8Ty(), hooks, 4 * target.pointer_bytes());
         return builder.CreateIsNotNull(builder.CreateAlignedLoad(builder.getInt8Ty(), kind, llvm::Align(1)),
                                        "ctx.on.coroutine");
     }
@@ -4318,7 +4379,7 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
 
     std::vector<const char*> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32"};
     if (opts.shared_library) {
-        args.insert(args.end(), {"-experimental-pic", "-shared", "--allow-undefined"});
+        args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined"});
     } else {
         args.insert(args.end(), {"--no-entry", "--export-dynamic"});
     }

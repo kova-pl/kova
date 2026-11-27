@@ -194,7 +194,7 @@
             }
             auto* index = emit_expr(*expr.index);
             if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-            emit_trap_branch(builder_.CreateICmpUGE(index, builder_.getInt64(array->length)), "array index out of bounds");
+            emit_trap_branch(builder_.CreateICmpUGE(builder_.CreateZExtOrTrunc(index, i64_ty()), builder_.getInt64(array->length)), "array index out of bounds");
             return builder_.CreateInBoundsGEP(type, base, {builder_.getInt64(0), index});
         }
         auto* base = emit_expr(*expr.base);
@@ -202,12 +202,16 @@
         const auto slice = slice_value(base, expr.base->type);
         auto* index = emit_expr(*expr.index);
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-        emit_trap_branch(builder_.CreateICmpUGE(index, slice.length), "slice index out of bounds");
+        emit_trap_branch(builder_.CreateICmpUGE(builder_.CreateZExtOrTrunc(index, i64_ty()),
+                                               builder_.CreateZExtOrTrunc(slice.length, i64_ty())),
+                         "slice index out of bounds");
         return builder_.CreateInBoundsGEP(slice_element(expr.base->type), slice.data, index);
     }
 
     llvm::Value* slice_pair(llvm::Type* type, llvm::Value* data, llvm::Value* length) {
         auto* pair = builder_.CreateInsertValue(llvm::UndefValue::get(type), data, 0);
+        auto* field = llvm::cast<llvm::StructType>(type)->getElementType(1);
+        if (field->isIntegerTy()) length = builder_.CreateZExtOrTrunc(length, field);
         return builder_.CreateInsertValue(pair, length, 1);
     }
 
@@ -222,7 +226,7 @@
             }
             return array;
         }
-        auto* count = builder_.getInt64(expr.elements.size());
+        auto* count = intptr(expr.elements.size());
         auto* element = slice_element(type);
         llvm::Value* data = llvm::ConstantPointerNull::get(ptr_ty());
         if (!expr.elements.empty()) {

@@ -17,6 +17,8 @@ struct TargetDescriptor {
     uint32_t abi_version = 1;
     uint32_t kir_version = 2;
 
+    [[nodiscard]] constexpr uint16_t pointer_bytes() const noexcept { return pointer_width / 8; }
+
     bool operator==(const TargetDescriptor&) const = default;
 };
 
