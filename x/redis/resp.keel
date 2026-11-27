@@ -6,6 +6,7 @@ import std.bytes.{Bytes, ByteBuffer, BytesErr}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsStream}
 
@@ -117,28 +118,6 @@ impl RedisWire {
     }
 }
 
-// Concrete methods receive value copies on the bootstrap ABI. A managed
-// cell keeps the connection state visible to every operation on its owner.
-trait RedisSlot {
-    type Item
-    fn replace(mut self, value: Item) -> void
-}
-
-struct RedisCell[T] {
-    value: T,
-}
-
-impl[T] RedisSlot for RedisCell[T] {
-    type Item = T
-    fn replace(mut self, value: T) -> void { self.value = value }
-}
-
-fn store[T](mut cell: ref RedisCell[T], value: T) -> void {
-    let slot: Option[dyn RedisSlot[Item = T]] = Some(cell)
-    let mut target = slot orelse { return }
-    target.replace(value)
-}
-
 struct RedisReadState {
     chunk: Option[ByteBuffer],
     offset: i64,
@@ -148,33 +127,33 @@ struct RedisReadState {
 }
 
 struct RedisReader {
-    state: ref RedisCell[RedisReadState],
+    state: UnsafeCell[RedisReadState],
 }
 
 impl RedisReader {
     fn create() -> RedisReader {
         let initial = RedisReadState { chunk: None, offset: 0, remaining: 0, nodes: 0, aggregates: 0 }
-        return RedisReader { state: new RedisCell[RedisReadState] { value: initial } }
+        return RedisReader { state: UnsafeCell[RedisReadState].create(initial) }
     }
 
     fn clear(self) -> void {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if let Some(data) = state.chunk { data.destroy() }
         state.chunk = None
         state.offset = 0
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
     }
 
     fn reset_budget(self) -> void {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         state.remaining = max_wire_bytes()
         state.nodes = 0
         state.aggregates = 0
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
     }
 
     fn fill(self, wire: RedisWire) -> Result[ByteBuffer, RedisErr] {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if let Some(data) = state.chunk {
             if state.offset < data.len() { return Ok(data) }
         }
@@ -182,18 +161,18 @@ impl RedisReader {
         let data = try wire.recv()
         state.chunk = Some(data)
         state.offset = 0
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
         return Ok(data)
     }
 
     fn byte(self, wire: RedisWire) -> Result[u8, RedisErr] {
-        if self.state.value.remaining == 0 { return Err(RedisErr.FrameTooLarge) }
+        if self.state.get().remaining == 0 { return Err(RedisErr.FrameTooLarge) }
         let data = try self.fill(wire)
-        let mut state = self.state.value
+        let mut state = self.state.get()
         let byte = data.at(state.offset) orelse { return Err(RedisErr.Protocol) }
         state.offset += 1
         state.remaining -= 1
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
         return Ok(byte)
     }
 
@@ -221,11 +200,11 @@ impl RedisReader {
 
     fn payload(self, wire: RedisWire, output: ByteBuffer, size: i64) -> Result[void, RedisErr] {
         if size < 0 { return Err(RedisErr.Protocol) }
-        if size + 2 > self.state.value.remaining { return Err(RedisErr.FrameTooLarge) }
+        if size + 2 > self.state.get().remaining { return Err(RedisErr.FrameTooLarge) }
         let mut left = size
         while left > 0 {
             let data = try self.fill(wire)
-            let mut state = self.state.value
+            let mut state = self.state.get()
             let available = data.len() - state.offset
             let count = if left < available { left } else { available }
             let part = data.slice(state.offset, state.offset + count) catch |error| { return Err(redis_memory(error)) }
@@ -234,7 +213,7 @@ impl RedisReader {
             appended catch |error| { return Err(redis_memory(error)) }
             state.offset += count
             state.remaining -= count
-            store[RedisReadState](self.state, state)
+            self.state.set(state)
             left -= count
         }
         return self.crlf(wire)
@@ -244,7 +223,7 @@ impl RedisReader {
         if tag == 36 && header == "-1" { return Ok(RedisValue.Null) }
         let streamed = tag == 36 && header == "?"
         let size = if streamed { 0 } else { try redis_length(header) }
-        if size > self.state.value.remaining - 2 { return Err(RedisErr.FrameTooLarge) }
+        if size > self.state.get().remaining - 2 { return Err(RedisErr.FrameTooLarge) }
         let data = Bytes.with_capacity(size) catch |error| { return Err(redis_memory(error)) }
         self.bulk_payload(wire, data, size, streamed) catch |error| {
             data.destroy()
@@ -268,17 +247,17 @@ impl RedisReader {
             if try self.byte(wire) != 59 { return Err(RedisErr.Protocol) }
             let count = try redis_length(try self.line(wire))
             if count == 0 { return Ok(void) }
-            if count > self.state.value.remaining - 2 { return Err(RedisErr.FrameTooLarge) }
+            if count > self.state.get().remaining - 2 { return Err(RedisErr.FrameTooLarge) }
             try self.payload(wire, data, count)
         }
         return Err(RedisErr.Protocol)
     }
 
     fn value(self, wire: RedisWire, tag: u8, depth: i64, allow_push: bool) -> Result[RedisValue, RedisErr] {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if depth > 32 || state.nodes == max_nodes() { return Err(RedisErr.FrameTooLarge) }
         state.nodes += 1
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
         let header = try self.line(wire)
         return match tag {
             43 => Ok(RedisValue.Simple(header)),
@@ -306,12 +285,12 @@ impl RedisReader {
         let count = if streamed { 0 } else { try redis_length(header) }
         let pairs = tag == 37 || tag == 124
         let width = if pairs { 2 } else { 1 }
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if count > (max_nodes() - state.nodes) / width || state.aggregates == max_aggregates() {
             return Err(RedisErr.FrameTooLarge)
         }
         state.aggregates += 1
-        store[RedisReadState](self.state, state)
+        self.state.set(state)
         let items = Vec[RedisValue].create()
         self.aggregate_items(wire, items, count * width, streamed, depth) catch |error| {
             destroy_values(items)
@@ -322,13 +301,13 @@ impl RedisReader {
             return Err(RedisErr.Protocol)
         }
         if tag == 124 {
-            state = self.state.value
+            state = self.state.get()
             if state.aggregates == max_aggregates() {
                 destroy_values(items)
                 return Err(RedisErr.FrameTooLarge)
             }
             state.aggregates += 1
-            store[RedisReadState](self.state, state)
+            self.state.set(state)
             // A top-level attribute can decorate a push. Track nesting even
             // though it does not take a position in the parent's contents.
             let next = self.byte(wire) catch |error| {

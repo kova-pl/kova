@@ -148,7 +148,7 @@ verify() {
     fi
     ((total += 1))
 
-    if [[ ! -f $source ]]; then
+    if [[ ! -f $source && ! ( $command == build && -d $source ) ]]; then
         printf 'FAIL %s %s (source missing)\n' "$command" "$label" >&2
         ((failures += 1))
         return
@@ -836,6 +836,56 @@ KEEL
     verify check "$project/src/main.keel" 0
 }
 
+verify_driver_imports() {
+    local project="$work_dir/driver-imports" caller="$work_dir/driver-caller" prior="$PWD"
+    mkdir -p "$project/src" "$caller/x/pg"
+    printf '{name: "driver_imports", version: "0.1.0"}\n' > "$project/keel.mod"
+    cat > "$project/src/main.keel" <<'KEEL'
+package driver_imports
+import x.pg
+import x.redis
+pub fn main() -> i64 {
+    let config = PgConfig.create("keel", "keel", "secret")
+    if config.user != "keel" || RedisErr.Closed != RedisErr.Closed { return 1 }
+    return 0
+}
+KEEL
+    printf 'package x.pg\n' > "$caller/x/pg/pg.keel"
+    verify check "$project/src/main.keel" 0
+    cd "$project"
+    verify build "$project" 0
+    cd "$caller"
+    verify build "$project" 0
+    cd "$prior"
+}
+
+verify_x_dependency() {
+    local project="$work_dir/x-alias" dependency="$work_dir/x-dependency"
+    mkdir -p "$project/src" "$dependency/src"
+    cat > "$project/keel.mod" <<'KEEL'
+{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
+KEEL
+    printf '{name: "x_dependency", version: "0.1.0"}\n' > "$dependency/keel.mod"
+    cat > "$dependency/src/lib.keel" <<'KEEL'
+package x_dependency
+pub fn x_answer() -> i64 { return 42 }
+KEEL
+    cat > "$dependency/src/pg.keel" <<'KEEL'
+package x_dependency.pg
+pub fn x_pg_answer() -> i64 { return 42 }
+KEEL
+    cat > "$project/src/main.keel" <<'KEEL'
+package x_alias
+import x
+import x.pg
+pub fn main() -> i64 {
+    return x_answer() - x_pg_answer()
+}
+KEEL
+    "$stage0" fetch "$project"
+    verify build "$project" 0
+}
+
 verify_core() {
     verify_issue3
     verify_issue4
@@ -851,6 +901,8 @@ verify_core() {
     verify_fmt
     verify_runtime
     verify_extension_imports
+    verify_driver_imports
+    verify_x_dependency
     verify_stdlib_batteries
 }
 

@@ -331,7 +331,8 @@ void print_usage(std::ostream& out) {
 
 namespace fs = std::filesystem;
 
-int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay);
+int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
+                 const ProjectImportContext& project = {});
 
 // Tier 4 coroutine mode selected on the command line. The driver's Options
 // struct is shared with the build system, so the value is mirrored into the
@@ -540,6 +541,7 @@ std::string resolve_project_entry(const Options& options, const fs::path& root,
 int execute_project(Options options, const fs::path& root) {
     build::Manifest mod;
     const auto overlay = load_project_overlay(root, mod);
+    const ProjectImportContext project{root.string(), mod.has_dependency_alias("x")};
 
     // Build scripts and applications use paths relative to the project root.
     struct RestoreDirectory {
@@ -556,7 +558,7 @@ int execute_project(Options options, const fs::path& root) {
         int result = 0;
         for (const auto& test : layout.test_files) {
             options.input_path = test;
-            if (const auto status = execute_impl(options, &overlay); status != 0) result = status;
+            if (const auto status = execute_impl(options, &overlay, project); status != 0) result = status;
         }
         return result;
     }
@@ -570,7 +572,7 @@ int execute_project(Options options, const fs::path& root) {
         options.output_path += ".exe";
 #endif
     }
-    return execute_impl(options, &overlay);
+    return execute_impl(options, &overlay, project);
 }
 
 }  // namespace
@@ -593,7 +595,7 @@ SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
     if (subscriber.stop_requested()) return {};
     const auto revision = engine_.reserve_revision();
     auto pending = std::make_shared<SemanticAnalysis>();
-    ModuleLoader loader(pending->diagnostics, subscriber, overlay);
+    ModuleLoader loader(pending->diagnostics, subscriber, overlay, options.project);
     (void)loader.load(entry, pending->program);
     if (subscriber.stop_requested()) return {};
 
@@ -788,7 +790,8 @@ int run_cli(int argc, char** argv) {
 
 namespace {
 
-int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
+int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
+                 const ProjectImportContext& project) {
     if (opts.command == Options::Command::Lsp) {
 #if defined(_WIN32)
         const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
@@ -842,7 +845,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
                     if (directory) return execute_project(opts, root);
                     build::Manifest manifest;
                     const auto project_overlay = load_project_overlay(root, manifest);
-                    return execute_impl(opts, &project_overlay);
+                    return execute_impl(opts, &project_overlay, {root.string(), manifest.has_dependency_alias("x")});
                 }
                 if (root == root.parent_path()) break;
                 root = root.parent_path();
@@ -901,6 +904,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     query.dump_ast = opts.dump_ast;
     query.synthesize_tests = eff.command == Options::Command::Test;
     query.local_lints = eff.command == Options::Command::Lint || eff.command == Options::Command::Inspect;
+    query.project = project;
     static SemanticQuerySession compiler;
     const auto [snapshot, analysis] = compiler.analyze(eff.input_path, std::move(query), {}, overlay);
     const auto& prog = analysis->program;
@@ -1079,6 +1083,7 @@ struct HostProject {
     std::string cwd;
     std::string output;
     ModuleLoader::Overlay overlay;
+    bool x_dependency = false;
 };
 
 HostProject& host_project(int64_t handle) {
@@ -1422,11 +1427,12 @@ std::vector<FrontendSourceFile> collect_frontend_sources(const std::filesystem::
 
 // Bundled packages are read at build time and can live outside the project
 // tree. Labels are relative to each root so two worktrees can share a cache
-// key. Project-ancestor and CWD overrides are labelled by root index.
+// key. Additional roots are labelled by index.
 std::vector<FrontendSourceFile> collect_bundled_sources(
     const std::filesystem::path& project_root, const char* directory, std::string_view label) {
     std::vector<FrontendSourceFile> files;
     std::vector<std::filesystem::path> roots;
+    const bool extension_root = std::string_view(directory) == "x";
     const auto add_root = [&](const std::filesystem::path& candidate) {
         std::error_code error;
         if (!std::filesystem::is_directory(candidate, error)) return;
@@ -1452,29 +1458,54 @@ std::vector<FrontendSourceFile> collect_bundled_sources(
         if (parent.empty() || parent == ancestor) break;
         ancestor = parent;
     }
-    auto working = std::filesystem::current_path(error);
-    if (!error) add_root(working / directory);
+    if (!extension_root) {
+        auto working = std::filesystem::current_path(error);
+        if (!error) add_root(working / directory);
+    }
 
+    auto walk_options = std::filesystem::directory_options::skip_permission_denied;
+    if (extension_root) walk_options |= std::filesystem::directory_options::follow_directory_symlink;
     for (size_t root_index = 0; root_index < roots.size(); ++root_index) {
         const auto& root = roots[root_index];
         auto label_prefix = std::string(label);
         if (root_index != 0) label_prefix += "-" + std::to_string(root_index);
         label_prefix += "/";
         error.clear();
-        std::filesystem::recursive_directory_iterator iterator(
-            root, std::filesystem::directory_options::skip_permission_denied, error);
+        std::filesystem::recursive_directory_iterator iterator(root, walk_options, error);
         const std::filesystem::recursive_directory_iterator end;
+        std::vector<std::filesystem::path> canonical_ancestors{root};
         while (!error && iterator != end) {
             const auto path = iterator->path();
-            if (iterator->is_directory(error)) {
-                if (skip_frontend_directory(path.filename().string()))
+            std::error_code entry_error;
+            if (iterator->is_directory(entry_error)) {
+                if (skip_frontend_directory(path.filename().string())) {
                     iterator.disable_recursion_pending();
-            } else if (iterator->is_regular_file(error)) {
-                const auto extension = path.extension().string();
-                if (extension == ".keel" || extension == ".bmeta") {
-                    auto relative =
-                        std::filesystem::relative(path, root, error).generic_string();
-                    if (!error) files.push_back({label_prefix + relative, path});
+                } else if (extension_root) {
+                    // Check this branch only so two aliases of one directory
+                    // each retain their own import path in the fingerprint.
+                    canonical_ancestors.resize(static_cast<size_t>(iterator.depth()) + 1);
+                    auto canonical = std::filesystem::canonical(path, entry_error);
+                    if (entry_error || std::ranges::find(canonical_ancestors, canonical) != canonical_ancestors.end())
+                        iterator.disable_recursion_pending();
+                    else
+                        canonical_ancestors.push_back(std::move(canonical));
+                }
+            } else {
+                if (extension_root) iterator.disable_recursion_pending();
+                if (iterator->is_regular_file(entry_error)) {
+                    const auto extension = path.extension().string();
+                    if (extension == ".keel" || extension == ".bmeta") {
+                        auto target = std::filesystem::relative(path, root, entry_error).generic_string();
+                        if (!entry_error) {
+                            auto relative = extension_root ? path.lexically_relative(root).generic_string() : target;
+                            if (relative != target) {
+                                // Include both the mount and its resolved target.
+                                relative.push_back('\0');
+                                relative += target;
+                            }
+                            files.push_back({label_prefix + relative, path});
+                        }
+                    }
                 }
             }
             iterator.increment(error);
@@ -2601,6 +2632,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
         build::Manifest manifest;
         if (!root.empty()) project->overlay = load_project_overlay(root, manifest);
         project->root = root.generic_string();
+        project->x_dependency = manifest.has_dependency_alias("x");
         const std::string_view action(command);
         if (!directory) {
             project->inputs.push_back(path.generic_string());
@@ -2654,6 +2686,7 @@ extern "C" const char* keel_host_project_input(int64_t handle, int64_t index) {
 extern "C" const char* keel_host_project_output(int64_t handle) { return host_project(handle).output.c_str(); }
 extern "C" const char* keel_host_project_root(int64_t handle) { return host_project(handle).root.c_str(); }
 extern "C" const char* keel_host_project_cwd(int64_t handle) { return host_project(handle).cwd.c_str(); }
+extern "C" int64_t keel_host_project_x_dependency(int64_t handle) { return handle && host_project(handle).x_dependency; }
 
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
     if (!handle) return "";

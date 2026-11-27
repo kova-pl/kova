@@ -1188,6 +1188,26 @@ void test_fetch_global_package_cache() {
     check(fetch_dependencies(app, {.offline = true}, error), "offline fetch reuses the global package");
 }
 
+void test_tidy_x_dependency() {
+    TempDir tmp;
+    const auto project = tmp.path / "app";
+    write_file(tmp.path / "dependency/keel.mod", R"({name: "driver_dependency", version: "0.1.0"})");
+    write_file(tmp.path / "dependency/src/lib.keel", "package driver_dependency\n");
+    write_file(project / "src/main.keel", "package app\nimport x\nimport x.pg\n");
+    for (const std::string group : {"deps", "dev_deps", "build_deps"}) {
+        write_file(project / "keel.mod",
+            "{name: \"app\", version: \"0.1.0\", " + group +
+            ": {x: {package: \"driver_dependency\", path: \"../dependency\"}}}");
+        std::string error;
+        const auto report = tidy_project(project, {}, error);
+        check(error.empty(), error);
+        Manifest manifest;
+        check(parse_keel_mod(read_file(project / "keel.mod"), manifest, error), error);
+        check(report.removed_deps.empty() && manifest.has_dependency_alias("x"),
+              "tidy preserves a declared x alias in " + group);
+    }
+}
+
 void test_keelc_tidy() {
     TempDir tmp;
     const auto app = tmp.path / "app";
@@ -1834,6 +1854,7 @@ int main() {
         test_fetch_git_dependencies();
         test_fetch_global_package_cache();
         test_tidy_transitive_lock_hygiene();
+        test_tidy_x_dependency();
         test_build_graph();
         test_action_cache();
         test_global_cache_layout_and_sealing();

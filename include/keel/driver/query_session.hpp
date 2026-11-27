@@ -14,6 +14,7 @@ struct SemanticQueryOptions {
     bool dump_ast = false;
     bool synthesize_tests = false;
     bool local_lints = false;
+    ProjectImportContext project;
 };
 
 struct SemanticAnalysis {

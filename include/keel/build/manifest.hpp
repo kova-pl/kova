@@ -41,6 +41,10 @@ struct Manifest {
     std::map<std::string, ManifestDependency> deps;
     std::map<std::string, ManifestDependency> build_deps;
     std::map<std::string, ManifestDependency> dev_deps;
+
+    [[nodiscard]] bool has_dependency_alias(const std::string& alias) const {
+        return deps.contains(alias) || dev_deps.contains(alias) || build_deps.contains(alias);
+    }
 };
 
 struct WorkspaceManifest {

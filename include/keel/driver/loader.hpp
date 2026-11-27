@@ -38,14 +38,20 @@ struct LoadedProgram {
     [[nodiscard]] Location locate(Span span) const;
 };
 
+struct ProjectImportContext {
+    std::string root;
+    bool x_dependency = false;
+};
+
 // Recursively loads an entry `.keel` file and all local `import`ed modules in topological order.
 // Detects cyclic imports (E0150) and missing local modules (E0151).
 class ModuleLoader {
 public:
     using Overlay = std::unordered_map<std::string, std::string>;
 
-    explicit ModuleLoader(DiagEngine& diag, std::stop_token subscriber = {}, const Overlay* overlay = nullptr)
-        : diag_(diag), subscriber_(subscriber), overlay_(overlay) {}
+    explicit ModuleLoader(DiagEngine& diag, std::stop_token subscriber = {},
+                          const Overlay* overlay = nullptr, ProjectImportContext project = {})
+        : diag_(diag), subscriber_(subscriber), overlay_(overlay), project_(std::move(project)) {}
 
     [[nodiscard]] bool load(const std::string& entry_path, LoadedProgram& out);
 
@@ -53,8 +59,8 @@ private:
     DiagEngine& diag_;
     std::stop_token subscriber_;
     const Overlay* overlay_;
+    ProjectImportContext project_;
     std::string root_dir_;
-    std::string project_source_dir_;
     std::unordered_set<std::string> visiting_;
     std::unordered_set<std::string> visited_;
 

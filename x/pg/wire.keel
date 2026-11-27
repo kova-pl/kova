@@ -6,6 +6,7 @@ import types
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.encoding.{ByteString}
+import std.mem.{UnsafeCell}
 import std.net.{TcpStream, NetErr}
 import std.tls.{TlsStream}
 
@@ -171,34 +172,13 @@ impl PgWire {
     }
 }
 
-// Managed cells preserve mutation across concrete calls on the bootstrap ABI.
-trait PgSlot {
-    type Item
-    fn replace(mut self, value: Item) -> void
-}
-
-struct PgCell[T] {
-    value: T,
-}
-
-impl[T] PgSlot for PgCell[T] {
-    type Item = T
-    fn replace(mut self, value: T) -> void { self.value = value }
-}
-
-fn pg_store[T](mut cell: ref PgCell[T], value: T) -> void {
-    let slot: Option[dyn PgSlot[Item = T]] = Some(cell)
-    let mut target = slot orelse { return }
-    target.replace(value)
-}
-
 struct PgReadState {
     chunk: Option[ByteBuffer],
     offset: i64,
 }
 
 struct PgReader {
-    state: ref PgCell[PgReadState],
+    state: UnsafeCell[PgReadState],
 }
 
 struct PgMessage {
@@ -209,22 +189,22 @@ struct PgMessage {
 impl PgReader {
     fn create() -> PgReader {
         let initial = PgReadState { chunk: None, offset: 0 }
-        return PgReader { state: new PgCell[PgReadState] { value: initial } }
+        return PgReader { state: UnsafeCell[PgReadState].create(initial) }
     }
 
     fn clear(self) -> void {
-        if let Some(chunk) = self.state.value.chunk { chunk.destroy() }
-        pg_store[PgReadState](self.state, PgReadState { chunk: None, offset: 0 })
+        if let Some(chunk) = self.state.get().chunk { chunk.destroy() }
+        self.state.set(PgReadState { chunk: None, offset: 0 })
     }
 
     fn fill(self, wire: PgWire) -> Result[ByteBuffer, PgError] {
-        let state = self.state.value
+        let state = self.state.get()
         if let Some(chunk) = state.chunk {
             if state.offset < chunk.len() { return Ok(chunk) }
         }
         self.clear()
         let chunk = try wire.recv(8192)
-        pg_store[PgReadState](self.state, PgReadState { chunk: Some(chunk), offset: 0 })
+        self.state.set(PgReadState { chunk: Some(chunk), offset: 0 })
         return Ok(chunk)
     }
 
@@ -232,14 +212,14 @@ impl PgReader {
         let mut left = size
         while left > 0 {
             let data = try self.fill(wire)
-            let start = self.state.value.offset
+            let start = self.state.get().offset
             let available = data.len() - start
             let count = if available < left { available } else { left }
             let part = data.slice(start, start + count) catch |_| { return Err(pg_memory()) }
             let appended = output.append_bytes(part)
             part.destroy()
             appended catch |_| { return Err(pg_memory()) }
-            pg_store[PgReadState](self.state, PgReadState { chunk: Some(data), offset: start + count })
+            self.state.set(PgReadState { chunk: Some(data), offset: start + count })
             left -= count
         }
         return Ok(void)

@@ -9,6 +9,7 @@ import auth
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec, HashMap}
 import std.encoding.{ByteString}
+import std.mem.{UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream}
 
@@ -114,12 +115,12 @@ struct PgSession {
 // One owner serializes exchanges. Server errors preserve synchronization.
 // Transport and framing failures close the connection.
 // Deliberately not `@unique`: the session lives behind a shared
-// `ref PgCell[PgSession]`, so the value is already an alias-capable handle and
+// `UnsafeCell[PgSession]`, so the value is already an alias-capable handle and
 // every read borrows it (`query`, `exec`, `close`). Linearising it would fight
 // that interior mutability; `close()` remains the caller's obligation.
 pub struct PgClient {
     reader: PgReader,
-    state: ref PgCell[PgSession],
+    state: UnsafeCell[PgSession],
 }
 
 impl PgClient {
@@ -150,7 +151,7 @@ impl PgClient {
         let session = PgSession {
             wire: Some(wire), params: HashMap[String, String].create(), backend_key: None, status: PgTxStatus.Idle,
         }
-        let client = PgClient { reader: PgReader.create(), state: new PgCell[PgSession] { value: session } }
+        let client = PgClient { reader: PgReader.create(), state: UnsafeCell[PgSession].create(session) }
         client.start(wire, config) catch |error| {
             client.disconnect()
             return Err(error)
@@ -195,7 +196,7 @@ impl PgClient {
         let name = try pg_read_cstring(body, 0)
         let value = try pg_read_cstring(body, name.next)
         if name.text == "" || value.next != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
-        let params = self.state.value.params
+        let params = self.state.get().params
         if params.len() == 128 && !params.contains(name.text) { return Err(pg_limit()) }
         let _previous = params.insert(name.text, value.text)
         return Ok(void)
@@ -203,37 +204,37 @@ impl PgClient {
 
     fn update_key(self, body: ByteBuffer) -> Result[void, PgError] {
         if body.len() != 8 { return Err(pg_protocol("invalid BackendKeyData")) }
-        let mut state = self.state.value
+        let mut state = self.state.get()
         state.backend_key = Some(PgBackendKey {
             process_id: try pg_uint_at(body, 0, 4),
             secret_key: try pg_uint_at(body, 4, 4),
         })
-        pg_store[PgSession](self.state, state)
+        self.state.set(state)
         return Ok(void)
     }
 
     fn update_ready(self, body: ByteBuffer) -> Result[void, PgError] {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         state.status = try pg_ready(body)
-        pg_store[PgSession](self.state, state)
+        self.state.set(state)
         return Ok(void)
     }
 
     pub fn parameter(self, name: String) -> Option[String] {
-        if self.state.value.wire == None { return None }
-        return self.state.value.params.get(name)
+        if self.state.get().wire == None { return None }
+        return self.state.get().params.get(name)
     }
 
-    pub fn backend_key(self) -> Option[PgBackendKey] { return self.state.value.backend_key }
+    pub fn backend_key(self) -> Option[PgBackendKey] { return self.state.get().backend_key }
 
-    pub fn transaction_status(self) -> PgTxStatus { return self.state.value.status }
+    pub fn transaction_status(self) -> PgTxStatus { return self.state.get().status }
 
     fn disconnect(self) -> void {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if let Some(wire) = state.wire {
             state.wire = None
             state.backend_key = None
-            pg_store[PgSession](self.state, state)
+            self.state.set(state)
             self.reader.clear()
             state.params.destroy()
             wire.close()
@@ -241,7 +242,7 @@ impl PgClient {
     }
 
     pub fn close(self) -> Result[void, PgError] {
-        let wire = self.state.value.wire orelse { return Ok(void) }
+        let wire = self.state.get().wire orelse { return Ok(void) }
         defer self.disconnect()
         let out = try pg_bytes(5)
         defer out.destroy()
@@ -291,7 +292,7 @@ impl PgClient {
     }
 
     fn exchange(self, out: ByteBuffer, extended: bool) -> Result[PgRows, PgError] {
-        let wire = self.state.value.wire orelse { return Err(pg_closed()) }
+        let wire = self.state.get().wire orelse { return Err(pg_closed()) }
         wire.write_all(out) catch |error| {
             self.disconnect()
             return Err(error)

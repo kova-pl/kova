@@ -601,6 +601,60 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
+    """Verify cache invalidation for an edit and a retarget of a linked x package."""
+    with tempfile.TemporaryDirectory(prefix="keel-cache-x-link-") as directory:
+        root = Path(directory)
+        workspace = root / "app"
+        target = root / "driver"
+        target.mkdir()
+        (workspace / "src").mkdir(parents=True)
+        (workspace / "x").mkdir()
+        (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
+        (workspace / "src/main.keel").write_text(
+            "package bench_monorepo\nimport x.probe\n"
+            "pub fn main() -> i64 { println(marker())\nreturn 0 }\n",
+            encoding="utf-8",
+        )
+        mount = workspace / "x/probe"
+        try:
+            mount.symlink_to(target, target_is_directory=True)
+            (target / "cycle").symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                return ["bundled symlink: skipped (Windows symlink privilege required)"]
+            raise
+
+        source = target / "probe.keel"
+        template = 'package x.probe\npub fn marker() -> String { return "%s" }\n'
+        source.write_text(template % "original", encoding="utf-8")
+        output = workspace / ("probe.exe" if os.name == "nt" else "probe")
+
+        def build() -> dict[str, int]:
+            return run_build(keelc, workspace, output, root / "cache")[1]
+
+        build()
+        if build()["frontend_whole_hits"] != 1:
+            raise SystemExit("bundled symlink: unchanged sources missed the whole-program cache")
+        source.write_text(template % "edited", encoding="utf-8")
+        edited = build()
+        if edited["frontend_whole_hits"] or edited["frontend_patch_hits"]:
+            raise SystemExit("bundled symlink: editing the target reused stale frontend KIR")
+        if subprocess.check_output([str(output)], text=True).strip() != "edited":
+            raise SystemExit("bundled symlink: the rebuilt program used the old source")
+
+        replacement = root / "replacement"
+        replacement.mkdir()
+        shutil.copyfile(source, replacement / source.name)
+        (target / "cycle").unlink()
+        mount.unlink()
+        mount.symlink_to(replacement, target_is_directory=True)
+        retargeted = build()
+        if retargeted["frontend_whole_hits"] or retargeted["frontend_patch_hits"]:
+            raise SystemExit("bundled symlink: changing the mount target reused frontend KIR")
+        return ["bundled symlink: source edits and mount retargets invalidate the frontend cache"]
+
+
 def mutate_compiler(keelc: str) -> str | None:
     """Return a runnable copy of `keelc` with different bytes, or None."""
     installer = shutil.which("install_name_tool")
@@ -755,6 +809,7 @@ def main() -> int:
             print()
             notes = cache_self_test(keelc)
             notes += bundled_invalidation_test(keelc)
+            notes += bundled_symlink_invalidation_test(keelc)
             for note in notes:
                 print(f"[cache-self-test] {note}")
             print("[cache-self-test] all scenarios passed")

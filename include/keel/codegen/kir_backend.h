@@ -52,6 +52,7 @@ int64_t keel_host_project_input_count(int64_t project);
 const char* keel_host_project_input(int64_t project, int64_t index);
 const char* keel_host_project_output(int64_t project);
 const char* keel_host_project_root(int64_t project);
+int64_t keel_host_project_x_dependency(int64_t project);
 const char* keel_host_project_cwd(int64_t project);
 const char* keel_host_source_path(int64_t project, const char* candidate);
 const char* keel_host_source_text(int64_t project, const char* path);

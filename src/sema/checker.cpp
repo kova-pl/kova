@@ -369,10 +369,15 @@ bool legacy_fixture(const DeclNode& decl, std::string_view fixture) {
 }
 
 bool legacy_std_source(const DeclNode& decl) {
-    if (!decl.package_name.starts_with("std.") || decl.source_path.empty()) return false;
-    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    namespace fs = std::filesystem;
+    const bool standard = decl.package_name.starts_with("std.");
+    const bool driver = decl.package_name == "x.pg" || decl.package_name == "x.redis";
+    if ((!standard && !driver) || decl.source_path.empty()) return false;
+    const auto root = fs::path(__FILE__).parent_path().parent_path().parent_path();
     std::error_code error;
-    const auto relative = std::filesystem::relative(decl.source_path, root / "std", error);
+    auto relative = fs::relative(decl.source_path, standard ? root / "std" : root, error);
+    if (!error && driver)
+        relative = relative.lexically_relative(fs::path("x") / decl.package_name.substr(2));
     return !error && !relative.empty() && *relative.begin() != ".." && relative.extension() == ".keel";
 }
 

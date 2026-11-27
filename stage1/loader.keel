@@ -42,15 +42,7 @@ fn find_indexed_loaded_path(index: i64, paths: i64, path: String) -> i64 {
     return sym_index_find(index, path)
 }
 
-// Bundled packages are normally nested (`x/pg/pg.keel`), but a package
-// may also expose a flat submodule (`std/http/sse.keel`). Resolve one suffix
-// through installed, ancestor, local, and source roots in priority order.
-fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String) -> String {
-    let installed = unsafe { keel_backend_installed_root() }
-    if !str_eq(installed, "") {
-        let candidate = overlay_candidate(st, path_join(installed, suffix))
-        if !str_eq(candidate, "") { return candidate }
-    }
+fn resolve_ancestor_path(st: CompilerState, dir: String, suffix: String) -> String {
     let mut ancestor = dir
     while true {
         let candidate = overlay_candidate(st, path_join(ancestor, suffix))
@@ -63,7 +55,20 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String) -> Strin
         }
         ancestor = parent
     }
-    let local = overlay_candidate(st, suffix)
+    return ""
+}
+
+// Resolve each bundled layout through installed, ancestor, project and source roots.
+fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_root: String) -> String {
+    let installed = unsafe { keel_backend_installed_root() }
+    if !str_eq(installed, "") {
+        let candidate = overlay_candidate(st, path_join(installed, suffix))
+        if !str_eq(candidate, "") { return candidate }
+    }
+    let resolved = resolve_ancestor_path(st, dir, suffix)
+    if !str_eq(resolved, "") { return resolved }
+    let local = if str_eq(project_root, "") { overlay_candidate(st, suffix) }
+                else { resolve_ancestor_path(st, project_root, suffix) }
     if !str_eq(local, "") {
         return local
     }
@@ -71,11 +76,12 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String) -> Strin
     return overlay_candidate(st, path_join(source_root, suffix))
 }
 
-fn resolve_bundled_import(st: CompilerState, dir: String, relative: String, leaf: String, extension: String) -> String {
+fn resolve_bundled_import(st: CompilerState, dir: String, relative: String, leaf: String,
+                          extension: String, project_root: String) -> String {
     let nested = relative ++ "/" ++ leaf ++ extension
-    let resolved = resolve_bundled_path(st, dir, nested)
+    let resolved = resolve_bundled_path(st, dir, nested, project_root)
     if !str_eq(resolved, "") { return resolved }
-    return resolve_bundled_path(st, dir, relative ++ extension)
+    return resolve_bundled_path(st, dir, relative ++ extension, project_root)
 }
 
 fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
@@ -83,6 +89,14 @@ fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
     if !str_eq(local, "") { return local }
     let virtual_path = unsafe { keel_host_source_path(project, path) }
     return str_slice(virtual_path, 0, str_len(virtual_path))
+}
+
+fn resolve_x_dependency(st: CompilerState, project: i64, root: String, relative: String, leaf: String,
+                        extension: String) -> String {
+    let base = path_join(path_join(root, "src"), relative)
+    let flat = source_candidate(st, project, base ++ extension)
+    if !str_eq(flat, "") { return flat }
+    return source_candidate(st, project, path_join(base, leaf ++ extension))
 }
 
 fn overlay_candidate(st: CompilerState, path: String) -> String {
@@ -295,15 +309,28 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         let next = cur_pos(st)
 
         let mut resolved = ""
-        if str_eq(first, "std") || str_eq(first, "x") {
-            resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel")
+        let x_package = str_eq(first, "x") && !str_eq(name, first)
+        if str_eq(first, "std") || x_package {
+            let mut project_root = ""
+            if x_package && project != 0 {
+                project_root = unsafe { keel_host_project_root(project) }
+                if unsafe { keel_host_project_x_dependency(project) } != 0 {
+                    resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".keel")
+                    if str_eq(resolved, "") {
+                        resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".bmeta")
+                    }
+                }
+            }
             if str_eq(resolved, "") {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta")
+                resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", project_root)
+            }
+            if str_eq(resolved, "") {
+                resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
             }
         } else {
             resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
-                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel")
+                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
             }
             if str_eq(resolved, "") {
                 resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".bmeta")
@@ -395,7 +422,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
 
 fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,
                       relative: String, leaf: String, logical: String) -> bool {
-    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel")
+    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel", "")
     if str_eq(path, "") {
         report_error_at(st, token, "E0151", recipe ++ " derive requires the bundled " ++ logical ++ " module")
         return false

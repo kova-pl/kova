@@ -7,13 +7,14 @@ import resp
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream}
 
 // A batch owns a copy of every queued argument. Flush drains the queue.
 // Failed queue calls leave previously queued requests intact.
 pub struct RedisPipeline {
-    state: ref RedisCell[RedisBatch],
+    state: UnsafeCell[RedisBatch],
 }
 
 struct RedisBatch {
@@ -24,11 +25,11 @@ struct RedisBatch {
 impl RedisPipeline {
     pub fn create() -> RedisPipeline {
         let empty = RedisBatch { bytes: None, count: 0 }
-        return RedisPipeline { state: new RedisCell[RedisBatch] { value: empty } }
+        return RedisPipeline { state: UnsafeCell[RedisBatch].create(empty) }
     }
 
     pub fn queue(self, args: Vec[RedisArg]) -> Result[void, RedisErr] {
-        let mut batch = self.state.value
+        let mut batch = self.state.get()
         if batch.count == max_commands() { return Err(RedisErr.FrameTooLarge) }
         let frame = Bytes.create() catch |error| { return Err(redis_memory(error)) }
         encode_args(frame, args) catch |error| {
@@ -43,15 +44,15 @@ impl RedisPipeline {
             batch.bytes = Some(frame)
         }
         batch.count += 1
-        store[RedisBatch](self.state, batch)
+        self.state.set(batch)
         return Ok(void)
     }
 
-    pub fn len(self) -> i64 { return self.state.value.count }
+    pub fn len(self) -> i64 { return self.state.get().count }
 
     fn take(self) -> RedisBatch {
-        let batch = self.state.value
-        store[RedisBatch](self.state, RedisBatch { bytes: None, count: 0 })
+        let batch = self.state.get()
+        self.state.set(RedisBatch { bytes: None, count: 0 })
         return batch
     }
 
@@ -78,11 +79,11 @@ impl RedisReplies {
 // Use one owner and one in-flight exchange. Transport and framing failures
 // close the connection. A complete server error leaves it synchronized.
 // Deliberately not `@unique`: the wire and push buffers live behind a shared
-// `ref RedisCell[RedisClientState]`, so the client is a borrowable handle by
+// `UnsafeCell[RedisClientState]`, so the client is a borrowable handle by
 // design. `close()` stays the caller's obligation.
 pub struct RedisClient {
     reader: RedisReader,
-    state: ref RedisCell[RedisClientState],
+    state: UnsafeCell[RedisClientState],
 }
 
 struct RedisClientState {
@@ -95,7 +96,7 @@ struct RedisClientState {
 impl RedisClient {
     fn from_wire(wire: RedisWire) -> RedisClient {
         let initial = RedisClientState { wire: Some(wire), pushes: None, push_bytes: 0, push_aggregates: 0 }
-        return RedisClient { reader: RedisReader.create(), state: new RedisCell[RedisClientState] { value: initial } }
+        return RedisClient { reader: RedisReader.create(), state: UnsafeCell[RedisClientState].create(initial) }
     }
 
     pub fn connect(host: String, port: i64) -> Result[RedisClient, RedisErr] {
@@ -113,10 +114,10 @@ impl RedisClient {
     }
 
     pub fn close(self) -> void {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if let Some(wire) = state.wire {
             state.wire = None
-            store[RedisClientState](self.state, state)
+            self.state.set(state)
             wire.close()
         }
         self.reader.clear()
@@ -126,23 +127,23 @@ impl RedisClient {
     // Closing frees buffered pushes in place: moving a `@unique`
     // `RedisReplies` out of an `if let` payload would be a borrow.
     fn drain_pushes(self) -> void {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         if let Some(items) = state.pushes { destroy_values(items) }
         state.pushes = None
         state.push_bytes = 0
         state.push_aggregates = 0
-        store[RedisClientState](self.state, state)
+        self.state.set(state)
     }
 
     // Pushes encountered while reading replies are delivered separately,
     // in wire order, so they cannot take a position in a pipeline.
     pub fn take_pushes(self) -> Option[RedisReplies] {
-        let mut state = self.state.value
+        let mut state = self.state.get()
         let pending = state.pushes
         state.pushes = None
         state.push_bytes = 0
         state.push_aggregates = 0
-        store[RedisClientState](self.state, state)
+        self.state.set(state)
         return match pending {
             Some(items) => Some(RedisReplies { items: items }),
             None => None,
@@ -151,15 +152,15 @@ impl RedisClient {
 
     fn read_reply(self, wire: RedisWire) -> Result[RedisValue, RedisErr] {
         while true {
-            let before = self.reader.state.value.remaining
-            let aggregates = self.reader.state.value.aggregates
+            let before = self.reader.state.get().remaining
+            let aggregates = self.reader.state.get().aggregates
             let tag = try self.reader.byte(wire)
             let reply = try self.reader.value(wire, tag, 0, true)
             match reply.data() {
                 RedisValue.Push(_) => {
-                    let mut state = self.state.value
-                    state.push_bytes += before - self.reader.state.value.remaining
-                    state.push_aggregates += self.reader.state.value.aggregates - aggregates
+                    let mut state = self.state.get()
+                    state.push_bytes += before - self.reader.state.get().remaining
+                    state.push_aggregates += self.reader.state.get().aggregates - aggregates
                     if state.push_bytes > max_wire_bytes() || state.push_aggregates > max_aggregates() {
                         reply.destroy()
                         return Err(RedisErr.FrameTooLarge)
@@ -167,7 +168,7 @@ impl RedisClient {
                     let pending = state.pushes orelse { Vec[RedisValue].create() }
                     pending.push(reply)
                     state.pushes = Some(pending)
-                    store[RedisClientState](self.state, state)
+                    self.state.set(state)
                 },
                 _ => { return Ok(reply) },
             }
@@ -185,7 +186,7 @@ impl RedisClient {
     }
 
     fn exchange(self, request: ByteBuffer) -> Result[RedisValue, RedisErr] {
-        let wire = self.state.value.wire orelse { return Err(RedisErr.Closed) }
+        let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
         try self.write(wire, request)
         let reply = self.read_reply(wire) catch |error| {
             self.close()
@@ -201,7 +202,7 @@ impl RedisClient {
     // Send the batch in one write when the transport accepts the whole buffer.
     // Once a write starts, the batch is drained even if the exchange fails.
     pub fn flush(self, pipeline: RedisPipeline) -> Result[RedisReplies, RedisErr] {
-        let wire = self.state.value.wire orelse { return Err(RedisErr.Closed) }
+        let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
         let batch = pipeline.take()
         if let Some(bytes) = batch.bytes {
             defer bytes.destroy()

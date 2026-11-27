@@ -101,12 +101,14 @@ bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
     fs::path abs_entry = fs::weakly_canonical(fs::path(entry_path), ec);
     if (ec) abs_entry = fs::path(entry_path);
     root_dir_ = abs_entry.parent_path().string();
-    for (auto dir = abs_entry.parent_path(); !dir.empty(); dir = dir.parent_path()) {
-        if (fs::is_regular_file(dir / "keel.mod", ec)) {
-            project_source_dir_ = (dir / "src").string();
-            break;
+    if (project_.root.empty()) {
+        for (auto dir = abs_entry.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+            if (fs::is_regular_file(dir / "keel.mod", ec)) {
+                project_.root = dir.string();
+                break;
+            }
+            if (dir == dir.parent_path()) break;
         }
-        if (dir == dir.parent_path()) break;
     }
     return load_file(abs_entry.string(), out);
 }
@@ -120,20 +122,39 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     const auto exists = [&](const fs::path& candidate) {
         return fs::is_regular_file(candidate) || (overlay_ && overlay_->contains(canonical(candidate)));
     };
-    const bool extension_package = import_path.front() == "x";
+    const bool extension_package = import_path.front() == "x" && import_path.size() > 1;
+    const auto project_source = fs::path(project_.root) / "src";
+    if (extension_package && project_.x_dependency) {
+        for (const auto* extension : {".keel", ".bmeta"}) {
+            for (const auto& candidate : {
+                     project_source / (rel.string() + extension),
+                     project_source / rel / (import_path.back() + extension)}) {
+                if (exists(candidate)) return canonical(candidate);
+            }
+        }
+    }
     if (import_path.front() == "std" || extension_package) {
         const fs::path source_root = keel_backend_source_root();
         const fs::path executable_dir = codegen::LlvmBackend::executable_directory();
         const fs::path installed_root = extension_package ? keel_backend_installed_root() : "";
-        const auto resolve = [&](const fs::path& suffix) -> std::string {
-            if (!installed_root.empty() && exists(installed_root / suffix))
-                return canonical(installed_root / suffix);
-            for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
+        const auto resolve_ancestors = [&](fs::path dir, const fs::path& suffix) -> std::string {
+            for (; !dir.empty(); dir = dir.parent_path()) {
                 const auto candidate = dir / suffix;
                 if (exists(candidate)) return canonical(candidate);
                 if (dir == dir.parent_path()) break;
             }
-            if (exists(suffix)) return canonical(suffix);
+            return {};
+        };
+        const auto resolve = [&](const fs::path& suffix) -> std::string {
+            if (!installed_root.empty() && exists(installed_root / suffix))
+                return canonical(installed_root / suffix);
+            if (auto path = resolve_ancestors(fs::path(current_file).parent_path(), suffix); !path.empty())
+                return path;
+            if (extension_package && !project_.root.empty()) {
+                if (auto path = resolve_ancestors(project_.root, suffix); !path.empty()) return path;
+            } else if (exists(suffix)) {
+                return canonical(suffix);
+            }
             const auto installed = executable_dir.parent_path() / suffix;
             if (!extension_package && !executable_dir.empty() && exists(installed))
                 return canonical(installed);
@@ -149,6 +170,12 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
                     return path;
             }
         }
+        if (!extension_package) {
+            for (const auto* extension : {".keel", ".bmeta"}) {
+                if (auto path = resolve(rel.string() + extension); !path.empty())
+                    return path;
+            }
+        }
         return {};
     }
 
@@ -157,9 +184,9 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
         fs::path(root_dir_) / rel,
         fs::path(root_dir_) / import_path.back(),
     };
-    if (!project_source_dir_.empty()) {
-        candidates.push_back(fs::path(project_source_dir_) / rel);
-        candidates.push_back(fs::path(project_source_dir_) / import_path.back());
+    if (!project_.root.empty()) {
+        candidates.push_back(project_source / rel);
+        candidates.push_back(project_source / import_path.back());
     }
     for (const auto* extension : {".keel", ".bmeta"}) {
         for (auto candidate : candidates) {

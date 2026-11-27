@@ -946,7 +946,11 @@ inline void print_report(const TidyReport& report, bool check_only, bool json) {
     own_packages.insert(scan.package_paths.begin(), scan.package_paths.end());
     std::set<std::string> external_imports;
     for (const auto& imported : scan.imports) {
-        if (imported == "std" || imported == "x" || imported.empty()) continue;
+        if (imported == "std" || imported.empty()) continue;
+        if (imported == "x") {
+            if (manifest.has_dependency_alias(imported)) external_imports.insert(imported);
+            continue;
+        }
         std::string full = imported;
         for (const auto& path : scan.import_paths) {
             if (path == imported || path.starts_with(imported + ".")) {
