@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
-import {readFile} from "node:fs/promises"
+import {mkdir, readFile} from "node:fs/promises"
 import {createServer} from "node:http"
 import {once} from "node:events"
 import {join} from "node:path"
@@ -105,17 +105,75 @@ const server = createServer((request, response) => {
 server.listen(0, "127.0.0.1")
 await once(server, "listening")
 const origin = "http://127.0.0.1:" + server.address().port
+const crashDumpsDir = join(profileDir, "crash-dumps")
+await mkdir(crashDumpsDir, {recursive: true})
 const browser = spawn(chrome, ["--headless=new", "--remote-debugging-port=0",
-  "--user-data-dir=" + profileDir, "--no-first-run", "--no-default-browser-check",
+  "--user-data-dir=" + profileDir, "--crash-dumps-dir=" + crashDumpsDir,
+  "--no-first-run", "--no-default-browser-check",
   "--disable-background-networking", "--disable-component-update", "--disable-extensions", "about:blank"],
-{stdio: ["ignore", "ignore", "pipe"]})
+{stdio: ["ignore", "ignore", "pipe"], detached: true})
 let chromeLog = ""
 let chromeError
 browser.once("error", error => { chromeError = error })
 browser.stderr.setEncoding("utf8").on("data", chunk => { chromeLog = (chromeLog + chunk).slice(-8192) })
-const closed = new Promise(resolve => browser.once("close", resolve))
 const errors = []
 let cdp
+
+function chromeGone() {
+  return browser.exitCode !== null || browser.signalCode !== null
+}
+
+function chromeGroupAlive() {
+  if (browser.pid === undefined) return false
+  if (process.platform === "win32") return !chromeGone()
+  try {
+    process.kill(-browser.pid, 0)
+    return true
+  } catch (error) {
+    return error.code !== "ESRCH"
+  }
+}
+
+function signalChrome(signal) {
+  if (browser.pid === undefined) return
+  try {
+    if (process.platform === "win32") browser.kill(signal)
+    else process.kill(-browser.pid, signal)
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error
+  }
+}
+
+async function waitForChromeGroup(limitMs) {
+  const deadline = performance.now() + limitMs
+  while (performance.now() < deadline) {
+    if (!chromeGroupAlive()) return true
+    await delay(20)
+  }
+  return !chromeGroupAlive()
+}
+
+async function terminateChrome() {
+  try {
+    if (cdp && !chromeGone()) {
+      await Promise.race([
+        cdp.send("Browser.close", {}, 1000).catch(() => {}),
+        delay(1000),
+      ])
+    }
+  } finally {
+    cdp?.socket.close()
+    if (!(await waitForChromeGroup(250))) {
+      signalChrome("SIGTERM")
+      if (!(await waitForChromeGroup(1000))) {
+        signalChrome("SIGKILL")
+        await waitForChromeGroup(500)
+      }
+    }
+    browser.stderr.destroy()
+    browser.unref()
+  }
+}
 
 try {
   const port = await eventually(async () => {
@@ -178,11 +236,7 @@ try {
 } catch (error) {
   throw new Error("Chrome benchmark failed\n" + chromeLog + "\n" + JSON.stringify(errors), {cause: error})
 } finally {
-  cdp?.socket.close()
-  browser.kill("SIGTERM")
-  const timer = setTimeout(() => browser.kill("SIGKILL"), 2000)
-  await closed
-  clearTimeout(timer)
+  await terminateChrome()
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))
 }

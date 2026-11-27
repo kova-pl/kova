@@ -30,6 +30,24 @@ function createRows(count) {
   return fragment
 }
 
+function hydrateRows(rows) {
+  const bindings = new Map()
+  for (const [index, row] of rows.entries()) {
+    const id = String(index + 1001)
+    const cell = row.cells[0]
+    check(row.childElementCount === 1 && row.cells.length === 1 && cell.tagName === "TD" &&
+          cell.getAttribute("data-keel-node") === "21" &&
+          cell.getAttribute("aria-label") === label(id), "SSR row structure")
+    const children = Array.from(cell.childNodes)
+    check(children.length === 3 && children[0].nodeType === Node.COMMENT_NODE &&
+          children[0].data.trim() === "k:21" && children[1].nodeType === Node.TEXT_NODE &&
+          children[1].nodeValue === label(id) && children[2].nodeType === Node.COMMENT_NODE &&
+          children[2].data.trim() === "/k:21", "SSR cell structure")
+    bindings.set(id, {row, cell, text: children[1]})
+  }
+  return bindings
+}
+
 function replaceRows(fragment) {
   body.replaceChildren(comment("k:10"), fragment, comment("/k:10"))
 }
@@ -48,6 +66,7 @@ function handle(value) {
 
 let loader
 let state
+let hydratedRows
 if (resume) {
   loader = await import("/keel-ui-resume.mjs")
   state = loader.resumeKeelRoot(root, {
@@ -64,14 +83,20 @@ if (resume) {
     },
   })
 } else {
-  replaceRows(createRows(expectedRows))
+  hydratedRows = hydrateRows(initial)
+  check(hydratedRows.size === expectedRows, "SSR hydration row count")
   button.addEventListener("click", () => handle(21 * 2))
 }
 const readyMs = performance.now()
 const sameRows = Array.from(body.rows)
   .filter((row, i) => row === initial[i]).length
 check(initial.length === expectedRows && body.rows.length === expectedRows, "cold table row count")
-check(sameRows === (resume ? expectedRows : 0), "boot row identity")
+check(sameRows === expectedRows, "boot row identity")
+check(resume || initial.every((row, i) => {
+  const binding = hydratedRows.get(String(i + 1001))
+  return binding.row === row && binding.cell === body.rows[i].cells[0] &&
+    binding.text === binding.cell.childNodes[1]
+}), "hydrated node identity")
 check(document.querySelector("#app script") === null && body.rows[0].cells[0].textContent === label(1001) &&
       body.rows[0].cells[0].getAttribute("aria-label") === label(1001), "escaped SSR payload")
 await paint()

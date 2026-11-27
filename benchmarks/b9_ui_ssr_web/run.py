@@ -28,6 +28,13 @@ CHROME_MAC = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 LOADER = ROOT / "std/wasm/loader/keel-ui-resume.mjs"
 SSR_ROWS = 1000
 OPERATIONS = ("create", "update", "swap", "select", "clear")
+SSR_OUTPUT_STORAGE = {
+    "keel": "reused",
+    "go_template": "fresh",
+    "go_builder": "fresh",
+    "rust": "reused",
+    "node": "fresh",
+}
 
 
 def require(condition, message):
@@ -358,11 +365,13 @@ def report_markdown(report, json_sha256):
     for profile, data in ssr["profiles"].items():
         for renderer, stats in data["renderers"].items():
             allocs = stats.get("heap_allocations_per_render")
-            rows.append((profile, renderer, f"{stats['render_us']['median']:.2f}",
+            rows.append((profile, renderer, SSR_OUTPUT_STORAGE[renderer],
+                         f"{stats['render_us']['median']:.2f}",
                          f"{stats['renders_per_second']['median']:,.0f}",
                          f"{stats['peak_rss_bytes']['max'] / 2**20:.2f}",
                          f"{allocs['median']:.2f}" if allocs else "—"))
-    table(lines, ("Profile", "Renderer", "Median µs/render", "Renders/s", "Peak RSS MiB", "C++ new calls/render"), rows)
+    table(lines, ("Profile", "Renderer", "Output storage", "Median µs/render", "Renders/s",
+                  "Peak RSS MiB", "C++ new calls/render"), rows)
     lines.extend(f"- {profile} SHA-256 `{data['html_sha256']}` ({data['html_bytes']:,} bytes)"
                  for profile, data in ssr["profiles"].items())
     browser = metrics["browser"]
@@ -419,16 +428,31 @@ def publish_reports(report, directory):
                 file.flush()
                 os.fsync(file.fileno())
         previous_json = Path(staging) / "previous.json"
+        previous_md = Path(staging) / "previous.md"
+        had_json, had_markdown = json_path.exists(), md_path.exists()
         if json_path.exists():
             os.link(json_path, previous_json)
-        os.replace(staged_json, json_path)
+        if md_path.exists():
+            os.link(md_path, previous_md)
+        staged_md_stat = staged_md.stat()
         try:
+            os.replace(staged_json, json_path)
             os.replace(staged_md, md_path)
-        except OSError:
-            if previous_json.exists():
+        except BaseException:
+            if had_json:
                 os.replace(previous_json, json_path)
             else:
-                json_path.unlink()
+                json_path.unlink(missing_ok=True)
+            try:
+                current_md = md_path.stat()
+            except FileNotFoundError:
+                current_md = None
+            if current_md is not None and (current_md.st_dev, current_md.st_ino) == (
+                    staged_md_stat.st_dev, staged_md_stat.st_ino):
+                if had_markdown:
+                    os.replace(previous_md, md_path)
+                else:
+                    md_path.unlink(missing_ok=True)
             raise
 
 
@@ -440,7 +464,9 @@ def verify_sync(directory):
     require(isinstance(report, dict) and report.get("schema_version") == "1.0"
             and report.get("suite") == SUITE.name and isinstance(report.get("provenance"), dict),
             "invalid B9 report schema")
-    digest = sha256(json_data)
+    canonical_json = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+    require(canonical_json == json_data, "results.json is not canonical deterministic JSON")
+    digest = sha256(canonical_json)
     require(f"Report JSON SHA-256 `{digest}`\n".encode() in markdown, "report JSON SHA-256 mismatch")
     require(report_markdown(report, digest).encode() == markdown,
             "Markdown does not match the report metrics or provenance")
