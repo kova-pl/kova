@@ -217,9 +217,21 @@ function patchNode(state, op) {
       else if (Object.hasOwn(direct, name)) node[direct[name]] = name === "classname" ? String(value ?? "") : value
       else return
       break
-    case OP_SET_TEXT:
-      node.textContent = String(value ?? "")
+    case OP_SET_TEXT: {
+      const text = String(value ?? "")
+      if (node.tagName === "IMG") node.setAttribute("alt", text)
+      else if (node.tagName === "INPUT") node.value = text
+      else {
+        const id = localId(node)
+        const ranges = Array.from(pairAnchors(children(node)).values())
+        const matches = ranges.filter(range => range.id === id && range.end)
+        if (matches.length !== 1) return
+        const range = matches[0]
+        removeNodes(state, node, contents(range))
+        if (text) node.insertBefore(node.ownerDocument.createTextNode(text), range.end)
+      }
       break
+    }
     case OP_SET_ATTR: {
       const name = String(op.attr ?? op.prop ?? op.property ?? "").toLowerCase()
       const url = valueOf(op, name)

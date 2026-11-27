@@ -819,7 +819,7 @@ private:
         if (!void_element) html += '>';
         const auto text = properties.find(PropertyId::Text);
         if (text_binding || text != properties.end()) {
-            const bool anchor_text = dynamic_text && !anchor_node;
+            const bool anchor_text = dynamic_text && !void_element;
             const auto context = void_element ? HoleContext::Attribute : HoleContext::Text;
             if (void_element) html += tag == "img" ? " alt=\"" : " value=\"";
             if (anchor_text) html += anchor(node.structural_slot_id);

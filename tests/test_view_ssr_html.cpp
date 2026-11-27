@@ -378,7 +378,7 @@ void test_scalar_codecs_and_output() {
     const auto html = render(compiled, source);
     for (size_t i = 0; i < expected.size(); ++i) {
         const auto slot = std::to_string(10 + i);
-        const auto fragment = i == 4 ? "data-testid=\"18446744073709551615\">18446744073709551615</span><!--/k:14-->"
+        const auto fragment = i == 4 ? "data-testid=\"18446744073709551615\"><!--k:14-->18446744073709551615<!--/k:14--></span><!--/k:14-->"
                                      : "<!--k:" + slot + "-->" + std::string(expected[i]) + "<!--/k:" + slot + "-->";
         check(html.find(fragment) != html.npos, expected[i]);
     }
@@ -600,7 +600,7 @@ void test_resumability() {
     rows.context = &context;
     auto html = render(compiled, rows);
     for (const auto id : {"74001", "74002", "74003", "84321"}) {
-        const auto expected = id == "84321"sv ? 2u : 1u;
+        const auto expected = id == "84321"sv ? 4u : 1u;
         check(occurrences(html, "<!--k:" + std::string(id) + "-->") == expected);
         check(occurrences(html, "<!--/k:" + std::string(id) + "-->") == expected);
     }

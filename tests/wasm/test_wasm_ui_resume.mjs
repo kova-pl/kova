@@ -157,7 +157,7 @@ class DOMElement extends DOMNode {
   }
 
   get textContent() {
-    return this.childNodes.map(child => child.textContent).join("")
+    return this.childNodes.filter(child => child.nodeType !== 8).map(child => child.textContent).join("")
   }
 
   set textContent(value) {
@@ -224,7 +224,7 @@ function parseHTML(markup) {
         element.setAttribute(attribute[1], decodeEntities(attribute[2] ?? attribute[3] ?? attribute[4] ?? ""))
       }
       parent.appendChild(element)
-      if (!selfClosing) stack.push(element)
+      if (!selfClosing && !/^(?:img|input)$/i.test(openTag)) stack.push(element)
     } else if (rawText !== undefined) {
       parent.appendChild(document.createTextNode(decodeEntities(rawText)))
     }
@@ -429,7 +429,7 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
 test("all dirty tiers patch in place with exact counters and zero root remounts", () => {
   const root = parseHTML(`<main data-keel-node="root">
     <div data-keel-node="box"></div>
-    <span data-keel-node="label">old</span>
+    <span data-keel-node="label"><!--k:label-->old<!--/k:label--></span>
     <a data-keel-node="link" href="/old">link</a>
     <ul>
       <!--k:10-->
@@ -511,7 +511,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
 
 test("text, URL, and message decoding fail closed", async () => {
   const root = parseHTML(`<main>
-    <span data-keel-node="label"></span>
+    <span data-keel-node="label"><!--k:label--><!--/k:label--></span>
     <a data-keel-node="href" href="/safe">safe</a>
     <img data-keel-node="src">
     <button data-keel-node="bad1" data-keel-msg="garbage">1</button>
@@ -554,6 +554,40 @@ test("text, URL, and message decoding fail closed", async () => {
   assert.equal(Object.prototype.polluted, undefined)
   assert.doesNotThrow(() => applyMountBatch(state, [{op: OP_SET_ATTR, nodeId: "href", attr: "src", value: null}]))
   assert.doesNotThrow(() => applyMountBatch(state, [{op: 99, nodeId: "href"}]))
+})
+
+test("text patches preserve inner anchors, siblings, and void-element text fields", () => {
+  const root = parseHTML(`<main>
+    <!--k:9--><div data-keel-node="9"><!--k:9-->old<!--/k:9-->
+      <b data-keel-node="sibling">untouched</b>
+    </div><!--/k:9-->
+    <span data-keel-node="missing">keep me</span>
+    <img data-keel-node="image" src="/safe" alt="old">
+    <input data-keel-node="input" value="old">
+  </main>`)
+  const state = resumeKeelRoot(root)
+  const label = state.nodes.get(9, ["9"])
+  const range = state.slots.get(9, ["9"])
+  const sibling = state.nodes.get("sibling")
+  applyMountBatch(state, [
+    {op: OP_SET_TEXT, nodeId: 9, scope: ["9"], value: "<b>fresh</b>"},
+    {op: OP_SET_TEXT, nodeId: "missing", value: "ignored"},
+    {op: OP_SET_TEXT, nodeId: "image", value: "new alt"},
+    {op: OP_SET_TEXT, nodeId: "input", value: "new input"},
+  ])
+  assert.deepEqual(label.childNodes.slice(0, 3), [range.start, range.start.nextSibling, range.end])
+  assert.equal(range.start.nextSibling.nodeType, 3)
+  assert.equal(range.start.nextSibling.data, "<b>fresh</b>")
+  assert.equal(state.nodes.get("missing").textContent, "keep me")
+  assert.equal(state.nodes.get("image").getAttribute("alt"), "new alt")
+  assert.equal(state.nodes.get("image").getAttribute("src"), "/safe")
+  assert.equal(state.nodes.get("input").value, "new input")
+  assert.equal(state.layoutOps, 3)
+  applyMountBatch(state, [{op: OP_REPLACE_SLOT, slot: 9, scope: ["9"], nodes: [root.ownerDocument.createTextNode("again")]}])
+  assert.equal(range.start.nextSibling.data, "again")
+  assert.equal(range.start.nextSibling.nextSibling, range.end)
+  assert.equal(sibling.parentNode, label)
+  assert.equal(sibling.textContent, "untouched")
 })
 
 test("dispose removes delegated listeners and resume remains zero-remount", async () => {
