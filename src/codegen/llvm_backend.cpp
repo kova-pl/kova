@@ -4802,7 +4802,13 @@ class KirDeserializer {
         Type type;
     };
     using Variables = std::unordered_map<std::string, Binding>;
-    using Cleanup = std::variant<ir::IrCleanupRun, ir::IrMemPop, ir::IrContextPop>;
+    // Existing KIR defers are also consumed by the stackless transform.
+    // Their lexical bodies run before a suspended frame is released.
+    struct DeferredBlock {
+        std::variant<size_t, KirLine> start;
+        Variables vars;
+    };
+    using Cleanup = std::variant<DeferredBlock, ir::IrMemPop, ir::IrContextPop>;
     struct Scope {
         Variables vars;
         std::vector<Cleanup> cleanups;
@@ -6661,19 +6667,18 @@ private:
         return expr(type, ir::IrIfExpr{expr(tp_.bool_type(), ir::IrBoolLit{true}), std::move(taken), {}, {}, {}});
     }
 
-    void register_defer(Scope& scope, Body& out, Body deferred) {
-        const auto name = "$kir.defer." + std::to_string(next_binding_++);
-        ir::IrWithExpr block;
-        block.body_stmts = std::move(deferred);
-        append(out, ir::IrCleanupPush{name, ir::IrCleanupPush::Kind::Defer, expr(tp_.void_type(), std::move(block))});
-        scope.cleanups.push_back(ir::IrCleanupRun{name});
-    }
-
     void emit_cleanups(const Scope& scope, size_t base, Body& out) {
         for (size_t i = scope.cleanups.size(); i > base; --i) {
             const auto& cleanup = scope.cleanups[i - 1];
-            if (const auto* deferred = std::get_if<ir::IrCleanupRun>(&cleanup)) {
-                append(out, *deferred);
+            if (const auto* deferred = std::get_if<DeferredBlock>(&cleanup)) {
+                Scope saved{deferred->vars, {}, std::nullopt, true};
+                if (const auto* index = std::get_if<size_t>(&deferred->start)) {
+                    auto start = *index;
+                    append(out, ir::IrBlock{parse_block(start, std::move(saved), {"ENDDEFER"})});
+                } else {
+                    auto start = std::get<KirLine>(deferred->start);
+                    append(out, ir::IrBlock{statement_block(start, saved)});
+                }
             } else if (const auto* pop = std::get_if<ir::IrContextPop>(&cleanup)) {
                 append(out, *pop);
             } else {
@@ -6815,8 +6820,10 @@ private:
         } else if (key == "match") {
             append(body, ir::IrExprStmt{inline_match(line, scope)});
         } else if (key == "defer") {
+            const auto start = line;
             Scope deferred{scope.vars, {}, std::nullopt, true};
-            register_defer(scope, body, statement_block(line, deferred));
+            (void)statement_block(line, deferred);
+            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
         } else {
             line.fail("unexpected inline statement " + key);
         }
@@ -6966,10 +6973,12 @@ private:
             append(body, std::move(range));
         } else if (key == "DEFER") {
             line.end();
+            const auto start = i;
             Scope deferred{scope.vars, {}, std::nullopt, true};
-            auto statements = parse_block(i, std::move(deferred), {"ENDDEFER"});
+            // Validate the entire deferred body even if declaration is unreachable.
+            (void)parse_block(i, std::move(deferred), {"ENDDEFER"});
             expect_directive(i, "ENDDEFER");
-            register_defer(scope, body, std::move(statements));
+            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
         } else if (key == "WITH_MEM" || key == "WITH_CTX") {
             auto inner = scope;
             ir::IrWithExpr with;

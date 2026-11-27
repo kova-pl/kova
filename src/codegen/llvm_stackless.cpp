@@ -52,6 +52,9 @@ bool is_unsupported_callee(const Function& callee) {
     const StringRef name = callee.getName();
     static constexpr StringLiteral prefixes[] = {
         "keel_rt_trap_try_call",
+        "keel_rt_isolate_call",
+        "keel_cleanup_",
+        "keel_evidence_",
         "keel_sync_mutex_lock",
         "keel_sync_sem_acquire",
         "keel_sync_completion_wait",
