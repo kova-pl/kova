@@ -3253,7 +3253,7 @@ fn bad(cfg: ref frozen Root, first: bool) -> Inner {
 }
 )");
     expect_compile_error("E0902", viewpoints + R"(
-fn bad(cfg: ref frozen Root) { let boxed = new cfg.inner }
+fn bad(cfg: ref frozen Root) { let boxed = new { cfg.inner } }
 )");
     for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
              {"frozen_view", "E0902"}, {"outer_view", "E0903"}, {"index_store", "E0908"}}) {

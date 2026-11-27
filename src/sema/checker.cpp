@@ -909,6 +909,12 @@ void Checker::inherit_ref_scope(ExprId target, ExprId source) {
             auto& depth = local_ref_scopes_[target.index];
             depth = std::max(depth, scope->second);
         }
+        const auto& kind = ast_.exprs.get(target.index).kind;
+        const auto* unary = std::get_if<UnaryExpr>(&kind);
+        const auto type = res_.type_of(source, current_mono_fn_);
+        if (!std::holds_alternative<FieldExpr>(kind) && !std::holds_alternative<IndexExpr>(kind) &&
+            !(unary && unary->op == TokenKind::Star) &&
+            !res_.types.contains_ref(type) && !res_.types.contains_unsafe_cell(type)) return;
         if (const auto cap = reference_access(source)) {
             if (*cap == RefCap::TempRo) downgraded_places_.insert(target.index);
             else if (*cap == RefCap::Any) reference_views_.insert_or_assign(target.index, *cap);
@@ -3010,8 +3016,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     }
                                 }
                                 if (res_.types.unsafe_cell(method_self) && fe->field == "get") {
-                                    if (const auto access = reference_access(fe->base))
+                                    if (const auto access = reference_access(fe->base)) {
+                                        inherit_ref_scope(id, fe->base);
                                         return adapt_field_type(sym->ret_type, *access);
+                                    }
                                 }
                                 if (fe->field == "send" && res_.channel_payload(method_self) &&
                                     e.args.size() == 1 && local_ref_scopes_[e.args.front().index])
@@ -3729,15 +3737,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (carries_ref || carries_buffer) {
         if (call) {
             if (wraps_payload) inherit_ref_scope(id, call->args.front());
-            if ((carries_ref || res_.types.contains_unsafe_cell(out)) &&
-                !res_.island_call(id, current_mono_fn_)) {
-                for (auto arg : call->args) {
-                    const auto type = res_.type_of(arg, current_mono_fn_);
-                    if (res_.types.contains_ref(type) || res_.types.contains_unsafe_cell(type))
-                        inherit_ref_scope(id, arg);
-                }
+            if (carries_ref && !activations_.empty() && !res_.island_call(id, current_mono_fn_)) {
+                for (auto arg : call->args)
+                    local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], local_ref_scopes_[arg.index]);
                 if (const auto* member = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind))
-                    inherit_ref_scope(id, member->base);
+                    local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], local_ref_scopes_[member->base.index]);
             }
         } else if (const auto* unary = std::get_if<UnaryExpr>(&node.kind)) {
             inherit_ref_scope(id, unary->operand);
