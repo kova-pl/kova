@@ -146,7 +146,6 @@ uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
     byte(static_cast<uint8_t>(target.endian));
     integer(target.abi_version, 4);
     integer(target.kir_version, 4);
-    integer(sizeof(keel_str_t), 1);
     return hash;
 }
 
@@ -166,6 +165,7 @@ constexpr uint32_t kFirstSurrogate = 0xD800;
 constexpr uint32_t kLastSurrogate = 0xDFFF;
 
 TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLayout& layout) {
+    constexpr uint32_t german_text_abi_version = 2;
     auto abi = triple.getEnvironmentName().str();
     if (triple.isMacOSX()) abi = triple.isAArch64() ? "darwin-aapcs64" : "darwin";
     if (triple.isOSLinux() && triple.isAArch64()) abi = "aapcs64-" + abi;
@@ -173,7 +173,7 @@ TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLay
     return {llvm::Triple::normalize(triple.str()), triple.isMacOSX() ? "macos" : triple.getOSName().str(),
             llvm::Triple::getArchTypeName(triple.getArch()).str(), std::move(abi),
             static_cast<uint16_t>(layout.getPointerSizeInBits()),
-            layout.isLittleEndian() ? Endian::Little : Endian::Big};
+            layout.isLittleEndian() ? Endian::Little : Endian::Big, german_text_abi_version};
 }
 
 void ensure_targets_initialized() {
@@ -1491,6 +1491,16 @@ private:
         }
 
         auto callee = llvm_mod_->getOrInsertFunction(symbol, c_type);
+        if (fn.name == "keel_str_byte_len" && c_type->getNumParams() == 1 &&
+            c_type->getParamType(0)->isPointerTy() && c_type->getReturnType()->isIntegerTy(64)) {
+            // The raw foreign symbol scans a C string. Keel callers with a
+            // String obtain the length directly from the value's metadata.
+            if (auto* length = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+                length->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+                length->addFnAttr(llvm::Attribute::NoUnwind);
+                length->addFnAttr(llvm::Attribute::WillReturn);
+            }
+        }
         if (kir_type == c_type) return llvm::cast<llvm::Function>(callee.getCallee());
         auto* adapter = llvm::Function::Create(kir_type, llvm::GlobalValue::InternalLinkage,
                                                "keel.foreign.abi." + fn.name, llvm_mod_.get());
@@ -8506,7 +8516,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 
 std::string cgu_key_material(const CguShard& shard, bool has_locations,
                              const CodegenOptions& opts) {
-    std::string material = "keel-cgu-v9\n";
+    std::string material = "keel-cgu-v10\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + normalized_target(opts.target_triple).str() + "\n";
