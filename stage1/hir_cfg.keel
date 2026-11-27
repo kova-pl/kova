@@ -1,0 +1,894 @@
+package keelc_stage1
+
+import hir
+import runtime_abi
+
+struct HirBlockId { slot: i64, }
+
+const HIR_TERM_GOTO: i64 = 1
+const HIR_TERM_BRANCH: i64 = 2
+const HIR_TERM_SWITCH: i64 = 3
+const HIR_TERM_RETURN: i64 = 4
+const HIR_TERM_TRAP: i64 = 5
+const HIR_TERM_EXIT: i64 = 6
+
+const HIR_EXIT_NORMAL: i64 = 0
+const HIR_EXIT_ERROR: i64 = 1
+const HIR_EXIT_TRAP: i64 = 2
+const HIR_EXIT_CANCEL: i64 = 3
+
+const HIR_CFG_TEST_BOOL: i64 = 0
+const HIR_CFG_TEST_ERROR: i64 = 1
+const HIR_CFG_TEST_TRAP: i64 = 2
+const HIR_CFG_TEST_CANCEL: i64 = 3
+
+struct HirCfgTerminator {
+    kind: i64,
+    value: HirExprId = HirExprId { slot: -1 },
+    reason: i64 = HIR_EXIT_NORMAL,
+    check_kind: i64 = HIR_CFG_TEST_BOOL,
+    // Switch case tags correspond to the successors in order.
+    tags: i64 = 0,
+    copy_to_stack: bool = false,
+}
+
+const HIR_CFG_EVAL: i64 = 1
+const HIR_CFG_INIT: i64 = 2
+const HIR_CFG_END: i64 = 3
+const HIR_CFG_CLEANUP: i64 = 4
+const HIR_CFG_STATEMENT: i64 = 5
+
+const HIR_USE_READ: i64 = 0
+const HIR_USE_MOVE: i64 = 1
+const HIR_USE_OBSERVE: i64 = 2
+const HIR_USE_VALUE: i64 = 3
+const HIR_USE_PLACE: i64 = 4
+
+struct HirCfgOp {
+    kind: i64,
+    pos: i64,
+    expr: HirExprId = HirExprId { slot: -1 },
+    binding: HirBindingId = HirBindingId { slot: -1 },
+    stmt: HirStmtId = HirStmtId { slot: -1 },
+    use_kind: i64 = HIR_USE_READ,
+    reason: i64 = HIR_EXIT_NORMAL,
+    loan: i64 = -1,
+}
+
+struct HirCfgBlock {
+    stmts: Vec[HirStmtId],
+    ops: Vec[HirCfgOp],
+    terminator: HirCfgTerminator,
+    preds: Vec[HirBlockId],
+    succs: Vec[HirBlockId],
+    scope: i64,
+    scope_depth: i64,
+    island_depth: i64,
+}
+
+struct HirCfgScope {
+    parent: i64,
+    stmt: HirStmtId,
+    depth: i64,
+    island_depth: i64,
+}
+
+struct HirCfgLoan {
+    binding: HirBindingId,
+    expr: HirExprId,
+}
+
+struct HirCfg {
+    entry: HirBlockId,
+    blocks: Vec[HirCfgBlock],
+    scopes: Vec[HirCfgScope],
+    loans: Vec[HirCfgLoan],
+    using_stmts: Vec[HirStmtId],
+}
+
+struct HirCfgCleanup {
+    parent: i64,
+    scope: i64,
+    stmt: HirStmtId,
+    binding: HirBindingId,
+    kind: i64,
+    on_fault: HirCfgTarget,
+    on_return: HirCfgTarget,
+}
+
+struct HirCfgTarget {
+    block: HirBlockId = HirBlockId { slot: -1 },
+    cleanup: i64 = -1,
+}
+
+struct HirCfgContext {
+    scope: i64,
+    cleanup: i64 = -1,
+    on_break: HirCfgTarget = HirCfgTarget {},
+    on_continue: HirCfgTarget = HirCfgTarget {},
+    on_return: HirCfgTarget = HirCfgTarget {},
+    on_fault: HirCfgTarget = HirCfgTarget {},
+}
+
+struct HirCfgBuilder {
+    hir: HirModule,
+    func: HirFn,
+    cfg: HirCfg,
+    cleanups: Vec[HirCfgCleanup],
+    diagnostics: Vec[HirDiagnostic],
+}
+
+fn hir_cfg_block(cfg: HirCfg, scope: i64) -> HirBlockId {
+    let region = cfg.scopes.index_get(scope)
+    let id = HirBlockId { slot: cfg.blocks.len() }
+    cfg.blocks.push(HirCfgBlock {
+        stmts: Vec[HirStmtId].new(), ops: Vec[HirCfgOp].new(),
+        terminator: HirCfgTerminator { kind: HIR_TERM_EXIT },
+        preds: Vec[HirBlockId].new(), succs: Vec[HirBlockId].new(),
+        scope: scope, scope_depth: region.depth, island_depth: region.island_depth,
+    })
+    return id
+}
+
+fn hir_cfg_term(cfg: HirCfg, id: HirBlockId, term: HirCfgTerminator) {
+    let mut block = cfg.blocks.index_get(id.slot)
+    block.terminator = term
+    let _updated = cfg.blocks.set(id.slot, block)
+}
+
+fn hir_cfg_edge(cfg: HirCfg, from: HirBlockId, to: HirBlockId) {
+    if from.slot >= 0 && to.slot >= 0 {
+        cfg.blocks.index_get(from.slot).succs.push(to)
+        cfg.blocks.index_get(to.slot).preds.push(from)
+    }
+}
+
+fn hir_cfg_goto(cfg: HirCfg, from: HirBlockId, to: HirBlockId, reason: i64) {
+    if from.slot >= 0 {
+        hir_cfg_term(cfg, from, HirCfgTerminator { kind: HIR_TERM_GOTO, reason: reason })
+        hir_cfg_edge(cfg, from, to)
+    }
+}
+
+fn hir_cfg_branch(b: HirCfgBuilder, from: HirBlockId, value: HirExprId, check_kind: i64, yes: HirBlockId, no: HirBlockId) {
+    if check_kind == HIR_CFG_TEST_BOOL {
+        let expr = b.hir.exprs.index_get(value.slot)
+        if expr.kind == HIR_EXPR_BOOL {
+            let target = if expr.number != 0 { yes } else { no }
+            hir_cfg_goto(b.cfg, from, target, HIR_EXIT_NORMAL)
+            return
+        }
+    }
+    hir_cfg_term(b.cfg, from, HirCfgTerminator { kind: HIR_TERM_BRANCH, value: value, check_kind: check_kind })
+    hir_cfg_edge(b.cfg, from, yes)
+    hir_cfg_edge(b.cfg, from, no)
+}
+
+fn hir_cfg_op(cfg: HirCfg, block: HirBlockId, op: HirCfgOp) {
+    cfg.blocks.index_get(block.slot).ops.push(op)
+}
+
+fn hir_cfg_register(b: HirCfgBuilder, ctx: HirCfgContext, stmt: HirStmtId, binding: HirBindingId, kind: i64) -> i64 {
+    let id = b.cleanups.len()
+    if kind == HIR_STMT_USING {
+        let _registered = b.cfg.using_stmts.set(binding.slot, stmt)
+        let local = b.func.bindings.index_get(binding.slot)
+        if !hir_is_linear(hir_get_type(b.hir.types, local.type_id)) || local.is_borrowed ||
+            b.hir.stmts.index_get(stmt.slot).value.slot < 0 {
+            hir_diagnose(b.diagnostics, "E0709", local.span_pos, "using requires an owned linear initializer", "")
+        }
+    }
+    b.cleanups.push(HirCfgCleanup {
+        parent: ctx.cleanup, scope: ctx.scope, stmt: stmt, binding: binding, kind: kind,
+        on_fault: ctx.on_fault, on_return: ctx.on_return,
+    })
+    return id
+}
+
+fn hir_cfg_open(b: HirCfgBuilder, ctx: HirCfgContext, stmt: HirStmtId) -> HirCfgContext {
+    let parent = b.cfg.scopes.index_get(ctx.scope)
+    let mut child = ctx
+    child.scope = b.cfg.scopes.len()
+    let mut island_depth = parent.island_depth
+    if stmt.slot >= 0 && hir_is_activation(b.hir.stmts.index_get(stmt.slot).kind) {
+        island_depth += 1
+    }
+    b.cfg.scopes.push(HirCfgScope {
+        parent: ctx.scope, stmt: stmt, depth: parent.depth + 1, island_depth: island_depth,
+    })
+    return child
+}
+
+// Each exit has its own cleanup route. The lexical stack is persistent, so
+// branch-local registrations cannot affect siblings or earlier exits.
+fn hir_cfg_unwind(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, floor: i64, reason: i64, pos: i64) -> HirBlockId {
+    let mut current = first
+    let mut next = ctx.cleanup
+    while current.slot >= 0 && next != floor {
+        let action = b.cleanups.index_get(next)
+        next = action.parent
+        if action.kind == HIR_STMT_ERRDEFER && reason == HIR_EXIT_NORMAL {
+            continue
+        }
+        let block = hir_cfg_block(b.cfg, action.scope)
+        hir_cfg_goto(b.cfg, current, block, reason)
+        current = block
+        if action.kind == HIR_STMT_DEFER || action.kind == HIR_STMT_ERRDEFER {
+            let mut cleanup_ctx = ctx
+            cleanup_ctx.scope = action.scope
+            cleanup_ctx.cleanup = next
+            cleanup_ctx.on_break = HirCfgTarget {}
+            cleanup_ctx.on_continue = HirCfgTarget {}
+            cleanup_ctx.on_fault = action.on_fault
+            cleanup_ctx.on_return = action.on_return
+            let cleanup_stmt = b.hir.stmts.index_get(action.stmt.slot)
+            hir_cfg_op(b.cfg, block, HirCfgOp {
+                kind: HIR_CFG_CLEANUP, pos: cleanup_stmt.span_pos, stmt: action.stmt, reason: reason,
+            })
+            current = hir_cfg_body(b, hir_cfg_open(b, cleanup_ctx, HirStmtId { slot: -1 }), block, cleanup_stmt.body)
+        } else {
+            if action.kind == HIR_STMT_USING {
+                hir_cfg_op(b.cfg, current, HirCfgOp {
+                    kind: HIR_CFG_CLEANUP, stmt: action.stmt, binding: action.binding, pos: pos, reason: reason,
+                })
+            }
+            hir_cfg_op(b.cfg, current, HirCfgOp {
+                kind: HIR_CFG_END, stmt: action.stmt, binding: action.binding, pos: pos, reason: reason,
+            })
+        }
+    }
+    return current
+}
+
+fn hir_cfg_leave(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, target: HirCfgTarget, value: HirExprId, reason: i64, pos: i64) {
+    let end = hir_cfg_unwind(b, ctx, current, target.cleanup, reason, pos)
+    if end.slot < 0 {
+        return
+    }
+    if target.block.slot >= 0 {
+        hir_cfg_term(b.cfg, end, HirCfgTerminator { kind: HIR_TERM_GOTO, value: value, reason: reason })
+        hir_cfg_edge(b.cfg, end, target.block)
+    } else {
+        let kind = if reason == HIR_EXIT_TRAP || reason == HIR_EXIT_CANCEL { HIR_TERM_TRAP } else { HIR_TERM_RETURN }
+        hir_cfg_term(b.cfg, end, HirCfgTerminator { kind: kind, value: value, reason: reason })
+    }
+}
+
+fn hir_cfg_failure(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirExprId, reason: i64, pos: i64) -> HirBlockId {
+    let failure = hir_cfg_block(b.cfg, ctx.scope)
+    let resume = hir_cfg_block(b.cfg, ctx.scope)
+    let mut check_kind = HIR_CFG_TEST_ERROR
+    let mut target = ctx.on_return
+    if reason == HIR_EXIT_TRAP {
+        check_kind = HIR_CFG_TEST_TRAP
+        target = ctx.on_fault
+    } else if reason == HIR_EXIT_CANCEL {
+        check_kind = HIR_CFG_TEST_CANCEL
+        target = ctx.on_fault
+    }
+    hir_cfg_branch(b, current, id, check_kind, failure, resume)
+    hir_cfg_leave(b, ctx, failure, target, id, reason, pos)
+    return resume
+}
+
+fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: HirExprId, use_kind: i64) -> HirBlockId {
+    if id.slot < 0 {
+        return first
+    }
+    let expr = b.hir.exprs.index_get(id.slot)
+    let mut operand_use = HIR_USE_READ
+    if expr.kind == HIR_EXPR_MOVE || expr.intrinsic == HIR_INTRINSIC_DESTROY {
+        operand_use = HIR_USE_MOVE
+    } else if expr.kind == HIR_EXPR_TRY {
+        operand_use = HIR_USE_OBSERVE
+    } else if expr.kind == HIR_EXPR_CAST {
+        operand_use = use_kind
+    } else if (expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX) && use_kind == HIR_USE_PLACE {
+        operand_use = HIR_USE_READ
+    } else if expr.kind == HIR_EXPR_FREEZE || expr.kind == HIR_EXPR_EVACUATE || expr.kind == HIR_EXPR_NEW {
+        operand_use = HIR_USE_VALUE
+    }
+    let mut current = hir_cfg_expr(b, ctx, first, expr.operand, operand_use)
+    if expr.kind == HIR_EXPR_BINARY && (expr.text == "&&" || expr.text == "||") {
+        let rhs = hir_cfg_block(b.cfg, ctx.scope)
+        let join = hir_cfg_block(b.cfg, ctx.scope)
+        if expr.text == "&&" {
+            hir_cfg_branch(b, current, expr.operand, HIR_CFG_TEST_BOOL, rhs, join)
+        } else {
+            hir_cfg_branch(b, current, expr.operand, HIR_CFG_TEST_BOOL, join, rhs)
+        }
+        let end = hir_cfg_expr(b, ctx, rhs, expr.right, HIR_USE_READ)
+        hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
+        current = join
+    } else {
+        let right_use = if expr.kind == HIR_EXPR_ADOPT || expr.kind == HIR_EXPR_EVACUATE { HIR_USE_VALUE } else { HIR_USE_READ }
+        current = hir_cfg_expr(b, ctx, current, expr.right, right_use)
+    }
+    let mut i = 0
+    while i < expr.args.len() {
+        current = hir_cfg_expr(b, ctx, current, expr.args.index_get(i), HIR_USE_VALUE)
+        i += 1
+    }
+    hir_cfg_op(b.cfg, current, HirCfgOp { kind: HIR_CFG_EVAL, pos: expr.span_pos, expr: id, use_kind: use_kind })
+    if expr.may_trap {
+        current = hir_cfg_failure(b, ctx, current, id, HIR_EXIT_TRAP, expr.span_pos)
+    }
+    if expr.may_cancel {
+        current = hir_cfg_failure(b, ctx, current, id, HIR_EXIT_CANCEL, expr.span_pos)
+    }
+    if expr.kind == HIR_EXPR_TRY {
+        current = hir_cfg_failure(b, ctx, current, expr.operand, HIR_EXIT_ERROR, expr.span_pos)
+    }
+    return current
+}
+
+fn hir_cfg_init(b: HirCfgBuilder, current: HirBlockId, binding: HirBindingId, stmt: HirStmtId, value: HirExprId, pos: i64) {
+    let mut loan = -1
+    if value.slot >= 0 && hir_cfg_projection(b, value) {
+        loan = b.cfg.loans.len()
+        b.cfg.loans.push(HirCfgLoan { binding: binding, expr: value })
+    }
+    hir_cfg_op(b.cfg, current, HirCfgOp {
+        kind: HIR_CFG_INIT, pos: pos, binding: binding, stmt: stmt, expr: value, loan: loan,
+    })
+}
+
+fn hir_cfg_nested(b: HirCfgBuilder, ctx: HirCfgContext, entry: HirBlockId, body: HirBodyId, join: HirBlockId) {
+    let end = hir_cfg_body(b, hir_cfg_open(b, ctx, HirStmtId { slot: -1 }), entry, body)
+    hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
+}
+
+fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
+    let start = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_OBSERVE)
+    let join = hir_cfg_block(b.cfg, ctx.scope)
+    let tags = ivec_new()
+    let subject = b.hir.exprs.index_get(stmt.value.slot)
+    let constant = subject.kind == HIR_EXPR_INT || subject.kind == HIR_EXPR_BOOL
+    let mut otherwise = true
+    let mut i = 0
+    while i < stmt.arms.len() {
+        let arm = stmt.arms.index_get(i)
+        let mut child = hir_cfg_open(b, ctx, HirStmtId { slot: -1 })
+        let entry = hir_cfg_block(b.cfg, child.scope)
+        if otherwise && (!constant || arm.tag == -1 || arm.tag == subject.number) {
+            let _case = ivec_push(tags, arm.tag)
+            hir_cfg_edge(b.cfg, start, entry)
+            otherwise = !constant && arm.tag != -1
+        }
+        if arm.payload.slot >= 0 {
+            hir_cfg_init(b, entry, arm.payload, id, HirExprId { slot: -1 }, stmt.span_pos)
+            child.cleanup = hir_cfg_register(b, child, id, arm.payload, HIR_STMT_LET)
+        }
+        let end = hir_cfg_body_to(b, child, entry, arm.body, ctx.cleanup)
+        hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
+        i += 1
+    }
+    if otherwise {
+        let _default = ivec_push(tags, -1)
+        hir_cfg_edge(b.cfg, start, join)
+    }
+    hir_cfg_term(b.cfg, start, HirCfgTerminator {
+        kind: HIR_TERM_SWITCH, value: stmt.value, tags: tags, copy_to_stack: stmt.copy_to_stack,
+    })
+    return join
+}
+
+fn hir_cfg_scope(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
+    let start = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_READ)
+    let join = hir_cfg_block(b.cfg, ctx.scope)
+    let mut child = hir_cfg_open(b, ctx, id)
+    let entry = hir_cfg_block(b.cfg, child.scope)
+    hir_cfg_goto(b.cfg, start, entry, HIR_EXIT_NORMAL)
+    if hir_is_activation(stmt.kind) {
+        child.on_return = HirCfgTarget { block: join, cleanup: ctx.cleanup }
+        child.on_break = HirCfgTarget {}
+        child.on_continue = HirCfgTarget {}
+        if stmt.kind == HIR_STMT_ISOLATE {
+            child.on_fault = child.on_return
+        }
+    }
+    if stmt.binding.slot >= 0 {
+        hir_cfg_init(b, entry, stmt.binding, id, HirExprId { slot: -1 }, stmt.span_pos)
+        child.cleanup = hir_cfg_register(b, child, id, stmt.binding, HIR_STMT_LET)
+    }
+    let end = hir_cfg_body_to(b, child, entry, stmt.body, ctx.cleanup)
+    hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
+    if stmt.result_binding.slot >= 0 {
+        hir_cfg_init(b, join, stmt.result_binding, id, HirExprId { slot: -1 }, stmt.span_pos)
+    }
+    return join
+}
+
+fn hir_cfg_control(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
+    if stmt.kind == HIR_STMT_IF || stmt.kind == HIR_STMT_WHILE {
+        let yes = hir_cfg_block(b.cfg, ctx.scope)
+        let no = hir_cfg_block(b.cfg, ctx.scope)
+        if stmt.kind == HIR_STMT_IF {
+            let condition = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_READ)
+            hir_cfg_branch(b, condition, stmt.value, HIR_CFG_TEST_BOOL, yes, no)
+            let join = hir_cfg_block(b.cfg, ctx.scope)
+            hir_cfg_nested(b, ctx, yes, stmt.body, join)
+            hir_cfg_nested(b, ctx, no, stmt.else_body, join)
+            return join
+        }
+        let head = hir_cfg_block(b.cfg, ctx.scope)
+        hir_cfg_goto(b.cfg, current, head, HIR_EXIT_NORMAL)
+        let condition = hir_cfg_expr(b, ctx, head, stmt.value, HIR_USE_READ)
+        hir_cfg_branch(b, condition, stmt.value, HIR_CFG_TEST_BOOL, yes, no)
+        let mut loop = ctx
+        loop.on_break = HirCfgTarget { block: no, cleanup: ctx.cleanup }
+        loop.on_continue = HirCfgTarget { block: head, cleanup: ctx.cleanup }
+        hir_cfg_nested(b, loop, yes, stmt.body, head)
+        return no
+    }
+    if stmt.kind == HIR_STMT_MATCH {
+        return hir_cfg_match(b, ctx, current, id, stmt)
+    }
+    if stmt.kind == HIR_STMT_WITH_SCOPE || hir_is_activation(stmt.kind) {
+        return hir_cfg_scope(b, ctx, current, id, stmt)
+    }
+    if stmt.kind == HIR_STMT_BREAK || stmt.kind == HIR_STMT_CONTINUE {
+        let target = if stmt.kind == HIR_STMT_BREAK { ctx.on_break } else { ctx.on_continue }
+        if target.block.slot < 0 {
+            hir_diagnose(b.diagnostics, "E0914", stmt.span_pos, "loop jump outside a loop", "")
+        } else {
+            hir_cfg_leave(b, ctx, current, target, stmt.value, HIR_EXIT_NORMAL, stmt.span_pos)
+        }
+    } else if stmt.kind == HIR_STMT_TRAP || stmt.kind == HIR_STMT_CANCEL {
+        let reason = if stmt.kind == HIR_STMT_TRAP { HIR_EXIT_TRAP } else { HIR_EXIT_CANCEL }
+        let end = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_READ)
+        hir_cfg_leave(b, ctx, end, ctx.on_fault, stmt.value, reason, stmt.span_pos)
+    } else {
+        let end = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_OBSERVE)
+        if stmt.error_return {
+            hir_cfg_leave(b, ctx, end, ctx.on_return, stmt.value, HIR_EXIT_ERROR, stmt.span_pos)
+        } else {
+            let mut normal = end
+            if stmt.value.slot >= 0 {
+                let value = b.hir.exprs.index_get(stmt.value.slot)
+                let ty = hir_get_type(b.hir.types, value.type_id)
+                if ty.kind == HIR_TY_RESULT && ty.ref_kind == HIR_REF_NONE {
+                    normal = hir_cfg_failure(b, ctx, end, stmt.value, HIR_EXIT_ERROR, stmt.span_pos)
+                }
+            }
+            hir_cfg_leave(b, ctx, normal, ctx.on_return, stmt.value, HIR_EXIT_NORMAL, stmt.span_pos)
+        }
+    }
+    return HirBlockId { slot: -1 }
+}
+
+fn hir_cfg_body(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, body: HirBodyId) -> HirBlockId {
+    return hir_cfg_body_to(b, ctx, first, body, ctx.cleanup)
+}
+
+fn hir_cfg_body_to(b: HirCfgBuilder, outer: HirCfgContext, first: HirBlockId, body: HirBodyId, floor: i64) -> HirBlockId {
+    let mut current = first
+    let mut ctx = outer
+    let mut last_pos = -1
+    if body.slot >= 0 {
+        let region = b.hir.bodies.index_get(body.slot)
+        let mut i = 0
+        while i < region.stmts.len() {
+            let id = region.stmts.index_get(i)
+            let stmt = b.hir.stmts.index_get(id.slot)
+            last_pos = stmt.span_pos
+            if current.slot < 0 || b.cfg.blocks.index_get(current.slot).scope != ctx.scope {
+                let next = hir_cfg_block(b.cfg, ctx.scope)
+                hir_cfg_goto(b.cfg, current, next, HIR_EXIT_NORMAL)
+                current = next
+            }
+            b.cfg.blocks.index_get(current.slot).stmts.push(id)
+            if stmt.kind == HIR_STMT_DEFER || stmt.kind == HIR_STMT_ERRDEFER {
+                ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.binding, stmt.kind)
+            } else if stmt.kind == HIR_STMT_LET || stmt.kind == HIR_STMT_USING {
+                current = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_VALUE)
+                if stmt.value.slot >= 0 {
+                    hir_cfg_init(b, current, stmt.binding, id, stmt.value, last_pos)
+                }
+                ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.binding, stmt.kind)
+            } else if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN || stmt.kind == HIR_STMT_EXPR {
+                current = hir_cfg_expr(b, ctx, current, stmt.target, HIR_USE_PLACE)
+                let use_kind = if stmt.kind == HIR_STMT_EXPR { HIR_USE_READ } else { HIR_USE_VALUE }
+                current = hir_cfg_expr(b, ctx, current, stmt.value, use_kind)
+                hir_cfg_op(b.cfg, current, HirCfgOp { kind: HIR_CFG_STATEMENT, pos: last_pos, stmt: id })
+                if stmt.kind == HIR_STMT_ASSIGN {
+                    let target = b.hir.exprs.index_get(stmt.target.slot)
+                    if target.kind == HIR_EXPR_VAR {
+                        hir_cfg_init(b, current, target.binding, id, stmt.value, last_pos)
+                    }
+                }
+            } else {
+                current = hir_cfg_control(b, ctx, current, id, stmt)
+                if stmt.result_binding.slot >= 0 {
+                    ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.result_binding, HIR_STMT_LET)
+                }
+            }
+            i += 1
+        }
+    }
+    return hir_cfg_unwind(b, ctx, current, floor, HIR_EXIT_NORMAL, last_pos)
+}
+
+fn hir_build_cfg(hir: HirModule, func: HirFn, diagnostics: Vec[HirDiagnostic]) -> HirCfg {
+    let cfg = HirCfg {
+        entry: HirBlockId { slot: 0 }, blocks: Vec[HirCfgBlock].new(),
+        scopes: Vec[HirCfgScope].new(), loans: Vec[HirCfgLoan].new(),
+        using_stmts: Vec[HirStmtId].new(),
+    }
+    cfg.scopes.push(HirCfgScope { parent: -1, stmt: HirStmtId { slot: -1 }, depth: 0, island_depth: 0 })
+    let entry = hir_cfg_block(cfg, 0)
+    let b = HirCfgBuilder { hir: hir, func: func, cfg: cfg, cleanups: Vec[HirCfgCleanup].new(), diagnostics: diagnostics }
+    let mut ctx = HirCfgContext { scope: 0 }
+    let mut i = 0
+    while i < func.bindings.len() {
+        let binding = HirBindingId { slot: i }
+        let local = func.bindings.index_get(i)
+        cfg.using_stmts.push(HirStmtId { slot: -1 })
+        if local.is_param {
+            hir_cfg_init(b, entry, binding, HirStmtId { slot: -1 }, HirExprId { slot: -1 }, local.span_pos)
+            ctx.cleanup = hir_cfg_register(b, ctx, HirStmtId { slot: -1 }, binding, HIR_STMT_LET)
+        }
+        i += 1
+    }
+    // Register the parameters in the function scope before lowering its body.
+    let end = hir_cfg_body_to(b, ctx, entry, func.body, -1)
+    if end.slot >= 0 {
+        hir_cfg_term(cfg, end, HirCfgTerminator { kind: HIR_TERM_EXIT })
+    }
+    b.cleanups.destroy()
+    return cfg
+}
+
+// Sets of incoming states retain both sides of a conditional disarm. In
+// particular, a cleanup consumes LIVE while leaving MOVED/DISARMED alone.
+const HIR_FLOW_UNINIT: i64 = 1
+const HIR_FLOW_LIVE: i64 = 2
+const HIR_FLOW_MOVED: i64 = 4
+const HIR_FLOW_DISARMED: i64 = 8
+const HIR_FLOW_MAYBE_MOVED: i64 = HIR_FLOW_LIVE | HIR_FLOW_MOVED | HIR_FLOW_DISARMED
+
+const HIR_OBLIGATION_NONE: i64 = 0
+const HIR_OBLIGATION_LINEAR: i64 = 1
+const HIR_OBLIGATION_RESULT: i64 = 2
+const HIR_OBLIGATION_BORROWED: i64 = 3
+
+struct HirCfgAnalysis {
+    hir: HirModule,
+    func: HirFn,
+    cfg: HirCfg,
+    diagnostics: Vec[HirDiagnostic],
+    obligations: i64,
+}
+
+fn hir_cfg_projection(b: HirCfgBuilder, id: HirExprId) -> bool {
+    let expr = b.hir.exprs.index_get(id.slot)
+    let root = hir_place_root(b.hir, id)
+    return root.slot >= 0 && expr.projection != HIR_PROJECTION_NONE &&
+        b.func.bindings.index_get(root.slot).is_mut_self
+}
+
+fn hir_cfg_place_path(hir: HirModule, id: HirExprId, path: Vec[HirExprId]) {
+    let expr = hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
+        hir_cfg_place_path(hir, expr.operand, path)
+        path.push(id)
+    }
+}
+
+fn hir_cfg_places_overlap(hir: HirModule, a: HirExprId, b: HirExprId) -> bool {
+    let first = hir_place_root(hir, a)
+    let second = hir_place_root(hir, b)
+    if first.slot < 0 || first.slot != second.slot {
+        return false
+    }
+    let left = Vec[HirExprId].new()
+    let right = Vec[HirExprId].new()
+    hir_cfg_place_path(hir, a, left)
+    hir_cfg_place_path(hir, b, right)
+    let mut overlap = true
+    let mut i = 0
+    while i < left.len() && i < right.len() {
+        let l = hir.exprs.index_get(left.index_get(i).slot)
+        let r = hir.exprs.index_get(right.index_get(i).slot)
+        if l.kind != HIR_EXPR_FIELD || r.kind != HIR_EXPR_FIELD {
+            break
+        }
+        if l.text != r.text {
+            overlap = false
+            break
+        }
+        i += 1
+    }
+    left.destroy()
+    right.destroy()
+    return overlap
+}
+
+fn hir_cfg_check_overlap(a: HirCfgAnalysis, first: HirExprId, first_mode: i64, second: HirExprId, second_mode: i64, pos: i64) {
+    if first_mode != HIR_PROJECTION_MUT && second_mode != HIR_PROJECTION_MUT {
+        return
+    }
+    if hir_cfg_places_overlap(a.hir, first, second) {
+        let origin = a.hir.exprs.index_get(first.slot)
+        hir_diagnose(a.diagnostics, "E0909", pos, "overlapping mut self field projections",
+            "conflicting projection at " ++ i64_text(origin.span_pos))
+    }
+}
+
+fn hir_cfg_check_projection(a: HirCfgAnalysis, state: i64, id: HirExprId, mode: i64, pos: i64) {
+    let root = hir_place_root(a.hir, id)
+    if root.slot < 0 || !a.func.bindings.index_get(root.slot).is_mut_self {
+        return
+    }
+    let mut i = 0
+    while i < a.cfg.loans.len() {
+        if ivec_get(state, a.func.bindings.len() + i) != 0 {
+            let loan = a.cfg.loans.index_get(i)
+            let origin = a.hir.exprs.index_get(loan.expr.slot)
+            hir_cfg_check_overlap(a, loan.expr, origin.projection, id, mode, pos)
+        }
+        i += 1
+    }
+}
+
+fn hir_cfg_check_call_projections(a: HirCfgAnalysis, expr: HirExpr) {
+    let mut i = 0
+    while i < expr.args.len() {
+        let arg_id = expr.args.index_get(i)
+        let arg = a.hir.exprs.index_get(arg_id.slot)
+        let root = hir_place_root(a.hir, arg_id)
+        if arg.projection != HIR_PROJECTION_NONE && root.slot >= 0 && a.func.bindings.index_get(root.slot).is_mut_self {
+            if expr.operand.slot >= 0 {
+                let receiver = a.hir.exprs.index_get(expr.operand.slot)
+                if receiver.projection != HIR_PROJECTION_NONE {
+                    hir_cfg_check_overlap(a, expr.operand, receiver.projection, arg_id, arg.projection, arg.span_pos)
+                }
+            }
+            let mut j = 0
+            while j < i {
+                let other_id = expr.args.index_get(j)
+                let other = a.hir.exprs.index_get(other_id.slot)
+                if other.projection != HIR_PROJECTION_NONE {
+                    hir_cfg_check_overlap(a, other_id, other.projection, arg_id, arg.projection, arg.span_pos)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn hir_cfg_flow_issue(a: HirCfgAnalysis, local: HirBinding, pos: i64, code: String, message: String) {
+    hir_diagnose(a.diagnostics, code, pos, message ++ " `" ++ local.name ++ "`",
+        "binding declared at " ++ i64_text(local.span_pos))
+}
+
+fn hir_cfg_eval_transfer(a: HirCfgAnalysis, state: i64, op: HirCfgOp, report: bool) {
+    let expr = a.hir.exprs.index_get(op.expr.slot)
+    if report {
+        if expr.projection != HIR_PROJECTION_NONE {
+            hir_cfg_check_projection(a, state, op.expr, expr.projection, op.pos)
+        }
+        if expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL {
+            hir_cfg_check_call_projections(a, expr)
+        }
+    }
+    if report && expr.kind == HIR_EXPR_FIELD && op.use_kind == HIR_USE_MOVE &&
+        hir_is_linear(hir_get_type(a.hir.types, expr.type_id)) {
+        hir_diagnose(a.diagnostics, "E0713", op.pos, "cannot partially move a unique resource", "")
+    }
+    if expr.kind != HIR_EXPR_VAR || op.use_kind == HIR_USE_PLACE {
+        return
+    }
+    let binding = expr.binding.slot
+    let obligation = ivec_get(a.obligations, binding)
+    if obligation == HIR_OBLIGATION_NONE {
+        return
+    }
+    let local = a.func.bindings.index_get(binding)
+    let before = ivec_get(state, binding)
+    let guarded = a.cfg.using_stmts.index_get(binding).slot >= 0
+    if report && before != HIR_FLOW_LIVE {
+        hir_cfg_flow_issue(a, local, op.pos, "E0208", "use of moved, disarmed, or uninitialized value")
+    }
+    if op.use_kind == HIR_USE_MOVE || op.use_kind == HIR_USE_OBSERVE {
+        if obligation == HIR_OBLIGATION_BORROWED {
+            if report && op.use_kind == HIR_USE_MOVE {
+                hir_cfg_flow_issue(a, local, op.pos, "E0713", "cannot move borrowed unique value")
+            }
+        } else if op.use_kind == HIR_USE_MOVE || obligation == HIR_OBLIGATION_LINEAR || obligation == HIR_OBLIGATION_RESULT {
+            let consumed = if guarded || obligation == HIR_OBLIGATION_RESULT { HIR_FLOW_DISARMED } else { HIR_FLOW_MOVED }
+            ivec_set(state, binding, consumed)
+        }
+    } else if report && op.use_kind == HIR_USE_VALUE {
+        if obligation == HIR_OBLIGATION_RESULT {
+            hir_cfg_flow_issue(a, local, op.pos, "E0710", "implicit copy of Result")
+        } else {
+            hir_cfg_flow_issue(a, local, op.pos, "E0713", "implicit copy of unique value")
+        }
+    }
+}
+
+fn hir_cfg_check_live(a: HirCfgAnalysis, state: i64, op: HirCfgOp) {
+    let obligation = ivec_get(a.obligations, op.binding.slot)
+    if (ivec_get(state, op.binding.slot) & HIR_FLOW_LIVE) != 0 {
+        let local = a.func.bindings.index_get(op.binding.slot)
+        if obligation == HIR_OBLIGATION_LINEAR {
+            hir_cfg_flow_issue(a, local, op.pos, "E0709", "live unique resource would be lost")
+        } else if obligation == HIR_OBLIGATION_RESULT {
+            hir_cfg_flow_issue(a, local, op.pos, "E0711", "unobserved Result would be lost")
+        }
+    }
+}
+
+fn hir_cfg_transfer(a: HirCfgAnalysis, block: HirCfgBlock, state: i64, report: bool) {
+    let mut i = 0
+    while i < block.ops.len() {
+        let op = block.ops.index_get(i)
+        if op.kind == HIR_CFG_EVAL {
+            hir_cfg_eval_transfer(a, state, op, report)
+        } else if op.kind == HIR_CFG_INIT || op.kind == HIR_CFG_END {
+            if report {
+                hir_cfg_check_live(a, state, op)
+            }
+            let after = if op.kind == HIR_CFG_INIT { HIR_FLOW_LIVE } else { HIR_FLOW_UNINIT }
+            ivec_set(state, op.binding.slot, after)
+            let mut j = 0
+            while j < a.cfg.loans.len() {
+                if a.cfg.loans.index_get(j).binding.slot == op.binding.slot {
+                    let active = if j == op.loan { 1 } else { 0 }
+                    ivec_set(state, a.func.bindings.len() + j, active)
+                }
+                j += 1
+            }
+        } else if op.kind == HIR_CFG_CLEANUP && op.binding.slot >= 0 {
+            let before = ivec_get(state, op.binding.slot)
+            if (before & HIR_FLOW_LIVE) != 0 {
+                ivec_set(state, op.binding.slot, (before & ~HIR_FLOW_LIVE) | HIR_FLOW_DISARMED)
+            }
+        } else if op.kind == HIR_CFG_STATEMENT && report {
+            let stmt = a.hir.stmts.index_get(op.stmt.slot)
+            if stmt.kind == HIR_STMT_EXPR && stmt.value.slot >= 0 {
+                let expr = a.hir.exprs.index_get(stmt.value.slot)
+                let ty = hir_get_type(a.hir.types, expr.type_id)
+                if ty.kind == HIR_TY_RESULT && ty.ref_kind == HIR_REF_NONE {
+                    hir_diagnose(a.diagnostics, "E0711", op.pos, "discarded unobserved Result", "")
+                } else if hir_is_linear(ty) && hir_place_root(a.hir, stmt.value).slot < 0 {
+                    hir_diagnose(a.diagnostics, "E0709", op.pos, "discarded live unique resource", "")
+                }
+            }
+            if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
+                hir_cfg_check_projection(a, state, stmt.target, HIR_PROJECTION_MUT, op.pos)
+            }
+        }
+        i += 1
+    }
+}
+
+fn hir_cfg_vector(count: i64, value: i64) -> i64 {
+    let vec = ivec_new()
+    let mut i = 0
+    while i < count {
+        let _slot = ivec_push(vec, value)
+        i += 1
+    }
+    return vec
+}
+
+fn hir_cfg_obligations(hir: HirModule, func: HirFn) -> i64 {
+    let obligations = ivec_new()
+    let mut i = 0
+    while i < func.bindings.len() {
+        let local = func.bindings.index_get(i)
+        let ty = hir_get_type(hir.types, local.type_id)
+        let mut obligation = HIR_OBLIGATION_NONE
+        if hir_is_linear(ty) {
+            obligation = if local.is_borrowed { HIR_OBLIGATION_BORROWED } else { HIR_OBLIGATION_LINEAR }
+        } else if ty.kind == HIR_TY_RESULT && ty.ref_kind == HIR_REF_NONE {
+            obligation = HIR_OBLIGATION_RESULT
+        }
+        let _slot = ivec_push(obligations, obligation)
+        i += 1
+    }
+    return obligations
+}
+
+fn hir_cfg_merge(input: i64, incoming: i64) -> bool {
+    let mut changed = false
+    let mut i = 0
+    while i < ivec_len(incoming) {
+        let before = ivec_get(input, i)
+        let after = before | ivec_get(incoming, i)
+        if before != after {
+            ivec_set(input, i, after)
+            changed = true
+        }
+        i += 1
+    }
+    return changed
+}
+
+fn hir_cfg_copy_state(target: i64, source: i64) {
+    let mut i = 0
+    while i < ivec_len(source) {
+        ivec_set(target, i, ivec_get(source, i))
+        i += 1
+    }
+}
+
+// Each reachable block has a joined input. Revisit successors only when
+// they gain a possible state, and diagnose once the fixed point is stable.
+fn hir_verify_cfg(hir: HirModule, func: HirFn, cfg: HirCfg, out: Vec[HirDiagnostic]) -> i64 {
+    let a = HirCfgAnalysis { hir: hir, func: func, cfg: cfg, diagnostics: out, obligations: hir_cfg_obligations(hir, func) }
+    let width = func.bindings.len() + cfg.loans.len()
+    let inputs = hir_cfg_vector(cfg.blocks.len(), 0)
+    let queued = hir_cfg_vector(cfg.blocks.len(), 0)
+    let state = hir_cfg_vector(width, 0)
+    let queue = ivec_new()
+    let entry = hir_cfg_vector(width, 0)
+    let mut i = 0
+    while i < func.bindings.len() {
+        ivec_set(entry, i, HIR_FLOW_UNINIT)
+        i += 1
+    }
+    ivec_set(inputs, cfg.entry.slot, entry)
+    ivec_set(queued, cfg.entry.slot, 1)
+    let _entry = ivec_push(queue, cfg.entry.slot)
+    let mut cursor = 0
+    while cursor < ivec_len(queue) {
+        let id = ivec_get(queue, cursor)
+        cursor += 1
+        ivec_set(queued, id, 0)
+        hir_cfg_copy_state(state, ivec_get(inputs, id))
+        let block = cfg.blocks.index_get(id)
+        hir_cfg_transfer(a, block, state, false)
+        i = 0
+        while i < block.succs.len() {
+            let next = block.succs.index_get(i).slot
+            let mut input = ivec_get(inputs, next)
+            let first = input == 0
+            if first {
+                input = hir_cfg_vector(width, 0)
+                ivec_set(inputs, next, input)
+            }
+            let changed = hir_cfg_merge(input, state)
+            if (first || changed) && ivec_get(queued, next) == 0 {
+                let _next = ivec_push(queue, next)
+                ivec_set(queued, next, 1)
+            }
+            i += 1
+        }
+    }
+    let statements = hir_cfg_vector(hir.stmts.len(), 0)
+    let reachable = hir_cfg_vector(cfg.blocks.len(), 0)
+    i = 0
+    while i < cfg.blocks.len() {
+        let input = ivec_get(inputs, i)
+        let block = cfg.blocks.index_get(i)
+        let mut activity = 1
+        if input != 0 {
+            activity = 2
+            ivec_set(reachable, i, 1)
+            hir_cfg_copy_state(state, input)
+            hir_cfg_transfer(a, block, state, true)
+        }
+        let mut j = 0
+        while j < block.stmts.len() {
+            let id = block.stmts.index_get(j).slot
+            if ivec_get(statements, id) < activity {
+                ivec_set(statements, id, activity)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < hir.stmts.len() {
+        if ivec_get(statements, i) == 1 {
+            let stmt = hir.stmts.index_get(i)
+            hir_diagnose(out, "E0910", stmt.span_pos, "unreachable statement", "")
+        }
+        i += 1
+    }
+    return reachable
+}
