@@ -114,8 +114,9 @@ std::string quote(std::string_view value) {
     return result + '"';
 }
 
-bool audit(const fs::path& path, std::string_view peer, std::string_view instance,
+bool audit(const ObsdConfig& config, std::string_view peer, std::string_view instance,
            const Frame& request, std::string_view status) {
+    const auto& path = config.audit_log;
     const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string line = "{\"timestamp_ns\":" + std::to_string(timestamp) +
@@ -128,8 +129,9 @@ bool audit(const fs::path& path, std::string_view peer, std::string_view instanc
     if (fd < 0) return false;
     struct _stat info{};
     const bool written = ::_fstat(fd, &info) == 0 && (info.st_mode & _S_IFMT) == _S_IFREG &&
-                         ::_write(fd, line.data(), static_cast<unsigned>(line.size())) ==
-                             static_cast<int>(line.size()) && ::_commit(fd) == 0;
+                         (config.audit_write ? config.audit_write(fd, line) :
+                            ::_write(fd, line.data(), static_cast<unsigned>(line.size()))) ==
+                             static_cast<std::ptrdiff_t>(line.size()) && ::_commit(fd) == 0;
     return ::_close(fd) == 0 && written;
 #else
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
@@ -137,7 +139,8 @@ bool audit(const fs::path& path, std::string_view peer, std::string_view instanc
     if (fd < 0) return false;
     struct stat info{};
     const bool written = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
-                         ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()) &&
+                         (config.audit_write ? config.audit_write(fd, line) : ::write(fd, line.data(), line.size())) ==
+                             static_cast<std::ptrdiff_t>(line.size()) &&
                          ::fsync(fd) == 0;
     return ::close(fd) == 0 && written;
 #endif
@@ -187,8 +190,14 @@ std::optional<Frame> unix_exchange(const fs::path& path, std::chrono::millisecon
     const auto count = transport.exchange(Bytes(tx).first(*size), response);
     if (!count) return std::nullopt;
     auto reply = decode_frame(response.first(*count));
-    if (!reply || reply->flags || reply->opcode != request.opcode ||
+    if (!reply || reply->opcode != request.opcode ||
         reply->request_id != request.request_id) return std::nullopt;
+    if (request.flags == KEEL_OBS_WIRE_LEASE_ADMISSION && reply->status == Status::ok) {
+        if (reply->flags != KEEL_OBS_WIRE_LEASE_FRESH &&
+            reply->flags != KEEL_OBS_WIRE_LEASE_REPLAYED) return std::nullopt;
+    } else if (reply->flags) {
+        return std::nullopt;
+    }
     return reply;
 }
 
@@ -267,7 +276,7 @@ struct ObsdServer::Impl {
 
     std::optional<std::size_t> catalog(std::string_view peer, const Frame& request, Buffer response) {
         auto finish = [&](Status status, const std::string& json = {}) {
-            audit(config.audit_log, peer, {}, request, status_name(status));
+            audit(config, peer, {}, request, status_name(status));
             return encode_frame({request.opcode, 0, request.request_id, status,
                                  std::as_bytes(std::span(json))}, response);
         };
@@ -348,7 +357,7 @@ struct ObsdServer::Impl {
         std::string_view instance;
         const bool open = request.opcode == Opcode::open_lease;
         auto finish = [&](Status status, Bytes payload = {}) {
-            if (!audit(config.audit_log, peer, instance, request, status_name(status)) && open) {
+            if (!audit(config, peer, instance, request, status_name(status)) && open) {
                 status = Status::denied;
                 payload = {};
             }
@@ -378,11 +387,12 @@ struct ObsdServer::Impl {
                                 payload.first(KEEL_OBS_BUILD_ID_BYTES))) return finish(Status::denied);
 
         // Persist intent before the local stub can turn on any probes.
-        if (open && !audit(config.audit_log, peer, instance, request, "pending")) {
+        if (open && !audit(config, peer, instance, request, "pending")) {
             return encode_frame({request.opcode, 0, request.request_id, Status::denied, {}}, response);
         }
         const auto reply = unix_exchange(path, config.uds_timeout,
-            {request.opcode, 0, request.request_id, Status::ok, payload}, local);
+            {request.opcode, open ? KEEL_OBS_WIRE_LEASE_ADMISSION : 0,
+             request.request_id, Status::ok, payload}, local);
         if (!reply || private_socket(path) != identity) return finish(Status::unavailable);
 
         if (request.opcode == Opcode::overview || request.opcode == Opcode::drill_down ||
@@ -396,10 +406,10 @@ struct ObsdServer::Impl {
         const bool opened = reply->status == Status::ok && reply->payload.size() == sizeof(keel_obs_lease_t) &&
                             read_u64(reply->payload) != 0;
         const auto status = reply->status == Status::ok && !opened ? Status::unavailable : reply->status;
-        if (!audit(config.audit_log, peer, instance, request, status_name(status))) {
+        if (!audit(config, peer, instance, request, status_name(status))) {
             // Revoke a successful admission when the result cannot be
             // recorded. The stub still owns expiry if the target goes away.
-            if (opened && private_socket(path) == identity) {
+            if (opened && reply->flags == KEEL_OBS_WIRE_LEASE_FRESH && private_socket(path) == identity) {
                 std::array<std::byte, sizeof(keel_obs_close_req_t)> close;
                 std::copy_n(payload.begin(), sizeof(keel_obs_auth_t), close.begin());
                 std::copy_n(reply->payload.begin(), sizeof(std::uint64_t), close.begin() + sizeof(keel_obs_auth_t));

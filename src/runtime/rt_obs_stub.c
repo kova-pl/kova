@@ -369,7 +369,7 @@ keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressur
 }
 
 static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *body,
-                                    uint32_t len, uint32_t *out, uint64_t now) {
+                                    uint32_t len, uint32_t *out, uint64_t now, uint32_t *admission) {
     keel_obs_open_req_t *req = &body->open;
     const uint32_t prefix = offsetof(keel_obs_open_req_t, plan);
     if (stub->state == KEEL_OBS_OPEN)
@@ -385,7 +385,10 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
         if (memcmp(stub->keys[i].key, req->idempotency_key, sizeof(req->idempotency_key)) == 0) {
             body->lease = (keel_obs_lease_t){i + 1, stub->keys[i].expires};
             *out = sizeof(body->lease);
-            return active && i + 1 == stub->used_keys ? KEEL_OBS_OK : KEEL_OBS_EXPIRED;
+            if (!active || i + 1 != stub->used_keys)
+                return KEEL_OBS_EXPIRED;
+            *admission = KEEL_OBS_WIRE_LEASE_REPLAYED;
+            return KEEL_OBS_OK;
         }
     }
 
@@ -436,6 +439,7 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
 
     body->lease = (keel_obs_lease_t){stub->used_keys, stub->expires};
     *out = sizeof(body->lease);
+    *admission = KEEL_OBS_WIRE_LEASE_FRESH;
     return KEEL_OBS_OK;
 }
 
@@ -473,8 +477,8 @@ static bool auth_matches(const keel_obs_auth_t *actual, const keel_obs_auth_t *e
     return !diff && memcmp(actual->build_id, expected->build_id, KEEL_OBS_BUILD_ID_BYTES) == 0;
 }
 
-keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
-                                    keel_obs_payload_t *body, uint32_t *len) {
+static keel_obs_status_t request(keel_obs_stub_t *stub, uint16_t opcode,
+                                 keel_obs_payload_t *body, uint32_t *len, uint32_t *admission) {
     const uint32_t input = *len;
     *len = 0;
     if (opcode == KEEL_OBS_OP_GET_MANIFEST) {
@@ -512,7 +516,7 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
         *len = sizeof(body->overview);
         return KEEL_OBS_OK;
     case KEEL_OBS_OP_OPEN_LEASE:
-        return open_lease(stub, body, input, len, now);
+        return open_lease(stub, body, input, len, now, admission);
     case KEEL_OBS_OP_DRILL_DOWN:
     case KEEL_OBS_OP_CAUSAL_SLICE: {
         if (!stub->config.snapshot) return KEEL_OBS_UNAVAILABLE;
@@ -554,6 +558,12 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
     default:
         return KEEL_OBS_UNAVAILABLE;
     }
+}
+
+keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
+                                    keel_obs_payload_t *body, uint32_t *len) {
+    uint32_t admission = 0;
+    return request(stub, opcode, body, len, &admission);
 }
 
 #if !defined(_WIN32)
@@ -631,16 +641,19 @@ static int serve_peer(keel_obs_stub_t *stub, int fd) {
 
     uint32_t len = hdr->payload_len;
     uint32_t status = KEEL_OBS_BAD_REQUEST;
+    uint32_t admission = 0;
+    const bool wants_admission = hdr->opcode == KEEL_OBS_OP_OPEN_LEASE &&
+                                 hdr->flags == KEEL_OBS_WIRE_LEASE_ADMISSION;
     if (len <= KEEL_OBS_WIRE_MAX_PAYLOAD && len <= sizeof(msg.body) &&
-        !hdr->flags && !hdr->status &&
+        (!hdr->flags || wants_admission) && !hdr->status &&
         (!len || recv(fd, &msg.body, len, MSG_WAITALL) == (ssize_t)len) &&
         hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body)) {
-        status = keel_obs_request(stub, hdr->opcode, &msg.body, &len);
+        status = request(stub, hdr->opcode, &msg.body, &len, &admission);
     } else {
         len = 0;
     }
 
-    hdr->flags = 0;
+    hdr->flags = wants_admission ? admission : 0;
     hdr->status = status;
     hdr->payload_len = len;
     hdr->crc32 = keel_obs_wire_crc32(hdr, &msg.body);

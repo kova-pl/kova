@@ -282,6 +282,28 @@ void check_audit(const fs::path& file) {
     CHECK(pending && admitted && closed && polled);
 }
 
+void verify_retry_after_audit_failure(ObsdConfig config, const Certs& certs,
+                                      const Target& target) {
+    config.audit_log = certs.dir / "retry.jsonl";
+    unsigned results = 0;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"opcode\":\"OpenLease\"") && line.contains("\"status\":\"ok\"") &&
+            ++results == 2) return -1;
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    Client client(tls, target.credentials, certs.dir / "retry-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{3}};
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.open_lease(plan, 4000, key).status == Status::denied);
+    CHECK(target.emit(17) == KEEL_OBS_EMIT_RECORDED);
+    const auto retry = client.open_lease(plan, 4000, key);
+    CHECK(retry.status == Status::ok && retry.lease_id == lease.lease_id);
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+}
+
 void run_suite() {
     const TempDir temp;
     const Certs certs(temp.path);
@@ -366,6 +388,8 @@ void run_suite() {
     CHECK(cluster_overview(alpha_tls, 8192).status == Status::ok);
     CHECK(daemon.rejected == 3);
     check_audit(config.audit_log);
+
+    verify_retry_after_audit_failure(config, certs, alpha);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));

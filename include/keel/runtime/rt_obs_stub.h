@@ -12,6 +12,11 @@ extern "C" {
 #define KEEL_OBS_WIRE_MAGIC 0x53424F4Bu
 #define KEEL_OBS_WIRE_VERSION 1u
 #define KEEL_OBS_WIRE_MAX_PAYLOAD 65536u
+/* Opt-in OpenLease request flag and mutually exclusive success reply flags. */
+#define KEEL_OBS_WIRE_LEASE_ADMISSION 0x100u
+#define KEEL_OBS_WIRE_LEASE_FRESH 0x200u
+#define KEEL_OBS_WIRE_LEASE_REPLAYED 0x400u
+
 #define KEEL_OBS_PRED_MAX 32u
 #define KEEL_OBS_FIELD_COUNT 3u
 
@@ -312,7 +317,7 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
 keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure);
 
 /* Request and response payloads share a buffer. Wire flags and request status
- * are zero. GET_MANIFEST takes no payload. OVERVIEW takes auth. OPEN_LEASE
+ * are zero except for the opt-in lease admission flags. GET_MANIFEST takes no payload. OVERVIEW takes auth. OPEN_LEASE
  * takes the prefix through count and exactly count instructions. CLOSE_LEASE
  * and POLL_RING take their respective fixed requests. DRILL_DOWN and
  * CAUSAL_SLICE take a lease and identity or request tag. A poll advances the worker ring by a bounded page. Each page
