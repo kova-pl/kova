@@ -3551,6 +3551,35 @@ void test_p1_effect_forwarding() {
     )");
 }
 
+void test_typed_error_manager() {
+    const auto base = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
+        "v1_hardening_s0_typed_error_manager";
+    const auto source = base.string() + ".keel";
+    int status = -1;
+    const auto output = compile_and_run_keel(source, "typed_error_manager", status);
+    std::ifstream expected(base.string() + ".stdout");
+    check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "typed error evidence handles traps and preserves service bookkeeping");
+
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    if (keel::driver::ModuleLoader(diagnostics).load(source, program)) {
+        const auto sema = keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+        std::vector<std::string> observed;
+        for (const auto& [_, slots] : sema.with_slots) {
+            for (const auto& slot : slots) {
+                if (slot.decision.ends_with("__std.err.ErrorManagerV1__decide") && !slot.trap_observer.empty())
+                    observed.push_back(slot.decision);
+            }
+        }
+        std::ranges::sort(observed);
+        check(observed == std::vector<std::string>{"ServiceErrMgr__std.err.ErrorManagerV1__decide",
+                                                   "StrictErrMgr__std.err.ErrorManagerV1__decide"},
+              "both standard managers use V1 decisions and preserve trap bookkeeping");
+    }
+    expect_hardening_error("error_manager_suspend", "E0912");
+}
+
 void test_p1_field_reflection() {
     const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
     int status = -1;
@@ -4412,6 +4441,7 @@ int main() {
     test_p1_stack_evidence();
     test_p1_cleanup();
     test_p1_isolation();
+    test_typed_error_manager();
     test_p1_definition_bounds();
     test_p1_effect_forwarding();
     test_p1_field_reflection();

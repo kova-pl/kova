@@ -376,6 +376,11 @@ bool legacy_std_source(const DeclNode& decl) {
     return !error && !relative.empty() && *relative.begin() != ".." && relative.extension() == ".keel";
 }
 
+std::string_view short_trait_name(std::string_view trait) {
+    const auto separator = trait.rfind('.');
+    return separator == std::string_view::npos ? trait : trait.substr(separator + 1);
+}
+
 }  // namespace
 
 void Checker::check_field_storage(const StructDecl& declaration, const StructTypeSem& layout) {
@@ -1207,9 +1212,8 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
         inst.self_type = receiver;
         inst.type_subst = active_type_subst_;
 
-        if (method->name == "decide" &&
-            (implementation.trait == "std.err.ErrorManager" || implementation.trait == "ErrorManager" ||
-             implementation.trait.ends_with(".ErrorManager"))) {
+        const auto trait = short_trait_name(implementation.trait);
+        if (method->name == "decide" && (trait == "ErrorManager" || trait == "ErrorManagerV1")) {
             error_decisions_.insert(mangled);
             if (!(effect_mask(method->annotations) & NoSuspend))
                 diag_.error("E0912", node.span, "ErrorManager.decide requires `@no_suspend`");

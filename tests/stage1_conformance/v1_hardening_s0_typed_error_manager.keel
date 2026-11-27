@@ -1,0 +1,39 @@
+package main
+import std.err.{ErrorManagerV1, TrapInfo, TrapDecision, isolate, ServiceErrMgr, StrictErrMgr}
+struct MyMgr {}
+
+impl ErrorManagerV1 for MyMgr {
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        if holding_shared_lock { return TrapDecision.PoisonAndAbort }
+        return TrapDecision.IsolateTask
+    }
+}
+
+fn main() {
+    let mgr = MyMgr {}
+    with (err: mgr) {
+        let answer = isolate(|| -> i64 {
+            assert_msg(false, "recover under a typed manager")
+            return 0
+        }) catch |_| { 42 }
+        assert_eq(answer, 42)
+    }
+
+    using let service = ServiceErrMgr.create()
+    with (err: service) {
+        let _ = isolate(|| -> i64 {
+            assert_msg(false, "observe this trap")
+            return 0
+        }) catch |_| { 42 }
+    }
+    assert_eq(service.trap_count(), 1)
+    assert_msg(service.last_trap() == "observe this trap", "service keeps the trap message")
+
+    using let strict = StrictErrMgr.create()
+    with (err: strict) {
+        let answer = isolate(|| -> i64 { 42 }) catch |_| { 0 }
+        assert_eq(answer, 42)
+    }
+    println("typed error manager PASS")
+}

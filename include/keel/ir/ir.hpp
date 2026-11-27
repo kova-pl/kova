@@ -176,6 +176,7 @@ struct IrWithExpr {
         std::string decision{};
         sema::SemTypeId decision_type = sema::kInvalidType;
         sema::SemTypeId trap_info = sema::kInvalidType;
+        std::string trap_observer{};
     };
     IrExprPtr mem_push;  // optional `with (mem: arena)`
     size_t mem_position = 0;

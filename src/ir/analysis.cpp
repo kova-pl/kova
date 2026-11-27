@@ -814,6 +814,7 @@ struct ContextFacts : TirVisitor {
             for (const auto& push : with->pushes) {
                 if (push.slot == IrWithExpr::PushItem::Slot::Context) pushes.push_back(&push);
                 if (!push.decision.empty()) callees.insert(push.decision);
+                if (!push.trap_observer.empty()) callees.insert(push.trap_observer);
             }
         } else if (const auto* get = std::get_if<IrContextGet>(&node.kind)) {
             if (auto slot = context_slot_id(*get, types)) reads.push_back({&node, *slot});

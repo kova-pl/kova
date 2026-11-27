@@ -1014,6 +1014,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         if (binding.kind == sema::WithSlot::Kind::Err) {
                             push.slot = Slot::Error;
                             push.decision = binding.decision;
+                            push.trap_observer = binding.trap_observer;
                             const auto* decision = sema_.symbols.lookup_fn(binding.decision);
                             push.decision_type = decision->ret_type;
                             if (!binding.legacy_decision) push.trap_info = decision->param_types[1];

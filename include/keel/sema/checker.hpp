@@ -32,6 +32,7 @@ struct WithSlot {
     uint64_t key_id = 0;
     std::string decision{};
     bool legacy_decision = false;
+    std::string trap_observer{};
 };
 
 struct TraitMethodSig {

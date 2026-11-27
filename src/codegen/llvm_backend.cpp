@@ -997,12 +997,15 @@ private:
         builder_.SetCurrentDebugLocation({});
         auto* receiver = builder_.CreateLoad(llvm_type(policy.value->type), thunk->getArg(0));
         auto* raw = thunk->getArg(1);
+        const auto load_message = [&] {
+            return builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1));
+        };
         llvm::CallInst* action;
         if (policy.trap_info == sema::kInvalidType) {
-            auto* info = trap_info_layout();
-            auto* message = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(info, raw, 1));
-            action = builder_.CreateCall(method, {receiver, message});
+            action = builder_.CreateCall(method, {receiver, load_message()});
         } else {
+            if (!policy.trap_observer.empty())
+                builder_.CreateCall(fn_map_.at(policy.trap_observer), {receiver, load_message()});
             auto* info = materialize_trap_info(raw, policy.trap_info, false);
             action = builder_.CreateCall(method, {receiver, info, thunk->getArg(2)});
         }
@@ -7225,7 +7228,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.pushes.reserve(value.pushes.size());
                 for (const auto& item : value.pushes)
                     copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value),
-                                           item.slot, item.decision, item.decision_type, item.trap_info});
+                                           item.slot, item.decision, item.decision_type, item.trap_info,
+                                           item.trap_observer});
                 copy.body_stmts = clone_stmts(value.body_stmts);
                 copy.body_tail = clone_ir_expr_optional(value.body_tail);
                 copy.island = value.island;

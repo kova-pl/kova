@@ -464,11 +464,15 @@ WithSlot Checker::check_error_evidence(SemTypeId receiver, Span span) {
         if (const auto* inherent = res_.symbols.lookup_fn(target)) return inherent;
         const auto candidates = trait_method_targets_.find(res_.types.nominal_name(receiver) + "." + std::string(method));
         if (candidates == trait_method_targets_.end()) return nullptr;
-        for (const auto& candidate : candidates->second) {
-            if (candidate.ends_with("__std.err.ErrorManager__" + std::string(method)) ||
-                candidate.ends_with("__ErrorManager__" + std::string(method)) ||
-                candidate.ends_with(".ErrorManager__" + std::string(method)))
-                return res_.symbols.lookup_fn(candidate);
+        const auto prefix = res_.types.mangle(receiver) + "__";
+        const auto suffix = "__" + std::string(method);
+        for (const auto trait : {std::string_view("ErrorManagerV1"), std::string_view("ErrorManager")}) {
+            for (const auto& candidate : candidates->second) {
+                if (candidate.starts_with(prefix) && candidate.ends_with(suffix) &&
+                    short_trait_name(std::string_view(candidate).substr(prefix.size(),
+                        candidate.size() - prefix.size() - suffix.size())) == trait)
+                    return res_.symbols.lookup_fn(candidate);
+            }
         }
         return nullptr;
     };
@@ -481,15 +485,20 @@ WithSlot Checker::check_error_evidence(SemTypeId receiver, Span span) {
             [](const auto& variant) { return variant.payload_types.empty(); });
     };
     if (res_.types.is_error(receiver)) return slot;
+    const auto* legacy = check_method("on_trap");
+    const bool has_legacy = matches(legacy, 2, "TrapAction") && legacy->param_types[1] == res_.types.string_type();
     if (const auto* decide = check_method("decide")) {
         if (!matches(decide, 3, "TrapDecision") || !(decide->effects & NoSuspend) ||
             !trap_info_compatible(decide->param_types[1]) || decide->param_types[2] != res_.types.bool_type()) {
             diag_.error("E0912", span, "ErrorManager.decide must be `@no_suspend fn(self, TrapInfo, bool) -> TrapDecision`");
         } else {
             slot.decision = decide->name;
+            // The std managers keep trap counters and messages in their legacy hook.
+            if (has_legacy && (res_.symbols.lookup_type("std.err.ServiceErrMgr") == receiver ||
+                               res_.symbols.lookup_type("std.err.StrictErrMgr") == receiver))
+                slot.trap_observer = legacy->name;
         }
-    } else if (const auto* legacy = check_method("on_trap");
-               matches(legacy, 2, "TrapAction") && legacy->param_types[1] == res_.types.string_type()) {
+    } else if (has_legacy) {
         slot.decision = legacy->name;
         slot.legacy_decision = true;
     } else {
