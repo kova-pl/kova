@@ -107,7 +107,7 @@ def build_environment(temporary: Path) -> dict[str, str]:
     }
     for key in (
         "KEEL_LOCAL_CACHE_DIR", "KEEL_FRONTEND_CACHE", "KEEL_CGU_CACHE", "KEEL_CGU_COUNT",
-        "GOOS", "GOARCH", "GOEXPERIMENT", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "GOOS", "GOARCH", "GOEXPERIMENT", "GOCACHEPROG", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
         "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_INCREMENTAL",
     ):
         env.pop(key, None)
@@ -416,6 +416,9 @@ def render_markdown(report: dict, digest: str) -> str:
         "Cargo check validates the same Rust sources and produces metadata. Cargo build runs the Rust checksum.",
         "The mirror preserves source timestamps and shares the first worktree's cache or Cargo target "
         "directory. Cargo reuse can depend on the workspace path and stored dep-info.",
+        "Go's default action IDs include the absolute package directory: Worktree 2 rebuilds the copied "
+        "packages, while compatible standard-library artifacts can still be reused from the round-local "
+        "GOCACHE.",
         "",
         "## Provenance",
         "",
@@ -455,17 +458,22 @@ def publish(report: dict, directory: Path) -> None:
                 output.write(content)
                 output.flush()
                 os.fsync(output.fileno())
-        backup = Path(staging) / "previous.json"
-        if json_path.exists():
-            os.link(json_path, backup)
-        os.replace(staged_json, json_path)
+        backups = {
+            path: Path(staging) / f"previous{path.suffix}"
+            for path in (json_path, md_path)
+        }
+        for path, backup in backups.items():
+            if path.exists():
+                os.link(path, backup)
         try:
+            os.replace(staged_json, json_path)
             os.replace(staged_md, md_path)
-        except OSError:
-            if backup.exists():
-                os.replace(backup, json_path)
-            else:
-                json_path.unlink()
+        except BaseException:
+            for path, backup in backups.items():
+                if backup.exists():
+                    os.replace(backup, path)
+                else:
+                    path.unlink(missing_ok=True)
             raise
 
 
