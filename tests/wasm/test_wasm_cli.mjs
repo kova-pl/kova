@@ -375,10 +375,10 @@ async function externalBase(compiler, work, t) {
   const app = join(work, "external-app")
   await cp(join(fixtures, "layered"), app, {recursive: true})
   const flags = [targetArg, "--wasm-chunks=layered", `--wasm-static-manifest=${manifestPath}`]
-  const run = async (version, optimization, expected) => {
+  const run = async (version, optimization, expected, input = app, standard = "std.json") => {
     const out = join(work, version)
     // Deliberately use an empty CAS so a cache hit cannot disguise a recompile.
-    const stderr = build(compiler, app, out, work, [...flags, optimization], {
+    const stderr = build(compiler, input, out, work, [...flags, optimization], {
       ...buildEnv, KEEL_GLOBAL_CACHE_DIR: join(work, `app-cas-${version}`),
     })
     const outputFiles = await readdir(out)
@@ -389,7 +389,7 @@ async function externalBase(compiler, work, t) {
     assert.doesNotMatch(stderr, /\[wasm-cache\] (hit|miss) (keel_rt_|std[._])/)
     const map = JSON.parse(await readFile(join(out, "importmap.json")))
     const external = Object.fromEntries(Object.entries(map.imports).filter(([, url]) => url.startsWith(baseURL)))
-    for (const pkg of ["keel_rt_core", "std_core", "std.json"])
+    for (const pkg of ["keel_rt_core", "std_core", standard])
       assert.ok(external[manifest.packages[pkg].logical_id], pkg)
     assert.deepEqual(Object.keys(external), Object.keys(map.integrity))
     const requested = new Set()
@@ -413,6 +413,30 @@ async function externalBase(compiler, work, t) {
   const scores = join(app, "src", "scores.keel")
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   assert.deepEqual(await run("v2", "-Oz", 44n), v1)
+
+  const modernApp = join(work, "modern.keel")
+  await writeFile(modernApp, `package modern
+import std.text.{split_once}
+import std.bytes.{Bytes}
+lazy import modern_route
+
+fn main() -> i64 {
+    let bytes = match Bytes.from_str("a=b") {
+        Ok(value) => value,
+        Err(_) => { return 0 },
+    }
+    defer bytes.destroy()
+    let text = match bytes.to_str() {
+        Ok(value) => value,
+        Err(_) => { return 0 },
+    }
+    let pair = split_once(text, "=")
+    return if pair.is_some() && text == "a=b" { modern_route.answer() } else { 0 }
+}
+`)
+  await writeFile(join(work, "modern_route.keel"), "package modern_route\npub fn answer() -> i64 { return 42 }\n")
+  const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
+  assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
 
   const mirror = "https://mirror.example/base/"
   const check = JSON.parse(cli(compiler, ["check", app, ...flags, `--wasm-base-url=${mirror}`], work).stdout)

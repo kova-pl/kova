@@ -325,6 +325,7 @@ private:
     const sema::TypePool& tp_;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
+    std::string_view current_package_;
     bool release_opt_;
     bool internalize_;
     bool shared_library_;
@@ -1416,6 +1417,7 @@ private:
     }
 
     void emit_function(const ir::IrFunction& fn) {
+        current_package_ = fn.package_name;
         last_uses_ = ir::analyze_last_uses(fn);
         borrowed_array_slots_.clear();
         cleanup_nodes_.clear();
@@ -3206,8 +3208,11 @@ private:
                         }
                         args.push_back(av);
                     }
-                    if (const auto* chunk = wasm_chunk(); e.lazy_import && chunk && chunk->lazy_modules) {
-                        if (const auto it = chunk->lazy_modules->find(target); it != chunk->lazy_modules->end()) {
+                    if (const auto* chunk = wasm_chunk(); chunk && chunk->lazy_modules) {
+                        const auto it = chunk->lazy_modules->find(target);
+                        // Stage-1 KIR supplies the package graph instead of per-call lazy markers.
+                        if (it != chunk->lazy_modules->end() && (e.lazy_import || (chunk->stage1_abi &&
+                            !it->second.starts_with("keel:" + std::string(current_package_) + "@")))) {
                             const auto require = llvm_mod_->getOrInsertFunction(kWasmRequireChunk, void_ty(), ptr_ty());
                             builder_.CreateCall(require, {builder_.CreateGlobalString(it->second)});
                         }
