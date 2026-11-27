@@ -112,6 +112,55 @@ struct Stage1Lint {
     std::string fix_replacement;
 };
 
+struct Stage1Call {
+    std::string caller;
+    std::string callee;
+    std::string kind;
+    int line = 0;
+};
+
+struct Stage1ContextUse {
+    std::string function;
+    std::string slot;
+    std::string operation;
+    std::string manager;
+};
+
+struct Stage1Allocation {
+    int line = 0;
+    std::string kind;
+    bool in_loop = false;
+    bool managed = false;
+};
+
+struct Stage1Effects {
+    std::string function;
+    bool may_allocate = false;
+    bool may_suspend = false;
+    bool has_side_effects = false;
+    std::vector<Stage1Allocation> allocations;
+};
+
+struct Stage1ManagerNode {
+    std::string id;
+    std::string function;
+    std::string kind;
+    std::string name;
+};
+
+struct Stage1ManagerEdge {
+    std::string from;
+    std::string to;
+    std::string function;
+    std::string kind;
+    std::string field;
+};
+
+struct Stage1ManagerGraph {
+    std::vector<Stage1ManagerNode> nodes;
+    std::vector<Stage1ManagerEdge> edges;
+};
+
 struct Stage1Snapshot {
     int64_t schema_version = 0;
     std::vector<Stage1File> files;
@@ -119,6 +168,13 @@ struct Stage1Snapshot {
     std::vector<Stage1Reference> references;
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
+    bool has_body_facts = false;
+    std::vector<Stage1Call> call_graph;
+    std::vector<Stage1ContextUse> context_uses;
+    Stage1ManagerGraph mgr_graph;
+    std::vector<Stage1Effects> inferred_effects;
+    // Retain the complete sidecar records for consumers that forward JSON.
+    std::string body_json_fields;
 };
 
 struct Stage1FormatResult {
@@ -126,6 +182,8 @@ struct Stage1FormatResult {
     std::string output;
     std::string error;
 };
+
+[[nodiscard]] std::optional<Stage1Snapshot> parse_stage1_snapshot(std::string_view text);
 
 [[nodiscard]] bool has_stage1_analyzer();
 [[nodiscard]] bool has_stage1_formatter();

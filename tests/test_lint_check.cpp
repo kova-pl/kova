@@ -1276,6 +1276,46 @@ void test_check_all_targets(const std::string& compiler) {
             "--all-targets JSON summary is inconsistent");
 }
 
+void test_stage1_body_snapshot(const std::string& compiler) {
+    const auto fixture = fs::path(__FILE__).parent_path() / "stage1_conformance/v1_p1_bmeta_snapshot.keel";
+    const auto result = keel::driver::detail::run_process(
+        compiler, {"check", fixture.string(), "--emit-sema-json"});
+    require(result.status == 0, result.out + result.err);
+    const auto snapshot = keel::driver::parse_stage1_snapshot(result.out);
+    require(snapshot && snapshot->has_body_facts, "Stage-1 must emit typed body facts");
+    const auto dispatch = "conformance.bmeta_snapshot.dispatch";
+    const auto process = "conformance.bmeta_snapshot.process";
+    for (const auto* kind : {"direct", "method", "indirect", "dyn"}) {
+        require(std::ranges::any_of(snapshot->call_graph, [&](const auto& call) {
+            return call.caller == dispatch && call.kind == kind;
+        }), "missing call kind " + std::string(kind));
+    }
+    for (const auto& [slot, operation] : {std::pair{"mem", "bind"}, std::pair{"REQUEST", "bind"},
+                                          std::pair{"REQUEST", "read"}}) {
+        require(std::ranges::any_of(snapshot->context_uses, [&](const auto& use) {
+            return use.function == process && use.slot == slot && use.operation == operation;
+        }), "missing context operation " + std::string(slot) + "/" + operation);
+    }
+    require(std::ranges::any_of(snapshot->inferred_effects, [&](const auto& fact) {
+        return fact.function == process && fact.may_allocate && fact.has_side_effects;
+    }), "managed allocation and context reads must change inferred effects");
+    const auto document = JsonReader(result.out).read();
+    const auto& graph = document.at("mgr_graph");
+    const auto node_id = [&](std::string_view name) {
+        for (const auto& node : graph.at("nodes").items()) {
+            if (node.at("name").text() == name && node.at("function").text() == process)
+                return node.at("id").text();
+        }
+        return std::string{};
+    };
+    const auto mem = node_id("mem");
+    const auto request = node_id("REQUEST");
+    require(!mem.empty() && !request.empty() &&
+            std::ranges::any_of(graph.at("edges").items(), [&](const auto& edge) {
+                return edge.at("from").text() == mem && edge.at("to").text() == request;
+            }), "mgr_graph must preserve nested scope hierarchy");
+}
+
 void test_bmeta_body_cutoff(const std::string& compiler) {
     FixtureDirectory fixture;
     const auto run = [&](const std::string& executable) {
@@ -1414,6 +1454,7 @@ int main(int argc, char** argv) {
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler);
+        test_stage1_body_snapshot(compiler);
         test_check_raw_modes(compiler);
         test_check_watch(compiler);
         test_lint_symlink_dispatch(compiler);

@@ -8,6 +8,74 @@ import comptime_vm
 import annotations
 import annotation_effects
 
+extern "c" fn keel_host_snapshot_body(kir: String, functions: String, keys: String) -> String
+
+fn snapshot_body_functions(st: CompilerState) -> String {
+    let records = svec_new()
+    let mut id = 0
+    while id < svec_len(st.fn_names) {
+        let pos = ivec_get(st.fn_positions, id)
+        let link = kir_function_name(st, svec_get(st.fn_names, id))
+        let flags = ivec_get(st.fn_flags, id)
+        let mut name = link
+        let mut location = ""
+        let mut method = has_receiver(st, id)
+        if pos >= 0 {
+            let owner = snapshot_impl_owner(st, pos)
+            method = method || !str_eq(owner, "")
+            name = qualified_name(package_name(st, pos), qualified_name(owner, token_text(st, pos)))
+            let file = svec_get(st.tok_files, pos)
+            location = snapshot_location(st, file, token_line(st, pos),
+                ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)))
+        }
+        let _record = svec_push(records, "{\"link\":" ++ bmeta_quote(link) ++
+            ",\"name\":" ++ bmeta_quote(name) ++
+            ",\"method\":" ++ bmeta_bool(method) ++
+            ",\"suspends\":" ++ bmeta_bool(contains_number(st.suspend_roots, id) || is_suspend_primitive(link)) ++
+            ",\"effects\":" ++ snapshot_effects(flags) ++ location ++ "}")
+        id += 1
+    }
+    let mut entry = 0
+    while entry < ivec_len(st.dyn_contracts) {
+        let ty = ivec_get(st.dyn_contracts, entry)
+        let trait_ty = type_component(st, ty, 0)
+        let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
+        let owner = qualified_name(package_name(st, pos), token_text(st, pos))
+        let names = member_names(st, trait_ty)
+        let mut index = 0
+        while index < svec_len(names) {
+            let slot = dyn_contract_slot(st, ty, index)
+            let link = "dyn " ++ dyn_contract_name(st, ty) ++ "#" ++ i64_text(slot)
+            let name = qualified_name(owner, svec_get(names, index))
+            let _method = svec_push(records, "{\"link\":" ++ bmeta_quote(link) ++
+                ",\"name\":" ++ bmeta_quote(name) ++
+                ",\"effects\":" ++ snapshot_effects(trait_method_flags(st, trait_ty, index)) ++ "}")
+            index += 1
+        }
+        entry += 1
+    }
+    return "[" ++ bmeta_join(records, ",") ++ "]"
+}
+
+fn snapshot_body_keys(st: CompilerState) -> String {
+    let records = svec_new()
+    let mut i = 0
+    while i < ivec_len(st.context_keys) {
+        let entry = ivec_get(st.context_keys, i)
+        let id = context_key_id(st, ivec_get(entry, 2))
+        let pos = ivec_get(entry, 0)
+        let _record = svec_push(records, "{\"id\":" ++ bmeta_quote(unsigned_text(id as u64)) ++
+            ",\"name\":" ++ bmeta_quote(token_text(st, pos)) ++ "}")
+        i += 1
+    }
+    return "[" ++ bmeta_join(records, ",") ++ "]"
+}
+
+fn snapshot_body_facts(st: CompilerState) -> String {
+    let kir = buf_as_str(read_state_cell(st.kir_buf))
+    return unsafe { keel_host_snapshot_body(kir, snapshot_body_functions(st), snapshot_body_keys(st)) }
+}
+
 fn snapshot_record(st: CompilerState, file: String) -> i64 {
     return ivec_get(st.snapshot_file_records, find_loaded_path(st.snapshot_files, file))
 }
@@ -1027,7 +1095,7 @@ fn semantic_snapshot(st: CompilerState) -> String {
         ",\"symbols\":" ++ snapshot_symbols(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
-        ",\"lints\":" ++ snapshot_lints(st) ++ "}"
+        ",\"lints\":" ++ snapshot_lints(st) ++ snapshot_body_facts(st) ++ "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {
