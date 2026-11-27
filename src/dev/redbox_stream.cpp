@@ -456,12 +456,21 @@ DevIsolationController::DevIsolationController(uint64_t active_generation,
 
 void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
                                               const KviewSourceMap* source_map) {
-    const auto resolved = resolve_view_trap(trap, source_map);
-
     const auto failing_generation = active_generation_;
-    active_generation_ = last_good_generation_;
+    on_isolated_trap(failing_generation, last_good_generation_, trap, source_map);
+}
+
+void DevIsolationController::on_isolated_trap(uint64_t failing_generation,
+                                              uint64_t rollback_generation,
+                                              const TrapRecord& trap,
+                                              const KviewSourceMap* source_map) {
+    active_generation_ = rollback_generation;
+    last_good_generation_ = rollback_generation;
     state_ = DevHostState::RedboxIsolated;
     redbox_warning_.reset();
+    active_redbox_.reset();
+
+    const auto resolved = resolve_view_trap(trap, source_map);
     active_redbox_ = RedboxDiagnostic{
         .title = redbox_title(trap.trap_kind),
         .trap_kind = trap.trap_kind,
@@ -472,11 +481,11 @@ void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
         .kview_pc = resolved.kview_pc,
         .component_stack = trap.component_stack,
         .trigger_events = trap.trigger_events,
-        .rollback_generation = last_good_generation_,
+        .rollback_generation = rollback_generation,
     };
     if (sink_)
         (void)sink_->emit("trap", trap_event_json(*active_redbox_, failing_generation,
-                                                  last_good_generation_));
+                                                  rollback_generation));
 }
 
 void DevIsolationController::on_generation_published(uint64_t generation,

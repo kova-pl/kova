@@ -3,6 +3,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -208,14 +209,16 @@ struct FastRefreshCoordinator::Core {
 
         ~Reservation() {
             const std::lock_guard lock(core.mutex);
-            core.refresh_in_progress = false;
+            core.transition_in_progress = false;
         }
     };
 
     std::mutex mutex;
     std::shared_ptr<const PublishedGeneration> active;
+    std::shared_ptr<const PublishedGeneration> rollback;
+    uint64_t last_published_generation = 0;
     size_t in_flight_frames = 0;
-    bool refresh_in_progress = false;
+    bool transition_in_progress = false;
 };
 
 FastRefreshCoordinator::Frame::Frame(std::shared_ptr<Core> core) : core_(std::move(core)) {}
@@ -244,6 +247,7 @@ FastRefreshCoordinator::FastRefreshCoordinator(DevIsolationController& isolation
     }
     verify_view(initial, sandbox_mode_);
     verify_dispatch(initial);
+    core_->last_published_generation = initial.generation;
     core_->active = std::make_shared<PublishedGeneration>(
         PublishedGeneration{std::move(initial), std::stop_source{}});
 }
@@ -251,7 +255,8 @@ FastRefreshCoordinator::FastRefreshCoordinator(DevIsolationController& isolation
 std::optional<FastRefreshCoordinator::Frame> FastRefreshCoordinator::acquire_frame(
     std::optional<uint64_t> generation) const {
     const std::lock_guard lock(core_->mutex);
-    if (core_->refresh_in_progress || (generation && *generation != core_->active->state.generation)) {
+    if (core_->transition_in_progress ||
+        (generation && *generation != core_->active->state.generation)) {
         return std::nullopt;
     }
     ++core_->in_flight_frames;
@@ -276,6 +281,33 @@ std::optional<FastRefreshCoordinator::Frame> FastRefreshCoordinator::begin_async
     return acquire_frame(generation);
 }
 
+bool FastRefreshCoordinator::rollback_active_trap(uint64_t failing_generation, const TrapRecord& trap,
+                                                   const KviewSourceMap* source_map) {
+    std::unique_lock lock(core_->mutex);
+    if (core_->in_flight_frames != 0 || core_->transition_in_progress || !core_->rollback ||
+        core_->active->state.generation != failing_generation) {
+        return false;
+    }
+
+    core_->transition_in_progress = true;
+    const Core::Reservation reservation{*core_};
+    const auto failed = std::exchange(core_->active, std::move(core_->rollback));
+    const auto rollback_generation = core_->active->state.generation;
+    const bool retire_island = failed->island_lifetime != core_->active->island_lifetime;
+    lock.unlock();
+
+    try {
+        isolation_.on_isolated_trap(failing_generation, rollback_generation, trap, source_map);
+    } catch (...) {
+        // Diagnostic failures cannot undo a completed rollback.
+    }
+    if (retire_island) {
+        auto lifetime = failed->island_lifetime;
+        lifetime.request_stop();
+    }
+    return true;
+}
+
 RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
     const auto start = std::chrono::steady_clock::now();
     std::shared_ptr<const PublishedGeneration> previous;
@@ -284,14 +316,14 @@ RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
         const std::lock_guard lock(core_->mutex);
         previous = core_->active;
         path = classify_refresh_path(previous->state.contract, request.contract);
-        if (request.generation <= previous->state.generation) {
+        if (request.generation <= core_->last_published_generation) {
             return {RefreshStatus::StaleGeneration, path, MigrationError::None,
                     "refresh generation must advance"};
         }
-        if (core_->in_flight_frames != 0 || core_->refresh_in_progress) {
+        if (core_->in_flight_frames != 0 || core_->transition_in_progress) {
             return {RefreshStatus::Busy, path, MigrationError::None, "refresh host is not quiescent"};
         }
-        core_->refresh_in_progress = true;
+        core_->transition_in_progress = true;
     }
     const Core::Reservation reservation{*core_};
     const auto reject = [&](std::string diagnostic, MigrationError error = MigrationError::None) {
@@ -353,16 +385,14 @@ RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
         return reject("unknown refresh preparation failure");
     }
 
+    std::shared_ptr<const PublishedGeneration> retired;
     {
         const std::lock_guard lock(core_->mutex);
+        retired = std::exchange(core_->rollback, previous);
         core_->active = std::move(candidate);
+        core_->last_published_generation = request.generation;
     }
-    // Cancel old island work only after commit. Its cleanup may still need
-    // the old island and native code, so keep the previous tuple pinned here.
-    if (path == FastRefreshPath::PathB) {
-        auto lifetime = previous->island_lifetime;
-        lifetime.request_stop();
-    }
+
     const auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     try {
@@ -371,7 +401,12 @@ RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
     } catch (...) {
         // The isolation controller updates its state before emitting telemetry.
     }
-    previous.reset();
+    // The checkpoint stays live. Once superseded, cancel it only if neither
+    // the active generation nor the new checkpoint shares its island lifetime.
+    if (retired && retired->island_lifetime != previous->island_lifetime) {
+        auto lifetime = retired->island_lifetime;
+        lifetime.request_stop();
+    }
     return {RefreshStatus::Published, path, MigrationError::None, {}};
 }
 

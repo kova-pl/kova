@@ -373,6 +373,9 @@ void test_path_a() {
         check(pool.is_leased(1) && loader_has_image(gen1));
         const auto evacuated = evacuation.evacuate_static_string(borrowed);
         evacuation = {};
+        check(pool.is_leased(1) && loader_has_image(gen1));
+        newer.reset();
+        check(coordinator.refresh({3, after, view, {}, std::nullopt}).status == RefreshStatus::Published);
         check(!pool.is_leased(1) && !loader_has_image(gen1));
         check(evacuated == "generation 41");
         check(pool.is_leased(2) && loader_has_image(gen2));
@@ -389,6 +392,97 @@ uint32_t decode_u32(const Bytes& bytes) {
     const auto value = cursor.read<uint32_t>();
     check(cursor.remaining() == 0);
     return value;
+}
+
+void test_trap_after_publication_rolls_back() {
+    for (const auto path : {FastRefreshPath::PathA, FastRefreshPath::PathB}) {
+        const auto registry = make_registry();
+        const ArtifactContract before{1, 2, registry->state_layout_fingerprint, 4, 5};
+        const auto view = make_view(*registry, "known good");
+        const auto old_dispatch = resident_dispatch();
+        const auto island = std::make_shared<uint32_t>(13);
+        std::vector<std::string> lines;
+        AgentStreamSink sink([&](std::string_view line) { lines.emplace_back(line); });
+        DevIsolationController isolation(1, sink);
+        FastRefreshCoordinator coordinator(isolation, {1, before, view, registry, old_dispatch, island});
+        const auto old_stop = coordinator.begin_frame()->island_stop_token();
+
+        const bool migrates = path == FastRefreshPath::PathB;
+        const auto new_registry = migrates ? make_registry(true) : registry;
+        auto after = before;
+        ++after.code_cgu_digest;
+        after.state_layout_fingerprint = new_registry->state_layout_fingerprint;
+        const auto new_dispatch = resident_dispatch();
+        RefreshRequest request{
+            2, after, make_view(*new_registry, "candidate"), [&] { return new_dispatch; }, std::nullopt,
+        };
+        const InstanceKey key{1, std::nullopt};
+        constexpr uint32_t codec = 41;
+        if (migrates) {
+            request.migration = PathBMigration{
+                .view_registry = new_registry,
+                .export_snapshot = [&](const void* old, const DispatchTable&) {
+                    return StateSnapshot{{{key, "Store", "value", codec, false, {},
+                                           encode_u32(*static_cast<const uint32_t*>(old))}}};
+                },
+                .describe_schema = [&](const StateSnapshot&) {
+                    return StateSchema{{{key, "Store", "value", codec, false, true, {}}}};
+                },
+                .import_snapshot = [](const StateSnapshot& snapshot, const DispatchTable&) {
+                    return std::make_shared<uint32_t>(decode_u32(snapshot.fields.at(0).value_bytes));
+                },
+                .remount = [](const RefreshGeneration& candidate) {
+                    *std::static_pointer_cast<uint32_t>(candidate.island) += 29;
+                },
+            };
+        }
+
+        const auto result = coordinator.refresh(request);
+        check(result.status == RefreshStatus::Published && result.path == path);
+        check(coordinator.active_generation() == 2);
+        auto rejected = request;
+        rejected.generation = 3;
+        rejected.view.bytes.clear();
+        check(coordinator.refresh(std::move(rejected)).status == RefreshStatus::Rejected);
+
+        TrapRecord trap;
+        trap.trap_kind = TrapKind::Panic;
+        trap.message = "trap in published generation";
+        std::stop_token failed_stop;
+        {
+            auto frame = coordinator.begin_frame();
+            check(frame && frame->state().generation == 2 && frame->state().dispatch == new_dispatch);
+            const auto current = std::static_pointer_cast<uint32_t>(frame->state().island);
+            check(migrates ? current != island && *current == 42 : current == island && *current == 13);
+            failed_stop = frame->island_stop_token();
+            check(!coordinator.rollback_active_trap(2, trap));
+        }
+        check(!old_stop.stop_requested());
+        check(!coordinator.rollback_active_trap(1, trap));
+        check(coordinator.rollback_active_trap(2, trap));
+        check(coordinator.active_generation() == 1 && isolation.active_generation() == 1);
+        check(isolation.last_good_generation() == 1 && isolation.state() == DevHostState::RedboxIsolated);
+        check(isolation.active_redbox() && isolation.active_redbox()->rollback_generation == 1);
+        check(failed_stop.stop_requested() == migrates);
+        check(!coordinator.begin_async_completion(2, 12));
+        check(coordinator.begin_async_completion(1, 12).has_value());
+        {
+            auto frame = coordinator.begin_frame();
+            check(frame && frame->state().generation == 1);
+            check(frame->state().dispatch == old_dispatch && frame->state().island == island);
+            check(frame->state().view.bytes == view.bytes && frame->state().view_registry == registry);
+            check(*island == 13 && frame->island_stop_token() == old_stop && !old_stop.stop_requested());
+        }
+        check(lines.size() == 3);
+        const auto event = parse_line(lines.back());
+        check(event.at("event").text() == "trap");
+        check(event.at("generation").number<uint64_t>() == 2);
+        check(event.at("rollback_generation").number<uint64_t>() == 1);
+        check(coordinator.refresh(request).status == RefreshStatus::StaleGeneration);
+        request.generation = 3;
+        check(coordinator.refresh(std::move(request)).status == RefreshStatus::Published);
+        check(isolation.state() == DevHostState::Active && isolation.active_generation() == 3);
+    }
 }
 
 struct Signal {
@@ -445,7 +539,7 @@ void test_path_b() {
     }
     unsigned stops = 0;
     std::stop_callback on_stop(old_stop, [&] {
-        check(coordinator.active_generation() == 4);
+        check(coordinator.active_generation() == 5);
         ++stops;
     });
 
@@ -574,13 +668,13 @@ void test_path_b() {
     check(migrated.status == RefreshStatus::Published && migrated.path == FastRefreshPath::PathB);
     check(isolation.active_generation() == 4 && !isolation.redbox_warning());
     check(lines.size() == 3 && parse_line(lines.back()).at("event").text() == "fast_refresh_path_b");
-    check(imports == 2 && stops == 1 && old_stop.stop_requested());
+    check(imports == 2 && stops == 0 && !old_stop.stop_requested());
 
     check(!coordinator.accept_async_completion(1, 12));
     check(!coordinator.accept_async_completion(3, 12));
     check(!coordinator.begin_async_completion(1, 12));
     check(coordinator.accept_async_completion(4, 12));
-    const auto frame = coordinator.begin_async_completion(4, 12);
+    auto frame = coordinator.begin_async_completion(4, 12);
     check(frame && frame->state().generation == 4 && frame->state().dispatch == new_dispatch);
     check(frame->state().view.bytes == new_view.bytes && frame->state().view_registry == new_registry);
     check(!frame->island_stop_token().stop_requested());
@@ -592,6 +686,10 @@ void test_path_b() {
     live->secondary->set(103);
     check(live->primary->value == 103 && live->memo == (103 ^ 29));
     check(old_updates == 2 && old_signal->value == 0x81234569);
+
+    frame.reset();
+    check(coordinator.refresh({5, after, new_view, {}, std::nullopt}).status == RefreshStatus::Published);
+    check(stops == 1 && old_stop.stop_requested());
 }
 
 } // namespace
@@ -602,5 +700,6 @@ int main() {
     test_path_a_rejection();
     test_path_a();
     test_path_b();
-    std::cout << "Fast refresh: 5/5 PASS\n";
+    test_trap_after_publication_rolls_back();
+    std::cout << "Fast refresh: 6/6 PASS\n";
 }

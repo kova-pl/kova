@@ -137,6 +137,8 @@ public:
 
     void on_isolated_trap(const TrapRecord& trap,
                           const KviewSourceMap* source_map = nullptr);
+    void on_isolated_trap(uint64_t failing_generation, uint64_t rollback_generation,
+                          const TrapRecord& trap, const KviewSourceMap* source_map = nullptr);
     void on_generation_published(uint64_t generation, FastRefreshPath path,
                                  uint32_t latency_ms);
     void on_refresh_rejected(uint64_t attempted_generation, FastRefreshPath path,
