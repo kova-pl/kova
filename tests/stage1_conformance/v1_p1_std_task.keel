@@ -1,0 +1,137 @@
+import std.err.{isolate}
+import std.io.{IoErr, Reactor}
+import std.mem.{MutIsland}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, scope, with_cancel_shield}
+
+fn shielded_sleep() -> i64 {
+    assert_msg(!is_canceled(), "shield masks cancellation")
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    match reactor.sleep_ns(1000000) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "shield permits sleep"),
+    }
+    return 17
+}
+
+fn verify_cancellation() -> void {
+    assert_msg(!is_canceled(), "task starts live")
+    cancel_current()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let mut i = 0
+    while i < 2 {
+        assert_msg(is_canceled(), "cancellation is sticky")
+        match reactor.sleep_ns(1000000) {
+            Ok(_) => assert_msg(false, "canceled sleep must return an error"),
+            Err(error) => assert_msg(error == IoErr.Canceled, "canceled sleep result"),
+        }
+        i += 1
+    }
+    assert_eq(with_cancel_shield[i64](2000, shielded_sleep), 17)
+    assert_msg(is_canceled(), "shield restores cancellation")
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry == 0 {
+        verify_cancellation()
+        println("sticky cancellation PASS")
+        return
+    }
+    if entry == 1 {
+        println("child finished")
+        return
+    }
+    let ready = Completion.from_task_arg(arg) orelse {
+        assert_msg(false, "missing readiness signal")
+        return
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    ready.complete()
+    match reactor.sleep_ns(1000000000) {
+        Ok(_) => assert_msg(false, "scope unwind should cancel the child"),
+        Err(error) => assert_msg(error == IoErr.Canceled, "unwinding scope canceled the child"),
+    }
+    assert_msg(is_canceled(), "scope cancellation is visible to the child")
+    println("child canceled and joined")
+}
+
+fn start_child(children: TaskScope) -> i64 {
+    match children.spawn(1, 0) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "scope child should be admitted"),
+    }
+    return 23
+}
+
+const READY: Key[Completion] = Key[Completion] {}
+
+fn trap_with_child(children: TaskScope) -> i64 {
+    let ready = context.get(READY) orelse {
+        assert_msg(false, "readiness context missing")
+        return 0
+    }
+    match children.spawn(2, ready.task_arg()) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "scope child should be admitted"),
+    }
+    match ready.wait() {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "scope child should start"),
+    }
+    assert_msg(false, "scope body trapped")
+    return 0
+}
+
+fn fail_scope() -> i64 {
+    // A separate manager outlives the scoped body. Its owner is main.
+    let manager = context.get(MANAGER) orelse {
+        assert_msg(false, "task manager context missing")
+        return 0
+    }
+    match scope[i64](manager, 0, trap_with_child) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "scope setup failed"),
+    }
+    return 0
+}
+
+const MANAGER: Key[TaskMgr] = Key[TaskMgr] {}
+
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    match manager.spawn(0, 0) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "cancellation test task should be admitted"),
+    }
+    assert_msg(manager.join(0), "cancellation test joined")
+    match scope[i64](manager, 0, start_child) {
+        Ok(result) => assert_eq(result, 23),
+        Err(_) => assert_msg(false, "structured scope should join successfully"),
+    }
+    println("scope joined")
+    let ready = Completion.create()
+    defer ready.destroy()
+    with (MANAGER: manager, READY: ready) {
+        match isolate[i64](fail_scope) {
+            Ok(_) => assert_msg(false, "scope trap should be isolated"),
+            Err(info) => assert_msg(info.message == "scope body trapped", "trap preserved"),
+        }
+    }
+    println("scope unwind joined")
+
+    let parent = MutIsland[i64].create(131072, 1)
+    let child = MutIsland[i64].create(65536, 27)
+    let adopted = parent.with_mut(|root: ref mut i64| -> i64 {
+        let branch = parent.adopt(move child)
+        return *root + *branch
+    })
+    assert_eq(adopted, 28)
+    assert_eq(parent.root(), 1)
+    parent.destroy()
+    println("island adoption PASS")
+    return 0
+}

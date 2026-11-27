@@ -96,6 +96,7 @@ impl TaskMgr {
 
 pub struct TaskScope {
     handle: TaskScopeWord,
+    guarded: bool,
 }
 
 impl TaskScope {
@@ -104,7 +105,7 @@ impl TaskScope {
     pub fn create(mgr: TaskMgr, deadline_ns: i64) -> TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return TaskScope { handle: handle }
+        return TaskScope { handle: handle, guarded: false }
     }
 
     // Uses the same application entry point as TaskMgr.spawn.
@@ -124,6 +125,7 @@ impl TaskScope {
     }
 
     pub fn destroy(self) -> void {
+        assert_msg(!self.guarded, "structured task scope owns destruction")
         unsafe { keel_vthread_scope_destroy(self.handle) }
     }
 }
@@ -294,4 +296,110 @@ impl TaskManager for LimitMgr {
         defer self.gate.unlock()
         return limit_state(self.state.raw()).inflight
     }
+}
+
+extern "c" fn keel_task_is_canceled() -> bool
+extern "c" fn keel_task_cancel_current() -> void
+extern "c" fn keel_task_ambient_cancel() -> *mut void
+extern "c" fn keel_cancel_is_canceled(token: *mut void) -> bool
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+
+// Reports effective cancellation. A shield temporarily masks it without
+// clearing the task's sticky bit or its inherited scope cancellation.
+pub fn is_canceled() -> bool {
+    return unsafe {
+        keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_ambient_cancel())
+    }
+}
+
+pub fn cancel_current() -> void {
+    unsafe { keel_task_cancel_current() }
+}
+
+pub fn with_cancel_shield[T](timeout_ms: i64, body: fn() -> T) -> T {
+    assert_msg(timeout_ms >= 0, "cancel shield timeout must be nonnegative")
+    let timeout_ns = (timeout_ms as u64).saturating_mul(1000000)
+    let previous = unsafe { keel_cancel_shield_enter(timeout_ns) }
+    defer { unsafe { keel_cancel_shield_leave(previous) } }
+    return body()
+}
+
+// The C cleanup chain links the embedded node until the scope joins or
+// unwinds. Its owner keeps it in stable storage for that entire interval.
+@repr(.c)
+struct ScopeCleanup {
+    previous: i64,
+    callback: i64,
+    context_address: i64,
+    kind: u32,
+    armed: u32,
+    scope: TaskScopeWord,
+}
+
+extern "c" fn keel_cleanup_push(node: i64, kind: i32, callback: i64, context_address: i64) -> void
+extern "c" fn keel_cleanup_pop(node: i64) -> void
+
+const TASK_SCOPE_CLEANUP: Key[i64] = Key[i64] {}
+
+fn unwind_scope(address: i64, reason: i32) -> void {
+    let guard = unsafe { ptr_load[ScopeCleanup](address, 0) }
+    // Destroy closes admission, cancels, and waits even during trap unwind.
+    unsafe { keel_vthread_scope_destroy(guard.scope) }
+    __free_state(address)
+}
+
+fn unwind_scoped_task(reason: i32) -> void {
+    unwind_scope(context.get(TASK_SCOPE_CLEANUP) orelse 0, reason)
+}
+
+fn register_scope_cleanup(address: i64) -> void {
+    // Stage-0 has a thin pointer; Stage-1 adds a hidden environment
+    // argument that takes the place of the C callback's context argument.
+    // The cleanup node is unused until push. Use its first two words to
+    // recover the callable entry before the runtime initializes the node.
+    if sizeof[fn(i64, i32) -> void]() == sizeof[i64]() {
+        let entry: fn(i64, i32) -> void = unwind_scope
+        unsafe { ptr_store[fn(i64, i32) -> void](address, 0, entry) }
+    } else {
+        let entry: fn(i32) -> void = unwind_scoped_task
+        unsafe { ptr_store[fn(i32) -> void](address, 0, entry) }
+    }
+    let code = unsafe { ptr_load[i64](address, 0) }
+    // KEEL_CLEANUP_KIND_TASK_SCOPE in rt_core.h.
+    unsafe { keel_cleanup_push(address, 3, code, address) }
+}
+
+// The manager must be able to run children while the caller joins. Use an
+// isolated manager or call from within a running local manager. The borrowed
+// scope is valid during body. Return values may be used after all children join.
+pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
+    if is_canceled() { return Err(SpawnErr.ShuttingDown) }
+    let guard = __alloc_state(sizeof[ScopeCleanup]())
+    assert_msg(guard != 0, "cannot allocate task scope guard")
+    let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
+    if handle == 0 {
+        __free_state(guard)
+        return Err(SpawnErr.Other)
+    }
+    let children = TaskScope { handle: handle, guarded: true }
+    unsafe {
+        ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
+        })
+    }
+    with (TASK_SCOPE_CLEANUP: guard) {
+        register_scope_cleanup(guard)
+        let result = body(children)
+        let status = children.join()
+        unsafe {
+            keel_cleanup_pop(guard)
+            keel_vthread_scope_destroy(handle)
+        }
+        __free_state(guard)
+        if status < 0 { return Err(SpawnErr.ShuttingDown) }
+        if status != 0 { return Err(SpawnErr.Other) }
+        return Ok(result)
+    }
+    return Err(SpawnErr.Other)
 }
