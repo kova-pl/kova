@@ -3315,6 +3315,45 @@ fn main() -> i64 {
     check(status == 0, "managed capabilities share the pointer ABI and adapt read-only projections");
 }
 
+void test_nested_mutable_projections() {
+    const std::string declarations = R"(
+struct Leaf { v: i64 }
+struct Pair { a: Leaf, b: Leaf }
+impl Leaf {
+    fn bump(mut self) -> i64 { self.v += 1; return self.v }
+    fn set(mut self, x: i64) { self.v = x }
+}
+)";
+    expect_compile_error("E0909", declarations + R"(
+impl Pair { fn bad(mut self) { self.a.set(self.a.bump()) } }
+)");
+    expect_compile_error("E0909", declarations + R"(
+impl Pair {
+    fn set_a(mut self, x: i64) { self.a.v = x }
+    fn bad(mut self) { self.set_a(self.a.bump()) }
+}
+)");
+    expect_compile_error("E0909", declarations + R"(
+fn bad() {
+    let mut p = Pair { a: Leaf { v: 1 }, b: Leaf { v: 2 } }
+    p.a.set(p.a.bump())
+}
+)");
+    const TestSources files("nested_projections");
+    const auto source = files.put("main.keel", declarations + R"(
+fn main() -> i64 {
+    let mut p = Pair { a: Leaf { v: 1 }, b: Leaf { v: 2 } }
+    p.a.set(p.b.bump())
+    p.a.set(1)
+    assert_eq(p.b.v, 3)
+    return 0
+}
+)");
+    int status = -1;
+    (void)compile_and_run_keel(source, "nested_projections", status);
+    check(status == 0, "disjoint nested borrows and sequential borrows remain valid");
+}
+
 void test_wave1_placement_and_context_errors() {
     for (const auto* call : {"arena_create(1)", "arena_destroy(1)", "arena_used(1)", "arena_live(1)"}) {
         expect_compile_error("E0703", std::string("fn f() { ") + call + " }");
@@ -4325,6 +4364,7 @@ ENDFN
 int main() {
     test_modal_activations();
     test_modal_reference_storage();
+    test_nested_mutable_projections();
     test_formatter_cli_exit_codes();
     test_native_select();
     test_capturing_spawn();

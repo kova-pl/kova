@@ -32,6 +32,7 @@ private:
     enum class Obligation { None, Unique, Result };
     using BindingId = size_t;
     using NodeId = size_t;
+    using BorrowProjection = std::pair<BindingId, std::string>;
 
     struct Binding {
         std::string name;
@@ -68,6 +69,7 @@ private:
     std::vector<Scope> scopes_;
     std::vector<Binding> bindings_;
     std::vector<BindingId> evidence_borrows_;
+    std::vector<BorrowProjection> active_borrows_;
     std::vector<Node> graph_{{}};
     std::optional<NodeId> cursor_ = 0;
     std::vector<Loop> loops_;
@@ -126,7 +128,7 @@ private:
         return {};
     }
 
-    std::optional<std::pair<BindingId, std::string>> borrow_projection(ExprId id) const {
+    std::optional<BorrowProjection> borrow_projection(ExprId id) const {
         if (!id.valid()) return std::nullopt;
         const auto& kind = ast_.exprs.get(id.index).kind;
         if (const auto* field = std::get_if<FieldExpr>(&kind)) {
@@ -148,23 +150,20 @@ private:
         return std::nullopt;
     }
 
-    void check_borrow_projections(ExprId call) {
-        const auto* places = sema_.borrowed_places(call, fn_);
-        if (!places) return;
-        std::vector<std::pair<BindingId, std::string>> borrowed;
-        for (const auto operand : *places) {
-            auto place = borrow_projection(operand);
-            if (!place) continue;
-            for (const auto& [binding, path] : borrowed) {
-                if (binding == place->first && (covers(path, place->second) || covers(place->second, path))) {
-                    const auto& name = bindings_[binding].name;
-                    error("E0909", ast_.exprs.get(operand.index).span,
-                          "overlapping mutable projections `" + name + path + "` and `" + name + place->second + "`");
-                    break;
-                }
+    void borrow_call_place(const std::vector<ExprId>* places, size_t index) {
+        if (!places || index >= places->size()) return;
+        const auto operand = (*places)[index];
+        auto place = borrow_projection(operand);
+        if (!place) return;
+        for (const auto& [binding, path] : active_borrows_) {
+            if (binding == place->first && (covers(path, place->second) || covers(place->second, path))) {
+                const auto& name = bindings_[binding].name;
+                error("E0909", ast_.exprs.get(operand.index).span,
+                      "overlapping mutable projections `" + name + path + "` and `" + name + place->second + "`");
+                break;
             }
-            borrowed.push_back(std::move(*place));
         }
+        active_borrows_.push_back(std::move(*place));
     }
 
     SemTypeId type(ExprId id) const { return sema_.type_of(id, fn_); }
@@ -553,7 +552,6 @@ private:
             } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
-                check_borrow_projections(id);
                 const auto& callee = ast_.exprs.get(e.callee.index).kind;
                 if (const auto* island = sema_.island_call(id, fn_)) {
                     expr(island->receiver, Use::Read);
@@ -650,6 +648,8 @@ private:
                 }
                 const auto target = sema_.call_target(id, fn_);
                 const auto* signature = sema_.symbols.lookup_fn(target);
+                const auto* places = sema_.borrowed_places(id, fn_);
+                const auto borrow_base = active_borrows_.size();
                 size_t receiver = 0;
                 if (const auto* field = std::get_if<FieldExpr>(&callee)) {
                     if (signature && !signature->param_names.empty() && signature->param_names.front() == "self") {
@@ -660,6 +660,7 @@ private:
                              (bindings_[*binding].using_stmt.valid() || bindings_[*binding].borrowed_using)) ||
                             (!signature->param_moves.empty() && signature->param_moves.front());
                         expr(field->base, moves_self ? Use::Move : Use::Read);
+                        borrow_call_place(places, 0);
                     } else {
                         expr(field->base, Use::Read);
                     }
@@ -670,7 +671,9 @@ private:
                     const bool move = signature && i + receiver < signature->param_moves.size() &&
                         signature->param_moves[i + receiver];
                     expr(e.args[i], move ? Use::Move : Use::Escape);
+                    borrow_call_place(places, i + receiver);
                 }
+                active_borrows_.resize(borrow_base);
                 if (use == Use::Discard) discarded(ty, node.span);
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
                 enter_scope();
