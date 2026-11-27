@@ -458,6 +458,34 @@ install(DIRECTORY x/ DESTINATION x)
 # Tests
 enable_testing()
 
+find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
+if(KEEL_NODE_EXECUTABLE)
+    execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e
+        "require('node:test'); if (typeof Response !== 'function') process.exit(1)"
+        RESULT_VARIABLE _keel_node_test_support ERROR_QUIET)
+    if(_keel_node_test_support STREQUAL "0")
+        add_test(NAME keelc_wasm_loader_node_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_loader.mjs")
+        set(_keel_wasm_test_compilers "${_keel_public_exe}")
+        if(NOT KEELC_BOOTSTRAP)
+            list(PREPEND _keel_wasm_test_compilers "$<TARGET_FILE:keelc-bootstrap>")
+        endif()
+        function(keel_add_wasm_node_test name mode)
+            add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
+                "${mode}" ${_keel_wasm_test_compilers})
+        endfunction()
+        if(KEEL_HAS_RUNTIME_wasm32)
+            keel_add_wasm_node_test(keelc_wasm32_node_tests wasm32-unknown-unknown)
+            keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
+            keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
+        endif()
+        if(KEEL_HAS_RUNTIME_wasm64)
+            keel_add_wasm_node_test(keelc_wasm64_node_tests wasm64-unknown-unknown)
+        endif()
+    endif()
+endif()
+
 add_executable(keelc_frontend_tests tests/test_frontend.cpp)
 target_link_libraries(keelc_frontend_tests PRIVATE keel_frontend keel_driver)
 target_compile_definitions(keelc_frontend_tests PRIVATE

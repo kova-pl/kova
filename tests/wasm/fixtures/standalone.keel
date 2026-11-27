@@ -1,0 +1,46 @@
+import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr}
+
+// Clang lowers the 24-byte C aggregate return to this Wasm sret ABI.
+extern "c" fn keel_str_from_static(out: usize, text: String, length: usize) -> void
+extern "c" fn keel_str_from_utf8(out: usize, text: String, length: usize, ok: usize) -> void
+
+@export(symbol: "german_strings")
+fn german_strings(out: usize) -> void {
+    unsafe {
+        keel_str_from_utf8(out, "abcdefghijklmnopqrstuvw", 23, 0)
+        keel_str_from_static(out + 24, "abcdefghijklmnopqrstuvwx", 24)
+    }
+}
+
+@export(symbol: "trap_with_cleanup")
+fn trap_with_cleanup(out: usize) -> void {
+    defer {
+        unsafe {
+            let marker = ptr_load[u8](out as i64, 0)
+            ptr_store[u8](out as i64, 0, marker + (1 as u8))
+        }
+    }
+    errdefer { unsafe { ptr_store[u8](out as i64, 0, 41 as u8) } }
+    assert_msg(false, "wasm cleanup fixture")
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let before = arena.used()
+        let words = Vec[String].create()
+        defer words.destroy()
+        let map = HashMap[String, i64].create()
+        defer map.destroy()
+        let text = "shared collection " ++ "text longer than 23 bytes"
+        words.push(text)
+        let _previous = map.insert(text, 42)
+        let word = words.get(0) orelse ""
+        assert_msg(word == text, "Vec String round trip")
+        assert_msg((map.get(word) orelse 0) == 42, "HashMap String round trip")
+        assert_msg(arena.used() > before, "collections allocate from ArenaMgr")
+    }
+    return 42
+}
