@@ -27,8 +27,10 @@ struct HirCfgTerminator {
     value: HirExprId = HirExprId { slot: -1 },
     reason: i64 = HIR_EXIT_NORMAL,
     check_kind: i64 = HIR_CFG_TEST_BOOL,
-    // Switch case tags correspond to the successors in order.
+    // Switch case tags correspond to the successors in order. The
+    // optional default successor follows the explicit cases.
     tags: i64 = 0,
+    has_default: bool = false,
     copy_to_stack: bool = false,
 }
 
@@ -338,22 +340,39 @@ fn hir_cfg_nested(b: HirCfgBuilder, ctx: HirCfgContext, entry: HirBlockId, body:
     hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
 }
 
+fn hir_cfg_contains(values: i64, value: i64) -> bool {
+    let mut i = 0
+    while i < ivec_len(values) {
+        if ivec_get(values, i) == value {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
     let start = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_OBSERVE)
     let join = hir_cfg_block(b.cfg, ctx.scope)
     let tags = ivec_new()
     let subject = b.hir.exprs.index_get(stmt.value.slot)
-    let constant = subject.kind == HIR_EXPR_INT || subject.kind == HIR_EXPR_BOOL
+    let constant = subject.kind == HIR_EXPR_INT || subject.kind == HIR_EXPR_BOOL || subject.kind == HIR_EXPR_ENUM
     let mut otherwise = true
+    let mut has_default = false
     let mut i = 0
     while i < stmt.arms.len() {
         let arm = stmt.arms.index_get(i)
         let mut child = hir_cfg_open(b, ctx, HirStmtId { slot: -1 })
         let entry = hir_cfg_block(b.cfg, child.scope)
-        if otherwise && (!constant || arm.tag == -1 || arm.tag == subject.number) {
-            let _case = ivec_push(tags, arm.tag)
+        if otherwise && (!constant || arm.is_default || arm.tag == subject.number) &&
+            (arm.is_default || !hir_cfg_contains(tags, arm.tag)) {
+            if arm.is_default {
+                has_default = true
+            } else {
+                let _case = ivec_push(tags, arm.tag)
+            }
             hir_cfg_edge(b.cfg, start, entry)
-            otherwise = !constant && arm.tag != -1
+            otherwise = !constant && !arm.is_default
         }
         if arm.payload.slot >= 0 {
             hir_cfg_init(b, entry, arm.payload, id, HirExprId { slot: -1 }, stmt.span_pos)
@@ -363,12 +382,21 @@ fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
         hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
         i += 1
     }
-    if otherwise {
-        let _default = ivec_push(tags, -1)
+    let subject_ty = hir_get_type(b.hir.types, subject.type_id)
+    let mut case_count = -1
+    if subject_ty.kind == HIR_TY_ENUM {
+        let enum_ty = if subject_ty.ref_kind == HIR_REF_NONE { subject_ty } else { hir_get_type(b.hir.types, subject_ty.element) }
+        case_count = enum_ty.variants.len()
+    } else if subject_ty.kind == HIR_TY_BOOL || subject_ty.kind == HIR_TY_OPTION || subject_ty.kind == HIR_TY_RESULT {
+        case_count = 2
+    }
+    if otherwise && ivec_len(tags) != case_count {
+        has_default = true
         hir_cfg_edge(b.cfg, start, join)
     }
     hir_cfg_term(b.cfg, start, HirCfgTerminator {
-        kind: HIR_TERM_SWITCH, value: stmt.value, tags: tags, copy_to_stack: stmt.copy_to_stack,
+        kind: HIR_TERM_SWITCH, value: stmt.value, tags: tags, has_default: has_default,
+        copy_to_stack: stmt.copy_to_stack,
     })
     return join
 }

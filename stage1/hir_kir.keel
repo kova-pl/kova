@@ -1,0 +1,551 @@
+package keelc_stage1
+
+import hir_modal
+import runtime_abi
+
+struct HirKirEmitter {
+    hir: HirModule,
+    func: HirFn,
+    cfg: HirCfg,
+    diagnostics: Vec[HirDiagnostic],
+    out: i64,
+}
+
+fn hir_kir_issue(out: Vec[HirDiagnostic], pos: i64, message: String, trace: String) {
+    hir_diagnose(out, "E0912", pos, message, trace)
+}
+
+fn hir_kir_type(hir: HirModule, id: HirTypeId, out: Vec[HirDiagnostic]) -> String {
+    let ty = hir_get_type(hir.types, id)
+    if ty.ref_kind != HIR_REF_NONE {
+        return "ref:" ++ hir_kir_type(hir, ty.element, out)
+    }
+    if ty.abi_type.slot >= 0 {
+        return hir_kir_type(hir, ty.abi_type, out)
+    }
+    if ty.kind >= HIR_TY_I64 && ty.kind <= HIR_TY_VOID {
+        return ty.name
+    }
+    if ty.kind == HIR_TY_STRING {
+        return "str"
+    }
+    if ty.kind == HIR_TY_STRUCT {
+        return "struct:" ++ ty.name
+    }
+    if ty.kind == HIR_TY_ENUM {
+        return "enum:" ++ ty.name
+    }
+    if ty.kind == HIR_TY_OPTION {
+        let inner = hir_get_type(hir.types, ty.element)
+        if inner.ref_kind != HIR_REF_NONE {
+            return "OPT_REF:" ++ hir_kir_type(hir, inner.element, out)
+        }
+        return "opt:" ++ hir_kir_type(hir, ty.element, out)
+    }
+    if ty.kind == HIR_TY_RESULT {
+        return "res:" ++ hir_kir_type(hir, ty.element, out) ++ ":" ++ hir_kir_type(hir, ty.second, out)
+    }
+    if ty.kind == HIR_TY_SLICE {
+        let prefix = if ty.slice_mut { "slice_mut:" } else { "slice:" }
+        return prefix ++ hir_kir_type(hir, ty.element, out)
+    }
+    hir_kir_issue(out, -1, "semantic type requires a resolved KIR representation", ty.name)
+    return "void"
+}
+
+fn hir_kir_ty(e: HirKirEmitter, id: HirTypeId) -> String {
+    return hir_kir_type(e.hir, id, e.diagnostics)
+}
+
+fn hir_kir_string(text: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "\"")
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == 10 {
+            buf_push_str(out, "\\n")
+        } else if byte == 13 {
+            buf_push_str(out, "\\r")
+        } else if byte == 9 {
+            buf_push_str(out, "\\t")
+        } else {
+            if byte == 34 || byte == 92 {
+                buf_push_byte(out, 92)
+            }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_str(out, "\"")
+    return buf_as_str(out)
+}
+
+fn hir_kir_local(id: HirBindingId) -> String {
+    return "$local." ++ i64_text(id.slot)
+}
+
+fn hir_kir_flag(id: HirBindingId) -> String {
+    return "$armed." ++ i64_text(id.slot)
+}
+
+fn hir_kir_move(e: HirKirEmitter, id: HirExprId) -> String {
+    let expr = e.hir.exprs.index_get(id.slot)
+    let value = hir_kir_expr(e, id)
+    if expr.kind == HIR_EXPR_VAR && e.cfg.using_stmts.index_get(expr.binding.slot).slot >= 0 {
+        return "(with_expr " ++ hir_kir_ty(e, expr.type_id) ++ " none (block (set (var " ++
+            hir_kir_flag(expr.binding) ++ ") (bool 0)) (tail " ++ value ++ ")))"
+    }
+    return value
+}
+
+fn hir_kir_place_type(e: HirKirEmitter, id: HirExprId) -> HirType {
+    let expr = e.hir.exprs.index_get(id.slot)
+    let ty = hir_get_type(e.hir.types, expr.type_id)
+    return if ty.ref_kind == HIR_REF_NONE { ty } else { hir_get_type(e.hir.types, ty.element) }
+}
+
+fn hir_kir_construct(e: HirKirEmitter, expr: HirExpr) -> String {
+    let ty = hir_get_type(e.hir.types, expr.type_id)
+    if ty.kind == HIR_TY_OPTION || ty.kind == HIR_TY_RESULT {
+        let mut kind = "none"
+        if ty.kind == HIR_TY_OPTION && expr.number == 1 {
+            kind = "some"
+        } else if ty.kind == HIR_TY_RESULT {
+            kind = if expr.number == 0 { "ok" } else { "err" }
+        }
+        let payload = if expr.args.len() > 0 { " " ++ hir_kir_expr(e, expr.args.index_get(0)) } else { "" }
+        return "(wrap " ++ kind ++ " " ++ hir_kir_ty(e, expr.type_id) ++ payload ++ ")"
+    }
+    let out = buf_new()
+    if expr.kind == HIR_EXPR_STRUCT {
+        buf_push_str(out, "(struct " ++ ty.name)
+    } else {
+        let variant = ty.variants.index_get(expr.number)
+        buf_push_str(out, "(enum " ++ ty.name ++ " " ++ variant.name ++ " " ++ i64_text(expr.number))
+    }
+    let mut i = 0
+    while i < expr.args.len() {
+        buf_push_byte(out, 32)
+        if expr.kind == HIR_EXPR_STRUCT {
+            let field = if i < expr.arg_fields.len() { expr.arg_fields.index_get(i) } else { i }
+            buf_push_str(out, ty.fields.index_get(field).name ++ "=")
+        }
+        buf_push_str(out, hir_kir_expr(e, expr.args.index_get(i)))
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    return buf_as_str(out)
+}
+
+fn hir_kir_call(e: HirKirEmitter, expr: HirExpr) -> String {
+    let mut symbol = expr.text
+    if expr.callee.slot >= 0 {
+        symbol = e.hir.functions.index_get(expr.callee.slot).name
+    }
+    if symbol == "" {
+        hir_kir_issue(e.diagnostics, expr.span_pos, "call requires a resolved KIR symbol", "")
+        return "(void)"
+    }
+    let out = buf_new()
+    buf_push_str(out, "(call " ++ symbol)
+    if expr.operand.slot >= 0 {
+        let receiver = if expr.intrinsic == HIR_INTRINSIC_DESTROY {
+            hir_kir_move(e, expr.operand)
+        } else {
+            hir_kir_expr(e, expr.operand)
+        }
+        buf_push_str(out, " " ++ receiver)
+    }
+    if expr.right.slot >= 0 {
+        buf_push_str(out, " " ++ hir_kir_expr(e, expr.right))
+    }
+    let mut i = 0
+    while i < expr.args.len() {
+        buf_push_str(out, " " ++ hir_kir_expr(e, expr.args.index_get(i)))
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    return buf_as_str(out)
+}
+
+fn hir_kir_expr(e: HirKirEmitter, id: HirExprId) -> String {
+    let expr = e.hir.exprs.index_get(id.slot)
+    let kind = expr.kind
+    if kind == HIR_EXPR_INT {
+        let value = if expr.text == "" { i64_text(expr.number) } else { expr.text }
+        return "(scalar " ++ hir_kir_ty(e, expr.type_id) ++ " " ++ value ++ ")"
+    }
+    if kind == HIR_EXPR_FLOAT {
+        return "(float " ++ expr.text ++ ")"
+    }
+    if kind == HIR_EXPR_BOOL {
+        return if expr.number == 0 { "(bool 0)" } else { "(bool 1)" }
+    }
+    if kind == HIR_EXPR_STR {
+        return "(str " ++ hir_kir_string(expr.text) ++ ")"
+    }
+    if kind == HIR_EXPR_VAR {
+        return "(var " ++ hir_kir_local(expr.binding) ++ ")"
+    }
+    if kind == HIR_EXPR_FIELD {
+        let owner = hir_kir_place_type(e, expr.operand)
+        let mut i = 0
+        while i < owner.fields.len() {
+            if owner.fields.index_get(i).name == expr.text {
+                return "(field " ++ hir_kir_expr(e, expr.operand) ++ " " ++ expr.text ++ " " ++ i64_text(i) ++ ")"
+            }
+            i += 1
+        }
+        hir_kir_issue(e.diagnostics, expr.span_pos, "field has no resolved KIR layout index", expr.text)
+        return "(void)"
+    }
+    if kind == HIR_EXPR_INDEX {
+        return "(SLICE_BYTE " ++ hir_kir_expr(e, expr.operand) ++ " " ++ hir_kir_expr(e, expr.right) ++ ")"
+    }
+    if kind == HIR_EXPR_UNARY || kind == HIR_EXPR_BINARY {
+        let prefix = if kind == HIR_EXPR_UNARY { "(un " } else { "(bin " }
+        let right = if kind == HIR_EXPR_BINARY { " " ++ hir_kir_expr(e, expr.right) } else { "" }
+        return prefix ++ expr.text ++ " " ++ hir_kir_expr(e, expr.operand) ++ right ++ ")"
+    }
+    if kind == HIR_EXPR_CAST {
+        return "(cast " ++ hir_kir_ty(e, expr.type_id) ++ " " ++ hir_kir_expr(e, expr.operand) ++ ")"
+    }
+    if kind == HIR_EXPR_MOVE {
+        return hir_kir_move(e, expr.operand)
+    }
+    if kind == HIR_EXPR_TRY || kind == HIR_EXPR_NEW {
+        let prefix = if kind == HIR_EXPR_TRY { "(try " } else { "(new " }
+        return prefix ++ hir_kir_expr(e, expr.operand) ++ ")"
+    }
+    if kind == HIR_EXPR_STRUCT || kind == HIR_EXPR_ENUM {
+        return hir_kir_construct(e, expr)
+    }
+    if kind == HIR_EXPR_CALL || kind == HIR_EXPR_METHOD_CALL ||
+        kind == HIR_EXPR_FREEZE || kind == HIR_EXPR_IMPORT_FROZEN ||
+        kind == HIR_EXPR_ADOPT || kind == HIR_EXPR_EVACUATE {
+        return hir_kir_call(e, expr)
+    }
+    hir_kir_issue(e.diagnostics, expr.span_pos, "expression requires KIR closure or runtime lowering", "")
+    return "(void)"
+}
+
+fn hir_kir_line(e: HirKirEmitter, line: String) {
+    buf_push_str(e.out, line)
+    buf_push_byte(e.out, 10)
+}
+
+fn hir_kir_let(e: HirKirEmitter, stmt: HirStmt) {
+    let local = e.func.bindings.index_get(stmt.binding.slot)
+    if stmt.value.slot < 0 {
+        hir_kir_issue(e.diagnostics, stmt.span_pos, "uninitialized local requires KIR storage lowering", local.name)
+        return
+    }
+    let name = hir_kir_local(stmt.binding)
+    hir_kir_line(e, "LET " ++ name ++ " " ++ hir_kir_ty(e, local.type_id) ++ " " ++ hir_kir_expr(e, stmt.value))
+    if stmt.kind == HIR_STMT_USING {
+        if stmt.hook == "" {
+            hir_kir_issue(e.diagnostics, stmt.span_pos, "using requires a resolved destructor symbol", local.name)
+            return
+        }
+        let flag = hir_kir_flag(stmt.binding)
+        hir_kir_line(e, "LET " ++ flag ++ " bool (bool 1)")
+        hir_kir_line(e, "DEFER")
+        hir_kir_line(e, "IF (var " ++ flag ++ ")")
+        hir_kir_line(e, "EXPR (call " ++ stmt.hook ++ " (var " ++ name ++ "))")
+        hir_kir_line(e, "ENDIF")
+        hir_kir_line(e, "ENDDEFER")
+    }
+}
+
+fn hir_kir_match(e: HirKirEmitter, id: HirStmtId, stmt: HirStmt) {
+    let subject = e.hir.exprs.index_get(stmt.value.slot)
+    let mut subject_type = subject.type_id
+    let mut ty = hir_get_type(e.hir.types, subject_type)
+    let mut operand = hir_kir_expr(e, stmt.value)
+    if ty.ref_kind != HIR_REF_NONE {
+        if ty.kind != HIR_TY_ENUM {
+            hir_kir_issue(e.diagnostics, stmt.span_pos, "match requires a by-value subject", ty.name)
+            return
+        }
+        subject_type = ty.element
+        operand = "(call " ++ hir_kir_enum_copy(subject_type) ++ " " ++ operand ++ ")"
+        ty = hir_get_type(e.hir.types, subject_type)
+    }
+    let copy = "$match." ++ i64_text(id.slot)
+    hir_kir_line(e, "LET " ++ copy ++ " " ++ hir_kir_ty(e, subject_type) ++ " " ++ operand)
+    hir_kir_line(e, "MATCH (var " ++ copy ++ ")")
+    let mut i = 0
+    while i < stmt.arms.len() {
+        let arm = stmt.arms.index_get(i)
+        let bind = if arm.payload.slot < 0 { "_" } else { hir_kir_local(arm.payload) }
+        let tag = i64_text(arm.tag)
+        if arm.is_default {
+            hir_kir_line(e, "DEFAULT")
+        } else if ty.kind == HIR_TY_ENUM {
+            let variant = ty.variants.index_get(arm.tag)
+            let mut pattern = "ARM variant:" ++ ty.name ++ ":" ++ tag
+            if arm.payload.slot >= 0 {
+                let mut p = 0
+                while p < variant.fields.len() {
+                    let separator = if p == 0 { ":" } else { "," }
+                    let name = if p == 0 { bind } else { "_" }
+                    pattern = pattern ++ separator ++ name ++ ":" ++ hir_kir_ty(e, variant.fields.index_get(p).type_id)
+                    p += 1
+                }
+            }
+            hir_kir_line(e, pattern)
+        } else if ty.kind == HIR_TY_RESULT {
+            let payload = if arm.tag == 0 { ty.element } else { ty.second }
+            let kind = if arm.tag == 0 { "ARM ok:" } else { "ARM err:" }
+            hir_kir_line(e, kind ++ bind ++ ":" ++ hir_kir_ty(e, payload))
+        } else if ty.kind == HIR_TY_OPTION {
+            let pattern = if arm.tag == 0 { "ARM none" } else { "ARM some:" ++ bind ++ ":" ++ hir_kir_ty(e, ty.element) }
+            hir_kir_line(e, pattern)
+        } else if ty.kind == HIR_TY_BOOL {
+            hir_kir_line(e, "ARM bool:" ++ tag)
+        } else if ty.kind == HIR_TY_I64 {
+            hir_kir_line(e, "ARM int:" ++ tag)
+        } else {
+            hir_kir_issue(e.diagnostics, stmt.span_pos, "match subject has no KIR pattern representation", ty.name)
+        }
+        hir_kir_body(e, arm.body)
+        i += 1
+    }
+    hir_kir_line(e, "ENDMATCH")
+}
+
+fn hir_kir_scope(e: HirKirEmitter, stmt: HirStmt) {
+    if stmt.is_task_scope || hir_is_activation(stmt.kind) {
+        hir_kir_issue(e.diagnostics, stmt.span_pos, "activation requires runtime lowering", "modal scope")
+        return
+    }
+    let value = hir_kir_expr(e, stmt.value)
+    if stmt.scope_key >= 0 {
+        hir_kir_line(e, "WITH_CTX " ++ i64_text(stmt.scope_key) ++ " " ++ value)
+        hir_kir_body(e, stmt.body)
+        hir_kir_line(e, "ENDWITH_CTX")
+    } else if stmt.hook == "mem" {
+        hir_kir_line(e, "WITH_MEM " ++ value)
+        hir_kir_body(e, stmt.body)
+        hir_kir_line(e, "ENDWITH_MEM")
+    } else {
+        hir_kir_issue(e.diagnostics, stmt.span_pos, "scope requires a resolved KIR context slot", "")
+    }
+}
+
+fn hir_kir_stmt(e: HirKirEmitter, id: HirStmtId) {
+    let stmt = e.hir.stmts.index_get(id.slot)
+    let kind = stmt.kind
+    if kind == HIR_STMT_LET || kind == HIR_STMT_USING {
+        hir_kir_let(e, stmt)
+    } else if kind == HIR_STMT_ASSIGN || kind == HIR_STMT_FIELD_ASSIGN {
+        hir_kir_line(e, "SET " ++ hir_kir_expr(e, stmt.target) ++ " " ++ hir_kir_expr(e, stmt.value))
+        let target = e.hir.exprs.index_get(stmt.target.slot)
+        if target.kind == HIR_EXPR_VAR && e.cfg.using_stmts.index_get(target.binding.slot).slot >= 0 {
+            hir_kir_line(e, "SET (var " ++ hir_kir_flag(target.binding) ++ ") (bool 1)")
+        }
+    } else if kind == HIR_STMT_EXPR {
+        hir_kir_line(e, "EXPR " ++ hir_kir_expr(e, stmt.value))
+    } else if kind == HIR_STMT_RETURN {
+        let suffix = if stmt.value.slot < 0 { "" } else { " " ++ hir_kir_move(e, stmt.value) }
+        hir_kir_line(e, "RET" ++ suffix)
+    } else if kind == HIR_STMT_IF || kind == HIR_STMT_WHILE {
+        let prefix = if kind == HIR_STMT_IF { "IF " } else { "WHILE " }
+        hir_kir_line(e, prefix ++ hir_kir_expr(e, stmt.value))
+        hir_kir_body(e, stmt.body)
+        if kind == HIR_STMT_IF && stmt.else_body.slot >= 0 {
+            hir_kir_line(e, "ELSE")
+            hir_kir_body(e, stmt.else_body)
+        }
+        hir_kir_line(e, if kind == HIR_STMT_IF { "ENDIF" } else { "ENDWHILE" })
+    } else if kind == HIR_STMT_MATCH {
+        hir_kir_match(e, id, stmt)
+    } else if kind == HIR_STMT_BREAK || kind == HIR_STMT_CONTINUE {
+        hir_kir_line(e, if kind == HIR_STMT_BREAK { "BREAK" } else { "CONTINUE" })
+    } else if kind == HIR_STMT_DEFER {
+        hir_kir_line(e, "DEFER")
+        hir_kir_body(e, stmt.body)
+        hir_kir_line(e, "ENDDEFER")
+    } else if kind == HIR_STMT_WITH_SCOPE || hir_is_activation(kind) {
+        hir_kir_scope(e, stmt)
+    } else if kind == HIR_STMT_TRAP {
+        let detail = if stmt.value.slot < 0 { "(str \"trap\")" } else { hir_kir_expr(e, stmt.value) }
+        hir_kir_line(e, "EXPR (call keel_trap " ++ detail ++ ")")
+    } else if kind == HIR_STMT_CANCEL {
+        hir_kir_issue(e.diagnostics, stmt.span_pos, "cancellation requires runtime lowering", "")
+    } else if kind != HIR_STMT_ERRDEFER {
+        hir_kir_issue(e.diagnostics, stmt.span_pos, "statement has no KIR lowering", "")
+    }
+    // An errdefer with a reachable execution is checked against the CFG.
+}
+
+fn hir_kir_body(e: HirKirEmitter, id: HirBodyId) {
+    if id.slot >= 0 {
+        let body = e.hir.bodies.index_get(id.slot)
+        let mut i = 0
+        while i < body.stmts.len() {
+            hir_kir_stmt(e, body.stmts.index_get(i))
+            i += 1
+        }
+    }
+}
+
+fn hir_kir_check_cleanup(hir: HirModule, cfg: HirCfg, reachable: i64, out: Vec[HirDiagnostic]) {
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        if ivec_get(reachable, i) != 0 {
+            let block = cfg.blocks.index_get(i)
+            let mut j = 0
+            while j < block.ops.len() {
+                let op = block.ops.index_get(j)
+                if op.kind == HIR_CFG_CLEANUP {
+                    let stmt = hir.stmts.index_get(op.stmt.slot)
+                    if stmt.kind == HIR_STMT_ERRDEFER || op.reason == HIR_EXIT_TRAP || op.reason == HIR_EXIT_CANCEL {
+                        hir_kir_issue(out, stmt.span_pos, "cleanup requires an unwind hook unavailable in KIR 2",
+                            "exit reason " ++ i64_text(op.reason))
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn hir_kir_declarations(hir: HirModule, out: i64, diagnostics: Vec[HirDiagnostic]) {
+    let mut i = 0
+    while i < hir.types.rows.len() {
+        let ty = hir.types.rows.index_get(i)
+        if ty.ref_kind == HIR_REF_NONE && ty.kind == HIR_TY_STRUCT {
+            buf_push_str(out, "STRUCT " ++ ty.name)
+            let mut j = 0
+            while j < ty.fields.len() {
+                let field = ty.fields.index_get(j)
+                buf_push_str(out, " " ++ field.name ++ ":" ++ hir_kir_type(hir, field.type_id, diagnostics))
+                j += 1
+            }
+            buf_push_byte(out, 10)
+        } else if ty.ref_kind == HIR_REF_NONE && ty.kind == HIR_TY_ENUM {
+            buf_push_str(out, "ENUM " ++ ty.name)
+            let mut j = 0
+            while j < ty.variants.len() {
+                let variant = ty.variants.index_get(j)
+                buf_push_str(out, " " ++ variant.name)
+                if variant.fields.len() > 0 {
+                    buf_push_byte(out, 40)
+                    let mut k = 0
+                    while k < variant.fields.len() {
+                        if k > 0 {
+                            buf_push_byte(out, 44)
+                        }
+                        buf_push_str(out, "(" ++ hir_kir_type(hir, variant.fields.index_get(k).type_id, diagnostics) ++ ")")
+                        k += 1
+                    }
+                    buf_push_byte(out, 41)
+                }
+                j += 1
+            }
+            buf_push_byte(out, 10)
+        }
+        i += 1
+    }
+}
+
+fn hir_kir_signature(hir: HirModule, func: HirFn, out: i64, diagnostics: Vec[HirDiagnostic]) {
+    let prefix = if func.is_extern { "EXT " } else { "FN " }
+    buf_push_str(out, prefix ++ func.name ++ " " ++ hir_kir_type(hir, func.return_type, diagnostics))
+    let mut i = 0
+    while i < func.bindings.len() {
+        let local = func.bindings.index_get(i)
+        if local.is_param {
+            buf_push_byte(out, 32)
+            if !func.is_extern {
+                buf_push_str(out, hir_kir_local(HirBindingId { slot: i }) ++ ":")
+            }
+            buf_push_str(out, hir_kir_type(hir, local.type_id, diagnostics))
+        }
+        i += 1
+    }
+    buf_push_byte(out, 10)
+}
+
+fn hir_kir_enum_copy(ty: HirTypeId) -> String {
+    return "$hir.enum.copy." ++ i64_text(ty.slot)
+}
+
+fn hir_kir_enum_copies(hir: HirModule, out: i64, diagnostics: Vec[HirDiagnostic]) {
+    let emitted = hir_cfg_vector(hir.types.rows.len(), 0)
+    let mut i = 0
+    while i < hir.stmts.len() {
+        let stmt = hir.stmts.index_get(i)
+        if stmt.kind == HIR_STMT_MATCH {
+            let subject = hir.exprs.index_get(stmt.value.slot)
+            let ty = hir_get_type(hir.types, subject.type_id)
+            if ty.kind == HIR_TY_ENUM && ty.ref_kind != HIR_REF_NONE && ivec_get(emitted, ty.element.slot) == 0 {
+                // KIR 2 loads a heap reference passed to a by-value first
+                // parameter. The identity leaf snapshots the whole enum.
+                let copy = hir_kir_enum_copy(ty.element)
+                let kir_ty = hir_kir_type(hir, ty.element, diagnostics)
+                buf_push_str(out, "FN " ++ copy ++ " " ++ kir_ty ++ " value:" ++ kir_ty ++
+                    "\nRET (var value)\nENDFN\n")
+                ivec_set(emitted, ty.element.slot, 1)
+            }
+        }
+        i += 1
+    }
+}
+
+// The caller supplies a verified CFG and any module-level declarations.
+fn hir_emit_fn_kir(hir: HirModule, func: HirFn, cfg: HirCfg, reachable: i64, diagnostics: Vec[HirDiagnostic], out: i64) {
+    let before = diagnostics.len()
+    hir_kir_check_cleanup(hir, cfg, reachable, diagnostics)
+    if diagnostics.len() != before {
+        return
+    }
+    let buffer = buf_new()
+    let e = HirKirEmitter { hir: hir, func: func, cfg: cfg, diagnostics: diagnostics, out: buffer }
+    if func.bindings.len() > 0 && func.bindings.index_get(0).is_mut_self {
+        hir_kir_line(e, "ATTR fn " ++ func.name ++ " borrow_mut_self")
+    }
+    hir_kir_signature(hir, func, buffer, diagnostics)
+    hir_kir_body(e, func.body)
+    hir_kir_line(e, "ENDFN")
+    if diagnostics.len() == before {
+        buf_push_str(out, buf_as_str(buffer))
+    }
+}
+
+fn hir_emit_module_kir_checked(hir: HirModule, diagnostics: Vec[HirDiagnostic]) -> String {
+    hir_verify_modal_types(hir, diagnostics)
+    let out = buf_new()
+    buf_push_str(out, "KIR 2\n")
+    if diagnostics.len() == 0 {
+        hir_kir_declarations(hir, out, diagnostics)
+        hir_kir_enum_copies(hir, out, diagnostics)
+    }
+    let mut i = 0
+    while i < hir.functions.len() {
+        let func = hir.functions.index_get(i)
+        if func.is_extern {
+            hir_kir_signature(hir, func, out, diagnostics)
+        } else {
+            let before = diagnostics.len()
+            let cfg = hir_build_cfg(hir, func, diagnostics)
+            let reachable = hir_verify_cfg(hir, func, cfg, diagnostics)
+            hir_verify_modal(hir, func, cfg, reachable, diagnostics)
+            if diagnostics.len() == before && before == 0 {
+                hir_emit_fn_kir(hir, func, cfg, reachable, diagnostics, out)
+            }
+        }
+        i += 1
+    }
+    return if diagnostics.len() == 0 { buf_as_str(out) } else { "" }
+}
+
+fn hir_emit_module_kir(hir: HirModule) -> String {
+    let diagnostics = Vec[HirDiagnostic].new()
+    let result = hir_emit_module_kir_checked(hir, diagnostics)
+    diagnostics.destroy()
+    return result
+}
