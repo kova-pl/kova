@@ -109,6 +109,10 @@ function verifyMath(wasm) {
   assert.equal(floatBits(wasm.pow(0.6191169779940017, -1480.3761849972511)), 0x7feffffffffffffen)
   assert.equal(floatBits(wasm.pow(0.6708813931222591, 1866.7395783264942)), 0x0000000000000001n)
   assert.equal(floatBits(wasm.pow(32, -215)), 0x0000000000000000n)
+  assert.equal(floatBits(wasm.hypot(Number.MAX_VALUE, Number.MAX_VALUE * 2 ** -26)), 0x7ff0000000000000n)
+  assert.equal(floatBits(wasm.hypot(1.7976931348622876e308, 3.1864997781784966e301)), 0x7fefffffffffffffn)
+  assert.equal(floatBits(wasm.hypot(Number.MAX_VALUE, 0)), 0x7fefffffffffffffn)
+  assert.equal(floatBits(wasm.hypot(Infinity, NaN)), 0x7ff0000000000000n)
 
   const unary = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan,
@@ -400,7 +404,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
     run(strip, ["--strip-all", "-o", stripped, mathObject], work)
     const size = gzipSync(await readFile(stripped), {level: 9}).length
     t.diagnostic(`stripped rt_wasm_math.o gzip size is ${size} bytes`)
-    assert.ok(size <= 5_000, `${size} bytes exceeds the 5 KB budget`)
+    assert.ok(size <= 3_500, `${size} bytes exceeds the 3.5 KB stripped object budget`)
     run(linker, ["--no-entry", "--export-all", mathObject, "-o", wasmPath], work)
     const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
     verifyMath(exports)

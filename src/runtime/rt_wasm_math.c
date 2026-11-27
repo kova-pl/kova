@@ -218,28 +218,23 @@ typedef struct {
     double lo;
 } double_parts;
 
-/* Dekker product residual, with significands split into 26- and 27-bit parts. */
+/* Dekker product residual for operands within the splitter's range. */
 static double product_error(double x, double y, double product) {
-    const uint64_t mask = ~((UINT64_C(1) << 27) - 1);
-    const double xh = from_bits(as_bits(x) & mask), xl = x - xh;
-    const double yh = from_bits(as_bits(y) & mask), yl = y - yh;
-    return ((xh * yh - product) + xh * yl + xl * yh) + xl * yl;
+    const double splitter = 0x1p27 + 1.0;
+    const double xs = x * splitter, ys = y * splitter;
+    const double xh = xs - (xs - x), xl = x - xh;
+    const double yh = ys - (ys - y), yl = y - yh;
+    return xl * yl - (((product - xh * yh) - xl * yh) - xh * yl);
 }
 
-static double_parts sum_parts(double a, double b) {
-    const double hi = a + b;
-    const double rounded_b = hi - a;
-    return (double_parts){hi, (a - (hi - rounded_b)) + (b - rounded_b)};
-}
-
-/* FastTwoSum for a high part and its smaller correction. */
+/* FastTwoSum, with |a| >= |b| or a == 0. */
 static double_parts renormalize(double a, double b) {
     const double hi = a + b;
     return (double_parts){hi, b - (hi - a)};
 }
 
 static double_parts add_parts(double_parts a, double_parts b) {
-    const double_parts sum = sum_parts(a.hi, b.hi);
+    const double_parts sum = renormalize(a.hi, b.hi);
     return renormalize(sum.hi, sum.lo + (a.lo + b.lo));
 }
 
@@ -268,13 +263,17 @@ static double_parts log2_parts(double x) {
     }
     const double_parts exponent = {n.exponent, 0.0};
     if (n.mantissa == 1.0) return exponent;
+    const double denominator = n.mantissa + 1.0;
+    const double den_lo = n.mantissa - (denominator - 1.0);
     const double_parts t = divide_parts((double_parts){n.mantissa - 1.0, 0.0},
-                                        sum_parts(n.mantissa, 1.0));
+                                        (double_parts){denominator, den_lo});
     const double_parts z = multiply_parts(t, t);
     double_parts term = t, series = t;
     for (int k = 3; k <= 39; k += 2) {
         term = multiply_parts(term, z);
-        series = add_parts(series, divide_parts(term, (double_parts){k, 0.0}));
+        const double_parts quotient = divide_parts(term, (double_parts){k, 0.0});
+        const double_parts sum = renormalize(series.hi, quotient.hi);
+        series = (double_parts){sum.hi, series.lo + (sum.lo + quotient.lo)};
     }
     const double_parts log_mantissa = {2.0 * series.hi, 2.0 * series.lo};
     return add_parts(exponent, multiply_parts(log_mantissa, inv_ln2));
@@ -289,13 +288,22 @@ double log2(double x) {
 
 double log(double x) { return log2(x) * ln2.hi; }
 
-double log10(double x) { return log(x) * 0x1.bcb7b1526e50ep-2; }
+double log10(double x) { return log2(x) * 0x1.34413509f79ffp-2; }
+
+/* Round in units of the minimum subnormal. At a halfway point the
+ * sign of the low part determines which way to round. */
+static double round_subnormal(double units, double lo) {
+    double rounded = __builtin_roundeven(units);
+    const double delta = units - rounded;
+    if (fabs(delta) == 0.5 && delta * lo > 0.0) rounded += 2.0 * delta;
+    return rounded * 0x1p-1074;
+}
 
 static double exp2_parts(double hi, double lo) {
     if (hi > 1024.0) return INF;
     if (hi < -1075.0) return 0.0;
     const int k = (int)__builtin_roundeven(hi);
-    const double_parts r = multiply_parts(sum_parts(hi - k, lo), ln2);
+    const double_parts r = multiply_parts(renormalize(hi - k, lo), ln2);
 
     /* Horner recurrence 1 + r*value/n for exp(r), with |r| <= ln(2)/2. */
     double_parts value = {1.0, 0.0};
@@ -310,24 +318,15 @@ static double exp2_parts(double hi, double lo) {
         const double head = 1.0 + quotient;
         value = renormalize(head, ((1.0 - head) + quotient) + (remainder + correction) / n);
     }
-    if (k > -1022 || (k == -1022 && value.hi >= 1.0)) {
+    if (k > -1022) {
         return scale_by_power_of_two(value.hi, k);
     }
 
-    /* Round directly in units of the minimum subnormal. At a halfway
-     * point the low part still determines which way to round. */
-    const double units = power_of_two(k + 1074);
-    const double scaled = value.hi * units;
-    double rounded = __builtin_roundeven(scaled);
-    const double delta = scaled - rounded;
-    if (fabs(delta) == 0.5 && delta * value.lo > 0.0) rounded += 2.0 * delta;
-    return rounded * 0x1p-1074;
+    return round_subnormal(value.hi * power_of_two(k + 1074), value.lo);
 }
 
 static double exp_scaled(double x, double shift) {
-    if (x != x) return x;
-    if (x > 711.0) return INF;
-    if (x < -746.0) return 0.0;
+    if (!(fabs(x) < 0x1p10)) return x != x ? x : (x > 0.0 ? INF : 0.0);
     const double hi = x * inv_ln2.hi;
     const double lo = product_error(x, inv_ln2.hi, hi) + x * inv_ln2.lo;
     /* The hyperbolic callers shift by -1 only when x > 22, so hi + shift is exact. */
@@ -340,7 +339,7 @@ double pow(double x, double y) {
     if (y == 0.0 || x == 1.0) return 1.0;
     if (x != x || y != y) return NAN_VALUE;
     const double a = fabs(x), b = fabs(y);
-    if (b == INF) {
+    if (b > 0x1p64) {
         if (a == 1.0) return 1.0;
         return (a > 1.0) == (y > 0.0) ? INF : 0.0;
     }
@@ -350,8 +349,7 @@ double pow(double x, double y) {
     const double sign = odd ? -1.0 : 1.0;
     if (a == 0.0 || a == INF) return sign * ((a == INF) == (y > 0.0) ? INF : 0.0);
     if (negative_base && !integer) return NAN_VALUE;
-    if (a == 1.0 || y == 1.0) return sign * a;
-    if (b > 0x1p64) return (a > 1.0) == (y > 0.0) ? INF : 0.0;
+
     const double_parts exponent = multiply_parts(log2_parts(a), (double_parts){y, 0.0});
     return sign * exp2_parts(exponent.hi, exponent.lo);
 }
@@ -375,9 +373,34 @@ double hypot(double x, double y) {
         a = b;
         b = tmp;
     }
-    if (a == 0.0 || a != a || b != b) return a + b;
-    const double ratio = b / a;
-    return a * sqrt(1.0 + ratio * ratio);
+    if (b <= a * 0x1p-27) return a;
+
+    /* Keep both squares and their product residuals in range. */
+    double scale = a > 0x1p500 ? 0x1p600 : 1.0;
+    if (a < 0x1p-450) scale = 0x1p-600;
+    a /= scale;
+    b /= scale;
+    const double aa = a * a, bb = b * b;
+    const double_parts sum = renormalize(aa, bb);
+    const double a_lo = product_error(a, a, aa), b_lo = product_error(b, b, bb);
+    const double root = sqrt(sum.hi);
+    const double squared = root * root;
+    /* Recover the square-root correction before rescaling the result. */
+    const double residual = ((sum.hi - squared) - product_error(root, root, squared)) +
+                            (sum.lo + (a_lo + b_lo));
+    const double_parts norm = renormalize(root, residual / (2.0 * root));
+    const double result = norm.hi * scale;
+    if (result >= DBL_MAX) {
+        /* Compare the squared norm with the squared overflow midpoint
+         * in scaled units: (2^424 - 2^370)^2. */
+        const double delta = ((sum.hi - 0x1.fffffffffffffp847) + sum.lo + a_lo) +
+                             (b_lo - 0x1p740);
+        return delta >= 0.0 ? INF : DBL_MAX;
+    }
+    if (result <= DBL_MIN) {
+        return round_subnormal(norm.hi * 0x1p474, norm.lo);
+    }
+    return result;
 }
 
 double sinh(double x) {
