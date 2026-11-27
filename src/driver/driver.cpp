@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <chrono>
@@ -52,8 +53,10 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <process.h>
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <crt_externs.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <sys/param.h>
@@ -109,6 +112,14 @@ std::string current_executable_path(const char* argv0) {
     const auto absolute = std::filesystem::absolute(resolved, error);
     if (!error) return absolute.lexically_normal().string();
     return resolved;
+}
+
+bool enable_memory_sanitizer() {
+#if defined(_WIN32)
+    return _putenv_s("KEEL_SANITIZE_MEM", "1") == 0;
+#else
+    return ::setenv("KEEL_SANITIZE_MEM", "1", 1) == 0;
+#endif
 }
 
 bool is_check_positional(const std::string_view argument) {
@@ -309,8 +320,8 @@ void print_usage(std::ostream& out) {
         << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
-        << "  keelc run   [dir_or_file] [--emit-llvm] [--dump-ir] [optimization]\n"
-        << "  keelc test  [dir_or_file] [--doc]\n"
+        << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc test  [dir_or_file] [--sanitize=mem] [--doc]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
         << "Coroutines: --coro-mode=auto|stackful|stackless (default auto: stackful at -O0,\n"
@@ -705,6 +716,12 @@ int run_cli(int argc, char** argv) {
             opts.c_header_path = argv[++i];
         } else if (arg.starts_with("--emit-c-header=") && opts.command == Options::Command::Build) {
             opts.c_header_path = std::string(arg.substr(16));
+        } else if (arg == "--sanitize=mem" &&
+                   (opts.command == Options::Command::Run || opts.command == Options::Command::Test)) {
+            if (!enable_memory_sanitizer()) {
+                std::cerr << "error: cannot set KEEL_SANITIZE_MEM\n";
+                return 2;
+            }
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
         } else if (arg == "--emit-mgr-graph") {
@@ -2352,6 +2369,47 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
 }
 
 }  // namespace
+
+// Stage-1 registers its analyzer before parsing command-line options. Hand
+// the existing parser its normal argv while preserving the runtime environment
+// for the compiler and its launched program.
+void prepare_stage1_cli() {
+    std::vector<std::string> args;
+#if defined(_WIN32)
+    for (int i = 0; i < __argc; ++i) args.emplace_back(__argv[i]);
+#elif defined(__APPLE__)
+    const auto argc = *_NSGetArgc();
+    auto** argv = *_NSGetArgv();
+    for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+#elif defined(__linux__)
+    std::ifstream input("/proc/self/cmdline", std::ios::binary);
+    for (std::string arg; std::getline(input, arg, '\0');) args.push_back(std::move(arg));
+#endif
+    if (args.size() < 3 || (args[1] != "run" && args[1] != "test")) return;
+    const auto separator = std::find(args.begin() + 2, args.end(), "--");
+    const auto last = std::remove(args.begin() + 2, separator, "--sanitize=mem");
+    if (last == separator) return;
+    args.erase(last, separator);
+    if (!enable_memory_sanitizer()) {
+        std::cerr << "error: cannot set KEEL_SANITIZE_MEM\n";
+        std::exit(2);
+    }
+    const auto executable = current_executable_path(args.front().c_str());
+#if defined(_WIN32)
+    std::vector<const char*> argv;
+    for (const auto& arg : args) argv.push_back(arg.c_str());
+    argv.push_back(nullptr);
+    _execv(executable.c_str(), argv.data());
+#else
+    std::vector<char*> forwarded;
+    for (auto& arg : args) forwarded.push_back(arg.data());
+    forwarded.push_back(nullptr);
+    ::execv(executable.c_str(), forwarded.data());
+#endif
+    std::cerr << "error: cannot restart compiler with memory sanitizer enabled: "
+              << std::strerror(errno) << '\n';
+    std::exit(2);
+}
 
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;

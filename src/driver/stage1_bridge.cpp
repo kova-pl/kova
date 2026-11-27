@@ -731,7 +731,12 @@ extern "C" const char* keel_host_snapshot_body(const char* kir, const char* func
     }
 }
 
+namespace keel::driver {
+void prepare_stage1_cli();
+}
+
 extern "C" void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn) {
+    if (!fn) keel::driver::prepare_stage1_cli();
     stage1_analyzer.store(fn, std::memory_order_release);
 }
 

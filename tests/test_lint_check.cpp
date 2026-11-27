@@ -1283,6 +1283,32 @@ void test_check_all_targets(const std::string& compiler) {
             "--all-targets JSON summary is inconsistent");
 }
 
+void test_memory_sanitizer_cli(const std::string& compiler) {
+    FixtureDirectory fixture;
+    const auto main = fixture.write("main.keel", R"(package sanitize_demo
+
+import std.os
+
+fn main() -> i64 {
+    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")
+    let arguments = args()
+    assert_eq(arguments.len(), 2)
+    assert_eq(arguments[1], "--sanitize=mem")
+    return 0
+}
+
+test "memory sanitizer flag reaches tests" {
+    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")
+}
+)");
+    const auto run = keel::driver::detail::run_process(
+        compiler, {"run", main.string(), "--sanitize=mem", "--", "--sanitize=mem"});
+    require(run.status == 0, run.out + run.err);
+    const auto test = keel::driver::detail::run_process(
+        compiler, {"test", main.string(), "--sanitize=mem"});
+    require(test.status == 0, test.out + test.err);
+}
+
 void test_stage1_body_snapshot(const std::string& compiler) {
     const auto fixture = fs::path(__FILE__).parent_path() / "stage1_conformance/v1_p1_bmeta_snapshot.keel";
     const auto result = keel::driver::detail::run_process(
@@ -1497,6 +1523,7 @@ int main(int argc, char** argv) {
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler);
         test_stage1_body_snapshot(compiler);
+        test_memory_sanitizer_cli(compiler);
         test_check_raw_modes(compiler);
         test_check_watch(compiler);
         test_lint_symlink_dispatch(compiler);
