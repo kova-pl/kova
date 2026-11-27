@@ -37,20 +37,24 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
 
 echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
+# Mach-O link signatures include the output basename.
+link_output="$WORK_DIR/keelc"
 "$BUILD_DIR/keelc" build "$source" \
-    -o "$BUILD_DIR/keelc-stage2" \
+    -o "$link_output" \
     --emit-kir="$BUILD_DIR/stage2.kir" \
     --keep-obj="$BUILD_DIR/stage2.o" \
     "$OPT_FLAG" \
     --self-link
+mv -f -- "$link_output" "$BUILD_DIR/keelc-stage2"
 
 echo "[4/5] keelc-stage2 -> keelc-stage3"
 "$BUILD_DIR/keelc-stage2" build "$source" \
-    -o "$BUILD_DIR/keelc-stage3" \
+    -o "$link_output" \
     --emit-kir="$BUILD_DIR/stage3.kir" \
     --keep-obj="$BUILD_DIR/stage3.o" \
     "$OPT_FLAG" \
     --self-link
+mv -f -- "$link_output" "$BUILD_DIR/keelc-stage3"
 test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"
@@ -59,7 +63,9 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     SHA256_CMD=(shasum -a 256)
 fi
-"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
+    "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o" "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
 cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
-echo "Bootstrap fixed point verified: stage2.kir == stage3.kir and stage2.o == stage3.o"
+cmp "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3"
+echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical"

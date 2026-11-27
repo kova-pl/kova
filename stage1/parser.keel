@@ -857,7 +857,15 @@ fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, fiel
     return var_kir_value(st, id)
 }
 
+fn check_arena_collection(st: CompilerState, pos: i64, ty: i64) {
+    if read_state_cell(st.arena_context) != 0 && frontend_collection_type(st, ty) &&
+        (frontend_hir_type_facts(st, ty) & HIR_MODAL_ERROR) != 0 {
+        report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena-backed collection")
+    }
+}
+
 fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
+    check_arena_collection(st, pos, ty)
     advance(st)
     let name: String = aggregate_name(st, ty)
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
@@ -1647,6 +1655,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         report_error_at(st, pos, "E0203", "`mut` argument requires a direct function call")
     }
     set_last_ty(st, ivec_get(types, 0))
+    check_arena_collection(st, pos, get_last_ty(st))
     return "(INVOKE" ++ arguments ++ ")"
 }
 
@@ -1953,6 +1962,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let arguments: String = parse_arguments(st, pos, name, params, 0, args)
     set_last_ty(st, ivec_get(sig_types, 0))
+    check_arena_collection(st, pos, get_last_ty(st))
     return "(call " ++ name ++ arguments ++ ")"
 }
 
@@ -2485,15 +2495,12 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
     let cell = declaration_in_package(st, owner, "std.mem", "UnsafeCell")
-    let collection = frontend_collection_type(st, owner)
-    if mut_island || frozen_island || cell || collection {
-        let facts = if collection { frontend_hir_type_facts(st, owner) }
-                    else { frontend_hir_type_facts(st, ivec_get(aggregate_arguments(st, owner), 0)) }
+    if mut_island || frozen_island || cell {
+        let facts = frontend_hir_type_facts(st, ivec_get(aggregate_arguments(st, owner), 0))
         let activation = str_eq(name, "with_mut") || str_eq(name, "with_ref")
         if (facts & HIR_MODAL_ERROR) != 0 &&
             ((mut_island && (str_eq(name, "create") || activation)) ||
-             (cell && (str_eq(name, "create") || str_eq(name, "set"))) ||
-             (collection && read_state_cell(st.arena_context) != 0)) {
+             (cell && (str_eq(name, "create") || str_eq(name, "set")))) {
             report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena allocation")
         }
         if instance && (mut_island || frozen_island) && explicit == 0 {
@@ -2676,6 +2683,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         signature_effect_parameter(signature))
     let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
     set_last_ty(st, ret)
+    check_arena_collection(st, pos, ret)
     let slot: i64 = dyn_contract_slot(st, dyn_ty, index)
     return "(dyn_call " ++ dyn_contract_name(st, dyn_ty) ++ " " ++ i64_text(slot) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
 }
@@ -2954,6 +2962,7 @@ fn mutable_parameter_output(index: i64) -> String {
 }
 
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
+    check_arena_collection(st, pos, get_last_ty(st))
     let call = "(call " ++ target ++ args ++ ")"
     if !has_mutable_arguments(operands) || id < 0 { return call }
     let flags = ivec_get(st.fn_flags, id)
@@ -3489,7 +3498,8 @@ fn check_island_method_storage(st: CompilerState, pos: i64, owner: i64, operands
     if !receiver { return }
     let cell = str_eq(name, "set") && declaration_in_package(st, owner, "std.mem", "UnsafeCell")
     let collection = frontend_collection_type(st, owner) &&
-        (str_eq(name, "push") || str_eq(name, "insert") || str_eq(name, "push_back") ||
+        (str_eq(name, "push") || str_eq(name, "push_max") || str_eq(name, "try_push") ||
+         str_eq(name, "insert") || str_eq(name, "get_or_insert") || str_eq(name, "push_back") ||
          str_eq(name, "push_front") || str_eq(name, "set") || str_eq(name, "extend") || str_eq(name, "index_set"))
     if !cell && !collection { return }
     let destination = island_value_origin(st, owner, svec_get(values, 0))

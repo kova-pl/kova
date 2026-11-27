@@ -1,0 +1,82 @@
+import std.collections.{BoundedVec, MaxHeap, MinHeap, PriorityQueue}
+import std.mem.{ArenaMgr, MutIsland}
+
+struct Heaps {
+    queue: PriorityQueue[String],
+    min: MinHeap[String],
+    max: MaxHeap[String],
+}
+
+fn main() -> void {
+    let scratch = MutIsland[i64].create(65536, 0)
+    let copied = scratch.with_mut(|_: ref mut i64| -> BoundedVec[String] {
+        let source = BoundedVec[String].with_capacity(3)
+        assert_msg(source.try_push("scratch " ++ "element"), "source has room")
+        let result = scratch.evacuate(source)
+        source.clear()
+        assert_msg(source.try_push("overwritten"), "source has room after clear")
+        assert_msg(source.try_push("extra"), "source has room for another element")
+        result
+    })
+    scratch.destroy()
+    assert_eq(copied.len(), 1)
+    assert_eq(copied.capacity(), 3)
+    assert_msg(copied.iter_get(0) == "scratch element", "scratch element survives")
+    assert_msg(copied.try_push("second"), "copy has room for a second element")
+    assert_msg(copied.try_push("third"), "copy has room for a third element")
+    assert_msg(!copied.try_push("over capacity"), "copy retains the original capacity limit")
+    copied.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    let bounded = with (mem: arena) {
+        let source = BoundedVec[String].with_capacity(2)
+        assert_msg(source.try_push("arena " ++ "element"), "source has room")
+        arena.evacuate(source)
+    }
+    let heaps = with (mem: arena) {
+        let queue = PriorityQueue[String].create_max()
+        let min = MinHeap[String].create()
+        let max = MaxHeap[String].create()
+        let low = "low " ++ "priority"
+        let high = "high " ++ "priority"
+        queue.push(1, low)
+        queue.push(2, high)
+        min.push(2, high)
+        min.push(1, low)
+        max.push(1, low)
+        max.push(2, high)
+        let result = arena.evacuate(Heaps { queue: queue, min: min, max: max })
+        queue.clear()
+        min.clear()
+        max.clear()
+        result
+    }
+    arena.destroy()
+    assert_eq(bounded.len(), 1)
+    assert_eq(bounded.capacity(), 2)
+    assert_msg(bounded.iter_get(0) == "arena element", "arena element survives")
+    bounded.destroy()
+
+    let queue = heaps.queue
+    let min = heaps.min
+    let max = heaps.max
+    assert_eq(queue.len(), 2)
+    assert_eq(min.len(), 2)
+    assert_eq(max.len(), 2)
+    match queue.pop() {
+        Some(item) => assert_msg(item.value == "high priority", "priority queue remains max-first"),
+        None => assert_msg(false, "priority queue is empty"),
+    }
+    match min.pop() {
+        Some(item) => assert_msg(item.value == "low priority", "min heap remains min-first"),
+        None => assert_msg(false, "min heap is empty"),
+    }
+    match max.pop() {
+        Some(item) => assert_msg(item.value == "high priority", "max heap remains max-first"),
+        None => assert_msg(false, "max heap is empty"),
+    }
+    queue.destroy()
+    min.destroy()
+    max.destroy()
+    println("bounded container evacuation PASS")
+}

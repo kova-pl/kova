@@ -3,6 +3,7 @@
 import std.iter
 import std.json
 import std.sql
+import std.collections.{Vec}
 
 fn require(label: String, passed: bool) -> void {
     if !passed { println("FAIL: " ++ label) }
@@ -149,29 +150,33 @@ struct TestDbAudit {
 }
 
 struct TestDbDriver {
-    audit: []mut TestDbAudit,
-    in_tx: []mut bool,
-    pending: []mut i64,
+    audit: Vec[TestDbAudit],
+    in_tx: Vec[bool],
+    pending: Vec[i64],
 }
 
 impl DbDriver for TestDbDriver {
     fn connect(self) -> Result[i64, DbErr] {
-        if self.audit[0].fault == TestDbFault.Connect { return Err(DbErr.DriverError) }
-        let handle = self.audit[0].opened
-        self.audit[0].opened += 1
+        let mut audit = self.audit[0]
+        if audit.fault == TestDbFault.Connect { return Err(DbErr.DriverError) }
+        let handle = audit.opened
+        audit.opened += 1
+        let _ = self.audit.set(0, audit)
         return Ok(handle)
     }
 
     fn disconnect(self, connection: i64) -> void {
-        self.audit[0].disconnected += 1
-        self.pending[connection] = 0
-        self.in_tx[connection] = false
+        let mut audit = self.audit[0]
+        audit.disconnected += 1
+        let _ = self.audit.set(0, audit)
+        let _ = self.pending.set(connection, 0)
+        let _ = self.in_tx.set(connection, false)
     }
 
     fn begin(self, connection: i64) -> Result[void, DbErr] {
         if self.audit[0].fault == TestDbFault.Begin { return Err(DbErr.DriverError) }
         require("driver begins only on an idle connection", !self.in_tx[connection] && self.pending[connection] == 0)
-        self.in_tx[connection] = true
+        let _ = self.in_tx.set(connection, true)
         return Ok(void)
     }
 
@@ -187,26 +192,42 @@ impl DbDriver for TestDbDriver {
             SqlParam.Signed(value) => value == 7,
             _ => false,
         })
-        if self.in_tx[connection] { self.pending[connection] += 1 } else { self.audit[0].changed_rows += 1 }
+        if self.in_tx[connection] {
+            let _ = self.pending.set(connection, self.pending[connection] + 1)
+        } else {
+            let mut audit = self.audit[0]
+            audit.changed_rows += 1
+            let _ = self.audit.set(0, audit)
+        }
         return Ok(1)
     }
 
     fn commit(self, connection: i64) -> Result[void, DbErr] {
-        if self.audit[0].fault == TestDbFault.Commit { return Err(DbErr.DriverError) }
-        self.audit[0].committed += 1
-        self.audit[0].changed_rows += self.pending[connection]
-        self.pending[connection] = 0
-        self.in_tx[connection] = false
+        let mut audit = self.audit[0]
+        if audit.fault == TestDbFault.Commit { return Err(DbErr.DriverError) }
+        audit.committed += 1
+        audit.changed_rows += self.pending[connection]
+        let _ = self.audit.set(0, audit)
+        let _ = self.pending.set(connection, 0)
+        let _ = self.in_tx.set(connection, false)
         return Ok(void)
     }
 
     fn rollback(self, connection: i64) -> Result[void, DbErr] {
-        self.audit[0].rollback_attempts += 1
-        if self.audit[0].fault == TestDbFault.Rollback { return Err(DbErr.DriverError) }
-        self.pending[connection] = 0
-        self.in_tx[connection] = false
+        let mut audit = self.audit[0]
+        audit.rollback_attempts += 1
+        let _ = self.audit.set(0, audit)
+        if audit.fault == TestDbFault.Rollback { return Err(DbErr.DriverError) }
+        let _ = self.pending.set(connection, 0)
+        let _ = self.in_tx.set(connection, false)
         return Ok(void)
     }
+}
+
+fn set_test_db_fault(audit: Vec[TestDbAudit], fault: TestDbFault) {
+    let mut state = audit[0]
+    state.fault = fault
+    let _ = audit.set(0, state)
 }
 
 fn implicit_rollback(pool: DbPool, query: SqlQuery) -> Result[void, DbErr] {
@@ -245,14 +266,19 @@ fn test_queries() -> Result[void, DbErr] {
 
 fn test_sql() -> Result[void, DbErr] {
     try test_queries()
-    let audit: []mut TestDbAudit = [
-        TestDbAudit { opened: 0, disconnected: 0, committed: 0, rollback_attempts: 0,
-            changed_rows: 0, fault: TestDbFault.Healthy },
-    ]
-    let driver = TestDbDriver {
-        audit: audit, in_tx: [false, false, false, false, false, false],
-        pending: [0, 0, 0, 0, 0, 0],
+    let audit = Vec[TestDbAudit].with_capacity(1)
+    defer audit.destroy()
+    audit.push(TestDbAudit { opened: 0, disconnected: 0, committed: 0, rollback_attempts: 0,
+        changed_rows: 0, fault: TestDbFault.Healthy })
+    let in_tx = Vec[bool].with_capacity(6)
+    defer in_tx.destroy()
+    let pending = Vec[i64].with_capacity(6)
+    defer pending.destroy()
+    for _ in 0..6 {
+        in_tx.push(false)
+        pending.push(0)
     }
+    let driver = TestDbDriver { audit: audit, in_tx: in_tx, pending: pending }
     require("invalid pool size rejected", match db_pool_open(driver, 0) {
         Err(error) => error == DbErr.InvalidPoolSize,
         Ok(_) => false,
@@ -321,15 +347,15 @@ fn test_sql() -> Result[void, DbErr] {
 
     let dirty = try DbTx.begin(pool)
     try dirty.exec(query)
-    audit[0].fault = TestDbFault.Rollback
+    set_test_db_fault(audit, TestDbFault.Rollback)
     dirty.close()
     dirty.close()
     require("rollback failure discards the connection once",
         audit[0].rollback_attempts == 3 && audit[0].disconnected == 1 && pool.active() == 0 && pool.idle() == 1)
-    audit[0].fault = TestDbFault.Healthy
+    set_test_db_fault(audit, TestDbFault.Healthy)
     let disconnected = try DbTx.begin(pool)
     try disconnected.exec(query)
-    audit[0].fault = TestDbFault.Execute
+    set_test_db_fault(audit, TestDbFault.Execute)
     require("protocol failure is surfaced", match disconnected.exec(query) {
         Err(error) => error == DbErr.ConnectionLost,
         Ok(_) => false,
@@ -337,25 +363,25 @@ fn test_sql() -> Result[void, DbErr] {
     disconnected.close()
     require("lost connection is discarded without rollback",
         audit[0].disconnected == 2 && audit[0].rollback_attempts == 3 && pool.active() == 0 && pool.idle() == 0)
-    audit[0].fault = TestDbFault.Connect
+    set_test_db_fault(audit, TestDbFault.Connect)
     require("connection failure preserves pool stats", match pool.acquire() {
         Err(error) => error == DbErr.DriverError && pool.active() == 0 && pool.idle() == 0,
         Ok(_) => false,
     })
-    audit[0].fault = TestDbFault.Begin
+    set_test_db_fault(audit, TestDbFault.Begin)
     require("begin failure discards the reserved connection", match DbTx.begin(pool) {
         Err(error) => error == DbErr.DriverError && audit[0].disconnected == 3 && pool.active() == 0,
         Ok(_) => false,
     })
-    audit[0].fault = TestDbFault.Healthy
+    set_test_db_fault(audit, TestDbFault.Healthy)
     let uncertain = try DbTx.begin(pool)
     try uncertain.exec(query)
-    audit[0].fault = TestDbFault.Commit
+    set_test_db_fault(audit, TestDbFault.Commit)
     require("commit failure discards the connection", match uncertain.commit() {
         Err(error) => error == DbErr.DriverError && audit[0].disconnected == 4 && pool.active() == 0,
         Ok(_) => false,
     })
-    audit[0].fault = TestDbFault.Healthy
+    set_test_db_fault(audit, TestDbFault.Healthy)
     let final_lease = try pool.acquire()
     try pool.release(final_lease)
     try pool.close()

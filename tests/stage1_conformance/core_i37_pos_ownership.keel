@@ -3,10 +3,10 @@ import std.mem
 struct Entry { value: i64 }
 struct Snapshot {
     label: String,
-    entry: ref Entry,
+    entry: ref mut Entry,
 }
 enum Reading { Ready(Snapshot), Empty }
-const CURRENT: Key[ref Entry] = Key[ref Entry] {}
+const CURRENT: Key[ref mut Entry] = Key[ref mut Entry] {}
 
 @unique struct Ticket { number: i64 }
 impl Ticket {
@@ -25,31 +25,40 @@ fn main() -> i64 {
     defer explicit.destroy()
 
     with (mem: ambient) {
-        let first: ref Entry = new Entry { value: 21 }
-        let placed: ref Entry = new(explicit) Entry { value: 21 }
+        let ambient_entry = new Entry { value: 21 }
+        let explicit_entry = new(explicit) Entry { value: 21 }
         assert_eq(ambient.live(), 1)
         assert_eq(explicit.live(), 1)
-        assert_eq(sizeof(first), 8)
-        assert_eq(sizeof(Option[ref Entry]), 8)
 
-        let some: Option[ref Entry] = Some(placed)
-        let none: Option[ref Entry] = None
-        assert_eq(match some { Some(entry) => entry.value, None => 0 }, 21)
-        if (none orelse first) != first { return 1 }
+        let placed_value = explicit_entry.value
+        let island = MutIsland[Entry].create(4096, Entry { value: ambient_entry.value })
+        defer island.destroy()
+        let status = island.with_mut(|first: ref mut Entry| -> i64 {
+            let placed: ref mut Entry = new Entry { value: placed_value }
+            assert_eq(sizeof(ref mut Entry), 8)
+            assert_eq(sizeof(Option[ref mut Entry]), 8)
 
-        with (CURRENT: placed) {
-            if (context.get(CURRENT) orelse first) != placed { return 2 }
-        }
-        if (context.get(CURRENT) orelse first) != first { return 3 }
+            let some: Option[ref mut Entry] = Some(placed)
+            let none: Option[ref mut Entry] = None
+            assert_eq(match some { Some(entry) => entry.value, None => 0 }, 21)
+            if (none orelse first) != first { return 1 }
 
-        let a = Reading.Ready(Snapshot { label: "ready", entry: placed })
-        let b = Reading.Ready(Snapshot { label: "re" ++ "ady", entry: placed })
-        let c = Reading.Ready(Snapshot { label: "ready", entry: first })
-        if a != b || a == c || a == Reading.Empty { return 4 }
+            with (CURRENT: placed) {
+                if (context.get(CURRENT) orelse first) != placed { return 2 }
+            }
+            if (context.get(CURRENT) orelse first) != first { return 3 }
 
-        let ticket = Ticket { number: placed.value + first.value }
-        let owner = move ticket
-        assert_eq(finish(move owner), 42)
+            let a = Reading.Ready(Snapshot { label: "ready", entry: placed })
+            let b = Reading.Ready(Snapshot { label: "re" ++ "ady", entry: placed })
+            let c = Reading.Ready(Snapshot { label: "ready", entry: first })
+            if a != b || a == c || a == Reading.Empty { return 4 }
+
+            let ticket = Ticket { number: placed.value + first.value }
+            let owner = move ticket
+            assert_eq(finish(move owner), 42)
+            return 0
+        })
+        if status != 0 { return status }
     }
 
     println("managed references and ownership PASS")
