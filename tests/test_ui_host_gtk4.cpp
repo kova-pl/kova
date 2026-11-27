@@ -121,6 +121,10 @@ void test_all_primitives_and_parity() {
     (void)sim.commit();
 
     Gtk4NativeHost host({800, 1200});
+#if defined(KEEL_HAVE_GTK4)
+    std::string native_error;
+    const bool native_started = host.initialize_native(&native_error);
+#endif
     host.apply_mount_batch(sim.last_batch());
     check(host.root() == root, "host root mismatch");
     check(host.node_count() == 9, "host node count mismatch");
@@ -203,8 +207,7 @@ void test_all_primitives_and_parity() {
           "CSS sanitizer rejected a valid identifier");
 
 #if defined(KEEL_HAVE_GTK4)
-    std::string native_error;
-    if (host.initialize_native(&native_error)) {
+    if (native_started) {
         check(host.native_ready(), "native GTK4 host did not become ready");
         check(host.native_window() != nullptr && host.native_root() != nullptr,
               "native window/root missing");
