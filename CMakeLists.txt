@@ -189,10 +189,11 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
+            set(standalone_sources ${sources})
             if(pack STREQUAL "micro")
-                list(APPEND sources src/runtime/rt_sqlite_dyn.c)
+                list(APPEND standalone_sources src/runtime/rt_sqlite_dyn.c)
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${standalone_sources})
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
@@ -203,12 +204,16 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND compat_objects ${objects})
             endif()
         endforeach()
+        # Let the linker pull SQLite stubs into only the chunks that call them.
+        keel_compile_wasm_objects(sqlite_objects "${triple}" "${directory}/pic"
+            SOURCES src/runtime/rt_sqlite_dyn.c FLAGS ${pic_flags})
+        keel_add_wasm_archive("sqlite_${arch}_pic" ${sqlite_objects})
 
         # The existing layered compiler loads this single archive and expects
         # the backtrace entry point. Keep those callers working during migration.
         keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${sqlite_objects})
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES src/runtime/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})

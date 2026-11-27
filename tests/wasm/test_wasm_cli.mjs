@@ -723,6 +723,34 @@ fn main() -> i64 {
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
+async function layeredSqliteStub(compiler, work) {
+  const source = join(work, "sqlite-app.keel")
+  const output = join(work, "sqlite-bundle")
+  await writeFile(source, `package sqlite_app
+lazy import sqlite_route
+
+fn main() -> i64 { return sqlite_route.status() }
+`)
+  await writeFile(join(work, "sqlite_route.keel"), `package sqlite_route
+import std.internal.rt.{keel_sqlite_backend_status}
+
+pub fn status() -> i64 { return unsafe { keel_sqlite_backend_status() } as i64 }
+`)
+  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  const core = bundle.modules[logicalId(bundle, "keel_rt_core")].module
+  assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_sqlite_")))
+  const route = logicalId(bundle, "sqlite_route")
+  assert.ok(!bundle.map.preload[bundle.map.entry].includes(route))
+  assert.ok(WebAssembly.Module.imports(bundle.modules[route].module)
+    .every(item => item.name !== "keel_sqlite_backend_status"))
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), -1n)
+}
+
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
     const memory64 = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
@@ -744,6 +772,7 @@ for (const compiler of compilers) {
         await genericHomes(compiler, work)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
+        await t.test("SQLite stub stays in its calling chunk", () => layeredSqliteStub(compiler, work))
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)
