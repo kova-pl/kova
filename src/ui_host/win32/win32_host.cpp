@@ -1065,6 +1065,7 @@ void Win32NativeHost::apply(const keel::ui::MountBatch& batch) {
 }
 
 void Win32NativeHost::apply(std::span<const std::byte> bytes) {
+    if (bytes.empty()) return;
     apply(keel::ui::MountBatch{bytes});
 }
 
