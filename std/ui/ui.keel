@@ -1,0 +1,408 @@
+//! Explicit, typed UI properties and host primitive builders.
+
+package std.ui
+
+import rx
+import style
+import platform
+import props
+
+// Declaration order is the canonical wire tag order.
+pub enum PrimitiveKind {
+    View,
+    Text,
+    Image,
+    Scroll,
+    VirtualList,
+    Input,
+    Canvas,
+    Overlay,
+}
+
+pub struct UiNode {
+    pub kind: PrimitiveKind,
+    pub style: Style = Style {},
+    pub role: Role = Role.None,
+    pub desktop: Option[DesktopProps] = None,
+    pub macos: Option[MacOsProps] = None,
+    pub windows: Option[WinProps] = None,
+    pub linux: Option[LinuxProps] = None,
+    pub web: Option[WebProps] = None,
+    pub on_click: Option[fn() -> void] = None,
+    pub on_input: Option[fn(String) -> void] = None,
+    pub children: UiChildren = UiChildren {},
+    pub text: Option[Rx[String]] = None,
+    pub font: FontToken = FontToken.Body,
+    pub color: ColorToken = ColorToken.FgPrimary,
+    pub src: Option[Rx[String]] = None,
+    pub alt: String = "",
+    pub scroll_x: Option[Rx[i32]] = None,
+    pub scroll_y: Option[Rx[i32]] = None,
+    pub value: Option[Rx[String]] = None,
+    pub placeholder: String = "",
+    pub control: UiControl = UiControl.Plain,
+}
+
+impl UiNode {
+    @pure @no_alloc
+    pub fn boundary_flags(self) -> u8 {
+        let scroll_layer = self.kind == PrimitiveKind.Scroll || self.kind == PrimitiveKind.VirtualList
+        let mut flags: u8 = 0
+        if scroll_layer || self.kind == PrimitiveKind.Overlay || self.style.is_rigid_relayout_boundary() {
+            flags = flags | BOUNDARY_RELAYOUT_RIGID
+        }
+        if scroll_layer || self.style.repaint_boundary {
+            flags = flags | BOUNDARY_REPAINT_LAYER
+        }
+        return flags
+    }
+}
+
+// An owned sequence. Each entry captures a node and the rest of the sequence.
+pub struct UiChildren {
+    count: i64 = 0,
+    head: Option[fn() -> UiChild] = None,
+}
+
+struct UiChild {
+    node: UiNode,
+    rest: UiChildren,
+}
+
+impl UiChildren {
+    @pure @no_alloc
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    pub fn uncons(self) -> Option[(UiNode, UiChildren)] {
+        match self.head {
+            Some(read) => {
+                let item = read()
+                return Some((item.node, item.rest))
+            },
+            None => { return None },
+        }
+    }
+
+    pub fn get(self, index: i64) -> Option[UiNode] {
+        if index < 0 || index >= self.count { return None }
+        let mut children = self
+        let mut i = 0
+        while i <= index {
+            let (child, rest) = children.uncons() orelse { return None }
+            if i == index { return Some(child) }
+            children = rest
+            i += 1
+        }
+        return None
+    }
+}
+
+@pure
+fn prepend_child(node: UiNode, rest: UiChildren) -> UiChildren {
+    return UiChildren { count: rest.len() + 1, head: Some(|| UiChild { node: node, rest: rest }) }
+}
+
+@pure
+fn copy_children(children: []UiNode) -> UiChildren {
+    let mut result = UiChildren {}
+    let mut index = children.len
+    while index > 0 {
+        index -= 1
+        result = prepend_child(children[index], result)
+    }
+    return result
+}
+
+pub enum UiControl {
+    Plain,
+    Conditional(WhenProps),
+    Keyed(UiList),
+}
+
+// A read-only snapshot with indexed access. The getter is called on demand.
+pub struct ListItems[T] {
+    pub len: i64,
+    pub at: fn(i64) -> T,
+}
+
+impl[T] ListItems[T] {
+    @pure
+    pub fn from_array[const N: usize](items: [N]T) -> ListItems[T] {
+        return ListItems[T] { len: N as i64, at: |index: i64| items[index] }
+    }
+}
+
+pub enum UiKey {
+    Signed(i64),
+    Unsigned(u64),
+    Text(String),
+}
+
+// Implementations must preserve key identity. Keys are unique within a list
+// and stable across snapshots, including when rows move to a different index.
+pub trait ListKey {
+    fn to_ui_key(self) -> UiKey
+}
+
+impl ListKey for UiKey {
+    fn to_ui_key(self) -> UiKey { return self }
+}
+
+impl ListKey for i32 {
+    fn to_ui_key(self) -> UiKey { return UiKey.Signed(self as i64) }
+}
+
+impl ListKey for i64 {
+    fn to_ui_key(self) -> UiKey { return UiKey.Signed(self) }
+}
+
+impl ListKey for u32 {
+    fn to_ui_key(self) -> UiKey { return UiKey.Unsigned(self as u64) }
+}
+
+impl ListKey for u64 {
+    fn to_ui_key(self) -> UiKey { return UiKey.Unsigned(self) }
+}
+
+impl ListKey for String {
+    fn to_ui_key(self) -> UiKey { return UiKey.Text(self) }
+}
+
+pub struct UiList {
+    pub binding: RxBinding,
+    pub len: i64,
+    pub row_height: i32,
+    pub overscan: i32,
+    key_at_index: fn(i64) -> UiKey,
+    render_at_index: fn(i64) -> UiNode,
+}
+
+impl UiList {
+    pub fn key_at(self, index: i64) -> UiKey {
+        assert(index >= 0 && index < self.len)
+        return self.key_at_index(index)
+    }
+
+    pub fn row_at(self, index: i64) -> UiNode {
+        assert(index >= 0 && index < self.len)
+        return self.render_at_index(index)
+    }
+}
+
+@pure
+fn list_rows[T, K: ListKey](items: Rx[ListItems[T]], key: fn(T) -> K, render: fn(T) -> UiNode,
+                          row_height: i32, overscan: i32) -> UiList {
+    let snapshot = items.peek_once()
+    let item_at = snapshot.at
+    return UiList {
+        binding: items.binding,
+        len: snapshot.len,
+        row_height: row_height,
+        overscan: overscan,
+        key_at_index: |index: i64| key(item_at(index)).to_ui_key(),
+        render_at_index: |index: i64| render(item_at(index)),
+    }
+}
+
+@pure
+pub fn View(props: ViewProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.View,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn Column(props: ColumnProps) -> UiNode {
+    let gap = if props.gap >= 0 { props.gap } else { props.style.gap }
+    let style = Style { direction: FlexDir.Column, gap: gap, ..props.style }
+    return UiNode {
+        kind: PrimitiveKind.View,
+        style: style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn Row(props: RowProps) -> UiNode {
+    let gap = if props.gap >= 0 { props.gap } else { props.style.gap }
+    let style = Style { direction: FlexDir.Row, gap: gap, ..props.style }
+    return UiNode {
+        kind: PrimitiveKind.View,
+        style: style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn Container(props: ContainerProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.View,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn Text(props: TextProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Text,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        text: Some(props.text),
+        font: props.font,
+        color: props.color,
+    }
+}
+
+@pure
+pub fn Image(props: ImageProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Image,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        src: Some(props.src),
+        alt: props.alt,
+    }
+}
+
+@pure
+pub fn Scroll(props: ScrollProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Scroll,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        scroll_x: props.scroll_x,
+        scroll_y: props.scroll_y,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn VirtualList[T, K: ListKey](props: VirtualListProps[T, K]) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.VirtualList,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        control: UiControl.Keyed(list_rows[T, K](
+            props.items, props.key, props.render_row, props.row_height, props.overscan,
+        )),
+    }
+}
+
+@pure
+pub fn Input(props: InputProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Input,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        value: Some(props.value),
+        placeholder: props.placeholder,
+        on_input: props.on_input,
+    }
+}
+
+@pure
+pub fn Canvas(props: CanvasProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Canvas,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+    }
+}
+
+@pure
+pub fn Overlay(props: OverlayProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.Overlay,
+        style: props.style,
+        role: props.role,
+        desktop: props.desktop,
+        macos: props.macos,
+        windows: props.windows,
+        linux: props.linux,
+        web: props.web,
+        on_click: props.on_click,
+        children: copy_children(props.children),
+    }
+}
+
+@pure
+pub fn When(props: WhenProps) -> UiNode {
+    return UiNode { kind: PrimitiveKind.View, control: UiControl.Conditional(props) }
+}
+
+@pure
+pub fn Each[T, K: ListKey](props: EachProps[T, K]) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.View,
+        control: UiControl.Keyed(list_rows[T, K](props.items, props.key, props.render, 0, 0)),
+    }
+}
