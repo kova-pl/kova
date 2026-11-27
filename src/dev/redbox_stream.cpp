@@ -411,7 +411,7 @@ std::string redbox_title(TrapKind kind) {
     return "Keel Redbox: " + std::string(to_string(kind));
 }
 
-JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t generation,
+JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t failing_generation,
                           uint64_t last_good_generation) {
     return JsonValue::object({
         {"title", JsonValue::string(diagnostic.title)},
@@ -425,7 +425,7 @@ JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t generatio
         {"kview_pc", diagnostic.kview_pc
              ? JsonValue::integer(*diagnostic.kview_pc)
              : JsonValue::null()},
-        {"generation", JsonValue::integer(generation)},
+        {"generation", JsonValue::integer(failing_generation)},
         {"last_good_generation", JsonValue::integer(last_good_generation)},
         {"rollback_generation", JsonValue::integer(diagnostic.rollback_generation)},
         {"component_stack", component_stack_json(diagnostic.component_stack)},
@@ -458,6 +458,7 @@ void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
                                               const KviewSourceMap* source_map) {
     const auto resolved = resolve_view_trap(trap, source_map);
 
+    const auto failing_generation = active_generation_;
     active_generation_ = last_good_generation_;
     state_ = DevHostState::RedboxIsolated;
     redbox_warning_.reset();
@@ -474,7 +475,7 @@ void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
         .rollback_generation = last_good_generation_,
     };
     if (sink_)
-        (void)sink_->emit("trap", trap_event_json(*active_redbox_, active_generation_,
+        (void)sink_->emit("trap", trap_event_json(*active_redbox_, failing_generation,
                                                   last_good_generation_));
 }
 

@@ -144,6 +144,8 @@ void test_trap_redbox_recovery_cycle() {
     check(trap_json.at("file").text() == "src/ui/memo.keel", "trap JSONL file");
     check(trap_json.at("line").number<uint64_t>() == 42, "trap JSONL line");
     check(trap_json.at("col").number<uint64_t>() == 7, "trap JSONL column");
+    check(trap_json.at("generation").number<uint64_t>() == 7,
+          "trap JSONL failing generation");
     check(trap_json.at("rollback_generation").number<uint64_t>() == 6,
           "trap JSONL rollback generation");
     const auto stack = trap_json.at("component_stack").items();
