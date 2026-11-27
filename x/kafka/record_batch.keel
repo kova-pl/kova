@@ -84,13 +84,13 @@ fn write_batch(out: ByteBuffer, payload: ByteBuffer, count: i64, codec: KafkaCom
     return patch32(out, 17, crc32c_range(out, 21, out.len()) as i64)
 }
 
-fn record_bytes(r: Reader) -> Result[Option[ByteBuffer], KafkaError] {
+fn record_bytes(r: KafkaWireReader) -> Result[Option[ByteBuffer], KafkaError] {
     let size = try r.signed(32)
     if size == -1 { return Ok(None) }
     return Ok(Some(try r.copy(size)))
 }
 
-fn read_headers(r: Reader, headers: OwnedVec[KafkaHeader], count: i64) -> Result[void, KafkaError] {
+fn read_headers(r: KafkaWireReader, headers: OwnedVec[KafkaHeader], count: i64) -> Result[void, KafkaError] {
     let mut i = 0
     while i < count {
         let key = try r.text(try r.signed(32))
@@ -105,7 +105,7 @@ fn read_headers(r: Reader, headers: OwnedVec[KafkaHeader], count: i64) -> Result
     return r.finish()
 }
 
-fn decode_headers(r: Reader) -> Result[Vec[KafkaHeader], KafkaError] {
+fn decode_headers(r: KafkaWireReader) -> Result[Vec[KafkaHeader], KafkaError] {
     let count = try r.signed(32)
     if count < 0 || count > r.remaining() / 2 { return Err(protocol("invalid Kafka record header count")) }
     let headers = try OwnedVec[KafkaHeader].create(count)
@@ -116,7 +116,7 @@ fn decode_headers(r: Reader) -> Result[Vec[KafkaHeader], KafkaError] {
     return Ok(headers.items)
 }
 
-fn read_record(r: Reader, topic: String, partition: i32, base: i64, last_delta: i32) -> Result[KafkaRecord, KafkaError] {
+fn read_record(r: KafkaWireReader, topic: String, partition: i32, base: i64, last_delta: i32) -> Result[KafkaRecord, KafkaError] {
     try r.skip(1)
     let _timestamp_delta = try r.signed(64)
     let delta = try r.signed(32)
@@ -142,7 +142,7 @@ fn read_record(r: Reader, topic: String, partition: i32, base: i64, last_delta: 
     return Ok(KafkaRecord { topic: name, partition: partition, offset: base + delta, key: key, value: value, headers: headers })
 }
 
-fn read_records(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
+fn read_records(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
                 base: i64, first: i64, last_delta: i32, count: i32) -> Result[void, KafkaError] {
     if count < 0 || count as i64 > r.remaining() { return Err(protocol("invalid Kafka batch record count")) }
     let mut i = 0
@@ -162,7 +162,7 @@ fn read_records(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partit
     return r.finish()
 }
 
-fn read_batch(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32, first: i64) -> Result[i64, KafkaError] {
+fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32, first: i64) -> Result[i64, KafkaError] {
     let base = try r.i64()
     let batch = try r.sub((try r.i32()) as i64)
     try batch.skip(4)
@@ -189,14 +189,14 @@ fn read_batch(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partitio
         defer compressed.destroy()
         let decoded = try kafka_decompress(codec, compressed)
         defer decoded.destroy()
-        let raw = try Reader.create(decoded)
+        let raw = try KafkaWireReader.create(decoded)
         defer raw.destroy()
         try read_records(raw, records, topic, partition, base, first, last_delta, count)
     }
     return Ok(next_offset)
 }
 
-fn read_batches(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
+fn read_batches(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
                 first: i64, allow_incomplete: bool) -> Result[i64, KafkaError] {
     let mut next_offset = first
     while r.remaining() > 0 {
@@ -211,14 +211,14 @@ fn read_batches(r: Reader, records: OwnedVec[KafkaRecord], topic: String, partit
     return Ok(next_offset)
 }
 
-fn complete_batch(r: Reader) -> Result[bool, KafkaError] {
+fn complete_batch(r: KafkaWireReader) -> Result[bool, KafkaError] {
     if r.remaining() < 12 { return Ok(false) }
     let size = ((try int_at(r.data, r.offset() + 8, 4)) as i32) as i64
     return Ok(size <= r.remaining() - 12)
 }
 
 pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, first: i64) -> Result[Vec[KafkaRecord], KafkaError] {
-    let r = try Reader.create(input)
+    let r = try KafkaWireReader.create(input)
     defer r.destroy()
     let records = try OwnedVec[KafkaRecord].create(0)
     let _next = read_batches(r, records, topic, partition, first, false) catch |error| {
@@ -242,7 +242,7 @@ fn member_topics(members: Vec[KafkaGroupMember]) -> Result[Vec[String], KafkaErr
 }
 
 fn merge_member_topics(member: KafkaGroupMember, names: OwnedVec[String]) -> Result[void, KafkaError] {
-    let r = try Reader.create(member.subscription)
+    let r = try KafkaWireReader.create(member.subscription)
     defer r.destroy()
     let _version = try subscription_version(r)
     let count = try r.count(false, false)
@@ -266,7 +266,7 @@ fn destroy_topic_names(names: Vec[String]) -> void {
     names.destroy()
 }
 
-fn subscription_version(r: Reader) -> Result[i16, KafkaError] {
+fn subscription_version(r: KafkaWireReader) -> Result[i16, KafkaError] {
     let version = try r.i16()
     if version < 0 || version > 3 { return Err(protocol("unsupported Kafka subscription version")) }
     return Ok(version)
@@ -283,7 +283,7 @@ struct MemberPlan {
 }
 
 fn decode_subscription(member: KafkaGroupMember, index: i64, topic: String) -> Result[MemberPlan, KafkaError] {
-    let r = try Reader.create(member.subscription)
+    let r = try KafkaWireReader.create(member.subscription)
     defer r.destroy()
     let version = try subscription_version(r)
     let count = try r.count(false, false)
@@ -309,7 +309,7 @@ fn decode_subscription(member: KafkaGroupMember, index: i64, topic: String) -> R
     })
 }
 
-fn subscription_ownership(r: Reader, owned: OwnedVec[i32], version: i16, topic: String) -> Result[i32, KafkaError] {
+fn subscription_ownership(r: KafkaWireReader, owned: OwnedVec[i32], version: i16, topic: String) -> Result[i32, KafkaError] {
     if version >= 1 {
         let topics = try r.count(false, false)
         let mut i = 0
@@ -489,7 +489,7 @@ fn write_topic_assignment(out: ByteBuffer, topic: String, partitions: Vec[i32]) 
     return Ok(void)
 }
 
-fn read_assignments(r: Reader) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+fn read_assignments(r: KafkaWireReader) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
     if try r.i16() != 0 { return Err(protocol("unsupported Kafka assignment version")) }
     let count = try r.count(false, false)
     let assignments = try OwnedVec[KafkaTopicAssignment].create(count)
@@ -500,7 +500,7 @@ fn read_assignments(r: Reader) -> Result[Vec[KafkaTopicAssignment], KafkaError] 
     return Ok(assignments.items)
 }
 
-fn read_assignments_into(r: Reader, entries: Vec[KafkaTopicAssignment], count: i64) -> Result[void, KafkaError] {
+fn read_assignments_into(r: KafkaWireReader, entries: Vec[KafkaTopicAssignment], count: i64) -> Result[void, KafkaError] {
     for index in 0..count {
         let name = try r.string(false)
         let partitions = read_assigned_partitions(r, name, entries) catch |error| { free_text(name); return Err(error) }
@@ -510,7 +510,7 @@ fn read_assignments_into(r: Reader, entries: Vec[KafkaTopicAssignment], count: i
     return r.finish()
 }
 
-fn read_assigned_partitions(r: Reader, name: String, entries: Vec[KafkaTopicAssignment]) -> Result[Vec[i32], KafkaError] {
+fn read_assigned_partitions(r: KafkaWireReader, name: String, entries: Vec[KafkaTopicAssignment]) -> Result[Vec[i32], KafkaError] {
     if name == "" { return Err(protocol("empty Kafka assigned topic")) }
     for index in 0..entries.len() {
         if entries.iter_get(index).topic == name { return Err(protocol("duplicate Kafka assigned topic")) }
@@ -522,7 +522,7 @@ fn read_assigned_partitions(r: Reader, name: String, entries: Vec[KafkaTopicAssi
     return Ok(partitions.items)
 }
 
-fn read_partition_ids(r: Reader, partitions: Vec[i32], count: i64) -> Result[void, KafkaError] {
+fn read_partition_ids(r: KafkaWireReader, partitions: Vec[i32], count: i64) -> Result[void, KafkaError] {
     for index in 0..count {
         let partition = try r.i32()
         if partition < 0 || contains_partition(partitions, partition) {
@@ -533,7 +533,7 @@ fn read_partition_ids(r: Reader, partitions: Vec[i32], count: i64) -> Result[voi
     return Ok(void)
 }
 
-fn skip_nullable_bytes(r: Reader) -> Result[void, KafkaError] {
+fn skip_nullable_bytes(r: KafkaWireReader) -> Result[void, KafkaError] {
     let size = try r.i32()
     if size == -1 { return Ok(void) }
     return r.skip(size as i64)
