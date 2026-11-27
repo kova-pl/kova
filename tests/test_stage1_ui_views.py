@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -9,14 +10,14 @@ from tempfile import TemporaryDirectory
 COMPILER, WIRE_TEST, FIXTURES = map(Path, sys.argv[1:])
 
 
-def compile_source(*args, expected=0):
-    result = subprocess.run([COMPILER, *args], capture_output=True, text=True)
+def compile_source(*args, expected=0, env=None):
+    result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 
 
-def emit_view(source, output):
-    compile_source("check", source, f"--emit-view-hir={output}")
+def emit_view(source, output, env=None):
+    compile_source("check", source, f"--emit-view-hir={output}", env=env)
     subprocess.run([WIRE_TEST, "--round-trip", output], check=True)
     return [json.loads(line) for line in output.read_text().splitlines()]
 
@@ -42,6 +43,8 @@ def check_basic(temp):
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     unit, = emit_view(fixture, temp / "panel.jsonl")
+    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KEEL_KIR_LOCS": "1"})
+    assert unit == debug
     assert unit["schema"] == "keel.view_hir.v1"
     assert unit["module"] == "conformance.ui_view_basic" and unit["fn_name"] == "panel"
     assert unit["target_abi_id"] in (65540, 65544)
@@ -184,6 +187,27 @@ struct State {
     assert branch["expression"][0]["op"] == 2 and branch["expression"][0]["import_idx"] == 1
 
 
+def check_each(temp):
+    source = temp / "items.keel"
+    source.write_text("""package items
+import std.ui
+@view fn rows() -> UiNode {
+    let items = ListItems[i64].from_array[2]([1, 2])
+    return Each(EachProps[i64, i64] {
+        items: Rx.const(items),
+        key: |item| item,
+        render: |item| Text(TextProps { text: Rx.const("row") }),
+    })
+}
+""")
+    unit, = emit_view(source, temp / "items.jsonl")
+    entry, repeated = unit["templates"]
+    edge, = entry["nodes"][0]["children"]
+    assert edge["kind"] == 2 and edge["index"] == repeated["template_id"]
+    assert edge["expression"][0]["value"] == {"codec_id": 4, "bits": 2, "text": ""}
+    assert repeated["nodes"][0]["primitive"] == 1
+
+
 def check_unrepresentable(temp):
     source = temp / "image.keel"
     source.write_text("""import std.ui
@@ -208,4 +232,5 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_diagnostics()
     check_child_contract(temp)
     check_reactive_fields(temp)
+    check_each(temp)
     check_unrepresentable(temp)
