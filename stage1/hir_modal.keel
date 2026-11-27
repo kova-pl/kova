@@ -1,0 +1,690 @@
+package keelc_stage1
+
+import hir_cfg
+import runtime_abi
+
+const HIR_MODAL_RAW_REF: i64 = 1
+const HIR_MODAL_RO_REF: i64 = 2
+const HIR_MODAL_SLICE: i64 = 4
+const HIR_MODAL_ERROR: i64 = 8
+const HIR_MODAL_BUFFER: i64 = 16
+const HIR_MODAL_OPAQUE: i64 = 32
+
+// Value containers carry the restrictions of their payload. A reference,
+// island handle or slot-map handle is itself the extent of this walk.
+fn hir_modal_type_facts(table: HirTypeTable, id: HirTypeId, visiting: i64) -> i64 {
+    if id.slot < 0 {
+        return 0
+    }
+    let ty = hir_get_type(table, id)
+    if ty.ref_kind == HIR_REF_ANY || ty.ref_kind == HIR_REF_TEMP_RO {
+        return HIR_MODAL_RAW_REF | HIR_MODAL_RO_REF
+    }
+    if ty.ref_kind != HIR_REF_NONE {
+        return HIR_MODAL_RAW_REF
+    }
+    if ivec_get(visiting, id.slot) != 0 {
+        return HIR_MODAL_OPAQUE
+    }
+    ivec_set(visiting, id.slot, 1)
+    let mut facts = 0
+    if ty.kind == HIR_TY_SLICE {
+        facts = HIR_MODAL_SLICE
+    } else if ty.kind == HIR_TY_ANY_ERROR {
+        facts = HIR_MODAL_ERROR
+    } else if ty.kind == HIR_TY_STRING || ty.kind == HIR_TY_BYTES {
+        facts = HIR_MODAL_BUFFER
+    } else if ty.kind == HIR_TY_VEC || ty.kind == HIR_TY_OPTION ||
+        ty.kind == HIR_TY_RESULT || ty.kind == HIR_TY_UNSAFE_CELL || ty.kind == HIR_TY_UNIQUE {
+        facts = hir_modal_type_facts(table, ty.element, visiting) | hir_modal_type_facts(table, ty.second, visiting)
+        if ty.kind == HIR_TY_VEC {
+            facts = facts | HIR_MODAL_BUFFER
+        }
+        if ty.kind == HIR_TY_UNSAFE_CELL {
+            facts = facts | HIR_MODAL_OPAQUE
+        }
+    } else if ty.kind == HIR_TY_STRUCT || ty.kind == HIR_TY_ENUM {
+        facts = hir_modal_field_facts(table, ty.fields, visiting)
+        let mut i = 0
+        while i < ty.variants.len() {
+            facts = facts | hir_modal_field_facts(table, ty.variants.index_get(i).fields, visiting)
+            i += 1
+        }
+    } else if ty.kind == HIR_TY_DYN_TRAIT || ty.kind == HIR_TY_CLOSURE || ty.kind == HIR_TY_SLOT_MAP {
+        if !ty.is_mode_crossing {
+            facts = HIR_MODAL_OPAQUE
+        }
+    }
+    ivec_set(visiting, id.slot, 0)
+    return facts
+}
+
+fn hir_modal_field_facts(table: HirTypeTable, fields: Vec[HirField], visiting: i64) -> i64 {
+    let mut facts = 0
+    let mut i = 0
+    while i < fields.len() {
+        facts = facts | hir_modal_type_facts(table, fields.index_get(i).type_id, visiting)
+        i += 1
+    }
+    return facts
+}
+
+fn hir_modal_type_can_cross(facts: i64) -> bool {
+    return (facts & (HIR_MODAL_RAW_REF | HIR_MODAL_SLICE | HIR_MODAL_OPAQUE)) == 0
+}
+
+fn hir_ref_subtype(actual: i64, expected: i64) -> bool {
+    return actual == expected || (expected == HIR_REF_ANY &&
+        (actual == HIR_REF_MUT || actual == HIR_REF_FROZEN || actual == HIR_REF_TEMP_RO))
+}
+
+fn hir_adapt_ref(receiver: i64, field: i64) -> i64 {
+    if field != HIR_REF_NONE {
+        if receiver == HIR_REF_TEMP_RO {
+            return HIR_REF_TEMP_RO
+        }
+        if receiver == HIR_REF_ANY {
+            return HIR_REF_ANY
+        }
+        if receiver == HIR_REF_FROZEN && field == HIR_REF_MUT {
+            return HIR_REF_FROZEN
+        }
+    }
+    return field
+}
+
+fn hir_modal_check_fields(hir: HirModule, owner: HirType, fields: Vec[HirField], visiting: i64, out: Vec[HirDiagnostic]) {
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        let facts = hir_modal_type_facts(hir.types, field.type_id, visiting)
+        let trace = owner.name ++ "." ++ field.name
+        if (facts & HIR_MODAL_RO_REF) != 0 {
+            hir_diagnose(out, "E0901", field.span_pos, "read-only universal reference cannot be stored in a field", trace)
+        }
+        if owner.kind == HIR_TY_STRUCT && (facts & HIR_MODAL_SLICE) != 0 {
+            hir_diagnose(out, "E0906", field.span_pos, "raw slice cannot be stored in an ordinary struct", trace)
+        }
+        if owner.is_arena_allocated && (facts & HIR_MODAL_ERROR) != 0 {
+            hir_diagnose(out, "E0907", field.span_pos, "AnyError cannot be stored in an arena allocation", trace)
+        }
+        i += 1
+    }
+}
+
+fn hir_verify_modal_types(hir: HirModule, out: Vec[HirDiagnostic]) {
+    let visiting = hir_cfg_vector(hir.types.rows.len(), 0)
+    let mut i = 0
+    while i < hir.types.rows.len() {
+        let ty = hir.types.rows.index_get(i)
+        if ty.ref_kind == HIR_REF_NONE {
+            hir_modal_check_fields(hir, ty, ty.fields, visiting, out)
+            let mut j = 0
+            while j < ty.variants.len() {
+                hir_modal_check_fields(hir, ty, ty.variants.index_get(j).fields, visiting, out)
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+struct HirModalAnalysis {
+    hir: HirModule,
+    func: HirFn,
+    cfg: HirCfg,
+    diagnostics: Vec[HirDiagnostic],
+    visiting: i64,
+    // Linked declaration scopes. A deferred body can be cloned into
+    // several CFG regions, so a binding can have multiple declarations.
+    declarations: Vec[Vec[i64]],
+}
+
+struct HirModalValue {
+    type_id: HirTypeId,
+    target: HirTypeId,
+    ref_kind: i64,
+    island: HirIslandId,
+    retained_by: HirIslandId,
+    downgrade_pos: i64 = -1,
+}
+
+fn hir_modal_scope_contains(cfg: HirCfg, outer: i64, inner: i64) -> bool {
+    let mut scope = inner
+    while scope >= 0 {
+        if scope == outer {
+            return true
+        }
+        scope = cfg.scopes.index_get(scope).parent
+    }
+    return false
+}
+
+fn hir_modal_decl_scope(a: HirModalAnalysis, binding: HirBindingId, scope: i64) -> i64 {
+    let decls = a.declarations.index_get(binding.slot)
+    let mut i = 0
+    while i < decls.len() {
+        let decl = decls.index_get(i)
+        if hir_modal_scope_contains(a.cfg, decl, scope) {
+            return decl
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn hir_modal_scope_stmt(a: HirModalAnalysis, scope: i64) -> HirStmtId {
+    return a.cfg.scopes.index_get(scope).stmt
+}
+
+fn hir_modal_barrier(a: HirModalAnalysis, scope: i64, decl: i64) -> i64 {
+    let mut inner = scope
+    while inner != decl && inner >= 0 {
+        let id = hir_modal_scope_stmt(a, inner)
+        if id.slot >= 0 {
+            let stmt = a.hir.stmts.index_get(id.slot)
+            if stmt.kind == HIR_STMT_WITH_MUT || stmt.kind == HIR_STMT_ISOLATE || stmt.is_task_scope {
+                return stmt.span_pos
+            }
+        }
+        inner = a.cfg.scopes.index_get(inner).parent
+    }
+    return -1
+}
+
+fn hir_modal_active(a: HirModalAnalysis, scope: i64) -> HirIslandId {
+    let mut inner = scope
+    while inner >= 0 {
+        let id = hir_modal_scope_stmt(a, inner)
+        if id.slot >= 0 {
+            let stmt = a.hir.stmts.index_get(id.slot)
+            if stmt.kind == HIR_STMT_WITH_MUT {
+                return stmt.island_id
+            }
+            if stmt.kind == HIR_STMT_ISOLATE || stmt.is_task_scope {
+                break
+            }
+        }
+        inner = a.cfg.scopes.index_get(inner).parent
+    }
+    return HirIslandId { slot: -1 }
+}
+
+fn hir_modal_value(a: HirModalAnalysis, scope: i64, id: HirExprId) -> HirModalValue {
+    let expr = a.hir.exprs.index_get(id.slot)
+    let ty = hir_get_type(a.hir.types, expr.type_id)
+    let mut value = HirModalValue {
+        type_id: expr.type_id, target: expr.type_id, ref_kind: ty.ref_kind,
+        island: expr.island_id, retained_by: expr.retained_by,
+    }
+    if ty.ref_kind != HIR_REF_NONE {
+        value.target = ty.element
+    }
+    if expr.kind == HIR_EXPR_VAR && (ty.ref_kind == HIR_REF_MUT || ty.ref_kind == HIR_REF_FROZEN) {
+        let decl = hir_modal_decl_scope(a, expr.binding, scope)
+        let barrier = hir_modal_barrier(a, scope, decl)
+        if barrier >= 0 {
+            value.ref_kind = HIR_REF_TEMP_RO
+            value.downgrade_pos = barrier
+        }
+    } else if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
+        let receiver = hir_modal_value(a, scope, expr.operand)
+        let mut declared = ty.ref_kind
+        if expr.kind == HIR_EXPR_FIELD {
+            let owner = hir_get_type(a.hir.types, receiver.target)
+            let mut i = 0
+            while i < owner.fields.len() {
+                let field = owner.fields.index_get(i)
+                if field.name == expr.text {
+                    let field_ty = hir_get_type(a.hir.types, field.type_id)
+                    declared = field_ty.ref_kind
+                    value.type_id = field.type_id
+                    value.target = field.type_id
+                    if declared != HIR_REF_NONE {
+                        value.target = field_ty.element
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        value.ref_kind = hir_adapt_ref(receiver.ref_kind, declared)
+        value.downgrade_pos = receiver.downgrade_pos
+        if value.island.slot < 0 {
+            value.island = receiver.island
+        }
+        if value.retained_by.slot < 0 {
+            value.retained_by = receiver.retained_by
+        }
+    } else if expr.kind == HIR_EXPR_MOVE {
+        return hir_modal_value(a, scope, expr.operand)
+    } else if expr.kind == HIR_EXPR_CAST && ty.ref_kind != HIR_REF_NONE {
+        let operand = hir_modal_value(a, scope, expr.operand)
+        value.island = operand.island
+        value.retained_by = operand.retained_by
+        value.downgrade_pos = operand.downgrade_pos
+        if operand.ref_kind == HIR_REF_TEMP_RO {
+            value.ref_kind = HIR_REF_TEMP_RO
+        }
+    } else if expr.kind == HIR_EXPR_IMPORT_FROZEN {
+        let importer = hir_modal_value(a, scope, expr.operand)
+        let source = hir_modal_value(a, scope, expr.right)
+        value.island = source.island
+        value.retained_by = importer.island
+    } else if expr.kind == HIR_EXPR_EVACUATE && expr.operand.slot >= 0 {
+        let source = hir_modal_value(a, scope, expr.operand)
+        if source.island.slot >= 0 {
+            value.island = a.hir.islands.index_get(source.island.slot).parent
+        }
+    }
+    return value
+}
+
+fn hir_modal_downgraded(a: HirModalAnalysis, value: HirModalValue, pos: i64, message: String) {
+    hir_diagnose(a.diagnostics, "E0903", pos, message,
+        "outer reference downgraded on entry at " ++ i64_text(value.downgrade_pos))
+}
+
+fn hir_modal_coerce(a: HirModalAnalysis, value: HirModalValue, expected: HirTypeId, pos: i64) {
+    if expected.slot < 0 {
+        return
+    }
+    let ty = hir_get_type(a.hir.types, expected)
+    if value.ref_kind == HIR_REF_TEMP_RO && ty.ref_kind == HIR_REF_MUT {
+        hir_modal_downgraded(a, value, pos, "downgraded reference cannot be used for mutation")
+    } else if ty.ref_kind != HIR_REF_NONE &&
+        (!hir_ref_subtype(value.ref_kind, ty.ref_kind) || value.target.slot != ty.element.slot) {
+        hir_diagnose(a.diagnostics, "E0902", pos, "incompatible reference capability or target", "expected " ++ ty.name)
+    } else if value.ref_kind != HIR_REF_NONE && ty.ref_kind == HIR_REF_NONE {
+        hir_diagnose(a.diagnostics, "E0902", pos, "reference cannot be used as a value", "expected " ++ ty.name)
+    }
+}
+
+fn hir_modal_pin(a: HirModalAnalysis, scope: i64, id: HirExprId, pos: i64) {
+    let value = hir_modal_value(a, scope, id)
+    let binding = hir_place_root(a.hir, id)
+    let mut inner = scope
+    while inner >= 0 {
+        let owner = hir_modal_scope_stmt(a, inner)
+        if owner.slot >= 0 {
+            let stmt = a.hir.stmts.index_get(owner.slot)
+            if stmt.kind == HIR_STMT_WITH_MUT || stmt.kind == HIR_STMT_WITH_REF {
+                let handle = hir_place_root(a.hir, stmt.value)
+                let same_world = value.island.slot >= 0 && value.island.slot == stmt.island_id.slot
+                if same_world || (binding.slot >= 0 && binding.slot == handle.slot) {
+                    hir_diagnose(a.diagnostics, "E0904", pos, "pinned island cannot be moved, destroyed, or collected",
+                        "island pinned by activation at " ++ i64_text(stmt.span_pos))
+                    return
+                }
+            }
+        }
+        inner = a.cfg.scopes.index_get(inner).parent
+    }
+}
+
+fn hir_modal_outlives(hir: HirModule, world: HirIslandId, use_world: HirIslandId) -> bool {
+    let mut cursor = use_world
+    while cursor.slot >= 0 {
+        if cursor.slot == world.slot {
+            return true
+        }
+        cursor = hir.islands.index_get(cursor.slot).parent
+    }
+    return world.slot < 0
+}
+
+fn hir_modal_buffer_crosses(a: HirModalAnalysis, scope: i64, id: HirExprId, destination: HirIslandId) -> bool {
+    let expr = a.hir.exprs.index_get(id.slot)
+    let value = hir_modal_value(a, scope, id)
+    let facts = hir_modal_type_facts(a.hir.types, value.type_id, a.visiting)
+    if (facts & HIR_MODAL_BUFFER) == 0 || expr.kind == HIR_EXPR_STR {
+        return true
+    }
+    if expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM {
+        let mut i = 0
+        while i < expr.args.len() {
+            if !hir_modal_buffer_crosses(a, scope, expr.args.index_get(i), destination) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if expr.kind == HIR_EXPR_MOVE || expr.kind == HIR_EXPR_CAST {
+        return hir_modal_buffer_crosses(a, scope, expr.operand, destination)
+    }
+    return (value.island.slot >= 0 || expr.kind == HIR_EXPR_EVACUATE) &&
+        hir_modal_outlives(a.hir, value.island, destination)
+}
+
+fn hir_modal_return(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
+    if stmt.value.slot < 0 {
+        return
+    }
+    let value = hir_modal_value(a, scope, stmt.value)
+    let facts = hir_modal_type_facts(a.hir.types, value.type_id, a.visiting)
+    let mut inner = scope
+    while inner >= 0 {
+        let id = hir_modal_scope_stmt(a, inner)
+        if id.slot >= 0 {
+            let activation = a.hir.stmts.index_get(id.slot)
+            if hir_is_activation(activation.kind) {
+                let parent = a.cfg.scopes.index_get(inner).parent
+                let mut destination = hir_modal_active(a, parent)
+                if activation.island_id.slot >= 0 {
+                    destination = a.hir.islands.index_get(activation.island_id.slot).parent
+                }
+                if value.ref_kind != HIR_REF_NONE || !hir_modal_type_can_cross(facts) ||
+                    !hir_modal_buffer_crosses(a, scope, stmt.value, destination) {
+                    hir_diagnose(a.diagnostics, "E0905", stmt.span_pos, "value cannot cross the activation boundary",
+                        "activation at " ++ i64_text(activation.span_pos) ++ ". Island-bound buffers require evacuate")
+                } else {
+                    hir_modal_coerce(a, value, activation.return_type, stmt.span_pos)
+                }
+                return
+            }
+        }
+        inner = a.cfg.scopes.index_get(inner).parent
+    }
+    if value.ref_kind == HIR_REF_ANY || value.ref_kind == HIR_REF_TEMP_RO || (facts & HIR_MODAL_RO_REF) != 0 {
+        hir_diagnose(a.diagnostics, "E0905", stmt.span_pos, "universal read-only reference cannot escape a return", "function " ++ a.func.name)
+    } else {
+        hir_modal_coerce(a, value, a.func.return_type, stmt.span_pos)
+    }
+}
+
+fn hir_modal_write(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
+    let target = a.hir.exprs.index_get(stmt.target.slot)
+    let value = hir_modal_value(a, scope, stmt.value)
+    let place = hir_modal_value(a, scope, stmt.target)
+    if target.kind == HIR_EXPR_VAR && stmt.kind == HIR_STMT_ASSIGN {
+        hir_modal_coerce(a, value, target.type_id, stmt.span_pos)
+        let decl = hir_modal_decl_scope(a, target.binding, scope)
+        let local = a.func.bindings.index_get(target.binding.slot)
+        if value.ref_kind != HIR_REF_NONE && value.island.slot >= 0 &&
+            (!hir_modal_outlives(a.hir, value.island, local.island_id) ||
+                (value.ref_kind == HIR_REF_TEMP_RO && hir_modal_barrier(a, scope, decl) >= 0)) {
+            hir_diagnose(a.diagnostics, "E0905", stmt.span_pos, "reference escapes into an outer local", "binding " ++ local.name)
+        }
+        return
+    }
+    let receiver = hir_modal_value(a, scope, target.operand)
+    if receiver.ref_kind == HIR_REF_TEMP_RO {
+        hir_modal_downgraded(a, receiver, stmt.span_pos, "cannot write through a downgraded outer reference")
+        return
+    }
+    if receiver.ref_kind != HIR_REF_NONE && receiver.ref_kind != HIR_REF_MUT {
+        hir_diagnose(a.diagnostics, "E0902", stmt.span_pos, "field write requires ref mut", "receiver is read-only")
+        return
+    }
+    hir_modal_store(a, scope, value, receiver.island, place.type_id, stmt.span_pos)
+}
+
+fn hir_modal_store(a: HirModalAnalysis, scope: i64, value: HirModalValue, destination: HirIslandId, expected: HirTypeId, pos: i64) {
+    let facts = hir_modal_type_facts(a.hir.types, value.type_id, a.visiting)
+    if value.ref_kind == HIR_REF_TEMP_RO {
+        hir_modal_downgraded(a, value, pos, "cannot store a downgraded outer reference")
+        return
+    }
+    if value.ref_kind == HIR_REF_ANY || (facts & HIR_MODAL_RO_REF) != 0 {
+        hir_diagnose(a.diagnostics, "E0901", pos, "read-only universal reference cannot be stored in a field", "field storage outlives the borrow")
+        return
+    }
+    hir_modal_coerce(a, value, expected, pos)
+    let active = hir_modal_active(a, scope)
+    let wrong_destination = active.slot >= 0 && destination.slot >= 0 && active.slot != destination.slot
+    let foreign_mut = value.ref_kind == HIR_REF_MUT && value.island.slot != destination.slot
+    let unretained = value.ref_kind == HIR_REF_FROZEN && destination.slot >= 0 &&
+        value.island.slot != destination.slot && value.retained_by.slot != destination.slot
+    let foreign_payload = value.ref_kind == HIR_REF_NONE && (facts & HIR_MODAL_RAW_REF) != 0 &&
+        value.island.slot != destination.slot
+    if wrong_destination || foreign_mut || unretained || foreign_payload {
+        hir_diagnose(a.diagnostics, "E0908", pos, "cross-island or parallel-pool reference write",
+            "value world " ++ i64_text(value.island.slot) ++ " -> destination world " ++ i64_text(destination.slot))
+    }
+}
+
+fn hir_modal_new(a: HirModalAnalysis, scope: i64, expr: HirExpr) {
+    let ty = hir_get_type(a.hir.types, expr.type_id)
+    let facts = hir_modal_type_facts(a.hir.types, expr.type_id, a.visiting)
+    if expr.kind == HIR_EXPR_NEW && expr.operand.slot >= 0 {
+        let value = hir_modal_value(a, scope, expr.operand)
+        hir_modal_store(a, scope, value, expr.island_id, HirTypeId { slot: -1 }, expr.span_pos)
+        if (hir_modal_type_facts(a.hir.types, value.type_id, a.visiting) & HIR_MODAL_ERROR) != 0 {
+            hir_diagnose(a.diagnostics, "E0907", expr.span_pos, "AnyError cannot be placed in an arena allocation", "allocation")
+        }
+    } else if expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM {
+        let mut fields = ty.fields
+        if expr.kind == HIR_EXPR_ENUM && expr.number >= 0 && expr.number < ty.variants.len() {
+            fields = ty.variants.index_get(expr.number).fields
+        }
+        let mut i = 0
+        while i < expr.args.len() && i < fields.len() {
+            let arg = expr.args.index_get(i)
+            let origin = a.hir.exprs.index_get(arg.slot)
+            hir_modal_store(a, scope, hir_modal_value(a, scope, arg), expr.island_id, fields.index_get(i).type_id, origin.span_pos)
+            i += 1
+        }
+    } else if expr.kind == HIR_EXPR_CLOSURE && (facts & HIR_MODAL_OPAQUE) != 0 {
+        let mut i = 0
+        while i < expr.args.len() {
+            let arg = expr.args.index_get(i)
+            let value = hir_modal_value(a, scope, arg)
+            let capture = a.hir.exprs.index_get(arg.slot)
+            if value.ref_kind != HIR_REF_NONE ||
+                (hir_modal_type_facts(a.hir.types, value.type_id, a.visiting) & HIR_MODAL_RAW_REF) != 0 {
+                hir_diagnose(a.diagnostics, "E0905", capture.span_pos, "closure capture would outlive a reference", "captured in closure at " ++ i64_text(expr.span_pos))
+            }
+            i += 1
+        }
+    }
+}
+
+fn hir_modal_call(a: HirModalAnalysis, scope: i64, expr: HirExpr) {
+    if expr.receiver_type.slot >= 0 && expr.operand.slot >= 0 {
+        let receiver = hir_modal_value(a, scope, expr.operand)
+        hir_modal_coerce(a, receiver, expr.receiver_type, expr.span_pos)
+    }
+    let mut actual_world = hir_modal_active(a, scope)
+    let mut i = 0
+    let mut p = 0
+    if expr.kind == HIR_EXPR_METHOD_CALL && expr.operand.slot >= 0 {
+        let receiver = hir_modal_value(a, scope, expr.operand)
+        if receiver.ref_kind == HIR_REF_MUT && actual_world.slot < 0 {
+            actual_world = receiver.island
+        }
+        if expr.callee.slot >= 0 && expr.receiver_type.slot < 0 {
+            let callee = a.hir.functions.index_get(expr.callee.slot)
+            if callee.bindings.len() > 0 {
+                hir_modal_coerce(a, receiver, callee.bindings.index_get(0).type_id, expr.span_pos)
+            }
+        }
+        p = 1
+    }
+    while i < expr.args.len() {
+        let mut expected = HirTypeId { slot: -1 }
+        if i < expr.param_types.len() {
+            expected = expr.param_types.index_get(i)
+        } else if expr.callee.slot >= 0 {
+            let callee = a.hir.functions.index_get(expr.callee.slot)
+            while p < callee.bindings.len() && !callee.bindings.index_get(p).is_param {
+                p += 1
+            }
+            if p < callee.bindings.len() {
+                expected = callee.bindings.index_get(p).type_id
+                p += 1
+            }
+        }
+        let arg = expr.args.index_get(i)
+        let actual = hir_modal_value(a, scope, arg)
+        let pos = a.hir.exprs.index_get(arg.slot).span_pos
+        hir_modal_coerce(a, actual, expected, pos)
+        if expected.slot >= 0 && hir_get_type(a.hir.types, expected).ref_kind == HIR_REF_MUT &&
+            actual.ref_kind == HIR_REF_MUT && actual.island.slot >= 0 {
+            if actual_world.slot >= 0 && actual_world.slot != actual.island.slot {
+                hir_diagnose(a.diagnostics, "E0908", pos, "mutable arguments must belong to one active island", "call at " ++ i64_text(expr.span_pos))
+            }
+            actual_world = actual.island
+        }
+        i += 1
+    }
+}
+
+fn hir_modal_verify_expr(a: HirModalAnalysis, scope: i64, id: HirExprId) {
+    let expr = a.hir.exprs.index_get(id.slot)
+    let value = hir_modal_value(a, scope, id)
+    if value.ref_kind != HIR_REF_NONE && value.island.slot >= 0 &&
+        a.hir.islands.index_get(value.island.slot).mode == HIR_WORLD_SLOT_POOL {
+        hir_diagnose(a.diagnostics, "E0908", expr.span_pos, "raw reference into a reusable slot pool", "use Handle[Tag] for this pool")
+    }
+    if expr.kind == HIR_EXPR_MOVE || expr.intrinsic == HIR_INTRINSIC_COLLECT || expr.intrinsic == HIR_INTRINSIC_DESTROY {
+        hir_modal_pin(a, scope, expr.operand, expr.span_pos)
+    } else if expr.kind == HIR_EXPR_CAST {
+        hir_modal_coerce(a, hir_modal_value(a, scope, expr.operand), expr.type_id, expr.span_pos)
+    } else if expr.kind == HIR_EXPR_FREEZE || expr.kind == HIR_EXPR_ADOPT {
+        let moved = if expr.kind == HIR_EXPR_FREEZE { expr.operand } else { expr.right }
+        let operand = a.hir.exprs.index_get(moved.slot)
+        let island = hir_modal_value(a, scope, moved)
+        let ty = hir_get_type(a.hir.types, island.type_id)
+        if operand.kind != HIR_EXPR_MOVE || island.ref_kind != HIR_REF_NONE || ty.kind != HIR_TY_MUT_ISLAND {
+            hir_diagnose(a.diagnostics, "E0713", expr.span_pos, "operation requires move of a mutable island", "ownership transfer")
+        }
+        if expr.kind == HIR_EXPR_ADOPT {
+            let owner = hir_modal_value(a, scope, expr.operand)
+            let owner_type = hir_get_type(a.hir.types, owner.type_id)
+            if owner.ref_kind != HIR_REF_NONE || owner_type.kind != HIR_TY_MUT_ISLAND ||
+                (island.island.slot >= 0 && owner.island.slot == island.island.slot) {
+                hir_diagnose(a.diagnostics, "E0908", expr.span_pos, "adopt requires a distinct mutable destination island", "ownership transfer")
+            }
+        }
+    } else if expr.kind == HIR_EXPR_IMPORT_FROZEN {
+        let importer = hir_modal_value(a, scope, expr.operand)
+        let source = hir_modal_value(a, scope, expr.right)
+        let source_ty = hir_get_type(a.hir.types, source.type_id)
+        let importer_ty = hir_get_type(a.hir.types, importer.type_id)
+        if source_ty.kind != HIR_TY_FROZEN_ISLAND || importer_ty.kind != HIR_TY_MUT_ISLAND ||
+            source.ref_kind != HIR_REF_NONE || importer.ref_kind != HIR_REF_NONE ||
+            (source.island.slot >= 0 && source.island.slot == importer.island.slot) {
+            hir_diagnose(a.diagnostics, "E0908", expr.span_pos, "import requires a frozen island and a mutable destination", "only frozen islands can be retained")
+        }
+    } else if expr.kind == HIR_EXPR_EVACUATE {
+        let source = hir_modal_value(a, scope, expr.operand)
+        let operand = hir_modal_value(a, scope, expr.right)
+        let facts = hir_modal_type_facts(a.hir.types, operand.type_id, a.visiting)
+        if source.island.slot < 0 || !hir_modal_type_can_cross(facts) ||
+            !hir_modal_buffer_crosses(a, scope, expr.right, source.island) {
+            hir_diagnose(a.diagnostics, "E0905", expr.span_pos, "evacuate requires an evacuable value in the source island", "explicit evacuation at " ++ i64_text(expr.span_pos))
+        }
+    }
+    if expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL {
+        hir_modal_call(a, scope, expr)
+    }
+    if expr.kind == HIR_EXPR_NEW || expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM || expr.kind == HIR_EXPR_CLOSURE {
+        hir_modal_new(a, scope, expr)
+    }
+}
+
+fn hir_modal_verify_stmt(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
+    if stmt.kind == HIR_STMT_RETURN {
+        hir_modal_return(a, scope, stmt)
+    } else if hir_is_activation(stmt.kind) {
+        let facts = hir_modal_type_facts(a.hir.types, stmt.return_type, a.visiting)
+        if !hir_modal_type_can_cross(facts) {
+            hir_diagnose(a.diagnostics, "E0905", stmt.span_pos, "activation result type must satisfy ModeCrossing", "activation result signature")
+        }
+        if stmt.kind == HIR_STMT_WITH_MUT || stmt.kind == HIR_STMT_WITH_REF {
+            let owner = hir_modal_value(a, scope, stmt.value)
+            let ty = hir_get_type(a.hir.types, owner.type_id)
+            if (stmt.kind == HIR_STMT_WITH_MUT && ty.kind != HIR_TY_MUT_ISLAND) ||
+                (stmt.kind == HIR_STMT_WITH_REF && ty.kind != HIR_TY_MUT_ISLAND && ty.kind != HIR_TY_FROZEN_ISLAND) ||
+                (owner.island.slot >= 0 && owner.island.slot != stmt.island_id.slot) {
+                hir_diagnose(a.diagnostics, "E0908", stmt.span_pos, "activation handle does not match the declared island", "activation input")
+            }
+            if stmt.kind == HIR_STMT_WITH_MUT {
+                hir_modal_pin(a, scope, stmt.value, stmt.span_pos)
+            }
+            if stmt.binding.slot >= 0 {
+                let binder = a.func.bindings.index_get(stmt.binding.slot)
+                let binder_ty = hir_get_type(a.hir.types, binder.type_id)
+                let expected = if stmt.kind == HIR_STMT_WITH_MUT { HIR_REF_MUT } else { HIR_REF_ANY }
+                if binder_ty.ref_kind != expected || binder_ty.element.slot != ty.element.slot ||
+                    binder.island_id.slot != stmt.island_id.slot {
+                    hir_diagnose(a.diagnostics, "E0902", binder.span_pos, "invalid activation root capability or target", "activation at " ++ i64_text(stmt.span_pos))
+                }
+            }
+        }
+    }
+}
+
+fn hir_modal_decl(a: HirModalAnalysis, block: HirCfgBlock, op: HirCfgOp) {
+    if op.kind == HIR_CFG_INIT && op.stmt.slot >= 0 {
+        let stmt = a.hir.stmts.index_get(op.stmt.slot)
+        if stmt.kind != HIR_STMT_ASSIGN {
+            a.declarations.index_get(op.binding.slot).push(block.scope)
+        }
+    }
+}
+
+fn hir_verify_modal(hir: HirModule, func: HirFn, cfg: HirCfg, reachable: i64, out: Vec[HirDiagnostic]) {
+    let a = HirModalAnalysis {
+        hir: hir, func: func, cfg: cfg, diagnostics: out,
+        visiting: hir_cfg_vector(hir.types.rows.len(), 0), declarations: Vec[Vec[i64]].new(),
+    }
+    let mut i = 0
+    while i < func.bindings.len() {
+        a.declarations.push(Vec[i64].new())
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        let mut j = 0
+        while j < block.ops.len() {
+            hir_modal_decl(a, block, block.ops.index_get(j))
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        if ivec_get(reachable, i) != 0 {
+            let block = cfg.blocks.index_get(i)
+            let mut j = 0
+            while j < block.stmts.len() {
+                hir_modal_verify_stmt(a, block.scope, hir.stmts.index_get(block.stmts.index_get(j).slot))
+                j += 1
+            }
+            j = 0
+            while j < block.ops.len() {
+                let op = block.ops.index_get(j)
+                if op.kind == HIR_CFG_EVAL {
+                    hir_modal_verify_expr(a, block.scope, op.expr)
+                } else if op.kind == HIR_CFG_INIT && op.expr.slot >= 0 {
+                    let local = func.bindings.index_get(op.binding.slot)
+                    hir_modal_coerce(a, hir_modal_value(a, block.scope, op.expr), local.type_id, op.pos)
+                } else if op.kind == HIR_CFG_STATEMENT {
+                    let stmt = hir.stmts.index_get(op.stmt.slot)
+                    if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
+                        hir_modal_write(a, block.scope, stmt)
+                    }
+                }
+                j += 1
+            }
+            let term = block.terminator
+            if term.kind == HIR_TERM_SWITCH && !term.copy_to_stack {
+                let value = hir_modal_value(a, block.scope, term.value)
+                if hir_get_type(hir.types, value.target).kind == HIR_TY_ENUM {
+                    hir_diagnose(out, "E0911", hir.exprs.index_get(term.value.slot).span_pos,
+                        "enum match must copy the discriminant and payload to the stack", "switch would alias the enum payload")
+                }
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < a.declarations.len() {
+        a.declarations.index_get(i).destroy()
+        i += 1
+    }
+    a.declarations.destroy()
+}
