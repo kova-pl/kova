@@ -21,11 +21,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <random>
 #include <source_location>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -596,12 +598,35 @@ void test_loopback_preview_and_agent_stream() {
     check(second.through("\r\n\r\n").starts_with("HTTP/1.1 200 OK"));
     check(second.through("\n\n") == ": connected\n\n");
 
+    // A parse failure must leave the preview live and the watch loop retryable.
+    workspace.write(leaf_path, "{incomplete");
+    std::promise<void> failed_scan;
+    auto failure = failed_scan.get_future();
+    std::promise<DevRefreshResult> published;
+    auto publication = published.get_future();
+    DevWatchOptions watch_options;
+    bool reported_failure = false;
+    watch_options.on_error = [&](std::string_view error) {
+        check(error.find("card.view_hir.json") != error.npos, error);
+        if (!reported_failure) {
+            reported_failure = true;
+            failed_scan.set_value();
+        }
+    };
+    watch_options.on_refresh = [&](const DevRefreshResult& refreshed) { published.set_value(refreshed); };
+    std::jthread daemon([&](std::stop_token stop) { engine.watch(stop, watch_options); });
+    check(failure.wait_for(std::chrono::seconds(2)) == std::future_status::ready, "watch did not report malformed HIR");
+    check(engine.generation() == 7);
+
     auto edited = make_view(leaf_id, "card", 24, 0xccddeeff, "live <card>");
     workspace.write(leaf_path, serialize_view_hir_json(edited));
-    const auto refresh = engine.refresh();
-    check(refresh.path == DevRefreshPath::Path0 && refresh.patch->generation == 8);
     expect_event(first.through("\n\n"), 8, leaf_id);
     expect_event(second.through("\n\n"), 8, leaf_id);
+    check(publication.wait_for(std::chrono::seconds(2)) == std::future_status::ready, "watch did not publish Path 0");
+    const auto refresh = publication.get();
+    check(refresh.path == DevRefreshPath::Path0 && refresh.patch->generation == 8);
+    daemon.request_stop();
+    daemon.join();
 
     PreviewClient reconnect(port);
     reconnect.get("/events?generation=0", "Last-Event-ID: 7\r\n");
@@ -646,6 +671,31 @@ void test_loopback_preview_and_agent_stream() {
     reconnect.expect_eof();
 }
 
+void test_watch_stop_wakes_poll() {
+    TempWorkspace workspace;
+    const fs::path file = "entry.view_hir.json";
+    workspace.write(file, serialize_view_hir_json(make_view(1, "entry", 8, 0xaabbccff, "initial")));
+    DevPatchEngine engine(WorkspaceWatcher(workspace.root, {{".", {"entry", "main"}}}));
+    engine.initialize();
+    workspace.write(file, serialize_view_hir_json(make_view(1, "entry", 9, 0xaabbccff, "updated")));
+    std::promise<void> polled;
+    auto first_poll = polled.get_future();
+    DevWatchOptions options;
+    options.poll_interval = std::chrono::hours(1);
+    options.on_refresh = [&](const DevRefreshResult& result) {
+        check(result.path == DevRefreshPath::Path0);
+        polled.set_value();
+    };
+    std::jthread daemon([&](std::stop_token stop) { engine.watch(stop, options); });
+    check(first_poll.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const auto start = std::chrono::steady_clock::now();
+    daemon.request_stop();
+    daemon.join();
+    check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+          "stop did not interrupt the watch poll delay");
+}
+
 } // namespace
 
 int main() {
@@ -654,4 +704,5 @@ int main() {
     test_refresh_routing_and_retry();
     test_reactive_ssr_and_atomic_publication();
     test_loopback_preview_and_agent_stream();
+    test_watch_stop_wakes_poll();
 }

@@ -3,12 +3,14 @@
 #include "keel/dev/redbox_stream.hpp"
 #include "keel/view_backend/html_emitter.hpp"
 
+#include <chrono>
 #include <compare>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -118,6 +120,16 @@ struct DevPatchOptions {
     DevIsolationController* isolation = nullptr;
 };
 
+struct DevWatchOptions {
+    std::chrono::milliseconds poll_interval{5};
+    // Runs on the watch thread. A downstream compile can call
+    // complete_compiled_refresh() here when it has published the new host.
+    std::function<void(const DevRefreshResult&)> on_refresh;
+    // If supplied, a failed scan is reported and retried on the next poll.
+    // Otherwise the exception exits the watch loop.
+    std::function<void(std::string_view)> on_error;
+};
+
 class DevPatchEngine {
 public:
     explicit DevPatchEngine(WorkspaceWatcher watcher, DevPatchOptions options = {});
@@ -132,6 +144,10 @@ public:
     // Poll once. Path 0 publishes atomically. A failed refresh can be retried
     // with the same files. Paths A and B return the exact downstream targets.
     [[nodiscard]] DevRefreshResult refresh();
+
+    // Block the calling thread and poll until stopped. Use this as the sole
+    // writer while it runs. A stop wakes the polling wait immediately.
+    void watch(std::stop_token stop, const DevWatchOptions& options = {});
 
     // Call after a successful downstream compile/link (and migration for B).
     // Pass the complete running host's ViewHIR set. Accepts the scan that

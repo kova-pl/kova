@@ -728,6 +728,28 @@ DevRefreshResult DevPatchEngine::refresh() {
     return result;
 }
 
+void DevPatchEngine::watch(std::stop_token stop, const DevWatchOptions& options) {
+    if (!impl_->initialized) throw std::logic_error("dev patch engine needs an initial generation");
+    if (options.poll_interval.count() <= 0) throw std::invalid_argument("poll interval must be positive");
+
+    std::mutex wait_mutex;
+    std::condition_variable_any wait;
+    while (!stop.stop_requested()) {
+        const auto next = Clock::now() + options.poll_interval;
+        std::optional<DevRefreshResult> result;
+        try {
+            result = refresh();
+        } catch (const std::runtime_error& error) {
+            if (!options.on_error) throw;
+            options.on_error(error.what());
+        }
+        if (result && result->path && options.on_refresh) options.on_refresh(*result);
+
+        std::unique_lock lock(wait_mutex);
+        wait.wait_until(lock, stop, next, [] { return false; });
+    }
+}
+
 void DevPatchEngine::complete_compiled_refresh(std::span<const DevViewInput> host_views) {
     auto& state = *impl_;
     if (!state.compiled_path) throw std::logic_error("no pending compiled refresh");
