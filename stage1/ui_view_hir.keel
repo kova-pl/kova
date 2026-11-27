@@ -10,6 +10,7 @@ import annotations
 import kinds
 import bmeta
 import ui_view
+import ui_state_snap
 import snapshot_forms
 import scalar_literals
 import const_generics
@@ -262,26 +263,6 @@ fn ui_int(text: String) -> i64 {
     return const_decimal_bits(text)
 }
 
-fn ui_f32_bits(text: String) -> i64 {
-    let sign = if str_at(text, 0) == 45 { 2147483648 } else { 0 }
-    let value = unsafe { strtof(text, 0) }
-    let mut fraction = value as f64
-    if fraction < 0.0 { fraction = -fraction }
-    if fraction == 0.0 { return sign }
-    let mut exponent = 127
-    while fraction < 1.0 && exponent > 1 {
-        fraction *= 2.0
-        exponent -= 1
-    }
-    while fraction >= 2.0 && exponent < 255 {
-        fraction *= 0.5
-        exponent += 1
-    }
-    if exponent == 255 { return sign + 2139095040 }
-    if fraction < 1.0 { return sign + (fraction * 8388608.0) as i64 }
-    return sign + exponent * 8388608 + ((fraction - 1.0) * 8388608.0) as i64
-}
-
 fn ui_literal(codec: i64, bits: i64, quoted: String) -> String {
     return "{\"codec_id\":" ++ i64_text(codec) ++ ",\"bits\":" ++ i64_text(bits) ++ ",\"text\":" ++ quoted ++ "}"
 }
@@ -455,19 +436,6 @@ fn ui_platform(st: CompilerState, ctx: UiLowering, props: UiTerm, pos: i64) -> S
     return bmeta_join(bags, ",")
 }
 
-fn ui_hex_u64(hex: String) -> String {
-    let mut value: u64 = 0
-    let mut i = 0
-    while i < 16 && i < str_len(hex) {
-        let nibble = digit_value(str_at(hex, i))
-        if nibble < 0 || nibble > 15 { return "0" }
-        value = (value << 4) | (nibble as u64)
-        i += 1
-    }
-    if i != 16 { return "0" }
-    return unsigned_text(value)
-}
-
 fn ui_view_identity(st: CompilerState, id: i64) -> String {
     let pos = ivec_get(st.fn_positions, id)
     return qualified_name(package_name(st, pos), svec_get(st.fn_names, id))
@@ -593,26 +561,6 @@ fn ui_call_span(st: CompilerState, ctx: UiLowering, call: UiTerm) -> i64 {
 
 // This layout subset admits plain struct fields whose complete prefix has a
 // known native ABI layout. Unsupported layouts never guess an offset.
-fn ui_field_codec(st: CompilerState, ty: i64) -> i64 {
-    if ty == TY_BOOL { return 1 }
-    if ty == 8 { return 2 }
-    if ty == 0 { return 3 }
-    if ty == 11 { return 4 }
-    if ty == 12 { return 5 }
-    if ty == 15 { return 6 }
-    if ty == 4 { return 7 }
-    if ty == TY_STRING { return 8 }
-    if declaration_in_package(st, ty, "std.ui", "SignalHandle") { return 9 }
-    return 0
-}
-
-fn ui_codec_width(codec: i64) -> i64 {
-    if codec == 1 { return 1 }
-    if codec == 8 { return 24 }
-    if codec == 3 || codec == 5 || codec == 7 || codec == 9 { return 8 }
-    return 4
-}
-
 fn ui_field_import(st: CompilerState, ctx: UiLowering, term: UiTerm, codec: i64) -> i64 {
     if !str_eq(ui_head(term), "field") { return -1 }
     let base = ui_resolve(st, ctx, ui_operand(term, 0), 0)
@@ -888,9 +836,11 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: 
     return index
 }
 
-fn emit_ui_view_hir(st: CompilerState, kir: String, path: String) -> bool {
+fn emit_ui_view_hir(st: CompilerState, kir: String, path: String, catalog: UiStateCatalog) -> bool {
     let records = svec_new()
     let before = error_count(st)
+    let abi = 65536 + configured_pointer_width(st) / 8
+    let has_state = !str_eq(catalog.schemas, "")
     if read_state_cell(st.has_ui_views) != 0 {
         let programs = ui_programs(kir)
         let mut i = 0
@@ -909,20 +859,26 @@ fn emit_ui_view_hir(st: CompilerState, kir: String, path: String) -> bool {
                 }
                 let _template = ui_template(st, ctx, ui_return(ctx, name, ui_empty(), 0), 0)
                 let hash = ui_hex_u64(bmeta_fingerprint(ui_view_identity(st, id)))
-                let abi = 65536 + configured_pointer_width(st) / 8
                 let fields = bmeta_join(ctx.fields, ",")
-                let fingerprint = ui_hex_u64(bmeta_fingerprint(i64_text(abi) ++ ":" ++ fields))
+                let fingerprint = if has_state { catalog.fingerprint }
+                    else { ui_hex_u64(bmeta_fingerprint(i64_text(abi) ++ ":" ++ fields)) }
+                let schemas = if has_state { ",\"ui_state_schemas\":" ++ catalog.schemas } else { "" }
                 let _record = svec_push(records, "{\"schema\":\"keel.view_hir.v1\",\"view_id\":" ++ hash ++
                     ",\"module\":" ++ bmeta_quote(package_name(st, pos)) ++ ",\"fn_name\":" ++ bmeta_quote(token_text(st, pos)) ++
                     ",\"target_abi_id\":" ++ i64_text(abi) ++ ",\"state_layout_fingerprint\":" ++ fingerprint ++
                     ",\"field_imports\":[" ++ fields ++ "],\"callback_imports\":[" ++ bmeta_join(ctx.callbacks, ",") ++
                     "],\"child_imports\":[" ++ bmeta_join(ctx.imports, ",") ++
-                    "],\"style_constants\":[" ++ bmeta_join(ctx.styles, ",") ++ "],\"templates\":[" ++ bmeta_join(ctx.templates, ",") ++ "]}")
+                    "],\"style_constants\":[" ++ bmeta_join(ctx.styles, ",") ++ "],\"templates\":[" ++
+                    bmeta_join(ctx.templates, ",") ++ "]" ++ schemas ++ "}")
             }
             i += 1
         }
     }
     if error_count(st) != before { return false }
+    if svec_len(records) == 0 && has_state {
+        let _metadata = svec_push(records, "{\"schema\":\"keel.ui_state_schemas.v1\",\"target_abi_id\":" ++
+            i64_text(abi) ++ ui_state_metadata(catalog) ++ "}")
+    }
     let content = if svec_len(records) == 0 { "" } else { bmeta_join(records, "\n") ++ "\n" }
     if unsafe { keel_write_file(path, content) } != 0 {
         report_error(st, "E_UI_VIEW_HIR", path, 1, 1, "failed to write ViewHIR")

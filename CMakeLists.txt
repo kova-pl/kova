@@ -586,6 +586,14 @@ if(KEEL_ENABLE_VIEW_BACKEND)
                 "${_keel_public_exe}" "$<TARGET_FILE:keel_view_wire_tests>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
 
+    add_executable(keel_stage1_state_snap_migration tests/test_stage1_state_snap_migration.cpp
+        src/dev/fast_refresh.cpp src/dev/redbox_stream.cpp)
+    target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_view_backend keel_rt Threads::Threads ${CMAKE_DL_LIBS})
+    keel_enable_warnings(keel_stage1_state_snap_migration)
+    add_test(NAME keel_stage1_state_snap
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_state_snap.py"
+                "${_keel_public_exe}" "$<TARGET_FILE:keel_stage1_state_snap_migration>")
+
     add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
     target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
     target_compile_definitions(keel_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
