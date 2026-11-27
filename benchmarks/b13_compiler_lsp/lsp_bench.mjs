@@ -415,7 +415,7 @@ function collect(sessions, key) {
     return sessions.map((session) => session[key]);
 }
 
-function collectQuery(sessions, key, field) {
+function collectQuery(sessions, key) {
     return summarize(sessions.flatMap((session) => session[key].samples_ms));
 }
 
