@@ -142,6 +142,11 @@ NSView* make_view(PrimitiveKind kind) {
     }
     case PrimitiveKind::Input: {
         NSTextField* field = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        // Keel paints the field chrome. AppKit's bezel tracks clip visibility
+        // and can invalidate its internal layout during a scroll.
+        field.bordered = NO;
+        field.bezeled = NO;
+        field.drawsBackground = NO;
         field.editable = YES;
         field.selectable = YES;
         field.usesSingleLineMode = YES;
