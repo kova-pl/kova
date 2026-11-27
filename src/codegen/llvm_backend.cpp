@@ -8412,6 +8412,12 @@ extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_e
 
 extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                             const char* graph_format, const char* header_path, int64_t dump_ir) {
+    return keel_backend_inspect_kir_ex(kir_text, opt_level, emit_llvm, graph_format, header_path, dump_ir, nullptr);
+}
+
+extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                               const char* graph_format, const char* header_path, int64_t dump_ir,
+                                               const char* target_triple) {
     sema::TypePool types;
     std::optional<sema::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
@@ -8438,9 +8444,10 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
     }
     if (emit_llvm) {
         std::string llvm_ir;
-        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level),
-                                                                            .contracts = &source.contracts},
-                                        &source.locations)) {
+        const CodegenOptions options{.opt_level = static_cast<int>(opt_level),
+                                     .target_triple = target_triple ? target_triple : "",
+                                     .contracts = &source.contracts};
+        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, options, &source.locations)) {
             std::cerr << "error[E0300]: " << error << '\n';
             return 1;
         }

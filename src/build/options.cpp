@@ -17,12 +17,16 @@ bool TargetTriple::parse(const std::string& triple, TargetTriple& out) {
     if (p1 == std::string::npos) return false;
     size_t p2 = triple.find('-', p1 + 1);
     out.arch = triple.substr(0, p1);
-    if (p2 == std::string::npos) {
-        out.os = triple.substr(p1 + 1);
-        out.abi = "gnu";
-    } else {
-        out.os = triple.substr(p1 + 1, p2 - p1 - 1);
-        out.abi = triple.substr(p2 + 1);
+    out.os = triple.substr(p1 + 1, p2 == std::string::npos ? p2 : p2 - p1 - 1);
+    out.abi = "gnu";
+    if (p2 != std::string::npos) {
+        if (out.os == "unknown" || out.os == "pc" || out.os == "apple") {
+            const auto p3 = triple.find('-', p2 + 1);
+            out.os = triple.substr(p2 + 1, p3 == std::string::npos ? p3 : p3 - p2 - 1);
+            if (p3 != std::string::npos) out.abi = triple.substr(p3 + 1);
+        } else {
+            out.abi = triple.substr(p2 + 1);
+        }
     }
     return !out.arch.empty() && !out.os.empty();
 }

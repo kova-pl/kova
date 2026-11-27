@@ -90,6 +90,15 @@ async function wasip2Stdout(compiler, work) {
   const output = join(work, "stdout.wasm")
   await writeFile(source, 'fn main() -> i64 {\n    println("WASI stdout")\n    return 42\n}\n')
   build(compiler, source, output, work, ["--target=wasm32-wasip2"])
+  const cfgSource = join(work, "cfg.keel")
+  await writeFile(cfgSource, '@cfg(target_os: "wasip2")\nfn answer() -> i64 { return 42 }\nfn main() -> i64 { return answer() }\n')
+  for (const triple of ["wasm32-wasip2", "wasm32-unknown-wasip2"]) {
+    const checked = spawnSync(compiler, ["check", cfgSource, `--target=${triple}`, "--emit-llvm"],
+      {cwd: work, encoding: "utf8"})
+    assert.ifError(checked.error)
+    assert.equal(checked.status, 0, checked.stderr)
+    assert.match(checked.stdout, /^target triple = "wasm32-unknown-wasip2"$/m)
+  }
   const bytes = await readFile(output)
   assert.ok(WebAssembly.validate(bytes))
   const module = await WebAssembly.compile(bytes)

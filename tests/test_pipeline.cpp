@@ -330,6 +330,10 @@ void test_issue22_build_options_and_links_native() {
     check(keel::build::TargetTriple::parse("aarch64-linux-musl", tt) &&
               tt.arch == "aarch64" && tt.os == "linux" && tt.abi == "musl",
           "TargetTriple should parse aarch64-linux-musl");
+    check(keel::build::TargetTriple::parse("wasm32-unknown-wasip2", tt) &&
+          tt.arch == "wasm32" && tt.os == "wasip2",
+          "TargetTriple should parse wasm32-unknown-wasip2");
+
 
     // Verify links_native global uniqueness guard
     keel::build::Manifest m1; m1.name = "pkg_a"; m1.links_native = "z";
