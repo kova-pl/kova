@@ -350,6 +350,20 @@ void test_options() {
     check(!diag.has_errors(), "generated build_cfg parses as Keel");
 }
 
+void test_phase0_option_values() {
+    check(parse_cli_uint("0") == 0 &&
+          parse_cli_uint("18446744073709551615") == std::numeric_limits<uint64_t>::max(),
+          "bench and test accept the full unsigned input range");
+    for (const std::string_view invalid : {"", "-1", "+1", " 1", "1extra", "18446744073709551616"}) {
+        check(!parse_cli_uint(invalid), "bench and test reject malformed or overflowing counts");
+    }
+    check(parse_release_symbols("none") == ReleaseSymbols::None &&
+          parse_release_symbols("line-tables") == ReleaseSymbols::LineTables,
+          "release symbol modes parse explicitly");
+    check(!parse_release_symbols("") && !parse_release_symbols("full"),
+          "unknown release symbol modes are rejected");
+}
+
 void test_resolution() {
     std::string err;
     SemVer version;
@@ -2074,6 +2088,7 @@ int main() {
     try {
         test_manifests();
         test_options();
+        test_phase0_option_values();
         test_resolution();
         test_registry_and_lockfile();
         test_fetch_path_dependencies();

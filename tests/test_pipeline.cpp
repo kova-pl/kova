@@ -17,13 +17,22 @@
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
+#include "keel/sema/json.hpp"
 
+#include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
 
 namespace {
 
@@ -74,6 +83,198 @@ public:
 private:
     std::filesystem::path directory_;
 };
+
+struct CliResult {
+    int status = -1;
+    std::string output;
+};
+
+CliResult run_phase0_cli(const std::filesystem::path& compiler, const std::vector<std::string>& arguments) {
+    const auto quote = [](std::string_view argument) {
+#if defined(_WIN32)
+        return "\"" + std::string(argument) + "\"";
+#else
+        std::string result = "'";
+        for (const char ch : argument) {
+            if (ch == '\'') result += "'\\''";
+            else result += ch;
+        }
+        return result + "'";
+#endif
+    };
+    std::string command = quote(compiler.string());
+    for (const auto& argument : arguments) command += " " + quote(argument);
+#if defined(_WIN32)
+    command = '"' + command + '"';
+#endif
+    CliResult result;
+    result.output = run_and_capture(command, result.status);
+#if !defined(_WIN32)
+    if (result.status >= 0 && WIFEXITED(result.status)) result.status = WEXITSTATUS(result.status);
+#endif
+    return result;
+}
+
+void check_bench_envelope(const keel::sema::Json& report) {
+    const auto& data = report.at("data");
+    const auto& coverage = data.at("counter_coverage");
+    const auto& counters = data.at("logical_counters");
+    const auto& latency = data.at("latency_ns");
+    const auto& pmu = coverage.at("pmu");
+    check(report.at("schema_version").number<int>() == 1 && !report.at("build_id").text().empty() &&
+          (report.at("status").text() == "ok" || report.at("status").text() == "partial") &&
+          report.at("coverage").at("dropped").number<int>() == 0,
+          "bench emits the RFC-0006 envelope");
+    check(data.at("optimization").text() == "-O3" && data.at("warmup").number<int>() == 1 &&
+          coverage.at("string_cstr_ptr_boundary").text() == "untracked" &&
+          coverage.at("bytes_handle_boundary").text() == "untracked" &&
+          coverage.at("samples").number<int>() == 3 && coverage.at("varying_counters").items().empty(),
+          "bench declares default optimization, measured iterations and uncovered ABI boundaries");
+    check(counters.at("evacuate_calls").number<int>() == 0 &&
+          counters.at("chunk_acquires").number<int>() == 2 &&
+          counters.at("chunk_slow_path_oversized").number<int>() == 1 &&
+          counters.at("island_creates").number<int>() == 1 &&
+          counters.at("island_freezes").number<int>() == 1 &&
+          counters.at("cold_err_allocs_total").number<int>() == 1 &&
+          counters.at("cold_err_live_final").number<int>() == 0 &&
+          counters.at("heap_alloc_total").number<int>() == 2 &&
+          counters.at("heap_live_handles_final").number<int>() == 0,
+          "bench reports exact per-process counts and final live values");
+    const auto p50 = latency.at("p50_ns").number<uint64_t>();
+    const auto p99 = latency.at("p99_ns").number<uint64_t>();
+    const auto p999 = latency.at("p999_ns").number<uint64_t>();
+    check(latency.at("samples").number<int>() == 3 && p50 && p99 && p999 &&
+          *p50 > 0 && *p50 <= *p99 && *p99 <= *p999,
+          "bench reports ordered, positive process latency percentiles");
+    const auto pmu_status = pmu.at("status").text();
+    check(pmu_status == "unavailable"
+          ? !pmu.at("reason").text().empty() && pmu.at("instructions_retired").items().empty()
+          : (pmu_status == "ok" || pmu_status == "partial") &&
+            pmu.at("scope").text() == "main_thread_user_space" && !pmu.at("instructions_retired").items().empty(),
+          "requested PMU coverage contains real thread samples or an unavailable reason");
+}
+
+void test_phase0_cli() {
+    namespace fs = std::filesystem;
+    TestSources files("rfc6_p0_cli");
+    const auto bench = files.put("bench.keel", R"KEEL(extern "c" fn keel_island_create_root(budget: i64, size: i64, align: i64) -> *mut void
+extern "c" fn keel_island_freeze(island: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(island: *mut void)
+extern "c" fn keel_cold_err_from_report(code: String, message: String, detail: String) -> i64
+extern "c" fn keel_cold_err_free(error: i64)
+extern "c" fn keel_bytes_from_str_owned(text: String) -> i64
+extern "c" fn keel_bytes_destroy(handle: i64)
+
+fn main() -> i64 {
+    let island = unsafe { keel_island_create_root(262144, 70000, 8) }
+    let frozen = unsafe { keel_island_freeze(island) }
+    unsafe { keel_island_release_frozen(frozen) }
+    let error = unsafe { keel_cold_err_from_report("kind", "fixture", "") }
+    unsafe { keel_cold_err_free(error) }
+    let bytes = unsafe { keel_bytes_from_str_owned("fixture") }
+    unsafe { keel_bytes_destroy(bytes) }
+    println("benchmark fixture stdout must not pollute JSON")
+    return 0
+}
+)KEEL");
+    const auto test = files.put("case_test.keel", R"KEEL(extern "c" fn keel_env_get(name: String) -> String
+
+test "observability environment" {
+    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")
+    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")
+    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")
+    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")
+    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")
+    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")
+}
+)KEEL");
+    const auto packet = files.put("broken.kcp", "invalid crash packet");
+    const auto bad_baseline = files.put("regression.json", R"({"logical_counters":{"chunk_acquires":1}})");
+    const auto symbols_dir = fs::path(packet).parent_path().string();
+    const fs::path build_dir = keel::codegen::LlvmBackend::executable_directory();
+#if defined(_WIN32)
+    constexpr auto suffix = ".exe";
+#else
+    constexpr auto suffix = "";
+#endif
+    for (const std::string name : {"keelc-bootstrap", "keelc"}) {
+        const auto compiler = build_dir / (name + suffix);
+        check(fs::exists(compiler), ("available Phase-0 CLI " + name).c_str());
+        if (!fs::exists(compiler)) continue;
+        try {
+            const auto run = [&](const std::vector<std::string>& args) { return run_phase0_cli(compiler, args); };
+            const auto executable = fs::path(bench).parent_path() / (name + "-symbols" + suffix);
+            check(run({"build", bench, "-O3", "--release-symbols=line-tables", "-o", executable.string()}).status == 0 &&
+                  fs::is_regular_file(executable), "build accepts line-tables at release optimization");
+            check(run({"build", bench, "--release-symbols=full"}).status == 2, "build rejects unsupported symbol modes");
+            check(run({"test", test, "--seed=18446744073709551616"}).status == 2, "test rejects overflowing seeds");
+            check(run({"test", test, "--track-alloc="}).status == 2, "test rejects empty allocation categories");
+            check(run({"test", test, "--sanitize=quarantine"}).status == 2, "test rejects unknown sanitizer combinations");
+            const auto test_result = run({"test", test, "--sim", "--seed=18446744073709551615", "--shrink",
+                                          "--track-alloc=cold_err", "--sanitize=mem,quarantine", "--json"});
+            const auto test_report = keel::sema::JsonReader(test_result.output).read();
+            check(test_result.status == 0 && test_report.at("schema_version").number<int>() == 1 &&
+                  test_report.at("data").at("exit_code").number<int>() == 0 &&
+                  test_report.at("data").at("output").text().find("[PASS] observability environment") != std::string::npos,
+                  "test forwards all observability flags to the executable and returns JSON");
+            check(run({"debug", "decode", packet, "--json"}).status == 2, "debug decode requires a symbols directory");
+            const auto debug = run({"debug", "decode", packet, "--symbols", symbols_dir, "--json"});
+            const auto crash_report = keel::sema::JsonReader(debug.output).read();
+            check((debug.status == 0 || debug.status == 1) && crash_report.at("schema_version").number<int>() == 1 &&
+                  crash_report.at("status").text() != "ok", "debug decode accepts its inputs and reports a JSON failure");
+            check(run({"bench", bench, "--iterations=0", "--json"}).status == 2, "bench rejects zero measured iterations");
+            check(run({"bench", bench, "--warmup=-1", "--json"}).status == 2, "bench rejects negative warmup");
+
+            CliResult first, second;
+            {
+                std::atomic<uint64_t> load_cycles{0};
+                std::jthread load([&](std::stop_token stop) {
+                    while (!stop.stop_requested()) load_cycles.fetch_add(1, std::memory_order_relaxed);
+                });
+                std::barrier start(2);
+                const auto benchmark = [&] {
+                    start.arrive_and_wait();
+                    return run({"bench", bench, "--iterations=3", "--warmup=1", "--pmu", "--json"});
+                };
+                auto concurrent = std::async(std::launch::async, benchmark);
+                second = benchmark();
+                first = concurrent.get();
+                check(load_cycles.load(std::memory_order_relaxed) > 0, "bench runs under concurrent CPU load");
+            }
+            check(first.status == 0 && second.status == 0, "concurrent benchmark processes exit successfully");
+            const auto report = keel::sema::JsonReader(first.output).read();
+            const auto paired = keel::sema::JsonReader(second.output).read();
+            check_bench_envelope(report);
+            check_bench_envelope(paired);
+            check(report.at("data").at("logical_counters").source == paired.at("data").at("logical_counters").source,
+                  "all Tier-1 logical counters are byte-identical across concurrent benchmarks");
+
+            const auto baseline = files.put(name + "-baseline.json", first.output);
+            const auto saved = run({"bench", bench, "--iterations=1", "--warmup=0", "--baseline", baseline, "--json"});
+            check(saved.status == 0 &&
+                  keel::sema::JsonReader(saved.output).read().at("data").at("baseline_diff").at("status").text() == "passed",
+                  "bench accepts a saved result with matching Tier-1 metrics");
+            const auto regressed = run({"bench", bench, "-O0", "--iterations=1", "--warmup=0",
+                                         "--baseline=" + bad_baseline, "--json"});
+            const auto regression = keel::sema::JsonReader(regressed.output).read();
+            check(regressed.status == 1 && regression.at("data").at("optimization").text() == "-O0" &&
+                  regression.at("data").at("baseline_diff").at("status").text() == "regressed" &&
+                  regression.at("data").at("baseline_diff").at("differences").at("chunk_acquires").at("regression").flag(),
+                  "bench reports and fails a logical counter regression at the requested optimization");
+        } catch (const std::exception& error) {
+            check(false, (name + " Phase-0 CLI JSON: " + error.what()).c_str());
+        }
+    }
+
+    const auto archive_path = build_dir / "libkeel_rt_micro_wasm32_pic.a";
+    if (fs::exists(archive_path)) {
+        std::ifstream archive(archive_path, std::ios::binary);
+        const std::string bytes{std::istreambuf_iterator<char>(archive), {}};
+        check(bytes.starts_with("!<arch>\n") && bytes.find("keel_perf_") == std::string::npos &&
+              bytes.find("KEEL_BENCH_COUNTERS_OUT") == std::string::npos,
+              "minimal WASM micro archive excludes the benchmark counters and exit hook");
+    }
+}
 
 void test_formatter_cli_exit_codes() {
     TestSources files("fmt_cli");
@@ -4528,6 +4729,7 @@ int main() {
     test_ffi_extern_c_and_unsafe();
     test_virtual_thread_ffi();
     test_keelc_test_runner();
+    test_phase0_cli();
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
