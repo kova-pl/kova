@@ -1,13 +1,17 @@
 #pragma once
 
 #include "keel/build/global_cache.hpp"
+#include "keel/frontend/ast.hpp"
 #include "keel/sema/json.hpp"
+#include "keel/sema/query_engine.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <locale>
+#include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -367,5 +371,299 @@ struct KeelPerfLock {
         return results;
     }
 };
+
+struct GovAck {
+    std::string ack_id;
+    std::string author;
+    std::string reason;
+    // An exact baseline path or "<bmeta path>:<package>::<symbol>".
+    std::string scope;
+    std::int64_t expires_epoch = 0;
+    std::string diff_sha256;
+    bool ack_all = false;
+};
+
+struct GovArtifactChange {
+    std::string path;
+    std::optional<std::string_view> before;
+    std::optional<std::string_view> after;
+};
+
+struct TrapHandlerPath {
+    std::string_view symbol;
+    std::string_view decision;
+    // Produced from reachable HIR paths. An unknown lock state may be held.
+    std::optional<bool> holding_shared_lock;
+    // Diagnostic fields retained by the handler or forwarded to its sink.
+    std::vector<std::string> preserved_trap_fields;
+};
+
+struct GovFixtureEvidence {
+    std::string_view fixture;
+    std::string_view protected_manifest;
+    std::string_view observed_manifest;
+};
+
+struct GovCheckInput {
+    // CI provides the exact reviewed diff and its corresponding snapshots.
+    std::string_view diff;
+    std::int64_t now_epoch = 0;
+    std::span<const GovArtifactChange> artifacts;
+    std::span<const TrapHandlerPath> trap_paths;
+    std::span<const GovFixtureEvidence> fixtures;
+    // The CI review system authenticates these records and supplies them
+    // independently of the proposed change.
+    std::span<const GovAck> trusted_human_acks;
+    bool ack_all = false;
+};
+
+struct GovFinding {
+    std::string code;
+    std::string scope;
+    std::string message;
+};
+
+namespace obs_detail {
+
+inline bool sha256_hex(std::string_view value) {
+    return value.size() == 64 && std::ranges::all_of(value, [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+
+inline bool nonblank(std::string_view text) {
+    return text.find_first_not_of(" \r\n\t") != text.npos;
+}
+
+inline std::set<std::string> baseline_ids(const Json& root) {
+    if (number<unsigned>(root, "schema_version") != 1) invalid("baseline schema_version");
+    std::set<std::string> ids;
+    for (const auto& item : array(root, "entries"))
+        if (!ids.insert(string(item, "id")).second) invalid("duplicate baseline id");
+    return ids;
+}
+
+inline bool perf_lock_relaxed(const KeelPerfLock& before, const KeelPerfLock& after) {
+    std::set<std::pair<std::string, std::string>> prohibitions;
+    for (const auto& rule : after.forbid_effects)
+        for (const auto& effect : rule.forbid) prohibitions.emplace(rule.symbol, effect);
+    for (const auto& rule : before.forbid_effects)
+        for (const auto& effect : rule.forbid)
+            if (!prohibitions.contains({rule.symbol, effect})) return true;
+
+    for (const auto& old : before.frame_budgets) {
+        const auto current = std::ranges::find_if(after.frame_budgets, [&](const auto& rule) {
+            return old.key() == rule.key();
+        });
+        if (current == after.frame_budgets.end() ||
+            current->max_coro_frame_bytes > old.max_coro_frame_bytes ||
+            current->coro_frame_includes_header_align != old.coro_frame_includes_header_align ||
+            (old.require_zero_stackful_fallbacks && !current->require_zero_stackful_fallbacks)) return true;
+    }
+    return false;
+}
+
+inline bool json_equal(const Json& left, const Json& right) {
+    if (left.value.index() != right.value.index()) return false;
+    if (const auto* items = std::get_if<Json::Array>(&left.value))
+        return std::ranges::equal(*items, std::get<Json::Array>(right.value), json_equal);
+    if (const auto* items = std::get_if<Json::Object>(&left.value))
+        return std::ranges::equal(*items, std::get<Json::Object>(right.value),
+            [](const auto& a, const auto& b) { return a.first == b.first && json_equal(a.second, b.second); });
+    if (const auto* str = std::get_if<std::string>(&left.value))
+        return *str == std::get<std::string>(right.value);
+    if (const auto* flag = std::get_if<bool>(&left.value))
+        return *flag == std::get<bool>(right.value);
+    if (const auto* num = std::get_if<Json::Number>(&left.value))
+        return num->text == std::get<Json::Number>(right.value).text;
+    return true;
+}
+
+enum class Threshold { unspecified, maximum, minimum };
+
+inline Threshold threshold_kind(std::string_view key, bool inside_thresholds) {
+    if (key == "min" || key.starts_with("min_")) return Threshold::minimum;
+    if (inside_thresholds || key == "max" || key.starts_with("max_")) return Threshold::maximum;
+    return Threshold::unspecified;
+}
+
+inline bool threshold_tightened(const Json& before, const Json& after, Threshold bound) {
+    const auto tightened = [&](auto old_value, auto new_value) {
+        return bound == Threshold::maximum ? new_value < old_value : new_value > old_value;
+    };
+    const auto old_integer = before.number<std::uint64_t>();
+    const auto new_integer = after.number<std::uint64_t>();
+    if (old_integer && new_integer) return tightened(*old_integer, *new_integer);
+    const auto old_number = before.number<double>();
+    const auto new_number = after.number<double>();
+    // A strict comparison keeps rounding or an out-of-range number from
+    // silently accepting changes whose direction we cannot establish.
+    return old_number && new_number && tightened(*old_number, *new_number);
+}
+
+// Bench threshold maps use upper limits by default. Explicit min/max keys
+// work in nested records as well. Unclassified changes require review.
+inline bool bench_relaxed(const Json& before, const Json& after,
+                          Threshold bound = Threshold::unspecified, bool inside_thresholds = false) {
+    if (json_equal(before, after)) return false;
+    if (bound != Threshold::unspecified && std::holds_alternative<Json::Number>(before.value))
+        return !threshold_tightened(before, after, bound);
+    const auto* old_fields = std::get_if<Json::Object>(&before.value);
+    const auto* new_fields = std::get_if<Json::Object>(&after.value);
+    if (!old_fields || !new_fields) return true;
+    for (const auto& [key, old_value] : *old_fields) {
+        const auto current = new_fields->find(key);
+        if (current == new_fields->end() ||
+            bench_relaxed(old_value, current->second, threshold_kind(key, inside_thresholds),
+                          inside_thresholds || key == "thresholds")) return true;
+    }
+    for (const auto& [key, value] : *new_fields) {
+        if (!old_fields->contains(key) &&
+            (threshold_kind(key, inside_thresholds) == Threshold::unspecified ||
+             !std::holds_alternative<Json::Number>(value.value))) return true;
+    }
+    return false;
+}
+
+inline bool baseline_relaxed(const GovArtifactChange& change, std::string_view name) {
+    if (name == "keel.perf-lock.json") {
+        const auto old_lock = change.before ? KeelPerfLock::from_json(*change.before) : KeelPerfLock{};
+        const auto new_lock = change.after ? KeelPerfLock::from_json(*change.after) : KeelPerfLock{};
+        return perf_lock_relaxed(old_lock, new_lock);
+    }
+    const auto old_json = change.before ? JsonReader(*change.before).read() : Json{};
+    const auto new_json = change.after ? JsonReader(*change.after).read() : Json{};
+    if (name == "keel.baseline.json") {
+        const auto old_ids = change.before ? baseline_ids(old_json) : std::set<std::string>{};
+        const auto new_ids = change.after ? baseline_ids(new_json) : std::set<std::string>{};
+        if (!std::ranges::includes(old_ids, new_ids)) return true;
+        const auto configuration = [](Json root) {
+            if (auto* fields = std::get_if<Json::Object>(&root.value)) {
+                fields->erase("entries");
+                fields->erase("schema_version");
+            } else {
+                root.value = Json::Object{};
+            }
+            return root;
+        };
+        return bench_relaxed(configuration(old_json), configuration(new_json));
+    }
+    if ((change.before && !std::holds_alternative<Json::Object>(old_json.value)) ||
+        (change.after && !std::holds_alternative<Json::Object>(new_json.value))) invalid("bench baseline");
+    return change.before && (!change.after || bench_relaxed(old_json, new_json));
+}
+
+inline std::map<std::string, unsigned> public_effect_masks(std::optional<std::string_view> bmeta) {
+    std::map<std::string, unsigned> result;
+    if (!bmeta) return result;
+    const auto root = JsonReader(*bmeta).read();
+    if (number<unsigned>(root, "version") != 1) invalid("bmeta version");
+    const auto& summary = root.at("summary");
+    const auto prefix = string(summary, "package", true) + "::";
+    const auto add = [&](const Json::Array& functions, const std::string& owner) {
+        for (const auto& fn : functions) {
+            const auto mask = number<unsigned>(fn, "effect_mask");
+            if (!result.emplace(owner + string(fn, "name"), mask).second)
+                invalid("duplicate public symbol");
+        }
+    };
+    add(array(summary, "fns"), prefix);
+    if (!summary.at("methods").source.empty()) add(array(summary, "methods"), prefix);
+    if (!summary.at("traits").source.empty()) for (const auto& trait : array(summary, "traits"))
+        add(array(trait, "methods"), prefix + string(trait, "name") + ".");
+    return result;
+}
+
+struct FixtureManifest {
+    std::string semantic_output_sha256;
+    std::map<std::string, std::uint64_t> expected_error_buckets;
+    bool cancel_delivery_verified;
+    bool test_domain_audit_clean;
+
+    bool operator==(const FixtureManifest&) const = default;
+
+    static FixtureManifest from_json(std::string_view text) {
+        const auto root = JsonReader(text).read();
+        FixtureManifest manifest{string(root, "semantic_output_sha256"), {},
+            boolean(root, "cancel_delivery_verified"), boolean(root, "test_domain_audit_clean")};
+        if (!sha256_hex(manifest.semantic_output_sha256)) invalid("semantic_output_sha256");
+        const auto* buckets = std::get_if<Json::Object>(&root.at("expected_error_buckets").value);
+        if (!buckets) invalid("expected_error_buckets");
+        for (const auto& [name, item] : *buckets) {
+            const auto count = item.number<std::uint64_t>();
+            if (name.empty() || !count) invalid("expected_error_buckets");
+            manifest.expected_error_buckets.emplace(name, *count);
+        }
+        return manifest;
+    }
+};
+
+}  // namespace obs_detail
+
+[[nodiscard]] inline std::vector<GovFinding> check_ci_governance(const GovCheckInput& input) {
+    using namespace obs_detail;
+    std::vector<GovFinding> findings;
+    const bool ack_all = input.ack_all || std::ranges::any_of(input.trusted_human_acks, &GovAck::ack_all);
+    if (ack_all) findings.push_back({"E1901", "--ack-all", "blanket acknowledgement is prohibited in CI"});
+    const auto diff_hash = !ack_all && !input.diff.empty() && !input.trusted_human_acks.empty()
+        ? sema::content_hash(input.diff) : std::string{};
+    const auto acknowledged = [&](std::string_view scope) {
+        return !diff_hash.empty() && std::ranges::any_of(input.trusted_human_acks, [&](const GovAck& ack) {
+            return nonblank(ack.ack_id) && nonblank(ack.author) && nonblank(ack.reason) &&
+                ack.scope == scope && ack.expires_epoch > input.now_epoch && ack.diff_sha256 == diff_hash;
+        });
+    };
+    for (const auto& change : input.artifacts) {
+        const auto name = std::string_view(change.path).substr(change.path.find_last_of("/\\") + 1);
+        if (name == "keel.baseline.json" || name == "keel.bench.baseline.json" ||
+            name == "keel.perf-lock.json") {
+            try {
+                if (baseline_relaxed(change, name) && !acknowledged(change.path))
+                    findings.push_back({"E1901", change.path, "baseline relaxation requires a bound human acknowledgement"});
+            } catch (const std::runtime_error& error) {
+                findings.push_back({"E1901", change.path, error.what()});
+            }
+        } else if (name.ends_with(".bmeta") || name.ends_with(".bmeta.json")) {
+            try {
+                const auto old_masks = public_effect_masks(change.before);
+                const auto new_masks = public_effect_masks(change.after);
+                for (const auto& [symbol, old] : old_masks) {
+                    const auto current = new_masks.find(symbol);
+                    const auto mask = current == new_masks.end() ? 0u : current->second;
+                    constexpr auto guarantees = keel::NoAlloc | keel::NoSuspend | keel::Pure;
+                    const auto removed = old & ~mask & guarantees;
+                    const auto scope = change.path + ":" + symbol;
+                    if (removed == 0 || acknowledged(scope)) continue;
+                    std::string message = "public contract lost";
+                    if (removed & keel::NoAlloc) message += " @no_alloc";
+                    if (removed & keel::NoSuspend) message += " @no_suspend";
+                    if (removed & keel::Pure) message += " @pure";
+                    findings.push_back({"E1904", scope, std::move(message)});
+                }
+            } catch (const std::runtime_error& error) {
+                findings.push_back({"E1904", change.path, error.what()});
+            }
+        }
+    }
+    for (const auto& path : input.trap_paths) {
+        if ((path.decision == "Continue" || path.decision == "Recover") &&
+            path.holding_shared_lock != false)
+            findings.push_back({"E1902", std::string(path.symbol), "recovery can run while holding a shared lock"});
+        for (const auto field : {"kind", "message", "pcs", "pc_count", "holding_shared_lock"})
+            if (std::ranges::find(path.preserved_trap_fields, field) == path.preserved_trap_fields.end())
+                findings.push_back({"E1902", std::string(path.symbol), std::string("TrapInfo drops ") + field});
+    }
+    for (const auto& evidence : input.fixtures) {
+        try {
+            const auto expected = FixtureManifest::from_json(evidence.protected_manifest);
+            const auto actual = FixtureManifest::from_json(evidence.observed_manifest);
+            if (expected != actual || !actual.cancel_delivery_verified || !actual.test_domain_audit_clean)
+                findings.push_back({"E1903", std::string(evidence.fixture), "fixture output, error buckets, cancellation, or domain audit changed"});
+        } catch (const std::runtime_error& error) {
+            findings.push_back({"E1903", std::string(evidence.fixture), error.what()});
+        }
+    }
+    return findings;
+}
 
 }  // namespace keel::build

@@ -1,5 +1,6 @@
 #include "keel/build/obs_manifest.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <source_location>
@@ -139,9 +140,108 @@ void test_perf_lock() {
     check(lock.check_frames(manifest, manifest.target, "-O0").empty());
 }
 
+void test_governance() {
+    constexpr std::string_view baseline = R"({"schema_version":1,"entries":[]})";
+    constexpr std::string_view waived = R"({"schema_version":1,"entries":[{"id":"w1"}]})";
+    constexpr std::string_view bench = R"({"thresholds":{"p999_ns":15.5,"min_samples":50}})";
+    constexpr std::string_view relaxed_bench = R"({"thresholds":{"p999_ns":16,"min_samples":50}})";
+    constexpr std::string_view tightened_bench = R"({"thresholds":{"min_samples":60,"p999_ns":15}})";
+    constexpr std::string_view perf = R"({"schema":"keel.perf-lock.v1","forbid_effects":[
+        {"symbol":"app::hot","forbid":["evacuate","cold_err"]}],"frame_budgets":[
+        {"symbol":"app::hot","target":"t","opt_mode":"-O2","max_coro_frame_bytes":64,
+         "require_zero_stackful_fallbacks":true}]})";
+    constexpr std::string_view relaxed_perf = R"({"schema":"keel.perf-lock.v1","forbid_effects":[
+        {"symbol":"app::hot","forbid":["evacuate","cold_err"]}],"frame_budgets":[
+        {"symbol":"app::hot","target":"t","opt_mode":"-O2","max_coro_frame_bytes":96,
+         "require_zero_stackful_fallbacks":true}]})";
+    constexpr std::string_view bmeta = R"({"version":1,"summary":{"package":"app","fns":[
+        {"name":"hot","effect_mask":7},{"name":"unchanged","effect_mask":3}]}})";
+    constexpr std::string_view relaxed_bmeta = R"({"version":1,"summary":{"package":"app","fns":[
+        {"name":"hot","effect_mask":0},{"name":"unchanged","effect_mask":3}]}})";
+
+    std::array artifacts{
+        GovArtifactChange{"pkg/keel.baseline.json", baseline, waived},
+        GovArtifactChange{"keel.bench.baseline.json", bench, relaxed_bench},
+        GovArtifactChange{"keel.perf-lock.json", perf, relaxed_perf},
+        GovArtifactChange{"app.bmeta", bmeta, relaxed_bmeta},
+    };
+    std::array trap_paths{TrapHandlerPath{"decide", "Continue", true, {"kind", "message", "pcs"}}};
+    const auto fixture = [](std::string_view output, int timeouts, bool cancelled, bool clean) {
+        return "{\"semantic_output_sha256\":\"" + keel::sema::content_hash(output) +
+            "\",\"expected_error_buckets\":{\"timeout\":" + std::to_string(timeouts) +
+            "},\"cancel_delivery_verified\":" + (cancelled ? "true" : "false") +
+            ",\"test_domain_audit_clean\":" + (clean ? "true" : "false") + "}";
+    };
+    const auto expected = fixture("complete", 3, true, true);
+    const auto hollow = fixture("skipped", 0, false, false);
+    std::array fixtures{GovFixtureEvidence{"cancel-under-load", expected, hollow}};
+    GovCheckInput input{"diff for all four artifacts", 1700000000, artifacts, trap_paths, fixtures, {}, false};
+    const auto count = [&](std::string_view code) {
+        return std::ranges::count_if(check_ci_governance(input), [&](const GovFinding& item) {
+            return item.code == code;
+        });
+    };
+    check(count("E1901") == 3);
+    check(count("E1902") == 3);
+    check(count("E1903") == 1);
+    check(count("E1904") == 1);
+    const auto mask_failure = check_ci_governance(input)[3].message;
+    for (const auto annotation : {"@no_alloc", "@no_suspend", "@pure"})
+        check(mask_failure.find(annotation) != mask_failure.npos);
+
+    std::vector<GovAck> acks;
+    for (const auto& change : artifacts) {
+        const auto scope = change.path.ends_with(".bmeta") ? change.path + ":app::hot" : change.path;
+        acks.push_back({"review-" + std::to_string(acks.size()), "Human reviewer", "Reviewed regression",
+                        scope, input.now_epoch + 10, keel::sema::content_hash(input.diff), false});
+    }
+    input.trusted_human_acks = acks;
+    input.ack_all = true;
+    check(count("E1901") == 4 && count("E1904") == 1);
+    input.ack_all = false;
+    acks[0].ack_all = true;
+    check(count("E1901") == 4 && count("E1904") == 1);
+    acks[0].ack_all = false;
+    acks[0].expires_epoch = input.now_epoch;
+    acks[1].diff_sha256 = keel::sema::content_hash("another diff");
+    acks[2].reason = " \t\n";
+    acks[3].scope = "app.bmeta:app::*";
+    check(count("E1901") == 3 && count("E1904") == 1);
+    acks[0].expires_epoch++;
+    acks[1].diff_sha256 = keel::sema::content_hash(input.diff);
+    acks[2].reason = "Reviewed regression";
+    acks[3].scope = "app.bmeta:app::hot";
+    check(count("E1901") == 0 && count("E1904") == 0);
+    check(count("E1902") == 3 && count("E1903") == 1);
+    trap_paths[0] = {"decide", "Recover", std::nullopt,
+                     {"kind", "message", "pcs", "pc_count", "holding_shared_lock"}};
+    check(count("E1902") == 1);
+    trap_paths[0].holding_shared_lock = false;
+    for (const auto& changed : {fixture("other", 3, true, true), fixture("complete", 0, true, true),
+                                fixture("complete", 3, false, true), fixture("complete", 3, true, false)}) {
+        fixtures[0].observed_manifest = changed;
+        check(count("E1903") == 1);
+    }
+    fixtures[0].observed_manifest = expected;
+    check(check_ci_governance(input).empty());
+
+    input.trusted_human_acks = {};
+    artifacts[0] = {"pkg/keel.baseline.json", waived, baseline};
+    artifacts[1].after = tightened_bench;
+    artifacts[2] = {"keel.perf-lock.json", relaxed_perf, perf};
+    artifacts[3] = {"app.bmeta", relaxed_bmeta, bmeta};
+    check(check_ci_governance(input).empty());
+    artifacts[1].after.reset();
+    artifacts[2].after.reset();
+    artifacts[3].after.reset();
+    artifacts[3].before = bmeta;
+    check(count("E1901") == 2 && count("E1904") == 2);
+}
+
 }  // namespace
 
 int main() {
     test_manifest();
     test_perf_lock();
+    test_governance();
 }
