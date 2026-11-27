@@ -20,7 +20,8 @@ typedef struct {
 keel_io_err_t keel_path_validate(keel_path_view_t pv);
 bool keel_path_has_traversal(keel_path_view_t pv);
 
-// Object-safe Fs capability vtable (implemented by OsFs, MemFs, EmbedFs, SimFs, MountFs)
+/* Built-in Fs backends honor the execution's FS_READ and FS_WRITE capability.
+ * Operations report KEEL_IO_PERMISSION_DENIED when that capability is absent. */
 typedef struct keel_fs {
     void* ctx;
     bool read_only;

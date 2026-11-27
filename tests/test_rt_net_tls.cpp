@@ -64,6 +64,81 @@ struct TlsConnection {
 
 uint64_t deadline() { return keel_monotonic_now_ns() + 8000000000ULL; }
 
+void test_egress_allowlist() {
+    Socket listener(keel_tcp_listen_loopback(0));
+    const auto port = keel_tcp_local_port(listener.fd);
+    keel_net_egress_policy_t outer, inner;
+    const char* bad[]{"[2001:db8::/129]:443"};
+    require(!keel_net_egress_push_allowlist(&outer, bad, 1), "reject invalid CIDR prefix");
+    require(keel_net_egress_check("evil.com", 443), "default egress is open");
+
+    char wildcard[] = "*.api.local:443";
+    const char* outer_entries[]{wildcard};
+    require(keel_net_egress_push_allowlist(&outer, outer_entries, 1), "push wildcard allowlist");
+    wildcard[0] = '!';
+    require(keel_net_egress_check("AUTH.API.LOCAL.", 443) &&
+            keel_net_egress_check("store.api.local", 443) &&
+            !keel_net_egress_check("api.local", 443) && !keel_net_egress_check("badapi.local", 443) &&
+            !keel_net_egress_check("auth.api.local", 80), "wildcard checks label boundaries, port and copied rules");
+    const char* inner_entries[]{"auth.api.local:443", "evil.com"};
+    require(keel_net_egress_push_allowlist(&inner, inner_entries, 2), "push narrower allowlist");
+    require(keel_net_egress_check("auth.api.local", 443) && !keel_net_egress_check("store.api.local", 443) &&
+            !keel_net_egress_check("evil.com", 443), "each active allowlist must admit the target");
+    require(keel_tcp_connect_addr("127.0.0.1", port) < 0 && keel_tcp_connect_loopback(port) < 0,
+            "both TCP entry points enforce the scoped policy");
+    auto captured = keel_cap_snapshot();
+    keel_net_egress_pop(&inner);
+    require(keel_net_egress_check("store.api.local", 443), "pop restores outer rule set");
+    keel_net_egress_pop(&outer);
+
+    const char* elsewhere[]{"evil.com:443"};
+    require(keel_net_egress_push_allowlist(&outer, elsewhere, 1), "push invocation allowlist");
+    require(keel_net_egress_check("evil.com", 443), "invocation policy allows its own host");
+    keel_cap_scope_t closure;
+    keel_cap_scope_push(&closure, captured);
+    require(!keel_net_egress_check("evil.com", 443), "closure cannot regain egress from unrelated caller policy");
+    keel_cap_scope_pop(&closure);
+    keel_net_egress_pop(&outer);
+
+    auto* scheduler = keel_ws_sched_create(1, 4);
+    require(scheduler && keel_ws_sched_spawn(scheduler, +[](void* arg) {
+        const char* entries[]{"evil.com:443"};
+        keel_net_egress_policy_t policy;
+        keel_cap_scope_t scope;
+        if (!keel_net_egress_push_allowlist(&policy, entries, 1)) std::abort();
+        keel_cap_scope_push(&scope, *static_cast<keel_attenuation_cap_t*>(arg));
+        if (keel_net_egress_check("evil.com", 443)) std::abort();
+        keel_cap_scope_pop(&scope);
+        keel_net_egress_pop(&policy);
+    }, &captured) == KEEL_SPAWN_OK, "spawn closure with captured cap");
+    require(keel_ws_sched_wait_idle(scheduler, deadline()), "captured task completes");
+    keel_ws_sched_destroy(scheduler);
+
+    const char* networks[]{"127.0.0.0/8", "[2001:db8::/33]:443"};
+    require(keel_net_egress_push_allowlist(&outer, networks, 2), "push CIDR allowlist");
+    require(keel_net_egress_check("2001:db8:7fff::1", 443) &&
+            !keel_net_egress_check("2001:db8:8000::1", 443) &&
+            !keel_net_egress_check("2001:db8::1", 80) &&
+            keel_net_egress_check("::ffff:127.0.0.1", 443), "CIDR handles partial bytes and IPv4-mapped addresses");
+    auto local_rule = "localhost:" + std::to_string(port);
+    const char* local[]{local_rule.c_str()};
+    require(keel_net_egress_push_allowlist(&inner, local, 1), "intersect loopback rule with CIDR");
+    require(keel_net_egress_check("127.0.0.1", port) && !keel_net_egress_check("::1", port),
+            "loopback alias obeys the outer address family constraint");
+    Socket client(keel_tcp_connect_addr("localhost", port));
+    Socket server(keel_tcp_accept(listener.fd));
+    keel_net_egress_pop(&inner);
+    keel_net_egress_pop(&outer);
+
+    require(!keel_rt_isolate_call(+[](void*) -> int64_t {
+        keel_net_egress_policy_t deny;
+        if (!keel_net_egress_push_allowlist(&deny, nullptr, 0) || keel_net_egress_check("localhost", 443)) std::abort();
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "unwind egress scope");
+        return 0;
+    }, nullptr, nullptr, nullptr, nullptr, nullptr), "trap unwinds policy scope");
+    require(keel_net_egress_check("localhost", 443), "egress restored on unwind");
+}
+
 void append(Buffer& buffer, std::string_view value) {
     for (unsigned char byte : value) {
         require(keel_bytes_push(buffer.handle, byte) == 1, "append byte");
@@ -378,6 +453,7 @@ void test_tls() {
 int main() {
     try {
         test_bytes();
+        test_egress_allowlist();
         test_dns();
         test_network("0.0.0.0", "127.0.0.1", "localhost");
         test_network("::", "::1", "::1");

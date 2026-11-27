@@ -66,11 +66,19 @@ keel_attenuation_cap_t keel_cap_current(void) {
     keel_attenuation_cap_t ceiling = domain ? domain->capability_ceiling
                                            : (keel_attenuation_cap_t){UINT64_MAX};
     const keel_attenuation_cap_t* scoped = keel_scoped_slot_current(KEEL_SCOPED_SLOT_CAPABILITY);
-    return scoped ? keel_cap_intersect(*scoped, ceiling) : ceiling;
+    if (scoped) ceiling = keel_cap_intersect(*scoped, ceiling);
+    if (keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS)) {
+        ceiling.mask &= ~(uint64_t)KEEL_CAP_UNRESTRICTED_EGRESS;
+    }
+    return ceiling;
 }
 
 keel_attenuation_cap_t keel_cap_snapshot(void) {
-    return keel_cap_current();
+    keel_attenuation_cap_t cap = keel_cap_current();
+    if (keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS)) {
+        cap.mask &= ~(uint64_t)KEEL_CAP_NET_EGRESS;
+    }
+    return cap;
 }
 
 static void cap_scope_push(keel_cap_scope_t* scope, keel_attenuation_cap_t cap,

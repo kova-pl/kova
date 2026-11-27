@@ -31,6 +31,7 @@ static bool net_nonblocking(net_socket_t fd) {
     return ioctlsocket(fd, FIONBIO, &enabled) == 0;
 }
 #else
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -56,6 +57,225 @@ static bool net_nonblocking(net_socket_t fd) {
 #else
 #define NET_SEND_FLAGS 0
 #endif
+
+enum { EGRESS_DNS_CAPACITY = 254 };
+
+typedef enum {
+    EGRESS_NAME,
+    EGRESS_SUFFIX,
+    EGRESS_IP,
+    EGRESS_LOCALHOST,
+} egress_rule_kind_t;
+
+typedef struct {
+    int family;
+    uint8_t bytes[16];
+} egress_address_t;
+
+typedef struct keel_net_egress_rule {
+    egress_rule_kind_t kind;
+    uint16_t port;
+    unsigned prefix;
+    egress_address_t address;
+    char name[EGRESS_DNS_CAPACITY];
+} egress_rule_t;
+
+static bool egress_parse_address(const char* text, egress_address_t* address) {
+#if defined(_WIN32)
+    if (InetPtonA(AF_INET, text, address->bytes) == 1) address->family = AF_INET;
+    else if (InetPtonA(AF_INET6, text, address->bytes) == 1) address->family = AF_INET6;
+#else
+    if (inet_pton(AF_INET, text, address->bytes) == 1) address->family = AF_INET;
+    else if (inet_pton(AF_INET6, text, address->bytes) == 1) address->family = AF_INET6;
+#endif
+    else return false;
+    return true;
+}
+
+static bool egress_normalize_name(const char* host, char name[EGRESS_DNS_CAPACITY]) {
+    size_t len = 0;
+    while (len <= EGRESS_DNS_CAPACITY && host[len]) ++len;
+    if (len > EGRESS_DNS_CAPACITY) return false;
+    if (len && host[len - 1] == '.') --len;
+    if (!len || len >= EGRESS_DNS_CAPACITY) return false;
+    size_t label = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = host[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c == '.') {
+            if (!label || name[i - 1] == '-') return false;
+            label = 0;
+        } else {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && label))) return false;
+            if (++label > 63) return false;
+        }
+        name[i] = c;
+    }
+    if (!label || name[len - 1] == '-') return false;
+    name[len] = '\0';
+    return true;
+}
+
+static bool egress_decimal(const char* text, unsigned max, unsigned* out) {
+    if (!*text) return false;
+    unsigned value = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return false;
+        value = value * 10 + (unsigned)(*text - '0');
+        if (value > max) return false;
+    }
+    *out = value;
+    return true;
+}
+
+static bool egress_parse_rule(const char* text, egress_rule_t* rule) {
+    if (!text || !*text) return false;
+    const char* end = text + strlen(text);
+    const char* port = NULL;
+    bool bracketed = *text == '[';
+    if (bracketed) {
+        end = strchr(++text, ']');
+        if (!end || (end[1] && end[1] != ':')) return false;
+        if (end[1] == ':') port = end + 2;
+    } else {
+        const char* colon = strchr(text, ':');
+        if (colon && !strchr(colon + 1, ':')) {
+            end = colon;
+            port = colon + 1;
+        }
+    }
+    if (port) {
+        unsigned value;
+        if (!egress_decimal(port, UINT16_MAX, &value) || !value) return false;
+        rule->port = (uint16_t)value;
+    }
+    char host[EGRESS_DNS_CAPACITY + 1];
+    size_t length = (size_t)(end - text);
+    if (!length || length >= sizeof(host)) return false;
+    memcpy(host, text, length);
+    host[length] = '\0';
+
+    char* cidr = strchr(host, '/');
+    if (cidr) *cidr++ = '\0';
+    if (egress_parse_address(host, &rule->address)) {
+        if (bracketed && rule->address.family != AF_INET6) return false;
+        rule->kind = EGRESS_IP;
+        rule->prefix = rule->address.family == AF_INET ? 32 : 128;
+        return !cidr || egress_decimal(cidr, rule->prefix, &rule->prefix);
+    }
+    if (cidr || bracketed) return false;
+    bool wildcard = host[0] == '*' && host[1] == '.';
+    if (!egress_normalize_name(host + (wildcard ? 2 : 0), rule->name)) return false;
+    if (wildcard) rule->kind = EGRESS_SUFFIX;
+    else rule->kind = strcmp(rule->name, "localhost") == 0 ? EGRESS_LOCALHOST : EGRESS_NAME;
+    return true;
+}
+
+static void egress_dispose(keel_scoped_slot_t* slot) {
+    keel_net_egress_policy_t* policy = (keel_net_egress_policy_t*)slot;
+    free(policy->rules);
+}
+
+bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
+                                   const char* const* entries, size_t count) {
+    if (!policy || (count && !entries) || count > SIZE_MAX / sizeof(egress_rule_t)) return false;
+    egress_rule_t* rules = count ? calloc(count, sizeof(*rules)) : NULL;
+    if (count && !rules) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!egress_parse_rule(entries[i], &rules[i])) {
+            free(rules);
+            return false;
+        }
+    }
+    policy->rules = rules;
+    policy->count = count;
+    policy->outer = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
+    keel_scoped_slot_push(&policy->slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, egress_dispose);
+    return true;
+}
+
+void keel_net_egress_pop(keel_net_egress_policy_t* policy) {
+    keel_scoped_slot_pop(&policy->slot);
+}
+
+static const uint8_t* egress_ipv4(const egress_address_t* address) {
+    static const uint8_t mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
+    if (address->family == AF_INET) return address->bytes;
+    return memcmp(address->bytes, mapped_prefix, sizeof(mapped_prefix)) == 0 ? address->bytes + 12 : NULL;
+}
+
+static bool egress_prefix_matches(const egress_rule_t* rule, const egress_address_t* address) {
+    const uint8_t* bytes = address->bytes;
+    if (rule->address.family == AF_INET) {
+        bytes = egress_ipv4(address);
+        if (!bytes) return false;
+    } else if (address->family != AF_INET6) return false;
+    unsigned whole = rule->prefix / 8;
+    unsigned bits = rule->prefix % 8;
+    return memcmp(rule->address.bytes, bytes, whole) == 0 &&
+        (!bits || ((rule->address.bytes[whole] ^ bytes[whole]) >> (8 - bits)) == 0);
+}
+
+static bool egress_is_loopback(const egress_address_t* address) {
+    static const uint8_t ipv6_loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t* v4 = egress_ipv4(address);
+    return v4 ? v4[0] == 127 : memcmp(address->bytes, ipv6_loopback, sizeof(ipv6_loopback)) == 0;
+}
+
+static bool egress_rule_matches(const egress_rule_t* rule, const char* name, int64_t port,
+                                const egress_address_t* address, bool unresolved) {
+    if (rule->port && rule->port != port) return false;
+    switch (rule->kind) {
+    case EGRESS_IP:
+        return address ? egress_prefix_matches(rule, address) : unresolved;
+    case EGRESS_LOCALHOST:
+        return address ? egress_is_loopback(address) : name && strcmp(name, "localhost") == 0;
+    case EGRESS_NAME:
+        return name && strcmp(name, rule->name) == 0;
+    case EGRESS_SUFFIX:
+        if (name) {
+            size_t length = strlen(name), suffix = strlen(rule->name);
+            return length > suffix + 1 && name[length - suffix - 1] == '.' &&
+                strcmp(name + length - suffix, rule->name) == 0;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool egress_check(const char* host, int64_t port, const struct addrinfo* resolved, bool resolving) {
+    if (!host || !*host || port < 0 || port > UINT16_MAX) return false;
+    keel_attenuation_cap_t cap = keel_cap_current();
+    if (!(cap.mask & KEEL_CAP_NET_EGRESS)) return false;
+    const keel_net_egress_policy_t* policy = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
+    if (!policy) return (cap.mask & KEEL_CAP_UNRESTRICTED_EGRESS) != 0;
+
+    egress_address_t literal = {0}, endpoint = {0};
+    bool numeric = egress_parse_address(host, &literal);
+    char normalized[EGRESS_DNS_CAPACITY];
+    const char* name = !numeric && egress_normalize_name(host, normalized) ? normalized : NULL;
+    const egress_address_t* address = numeric ? &literal : NULL;
+    if (resolved) {
+        endpoint.family = resolved->ai_family;
+        if (endpoint.family == AF_INET) {
+            memcpy(endpoint.bytes, &((const struct sockaddr_in*)resolved->ai_addr)->sin_addr, 4);
+        } else if (endpoint.family == AF_INET6) {
+            memcpy(endpoint.bytes, &((const struct sockaddr_in6*)resolved->ai_addr)->sin6_addr, 16);
+        } else return false;
+        address = &endpoint;
+    }
+    for (; policy; policy = policy->outer) {
+        size_t i = 0;
+        while (i < policy->count &&
+               !egress_rule_matches(&policy->rules[i], name, port, address, resolving && !address)) ++i;
+        if (i == policy->count) return false;
+    }
+    return true;
+}
+
+bool keel_net_egress_check(const char* host, int64_t port) {
+    return egress_check(host, port, NULL, false);
+}
 
 enum { DNS_WORKERS = 2, DNS_QUEUE_CAPACITY = 64, DNS_HOST_CAPACITY = 1025 };
 
@@ -219,12 +439,13 @@ static bool numeric_address(const struct addrinfo* address, char* text, net_sock
 }
 
 const char* keel_net_resolve_host(const char* host, int64_t port) {
+    if (!egress_check(host, port, NULL, true)) return "";
     struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, true);
     if (!addresses) return "";
     size_t capacity = 0;
     char text[DNS_HOST_CAPACITY];
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
-        if (numeric_address(addr, text, sizeof(text))) {
+        if (egress_check(host, port, addr, false) && numeric_address(addr, text, sizeof(text))) {
             size_t extra = strlen(text) + 1;
             if (extra > SIZE_MAX - capacity) {
                 freeaddrinfo(addresses);
@@ -237,7 +458,7 @@ const char* keel_net_resolve_host(const char* host, int64_t port) {
     if (result) {
         size_t used = 0;
         for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
-            if (!numeric_address(addr, text, sizeof(text))) continue;
+            if (!egress_check(host, port, addr, false) || !numeric_address(addr, text, sizeof(text))) continue;
             size_t length = strlen(text);
             if (length >= capacity - used) break;
             memcpy(result + used, text, length);
@@ -272,6 +493,7 @@ fail:
 }
 
 static int64_t bind_socket(const char* host, int64_t port, int type) {
+    if (!keel_cap_require(KEEL_CAP_NET_LISTEN)) return -1;
     struct addrinfo* addresses = resolve(host, port, type, false);
     if (!addresses) return -1;
     int64_t result = -1;
@@ -323,12 +545,13 @@ static bool connect_socket(net_socket_t fd, const struct addrinfo* addr) {
 }
 
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
-    if (port <= 0) return -1;
+    if (port <= 0 || !egress_check(host, port, NULL, true)) return -1;
     struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, false);
     if (!addresses) return -1;
     int64_t result = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
         if (keel_cancel_is_canceled(keel_cancel_current())) break;
+        if (!egress_check(host, port, addr, false)) continue;
         net_socket_t fd = open_socket(addr, SOCK_STREAM);
         if (fd == NET_INVALID_SOCKET) continue;
         if (connect_socket(fd, addr)) {
@@ -368,14 +591,15 @@ static int64_t send_datagram(net_socket_t fd, const struct addrinfo* address, co
 
 int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
                               const char* data, int64_t length) {
-    if (port <= 0 || !data || length < 0 || length > UINT16_MAX) return -1;
+    if (port <= 0 || !data || length < 0 || length > UINT16_MAX ||
+        !egress_check(host, port, NULL, true)) return -1;
     struct sockaddr_storage local;
     if (!local_address(fd, &local)) return -1;
     struct addrinfo* addresses = resolve(host, port, SOCK_DGRAM, false);
     if (!addresses) return -1;
     int64_t count = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
-        if (addr->ai_family != local.ss_family) continue;
+        if (addr->ai_family != local.ss_family || !egress_check(host, port, addr, false)) continue;
         count = send_datagram((net_socket_t)fd, addr, data, (int)length);
         if (count >= 0) break;
     }

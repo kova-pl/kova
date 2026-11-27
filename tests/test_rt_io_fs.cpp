@@ -1236,6 +1236,38 @@ std::string bounded_read(keel_fs_t fs, std::string_view path) {
     return {reinterpret_cast<const char*>(buffer.data()), n};
 }
 
+void test_fs_attenuation() {
+    FsFixture fixture;
+    const auto path = path_view("file");
+    const uint8_t value = 42;
+    uint8_t output = 0;
+    size_t count = 0;
+    auto disk = keel_osfs_as_fs(&fixture.os);
+    require(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_OK, "seed file");
+    auto read_only = keel_cap_push_attenuated({KEEL_CAP_FS_READ});
+    require(disk.read_bounded(disk.ctx, path, &output, 1, &count) == KEEL_IO_OK && output == value,
+            "read authority permits bounded reads");
+    require(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_PERMISSION_DENIED &&
+            keel_osfs_write_at(&fixture.os, path, 0, &value, 1, &count) == KEEL_IO_PERMISSION_DENIED &&
+            keel_osfs_remove(&fixture.os, path) == KEEL_IO_PERMISSION_DENIED &&
+            keel_osfs_mkdir_all(&fixture.os, path_view("dir")) == KEEL_IO_PERMISSION_DENIED,
+            "write authority is checked through all OsFs mutation paths");
+    auto denied = keel_cap_push_attenuated({KEEL_CAP_FS_WRITE});
+    require(keel_osfs_read_at(&fixture.os, path, 0, &output, 1, &count) == KEEL_IO_PERMISSION_DENIED,
+            "disjoint nested scope denies reads");
+    keel_cap_pop(denied);
+    keel_cap_pop(read_only);
+
+    keel_memfs_t mem{};
+    auto mem_view = keel_memfs_as_fs(&mem);
+    auto write_only = keel_cap_push_attenuated({KEEL_CAP_FS_WRITE});
+    require(mem_view.write_atomic(mem_view.ctx, false, path, &value, 1) == KEEL_IO_OK &&
+            mem_view.read_bounded(mem_view.ctx, path, &output, 1, &count) == KEEL_IO_PERMISSION_DENIED,
+            "MemFs enforces write-only scope");
+    keel_cap_pop(write_only);
+    keel_memfs_destroy(&mem);
+}
+
 void test_fs_os_scalars_and_scoped_strings() {
     FsFixture fixture;
     int64_t fs = keel_fs_os_open(path_utf8(fixture.root).c_str());
@@ -1626,6 +1658,7 @@ int main() {
     test_single_carrier_destroy();
     test_legacy_offload();
     test_fs_os_scalars_and_scoped_strings();
+    test_fs_attenuation();
     test_osfs_and_mounts();
     test_osfs_confinement();
 #if defined(__APPLE__) || defined(__linux__)

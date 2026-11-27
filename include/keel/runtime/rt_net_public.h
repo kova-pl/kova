@@ -1,10 +1,28 @@
 #pragma once
 
-#include <stdint.h>
+#include "keel/runtime/rt_core.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct keel_net_egress_policy {
+    keel_scoped_slot_t slot;
+    const struct keel_net_egress_policy* outer;
+    struct keel_net_egress_rule* rules;
+    size_t count;
+} keel_net_egress_policy_t;
+
+/* Copies the allowlist into an execution-local scope. Entries accept DNS names,
+ * *.suffix, IP literals, CIDRs, and localhost (loopback). Append :port to
+ * constrain the port, using brackets for IPv6, e.g. [::1]:443. An empty list
+ * denies all egress. Failure leaves the scope inactive. Pop in LIFO order. */
+bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
+                                   const char* const* entries, size_t count);
+void keel_net_egress_pop(keel_net_egress_policy_t* policy);
+/* Checks a name or literal without resolving it. Socket paths also enforce
+ * every scope against the actual destination selected by the resolver. */
+bool keel_net_egress_check(const char* host, int64_t port);
 
 /* Numeric IPv4/IPv6 addresses in resolver order, separated by newlines.
  * Returns a Keel-runtime string, or "" on failure or cancellation. */

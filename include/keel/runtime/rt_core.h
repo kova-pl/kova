@@ -106,7 +106,8 @@ typedef struct {
 
 keel_attenuation_cap_t keel_cap_current(void);
 keel_attenuation_cap_t keel_cap_intersect(keel_attenuation_cap_t captured, keel_attenuation_cap_t caller);
-/* Capture at closure/spawn creation. Push the captured cap at entry. */
+/* Capture at closure/spawn creation and push at entry. A dynamic egress
+ * allowlist cannot travel in the mask, so such a capture drops egress. */
 keel_attenuation_cap_t keel_cap_snapshot(void);
 /* Caller-owned storage allows stack binding with zero allocations. */
 void keel_cap_scope_push(keel_cap_scope_t* scope, keel_attenuation_cap_t captured);

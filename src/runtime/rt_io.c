@@ -14,6 +14,7 @@
 
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_net_public.h"
 #if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -363,6 +364,7 @@ static keel_socket_t open_loopback_socket(int type) {
 }
 
 int64_t keel_tcp_listen_loopback(int64_t port_hint) {
+    if (!keel_cap_require(KEEL_CAP_NET_LISTEN)) return -1;
     (void)port_hint;  // The legacy TCP listener always chooses an ephemeral port.
     keel_socket_t fd = open_loopback_socket(SOCK_STREAM);
     if (fd == KEEL_INVALID_SOCKET) return -1;
@@ -383,7 +385,7 @@ int64_t keel_tcp_local_port(int64_t fd) {
 }
 
 int64_t keel_tcp_connect_loopback(int64_t port) {
-    if (port <= 0 || port > UINT16_MAX) return -1;
+    if (port <= 0 || !keel_net_egress_check("127.0.0.1", port)) return -1;
     keel_socket_t fd = open_loopback_socket(SOCK_STREAM);
     if (fd == KEEL_INVALID_SOCKET) return -1;
     struct sockaddr_in addr = loopback_address(port);
@@ -933,7 +935,7 @@ void keel_tcp_close(int64_t fd) {
 }
 
 int64_t keel_udp_bind_loopback(int64_t port_hint) {
-    if (port_hint < 0 || port_hint > UINT16_MAX) return -1;
+    if (port_hint < 0 || port_hint > UINT16_MAX || !keel_cap_require(KEEL_CAP_NET_LISTEN)) return -1;
     keel_socket_t fd = open_loopback_socket(SOCK_DGRAM);
     if (fd == KEEL_INVALID_SOCKET) return -1;
     struct sockaddr_in addr = loopback_address(port_hint);
@@ -947,7 +949,8 @@ int64_t keel_udp_local_port(int64_t fd) {
 }
 
 int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, int64_t len) {
-    if (fd < 0 || port <= 0 || port > UINT16_MAX || !data || len < 0 || len > KEEL_UDP_PAYLOAD_LIMIT) {
+    if (fd < 0 || port <= 0 || !data || len < 0 || len > KEEL_UDP_PAYLOAD_LIMIT ||
+        !keel_net_egress_check("127.0.0.1", port)) {
         return -1;
     }
     struct sockaddr_in addr = loopback_address(port);
