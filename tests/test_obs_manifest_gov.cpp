@@ -245,6 +245,29 @@ void test_governance() {
     check(count("E1901") == 2 && count("E1904") == 2);
 }
 
+void test_invalid_stage1_body_facts() {
+    const auto rejected = [](std::string_view snapshot, std::string_view field) {
+        try {
+            (void)keel::driver::parse_stage1_snapshot(snapshot);
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()).find("Stage-1 body facts") != std::string_view::npos);
+            check(std::string_view(error.what()).find(field) != std::string_view::npos);
+            return;
+        }
+        check(false);
+    };
+    rejected(R"({"schema_version":1})", "body_facts_available");
+    rejected(R"({"schema_version":1,"body_facts_available":true})", "call_graph");
+    rejected(R"({"schema_version":1,"body_facts_available":true,"call_graph":{}})", "call_graph");
+    const std::string fields = R"("call_graph":[],"context_uses":[],"mgr_graph":{"nodes":[],"edges":[]},)";
+    rejected("{\"schema_version\":1,\"body_facts_available\":false," + fields + R"("inferred_effects":[]})",
+        "unavailable without a diagnostic");
+    rejected("{\"schema_version\":1,\"body_facts_available\":true," + fields +
+        R"("inferred_effects":[{"function":"demo.main","may_allocate":false,"may_suspend":false,)"
+        R"("has_side_effects":false,"may_evacuate":false,"may_cold_err":"false","allocations":[]}]})",
+        "may_cold_err");
+}
+
 void test_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
     namespace fs = std::filesystem;
     namespace driver = keel::driver::detail;
@@ -314,6 +337,7 @@ fn evacuate_value(arena: ArenaMgr) -> i64 {
 }
 fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
 fn construct() -> AnyError { return AnyError.msg("cold") }
+fn construct_caller() -> AnyError { return construct() }
 fn construct_from_report(report: ErrReport) -> AnyError { return AnyError.from_report(report) }
 fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
 fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
@@ -330,6 +354,16 @@ fn invoke_opaque() -> i64 { return unsafe { opaque() } }
     check(effects_json.status == 0);
     const auto effects_snapshot = keel::driver::parse_stage1_snapshot(effects_json.out);
     check(effects_snapshot && effects_snapshot->has_body_facts);
+    const auto has_call = [&](std::string_view caller, std::string_view callee, std::string_view kind) {
+        return std::ranges::any_of(effects_snapshot->call_graph, [&](const auto& edge) {
+            return edge.caller == caller && edge.callee == callee && edge.kind == kind && edge.line > 0;
+        });
+    };
+    check(has_call("effects.caller", "effects.evacuate_value", "direct"));
+    check(has_call("effects.construct_caller", "effects.construct", "direct"));
+    check(has_call("effects.invoke", "callback", "indirect"));
+    check(has_call("effects.invoke_dyn", "dyn Read#0", "dyn"));
+    check(has_call("effects.invoke_opaque", "effects.opaque", "direct"));
     KeelPerfLock effect_lock;
     std::vector<bool> expected_effects;
     const auto add_rule = [&](std::string_view name, bool evacuates, bool cold_err) {
@@ -347,7 +381,7 @@ fn invoke_opaque() -> i64 { return unsafe { opaque() } }
     add_rule("access", false, false);
     add_rule("evacuate_value", true, false);
     add_rule("caller", true, false);
-    for (const auto name : {"construct", "construct_from_report", "with_context", "with_field"})
+    for (const auto name : {"construct", "construct_caller", "construct_from_report", "with_context", "with_field"})
         add_rule(name, false, true);
     add_rule("invoke", true, true);
     add_rule("invoke_dyn", true, true);
@@ -357,6 +391,36 @@ fn invoke_opaque() -> i64 { return unsafe { opaque() } }
     for (size_t i = 0; i < effects.size(); ++i) {
         const bool expected = expected_effects[i];
         check(effects[i].observed == expected && effects[i].passed() == !expected);
+    }
+
+    write("retention.keel", R"(package retention
+import std.mem.{MutIsland}
+
+struct Node { value: i64 }
+struct Entry { child: Option[ref mut Node] }
+struct Wrapper { interior: Option[ref mut Node] }
+
+fn update(arena: MutIsland[i64], link: bool) -> i64 {
+    return arena.with_mut(|root: ref mut i64| -> i64 {
+        let mut entry = Entry { child: None }
+        if link { entry.child = Some(new Node { value: 1 }) }
+        else { entry.child = None }
+        let holder = new Wrapper { interior: entry.child }
+        if holder.interior.is_some() { 1 } else { 0 }
+    })
+}
+)");
+    const auto managed_json = driver::run_process(compiler.string(),
+        {"check", "retention.keel", "--emit-sema-json"}, root.string());
+    if (managed_json.status != 0) std::cerr << managed_json.out << managed_json.err;
+    check(managed_json.status == 0);
+    const auto managed_snapshot = keel::driver::parse_stage1_snapshot(managed_json.out);
+    check(managed_snapshot && managed_snapshot->has_body_facts);
+    for (const auto field : {"child", "interior"}) {
+        check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [&](const auto& edge) {
+            return edge.function == "retention.update" && edge.field == field &&
+                edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
+        }));
     }
 
     write("keel.mod", ".{name: \"app\"}\n");
@@ -564,5 +628,6 @@ int main(int argc, char** argv) {
     test_manifest();
     test_perf_lock();
     test_governance();
+    test_invalid_stage1_body_facts();
     test_cli(std::filesystem::absolute(argv[1]), argv[2]);
 }

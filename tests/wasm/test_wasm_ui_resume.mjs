@@ -1,0 +1,488 @@
+import assert from "node:assert/strict"
+import {readFileSync} from "node:fs"
+import test from "node:test"
+import {gzipSync} from "node:zlib"
+import {
+  DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
+  OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
+  OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
+  applyMountBatch, dispose, resumeKeelRoot,
+} from "../../std/wasm/loader/keel-ui-resume.mjs"
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+const settle = async () => {
+  for (let at = 0; at < 4; at++) await Promise.resolve()
+  await tick()
+}
+
+class KeelEvent {
+  constructor(type, {bubbles = true} = {}) {
+    this.type = type
+    this.bubbles = bubbles
+    this.target = null
+    this.currentTarget = null
+    this.defaultPrevented = false
+    this.stopped = false
+  }
+
+  preventDefault() {
+    this.defaultPrevented = true
+  }
+
+  stopPropagation() {
+    this.stopped = true
+  }
+}
+
+class DOMNode {
+  constructor(document, nodeType) {
+    this.ownerDocument = document
+    this.nodeType = nodeType
+    this.parentNode = null
+    this.childNodes = []
+    this.listeners = Object.create(null)
+  }
+
+  get textContent() {
+    return ""
+  }
+
+  set textContent(value) {
+    for (const child of [...this.childNodes]) this.removeChild(child)
+    if (String(value) !== "") this.appendChild(this.ownerDocument.createTextNode(String(value)))
+  }
+
+  appendChild(child) {
+    return this.insertBefore(child, null)
+  }
+
+  insertBefore(child, reference) {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    const at = reference == null ? this.childNodes.length : this.childNodes.indexOf(reference)
+    if (at < 0) throw new Error("insertBefore reference is not a child")
+    this.childNodes.splice(at, 0, child)
+    child.parentNode = this
+    return child
+  }
+
+  removeChild(child) {
+    const at = this.childNodes.indexOf(child)
+    if (at < 0) throw new Error("removeChild target is not a child")
+    this.childNodes.splice(at, 1)
+    child.parentNode = null
+    return child
+  }
+
+  addEventListener(type, listener) {
+    ;(this.listeners[type] ??= []).push(listener)
+  }
+
+  removeEventListener(type, listener) {
+    const list = this.listeners[type]
+    if (!list) return
+    const at = list.indexOf(listener)
+    if (at >= 0) list.splice(at, 1)
+  }
+
+  dispatchEvent(event) {
+    event.target ??= this
+    const path = []
+    for (let node = this; node; node = node.parentNode) path.push(node)
+    for (const node of path) {
+      event.currentTarget = node
+      for (const listener of [...(node.listeners[event.type] ?? [])]) listener.call(node, event)
+      if (event.stopped) break
+    }
+    return !event.defaultPrevented
+  }
+}
+
+class DOMText extends DOMNode {
+  constructor(document, data) {
+    super(document, 3)
+    this.data = String(data)
+  }
+
+  get nodeValue() {
+    return this.data
+  }
+
+  get textContent() {
+    return this.data
+  }
+
+  set textContent(value) {
+    this.data = String(value)
+  }
+}
+
+class DOMComment extends DOMNode {
+  constructor(document, data) {
+    super(document, 8)
+    this.data = String(data)
+  }
+
+  get nodeValue() {
+    return this.data
+  }
+
+  get textContent() {
+    return this.data
+  }
+}
+
+class DOMElement extends DOMNode {
+  constructor(document, tagName) {
+    super(document, 1)
+    this.tagName = String(tagName).toUpperCase()
+    this.attributes = new Map()
+    this.style = {transform: "", opacity: ""}
+    this.scrollTop = 0
+    this.scrollLeft = 0
+    this._class = ""
+  }
+
+  get className() {
+    return this._class
+  }
+
+  set className(value) {
+    this._class = String(value)
+    this.attributes.set("class", this._class)
+  }
+
+  get textContent() {
+    return this.childNodes.map(child => child.textContent).join("")
+  }
+
+  set textContent(value) {
+    for (const child of [...this.childNodes]) this.removeChild(child)
+    if (String(value) !== "") this.appendChild(this.ownerDocument.createTextNode(String(value)))
+  }
+
+  setAttribute(name, value) {
+    name = String(name)
+    value = String(value)
+    this.attributes.set(name, value)
+    if (name === "class") this._class = value
+  }
+
+  getAttribute(name) {
+    name = String(name)
+    return this.attributes.has(name) ? this.attributes.get(name) : null
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(String(name))
+  }
+
+  click() {
+    return this.dispatchEvent(new KeelEvent("click"))
+  }
+}
+
+class DOMDocument {
+  createElement(tagName) {
+    return new DOMElement(this, tagName)
+  }
+
+  createTextNode(data) {
+    return new DOMText(this, data)
+  }
+
+  createComment(data) {
+    return new DOMComment(this, data)
+  }
+}
+
+const entities = {amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'"}
+const decodeEntities = value => value.replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => entities[name])
+
+function parseHTML(markup) {
+  const document = new DOMDocument()
+  const holder = document.createElement("div")
+  const stack = [holder]
+  const token = /<!--([\s\S]*?)-->|<\/([A-Za-z][\w:-]*)\s*>|<([A-Za-z][\w:-]*)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>|([^<]+)/g
+  let match
+  while ((match = token.exec(markup))) {
+    const [, rawComment, closeTag, openTag, rawAttrs, selfClosing, rawText] = match
+    const parent = stack.at(-1)
+    if (rawComment !== undefined) {
+      parent.appendChild(document.createComment(rawComment))
+    } else if (closeTag) {
+      if (stack.length > 1) stack.pop()
+    } else if (openTag) {
+      const element = document.createElement(openTag)
+      const attributes = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g
+      let attribute
+      while ((attribute = attributes.exec(rawAttrs ?? ""))) {
+        element.setAttribute(attribute[1], decodeEntities(attribute[2] ?? attribute[3] ?? attribute[4] ?? ""))
+      }
+      parent.appendChild(element)
+      if (!selfClosing) stack.push(element)
+    } else if (rawText !== undefined) {
+      parent.appendChild(document.createTextNode(decodeEntities(rawText)))
+    }
+  }
+  return holder.childNodes.find(node => node.nodeType === 1) ?? holder
+}
+
+const allNodes = root => {
+  const nodes = []
+  const stack = [root]
+  while (stack.length) {
+    const node = stack.pop()
+    nodes.push(node)
+    for (let at = node.childNodes.length; at--;) stack.push(node.childNodes[at])
+  }
+  return nodes
+}
+
+const slotElements = (state, id) => {
+  const slot = state.slots.get(String(id))
+  const list = slot.parent.childNodes
+  const start = list.indexOf(slot.start)
+  const end = slot.end ? list.indexOf(slot.end) : start + 1
+  return list.slice(start + 1, end).filter(node => node.nodeType === 1)
+}
+
+test("resume indexes SSR anchors and nodes without recreating the DOM", () => {
+  const root = parseHTML(`<main data-keel-node="root">
+    <ul>
+      <!--k:10-->
+      <li data-keel-node="a">A</li>
+      <li data-keel-node="b">B</li>
+      <li data-keel-node="c">C</li>
+      <!--/k:10-->
+    </ul>
+    <!--k:11-->
+    <section data-keel-node="detail"><button data-keel-node="go">Go</button></section>
+  </main>`)
+  const before = allNodes(root)
+  const state = resumeKeelRoot(root, {loadChunk: async () => ({})})
+
+  assert.equal(state.root, root)
+  assert.equal(state.slots.get("10").start.nodeType, 8)
+  assert.equal(state.slots.get("10").end.nodeType, 8)
+  assert.equal(state.slots.get("11").end, null)
+  assert.equal(state.nodes.get("a"), before.find(node => node.getAttribute?.("data-keel-node") === "a"))
+  assert.equal(state.nodes.get("detail").getAttribute("data-keel-node"), "detail")
+  assert.deepEqual(allNodes(root), before)
+  assert.equal(state.rootRemounts, 0)
+  assert.equal(state.mountOps, 0)
+  assert.equal(root.listeners.click.length, 1)
+})
+
+test("first event lazily loads one chunk and invokes the resolved callback once per event", async () => {
+  const root = parseHTML(`<main>
+    <button data-keel-node="go" data-keel-msg="keel:ui_kit@03:42:eyJ4IjoxfQ">Go</button>
+  </main>`)
+  const button = root.childNodes.find(node => node.nodeType === 1)
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let loads = 0
+  const calls = []
+  const state = resumeKeelRoot(root, {
+    async loadChunk(spec) {
+      loads++
+      assert.equal(spec, "keel:ui_kit@03")
+      await gate
+      return {
+        42(capture, event, context) {
+          calls.push({capture, type: context.type, element: context.element})
+          return event.type
+        },
+      }
+    },
+  })
+
+  button.click()
+  button.click()
+  await tick()
+  assert.equal(loads, 1, "concurrent events share one pending chunk load")
+  release()
+  await settle()
+
+  assert.equal(calls.length, 2, "each user event dispatches once after the shared load")
+  assert.deepEqual(calls[0].capture, {x: 1})
+  assert.equal(calls[0].type, "click")
+  assert.equal(calls[0].element, button)
+
+  button.click()
+  await settle()
+  assert.equal(calls.length, 3)
+  assert.equal(loads, 1, "a warm chunk is not loaded again")
+
+  const structured = parseHTML(`<main><button data-keel-on-click="other:cb:payload">Other</button></main>`)
+  const other = structured.childNodes.find(node => node.nodeType === 1)
+  let otherLoads = 0
+  const structuredState = resumeKeelRoot(structured, {
+    async loadChunk(spec) {
+      otherLoads++
+      assert.equal(spec, "other")
+      return {cb: capture => calls.push({structured: capture})}
+    },
+  })
+  other.click()
+  await settle()
+  assert.equal(otherLoads, 1)
+  assert.deepEqual(calls.at(-1), {structured: "payload"})
+  assert.equal(state.rootRemounts, 0)
+  assert.equal(structuredState.rootRemounts, 0)
+})
+
+test("all dirty tiers patch in place with exact counters and zero root remounts", () => {
+  const root = parseHTML(`<main data-keel-node="root">
+    <div data-keel-node="box"></div>
+    <span data-keel-node="label">old</span>
+    <a data-keel-node="link" href="/old">link</a>
+    <ul>
+      <!--k:10-->
+      <li data-keel-node="a">A</li>
+      <li data-keel-node="b">B</li>
+      <li data-keel-node="c">C</li>
+      <!--/k:10-->
+      <li data-keel-node="outside">outside</li>
+    </ul>
+  </main>`)
+  const state = resumeKeelRoot(root, {loadChunk: async () => ({})})
+  const box = state.nodes.get("box")
+  const label = state.nodes.get("label")
+  const link = state.nodes.get("link")
+  const a = state.nodes.get("a")
+  const b = state.nodes.get("b")
+  const c = state.nodes.get("c")
+  const outside = state.nodes.get("outside")
+  const d = root.ownerDocument.createElement("li")
+  d.setAttribute("data-keel-node", "d")
+  d.textContent = "D"
+
+  const trace = applyMountBatch(state, [
+    {op: OP_SET_COMPOSITE, nodeId: "box", prop: "transform", value: "translateX(10px)"},
+    {op: OP_SET_COMPOSITE, nodeId: "box", prop: "opacity", value: "0.5"},
+    {op: OP_SET_COMPOSITE, nodeId: "box", prop: "scrollTop", value: 12},
+    {op: OP_SET_COMPOSITE, nodeId: "box", prop: "scrollLeft", value: 7},
+    {op: OP_SET_PAINT, nodeId: "box", prop: "backgroundColor", value: "red"},
+    {op: OP_SET_PAINT, nodeId: "box", prop: "color", value: "white"},
+    {op: OP_SET_PAINT, nodeId: "box", prop: "borderColor", value: "black"},
+    {op: OP_SET_PAINT, nodeId: "box", prop: "className", value: "active"},
+    {op: OP_SET_TEXT, nodeId: "label", value: "fresh"},
+    {op: OP_SET_ATTR, nodeId: "link", attr: "href", value: "https://keel.dev/docs"},
+    {op: OP_MOVE_NODE, slot: "10", key: "c", index: 0},
+    {op: OP_INSERT_NODE, slot: "10", node: d, index: 2},
+    {op: OP_REMOVE_NODE, slot: "10", key: "b"},
+  ])
+  assert.equal(trace, state.trace)
+  assert.deepEqual(trace, {
+    mountOps: 13, compositeOps: 4, paintOps: 4, layoutOps: 2, treeOps: 3, rootRemounts: 0,
+  })
+  assert.equal(box.style.transform, "translateX(10px)")
+  assert.equal(box.style.opacity, "0.5")
+  assert.equal(box.scrollTop, 12)
+  assert.equal(box.scrollLeft, 7)
+  assert.equal(box.style.backgroundColor, "red")
+  assert.equal(box.style.color, "white")
+  assert.equal(box.style.borderColor, "black")
+  assert.equal(box.className, "active")
+  assert.equal(label.textContent, "fresh")
+  assert.equal(link.getAttribute("href"), "https://keel.dev/docs")
+  assert.deepEqual(slotElements(state, "10"), [c, a, d])
+  assert.equal(b.parentNode, null)
+  assert.equal(c, state.nodes.get("c"))
+  assert.equal(a, state.nodes.get("a"))
+  assert.equal(d, state.nodes.get("d"))
+  assert.equal(d.parentNode, state.slots.get("10").parent)
+  assert.equal(outside.parentNode, state.slots.get("10").parent)
+  assert.equal(state.rootRemounts, 0)
+
+  const replacement = root.ownerDocument.createElement("li")
+  replacement.setAttribute("data-keel-node", "d2")
+  replacement.textContent = "D2"
+  applyMountBatch(state, {ops: [{op: OP_REPLACE_SLOT, slot: "10", nodes: [replacement]}]})
+  assert.deepEqual(slotElements(state, "10"), [replacement])
+  assert.equal(state.nodes.get("d2"), replacement)
+  assert.equal(state.nodes.has("a"), false)
+  assert.equal(state.nodes.has("c"), false)
+  assert.equal(state.nodes.has("d"), false)
+  assert.equal(outside.parentNode, state.slots.get("10").parent)
+  assert.deepEqual(trace, {
+    mountOps: 14, compositeOps: 4, paintOps: 4, layoutOps: 2, treeOps: 4, rootRemounts: 0,
+  })
+  assert.equal(DIRTY_COMPOSITE, 0)
+  assert.equal(DIRTY_PAINT, 1)
+  assert.equal(DIRTY_LAYOUT, 2)
+  assert.equal(DIRTY_TREE, 3)
+})
+
+test("text, URL, and message decoding fail closed", async () => {
+  const root = parseHTML(`<main>
+    <span data-keel-node="label"></span>
+    <a data-keel-node="href" href="/safe">safe</a>
+    <img data-keel-node="src">
+    <button data-keel-node="bad1" data-keel-msg="garbage">1</button>
+    <button data-keel-node="bad2" data-keel-msg="keel:ui@1:42:{bad json}">2</button>
+    <button data-keel-node="bad3" data-keel-msg="keel:ui@1:__proto__:e30">3</button>
+    <button data-keel-node="bad4" data-keel-msg="keel:ui@1:42:eyJfX3Byb3RvX18iOnsiYSI6MX19">4</button>
+    <button data-keel-node="bad5" data-keel-on-click="keel:ui@1:constructor:e30">5</button>
+  </main>`)
+  let loads = 0
+  const state = resumeKeelRoot(root, {
+    loadChunk() {
+      loads++
+      return Promise.resolve({})
+    },
+  })
+  const label = state.nodes.get("label")
+  const href = state.nodes.get("href")
+  const src = state.nodes.get("src")
+
+  applyMountBatch(state, [
+    {op: OP_SET_TEXT, nodeId: "label", value: "<img src=x onerror=alert(1)>"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "javascript:alert(1)"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "data:text/html,<script>x</script>"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "java\nscript:alert(1)"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "//evil.example/x"},
+    {op: OP_SET_ATTR, nodeId: "src", attr: "src", value: "javascript:alert(1)"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "__proto__", value: "/polluted"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "https://keel.dev/ok"},
+  ])
+  assert.equal(label.textContent, "<img src=x onerror=alert(1)>")
+  assert.equal(label.childNodes.some(child => child.nodeType === 1), false)
+  assert.equal(href.getAttribute("href"), "https://keel.dev/ok")
+  assert.equal(src.getAttribute("src"), null)
+  assert.equal(Object.prototype.polluted, undefined)
+
+  for (const id of ["bad1", "bad2", "bad3", "bad4", "bad5"]) state.nodes.get(id).click()
+  await settle()
+  await settle()
+  assert.equal(loads, 0)
+  assert.equal(Object.prototype.polluted, undefined)
+  assert.doesNotThrow(() => applyMountBatch(state, [{op: OP_SET_ATTR, nodeId: "href", attr: "src", value: null}]))
+  assert.doesNotThrow(() => applyMountBatch(state, [{op: 99, nodeId: "href"}]))
+})
+
+test("dispose removes delegated listeners and resume remains zero-remount", async () => {
+  const root = parseHTML(`<main><button data-keel-node="go" data-keel-msg="chunk:cb:now">Go</button></main>`)
+  let loads = 0
+  const state = resumeKeelRoot(root, {
+    loadChunk() {
+      loads++
+      return Promise.resolve({cb: () => {}})
+    },
+  })
+  assert.equal(root.listeners.click.length, 1)
+  state.dispose()
+  assert.equal(Object.values(root.listeners).every(list => list.length === 0), true)
+  root.childNodes.find(node => node.nodeType === 1).click()
+  await settle()
+  assert.equal(loads, 0)
+  assert.doesNotThrow(() => dispose(state))
+  assert.equal(state.rootRemounts, 0)
+})
+
+test("gzip byte budget and reported size", () => {
+  const source = readFileSync(new URL("../../std/wasm/loader/keel-ui-resume.mjs", import.meta.url))
+  const compressed = gzipSync(source)
+  console.log(`keel-ui-resume: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
+  assert.ok(compressed.length <= 3000, `gzip is ${compressed.length} bytes`)
+})

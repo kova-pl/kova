@@ -561,11 +561,12 @@ install(DIRECTORY x/ DESTINATION x)
 # Tests
 enable_testing()
 
-option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its wire tests" OFF)
+option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its tests" OFF)
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
 if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
     add_library(keel_view_backend STATIC
         src/view_backend/view_hir.cpp
+        src/view_backend/html_emitter.cpp
         src/view_backend/kview_wire.cpp
         src/view_backend/kview_verifier.cpp
     )
@@ -579,6 +580,12 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
     keel_enable_warnings(keel_view_wire_tests)
     add_test(NAME keel_view_wire_tests COMMAND keel_view_wire_tests)
+
+    add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
+    target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
+    target_compile_definitions(keel_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
+    keel_enable_warnings(keel_view_ssr_html_tests)
+    add_test(NAME keel_view_ssr_html_tests COMMAND keel_view_ssr_html_tests)
 endif()
 
 if(KEEL_ENABLE_UI_SIM)

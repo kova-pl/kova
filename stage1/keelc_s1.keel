@@ -153,6 +153,9 @@ fn print_timings(timings: i64, json: bool) {
 }
 
 fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> String {
+    if read_state_cell(st.structured_output) != 0 {
+        write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
+    }
     collect_lazy_imports(st)
     register_builtin(st, "println", 3, 1, -1)
     register_builtin(st, "print_str", 3, 1, -1)
@@ -256,6 +259,9 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> Strin
     emit_fixed_array_writers(st)
     let program: String = buf_as_str(read_state_cell(st.kir_buf))
     write_state_cell(st.kir_buf, buf_new())
+    if read_state_cell(st.snapshot_body_buffer) != 0 {
+        write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
+    }
     emit_line(st, "KIR 2")
     emit_aggregate_declarations(st)
     if read_state_cell(st.island_header_used) != 0 {
@@ -304,8 +310,10 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> Strin
     }
     emit_pattern_runtime(st)
     emit_select_runtime(st)
-    emit_statements(st, program)
+    // The program's finalized forms were already recorded before the header.
+    buf_push_str(read_state_cell(st.kir_buf), program)
     if error_count(st) != 0 { return "" }
+    write_state_cell(st.snapshot_body_complete, 1)
     if timings != 0 { timing_mark(timings, 5) }
     return buf_as_str(read_state_cell(st.kir_buf))
 }
@@ -693,7 +701,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         return compile_input(in_path, project, testing, opts, timings, cache_open)
     }
     if opts.emit_sema_json {
-        println(semantic_snapshot(st))
+        println(semantic_snapshot(st, opts.syntax_only))
     } else if opts.json_diagnostics && (str_eq(opts.probe, "") || error_count(st) != 0) {
         println(diagnostic_json(st, in_path))
     }
@@ -891,7 +899,7 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
             let _kir: String = compile_program_to_kir(st, starts, 0)
         }
     }
-    return semantic_snapshot(st)
+    return semantic_snapshot(st, false)
 }
 
 fn stage1_analyzer_available() -> i64 {
@@ -964,9 +972,9 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         cli_error("use keelc build with a WebAssembly target and run the output in a WebAssembly host")
         return 2
     }
-    if str_eq(opts.wasm_chunks, "layered") && (!wasm_target(opts.target) ||
+    if str_eq(opts.wasm_chunks, "layered") && (!str_eq(opts.target, "wasm32-unknown-unknown") ||
         (!str_eq(command, "check") && !str_eq(command, "build"))) {
-        cli_error("--wasm-chunks=layered requires a WASM target and the check or build command")
+        cli_error("--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command")
         return 2
     }
     if opts.help && (!str_eq(command, "build") || str_eq(opts.input, "")) {
@@ -990,7 +998,7 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
             write_state_cell(st.json_diagnostics, 1)
             save_error(st, "E0151", opts.input, 1, 1, 0, error)
             if opts.emit_sema_json {
-                println(semantic_snapshot(st))
+                println(semantic_snapshot(st, false))
             } else {
                 println(diagnostic_json(st, opts.input))
             }
