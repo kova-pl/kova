@@ -120,7 +120,9 @@ set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
     target_compile_options(keel_rt PRIVATE /Gy)
 else()
-    target_compile_options(keel_rt PRIVATE -ffunction-sections -fdata-sections)
+    # Dynamic-library builds embed this archive. Runtime internals must never
+    # become part of the shared library's exported symbol set.
+    target_compile_options(keel_rt PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
 endif()
 if(APPLE)
     # The runtime ships inside generated programs, whose deployment target can

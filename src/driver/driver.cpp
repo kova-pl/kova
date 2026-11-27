@@ -293,6 +293,7 @@ void print_usage(std::ostream& out) {
         << "  keelc fetch [project_dir] [--update] [--offline]\n"
         << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
         << "  keelc bindgen <file.h> [-o <out.keel>]\n"
@@ -548,7 +549,7 @@ int execute_project(Options options, const fs::path& root) {
     options.input_path = resolve_project_entry(options, ".", mod, layout);
     if (options.input_path.empty()) return 0;
     if (options.command == Options::Command::Build && options.output_path == "a.out" &&
-        !options.output_specified) {
+        !options.output_specified && !options.shared_library) {
         fs::create_directories("keel-out/bin");
         options.output_path = "keel-out/bin/" + mod.name;
 #if defined(_WIN32)
@@ -699,6 +700,8 @@ int run_cli(int argc, char** argv) {
             opts.input_path = arg;
         } else if (arg == "--emit-c-header" && opts.command == Options::Command::Build && i + 1 < argc) {
             opts.c_header_path = argv[++i];
+        } else if (arg.starts_with("--emit-c-header=") && opts.command == Options::Command::Build) {
+            opts.c_header_path = std::string(arg.substr(16));
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
         } else if (arg == "--emit-mgr-graph") {
@@ -725,6 +728,8 @@ int run_cli(int argc, char** argv) {
             opts.build_help = true;
         } else if (arg == "--system-libs") {
             opts.system_libs = true;
+        } else if (arg == "--shared") {
+            opts.shared_library = true;
         } else if (arg.starts_with("--seed=")) {
             opts.test_seed = std::stoull(std::string(arg.substr(7)));
         } else if (arg.starts_with("--target=")) {
@@ -825,6 +830,16 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
         return 1;
     }
     Options eff = opts;
+    if (eff.command == Options::Command::Build && eff.shared_library && !eff.output_specified) {
+        const auto stem = fs::path(eff.input_path).stem().string();
+#if defined(_WIN32)
+        eff.output_path = stem + ".dll";
+#elif defined(__APPLE__)
+        eff.output_path = "lib" + stem + ".dylib";
+#else
+        eff.output_path = "lib" + stem + ".so";
+#endif
+    }
     if (eff.command == Options::Command::Fmt) {
         std::error_code error;
         if (!std::filesystem::is_regular_file(eff.input_path, error)) {
@@ -907,7 +922,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
         try {
             const auto& path = eff.c_header_path.empty() ? eff.output_path : eff.c_header_path;
             write_interop_output(path, CHeader(sema_res.types).emit(prog, sema_res));
-            return 0;
+            if (eff.command == Options::Command::EmitHeader || !eff.shared_library) return 0;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -958,7 +973,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     codegen::LlvmBackend backend;
     const codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt,
                                                .opt_level = opts.opt_level,
-                                               .coro_mode = selected_coro_mode()};
+                                               .coro_mode = selected_coro_mode(),
+                                               .shared_library = eff.shared_library};
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
@@ -1007,7 +1023,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
             if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
         }
     }
-    const bool linked = codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
+    const bool linked = eff.shared_library
+        ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
+        : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
     std::error_code ec;
     fs::remove(obj_path, ec);
     if (!linked) {

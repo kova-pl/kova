@@ -28,6 +28,7 @@ struct Options {
     std::string init_mode = "bin";
     std::string target_triple = "x86_64-linux-gnu";
     bool system_libs = false;
+    bool shared_library = false;
     bool build_help = false;
     std::uint64_t test_seed = 42;
     std::vector<std::pair<std::string, std::string>> define_opts;
