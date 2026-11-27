@@ -37,7 +37,7 @@ function resultAt(entry, memory, slot) {
   }
 }
 
-export function bindHost(memory, stack, live, loadChunk, runtime) {
+export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints) {
   const pending = new Map(), decoder = new TextDecoder()
   const idAt = address => {
     const bytes = new Uint8Array(memory.buffer)
@@ -84,6 +84,10 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
   }
 
   return {
+    prefetch(phase) {
+      const ids = hints?.[phase]
+      if (ids) return Promise.all(ids.filter(id => !live[id]).map(compile))
+    },
     imports(module) {
       const namespaces = {"keel:host": host}
       const lazy = "keel:lazy/"

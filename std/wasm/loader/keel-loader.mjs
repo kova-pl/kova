@@ -16,7 +16,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const live = Object.create(null), rtEnv = Object.create(null), compiling = new Map()
   let next = page, limit = page, runtime
 
-  const host = bindHost(memory, stack, live, loadChunk, () => runtime)
+  const host = bindHost(memory, stack, live, loadChunk, () => runtime, compile, source.prefetch)
 
   function install(id, module) {
     const [size, ma, slots, ta] = layout(module)
@@ -58,7 +58,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
 
   async function loadChunk(id, wakerId) {
     if (!live[id]) {
-      if (source.prefetch?.[id]) prefetch(id).catch(() => {})
+      host.prefetch(id)?.catch(() => {})
       const batch = [...(preload?.[id] ?? []), id].filter(dep => !live[dep])
       const modules = await Promise.all(batch.map(compile))
       batch.forEach((dep, i) => {
@@ -69,7 +69,6 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
     return live[id]
   }
-  const prefetch = phase => Promise.all((source.prefetch?.[phase] ?? []).filter(id => !live[id]).map(compile))
-  return {memory, table, loadChunk, prefetch, run: (id = source.entry) => host.run(id),
+  return {memory, table, loadChunk, prefetch: host.prefetch, run: (id = source.entry) => host.run(id),
     ensureLoaded: id => live[id] ?? loadChunk(id)}
 }
