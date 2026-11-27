@@ -682,6 +682,212 @@ void test_worker_idle_sleep() {
     keel_ws_sched_destroy(defaults);
 }
 
+constexpr unsigned pingpong_pairs = 4;
+constexpr unsigned pingpong_rounds = 20'000;
+
+struct PingPong {
+    keel_mpmc_chan_t* ping = nullptr;
+    keel_mpmc_chan_t* pong = nullptr;
+    std::atomic<unsigned> rounds{0};
+};
+
+void pingpong_initiator(void* arg) {
+    auto& pair = *static_cast<PingPong*>(arg);
+    for (unsigned i = 0; i < pingpong_rounds; ++i) {
+        require(keel_mpmc_chan_send_wait(pair.ping, i + 1, nullptr, 0) == KEEL_WAIT_OK,
+                "ping-pong send failed");
+        int64_t value = 0;
+        require(keel_mpmc_chan_recv_wait(pair.pong, &value, nullptr, 0) == KEEL_WAIT_OK &&
+                    value == static_cast<int64_t>(i + 1),
+                "ping-pong receive failed");
+        pair.rounds.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void pingpong_responder(void* arg) {
+    auto& pair = *static_cast<PingPong*>(arg);
+    for (unsigned i = 0; i < pingpong_rounds; ++i) {
+        int64_t value = 0;
+        require(keel_mpmc_chan_recv_wait(pair.ping, &value, nullptr, 0) == KEEL_WAIT_OK &&
+                    value == static_cast<int64_t>(i + 1),
+                "ping-pong responder receive failed");
+        require(keel_mpmc_chan_send_wait(pair.pong, value, nullptr, 0) == KEEL_WAIT_OK,
+                "ping-pong responder send failed");
+    }
+}
+
+void test_ws_pingpong_wake_stress() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    require(ws != nullptr, "could not create ping-pong scheduler");
+    std::array<PingPong, pingpong_pairs> pairs{};
+    for (auto& pair : pairs) {
+        pair.ping = keel_mpmc_chan_create(1);
+        pair.pong = keel_mpmc_chan_create(1);
+        require(pair.ping && pair.pong, "could not create ping-pong channels");
+        require(keel_ws_sched_spawn(ws, pingpong_initiator, &pair) == KEEL_SPAWN_OK &&
+                    keel_ws_sched_spawn(ws, pingpong_responder, &pair) == KEEL_SPAWN_OK,
+                "could not spawn ping-pong tasks");
+    }
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 30 * second_ns),
+            "ping-pong wake stress did not drain");
+    for (auto& pair : pairs) {
+        require(pair.rounds.load(std::memory_order_relaxed) == pingpong_rounds,
+                "ping-pong wake stress lost a round");
+    }
+    check_drained(keel_ws_sched_stats(ws), pingpong_pairs * 2);
+    keel_ws_sched_destroy(ws);
+    for (auto& pair : pairs) {
+        keel_mpmc_chan_destroy(pair.ping);
+        keel_mpmc_chan_destroy(pair.pong);
+    }
+}
+
+constexpr unsigned destroy_race_tasks = 4;
+constexpr unsigned destroy_race_rounds = 100;
+
+struct DestroyRace {
+    std::binary_semaphore armed{0};
+    keel_carrier_waker_t waker{};
+    std::atomic<bool> resumed{false};
+};
+
+void destroy_race_task(void* arg) {
+    auto& race = *static_cast<DestroyRace*>(arg);
+    auto waker = keel_coro_arm_waker();
+    require(waker.target, "destroy-race task failed to arm");
+    race.waker = waker;
+    race.armed.release();
+    bool notified = keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 2 * second_ns);
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+    require(notified, "destroy-race task lost its wake");
+    race.resumed.store(true, std::memory_order_release);
+}
+
+void test_wake_vs_destroy() {
+    for (unsigned round = 0; round < destroy_race_rounds; ++round) {
+        auto* ws = keel_ws_sched_create(4, 0);
+        require(ws != nullptr, "could not create destroy-race scheduler");
+        std::array<DestroyRace, destroy_race_tasks> races{};
+        for (auto& race : races) {
+            require(keel_ws_sched_spawn(ws, destroy_race_task, &race) == KEEL_SPAWN_OK,
+                    "could not spawn destroy-race task");
+        }
+        for (auto& race : races) acquire(race.armed, "destroy-race task did not arm");
+        eventually([&] {
+            for (auto& race : races) {
+                if (keel_carrier_waker_phase(race.waker) != KEEL_CARRIER_PARKED) return false;
+            }
+            return true;
+        }, "destroy-race tasks did not park");
+
+        std::binary_semaphore go{0};
+        std::thread waker([&] {
+            go.acquire();
+            for (auto& race : races) keel_waker_wake(race.waker);
+        });
+        go.release();
+        keel_ws_sched_destroy(ws);
+        waker.join();
+        for (auto& race : races) {
+            require(race.resumed.load(std::memory_order_acquire),
+                    "destroy raced a wake and lost the task");
+        }
+    }
+}
+
+struct RunNextFairness {
+    keel_mpmc_chan_t* ping = nullptr;
+    keel_mpmc_chan_t* pong = nullptr;
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> pings{0};
+    std::atomic<unsigned> yields{0};
+    keel_completion_t never;
+    std::atomic<bool> deadline_done{false};
+    std::atomic<bool> deadline_timed_out{false};
+};
+
+constexpr uint64_t fairness_wait_ns = 50'000'000;
+
+uint64_t fairness_deadline() { return keel_monotonic_now_ns() + fairness_wait_ns; }
+
+void fairness_ping(void* arg) {
+    auto& test = *static_cast<RunNextFairness*>(arg);
+    while (!test.stop.load(std::memory_order_acquire)) {
+        if (keel_mpmc_chan_send_wait(test.ping, 1, nullptr, fairness_deadline()) != KEEL_WAIT_OK) {
+            break;
+        }
+        int64_t value = 0;
+        if (keel_mpmc_chan_recv_wait(test.pong, &value, nullptr, fairness_deadline()) !=
+            KEEL_WAIT_OK) {
+            break;
+        }
+        test.pings.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void fairness_pong(void* arg) {
+    auto& test = *static_cast<RunNextFairness*>(arg);
+    while (!test.stop.load(std::memory_order_acquire)) {
+        int64_t value = 0;
+        if (keel_mpmc_chan_recv_wait(test.ping, &value, nullptr, fairness_deadline()) !=
+            KEEL_WAIT_OK) {
+            break;
+        }
+        if (keel_mpmc_chan_send_wait(test.pong, value, nullptr, fairness_deadline()) !=
+            KEEL_WAIT_OK) {
+            break;
+        }
+    }
+}
+
+void fairness_deadline_task(void* arg) {
+    auto& test = *static_cast<RunNextFairness*>(arg);
+    auto status = keel_completion_wait(&test.never, nullptr,
+                                       static_cast<int64_t>(keel_monotonic_now_ns() + 30'000'000));
+    test.deadline_timed_out.store(status == KEEL_WAIT_TIMED_OUT, std::memory_order_relaxed);
+    test.deadline_done.store(true, std::memory_order_release);
+}
+
+void fairness_yielder(void* arg) {
+    auto& test = *static_cast<RunNextFairness*>(arg);
+    while (!test.stop.load(std::memory_order_acquire)) {
+        test.yields.fetch_add(1, std::memory_order_relaxed);
+        keel_coro_yield();
+    }
+}
+
+void test_run_next_fairness() {
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws != nullptr, "could not create fairness scheduler");
+    RunNextFairness test;
+    test.ping = keel_mpmc_chan_create(1);
+    test.pong = keel_mpmc_chan_create(1);
+    require(test.ping && test.pong, "could not create fairness channels");
+    keel_completion_init(&test.never);
+    require(keel_ws_sched_spawn(ws, fairness_ping, &test) == KEEL_SPAWN_OK &&
+                keel_ws_sched_spawn(ws, fairness_pong, &test) == KEEL_SPAWN_OK &&
+                keel_ws_sched_spawn(ws, fairness_deadline_task, &test) == KEEL_SPAWN_OK,
+            "could not spawn fairness tasks");
+    eventually([&] { return test.pings.load(std::memory_order_relaxed) > 100; },
+               "run_next ping-pong did not start");
+    require(keel_ws_sched_spawn(ws, fairness_yielder, &test) == KEEL_SPAWN_OK,
+            "could not spawn fairness yielder");
+    eventually([&] {
+        return test.deadline_done.load(std::memory_order_acquire) &&
+               test.yields.load(std::memory_order_relaxed) >= 1000;
+    }, "run_next starved a queued task or an expired deadline");
+    test.stop.store(true, std::memory_order_release);
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns),
+            "run_next fairness stress did not drain");
+    require(test.deadline_timed_out.load(std::memory_order_relaxed),
+            "fairness deadline woke for the wrong reason");
+    check_drained(keel_ws_sched_stats(ws), 4);
+    keel_ws_sched_destroy(ws);
+    keel_mpmc_chan_destroy(test.ping);
+    keel_mpmc_chan_destroy(test.pong);
+}
+
 #if !defined(_WIN32)
 struct ReclaimProbe {
     uint64_t magic = UINT64_C(0x9e3779b97f4a7c15);
@@ -930,6 +1136,9 @@ int main() {
     test_local_affinity();
     test_os_manager();
     test_worker_idle_sleep();
+    test_ws_pingpong_wake_stress();
+    test_wake_vs_destroy();
+    test_run_next_fairness();
 #if !defined(_WIN32)
     test_below_sp_reclaim();
 #endif
