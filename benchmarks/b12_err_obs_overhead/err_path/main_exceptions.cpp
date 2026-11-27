@@ -51,11 +51,11 @@ int main() {
     for (std::int64_t index = 0; index < calls; ++index) {
         const bool fail = index % 100 < rate;
         try {
+            const auto value = root(index, fail);
             ++ok;
-            checksum += root(index, fail);
+            checksum += value;
         } catch (const ErrCode& error) {
             if (error == ErrCode::expected) {
-                --ok;
                 ++errors;
                 checksum += 1;
             } else {
