@@ -310,6 +310,24 @@ void test_lint_detection_and_exit_codes(const std::string& compiler) {
             "lint must return 2 for invalid arguments");
 }
 
+void test_split_stdlib_import_usage(const std::string& compiler) {
+    FixtureDirectory fixture;
+    const auto main = fixture.write("main.keel",
+        "package split_lint\n"
+        "\n"
+        "import std.collections.{HashMap}\n"
+        "\n"
+        "pub fn main() {\n"
+        "    let mut counts = HashMap[String, i64].create()\n"
+        "    let _inserted = counts.insert(\"a\", 1)\n"
+        "    println(\"ok\")\n"
+        "}\n");
+    const auto result = run_lint(compiler, {main.string(), "--format=json"});
+    require(result.code == 0, "split stdlib lint must succeed: " + result.err);
+    require(!warning_rules(result.out).contains("unused_imports"),
+            "a member re-exported from a split stdlib module must count as a used import: " + result.out);
+}
+
 void test_lint_fix(const std::string& compiler) {
     FixtureDirectory fixture;
     write_lint_project(fixture);
@@ -1237,6 +1255,7 @@ int main(int argc, char** argv) {
     const std::string compiler = canonical_path(argv[1]);
     try {
         test_lint_detection_and_exit_codes(compiler);
+        test_split_stdlib_import_usage(compiler);
         test_lint_fix(compiler);
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);
