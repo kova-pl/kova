@@ -82,6 +82,7 @@ void test_egress_allowlist() {
             !keel_net_egress_check("auth.api.local", 80), "wildcard checks label boundaries, port and copied rules");
     const char* inner_entries[]{"auth.api.local:443", "evil.com"};
     require(keel_net_egress_push_allowlist(&inner, inner_entries, 2), "push narrower allowlist");
+    require(!keel_net_egress_push_allowlist(&outer, inner_entries, 2), "reject reuse of active policy storage");
     require(keel_net_egress_check("auth.api.local", 443) && !keel_net_egress_check("store.api.local", 443) &&
             !keel_net_egress_check("evil.com", 443), "each active allowlist must admit the target");
     require(keel_tcp_connect_addr("127.0.0.1", port) < 0 && keel_tcp_connect_loopback(port) < 0,

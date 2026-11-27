@@ -40,6 +40,9 @@ static keel_scoped_slot_t* scoped_slot_find(keel_scoped_slot_id_t id) {
 
 void keel_scoped_slot_push(keel_scoped_slot_t* slot, keel_scoped_slot_id_t id,
                            const void* value, void (*dispose)(keel_scoped_slot_t*)) {
+    for (keel_cleanup_node_t* node = keel_cleanup_top(); node; node = node->prev) {
+        if (node == &slot->cleanup) keel_rt_fatal_trap("scoped slot already active");
+    }
     slot->id = id;
     slot->value = value;
     slot->dispose = dispose;

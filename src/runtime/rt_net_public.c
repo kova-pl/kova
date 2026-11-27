@@ -179,6 +179,10 @@ static void egress_dispose(keel_scoped_slot_t* slot) {
 bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
                                    const char* const* entries, size_t count) {
     if (!policy || (count && !entries) || count > SIZE_MAX / sizeof(egress_rule_t)) return false;
+    const keel_net_egress_policy_t* outer = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
+    for (const keel_net_egress_policy_t* scope = outer; scope; scope = scope->outer) {
+        if (scope == policy) return false;
+    }
     egress_rule_t* rules = count ? calloc(count, sizeof(*rules)) : NULL;
     if (count && !rules) return false;
     for (size_t i = 0; i < count; ++i) {
@@ -189,7 +193,7 @@ bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
     }
     policy->rules = rules;
     policy->count = count;
-    policy->outer = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
+    policy->outer = outer;
     keel_scoped_slot_push(&policy->slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, egress_dispose);
     return true;
 }
