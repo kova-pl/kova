@@ -122,7 +122,8 @@ typedef struct {
     uint64_t dma_or_stack_violations;
     uint64_t traps_isolated;
     uint64_t cancels_delivered;
-    /* Optional transcript sink for events after initialization. */
+    /* Optional synchronous transcript sink for events after initialization.
+     * The sink may capture data and must return without calling the scheduler. */
     keel_sim_chaos_event_fn on_event;
     void* on_event_arg;
 } keel_sim_chaos_t;
