@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "llvm_stackless.hpp"
 #include "keel/build/options.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
@@ -4313,7 +4314,12 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
             if (fn.isDeclaration()) {
                 if (const auto it = chunk->imports.find(name.str()); it != chunk->imports.end()) {
                     fn.addFnAttr("wasm-import-module", it->second);
-                    fn.addFnAttr("wasm-import-name", fn.getName());
+                    auto provider = std::string_view(it->second);
+                    if (provider.starts_with("keel:")) provider.remove_prefix(5);
+                    if (chunk->stage1_abi && build::is_wasm_standard_package(provider.substr(0, provider.find('@'))))
+                        fn.addFnAttr("wasm-import-name", "keel_s1_" + fn.getName().drop_front(5).str());
+                    else
+                        fn.addFnAttr("wasm-import-name", fn.getName());
                 }
             } else if (poll && (name == "main" || !chunk->exports.contains(name.str()))) {
                 // Keep private poll entries local. The entry point itself is
@@ -4321,6 +4327,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                 fn.setLinkage(llvm::GlobalValue::InternalLinkage);
                 fn.setDSOLocal(true);
             } else if (chunk->exports.contains(name.str())) {
+                if (chunk->stage1_abi && build::is_wasm_standard_package(chunk->package))
+                    fn.setName("keel_s1_" + fn.getName().drop_front(5).str());
                 fn.addFnAttr("wasm-export-name", fn.getName());
             }
         }

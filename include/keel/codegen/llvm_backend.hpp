@@ -37,6 +37,8 @@ struct WasmChunkLinkage {
     std::unordered_map<std::string, std::string> imports;
     std::unordered_set<std::string> exports;
     const std::unordered_map<std::string, std::string>* lazy_modules = nullptr;
+    // Separate the Stage-1 standard-library ABI from bootstrap symbols in the same pack.
+    bool stage1_abi = false;
 };
 
 // Contracts supplied by separately compiled KIR packages.

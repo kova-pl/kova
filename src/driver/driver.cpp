@@ -902,7 +902,7 @@ struct WasmBaseInputs {
         modular = !core.empty();
         if (!modular) core = codegen::wasm_runtime_library(triple);
         if (core.empty()) throw std::runtime_error("missing WASM runtime archive for " + target);
-        auto material = "keel-wasm-abi.v8\n" + target + "\n" + (modular ? "modular\n" : "legacy\n");
+        auto material = "keel-wasm-abi.v9\n" + target + "\n" + (modular ? "modular\n" : "legacy\n");
         material += build::blake3_hex(read_wasm_input(core));
         if (modular) {
             for (const auto pack : {"gc", "collections", "bytes", "err", "json", "debug"}) {
@@ -1257,6 +1257,37 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
     }
 }
 
+bool needs_stage1_wasm_frontend(std::string_view name) {
+    return name == "std.alloc" || name == "std.iter" || name == "std.text" || name == "std.compress";
+}
+
+std::string wasm_stage1_compiler() {
+    auto path = fs::path(codegen::LlvmBackend::executable_directory()) / "keelc";
+#if defined(_WIN32)
+    path += ".exe";
+#endif
+    return path.string();
+}
+
+bool wasm_stage1_package_function(std::string_view name) {
+    // Generic Keel bodies depend on the application's type arguments.
+    if (name.starts_with("$method.")) name.remove_prefix(8);
+    else if (name.starts_with("$impl.")) name.remove_prefix(6);
+    else if (name.starts_with('$')) return false;
+    auto suffix = name.find('$');
+    return suffix == std::string_view::npos || name.substr(suffix) == "$place" || name.substr(suffix) == "$mut";
+}
+
+bool wasm_stage1_public(const codegen::KirFunctionSourceLocations& location, std::string_view source) {
+    for (uint32_t line = 1; line < location.first.line; ++line) {
+        const auto newline = source.find('\n');
+        if (newline == std::string_view::npos) return false;
+        source.remove_prefix(newline + 1);
+    }
+    const auto line = source.substr(0, source.find('\n'));
+    return line.substr(0, location.first.column).find("pub ") != std::string_view::npos;
+}
+
 bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan& plan,
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error) {
@@ -1284,38 +1315,8 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
         }
     } else {
         const auto entry = wasm_standard_source(name);
-        // These packages use syntax or data layouts introduced after the bootstrap frontend.
-        const bool stage1 = name == "std.alloc" || name == "std.iter" || name == "std.text" || name == "std.compress";
         codegen::LlvmBackend backend;
-        if (stage1) {
-            const auto compiler_name = std::string("keelc") + (fs::path(current_executable_path(nullptr)).extension() == ".exe" ? ".exe" : "");
-            const auto compiler = (fs::path(codegen::LlvmBackend::executable_directory()) / compiler_name).string();
-            const auto source = entry.string();
-            const auto kir_path = scratch.path / "base.kir";
-            const auto emit = "--emit-kir=" + kir_path.string();
-            const auto target = "--target=" + base.target;
-            const char* args[]{"check", source.c_str(), target.c_str(), emit.c_str()};
-            if (keel_backend_run(compiler.c_str(), args, std::size(args)) != 0) {
-                error = "cannot compile bundled `" + name + "` with the Stage-1 frontend";
-                return false;
-            }
-            sema::TypePool types;
-            ir::IrModule module;
-            codegen::KirSourceLocationTable locations;
-            if (!codegen::deserialize_kir_module(read_wasm_input(kir_path), types, module, error, &locations))
-                return false;
-            for (const auto& fn : module.functions) {
-                const auto location = locations.functions.find(fn.name);
-                if (!fn.is_extern && location != locations.functions.end() &&
-                    chunk.package.sources.contains(location->second.file))
-                    linkage.exports.insert(fn.name);
-            }
-            if (linkage.exports.empty()) {
-                error = "missing Stage-1 function locations for `" + name + "`";
-                return false;
-            }
-            if (!backend.compile_object(module, object, error, options)) return false;
-        } else {
+        if (!needs_stage1_wasm_frontend(name)) {
             SemanticQueryOptions query;
             query.config = semantic_config();
             query.config.target_os = "unknown";
@@ -1361,8 +1362,39 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
                     linkage.imports.emplace(fn.name, found->second.logical_id);
             }
             if (!backend.compile_object(module, object, error, options)) return false;
+            objects.push_back(object);
         }
-        objects.push_back(object);
+
+        const auto compiler = wasm_stage1_compiler();
+        const auto source = entry.string();
+        const auto kir_path = scratch.path / "base.kir";
+        const auto emit = "--emit-kir=" + kir_path.string();
+        const auto target = "--target=" + base.target;
+        const char* args[]{"check", source.c_str(), target.c_str(), emit.c_str()};
+        if (keel_backend_run(compiler.c_str(), args, std::size(args)) != 0) {
+            error = "cannot compile bundled `" + name + "` with the Stage-1 frontend";
+            return false;
+        }
+        sema::TypePool types;
+        ir::IrModule module;
+        codegen::KirSourceLocationTable locations;
+        if (!codegen::deserialize_kir_module(read_wasm_input(kir_path), types, module, error, &locations))
+            return false;
+        linkage.exports.clear();
+        linkage.imports.clear();
+        linkage.stage1_abi = true;
+        for (const auto& fn : module.functions) {
+            if (fn.is_extern || !wasm_stage1_package_function(fn.name) ||
+                (base.archives.contains("gc") && wasm_gc_method(fn.name))) continue;
+            const auto location = locations.functions.find(fn.name);
+            if (location == locations.functions.end()) continue;
+            const auto published = chunk.package.sources.find(location->second.file);
+            if (published != chunk.package.sources.end() && wasm_stage1_public(location->second, published->second))
+                linkage.exports.insert(fn.name);
+        }
+        const auto stage1_object = (scratch.path / "base-stage1.o").string();
+        if (!backend.compile_object(module, stage1_object, error, options)) return false;
+        objects.push_back(stage1_object);
         const auto archive = base.archives.find(std::string(wasm_helper_pack(name)));
         if (archive != base.archives.end() && !codegen::append_wasm_archive_exports(archive->second, libraries, error))
             return false;
