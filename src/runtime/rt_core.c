@@ -1003,7 +1003,11 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
 
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
-    if (td) keel_test_domain_init(td, test_seed_from_environment(seed));
+    if (!td) return 0;
+    keel_test_domain_init(td, test_seed_from_environment(seed));
+    keel_context_frame_t* frame = keel_current_frame();
+    td->prev_domain = frame ? frame->domain : NULL;
+    if (frame) frame->domain = &td->domain;
     return (int64_t)(intptr_t)td;
 }
 
@@ -1019,6 +1023,8 @@ void keel_std_test_domain_destroy(int64_t domain) {
         }
     }
     keel_domain_shutdown(&td->domain);
+    keel_context_frame_t* frame = keel_current_frame();
+    if (frame && frame->domain == &td->domain) frame->domain = td->prev_domain;
     free(td);
 }
 
