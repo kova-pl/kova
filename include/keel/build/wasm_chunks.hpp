@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/build/registry.hpp"
+#include "keel/build/options.hpp"
 
 #include <algorithm>
 #include <map>
@@ -118,7 +119,7 @@ public:
     // the toolchain's runtime ABI and std_core contract, respectively.
     [[nodiscard]] static WasmChunkPlan plan(std::string entry, std::string target_abi_fingerprint,
                                            int opt_level, std::vector<WasmPackage> packages) {
-        if (!valid_fingerprint(target_abi_fingerprint) || (opt_level != 0 && opt_level != 2 && opt_level != 3))
+        if (!valid_fingerprint(target_abi_fingerprint) || !valid_opt_level(opt_level))
             throw std::invalid_argument("invalid WASM target ABI fingerprint or optimization level");
         WasmChunkPlan result{std::move(entry), std::move(target_abi_fingerprint), opt_level, {}, {}};
         std::set<std::string> routes;

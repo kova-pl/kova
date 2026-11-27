@@ -231,6 +231,8 @@
         auto* signature = llvm::FunctionType::get(ret, abi_params, false);
         auto* wrapper = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, fn.export_symbol, llvm_mod_.get());
         wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
+        if (llvm_mod_->getTargetTriple().isWasm())
+            wrapper->addFnAttr("wasm-export-name", wrapper->getName());
         if (llvm_mod_->getTargetTriple().isOSWindows())
             wrapper->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
         function_annotations(*wrapper, fn);

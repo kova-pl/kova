@@ -19,7 +19,7 @@ inline constexpr bool kDefaultVerifyLlvm = false;
 #endif
 
 // Tier 4 coroutine lowering selection. `Auto` keeps debug (-O0) builds on the
-// stackful carrier and enables stackless lowering for -O2/-O3/--release.
+// stackful carrier and enables stackless lowering for -O2/-O3/-Os/-Oz/--release.
 enum class CoroMode { Auto, Stackful, Stackless };
 
 [[nodiscard]] std::string_view coro_mode_name(CoroMode mode) noexcept;
@@ -49,7 +49,7 @@ struct KirModuleContracts {
 
 struct CodegenOptions {
     bool release_opt = false;  // Default track: fast debug O0 or release AOT O3.
-    int opt_level = -1;        // Explicit O0, O2 or O3, or -1 to select the track above.
+    int opt_level = -1;        // Explicit O0, O2, O3, Os or Oz, or -1 to select the track above.
     // Debug-only CGU sharding. 0 selects the deterministic automatic count;
     // values >= 2 force an explicit shard count. Release and single-object
     // builds always compile the whole module at once.
@@ -67,6 +67,7 @@ struct CodegenOptions {
     bool shared_library = false;
     // An empty triple selects the native program target.
     std::string target_triple{};
+    bool wasm_debug = false;
     const KirModuleContracts* contracts = nullptr;
 };
 
@@ -77,6 +78,8 @@ struct CodegenTimings {
 
 // Resolves the target-built archive in an installed or source build.
 [[nodiscard]] std::string wasm_runtime_library(std::string_view target_triple);
+[[nodiscard]] std::string wasm_runtime_pack(std::string_view target_triple,
+                                            std::string_view pack, bool pic);
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
                                           KirModuleContracts& contracts, std::string& error);

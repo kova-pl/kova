@@ -325,7 +325,7 @@ void print_usage(std::ostream& out) {
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc test  [dir_or_file] [--sanitize=mem] [--doc]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
-        << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
+        << "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --opt=0/2/3/s/z.\n"
         << "Coroutines: --coro-mode=auto|stackful|stackless (default auto: stackful at -O0,\n"
         << "            stackless at -O2/-O3/--release; KEEL_CORO_MODE is the env fallback).\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
@@ -754,9 +754,10 @@ int run_cli(int argc, char** argv) {
 #else
             ::setenv("KEEL_CORO_MODE", g_coro_mode_flag.c_str(), 1);
 #endif
-        } else if (arg == "-O0" || arg == "-O2" || arg == "-O3" ||
-                   arg == "--opt=0" || arg == "--opt=2" || arg == "--opt=3") {
-            opts.opt_level = arg.back() - '0';
+        } else if (const auto level = build::parse_opt_flag(arg)) {
+            opts.opt_level = *level;
+        } else if (arg == "--wasm-debug") {
+            opts.wasm_debug = true;
         } else if (arg == "--help" || arg == "-h") {
             opts.build_help = true;
         } else if (arg == "--system-libs") {
@@ -1461,7 +1462,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                                                .opt_level = opts.opt_level,
                                                .coro_mode = selected_coro_mode(),
                                                .shared_library = eff.shared_library,
-                                               .target_triple = is_wasm ? eff.target_triple : std::string{}};
+                                               .target_triple = is_wasm ? eff.target_triple : std::string{},
+                                               .wasm_debug = opts.wasm_debug};
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;

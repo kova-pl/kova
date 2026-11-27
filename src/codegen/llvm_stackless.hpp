@@ -17,6 +17,7 @@ inline constexpr char kWasmRequireChunk[] = "keel_wasm_require_chunk";
 
 // Lower declared poll ABI entries and, when requested, eligible legacy spawn roots.
 [[nodiscard]] bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn,
-                                               std::string& error_out, bool wasm_entry = false);
+                                               std::string& error_out, bool wasm_entry = false,
+                                               bool compact_wasm = false);
 
 }  // namespace keel::codegen

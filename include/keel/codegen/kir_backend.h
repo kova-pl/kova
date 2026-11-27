@@ -38,6 +38,10 @@ int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_pa
                                   const char* keep_obj_path, int64_t opt_level,
                                   const char* target_triple, int64_t wasm_chunk_mode,
                                   const char* link_libraries);
+int64_t keel_backend_link_wasm_kir_ex(const char* kir_text, const char* out_wasm_path,
+                                     const char* keep_obj_path, int64_t opt_level,
+                                     const char* target_triple, int64_t wasm_chunk_mode,
+                                     const char* link_libraries, int64_t wasm_debug);
 
 // Same inputs as keel_backend_link_kir_ex, but emits a native shared library
 // without a C `main` trampoline.
