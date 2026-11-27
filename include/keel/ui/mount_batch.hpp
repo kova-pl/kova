@@ -107,6 +107,7 @@ typedef struct KeelMountOp {
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory_resource>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -181,7 +182,12 @@ private:
 // regions adjacent with one copy. Reset rewinds both cursors in O(1).
 class FrameArena {
 public:
-    explicit FrameArena(size_t byte_capacity = 4096) { reserve(byte_capacity < front_ ? front_ : byte_capacity); reset(); }
+    explicit FrameArena(size_t byte_capacity = 4096,
+                        std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+        : storage_(memory) {
+        reserve(byte_capacity < front_ ? front_ : byte_capacity);
+        reset();
+    }
 
     // Grow between batches. Growth invalidates borrowed messages.
     void reserve(size_t byte_capacity) {
@@ -206,6 +212,7 @@ public:
     [[nodiscard]] KeelMountString copy_string(std::string_view text) {
         if (text.empty()) return {};
         require_space(text.size());
+        sealed_size_ = 0;
         back_ -= text.size();
         std::memcpy(storage_.data() + back_, text.data(), text.size());
         return {static_cast<uint32_t>(storage_.size() - back_), static_cast<uint32_t>(text.size())};
@@ -213,6 +220,7 @@ public:
 
     void push(const KeelMountOp& op) {
         require_space(sizeof(op));
+        sealed_size_ = 0;
         std::memcpy(storage_.data() + front_, &op, sizeof(op));
         front_ += sizeof(op);
     }
@@ -242,7 +250,7 @@ private:
         if (size > back_ - front_) throw std::length_error("FrameArena exhausted");
     }
 
-    std::vector<std::byte> storage_;
+    std::pmr::vector<std::byte> storage_;
     size_t front_ = sizeof(KeelMountBatchHeader);
     size_t back_ = 0;
     uint32_t sealed_size_ = 0;

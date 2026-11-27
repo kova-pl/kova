@@ -230,8 +230,21 @@ ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint conte
     return shape;
 }
 
+void* LayoutPipeline::FrameMemory::do_allocate(size_t bytes, size_t alignment) {
+    auto* result = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    ++allocations;
+    return result;
+}
+
+void LayoutPipeline::FrameMemory::do_deallocate(void* p, size_t bytes, size_t alignment) {
+    std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+}
+
 LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity)
-    : viewport_(viewport), text_cache_(cache_capacity) {
+    : viewport_(viewport),
+      dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
+             std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
+      text_cache_(cache_capacity) {
     validate_viewport(viewport);
 }
 
@@ -277,12 +290,15 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
         throw std::invalid_argument("invalid UI node placement");
     }
     if (next_id_ == kNoNode) throw std::length_error("UI node IDs exhausted");
+    const uint32_t depth = parent == kNoNode ? 1 : get(parent).depth + 1;
+    if (depth > view_backend::kMaxViewDepth) throw std::length_error("UI tree exceeds maximum depth");
     validate_style(spec.style);
     const size_t strings = string_bytes_ + spec.name.size() + spec.text.size();
     reserve_frame(nodes_.size() + 1, strings, tree_changes_.size() + 1);
     const NodeId id = next_id_++;
     auto& n = nodes_.try_emplace(id).first->second;
     static_cast<NodeSpec&>(n) = std::move(spec);
+    n.depth = depth;
     n.declared_boundaries = n.boundary_flags;
     n.boundary_flags = boundaries(n, n.declared_boundaries);
     n.fingerprint = TextFingerprint::of(n.text);
@@ -781,6 +797,7 @@ void LayoutPipeline::check_overlap(NodeId id) {
 }
 
 MountBatch LayoutPipeline::commit() {
+    const size_t allocations = frame_memory_.allocations;
     ++frame_;
     trace_frame_ = frame_;
     trace_ = {};
@@ -847,6 +864,7 @@ MountBatch LayoutPipeline::commit() {
     tree_changes_.clear();
     prepaint_.clear();
     overlap_.clear();
+    trace_.heap_allocs = frame_memory_.allocations - allocations;
     return batch;
 }
 

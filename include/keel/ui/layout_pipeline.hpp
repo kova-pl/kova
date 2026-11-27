@@ -169,6 +169,7 @@ public:
 
 private:
     struct Node : RetainedNode {
+        uint32_t depth = 1;
         uint8_t declared_boundaries = 0;
         uint8_t pending = 0;
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
@@ -211,13 +212,27 @@ private:
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
 
+    class FrameMemory final : public std::pmr::memory_resource {
+    public:
+        size_t allocations = 0;
+
+    private:
+        void* do_allocate(size_t bytes, size_t alignment) override;
+        void do_deallocate(void* p, size_t bytes, size_t alignment) override;
+        bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+            return this == &other;
+        }
+    };
+
     Viewport viewport_;
     NodeId root_ = kNoNode, next_id_ = 1;
     std::unordered_map<NodeId, Node> nodes_;
-    std::array<std::vector<NodeId>, 4> dirty_;
-    std::vector<TreeChange> tree_changes_;
-    std::vector<NodeId> retired_, prepaint_, overlap_, overlap_scratch_;
-    FrameArena arena_;
+    FrameMemory frame_memory_;
+    std::array<std::pmr::vector<NodeId>, 4> dirty_;
+    std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};
+    std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
+    std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
+    FrameArena arena_{4096, &frame_memory_};
     ShapedTextCache text_cache_;
     FrameTrace trace_;
     uint64_t frame_ = 0, trace_frame_ = 0;
