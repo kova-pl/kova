@@ -626,6 +626,7 @@ static KeelKviewStatus expression(Vm* vm, unsigned opcode, const uint8_t* p) {
 static KeelKviewStatus property(Vm* vm, uint16_t id, uint8_t tier, KeelKviewValue value) {
     const KeelKviewOp* node = &vm->ops[vm->nodes[vm->node_depth - 1]];
     if (value.codec == KEEL_KVIEW_STRING) {
+        value.bits = 0;
         KeelKviewStatus status = copy_text(vm, &value.text);
         if (status != KEEL_KVIEW_OK) return status;
         if (vm->active->binding.module->mode == MODE_PACKAGE &&
@@ -636,6 +637,8 @@ static KeelKviewStatus property(Vm* vm, uint16_t id, uint8_t tier, KeelKviewValu
             status = (KeelKviewStatus)keel_view_sandbox_check_egress(vm->budget, value.text.data);
             if (status != KEEL_KVIEW_OK) return status;
         }
+    } else {
+        value.text = (KeelKviewText){0};
     }
     KeelKviewOp op = *node;
     op.kind = id == TEXT_PROPERTY ? KEEL_KVIEW_SET_TEXT : KEEL_KVIEW_SET_PROP;

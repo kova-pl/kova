@@ -254,7 +254,7 @@ void test_native_fields() {
                            uint64_t handle, KeelKviewValue* out) {
         if (loc.structural_slot_id != 1 || owner_type != owner_id || id != 11 ||
             handle != UINT64_C(0xa123456789abcdef)) return false;
-        *out = {KEEL_KVIEW_F32, f32(9.5f), {}};
+        *out = {KEEL_KVIEW_F32, f32(9.5f), {"side data", 9}};
         return true;
     };
 
@@ -307,6 +307,7 @@ void test_native_fields() {
               prop(frame, PropertyId::Items).data.value.bits == 8 &&
               prop(frame, PropertyId::Width).data.value.bits == f32(2.25f) &&
               prop(frame, PropertyId::Height).data.value.bits == f32(9.5f) &&
+              !prop(frame, PropertyId::Height).data.value.text.data &&
               prop(frame, PropertyId::Backdrop).data.value.bits == 7 &&
               prop(frame, PropertyId::WhenBranch).data.value.bits == 1,
           "typed scalar writes match native values");
