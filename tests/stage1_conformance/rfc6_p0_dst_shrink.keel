@@ -1,0 +1,103 @@
+import std.bytes.{ByteBuffer}
+import std.testing.sim.{CLOCK_ADVANCE, DecisionLog, DecisionLogView, INJECT_CANCEL, PAYLOAD_BYTES,
+    ScheduleShrinker, SimUniverse, STEP_TASK,
+}
+import std.testing.{ManualClock, TestDomain}
+import std.text.{contains}
+
+fn timer_fired(_ctx: *mut void) -> void {
+    println("manual timer fired")
+}
+
+fn replay(candidate: i64, task: i64, outcome: i64) -> i32 {
+    let log = DecisionLogView.from_replay(candidate)
+    let mut quanta: u64 = 0
+    let mut cancelled = false
+    let mut matched = false
+    let mut index = 0
+    while index < log.len() {
+        let decision = log.get(index) orelse { return 0 }
+        if decision.kind == STEP_TASK {
+            if decision.subject != task as u64 { return 0 }
+            quanta += decision.value
+        } else if decision.kind == INJECT_CANCEL {
+            if quanta == 0 { return 0 }
+            cancelled = true
+        } else if decision.kind == PAYLOAD_BYTES {
+            let mut offset = 0
+            while offset < decision.payload_len {
+                let byte = log.payload_byte(index, offset) orelse { return 0 }
+                if byte == 165 { matched = true }
+                offset += 1
+            }
+        } else if decision.kind != CLOCK_ADVANCE {
+            return 0
+        }
+        index += 1
+    }
+    if quanta >= 3 && matched {
+        let site: u64 = if cancelled { 902 } else { 903 }
+        ScheduleShrinker.report_failure(outcome, 71, site)
+    }
+    return 1
+}
+
+fn main() {
+    let td = TestDomain.create(71)
+    defer td.destroy()
+    assert(td.next_u64() != 0)
+    assert(td.track_alloc("all"))
+    defer td.stop_tracking()
+    let clock = td.clock()
+    assert(clock.now_ns() == 0 && td.audit())
+    let timer = clock.schedule_timer(5) orelse 0
+    assert(timer != 0 && !td.audit())
+    let dirty = td.audit_json()
+    assert(contains(dirty, "\"schema_version\":1") && contains(dirty, "\"pending_timers\":1"))
+    assert(clock.cancel(timer) && td.audit())
+    let standalone = ManualClock.create(10)
+    defer standalone.destroy()
+    let fired = standalone.schedule(5, timer_fired) orelse 0
+    assert(fired != 0 && standalone.advance(5) == 1 && standalone.now_ns() == 15)
+
+    let sim = SimUniverse.create(71, 0)
+    defer sim.destroy()
+    let sender = sim.spawn_node() orelse - 1
+    let peer = sim.spawn_node() orelse - 1
+    assert(sender == 0 && peer == 1)
+    assert(sim.send(sender, peer, 5, 0, 42) && sim.run_until_idle() == 1)
+    assert((sim.node_clock_ns(peer) orelse 0) == 5)
+    assert(sim.partition(sender, peer, true))
+    assert(sim.send(sender, peer, 5, 0, 42) && sim.run_until_idle() == 0)
+    assert(sim.crash(peer) && sim.reboot(peer) && sim.trace_hash() != 0)
+
+    let log = DecisionLog.create()
+    defer log.destroy()
+    let mut step = 0
+    while step < 8 {
+        assert(log.push(STEP_TASK, 7, 1))
+        assert(log.push(CLOCK_ADVANCE, 0, 100))
+        step += 1
+    }
+    assert(log.push(INJECT_CANCEL, 7, 0))
+    let bytes = match ByteBuffer.owned_with_capacity(3) {
+        Ok(value) => value,
+        Err(_) => { assert(false); return },
+    }
+    defer bytes.destroy()
+    assert(bytes.push_byte(1).is_ok())
+    assert(bytes.push_byte(165).is_ok())
+    assert(bytes.push_byte(2).is_ok())
+    assert(log.push_payload(7, bytes) && log.len() == 18)
+    let shrunk = ScheduleShrinker.shrink(log, 71, 902, replay, 7) orelse { assert(false); return }
+    defer shrunk.destroy()
+    assert(shrunk.original_steps() == 18 && shrunk.shrunk_steps() == 3 && shrunk.candidates_tested() > 0)
+    assert(shrunk.transcript_hash() != log.transcript_hash())
+    let first = shrunk.log().get(0) orelse { assert(false); return }
+    assert(first.kind == STEP_TASK && first.subject == 7 && first.value == 3)
+    assert((shrunk.log().payload_byte(2, 0) orelse 0) == 165)
+    assert(contains(shrunk.log().format_json(), "\"payload_hex\":\"a5\""))
+    assert(contains(td.audit_json(), "\"clean\":true"))
+    println("TestDomain audit clean")
+    println("DST shrank 18 decisions to 3")
+}

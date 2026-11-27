@@ -113,6 +113,25 @@ size_t keel_alloc_track_snapshot(keel_alloc_track_summary_t* out,
  * when the buffer is absent or too small. Sites belong to td's allocator.
  * Task ownership changes do not discharge that allocator's lifetime contract. */
 size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size_t cap);
+
+/* Scalar C ABI used by std.testing. Zero indicates a failed constructor.
+ * The domain clock handle is borrowed until its TestDomain is destroyed. */
+int64_t keel_std_test_domain_create(uint64_t seed);
+void keel_std_test_domain_destroy(int64_t domain);
+uint64_t keel_std_test_domain_rng_next(int64_t domain);
+int32_t keel_std_test_domain_audit(int64_t domain);
+const char* keel_std_test_domain_audit_json(int64_t domain);
+int32_t keel_std_test_domain_track_alloc(const char* category);
+void keel_std_test_domain_stop_tracking(void);
+int64_t keel_std_test_domain_clock(int64_t domain);
+int64_t keel_std_test_domain_clock_create(int64_t start_ns);
+void keel_std_test_domain_clock_destroy(int64_t clock);
+int64_t keel_std_test_domain_clock_now(int64_t clock);
+int64_t keel_std_test_domain_clock_advance(int64_t clock, int64_t delta_ns);
+uint64_t keel_std_test_domain_clock_schedule(int64_t clock, int64_t delay_ns);
+uint64_t keel_std_test_domain_clock_schedule_callback(int64_t clock, int64_t delay_ns,
+                                                      void (*on_fire)(void*));
+int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer);
 #endif
 
 // Benchmark percentiles & optimization barrier

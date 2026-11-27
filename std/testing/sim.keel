@@ -1,0 +1,244 @@
+//! Deterministic simulation, replay transcripts, and shrinking for test workloads.
+
+package std.testing.sim
+
+import std.bytes.{ByteBuffer}
+
+extern "c" fn keel_std_sim_create(seed: u64, max_drift_ns: i64) -> i64
+extern "c" fn keel_std_sim_destroy(handle: i64) -> void
+extern "c" fn keel_std_sim_spawn_node(handle: i64) -> i64
+extern "c" fn keel_std_sim_node_clock(handle: i64, node: i64) -> i64
+extern "c" fn keel_std_sim_rng_next(handle: i64) -> u64
+extern "c" fn keel_std_sim_net_send(
+    handle: i64,
+    src: i64,
+    dst: i64,
+    latency_ns: i64,
+    jitter_ns: i64,
+    payload: i64,
+) -> i32
+extern "c" fn keel_std_sim_net_partition(handle: i64, src: i64, dst: i64, blocked: i32) -> i32
+extern "c" fn keel_std_sim_net_set_drop_rate(handle: i64, src: i64, dst: i64, drop_ppm: i64) -> i32
+extern "c" fn keel_std_sim_crash_node(handle: i64, node: i64) -> i32
+extern "c" fn keel_std_sim_reboot_node(handle: i64, node: i64) -> i32
+extern "c" fn keel_std_sim_run_until_idle(handle: i64) -> i64
+extern "c" fn keel_std_sim_trace_hash(handle: i64) -> u64
+
+extern "c" fn keel_std_decision_log_create() -> i64
+extern "c" fn keel_std_decision_log_destroy(handle: i64) -> void
+extern "c" fn keel_std_decision_log_push(handle: i64, kind: u32, subject: u64, value: u64) -> i32
+extern "c" fn keel_std_decision_log_push_payload(handle: i64, subject: u64, bytes: i64) -> i32
+extern "c" fn keel_std_decision_log_count(handle: i64) -> i64
+extern "c" fn keel_std_decision_log_kind(handle: i64, index: i64) -> u32
+extern "c" fn keel_std_decision_log_subject(handle: i64, index: i64) -> u64
+extern "c" fn keel_std_decision_log_value(handle: i64, index: i64) -> u64
+extern "c" fn keel_std_decision_log_payload_len(handle: i64, index: i64) -> i64
+extern "c" fn keel_std_decision_log_payload_byte(handle: i64, index: i64, offset: i64) -> i64
+extern "c" fn keel_std_decision_log_hash(handle: i64) -> u64
+extern "c" fn keel_std_decision_log_format_json(handle: i64) -> String
+
+pub type ReplayFn = extern "c" fn(i64, i64, i64) -> i32
+
+extern "c" fn keel_std_sim_report_failure(outcome: i64, invariant_id: u64, fail_site: u64) -> void
+extern "c" fn keel_std_sim_shrink(
+    handle: i64, replay: ReplayFn, replay_ctx: i64, invariant_id: u64, fail_site: u64,
+) -> i64
+extern "c" fn keel_std_sim_shrink_destroy(handle: i64) -> void
+extern "c" fn keel_std_sim_shrink_log(handle: i64) -> i64
+extern "c" fn keel_std_sim_shrink_original_steps(handle: i64) -> i64
+extern "c" fn keel_std_sim_shrink_candidates_tested(handle: i64) -> i64
+
+// Runtime-owned state. Drive the universe from one thread and destroy it once.
+pub struct SimUniverse {
+    handle: i64,
+}
+
+impl SimUniverse {
+    pub fn create(seed: u64, max_drift_ns: i64) -> SimUniverse {
+        let handle = unsafe { keel_std_sim_create(seed, max_drift_ns) }
+        assert_msg(handle != 0, "could not create SimUniverse")
+        return SimUniverse { handle: handle }
+    }
+
+    pub fn destroy(self) -> void { unsafe { keel_std_sim_destroy(self.handle) } }
+    pub fn next_u64(self) -> u64 { return unsafe { keel_std_sim_rng_next(self.handle) } }
+
+    pub fn spawn_node(self) -> Option[i64] {
+        let node = unsafe { keel_std_sim_spawn_node(self.handle) }
+        if node < 0 { return None }
+        return Some(node)
+    }
+
+    pub fn node_clock_ns(self, node: i64) -> Option[i64] {
+        let now = unsafe { keel_std_sim_node_clock(self.handle, node) }
+        if now < 0 { return None }
+        return Some(now)
+    }
+
+    pub fn send(self, src: i64, dst: i64, latency_ns: i64, jitter_ns: i64, payload: i64) -> bool {
+        return unsafe { keel_std_sim_net_send(
+            self.handle,
+            src,
+            dst,
+            latency_ns,
+            jitter_ns,
+            payload,
+        ) } == 1
+    }
+
+    pub fn partition(self, src: i64, dst: i64, blocked: bool) -> bool {
+        let flag: i32 = if blocked { 1 } else { 0 }
+        return unsafe { keel_std_sim_net_partition(self.handle, src, dst, flag) } == 1
+    }
+
+    pub fn set_drop_rate(self, src: i64, dst: i64, drop_ppm: i64) -> bool {
+        return unsafe { keel_std_sim_net_set_drop_rate(self.handle, src, dst, drop_ppm) } == 1
+    }
+
+    pub fn crash(self, node: i64) -> bool {
+        return unsafe { keel_std_sim_crash_node(self.handle, node) } == 1
+    }
+
+    pub fn reboot(self, node: i64) -> bool {
+        return unsafe { keel_std_sim_reboot_node(self.handle, node) } == 1
+    }
+
+    pub fn run_until_idle(self) -> i64 {
+        return unsafe { keel_std_sim_run_until_idle(self.handle) }
+    }
+
+    pub fn trace_hash(self) -> u64 { return unsafe { keel_std_sim_trace_hash(self.handle) } }
+}
+
+pub const STEP_TASK: u32 = 1
+pub const YIELD_JITTER: u32 = 2
+pub const INJECT_CANCEL: u32 = 3
+pub const INJECT_QUOTA_TRAP: u32 = 4
+pub const INJECT_LOCK_CONTEND: u32 = 5
+pub const NET_DELIVER: u32 = 6
+pub const NET_DROP: u32 = 7
+pub const NET_PARTITION: u32 = 8
+pub const NODE_CRASH: u32 = 9
+pub const NODE_REBOOT: u32 = 10
+pub const CLOCK_ADVANCE: u32 = 11
+pub const PAYLOAD_BYTES: u32 = 12
+
+pub struct Decision {
+    pub kind: u32,
+    pub subject: u64,
+    pub value: u64,
+    pub payload_len: i64,
+}
+
+// A view borrows its owning log or shrink result. A replay view is valid only
+// for the duration of its callback.
+pub struct DecisionLogView {
+    handle: i64,
+}
+
+impl DecisionLogView {
+    // Use the candidate handle supplied by ReplayFn.
+    pub fn from_replay(handle: i64) -> DecisionLogView {
+        return DecisionLogView { handle: handle }
+    }
+
+    pub fn len(self) -> i64 { return unsafe { keel_std_decision_log_count(self.handle) } }
+
+    pub fn get(self, index: i64) -> Option[Decision] {
+        let kind = unsafe { keel_std_decision_log_kind(self.handle, index) }
+        if kind == 0 { return None }
+        return Some(Decision {
+            kind: kind,
+            subject: unsafe { keel_std_decision_log_subject(self.handle, index) },
+            value: unsafe { keel_std_decision_log_value(self.handle, index) },
+            payload_len: unsafe { keel_std_decision_log_payload_len(self.handle, index) },
+        })
+    }
+
+    pub fn payload_byte(self, index: i64, offset: i64) -> Option[u8] {
+        let value = unsafe { keel_std_decision_log_payload_byte(self.handle, index, offset) }
+        if value < 0 { return None }
+        return Some(value as u8)
+    }
+
+    pub fn transcript_hash(self) -> u64 { return unsafe { keel_std_decision_log_hash(self.handle) } }
+    pub fn format_json(self) -> String { return unsafe { keel_std_decision_log_format_json(self.handle) } }
+}
+
+// A bounded, owning transcript. Destroy it once after its last use.
+pub struct DecisionLog {
+    handle: i64,
+}
+
+impl DecisionLog {
+    pub fn create() -> DecisionLog {
+        let handle = unsafe { keel_std_decision_log_create() }
+        assert_msg(handle != 0, "could not create DecisionLog")
+        return DecisionLog { handle: handle }
+    }
+
+    pub fn destroy(self) -> void { unsafe { keel_std_decision_log_destroy(self.handle) } }
+    pub fn view(self) -> DecisionLogView { return DecisionLogView { handle: self.handle } }
+    pub fn len(self) -> i64 { return self.view().len() }
+    pub fn transcript_hash(self) -> u64 { return self.view().transcript_hash() }
+    pub fn format_json(self) -> String { return self.view().format_json() }
+
+    pub fn push(self, kind: u32, subject: u64, value: u64) -> bool {
+        return unsafe { keel_std_decision_log_push(self.handle, kind, subject, value) } == 1
+    }
+
+    // Copy up to 16 raw bytes into a single decision.
+    pub fn push_payload(self, subject: u64, payload: ByteBuffer) -> bool {
+        return unsafe { keel_std_decision_log_push_payload(
+            self.handle,
+            subject,
+            payload.runtime_handle(),
+        ) } == 1
+    }
+}
+
+pub struct ScheduleShrinkResult {
+    handle: i64,
+}
+
+impl ScheduleShrinkResult {
+    pub fn destroy(self) -> void { unsafe { keel_std_sim_shrink_destroy(self.handle) } }
+    pub fn log(self) -> DecisionLogView {
+        return DecisionLogView { handle: unsafe { keel_std_sim_shrink_log(self.handle) } }
+    }
+    pub fn original_steps(self) -> i64 { return unsafe { keel_std_sim_shrink_original_steps(self.handle) } }
+    pub fn shrunk_steps(self) -> i64 { return self.log().len() }
+    pub fn candidates_tested(self) -> i64 { return unsafe { keel_std_sim_shrink_candidates_tested(self.handle) } }
+    pub fn transcript_hash(self) -> u64 { return self.log().transcript_hash() }
+}
+
+pub struct ScheduleShrinker {}
+
+impl ScheduleShrinker {
+    // ReplayFn receives a candidate, caller context, and outcome handle. Start
+    // from fresh state, consume the candidate, and return 1 for a legal replay.
+    // Some(result) means its final replay verified both supplied failure IDs.
+    pub fn shrink(
+        log: DecisionLog,
+        invariant_id: u64,
+        fail_site: u64,
+        replay: ReplayFn,
+        replay_ctx: i64,
+    )
+    -> Option[ScheduleShrinkResult] {
+        let handle = unsafe { keel_std_sim_shrink(
+            log.handle,
+            replay,
+            replay_ctx,
+            invariant_id,
+            fail_site,
+        ) }
+        if handle == 0 { return None }
+        return Some(ScheduleShrinkResult { handle: handle })
+    }
+
+    // Use the outcome handle from the active replay callback.
+    pub fn report_failure(outcome: i64, invariant_id: u64, fail_site: u64) -> void {
+        unsafe { keel_std_sim_report_failure(outcome, invariant_id, fail_site) }
+    }
+}

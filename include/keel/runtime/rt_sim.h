@@ -233,6 +233,47 @@ typedef struct {
 bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_replay_fn replay,
                                void* ctx, uint64_t target_invariant_id, uint64_t target_fail_site,
                                keel_sim_shrink_result_t* out);
+
+/* Scalar C ABI used by std.testing.sim. Creation and shrink calls return zero
+ * on failure. Borrowed log handles are read-only and live for their owning
+ * result or for the duration of a replay callback. */
+int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns);
+void keel_std_sim_destroy(int64_t universe);
+int64_t keel_std_sim_spawn_node(int64_t universe);
+int64_t keel_std_sim_node_clock(int64_t universe, int64_t node);
+uint64_t keel_std_sim_rng_next(int64_t universe);
+int32_t keel_std_sim_net_send(int64_t universe, int64_t src, int64_t dst, int64_t latency_ns,
+                              int64_t jitter_ns, int64_t payload);
+int32_t keel_std_sim_net_partition(int64_t universe, int64_t src, int64_t dst, int32_t blocked);
+int32_t keel_std_sim_net_set_drop_rate(int64_t universe, int64_t src, int64_t dst, int64_t drop_ppm);
+int32_t keel_std_sim_crash_node(int64_t universe, int64_t node);
+int32_t keel_std_sim_reboot_node(int64_t universe, int64_t node);
+int64_t keel_std_sim_run_until_idle(int64_t universe);
+uint64_t keel_std_sim_trace_hash(int64_t universe);
+
+int64_t keel_std_decision_log_create(void);
+void keel_std_decision_log_destroy(int64_t log);
+int32_t keel_std_decision_log_push(int64_t log, uint32_t kind, uint64_t subject, uint64_t value);
+int32_t keel_std_decision_log_push_payload(int64_t log, uint64_t subject, int64_t bytes);
+int64_t keel_std_decision_log_count(int64_t log);
+uint32_t keel_std_decision_log_kind(int64_t log, int64_t index);
+uint64_t keel_std_decision_log_subject(int64_t log, int64_t index);
+uint64_t keel_std_decision_log_value(int64_t log, int64_t index);
+int64_t keel_std_decision_log_payload_len(int64_t log, int64_t index);
+int64_t keel_std_decision_log_payload_byte(int64_t log, int64_t index, int64_t offset);
+uint64_t keel_std_decision_log_hash(int64_t log);
+const char* keel_std_decision_log_format_json(int64_t log);
+
+/* Return 1 if the full candidate ran legally. Record any observed failure
+ * through keel_std_sim_report_failure before returning. */
+typedef int32_t (*keel_std_sim_replay_fn)(int64_t candidate, int64_t context, int64_t outcome);
+void keel_std_sim_report_failure(int64_t outcome, uint64_t invariant_id, uint64_t fail_site);
+int64_t keel_std_sim_shrink(int64_t log, keel_std_sim_replay_fn replay, int64_t context,
+                            uint64_t invariant_id, uint64_t fail_site);
+void keel_std_sim_shrink_destroy(int64_t result);
+int64_t keel_std_sim_shrink_log(int64_t result);
+int64_t keel_std_sim_shrink_original_steps(int64_t result);
+int64_t keel_std_sim_shrink_candidates_tested(int64_t result);
 #endif
 
 #ifdef __cplusplus

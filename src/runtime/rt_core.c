@@ -10,6 +10,7 @@
 #include <time.h>
 
 #if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_debug.h"
 #include <inttypes.h>
 #include <stdarg.h>
@@ -950,6 +951,80 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     rt_json_append(&w, "]}}");
     return w.len;
 }
+
+int64_t keel_std_test_domain_create(uint64_t seed) {
+    keel_test_domain_t* td = malloc(sizeof(*td));
+    if (td) keel_test_domain_init(td, seed);
+    return (int64_t)(intptr_t)td;
+}
+
+void keel_std_test_domain_destroy(int64_t domain) {
+    keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
+    if (!td) return;
+    keel_domain_shutdown(&td->domain);
+    free(td);
+}
+
+uint64_t keel_std_test_domain_rng_next(int64_t domain) {
+    return keel_test_domain_rng_next((keel_test_domain_t*)(intptr_t)domain);
+}
+
+int32_t keel_std_test_domain_audit(int64_t domain) {
+    return keel_test_domain_audit((const keel_test_domain_t*)(intptr_t)domain, NULL, 0);
+}
+
+const char* keel_std_test_domain_audit_json(int64_t domain) {
+    const keel_test_domain_t* td = (const keel_test_domain_t*)(intptr_t)domain;
+    /* Allow for changes to the process-wide coverage counters between calls.
+     * The caller has already quiesced all operations on this domain. */
+    size_t len = keel_test_domain_audit_json(td, NULL, 0) + 256;
+    char* json = keel_rt_alloc_cstr(len);
+    return json && keel_test_domain_audit_json(td, json, len + 1) <= len ? json : "";
+}
+
+int32_t keel_std_test_domain_track_alloc(const char* category) {
+    return keel_alloc_track_enable(category);
+}
+
+void keel_std_test_domain_stop_tracking(void) {
+    keel_alloc_track_disable();
+}
+
+int64_t keel_std_test_domain_clock(int64_t domain) {
+    keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
+    return td ? (int64_t)(intptr_t)&td->clock : 0;
+}
+
+int64_t keel_std_test_domain_clock_create(int64_t start_ns) {
+    keel_manual_clock_t* clock = malloc(sizeof(*clock));
+    if (clock) keel_manual_clock_init(clock, start_ns);
+    return (int64_t)(intptr_t)clock;
+}
+
+void keel_std_test_domain_clock_destroy(int64_t clock) {
+    free((void*)(intptr_t)clock);
+}
+
+int64_t keel_std_test_domain_clock_now(int64_t clock) {
+    return keel_manual_clock_now((const keel_manual_clock_t*)(intptr_t)clock);
+}
+
+int64_t keel_std_test_domain_clock_advance(int64_t clock, int64_t delta_ns) {
+    return (int64_t)keel_manual_clock_advance((keel_manual_clock_t*)(intptr_t)clock, delta_ns);
+}
+
+uint64_t keel_std_test_domain_clock_schedule(int64_t clock, int64_t delay_ns) {
+    return keel_manual_clock_schedule_timer((keel_manual_clock_t*)(intptr_t)clock, delay_ns, NULL, NULL);
+}
+
+uint64_t keel_std_test_domain_clock_schedule_callback(int64_t clock, int64_t delay_ns,
+                                                      void (*on_fire)(void*)) {
+    return keel_manual_clock_schedule_timer((keel_manual_clock_t*)(intptr_t)clock, delay_ns, on_fire, NULL);
+}
+
+int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer) {
+    return keel_manual_clock_cancel((keel_manual_clock_t*)(intptr_t)clock, timer);
+}
 #endif
 
 int64_t keel_black_box_i64(int64_t v) {
@@ -1521,5 +1596,189 @@ bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_
     out->transcript_hash = out->log.transcript_hash;
     out->replay_verified = sim_shrink_reproduces(&s, &out->log);
     return out->replay_verified;
+}
+
+int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns) {
+    if (max_drift_ns < 0) return 0;
+    keel_sim_universe_t* sim = malloc(sizeof(*sim));
+    if (sim) keel_sim_universe_init(sim, seed, max_drift_ns);
+    return (int64_t)(intptr_t)sim;
+}
+
+void keel_std_sim_destroy(int64_t universe) {
+    free((void*)(intptr_t)universe);
+}
+
+int64_t keel_std_sim_spawn_node(int64_t universe) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!sim || sim->node_count == KEEL_SIM_MAX_NODES) return -1;
+    return keel_sim_spawn_node(sim, NULL).node_id;
+}
+
+static bool std_sim_has_node(const keel_sim_universe_t* sim, int64_t node) {
+    return sim && node >= 0 && (uint64_t)node < sim->node_count;
+}
+
+int64_t keel_std_sim_node_clock(int64_t universe, int64_t node) {
+    const keel_sim_universe_t* sim = (const keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, node) ? keel_sim_node_clock_ns(sim, (uint32_t)node) : -1;
+}
+
+uint64_t keel_std_sim_rng_next(int64_t universe) {
+    return keel_sim_rng_next((keel_sim_universe_t*)(intptr_t)universe);
+}
+
+int32_t keel_std_sim_net_send(int64_t universe, int64_t src, int64_t dst, int64_t latency_ns,
+                              int64_t jitter_ns, int64_t payload) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, src) && std_sim_has_node(sim, dst) && latency_ns >= 0 && jitter_ns >= 0 &&
+           keel_sim_net_send(sim, (uint32_t)src, (uint32_t)dst, latency_ns, jitter_ns, payload, NULL, NULL);
+}
+
+int32_t keel_std_sim_net_partition(int64_t universe, int64_t src, int64_t dst, int32_t blocked) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!std_sim_has_node(sim, src) || !std_sim_has_node(sim, dst)) return 0;
+    keel_sim_net_partition(sim, (uint32_t)src, (uint32_t)dst, blocked != 0);
+    return 1;
+}
+
+int32_t keel_std_sim_net_set_drop_rate(int64_t universe, int64_t src, int64_t dst, int64_t drop_ppm) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, src) && std_sim_has_node(sim, dst) && drop_ppm >= 0 && drop_ppm <= SIM_DROP_SCALE &&
+           keel_sim_net_set_drop_rate(sim, (uint32_t)src, (uint32_t)dst, (uint32_t)drop_ppm);
+}
+
+int32_t keel_std_sim_crash_node(int64_t universe, int64_t node) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    if (!std_sim_has_node(sim, node) || sim->nodes[node].crashed) return 0;
+    keel_sim_crash_node(sim, (uint32_t)node);
+    return 1;
+}
+
+int32_t keel_std_sim_reboot_node(int64_t universe, int64_t node) {
+    keel_sim_universe_t* sim = (keel_sim_universe_t*)(intptr_t)universe;
+    return std_sim_has_node(sim, node) && keel_sim_reboot_node(sim, (uint32_t)node);
+}
+
+int64_t keel_std_sim_run_until_idle(int64_t universe) {
+    return (int64_t)keel_sim_run_until_idle((keel_sim_universe_t*)(intptr_t)universe);
+}
+
+uint64_t keel_std_sim_trace_hash(int64_t universe) {
+    return keel_sim_trace_hash((const keel_sim_universe_t*)(intptr_t)universe);
+}
+
+int64_t keel_std_decision_log_create(void) {
+    keel_sim_decision_log_t* log = malloc(sizeof(*log));
+    if (log) keel_sim_decision_log_init(log);
+    return (int64_t)(intptr_t)log;
+}
+
+void keel_std_decision_log_destroy(int64_t log) {
+    free((void*)(intptr_t)log);
+}
+
+int32_t keel_std_decision_log_push(int64_t log, uint32_t kind, uint64_t subject, uint64_t value) {
+    return keel_sim_decision_log_push((keel_sim_decision_log_t*)(intptr_t)log,
+                                     (keel_sim_decision_t){.kind = kind, .subject = subject, .value = value});
+}
+
+int32_t keel_std_decision_log_push_payload(int64_t log, uint64_t subject, int64_t bytes) {
+    int64_t len = keel_bytes_len(bytes);
+    if (!bytes || len < 0 || len > KEEL_SIM_DECISION_PAYLOAD_CAP) return 0;
+    keel_sim_decision_t d = {.kind = KEEL_SIM_PAYLOAD_BYTES, .subject = subject, .payload_len = (uint32_t)len};
+    if (len) memcpy(d.payload, keel_bytes_data(bytes), (size_t)len);
+    return keel_sim_decision_log_push((keel_sim_decision_log_t*)(intptr_t)log, d);
+}
+
+static const keel_sim_decision_t* std_decision_at(int64_t handle, int64_t index) {
+    const keel_sim_decision_log_t* log = (const keel_sim_decision_log_t*)(intptr_t)handle;
+    return log && index >= 0 && index < log->count ? &log->decisions[index] : NULL;
+}
+
+int64_t keel_std_decision_log_count(int64_t log) {
+    return log ? ((const keel_sim_decision_log_t*)(intptr_t)log)->count : 0;
+}
+
+uint32_t keel_std_decision_log_kind(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->kind : 0;
+}
+
+uint64_t keel_std_decision_log_subject(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->subject : 0;
+}
+
+uint64_t keel_std_decision_log_value(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->value : 0;
+}
+
+int64_t keel_std_decision_log_payload_len(int64_t log, int64_t index) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d ? d->payload_len : 0;
+}
+
+int64_t keel_std_decision_log_payload_byte(int64_t log, int64_t index, int64_t offset) {
+    const keel_sim_decision_t* d = std_decision_at(log, index);
+    return d && offset >= 0 && offset < d->payload_len ? d->payload[offset] : -1;
+}
+
+uint64_t keel_std_decision_log_hash(int64_t log) {
+    return keel_sim_decision_log_hash((const keel_sim_decision_log_t*)(intptr_t)log);
+}
+
+const char* keel_std_decision_log_format_json(int64_t handle) {
+    const keel_sim_decision_log_t* log = (const keel_sim_decision_log_t*)(intptr_t)handle;
+    size_t len = keel_sim_decision_log_format_json(log, NULL, 0);
+    char* json = keel_rt_alloc_cstr(len);
+    if (!json) return "";
+    keel_sim_decision_log_format_json(log, json, len + 1);
+    return json;
+}
+
+typedef struct {
+    keel_std_sim_replay_fn fn;
+    int64_t context;
+} std_sim_replay_t;
+
+static bool std_sim_replay(const keel_sim_decision_log_t* candidate, void* ctx, keel_sim_replay_outcome_t* outcome) {
+    const std_sim_replay_t* replay = ctx;
+    return replay->fn((int64_t)(intptr_t)candidate, replay->context, (int64_t)(intptr_t)outcome) == 1;
+}
+
+void keel_std_sim_report_failure(int64_t outcome, uint64_t invariant_id, uint64_t fail_site) {
+    keel_sim_replay_outcome_t* out = (keel_sim_replay_outcome_t*)(intptr_t)outcome;
+    if (out) *out = (keel_sim_replay_outcome_t){true, invariant_id, fail_site};
+}
+
+int64_t keel_std_sim_shrink(int64_t log, keel_std_sim_replay_fn replay, int64_t context,
+                            uint64_t invariant_id, uint64_t fail_site) {
+    if (!log || !replay) return 0;
+    keel_sim_shrink_result_t* result = malloc(sizeof(*result));
+    if (!result) return 0;
+    std_sim_replay_t ctx = {replay, context};
+    if (keel_sim_shrink_decisions((const keel_sim_decision_log_t*)(intptr_t)log, std_sim_replay, &ctx,
+                                  invariant_id, fail_site, result)) return (int64_t)(intptr_t)result;
+    free(result);
+    return 0;
+}
+
+void keel_std_sim_shrink_destroy(int64_t result) {
+    free((void*)(intptr_t)result);
+}
+
+int64_t keel_std_sim_shrink_log(int64_t handle) {
+    const keel_sim_shrink_result_t* result = (const keel_sim_shrink_result_t*)(intptr_t)handle;
+    return (int64_t)(intptr_t)&result->log;
+}
+
+int64_t keel_std_sim_shrink_original_steps(int64_t handle) {
+    return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->original_steps;
+}
+
+int64_t keel_std_sim_shrink_candidates_tested(int64_t handle) {
+    return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->candidates_tested;
 }
 #endif
