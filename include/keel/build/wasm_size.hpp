@@ -2,6 +2,7 @@
 
 #include "keel/build/tidy.hpp"
 #include "keel/build/wasm_chunks.hpp"
+#include "keel/build/wasm_split.hpp"
 #include "keel/sema/json.hpp"
 
 #include <algorithm>
@@ -512,22 +513,16 @@ inline WasmLayer classify(std::string_view package, bool leaf) {
 }
 
 struct TraceOwners {
-    std::string entry;
+    WasmTraceSymbols metadata;
     std::map<std::string, std::string, std::less<>> functions;
 };
 
 inline TraceOwners trace_owners(const fs::path& path) {
-    const auto text = read_file(path);
-    const auto document = JsonReader(text).read();
-    if (document.at("schema").text() != "keel.wasm-trace-symbols.v1" ||
-        !std::holds_alternative<Json::Array>(document.at("functions").value))
-        throw std::runtime_error("invalid WASM trace symbols: " + path.string());
-    TraceOwners result{document.at("entry").text(), {}};
-    for (const auto& function : document.at("functions").items()) {
-        auto name = function.at("name").text();
-        auto package = function.at("package").text();
-        if (name.empty() || package.empty() || !result.functions.emplace("keel_fn_" + name, package).second)
-            throw std::runtime_error("invalid or duplicate WASM trace function: " + name);
+    TraceOwners result{WasmTraceSymbols::parse(read_file(path)), {}};
+    for (const auto& function : result.metadata.functions) {
+        if (function.name.empty() || function.package.empty() ||
+            !result.functions.emplace("keel_fn_" + function.name, function.package).second)
+            throw std::runtime_error("invalid or duplicate WASM trace function: " + function.name);
     }
     return result;
 }
@@ -656,7 +651,13 @@ inline void write_gzip(std::ostream& output, std::optional<uint64_t> gzip) {
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(path.string() + ": " + error.what());
         }
-        if (monolithic && !owners.entry.empty()) chunk.package = owners.entry;
+        if (monolithic && symbols_path) {
+            const auto& metadata = owners.metadata;
+            if (metadata.build_id != metadata.fingerprint(build::blake3_hex(bytes)))
+                throw std::runtime_error("WASM trace sidecar build_id mismatch: " + symbols_path->string() +
+                                         " does not match " + path.string());
+            if (!metadata.entry.empty()) chunk.package = metadata.entry;
+        }
         const bool split_bodies = monolithic && symbols_path && !module.dylink_memory;
 
         chunk.raw_bytes = module.raw_bytes;
