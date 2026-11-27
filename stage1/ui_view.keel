@@ -1,0 +1,137 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import aggregates
+import move_flow
+import hir_frontend
+
+const UI_TRACKED: i64 = 1
+const UI_COMPUTE: i64 = 2
+const UI_RENDER: i64 = 4
+
+fn ui_in_view(st: CompilerState) -> bool {
+    let id = read_state_cell(st.current_fn_id)
+    return id >= 0 && fn_is_view(st, id)
+}
+
+fn ui_view_run_once(st: CompilerState) -> bool {
+    return ui_in_view(st) && read_state_cell(st.closure_captures) == 0
+}
+
+fn ui_subset_error(st: CompilerState, pos: i64, operation: String) {
+    report_error_at(st, pos, "E_UI_VIEW_SUBSET", "`@view` function cannot contain " ++ operation)
+}
+
+fn ui_suspend_error(st: CompilerState, pos: i64, name: String) {
+    report_error_at(st, pos, "E_UI_SUSPENDING_VIEW", "`@view` function cannot call suspendable function `" ++ name ++ "`")
+}
+
+fn ui_effect_write_error(st: CompilerState, pos: i64) {
+    report_error_at(st, pos, "E_UI_EFFECT_COMPUTE_WRITE", "`create_effect` compute closure cannot write a signal")
+}
+
+fn ui_rx_type(st: CompilerState, ty: i64) -> bool {
+    let kind = aggregate_kind(st, ty)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return false }
+    let name = aggregate_base_name(st, ty)
+    return str_eq(name, "Rx") || str_eq(name, "Signal")
+}
+
+fn ui_check_rx_method(st: CompilerState, pos: i64, owner: i64) {
+    if !ui_rx_type(st, owner) { return }
+    let name = token_text(st, pos)
+    let mode = read_state_cell(st.ui_closure_mode)
+    if str_eq(name, "get") && ui_in_view(st) && !has_decl_flag(mode, UI_TRACKED) {
+        report_error_at(st, pos, "E_UI_UNTRACKED_RX", "untracked reactive read in `@view`; use `memo`, `Rx.bind`, or `.peek_once()`")
+    }
+    if str_eq(name, "set") {
+        if has_decl_flag(mode, UI_COMPUTE) {
+            ui_effect_write_error(st, pos)
+        } else if ui_view_run_once(st) {
+            ui_subset_error(st, pos, "a write to external mutable state")
+        }
+    }
+}
+
+fn ui_external_place(st: CompilerState, id: i64, projected: bool) -> bool {
+    if id < read_state_cell(st.parameter_count) { return true }
+    let ty = var_type(st, id)
+    return projected && (pointee_type(st, ty) != ty || slice_is_mutable(st, ty))
+}
+
+fn ui_check_write_call(st: CompilerState, pos: i64, id: i64, operands: i64) {
+    let name = token_text(st, pos)
+    let setter = str_eq(name, "set_i64") || str_eq(name, "set_str") ||
+        str_eq(name, "set_bool") || str_eq(name, "set_f64")
+    if setter && has_decl_flag(read_state_cell(st.ui_closure_mode), UI_COMPUTE) {
+        ui_effect_write_error(st, pos)
+    }
+    if !ui_view_run_once(st) { return }
+    if setter {
+        ui_subset_error(st, pos, "a write to external mutable state")
+        return
+    }
+    let values = ivec_get(operands, 0)
+    let mutations = ivec_get(st.fn_param_mut, id)
+    let mut i = 0
+    while i < svec_len(values) && i < ivec_len(mutations) {
+        if ivec_get(mutations, i) != 0 {
+            let binding = operand_binding(st, svec_get(values, i), true)
+            if binding >= 0 && ui_external_place(st, binding, true) {
+                ui_subset_error(st, pos, "a write to external mutable state")
+                return
+            }
+        }
+        i += 1
+    }
+}
+
+fn ui_mark_call_closure(st: CompilerState, call: i64, owner: i64) {
+    if read_state_cell(st.has_ui_views) == 0 { return }
+    let name = token_text(st, call)
+    let bind = str_eq(name, "bind") && ui_rx_type(st, owner)
+    let compute = owner < 0 && str_eq(name, "create_effect")
+    if !compute && !(ui_in_view(st) && (bind || (owner < 0 && str_eq(name, "memo")))) { return }
+    let mut pos = cur_pos(st)
+    // Rx.bind takes the assigned slot before the snapshot closure.
+    if bind && ivec_get(st.tok_kinds, pos) != 16 && ivec_get(st.tok_kinds, pos) != 124 {
+        let mut depth = 0
+        while ivec_get(st.tok_kinds, pos) != 0 {
+            let kind = ivec_get(st.tok_kinds, pos)
+            if depth == 0 && kind == 41 { return }
+            if depth == 0 && kind == 44 { pos += 1; break }
+            if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+            if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+            pos += 1
+        }
+    }
+    ui_mark_closure(st, pos, if compute { UI_COMPUTE } else { UI_TRACKED })
+}
+
+fn ui_mark_render_closure(st: CompilerState, ty: i64, field: String, pos: i64) {
+    if ((str_eq(field, "then_view") || str_eq(field, "else_view")) && declaration_in_package(st, ty, "std.ui", "WhenProps")) ||
+        (str_eq(field, "render") && declaration_in_package(st, ty, "std.ui", "EachProps")) ||
+        (str_eq(field, "render_row") && declaration_in_package(st, ty, "std.ui", "VirtualListProps")) {
+        ui_mark_closure(st, pos, UI_RENDER)
+    }
+}
+
+fn ui_mark_closure(st: CompilerState, start: i64, mode: i64) {
+    let mut pos = start
+    while ivec_get(st.tok_kinds, pos) == 40 { pos += 1 }
+    let kind = ivec_get(st.tok_kinds, pos)
+    if kind == 16 || kind == 124 {
+        let _site = ivec_push(st.ui_closure_sites, pos)
+        let _mode = ivec_push(st.ui_closure_sites, mode)
+    }
+}
+
+fn ui_closure_at(st: CompilerState, pos: i64) -> i64 {
+    let mut i = ivec_len(st.ui_closure_sites)
+    while i >= 2 {
+        i -= 2
+        if ivec_get(st.ui_closure_sites, i) == pos { return ivec_get(st.ui_closure_sites, i + 1) }
+    }
+    return 0
+}
