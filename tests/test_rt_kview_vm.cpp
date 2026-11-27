@@ -503,6 +503,307 @@ void test_control_flow() {
           "empty Each emits no item");
 }
 
+struct PackageSigner {
+    std::array<uint8_t, KEEL_ED25519_SEED_SIZE> seed{11, 52, 93};
+    KeelViewTrustedRoot root{{'k', 'v', 'i', 'e', 'w', '-', 'v', 'm'}, {}};
+
+    PackageSigner() { keel_ed25519_public_key_from_seed(root.public_key, seed.data()); }
+
+    Bytes sign(const Bytes& payload) const {
+        constexpr size_t signature = 5 + KEEL_VPKG_KEY_ID_SIZE;
+        constexpr size_t lengths = signature + KEEL_ED25519_SIGNATURE_SIZE;
+        constexpr std::string_view manifest = R"({"name":"vm-test"})";
+        Bytes package(KEEL_VPKG_HEADER_SIZE);
+        std::memcpy(package.data(), "KVPK", 4);
+        package[4] = KEEL_VPKG_VERSION;
+        std::copy(std::begin(root.key_id), std::end(root.key_id), package.begin() + 5);
+        const auto write_length = [&](size_t offset, size_t size) {
+            for (unsigned i = 0; i < 4; ++i)
+                package[offset + i] = static_cast<uint8_t>(size >> (i * 8));
+        };
+        write_length(lengths, payload.size());
+        write_length(lengths + 4, manifest.size());
+        package.insert(package.end(), manifest.begin(), manifest.end());
+        package.insert(package.end(), payload.begin(), payload.end());
+        Bytes message(package.begin(), package.begin() + signature);
+        message.insert(message.end(), package.begin() + lengths, package.end());
+        keel_ed25519_sign(package.data() + signature, seed.data(), message.data(), message.size());
+        return package;
+    }
+};
+
+struct SignedModule {
+    Bytes package;
+    KeelKviewModule module{};
+    Verification verification;
+
+    SignedModule(const PackageSigner& signer, const ViewHirUnit& hir, Verification verifier)
+        : verification(std::move(verifier)) {
+        KviewEncodeOptions options;
+        options.required_features = FEAT_SANDBOX_PKG;
+        const auto payload = encode_kview_module(hir, options);
+        package = signer.sign(payload);
+        KeelViewPackageStatus envelope{};
+        const auto status = keel_kview_prepare_package(&module, package.data(), package.size(),
+                                                      &signer.root, 1, verify, &verification, &envelope);
+        if (status != KEEL_KVIEW_OK)
+            throw std::runtime_error("Signed module rejected: " + verification.diagnostic);
+        check(envelope == KEEL_VPKG_OK && verification.calls == 1 && verification.sandbox &&
+                  verification.bytes == package.data() + package.size() - payload.size() &&
+                  verification.size == payload.size(),
+              "sandbox verifier sees exactly the signed payload");
+    }
+};
+
+KeelKviewStatus sandbox_frame(const KeelKviewModule& module, const KeelKviewHost& host,
+                             KeelViewBudget& budget, Arena& arena, KeelKviewFrame& frame) {
+    // The transport uses schema slots even when a populated Owner is supplied.
+    const uint64_t unrelated_owner = UINT64_C(0xdeadbeef);
+    const KeelKviewBinding binding{&module, &unrelated_owner, sizeof(unrelated_owner), owner_id};
+    keel_view_budget_begin_event(&budget);
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    heap_calls.store(0, std::memory_order_relaxed);
+    watch_heap.store(true, std::memory_order_relaxed);
+#endif
+    const auto status = keel_kview_execute(&binding, &host, &budget, arena.data(), arena.size(), &frame);
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    watch_heap.store(false, std::memory_order_relaxed);
+    check(heap_calls.load(std::memory_order_relaxed) == 0, "sandbox frame makes no heap allocations");
+#endif
+    check(frame.stats.heap_allocs == 0 && frame.stats.steps_executed == budget.event_steps_used,
+          "sandbox frame reports exact charged steps");
+    if (status != KEEL_KVIEW_OK)
+        check(frame.ops == nullptr && frame.op_count == 0, "failed sandbox frame is never published");
+    return status;
+}
+
+void test_signed_packages() {
+    const PackageSigner signer;
+    auto hir = unit({field(500, GermanString24, 8, 4096, sizeof(keel_str_t))});
+    hir.callback_imports = {{121, 74, CallbackRole::EventVoid, true, "activate"}};
+    auto root = node(1, View);
+    root.rx_bindings = {as_text({expr(ReadField, 0)})};
+    root.event_bindings = {{42, 0}};
+    root.children = {{ChildKind::Node, 1, kNoIndex, 0, {}}};
+    auto image = node(2, Image);
+    constexpr std::string_view allowed_url = "https://images.example.test/path";
+    image.props = {text_prop(std::string(allowed_url))};
+    hir.templates = {{1, {root, image}}};
+    auto verification = verifier_for(hir);
+    verification.registry.callback_imports = {{hir.callback_imports[0], {}, std::nullopt}};
+    const SignedModule signed_view(signer, hir, verification);
+
+    struct HostData { unsigned invocations = 0; } data;
+    KeelKviewHost host{};
+    host.context = &data;
+    host.generation = 11;
+    // An ordinary text value that resembles a URL must still render as text.
+    static constexpr std::string_view caption = "https://unlisted.test/visible-as-text";
+    host.read_slot = [](void*, KeelKviewLocation loc, uint64_t owner_type, uint32_t field_id,
+                        KeelKviewCodec codec, KeelKviewValue* out) {
+        if (owner_type != owner_id || field_id != 500 || codec != KEEL_KVIEW_STRING ||
+            loc.scope || loc.structural_slot_id != 1) return false;
+        *out = {codec, 0, {caption.data(), caption.size()}};
+        return true;
+    };
+    host.resolve_callback = [](void*, uint64_t id, uint64_t signature, KeelKviewCallbackRole role,
+                               KeelKviewCallback* out) {
+        if (id != 121 || signature != 74 || role != KEEL_KVIEW_EVENT_VOID) return false;
+        *out = {nullptr, 0, {}, true,
+            [](void* context, KeelKviewLocation loc, const KeelKviewValue*, size_t count,
+               KeelKviewValue* result) {
+                if (loc.scope || loc.structural_slot_id != 1 || count || result) return false;
+                ++static_cast<HostData*>(context)->invocations;
+                return true;
+            }};
+        return true;
+    };
+
+    const char* hosts[] = {"images.example.test"};
+    KeelViewBudget budget;
+    keel_view_budget_init(&budget, hosts, std::size(hosts));
+    budget.max_view_nodes = 2;
+    budget.max_view_depth = 2;
+    Arena arena;
+    KeelKviewFrame frame{};
+    for (unsigned i = 0; i < 2; ++i) {
+        check(sandbox_frame(signed_view.module, host, budget, arena, frame) == KEEL_KVIEW_OK &&
+                  budget.live_view_nodes == 2 && budget.current_depth == 0 &&
+                  frame.stats.nodes_emitted == 2 &&
+                  text_ops(frame) == std::vector<std::string_view>{caption, allowed_url},
+              "signed image and schema slot render at exact quota");
+    }
+    const auto event = std::ranges::find(ops(frame), KEEL_KVIEW_BIND_EVENT, &KeelKviewOp::kind);
+    check(event != ops(frame).end() && event->data.event.sandboxed, "sandbox event token");
+    check(keel_kview_dispatch_event(&host, nullptr, &*event, nullptr, 0) == KEEL_KVIEW_INVALID_ARGUMENT,
+          "package dispatch requires budget");
+    check(keel_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KEEL_KVIEW_OK &&
+              data.invocations == 1, "permitted package callback runs");
+    budget.max_event_steps = budget.event_steps_used;
+    check(keel_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KEEL_KVIEW_STEP_LIMIT &&
+              data.invocations == 1, "exhausted package event cannot dispatch");
+    const KeelKviewBinding binding{&signed_view.module, nullptr, 0, 0};
+    check(keel_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) ==
+              KEEL_KVIEW_INVALID_ARGUMENT && !frame.ops, "package execution requires budget");
+
+    KeelKviewModule refused = signed_view.module;
+    Bytes tampered = signed_view.package;
+    tampered.back() ^= 1;
+    KeelViewPackageStatus envelope{};
+    check(keel_kview_prepare_package(&refused, tampered.data(), tampered.size(), &signer.root, 1,
+                                   verify, &verification, &envelope) == KEEL_KVIEW_PACKAGE_REJECTED &&
+              envelope == KEEL_VPKG_ERR_BAD_SIG && verification.calls == 0 && !refused.mode,
+          "tampered package never reaches the bytecode verifier");
+
+    // Without a sandbox feature flag, only the verifier's explicit mode
+    // blocks this private callback in the otherwise valid module.
+    hir.callback_imports[0].package_callable = false;
+    const auto private_payload = encode_kview_module(hir);
+    check(bool(verify_kview_module(private_payload, verification.registry, false)),
+          "private callback is valid for native use");
+    const auto private_package = signer.sign(private_payload);
+    check(keel_kview_prepare_package(&refused, private_package.data(), private_package.size(), &signer.root,
+                                   1, verify, &verification, &envelope) == KEEL_KVIEW_MODULE_REJECTED &&
+              envelope == KEEL_VPKG_OK && verification.calls == 1 && verification.sandbox && !refused.mode,
+          "valid signature cannot authorize a sandbox-private callback");
+    const auto& authenticated = signed_view.verification;
+    check(keel_kview_prepare_native(&refused, authenticated.bytes, authenticated.size, verify,
+                                  &verification) == KEEL_KVIEW_MODULE_REJECTED && !refused.mode,
+          "package-only bytecode cannot enter native mode");
+}
+
+void test_sandbox_limits() {
+    const PackageSigner signer;
+    KeelKviewHost host{};
+    Arena arena;
+    KeelKviewFrame frame{};
+    KeelViewBudget budget;
+    const char* hosts[] = {"images.example.test"};
+    keel_view_budget_init(&budget, hosts, std::size(hosts));
+    budget.live_view_nodes = 2;
+    budget.current_depth = 1;
+    const auto check_failure = [&](const KeelKviewModule& module, KeelKviewStatus expected) {
+        check(sandbox_frame(module, host, budget, arena, frame) == expected,
+              "sandbox breach returns its exact status");
+        check(budget.live_view_nodes == 2 && budget.current_depth == 1,
+              "sandbox failure preserves the last live tree and outer depth");
+    };
+
+    auto hir = unit();
+    hir.templates = {{1, {node(1, View), node(2, Overlay), node(3, Canvas)}}};
+    const SignedModule too_many_nodes(signer, hir, verifier_for(hir));
+    budget.max_view_nodes = 2;
+    check_failure(too_many_nodes.module, KEEL_KVIEW_NODE_LIMIT);
+    check(frame.stats.nodes_emitted == 2 && frame.stats.steps_executed == 5, "third create is metered");
+
+    budget.max_event_steps = 1;
+    check_failure(too_many_nodes.module, KEEL_KVIEW_STEP_LIMIT);
+    check(frame.stats.nodes_emitted == 1 && frame.stats.steps_executed == 1, "next opcode is blocked");
+    budget.max_event_steps = 100;
+
+    auto root = node(1, View);
+    root.children = {{ChildKind::When, 2, kNoIndex, 3, {scalar(Bool, 1)}}};
+    hir.templates = {{1, {root}}, {2, {}}};
+    const SignedModule empty_branch(signer, hir, verifier_for(hir));
+    budget.max_view_depth = 2;
+    check_failure(empty_branch.module, KEEL_KVIEW_DEPTH_LIMIT);
+    check(frame.stats.nodes_emitted == 1, "empty template still consumes depth");
+
+    root.children = {{ChildKind::Each, 2, kNoIndex, 3, {scalar(U32, UINT32_MAX)}}};
+    hir.templates = {{1, {root}}, {2, {}}};
+    const SignedModule empty_loop(signer, hir, verifier_for(hir));
+    budget.max_view_depth = 30;
+    check_failure(empty_loop.module, KEEL_KVIEW_STEP_LIMIT);
+    check(frame.stats.nodes_emitted == 1, "empty Each is still subject to steps");
+
+    root.children = {{ChildKind::View, 0, kNoIndex, 3, {}}};
+    hir.templates = {{1, {root}}};
+    hir.child_imports = {{52, 93, "recursive_child"}};
+    SignedModule recursive_child(signer, hir, verifier_for(hir));
+    host.context = &recursive_child.module;
+    host.resolve_child = [](void* context, KeelKviewLocation loc, uint64_t id, uint64_t hash,
+                            KeelKviewBinding* out) {
+        if (loc.structural_slot_id != 3 || id != 52 || hash != 93) return false;
+        *out = {static_cast<const KeelKviewModule*>(context), nullptr, 0, 0};
+        return true;
+    };
+    budget.max_view_depth = 4;
+    check_failure(recursive_child.module, KEEL_KVIEW_DEPTH_LIMIT);
+    check(frame.stats.nodes_emitted == 2, "recursive imported child stays within combined depth");
+
+    const auto native_bytes = encode_kview_module(hir);
+    auto native_verifier = verifier_for(hir);
+    auto native_child = native_module(native_bytes, native_verifier);
+    host.context = &native_child;
+    check_failure(recursive_child.module, KEEL_KVIEW_BINDING_ERROR);
+    check(frame.stats.nodes_emitted == 1, "package cannot invoke a native-only child");
+
+    host = {};
+    budget.max_view_depth = 30;
+    constexpr std::string_view disallowed = "https://unlisted.test/image";
+    enum class Write { Literal, Platform, Style, Reactive, EmbeddedNul, HostSink };
+    for (auto write : {Write::Literal, Write::Platform, Write::Style, Write::Reactive,
+                       Write::EmbeddedNul, Write::HostSink}) {
+        auto url_hir = unit();
+        auto image = node(1, Image);
+        switch (write) {
+            case Write::Literal:
+                image.props = {text_prop(std::string(disallowed))};
+                break;
+            case Write::Platform:
+                image.platform_bags = {{PLATFORM_SIM, {text_prop(std::string(disallowed))}}};
+                host.platform_mask = PLATFORM_SIM;
+                break;
+            case Write::Style:
+                url_hir.style_constants = {{{text_prop(std::string(disallowed))}}};
+                image.style_idx = 0;
+                break;
+            case Write::Reactive:
+                image.rx_bindings = {as_text({string("https://"), string("unlisted.test/image"), expr(Concat)})};
+                break;
+            case Write::EmbeddedNul: {
+                constexpr char url[] = "https://images.example.test/a\0trailing-data";
+                image.props = {text_prop(std::string(url, sizeof(url) - 1))};
+                break;
+            }
+            case Write::HostSink:
+                image.primitive = Input;
+                image.props = {text_prop(std::string(disallowed))};
+                host.is_url_property = [](void*, KeelKviewPrimitive primitive, uint16_t property) {
+                    return primitive == KEEL_KVIEW_INPUT && property == static_cast<uint16_t>(PropertyId::Text);
+                };
+                break;
+        }
+        url_hir.templates = {{1, {std::move(image)}}};
+        const SignedModule denied(signer, url_hir, verifier_for(url_hir));
+        check_failure(denied.module, KEEL_KVIEW_EGRESS_DENIED);
+    }
+
+    constexpr uint32_t nesting = 24;
+    auto deep_hir = unit();
+    ViewTemplate deep{1, {}};
+    for (uint32_t i = 0; i < nesting; ++i) {
+        auto view = node(i, View);
+        if (i + 1 < nesting) view.children = {{ChildKind::Node, i + 1, kNoIndex, 0, {}}};
+        deep.nodes.push_back(std::move(view));
+    }
+    ReactiveBinding sum{PropertyId::Items, DIRTY_TREE, {}};
+    for (uint32_t i = 0; i < nesting; ++i) sum.expression.push_back(scalar(U32, 1));
+    for (uint32_t i = 1; i < nesting; ++i) sum.expression.push_back(expr(Add));
+    deep.nodes.back().rx_bindings.push_back(std::move(sum));
+    deep_hir.templates.push_back(std::move(deep));
+    const SignedModule deep_package(signer, deep_hir, verifier_for(deep_hir));
+    budget.max_view_nodes = nesting;
+    budget.max_view_depth = 18;
+    check_failure(deep_package.module, KEEL_KVIEW_DEPTH_LIMIT);
+    check(frame.stats.nodes_emitted == 17, "direct node nesting grows until the depth limit");
+    budget.max_view_depth = nesting + 1;
+    check(sandbox_frame(deep_package.module, host, budget, arena, frame) == KEEL_KVIEW_OK &&
+              budget.current_depth == 1 && budget.live_view_nodes == nesting &&
+              prop(frame, PropertyId::Items).data.value.bits == nesting,
+          "larger node and expression stacks remain in the frame arena");
+}
+
 } // namespace
 
 int main() {
@@ -513,9 +814,12 @@ int main() {
 #endif
         test_native_fields();
         test_arithmetic_errors();
-        test_control_flow();
         std::puts("PASS native offsets, German Strings, frame ownership and zero heap allocations");
+        test_control_flow();
         std::puts("PASS When, keyed Each, CHLD and CIMP");
+        test_signed_packages();
+        test_sandbox_limits();
+        std::puts("PASS signed package admission, sandbox budgets and egress");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());
         return 1;
