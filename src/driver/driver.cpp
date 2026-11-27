@@ -1567,8 +1567,7 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
 }
 
 
-// The bundled Stage-1-only packages require the self-hosted frontend. The
-// snapshot describes the same inputs as KIR, including the resolved import paths.
+// The Stage-1 snapshot describes the same inputs as KIR, including the resolved import paths.
 int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overlay,
                         const ProjectImportContext& project, std::string_view kir) {
     if (kir.empty()) {
@@ -1857,12 +1856,12 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         return diag.has_errors() ? 1 : 0;
     }
     if (!analysis->semantics || diag.has_errors()) {
-        if (layered && !opts.emit_bmeta && std::ranges::any_of(prog.sources, [](const auto& source) {
+        if (layered && !opts.emit_bmeta && (!stage1_kir.empty() || std::ranges::any_of(prog.sources, [](const auto& source) {
                 const auto directory = fs::path(source->path()).parent_path();
                 return std::ranges::any_of(build::wasm_standard_packages, [&](std::string_view name) {
                     return needs_stage1_wasm_frontend(name) && directory == wasm_standard_source(name).parent_path();
                 });
-            })) {
+            }))) {
             try {
                 return execute_wasm_stage1(opts, overlay, project, stage1_kir);
             } catch (const std::exception& error) {
