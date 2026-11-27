@@ -449,22 +449,23 @@ test("exact events decode percent captures and register event types introduced b
   const root = parseHTML(`<main><!--k:1--><button data-keel-node="events"
     data-keel-msg="legacy:go" data-keel-on-click="named:click:%7B%22name%22%3A%22caf%C3%A9%22%7D"
     data-keel-on-input="named:input:42" data-keel-on-blur="named:blur:YWJj"
+    data-keel-on-change="named:change:%5Bplain%20text"
     data-keel-on-focus="named:focus:%E0%A4%A">Go</button><!--/k:1--></main>`)
   const calls = []
   const loads = []
   const state = resumeKeelRoot(root, {
     loadChunk(chunk) {
       loads.push(chunk)
-      return Object.fromEntries(["click", "input", "blur", "focus", "paint-ready"].map(type =>
+      return Object.fromEntries(["click", "input", "blur", "change", "focus", "paint-ready"].map(type =>
         [type, capture => calls.push([type, capture])]))
     },
   })
   const button = state.nodes.get("events")
-  for (const type of ["click", "input", "blur", "focus"])
+  for (const type of ["click", "input", "blur", "change", "focus"])
     button.dispatchEvent(new KeelEvent(type, {bubbles: false}))
   await settle()
   assert.deepEqual(loads, ["named"])
-  assert.deepEqual(calls, [["click", {name: "café"}], ["input", 42], ["blur", "YWJj"]])
+  assert.deepEqual(calls, [["click", {name: "café"}], ["input", 42], ["blur", "YWJj"], ["change", "[plain text"]])
 
   const inserted = parseHTML('<i data-keel-on-paint-ready="named:paint-ready:true"></i>')
   applyMountBatch(state, [{op: OP_INSERT_NODE, slot: 1, node: inserted}])
@@ -733,7 +734,7 @@ test("reactive patches cover SSR web attributes and CSS properties", () => {
 })
 
 test("dispose removes delegated listeners and resume remains zero-remount", async () => {
-  const root = parseHTML(`<main><button data-keel-node="go" data-keel-msg="chunk:cb:now">Go</button></main>`)
+  const root = parseHTML(`<main><!--k:1--><button data-keel-node="go" data-keel-msg="chunk:cb:now">Go</button><!--/k:1--></main>`)
   let loads = 0
   const state = resumeKeelRoot(root, {
     loadChunk() {
@@ -744,6 +745,10 @@ test("dispose removes delegated listeners and resume remains zero-remount", asyn
   assert.equal(root.listeners.click.length, 1)
   state.dispose()
   assert.equal(Object.values(root.listeners).every(list => list.length === 0), true)
+  const inserted = parseHTML('<button data-keel-on-focus="chunk:cb:late"></button>')
+  applyMountBatch(state, [{op: OP_INSERT_NODE, slot: 1, node: inserted}])
+  assert.equal(inserted.parentNode, root)
+  assert.equal(root.listeners.focus, undefined)
   root.childNodes.find(node => node.nodeType === 1).click()
   await settle()
   assert.equal(loads, 0)

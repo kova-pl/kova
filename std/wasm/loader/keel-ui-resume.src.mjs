@@ -7,6 +7,8 @@ export const OP_REPLACE_SLOT = 4, OP_INSERT_NODE = 5, OP_MOVE_NODE = 6, OP_REMOV
 
 const unsafe = /^(?:__proto__|constructor|prototype)$/
 const eventPrefix = "data-keel-on-"
+const legacyEvent = "data-keel-msg"
+const structured = /^\s*[{[]/
 const element = node => node?.nodeType === 1
 const children = node => Array.from(node.childNodes)
 const attr = (node, name) => node.getAttribute(name)
@@ -18,24 +20,20 @@ const count = (state, tier) => {
   state[tiers[tier]] = ++state.trace[tiers[tier]]
 }
 
-function parseCapture(text) {
-  return JSON.parse(text, (key, value) => {
-    if (unsafe.test(key)) throw new Error()
-    return value
-  })
-}
-
-function captureValue(text) {
+function captureValue(text, legacy = false) {
   try {
-    return parseCapture(text)
+    return JSON.parse(text, (key, value) => {
+      if (unsafe.test(key)) throw new Error()
+      return value
+    })
   } catch (error) {
-    if (!(error instanceof SyntaxError) || /^\s*[{[]/.test(text)) throw error
+    if (!(error instanceof SyntaxError) || (legacy && structured.test(text))) throw error
     return text
   }
 }
 
 function legacyCapture(text) {
-  if (/^[{[]/.test(text)) return parseCapture(text)
+  if (structured.test(text)) return captureValue(text, true)
   let decoded
   try {
     const bytes = atob(text.replace(/-/g, "+").replace(/_/g, "/"))
@@ -43,7 +41,7 @@ function legacyCapture(text) {
   } catch {
     return text
   }
-  return captureValue(decoded)
+  return captureValue(decoded, true)
 }
 
 async function dispatch(state, record, target, event, exact) {
@@ -64,12 +62,12 @@ async function dispatch(state, record, target, event, exact) {
 }
 
 function listen(state, type) {
-  if (state.listeners.has(type)) return
+  if (state.disposed || state.listeners.has(type)) return
   const listener = event => {
     for (let node = event.target; node; node = node.parentNode) {
       if (element(node)) {
         const exact = attr(node, eventPrefix + type)
-        const record = exact ?? attr(node, "data-keel-msg")
+        const record = exact ?? attr(node, legacyEvent)
         if (record !== null) return dispatch(state, record, node, event, exact !== null).catch(() => {})
       }
       if (node === state.root) break
@@ -93,6 +91,7 @@ class Occurrences extends Map {
   byId = new Map()
 
   get(id, scope) {
+    if (id == null) return
     id = String(id)
     if (scope == null) return super.get(id)
     const entries = this.byId.get(id)?.get(JSON.stringify(scope))
@@ -171,14 +170,14 @@ function indexSubtree(state, nodes, scope) {
       const id = localId(node)
       if (id) state.entries.set(node, state.nodes.add(id, scope, node))
       for (const name of node.getAttributeNames()) {
-        if (name === "data-keel-msg") {
+        if (name === legacyEvent) {
           for (const type of ["click", "input", "change", "submit", "keydown"]) listen(state, type)
         } else if (name.startsWith(eventPrefix)) {
           const type = name.slice(eventPrefix.length)
           if (/^[a-z][a-z0-9-]*$/.test(type)) listen(state, type)
         }
       }
-      indexSubtree(state, children(node), scope)
+      indexSubtree(state, node.childNodes, scope)
     }
   }
 }
@@ -187,7 +186,7 @@ function unindexSubtree(state, node) {
   state.entries.get(node)?.()
   state.entries.delete(node)
   state.rows.delete(node)
-  for (const child of children(node)) unindexSubtree(state, child)
+  for (const child of node.childNodes) unindexSubtree(state, child)
 }
 
 export function resumeKeelRoot(root, options = {}) {
@@ -241,7 +240,7 @@ function patchNode(state, op) {
       else if (node.tagName === "INPUT") node.value = text
       else {
         const id = localId(node)
-        const ranges = Array.from(pairAnchors(children(node)).values())
+        const ranges = Array.from(pairAnchors(node.childNodes).values())
         const matches = ranges.filter(range => range.id === id && range.end)
         if (matches.length !== 1) return
         const range = matches[0]
