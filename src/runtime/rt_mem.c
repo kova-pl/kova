@@ -1496,19 +1496,22 @@ void keel_fixed_buf_alloc_reset(keel_fixed_buf_alloc_t* fba) { fba->offset = 0; 
 
 static void* fba_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
     keel_fixed_buf_alloc_t* fba = (keel_fixed_buf_alloc_t*)ctx;
-    if (!fba || layout.size == 0 || !is_pow2(layout.align)) {
+    if (!fba || !fba->buf || layout.size == 0 || !is_pow2(layout.align)) {
         if (err) *err = KEEL_ALLOC_INVALID_LAYOUT;
         return NULL;
     }
-    size_t aligned_off = (fba->offset + layout.align - 1) & ~(layout.align - 1);
-    if (aligned_off + layout.size > fba->cap) {
+    size_t offset = fba->offset;
+    uintptr_t address = (uintptr_t)fba->buf + offset;
+    size_t padding = (size_t)(0 - address) & (layout.align - 1);
+    if (offset > fba->cap || padding > fba->cap - offset ||
+        layout.size > fba->cap - offset - padding) {
         if (err) *err = KEEL_ALLOC_OOM;
         return NULL;
     }
-    void* p = fba->buf + aligned_off;
+    size_t aligned_off = offset + padding;
     fba->offset = aligned_off + layout.size;
     if (err) *err = KEEL_ALLOC_OK;
-    return p;
+    return fba->buf + aligned_off;
 }
 
 static bool fba_try_resize_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {

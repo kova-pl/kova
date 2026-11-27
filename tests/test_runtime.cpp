@@ -510,13 +510,14 @@ static void test_rt_sim_universe_net_and_storage() {
 
 static void test_rt_std_alloc_and_chunk_pool() {
     // 1. FixedBufferAllocator (@no_alloc stack buffer)
-    uint8_t stack_buf[64];
+    alignas(16) uint8_t stack_buf[65];
     keel_fixed_buf_alloc_t fba;
-    keel_fixed_buf_alloc_init(&fba, stack_buf, sizeof(stack_buf));
+    keel_fixed_buf_alloc_init(&fba, stack_buf + 1, sizeof(stack_buf) - 1);
     keel_allocator_t fa = keel_fixed_buf_allocator(&fba);
     keel_alloc_err_t err = KEEL_ALLOC_OK;
     void* p1 = fa.alloc(fa.ctx, {32, 16}, &err);
-    check(p1 != nullptr && err == KEEL_ALLOC_OK && ((uintptr_t)p1 % 16) == 0, "FixedBufferAllocator 16B aligned alloc");
+    check(p1 == stack_buf + 16 && err == KEEL_ALLOC_OK,
+          "FixedBufferAllocator aligns allocations from an unaligned base");
     void* p2 = fa.alloc(fa.ctx, {48, 8}, &err);
     check(p2 == nullptr && err == KEEL_ALLOC_OOM, "FixedBufferAllocator returns OOM when full");
 
