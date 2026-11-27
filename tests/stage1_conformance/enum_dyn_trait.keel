@@ -1,0 +1,200 @@
+import std.collections.{Vec}
+
+trait ErrorCode {
+    fn code(self) -> i64
+}
+
+trait RichErr: ErrorCode {
+    fn detail_len(self) -> i64
+}
+
+trait StateMachine {
+    fn advance(mut self) -> i64
+    fn churn(mut self) -> i64
+    fn state(self) -> i64
+}
+
+trait Producer {
+    type Item
+    fn produce(self) -> Self.Item
+}
+
+enum DbErr {
+    Timeout,
+    ConnLost,
+}
+
+enum HttpErr {
+    Status(i64, String),
+    Empty,
+}
+
+enum MaybeVal[T] {
+    Nothing,
+    Just(T),
+}
+
+enum State {
+    Init,
+    Running(i64),
+    Done(i64),
+}
+
+enum Slot {
+    Empty,
+    Full(i64),
+}
+
+struct CustomErr {
+    code: i64,
+}
+
+impl ErrorCode for DbErr {
+    fn code(self) -> i64 {
+        return match self { DbErr.Timeout => 503, DbErr.ConnLost => 504 }
+    }
+}
+
+impl ErrorCode for HttpErr {
+    fn code(self) -> i64 {
+        return match self { HttpErr.Status(code, _) => code, HttpErr.Empty => 0 }
+    }
+}
+
+impl[T] ErrorCode for MaybeVal[T] {
+    fn code(self) -> i64 {
+        return match self { MaybeVal.Nothing => -1, MaybeVal.Just(_) => 7 }
+    }
+}
+
+impl ErrorCode for CustomErr {
+    fn code(self) -> i64 {
+        return self.code
+    }
+}
+
+impl RichErr for HttpErr {
+    fn detail_len(self) -> i64 {
+        return match self { HttpErr.Status(_, message) => message.len, HttpErr.Empty => 0 }
+    }
+}
+
+impl StateMachine for State {
+    fn advance(mut self) -> i64 {
+        return match self {
+            State.Init => {
+                self = State.Running(1)
+                1
+            },
+            State.Running(n) => {
+                self = State.Done(42)
+                n + 41
+            },
+            State.Done(n) => {
+                n
+            },
+        }
+    }
+
+    fn churn(mut self) -> i64 {
+        let before = match self {
+            State.Init => 0,
+            State.Running(n) => n,
+            State.Done(n) => n,
+        }
+        self = State.Running(before + 1)
+        let after = match self {
+            State.Running(n) => n,
+            State.Init => -1,
+            State.Done(_) => -2,
+        }
+        return before * 10 + after
+    }
+
+    fn state(self) -> i64 {
+        return match self {
+            State.Init => 0,
+            State.Running(n) => n,
+            State.Done(n) => n,
+        }
+    }
+}
+
+impl Producer for Slot {
+    type Item = i64
+    fn produce(self) -> i64 {
+        return match self { Slot.Empty => 0, Slot.Full(value) => value }
+    }
+}
+
+fn make_err(kind: i64) -> dyn ErrorCode {
+    if kind == 0 {
+        return DbErr.Timeout
+    }
+    if kind == 1 {
+        let status = HttpErr.Status(503, "unavailable")
+        return status
+    }
+    if kind == 2 {
+        return MaybeVal[i64]::Just(9)
+    }
+    return CustomErr { code: 41 }
+}
+
+fn make_nested(kind: i64) -> dyn ErrorCode {
+    let err = make_err(kind)
+    return err
+}
+
+fn ref_enum_code() -> i64 {
+    let value = DbErr.ConnLost
+    let owned: ref DbErr = new value
+    let erased: dyn ErrorCode = owned
+    return erased.code()
+}
+
+fn main() {
+    let errors = Vec[dyn ErrorCode].create()
+    defer errors.destroy()
+    errors.push(DbErr.Timeout)
+    errors.push(HttpErr.Status(500, "boom"))
+    errors.push(MaybeVal[i64]::Nothing)
+    errors.push(CustomErr { code: 42 })
+    errors.push(make_nested(1))
+    errors.push(make_nested(2))
+
+    assert_eq(errors.len(), 6)
+    let first = errors.get(0) orelse CustomErr { code: 0 }
+    assert_eq(first.code(), 503)
+    assert_eq((errors.get(1) orelse CustomErr { code: 0 }).code(), 500)
+    assert_eq((errors.get(2) orelse CustomErr { code: 0 }).code(), -1)
+    assert_eq((errors.get(3) orelse CustomErr { code: 0 }).code(), 42)
+    assert_eq((errors.get(4) orelse CustomErr { code: 0 }).code(), 503)
+    assert_eq((errors.get(5) orelse CustomErr { code: 0 }).code(), 7)
+    println("enum dyn: heterogeneous Vec[dyn ErrorCode] ok")
+
+    let rich: dyn RichErr = HttpErr.Status(503, "unavailable")
+    assert_eq(rich.detail_len(), 11)
+    println("enum dyn: supertrait coercion ok")
+
+    let mut machine: dyn StateMachine = State.Init
+    assert_eq(machine.advance(), 1)
+    assert_eq(machine.state(), 1)
+    assert_eq(machine.advance(), 42)
+    assert_eq(machine.state(), 42)
+    assert_eq(machine.advance(), 42)
+
+    let mut churner: dyn StateMachine = State.Init
+    assert_eq(churner.churn(), 1)
+    assert_eq(churner.state(), 1)
+    assert_eq(churner.churn(), 12)
+    assert_eq(churner.state(), 2)
+    println("enum dyn: boxed mut-self state machine ok")
+
+    let producer: dyn Producer[Item = i64] = Slot.Full(42)
+    assert_eq(producer.produce(), 42)
+    println("enum dyn: associated type binding ok")
+
+    assert_eq(ref_enum_code(), 504)
+    println("enum dyn: ref Enum coercion ok")
+}

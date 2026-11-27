@@ -424,6 +424,7 @@ verify_issue39() {
 }
 
 verify_issue40() {
+    verify_enum_dyn_trait
     verify run "$fixtures/core_i40_pos_dyn_trait.keel" 0
     verify check "$fixtures/core_i40_neg_dyn_no_impl.keel" 1 E0880
     verify check "$fixtures/core_i40_neg_dyn_missing_assoc.keel" 1 E0882
@@ -433,6 +434,48 @@ verify_issue40() {
     verify check "$fixtures/core_i40_neg_dyn_no_suspend.keel" 1 E0886
     verify check "$fixtures/core_i40_neg_dyn_no_alloc.keel" 1 E0886
     verify check "$fixtures/core_i40_neg_dyn_pure.keel" 1 E0886
+}
+
+verify_enum_dyn_trait() {
+    local source="$fixtures/enum_dyn_trait.keel"
+    local negative="$fixtures/enum_dyn_trait_neg.keel"
+    local expected="$fixtures/enum_dyn_trait.stdout"
+    local compiler optimizer label status
+
+    verify run "$source" 0
+    verify check "$negative" 1 E0880
+
+    for compiler in "$stage0" "$stage1"; do
+        for optimizer in 0 3; do
+            label="$(basename "$compiler") -O$optimizer ${source#"$root_dir"/}"
+            ((total += 1))
+            status=0
+            "$compiler" run --opt="$optimizer" "$source" >enum_dyn.stdout 2>enum_dyn.stderr || status=$?
+            if ((status != 0)) || ! cmp -s "$expected" enum_dyn.stdout; then
+                printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
+                cat -- enum_dyn.stderr >&2
+                ((failures += 1))
+            else
+                printf 'PASS %s\n' "$label"
+            fi
+        done
+    done
+
+    for compiler in "$stage0" "$stage1"; do
+        label="$(basename "$compiler") diagnostics ${negative#"$root_dir"/}"
+        ((total += 1))
+        status=0
+        "$compiler" check "$negative" >enum_dyn_neg.stdout 2>enum_dyn_neg.stderr || status=$?
+        if ((status != 1)) || ! grep -q 'E0880' enum_dyn_neg.stderr ||
+            ! grep -q 'E0886' enum_dyn_neg.stderr || ! grep -q 'E0712' enum_dyn_neg.stderr ||
+            ! grep -q 'E0883' enum_dyn_neg.stderr; then
+            printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
+            cat -- enum_dyn_neg.stderr >&2
+            ((failures += 1))
+        else
+            printf 'PASS %s\n' "$label"
+        fi
+    done
 }
 
 verify_issue41() {
