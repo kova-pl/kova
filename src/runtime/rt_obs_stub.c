@@ -195,7 +195,7 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
     const uint32_t cap = config->ring_capacity;
     const uint32_t workers = config->worker_count;
     size_t pool = config->pool_bytes ? config->pool_bytes : KEEL_OBS_MAX_POOL_BYTES;
-    const uint8_t zero_token[KEEL_OBS_TOKEN_BYTES] = {0};
+    const keel_obs_auth_t zero_auth = {0};
     if (!workers || !cap || (cap & (cap - 1)) || !config->attempts_per_worker ||
         !config->page_units_per_worker || config->probe_units < 2 ||
         config->probe_units / 2 > config->attempts_per_worker ||
@@ -203,7 +203,8 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
         !config->soft_pressure || config->hard_pressure <= config->soft_pressure ||
         !config->budget_window_ns || !config->cooldown_ns || !config->probe_window_ns ||
         config->max_ttl_ns < config->probe_window_ns ||
-        memcmp(config->auth.token, zero_token, sizeof(zero_token)) == 0 ||
+        memcmp(config->auth.token, zero_auth.token, KEEL_OBS_TOKEN_BYTES) == 0 ||
+        memcmp(config->auth.build_id, zero_auth.build_id, KEEL_OBS_BUILD_ID_BYTES) == 0 ||
         pool > KEEL_OBS_MAX_POOL_BYTES || pool < sizeof(keel_obs_stub_t))
         return NULL;
 #if defined(_WIN32)
@@ -338,7 +339,9 @@ keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressur
     const uint64_t now = obs_now(stub);
     const uint32_t soft = stub->config.soft_pressure;
     const uint32_t hard = stub->config.hard_pressure;
-    if (atomic_load(&stub->active_site) || stub->probe_until) {
+    const bool probe_exhausted = stub->probe_until &&
+        atomic_load_explicit(&stub->workers[0].exhausted, memory_order_relaxed);
+    if (!stub->probe_until && atomic_load(&stub->active_site)) {
         for (uint32_t i = 0; i < stub->config.worker_count && pressure < hard; ++i)
             pressure += atomic_load_explicit(&stub->workers[i].exhausted, memory_order_relaxed);
     }
@@ -347,7 +350,7 @@ keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressur
     if (stub->state == KEEL_OBS_OPEN) {
         if (now >= stub->cooldown_until && pressure < soft)
             stub->state = KEEL_OBS_HALF_OPEN;
-    } else if (pressure >= hard ||
+    } else if (probe_exhausted || pressure >= hard ||
                (pressure >= soft && stub->state != KEEL_OBS_CLOSED)) {
         trip(stub, now);
     } else if (pressure >= soft) {
@@ -485,7 +488,7 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
     if (!auth_matches(&body->auth, &stub->config.auth))
         return KEEL_OBS_DENIED;
     const uint64_t now = obs_now(stub);
-    if (now >= stub->expires)
+    if (now >= stub->expires && atomic_load(&stub->active_site))
         retire(stub);
 
     switch (opcode) {

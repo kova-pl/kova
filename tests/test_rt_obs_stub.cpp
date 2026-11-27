@@ -299,6 +299,12 @@ void sensitive_fields_are_double_blind() {
 void miss_storm_and_pool() {
     Clock clock;
     auto cfg = config_for(clock);
+    auto missing_auth = cfg;
+    std::memset(missing_auth.auth.build_id, 0, sizeof(missing_auth.auth.build_id));
+    CHECK(!keel_obs_init(&missing_auth));
+    missing_auth = cfg;
+    std::memset(missing_auth.auth.token, 0, sizeof(missing_auth.auth.token));
+    CHECK(!keel_obs_init(&missing_auth));
     cfg.pool_bytes = 1024;
     CHECK(!keel_obs_init(&cfg));
     cfg.pool_bytes = KEEL_OBS_MAX_POOL_BYTES + 1;
@@ -409,7 +415,7 @@ void breaker_transitions() {
     for (std::uint32_t i = 0; i < cfg.probe_units / 2; ++i)
         CHECK(keel_obs_emit(stub.get(), 0, event(i, 0)) == KEEL_OBS_EMIT_FILTERED);
     CHECK(keel_obs_emit(stub.get(), 0, event(44, 0)) == KEEL_OBS_EMIT_THROTTLED);
-    CHECK(keel_obs_health(stub.get(), 1) == KEEL_OBS_OPEN);
+    CHECK(keel_obs_health(stub.get(), 0) == KEEL_OBS_OPEN);
     details = overview_request(cfg);
     CHECK(details.call(stub) == KEEL_OBS_OK);
     CHECK(details.body.overview.disabled_gen == 3);
