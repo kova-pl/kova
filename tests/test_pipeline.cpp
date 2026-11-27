@@ -2975,12 +2975,12 @@ impl[T] Read for Box[T] {
 }
 impl[T] Mark for Pair[T, T] {}
 impl Mark for Pair[i64, bool] {}
-fn read_box[T: Read](box: T) -> i64 { return box.read() }
+fn read_box[T: Read](box: T) -> T.Value { return box.read() }
 fn main() -> i64 {
     let a = Box[i64] { item: 42 }
     let b = Box[bool] { item: true }
     assert_eq(read_box(a), 42)
-    if !b.read() { return 1 }
+    if !read_box(b) { return 1 }
     println("generic trait heads")
     return 0
 }

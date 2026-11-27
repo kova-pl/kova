@@ -586,6 +586,21 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         subst[name] = targs[i];
         if (const auto found = definition_associated_.find(targs[i]); found != definition_associated_.end()) {
             for (const auto& [member, type] : found->second) subst[name + "." + member] = type;
+        } else {
+            for (const auto bound : decl->type_params[i].bounds) {
+                const auto trait = resolve_trait(bound);
+                const auto bind = [&](const auto& impls) {
+                    const auto found = std::ranges::find_if(impls, [&](const auto& impl) {
+                        return impl.trait == trait && impl.receiver == targs[i] && impl.compliant;
+                    });
+                    if (found != impls.end()) {
+                        for (const auto& [member, type] : found->associated_types)
+                            subst.try_emplace(name + "." + member, type);
+                    }
+                };
+                bind(concrete_impls_);
+                bind(specialized_trait_impls_);
+            }
         }
     }
     active_type_subst_ = subst;
