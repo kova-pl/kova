@@ -70,6 +70,7 @@ def check_basic(temp):
     assert [(edge["kind"], edge["index"]) for edge in root["children"]] == [(1, 1), (0, 1)]
     assert root["children"][0]["else_template"] == 2
     assert root["children"][0]["expression"][0]["value"]["bits"] == 1
+    assert then["nodes"][0]["boundary_flags"] == 0
     for branch, text in [(then, "Hello from ViewHIR"), (otherwise, "Hidden")]:
         leaf, = branch["nodes"]
         assert leaf["primitive"] == 1

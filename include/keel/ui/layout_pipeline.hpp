@@ -241,6 +241,9 @@ private:
     void unlink(NodeId id);
     void retire_subtree(NodeId id);
     void queue(NodeId id, DirtyTier tier);
+    bool definite_extent(const Node& node, bool width) const;
+    bool relayout_stops_here(const Node& node) const;
+    uint8_t boundaries(const Node& node) const;
     void schedule_prepaint(NodeId id);
     void schedule_overlap(NodeId id);
     void update_layers(NodeId id, NodeId inherited);

@@ -7,6 +7,7 @@
 #include <sstream>
 #include <set>
 #include <utility>
+#include <variant>
 
 namespace keel::ui {
 namespace {
@@ -229,6 +230,10 @@ struct SimWindow::State {
         Literal value;
         std::set<SubscriptionId> subscriptions;
     };
+    struct ProposedSignal {
+        SignalId id;
+        const Literal& value;
+    };
     struct Expression {
         Unit unit;
         std::vector<ExprInstruction> code;
@@ -270,6 +275,17 @@ struct SimWindow::State {
         Group group;
         std::vector<std::vector<PlannedNode>> instances;
     };
+    struct GroupSyncPlan {
+        std::vector<uint64_t> keys;
+        std::vector<std::vector<NodeId>> roots;
+        std::vector<std::optional<std::vector<PlannedNode>>> incoming;
+        std::vector<NodeId> obsolete;
+        std::set<NodeId> previous_roots;
+    };
+    struct SignalUpdate {
+        SubscriptionId subscription;
+        std::variant<std::string, Style, GroupSyncPlan> value;
+    };
 
     State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure) {}
 
@@ -287,17 +303,19 @@ struct SimWindow::State {
     }
 
     Expression expression(Unit unit, const std::vector<ExprInstruction>& code);
-    Literal evaluate(const Expression& e);
-    std::vector<uint64_t> keys(const Group& group);
+    Literal evaluate(const Expression& e, const ProposedSignal* proposed);
+    std::vector<uint64_t> keys(const Group& group, const ProposedSignal* proposed);
     std::vector<PlannedNode> plan_template(Unit unit, const ViewTemplate& view,
-                                           const std::vector<uint64_t>& path, uint32_t depth);
-    std::vector<PlannedNode> plan_instance(const Group& group, uint64_t key);
+                                           const std::vector<uint64_t>& path, uint32_t depth,
+                                           const ProposedSignal* proposed = nullptr);
+    std::vector<PlannedNode> plan_instance(const Group& group, uint64_t key, const ProposedSignal* proposed);
     PlannedNode plan_node(Unit unit, const ViewTemplate& view, uint32_t index,
-                          const std::vector<uint64_t>& path, uint32_t depth);
+                          const std::vector<uint64_t>& path, uint32_t depth, const ProposedSignal* proposed);
     std::vector<NodeId> mount_nodes(NodeId parent, NodeId before, std::vector<PlannedNode> plans);
     void subscribe(NodeId id, std::optional<Property> property, size_t group = 0);
     void forget(NodeId id);
-    void sync_group(NodeId parent, size_t index);
+    std::optional<GroupSyncPlan> plan_sync_group(const Group& group, const ProposedSignal* proposed = nullptr);
+    void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
 };
 
@@ -319,7 +337,7 @@ SimWindow::State::Expression SimWindow::State::expression(Unit unit, const std::
     return e;
 }
 
-Literal SimWindow::State::evaluate(const Expression& e) {
+Literal SimWindow::State::evaluate(const Expression& e, const ProposedSignal* proposed) {
     using enum ExprOp;
     std::vector<ui::Literal> stack;
     stack.reserve(e.code.size());
@@ -341,7 +359,9 @@ Literal SimWindow::State::evaluate(const Expression& e) {
             stack.push_back(std::move(value));
             break;
         }
-        case ReadSignal: stack.push_back(signal(op.import_idx).value); break;
+        case ReadSignal:
+            stack.push_back(proposed && proposed->id == op.import_idx ? proposed->value : signal(op.import_idx).value);
+            break;
         case DispatchThunk: {
             const auto& import = e.unit->callback_imports.at(op.import_idx);
             require(import.role != CallbackRole::EventVoid && host.thunk_arity && host.call_thunk,
@@ -393,9 +413,9 @@ Literal SimWindow::State::evaluate(const Expression& e) {
     return std::move(stack.back());
 }
 
-std::vector<uint64_t> SimWindow::State::keys(const Group& g) {
+std::vector<uint64_t> SimWindow::State::keys(const Group& g, const ProposedSignal* proposed) {
     if (g.kind == ChildKind::Node || g.kind == ChildKind::View) return {0};
-    const auto value = evaluate(g.expression);
+    const auto value = evaluate(g.expression, proposed);
     if (g.kind == ChildKind::When) {
         require(value.codec_id == Bool, "HIR When condition must be Bool");
         if (value.bits) return {1};
@@ -413,7 +433,8 @@ std::vector<uint64_t> SimWindow::State::keys(const Group& g) {
 }
 
 std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
-    Unit unit, const ViewTemplate& view, const std::vector<uint64_t>& path, uint32_t depth) {
+    Unit unit, const ViewTemplate& view, const std::vector<uint64_t>& path, uint32_t depth,
+    const ProposedSignal* proposed) {
     std::vector<bool> referenced(view.nodes.size());
     std::set<uint32_t> slots;
     const auto claim = [&](uint32_t slot) {
@@ -432,7 +453,7 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
     }
     std::vector<PlannedNode> roots;
     for (uint32_t i = 0; i < view.nodes.size(); ++i) {
-        if (!referenced[i]) roots.push_back(plan_node(unit, view, i, path, depth));
+        if (!referenced[i]) roots.push_back(plan_node(unit, view, i, path, depth, proposed));
     }
     // A cycle has no root, but may coexist with other rooted components.
     size_t edges = 0;
@@ -454,7 +475,8 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
     return roots;
 }
 
-std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(const Group& g, uint64_t key) {
+std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(
+    const Group& g, uint64_t key, const ProposedSignal* proposed) {
     auto unit = g.expression.unit;
     auto path = g.path;
     uint32_t target = g.then_template;
@@ -472,11 +494,12 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(const
     const auto view = std::find_if(unit->templates.begin(), unit->templates.end(),
                                    [=](const ViewTemplate& t) { return t.template_id == target; });
     require(view != unit->templates.end(), "unknown HIR child template");
-    return plan_template(unit, *view, path, g.depth);
+    return plan_template(unit, *view, path, g.depth, proposed);
 }
 
 SimWindow::State::PlannedNode SimWindow::State::plan_node(
-    Unit unit, const ViewTemplate& view, uint32_t index, const std::vector<uint64_t>& path, uint32_t depth) {
+    Unit unit, const ViewTemplate& view, uint32_t index, const std::vector<uint64_t>& path, uint32_t depth,
+    const ProposedSignal* proposed) {
     require(depth <= kMaxViewDepth, "HIR exceeds maximum view depth");
     const auto& n = view.nodes.at(index);
     require(n.primitive <= PrimitiveKind::Overlay, "unknown HIR primitive");
@@ -500,7 +523,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     }
     for (const auto& rx : n.rx_bindings) {
         auto e = expression(unit, rx.expression);
-        apply_property(plan.spec, {rx.property_id, rx.dirty_tier, evaluate(e)});
+        apply_property(plan.spec, {rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
         if (!e.dependencies.empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
     LayoutPipeline::validate_style(plan.spec.style);
@@ -515,13 +538,13 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         PlannedGroup children{std::move(group), {}};
         auto& g = children.group;
         require(g.kind <= ChildKind::View, "unknown HIR child binding kind");
-        g.keys = keys(g);
+        g.keys = keys(g, proposed);
         for (auto key : g.keys) {
             if (g.kind == ChildKind::Node) {
                 children.instances.push_back({});
-                children.instances.back().push_back(plan_node(unit, view, child.index, path, depth + 1));
+                children.instances.back().push_back(plan_node(unit, view, child.index, path, depth + 1, proposed));
             } else {
-                children.instances.push_back(plan_instance(g, key));
+                children.instances.push_back(plan_instance(g, key, proposed));
             }
         }
         plan.groups.push_back(std::move(children));
@@ -575,28 +598,37 @@ void SimWindow::State::forget(NodeId id) {
     runtime.erase(it);
 }
 
-void SimWindow::State::sync_group(NodeId parent, size_t index) {
-    auto& state = runtime.at(parent);
-    auto& group = state.groups[index];
-    auto desired = keys(group);
-    if (desired == group.keys) return;
+std::optional<SimWindow::State::GroupSyncPlan> SimWindow::State::plan_sync_group(
+    const Group& group, const ProposedSignal* proposed) {
+    auto desired = keys(group, proposed);
+    if (desired == group.keys) return std::nullopt;
 
+    GroupSyncPlan plan;
+    plan.keys = std::move(desired);
+    plan.roots.resize(plan.keys.size());
+    plan.incoming.resize(plan.keys.size());
     std::unordered_map<uint64_t, size_t> old;
     for (size_t i = 0; i < group.keys.size(); ++i) old.emplace(group.keys[i], i);
-    std::vector<std::vector<NodeId>> next(desired.size());
-    std::vector<std::vector<PlannedNode>> incoming(desired.size());
-    std::vector<bool> retained(desired.size());
-    std::set<NodeId> old_roots;
-    for (const auto& instance : group.roots) old_roots.insert(instance.begin(), instance.end());
-    for (size_t i = 0; i < desired.size(); ++i) {
-        const auto it = old.find(desired[i]);
-        if (it == old.end()) incoming[i] = plan_instance(group, desired[i]);
+    for (size_t i = 0; i < plan.keys.size(); ++i) {
+        const auto it = old.find(plan.keys[i]);
+        if (it == old.end()) plan.incoming[i] = plan_instance(group, plan.keys[i], proposed);
         else {
-            retained[i] = true;
-            next[i] = group.roots[it->second];
+            plan.roots[i] = group.roots[it->second];
             old.erase(it);
         }
     }
+    for (size_t i = 0; i < group.keys.size(); ++i) {
+        const auto& roots = group.roots[i];
+        plan.previous_roots.insert(roots.begin(), roots.end());
+        if (old.contains(group.keys[i])) plan.obsolete.insert(plan.obsolete.end(), roots.begin(), roots.end());
+    }
+    return plan;
+}
+
+void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan) {
+    auto& state = runtime.at(parent);
+    auto& group = state.groups[index];
+    // An earlier plan may have changed which roots follow this group.
     NodeId after = kNoNode;
     for (size_t i = index + 1; i < state.groups.size() && after == kNoNode; ++i) {
         for (const auto& instance : state.groups[i].roots) {
@@ -608,30 +640,27 @@ void SimWindow::State::sync_group(NodeId parent, size_t index) {
     }
 
     // Discard obsolete instances in their previous sibling order.
-    for (size_t i = 0; i < group.keys.size(); ++i) {
-        if (!old.contains(group.keys[i])) continue;
-        for (NodeId id : group.roots[i]) {
-            forget(id);
-            layout.remove_node(id);
-        }
+    for (NodeId id : plan.obsolete) {
+        forget(id);
+        layout.remove_node(id);
     }
     std::vector<NodeId> ordered;
     const auto append_retained = [&] {
-        for (const auto& instance : next) ordered.insert(ordered.end(), instance.begin(), instance.end());
+        for (const auto& instance : plan.roots) ordered.insert(ordered.end(), instance.begin(), instance.end());
     };
     for (NodeId id = layout.node(parent).first_child; id != kNoNode; id = layout.node(id).next_sibling) {
         if (id == after) append_retained();
-        if (!old_roots.contains(id)) ordered.push_back(id);
+        if (!plan.previous_roots.contains(id)) ordered.push_back(id);
     }
     if (after == kNoNode) append_retained();
     layout.reorder_children(parent, ordered);
     NodeId before = after;
-    for (size_t i = desired.size(); i-- > 0;) {
-        if (!retained[i]) next[i] = mount_nodes(parent, before, std::move(incoming[i]));
-        if (!next[i].empty()) before = next[i].front();
+    for (size_t i = plan.keys.size(); i-- > 0;) {
+        if (plan.incoming[i]) plan.roots[i] = mount_nodes(parent, before, std::move(*plan.incoming[i]));
+        if (!plan.roots[i].empty()) before = plan.roots[i].front();
     }
-    group.keys = std::move(desired);
-    group.roots = std::move(next);
+    group.keys = std::move(plan.keys);
+    group.roots = std::move(plan.roots);
 }
 
 void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
@@ -696,7 +725,7 @@ void SimWindow::refresh_hir_children(NodeId parent, uint32_t slot) {
     const auto& groups = s.runtime.at(parent).groups;
     for (size_t i = 0; i < groups.size(); ++i) {
         if (groups[i].kind == ChildKind::Each && groups[i].slot == slot) {
-            s.sync_group(parent, i);
+            if (auto plan = s.plan_sync_group(groups[i])) s.apply_sync_group(parent, i, std::move(*plan));
             return;
         }
     }
@@ -754,27 +783,48 @@ void SimWindow::bind_signal(NodeId id, PropertyId property, SignalId signal) {
 
 void SimWindow::set_signal(SignalId id, Literal value) {
     auto& s = *state_;
-    auto& signal = s.signal(id);
+    const auto& signal = s.signal(id);
     require(signal.value.codec_id == value.codec_id, "SimWindow signal codec changed");
     if (signal.value == value) return;
-    // A structural subscription may add or remove subscriptions while running.
     const std::vector<State::SubscriptionId> pending(signal.subscriptions.begin(), signal.subscriptions.end());
-    signal.value = std::move(value);
+    std::vector<State::SignalUpdate> updates;
+    updates.reserve(pending.size());
+    std::unordered_map<NodeId, Style> styles;
+    // Existing expressions and incoming subtrees see the same proposed value.
+    const State::ProposedSignal proposed{id, value};
     for (auto subscription : pending) {
-        const auto it = s.subscriptions.find(subscription);
-        if (it == s.subscriptions.end()) continue;
-        const auto& binding = it->second;
+        const auto& binding = s.subscriptions.at(subscription);
         if (binding.property) {
             const auto& p = *binding.property;
-            if (p.expression.unit) {
-                auto result = s.evaluate(p.expression);
-                check_property(p.id, p.tier, result);
-                set_property(binding.node, p.id, result);
+            auto result = p.expression.unit ? s.evaluate(p.expression, &proposed) : value;
+            check_property(p.id, p.tier, result);
+            if (p.id == PropertyId::Text) {
+                updates.push_back({subscription, std::move(result.text)});
             } else {
-                set_property(binding.node, p.id, signal.value);
+                auto& style = styles.try_emplace(binding.node, s.layout.node(binding.node).style).first->second;
+                apply_style(style, p.id, result);
+                LayoutPipeline::validate_style(style);
+                updates.push_back({subscription, style});
             }
         } else {
-            s.sync_group(binding.node, binding.group);
+            const auto& group = s.runtime.at(binding.node).groups[binding.group];
+            if (auto plan = s.plan_sync_group(group, &proposed))
+                updates.push_back({subscription, std::move(*plan)});
+        }
+    }
+
+    s.signal(id).value = std::move(value);
+    for (auto& update : updates) {
+        // An earlier structural update may have removed this subscription.
+        const auto it = s.subscriptions.find(update.subscription);
+        if (it == s.subscriptions.end()) continue;
+        const auto& binding = it->second;
+        if (const auto* text = std::get_if<std::string>(&update.value)) {
+            set_text(binding.node, *text);
+        } else if (const auto* style = std::get_if<Style>(&update.value)) {
+            set_style(binding.node, *style);
+        } else {
+            s.apply_sync_group(binding.node, binding.group, std::move(std::get<State::GroupSyncPlan>(update.value)));
         }
     }
 }
