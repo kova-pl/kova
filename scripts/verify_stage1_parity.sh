@@ -385,8 +385,27 @@ verify_issue7() {
     verify check "$fixtures/core_i7_neg_unknown_derive.keel" 1 E0827
 }
 
+verify_plain_ref_codegen() {
+    local compiler source="$fixtures/pos_v1_plain_ref.keel"
+    for compiler in "$stage0" "$stage1"; do
+        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
+        ((total += 1))
+        if "$compiler" check "$source" --emit-llvm >plain-ref.ll 2>plain-ref.stderr &&
+            grep -Eq '^define .*@keel_fn_read_entry\(ptr ' plain-ref.ll &&
+            grep -Fq 'load i64' plain-ref.ll &&
+            ! grep -Eq '@keel_(borrow_(read|write)_begin|chunk_validate|copy_visit_(enter|leave))' plain-ref.ll; then
+            printf 'PASS unguarded ref dereference (%s)\n' "${compiler##*/}"
+        else
+            printf 'FAIL unguarded ref dereference (%s)\n' "${compiler##*/}" >&2
+            cat -- plain-ref.stderr >&2
+            ((failures += 1))
+        fi
+    done
+}
+
 verify_issue37() {
     verify run "$fixtures/core_i37_pos_ownership.keel" 0
+    verify_plain_ref_codegen
     verify check "$fixtures/core_i37_neg_retired_value.keel" 1 E0700
     local signature
     for signature in fn extern trait impl fn_type; do
