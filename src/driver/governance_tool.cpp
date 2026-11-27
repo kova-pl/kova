@@ -39,22 +39,31 @@ struct GitEvidence {
     std::string diff;
     std::vector<build::GovArtifactChange> changes;
     std::list<std::string> snapshots;
+    bool clean_without_base = false;
 };
 
 void read_git_evidence(GitEvidence& evidence, const fs::path& from, std::string base) {
     const auto origin = detail::run_process("git", {"rev-parse", "--show-toplevel"}, from.string());
     if (origin.status != 0) {
         if (!base.empty()) throw std::runtime_error("governance base requires a Git worktree");
+        evidence.clean_without_base = true;
         return;
     }
     const auto root = origin.out.substr(0, origin.out.find_last_not_of("\r\n") + 1);
-    if (base.empty()) base = "HEAD";
-    const auto commit = detail::run_process("git", {"rev-parse", "--verify", "--end-of-options", base + "^{commit}"}, root);
-    if (commit.status != 0) throw std::runtime_error("cannot resolve governance base " + base);
-    const auto id = commit.out.substr(0, commit.out.find_last_not_of("\r\n") + 1);
+    std::string id = "HEAD";
+    if (!base.empty()) {
+        const auto commit = detail::run_process(
+            "git", {"rev-parse", "--verify", "--end-of-options", base + "^{commit}"}, root);
+        if (commit.status != 0) throw std::runtime_error("cannot resolve governance base " + base);
+        const auto base_id = commit.out.substr(0, commit.out.find_last_not_of("\r\n") + 1);
+        const auto merge = detail::run_process("git", {"merge-base", base_id, "HEAD"}, root);
+        if (merge.status != 0) throw std::runtime_error("cannot compute merge-base for governance base " + base);
+        id = merge.out.substr(0, merge.out.find_last_not_of("\r\n") + 1);
+    }
     const auto diff = detail::run_process("git", {"diff", "--no-ext-diff", "--binary", id, "--"}, root);
     const auto names = detail::run_process("git", {"diff", "--name-only", "--no-renames", "-z", id, "--"}, root);
     if (diff.status != 0 || names.status != 0) throw std::runtime_error("cannot read the reviewed Git diff");
+    evidence.clean_without_base = base.empty() && diff.out.empty();
     evidence.diff = diff.out;
     std::istringstream paths(names.out);
     const auto keep = [&](std::string value) -> std::string_view {
@@ -77,6 +86,11 @@ void read_git_evidence(GitEvidence& evidence, const fs::path& from, std::string 
 
 int run_ci_governance_cli(int argc, char** argv, const std::string& compiler) {
     std::string base = environment("KEEL_CI_GOVERNANCE_BASE");
+    if (base.empty()) base = environment("GITHUB_BASE_SHA");
+    if (base.empty()) {
+        const auto ref = environment("GITHUB_BASE_REF");
+        if (!ref.empty()) base = "origin/" + ref;
+    }
     std::string evidence_path = environment("KEEL_CI_GOVERNANCE_EVIDENCE");
     std::string input;
     bool json = false, ack_all = false;
@@ -145,6 +159,10 @@ int run_ci_governance_cli(int argc, char** argv, const std::string& compiler) {
             }
             if (report.status != 0 && findings.empty()) throw std::runtime_error("semantic governance check failed\n" + report.err);
         }
+        if (git.clean_without_base && git.diff.empty() && findings.empty())
+            throw std::runtime_error(
+                "governance base is required on a clean checkout; pass --governance-base=<ref> "
+                "or set KEEL_CI_GOVERNANCE_BASE");
         if (json) {
             using build::obs_detail::quote;
             std::cout << "{\"ok\":" << (findings.empty() ? "true" : "false") << ",\"findings\":[";
