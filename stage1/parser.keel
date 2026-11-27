@@ -3076,7 +3076,7 @@ fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) 
             report_error_at(st, pos, code, "cannot write through a read-only reference")
         }
         let raw = raw_pointer_type(st, pos, element, qualifier == HIR_REF_MUT)
-        let place = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), operand, ty_to_kir(st, raw))
+        let place = stack_reinterpret(st, pos, "managed_deref", operand, ty_to_kir(st, raw))
         set_last_ty(st, element)
         return "(un * " ++ place ++ ")"
     }
@@ -8381,7 +8381,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let mut manager = "none"
     if writable {
         write_state_cell(st.island_header_used, 1)
-        let header = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), "(var " ++ handle ++ ")", "ref:struct:$island.header")
+        let header = stack_reinterpret(st, pos, "island_header", "(var " ++ handle ++ ")", "ref:struct:$island.header")
         manager = island_arena_operand(st, "(field " ++ header ++ " manager 2)")
     }
     let prior_loop = read_state_cell(st.loop_depth)
@@ -8457,13 +8457,15 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     set_last_ty(st, result_ty)
     let mut destination_capture = ""
     if ivec_get(frame, 6) != 0 {
-        let current = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), "(call keel_mem_current)", "i64")
+        let current = stack_reinterpret(st, pos, "island_destination", "(call keel_mem_current)", "i64")
         destination_capture = " (let " ++ destination_name ++ " i64 " ++ current ++ ")"
     }
     let root_id = activation.function.bindings.index_get(activation.scope.binding.slot).type_id
+    let root_storage = stack_slot(st, pos, "island_root", "(call keel_island_get_root (var " ++ handle ++ "))")
+    let pin = if mutable_island && !already_pinned { island_pin_statements(st, pos, handle, ticket) } else { "" }
     return hir_kir_activation(activation.hir, activation.scope, activation.diagnostics, root, root_id,
         handle, ticket, receiver, lookup_member(st, receiver_ty, "handle"),
-        mutable_island && !already_pinned, destination_capture, manager, body)
+        destination_capture, manager, root_storage, pin, body)
 }
 
 fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
@@ -8528,5 +8530,5 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
         hir_kir_island_handle(receiver, lookup_member(st, destination, "handle")),
         hir_kir_island_handle(source_value, lookup_member(st, source, "handle")))
     set_last_ty(st, result)
-    return hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), call, ty_to_kir(st, result))
+    return stack_reinterpret(st, pos, "island_transfer", call, ty_to_kir(st, result))
 }
