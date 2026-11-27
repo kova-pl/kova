@@ -166,13 +166,20 @@ static void remember_trap_message(keel_isolation_state_t* state, const char* msg
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
 bool keel_trap_unwinding(void) { return current_isolation_state()->unwinding_trap; }
 
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+#endif
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
-                         keel_trap_decide_fn decide, void* ctx, int64_t* result_out,
+                         keel_trap_decide_fn decide, void* ctx, int64_t* volatile result_out,
                          keel_trap_info_t* trap_out) {
     if (result_out) *result_out = 0;
     if (trap_out) *trap_out = (keel_trap_info_t){0};
     if (!fn) return true;
-    keel_isolation_state_t* state = current_isolation_state();
+    keel_isolation_state_t* volatile state = current_isolation_state();
     keel_isolation_frame_t frame;
     frame.prev = state->isolation_top;
     frame.mem_mgr = keel_current_frame()->mem_mgr;
@@ -184,6 +191,7 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
 #if defined(_WIN32)
     frame.recovering = false;
     keel_trap_save_regs(&frame.regs);
+    /* After a restore, read only the recovery flag in the saved frame. */
     if (frame.recovering) return false;
 #else
     if (keel_trap_save_regs(&frame.regs)) return false;
@@ -205,7 +213,7 @@ bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
 
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
                              keel_trap_handler_fn on_trap, void* handler_ctx,
-                             int64_t* trapped_out) {
+                             int64_t* volatile trapped_out) {
     if (trapped_out) *trapped_out = 0;
     int64_t result;
     bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL);

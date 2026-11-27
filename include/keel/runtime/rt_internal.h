@@ -288,6 +288,9 @@ keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec);
 typedef CONTEXT keel_trap_regs_t;
 /* Capture in the boundary's own activation. Windows restores its PC, stack
  * pointer, nonvolatile GPRs and XMM registers via RtlRestoreContext. */
+#if defined(__GNUC__) || defined(__clang__)
+NTSYSAPI VOID NTAPI RtlCaptureContext(PCONTEXT regs) __attribute__((returns_twice));
+#endif
 #define keel_trap_save_regs(regs) RtlCaptureContext(regs)
 #else
 typedef struct {

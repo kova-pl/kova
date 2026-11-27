@@ -1440,6 +1440,12 @@ static int64_t nested_boundary(void* arg) {
     return 5;
 }
 
+static int64_t nested_boundary_then_trap(void* arg) {
+    check(nested_boundary(arg) == 5, "inner trap returned to its caller");
+    keel_trap("outer trap");
+    return 99;
+}
+
 static void test_nested_trap_isolation() {
     NestScene nest;
     int64_t trapped = -1;
@@ -1449,6 +1455,15 @@ static void test_nested_trap_isolation() {
           "the innermost boundary catches the trap and the outer body continues");
     check(nest.inner_probe.handler_calls == 1 && nest.outer_probe.handler_calls == 0,
           "only the innermost ErrorManager is consulted");
+
+    NestScene mixed;
+    std::array<int64_t, 3> results{17, -1, 19};
+    keel_trap_info_t info{};
+    check(!keel_rt_isolate_call(nested_boundary_then_trap, &mixed, nullptr, nullptr, &results[1], &info) &&
+              results == std::array<int64_t, 3>{17, 0, 19} &&
+              info.kind == KEEL_TRAP_KIND_RUNTIME && info.message && std::strcmp(info.message, "outer trap") == 0 &&
+              mixed.inner_result == 0 && mixed.inner_trapped == 1 && mixed.inner_probe.handler_calls == 1,
+          "nested trap recovery preserves caller outputs across both isolation APIs");
 }
 
 static void test_err_mgr_scope() {
