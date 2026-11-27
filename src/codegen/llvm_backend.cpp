@@ -464,15 +464,19 @@ private:
         return string_result("keel_str_value_borrow_cstr", {value});
     }
 
-    llvm::Value* string_to_c(llvm::Value* value, bool escape = false) {
+    llvm::Value* string_to_c(llvm::Value* value, llvm::Value** scratch_used = nullptr) {
         if (auto* literal = llvm::dyn_cast<llvm::Constant>(value)) {
             auto* pointer = literal->getAggregateElement(0u);
             if (pointer && !pointer->isNullValue()) return pointer;
         }
         auto* slot = string_slot(value);
-        if (escape) return island_runtime("keel_str_value_address", ptr_ty(), {slot});
         auto* scratch = create_entry_alloca(llvm::ArrayType::get(i8_ty(), sizeof(keel_str_t)), "str.cstr");
+        if (scratch_used) *scratch_used = scratch;
         return island_runtime("keel_str_value_cstr", ptr_ty(), {slot, scratch});
+    }
+
+    llvm::Value* string_address(llvm::Value* value) {
+        return island_runtime("keel_str_value_address", ptr_ty(), {string_slot(value)});
     }
 
     llvm::Value* concat_strings(llvm::Value* a, llvm::Value* b) {
@@ -483,20 +487,24 @@ private:
         return island_runtime("keel_str_value_eq", i1_ty(), {string_slot(a), string_slot(b)});
     }
 
-    llvm::Value* copy_string_segment(llvm::Value* data, llvm::Value* length) {
-        return string_result("keel_str_value_copy", {data, builder_.CreateZExtOrTrunc(length, intptr_ty())});
+    llvm::Value* copy_string_segment(llvm::Value* data, llvm::Value* length, bool require_backing = false) {
+        return string_result("keel_str_value_copy", {
+            data, builder_.CreateZExtOrTrunc(length, intptr_ty()), builder_.getInt32(require_backing)});
+    }
+
+    llvm::Value* string_meta(llvm::Value* value) {
+        const unsigned metadata = german_text_type()->getNumElements() - 2;
+        return builder_.CreateExtractValue(value, {metadata, 3});
     }
 
     llvm::Value* string_is_inline(llvm::Value* value) {
-        const unsigned metadata = german_text_type()->getNumElements() - 2;
-        auto* tag = builder_.CreateExtractValue(value, {metadata, 3});
-        return builder_.CreateICmpULT(tag, builder_.getInt8(KEEL_STR_TAG_STATIC));
+        return builder_.CreateICmpULT(string_meta(value), builder_.getInt8(KEEL_STR_TAG_STATIC));
     }
 
     llvm::Value* string_length(llvm::Value* value) {
         const unsigned metadata = german_text_type()->getNumElements() - 2;
         auto* length = builder_.CreateSelect(string_is_inline(value),
-            builder_.CreateZExt(builder_.CreateExtractValue(value, {metadata, 3}), i32_ty()),
+            builder_.CreateZExt(string_meta(value), i32_ty()),
             builder_.CreateExtractValue(value, metadata - 1));
         return builder_.CreateZExt(length, i64_ty());
     }
@@ -507,6 +515,54 @@ private:
         if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(inlined); constant && constant->isZero())
             return external;
         return builder_.CreateSelect(inlined, string_slot(value), external);
+    }
+
+    llvm::Value* evacuate_text(llvm::Value* value) {
+        auto* tag = builder_.CreateAnd(string_meta(value), builder_.getInt8(KEEL_STR_TAG_MASK));
+        auto* island = builder_.CreateICmpEQ(tag, builder_.getInt8(KEEL_STR_TAG_ISLAND));
+        if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(island)) {
+            if (known->isZero()) return value;
+            return string_result("keel_str_value_evacuate", {string_slot(value)});
+        }
+        auto* direct = builder_.GetInsertBlock();
+        auto* copy = llvm::BasicBlock::Create(ctx_, "str.evacuate", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "str.evacuated", cur_llvm_fn_);
+        builder_.CreateCondBr(island, copy, end);
+        builder_.SetInsertPoint(copy);
+        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)});
+        builder_.CreateBr(end);
+        builder_.SetInsertPoint(end);
+        auto* result = builder_.CreatePHI(german_text_type(), 2);
+        result->addIncoming(value, direct);
+        result->addIncoming(owned, copy);
+        return result;
+    }
+
+    llvm::Value* import_string_result(llvm::Value* pointer, llvm::ArrayRef<llvm::Value*> scratch) {
+        auto* value = string_from_c(pointer);
+        if (scratch.empty()) return value;
+
+        // A foreign function such as strchr can return a pointer into an
+        // argument. Such a view must be copied before the adapter returns.
+        auto* address = builder_.CreatePtrToInt(pointer, intptr_ty());
+        llvm::Value* aliases_argument = builder_.getFalse();
+        for (auto* buffer : scratch) {
+            auto* offset = builder_.CreateSub(address, builder_.CreatePtrToInt(buffer, intptr_ty()));
+            aliases_argument = builder_.CreateOr(aliases_argument,
+                builder_.CreateICmpULT(offset, intptr(sizeof(keel_str_t))));
+        }
+        auto* foreign = builder_.GetInsertBlock();
+        auto* copy = llvm::BasicBlock::Create(ctx_, "str.copy", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "str.return", cur_llvm_fn_);
+        builder_.CreateCondBr(aliases_argument, copy, end);
+        builder_.SetInsertPoint(copy);
+        auto* owned = copy_string_segment(pointer, string_length(value));
+        builder_.CreateBr(end);
+        builder_.SetInsertPoint(end);
+        auto* result = builder_.CreatePHI(german_text_type(), 2);
+        result->addIncoming(value, foreign);
+        result->addIncoming(owned, copy);
+        return result;
     }
 
     // Debug builds carry DWARF 5 with one compile unit per LLVM module/CGU.
@@ -1447,7 +1503,7 @@ private:
             return builder_.CreateIntCast(value, type, signed_integer);
         };
         if (fn.name == "keel_str_address" && text_param) {
-            builder_.CreateRet(builder_.CreatePtrToInt(string_to_c(adapter->getArg(0), true), i64_ty()));
+            builder_.CreateRet(builder_.CreatePtrToInt(string_address(adapter->getArg(0)), i64_ty()));
         } else if (fn.name == "keel_str_byte_len" && text_param) {
             builder_.CreateRet(string_length(adapter->getArg(0)));
         } else if (fn.name == "keel_str_byte_at" && text_param) {
@@ -1461,10 +1517,20 @@ private:
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
         } else {
-            llvm::SmallVector<llvm::Value*> args;
-            for (auto& arg : adapter->args()) args.push_back(cast(&arg, c_type->getParamType(arg.getArgNo())));
+            llvm::SmallVector<llvm::Value*> args, scratch;
+            for (auto& arg : adapter->args()) {
+                auto* param = c_type->getParamType(arg.getArgNo());
+                if (text_result && arg.getType() == german_text_type()) {
+                    llvm::Value* buffer = nullptr;
+                    args.push_back(string_to_c(&arg, &buffer));
+                    if (buffer) scratch.push_back(buffer);
+                } else {
+                    args.push_back(cast(&arg, param));
+                }
+            }
             auto* result = builder_.CreateCall(callee, args);
             if (kir_type->getReturnType()->isVoidTy()) builder_.CreateRetVoid();
+            else if (text_result) builder_.CreateRet(import_string_result(result, scratch));
             else builder_.CreateRet(cast(result, kir_type->getReturnType(), fn.name == "memcmp"));
         }
         cur_llvm_fn_ = saved_function;
@@ -2566,7 +2632,8 @@ private:
         auto* length = checked_slice_length(start, end, text.length);
         require_utf8_boundary(text.data, start, text.length);
         require_utf8_boundary(text.data, end, text.length);
-        return copy_string_segment(builder_.CreateGEP(i8_ty(), text.data, start), length);
+        // Range expressions produce an owned copy in the current scope.
+        return copy_string_segment(builder_.CreateGEP(i8_ty(), text.data, start), length, true);
     }
 
     llvm::Align natural_alignment(llvm::Type* type) const {
@@ -3401,7 +3468,7 @@ private:
                     if (target == "$kir.string.evacuate") {
                         auto* value = emit_expr(*e.args[0]);
                         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-                        return string_result("keel_str_value_evacuate", {string_slot(value)});
+                        return evacuate_text(value);
                     }
                     llvm::Function* callee = fn_map_[target];
                     if (!callee && (target == "keel_island_freeze" || target == "keel_island_import_frozen" ||
@@ -8431,7 +8498,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 
 std::string cgu_key_material(const CguShard& shard, bool has_locations,
                              const CodegenOptions& opts) {
-    std::string material = "keel-cgu-v7\n";
+    std::string material = "keel-cgu-v8\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + normalized_target(opts.target_triple).str() + "\n";

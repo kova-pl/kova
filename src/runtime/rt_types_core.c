@@ -98,10 +98,11 @@ static uint8_t* allocate_text(size_t len, keel_chunk_mgr_t** arena) {
     return *arena ? keel_mem_scoped_alloc(*arena, len + 1, 16) : NULL;
 }
 
-static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok) {
+static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok,
+                            bool require_backing) {
     if (ok) *ok = false;
     if (len == SIZE_MAX || len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
-    if (len <= KEEL_STR_INLINE_CAP) {
+    if (!len || (!require_backing && len <= KEEL_STR_INLINE_CAP)) {
         if (ok) *ok = true;
         return inline_text(data, len);
     }
@@ -118,7 +119,7 @@ KEEL_WASM_ABI keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, boo
         if (ok) *ok = false;
         return (keel_str_t){0};
     }
-    return copy_text(data, len, keel_mem_scoped_arena(), ok);
+    return copy_text(data, len, keel_mem_scoped_arena(), ok, false);
 }
 
 KEEL_WASM_ABI keel_str_t keel_str_from_static(const char* lit, size_t len) {
@@ -136,7 +137,7 @@ KEEL_WASM_ABI keel_str_t keel_str_evacuate(keel_str_t s, keel_chunk_mgr_t* dst_i
 #endif
     if (!keel_str_is_island(s)) return s;
     bool ok;
-    keel_str_t copy = copy_text(s.u.view.ptr, s.u.view.len, dst_island, &ok);
+    keel_str_t copy = copy_text(s.u.view.ptr, s.u.view.len, dst_island, &ok, false);
     if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string evacuation allocation failed"));
 #if !defined(KEEL_WASM_MINIMAL)
     if (ok) keel_perf_count(KEEL_PERF_evacuate_bytes, s.u.view.len);
@@ -203,9 +204,9 @@ KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
     return len == text_length(b) && (!len || memcmp(keel_str_data(a), keel_str_data(b), len) == 0);
 }
 
-KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len) {
+KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     bool ok;
-    *out = copy_text(data, len, keel_mem_scoped_arena(), &ok);
+    *out = copy_text(data, len, keel_mem_scoped_arena(), &ok, require_backing);
     if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
 }
 
@@ -241,7 +242,7 @@ KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t*
         return;
     }
     if ((uint64_t)end > len) end = (int64_t)len;
-    keel_str_value_copy(out, keel_str_data(s) + (size_t)start, (size_t)(end - start));
+    keel_str_value_copy(out, keel_str_data(s) + (size_t)start, (size_t)(end - start), false);
 }
 
 KEEL_WASM_ABI void keel_str_value_borrow_cstr(keel_str_t* out, const char* s) {
@@ -272,7 +273,7 @@ KEEL_WASM_ABI const char* keel_str_value_address(const keel_str_t* s) {
 
 KEEL_WASM_ABI keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len) {
     bool ok;
-    keel_german_bytes_t out = copy_text(data, len, keel_mem_scoped_arena(), &ok);
+    keel_german_bytes_t out = copy_text(data, len, keel_mem_scoped_arena(), &ok, false);
     if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("byte value allocation failed"));
     return out;
 }

@@ -68,7 +68,7 @@ bool keel_str_is_island(keel_str_t s);
 
 /* Compiler entry points use explicit addresses on every target. */
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
-void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len);
+void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
 void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
 bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);

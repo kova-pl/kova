@@ -289,6 +289,6 @@
         std::vector<llvm::Value*> args;
         for (auto& arg : wrapper->args())
             args.push_back(german_text(fn.params[arg.getArgNo()].type) ? string_from_c(&arg) : &arg);
-        builder_.CreateRet(string_to_c(builder_.CreateCall(implementation, args), true));
+        builder_.CreateRet(string_address(builder_.CreateCall(implementation, args)));
         cur_llvm_fn_ = saved_function;
     }

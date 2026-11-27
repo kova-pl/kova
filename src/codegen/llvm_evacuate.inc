@@ -161,8 +161,7 @@
     }
 
     llvm::Value* evacuate_layout(llvm::Value* value, sema::SemTypeId type) {
-        if (german_text(type))
-            return string_result("keel_str_value_evacuate", {string_slot(value)});
+        if (german_text(type)) return evacuate_text(value);
         const auto& kind = tp_.get(type).kind;
         if (const auto* structure = std::get_if<sema::StructTypeSem>(&kind)) {
             if (structure->defining_pkg == "std.bytes" && structure->name == "Bytes") {
