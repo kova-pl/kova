@@ -1,3 +1,6 @@
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#endif
 #include "rt_mem_internal.h"
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
@@ -352,8 +355,16 @@ KEEL_WASM_ABI void keel_local_gc_collect(keel_local_gc_t* gc) {
         gc->mark_epoch = 1;
     }
     if (!local_gc_mark(gc, gc->mark_epoch)) return;
+#if !defined(KEEL_WASM_MINIMAL)
+    const uint64_t previously_reclaimed = gc->stats.total_reclaimed_objects;
+#endif
     local_gc_sweep(gc, gc->mark_epoch);
     ++gc->stats.total_collections;
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_local_gc_collections, 1);
+    keel_perf_count(KEEL_PERF_local_gc_reclaimed_objects,
+                    gc->stats.total_reclaimed_objects - previously_reclaimed);
+#endif
 }
 
 KEEL_WASM_ABI void keel_local_gc_maybe_collect(keel_local_gc_t* gc) {

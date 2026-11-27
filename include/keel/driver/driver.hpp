@@ -1,6 +1,9 @@
 #pragma once
 
+#include "keel/build/options.hpp"
+
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -8,7 +11,7 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Test, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect, Lsp };
+    enum class Command { Check, Build, Run, Test, Bench, Debug, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect, Lsp };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";
@@ -24,6 +27,7 @@ struct Options {
     std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
+    build::ReleaseSymbols release_symbols = build::ReleaseSymbols::None;
     int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
     bool wasm_debug = false;
     std::string wasm_static_manifest;
@@ -33,7 +37,16 @@ struct Options {
     bool system_libs = false;
     bool shared_library = false;
     bool build_help = false;
-    std::uint64_t test_seed = 42;
+    uint64_t bench_iterations = 10;
+    uint64_t bench_warmup = 1;
+    std::string bench_baseline;
+    bool bench_pmu = false;
+    std::string debug_symbols;
+    std::optional<std::uint64_t> test_seed;
+    bool test_sim = false;
+    bool test_shrink = false;
+    bool sanitize_quarantine = false;
+    std::string track_alloc;
     std::vector<std::pair<std::string, std::string>> define_opts;
     std::vector<std::string> extra_libs;
 };

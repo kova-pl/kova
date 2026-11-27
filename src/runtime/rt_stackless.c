@@ -1,3 +1,6 @@
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_perf_counters.h"
+#endif
 #define KEEL_RT_WASM_INTERNAL
 #include "rt_stackless_internal.h"
 #include "keel/runtime/rt_wasm.h"
@@ -142,10 +145,21 @@ keel_async_frame_hdr_t** keel_async_frame_slot(void) {
 #endif
 
 KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
+#if !defined(KEEL_WASM_MINIMAL)
+    void* frame;
+#if !defined(__wasm__)
+    if (sl_current_task) frame = keel_async_slab_alloc(&sl_current_task->slab, bytes);
+    else
+#endif
+        frame = malloc(bytes ? bytes : 1);
+    if (frame) keel_perf_record_frame_size(bytes ? bytes : 1);
+    return frame;
+#else
 #if !defined(__wasm__)
     if (sl_current_task) return keel_async_slab_alloc(&sl_current_task->slab, bytes);
 #endif
     return malloc(bytes ? bytes : 1);
+#endif
 }
 
 KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
@@ -788,6 +802,7 @@ keel_sl_stats_t keel_sl_global_stats(void) {
 
 void keel_sl_record_stackful_fallback(void) {
     keel_rt_atomic_add(&g_sl_fallbacks, 1, memory_order_relaxed);
+    keel_perf_count(KEEL_PERF_stackless_fallbacks, 1);
 }
 
 #endif
@@ -798,6 +813,9 @@ int32_t keel_sl_yield_arm(void) {
     if (!task) return 0;
     task->rearm_ready = 1;
     keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_stackless_suspends, 1);
+#endif
     return 1;
 }
 
@@ -840,6 +858,9 @@ int32_t keel_sl_sleep_arm(int64_t ns) {
     task->wake_ns = task->sleep_deadline;
     task->parked = 1;
     keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_stackless_suspends, 1);
+#endif
     return 0;
 }
 
@@ -897,6 +918,9 @@ static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
         return 0;
     }
     keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_stackless_suspends, 1);
+#endif
     return KEEL_SL_PENDING;
 }
 

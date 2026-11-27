@@ -313,7 +313,13 @@ struct CliOptions {
     libraries: i64,
     opt_level: i64,
     coro_mode: String,
+    release_symbols: String,
     sanitize_mem: bool,
+    sanitize_quarantine: bool,
+    test_sim: bool,
+    test_seed: String,
+    test_shrink: bool,
+    track_alloc: String,
     args_start: i64,
     emit_bmeta: bool,
     emit_llvm: bool,
@@ -335,9 +341,11 @@ struct CliOptions {
 fn print_usage() {
     println("Usage: keelc <command> [options]")
     println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
-    println("  build [file|project] [-o <out>] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
+    println("  build [file|project] [-o <out>] [--release-symbols=none|line-tables] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [--sanitize=mem] [--timings] [--verify-llvm] [-- <args...>]")
-    println("  test  [file|project] [--sanitize=mem] [--doc] [--timings] [--verify-llvm]")
+    println("  test  [file|project] [--sanitize=mem[,quarantine]] [--sim] [--seed=N] [--shrink] [--track-alloc=<category>] [--json] [--doc] [--timings] [--verify-llvm]")
+    println("  bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]")
+    println("  debug decode <packet> --symbols <dir> [--json]")
     println("  fmt   [file|dir] [--check] [--stdin]")
     println("  doc   [file|dir] [--html] [-o <path|dir>] [--json]")
     println("  lint  [file|dir|./...] [--fix] [--format=json]")
@@ -390,13 +398,13 @@ fn positional_input_count() -> i64 {
     return count
 }
 
-fn test_has_doc_flag() -> bool {
+fn test_uses_host_tool() -> bool {
     let argc: i64 = unsafe { keel_argc() }
     let mut i: i64 = 2
     while i < argc {
         let arg: String = unsafe { keel_argv(i) }
         if str_eq(arg, "--") { return false }
-        if str_eq(arg, "--doc") { return true }
+        if str_eq(arg, "--doc") || str_eq(arg, "--json") { return true }
         i += 1
     }
     return false
@@ -422,22 +430,14 @@ fn cli_record_option(buf: i64, value: String) -> bool {
     return true
 }
 
-fn cli_seed(value: String) -> bool {
-    if str_eq(value, "") { return false }
-    let mut i: i64 = 0
-    while i < str_len(value) {
-        if !is_digit(str_at(value, i)) { return false }
-        i += 1
-    }
-    return true
-}
-
 fn parse_cli(argc: i64, command: String) -> CliOptions {
     let mut opts: CliOptions = CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
-        opt_level: -1, coro_mode: "", sanitize_mem: false, args_start: argc, emit_bmeta: false, emit_llvm: false,
+        opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
+        test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
+        args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
         syntax_only: false, dump_ast: false,
         dump_ir: false, self_link: false, system_libs: false, shared: false, eject: false,
@@ -481,7 +481,18 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.wasm_chunks = option_value(arg, 14)
             opts.valid = str_eq(opts.wasm_chunks, "single") || str_eq(opts.wasm_chunks, "layered")
         } else if str_starts_with(arg, "--seed=") && str_eq(command, "test") {
-            opts.valid = cli_seed(option_value(arg, 7))
+            opts.test_seed = option_value(arg, 7)
+            opts.valid = unsafe { keel_host_valid_test_seed(opts.test_seed) } != 0
+        } else if str_eq(arg, "--sim") && str_eq(command, "test") {
+            opts.test_sim = true
+        } else if str_eq(arg, "--shrink") && str_eq(command, "test") {
+            opts.test_shrink = true
+        } else if str_starts_with(arg, "--track-alloc=") && str_eq(command, "test") {
+            opts.track_alloc = option_value(arg, 14)
+            opts.valid = !str_eq(opts.track_alloc, "")
+        } else if str_starts_with(arg, "--release-symbols=") && str_eq(command, "build") {
+            opts.release_symbols = option_value(arg, 18)
+            opts.valid = str_eq(opts.release_symbols, "none") || str_eq(opts.release_symbols, "line-tables")
         } else if str_eq(arg, "--release") {
             release = true
         } else if str_eq(arg, "-O0") || str_eq(arg, "--opt=0") {
@@ -502,6 +513,9 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.wasm_base_url = option_value(arg, 16)
         } else if str_eq(arg, "--sanitize=mem") && (str_eq(command, "run") || str_eq(command, "test")) {
             opts.sanitize_mem = true
+        } else if str_eq(arg, "--sanitize=mem,quarantine") && str_eq(command, "test") {
+            opts.sanitize_mem = true
+            opts.sanitize_quarantine = true
         } else if str_starts_with(arg, "--coro-mode=") {
             opts.coro_mode = option_value(arg, 12)
             if !str_eq(opts.coro_mode, "auto") && !str_eq(opts.coro_mode, "stackful") &&
@@ -661,10 +675,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
 }
 
 fn backend_build(kir: String, output: String, keep_obj: String, opt_level: i64, self_link: i64,
-                 libraries: String, verify_llvm: i64, retain_debug_obj: i64, shared: bool) -> i64 {
+                 libraries: String, verify_llvm: i64, retain_debug_obj: i64, shared: bool, release_line_tables: bool) -> i64 {
     let rc: i64 = unsafe {
         if shared {
             keel_backend_link_shared_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
+                verify_llvm, retain_debug_obj)
+        } else if release_line_tables && (opt_level == 2 || opt_level == 3) {
+            keel_host_link_release_kir(kir, output, keep_obj, opt_level, self_link, libraries,
                 verify_llvm, retain_debug_obj)
         } else {
             keel_backend_link_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
@@ -698,7 +715,8 @@ fn debug_object_path(project: i64, output: String) -> String {
 
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
-    if wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered")) {
+    if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) ||
+        str_eq(opts.release_symbols, "line-tables") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
     }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
@@ -763,7 +781,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
             backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
-                libraries, flag(opts.verify_llvm), retain, opts.shared)
+                libraries, flag(opts.verify_llvm), retain, opts.shared, str_eq(opts.release_symbols, "line-tables"))
         }
         if timings != 0 { capture_backend_timings(timings) }
         return rc
@@ -774,12 +792,17 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
     let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts.opt_level, 0, libraries,
-        flag(opts.verify_llvm), retain, false)
+        flag(opts.verify_llvm), retain, false, false)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
         let cwd: String = unsafe { keel_host_project_cwd(project) }
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        rc = unsafe { keel_host_run(executable, opts.args_start, cwd) }
+        if testing {
+            rc = unsafe { keel_host_run_test(executable, cwd, flag(opts.test_sim),
+                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+        } else {
+            rc = unsafe { keel_host_run(executable, opts.args_start, cwd) }
+        }
     }
     let _binary: i64 = unsafe { keel_remove_file(executable) }
     let _directory: i64 = unsafe { keel_remove_dir(directory) }
@@ -901,7 +924,7 @@ fn main() -> i64 {
     if str_eq(command, "check") && unsafe { keel_host_check_uses_tool(argc) } != 0 {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
-    if str_eq(command, "test") && test_has_doc_flag() {
+    if str_eq(command, "test") && test_uses_host_tool() {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
     if str_eq(command, "check") || str_eq(command, "build") || str_eq(command, "run") ||
@@ -911,7 +934,8 @@ fn main() -> i64 {
     if str_eq(command, "init") || str_eq(command, "fetch") || str_eq(command, "bindgen") ||
         str_eq(command, "fmt") || str_eq(command, "lint") || str_eq(command, "doc") ||
         str_eq(command, "inspect") || str_eq(command, "lsp") || str_eq(command, "tidy") ||
-        str_eq(command, "cache") || str_eq(command, "wasm") {
+        str_eq(command, "cache") || str_eq(command, "wasm") ||
+        str_eq(command, "bench") || str_eq(command, "debug") {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
     print_usage()
