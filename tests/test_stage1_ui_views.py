@@ -122,6 +122,34 @@ def check_flex_boundaries(temp):
     }
 
 
+def check_color_tokens(temp):
+    source = temp / "colors.keel"
+    source.write_text("""import std.ui
+
+@view fn colors() -> UiNode {
+    return Column(ColumnProps { children: [
+        Text(TextProps { text: Rx.const("default") }),
+        Text(TextProps {
+            text: Rx.const("accent"),
+            color: ColorToken.Accent,
+            style: Style { bg: ColorToken.Accent, border_color: ColorToken.BorderSubtle },
+        }),
+    ] })
+}
+""")
+    unit, = emit_view(source, temp / "colors.jsonl")
+    _, default, accent = unit["templates"][0]["nodes"]
+    for node, expected in [(default, 0x172033FF), (accent, 0x2563EBFF)]:
+        color, = [p["value"] for p in node["props"] if p["property_id"] == 5]
+        assert color == {"codec_id": 4, "bits": expected, "text": ""}
+    style = unit["style_constants"][accent["style_idx"]]["props"]
+    colors = {p["property_id"]: p["value"] for p in style if p["property_id"] in (4, 6)}
+    assert colors == {
+        4: {"codec_id": 4, "bits": 0x2563EBFF, "text": ""},
+        6: {"codec_id": 4, "bits": 0xDCE2ECFF, "text": ""},
+    }
+
+
 def check_diagnostics():
     cases = {
         "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
@@ -285,6 +313,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
     check_flex_boundaries(temp)
+    check_color_tokens(temp)
     check_diagnostics()
     check_child_contract(temp)
     check_reactive_fields(temp)
