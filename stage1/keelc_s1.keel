@@ -546,6 +546,10 @@ fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
 
+fn wasm_target(target: String) -> bool {
+    return str_starts_with(target, "wasm32-") || str_starts_with(target, "wasm64-")
+}
+
 fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
     let root: String = unsafe { keel_host_project_root(project) }
     let entry: String = canonical_file(input)
@@ -709,6 +713,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
                 if !opts.shared {
                     output = "a.out"
                     if !str_eq(unsafe { keel_host_executable_suffix() }, "") { output = "a.exe" }
+                    if wasm_target(opts.target) { output = "a.wasm" }
                 }
             } else if unsafe { keel_host_create_output_directory(output) } != 0 {
                 return 1
@@ -721,8 +726,12 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         } else if opts.opt_level == 0 {
             retain = 1
         }
-        let rc: i64 = backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
-            libraries, flag(opts.verify_llvm), retain, opts.shared)
+        let rc: i64 = if wasm_target(opts.target) {
+            unsafe { keel_backend_link_wasm_kir(kir, output, object_path, opts.opt_level, opts.target, 0, libraries) }
+        } else {
+            backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
+                libraries, flag(opts.verify_llvm), retain, opts.shared)
+        }
         if timings != 0 { capture_backend_timings(timings) }
         return rc
     }
@@ -778,8 +787,12 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         print_usage()
         return 2
     }
-    if str_eq(opts.wasm_chunks, "layered") && ((!str_starts_with(opts.target, "wasm32-") &&
-        !str_starts_with(opts.target, "wasm64-")) || (!str_eq(command, "check") && !str_eq(command, "build"))) {
+    if wasm_target(opts.target) && (opts.shared || str_eq(command, "run") || str_eq(command, "test")) {
+        cli_error("use keelc build with a WebAssembly target and run the output in a WebAssembly host")
+        return 2
+    }
+    if str_eq(opts.wasm_chunks, "layered") && (!wasm_target(opts.target) ||
+        (!str_eq(command, "check") && !str_eq(command, "build"))) {
         cli_error("--wasm-chunks=layered requires a WASM target and the check or build command")
         return 2
     }

@@ -4403,7 +4403,7 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
     if (opts.shared_library) {
         args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined"});
     } else {
-        args.insert(args.end(), {"--no-entry", "--export-dynamic"});
+        args.insert(args.end(), {"--no-entry", "--export-dynamic", "--export-if-defined=keel_fn_main"});
     }
     args.insert(args.end(), {"-o", out_path.c_str()});
     for (const auto& object : obj_paths) args.push_back(object.c_str());
@@ -4427,6 +4427,21 @@ static std::string runtime_library() {
         if (fs::is_regular_file(adjacent, error)) return adjacent.string();
     }
     return KEEL_RT_LIB_PATH;
+}
+
+std::string wasm_runtime_library(std::string_view target_triple) {
+    namespace fs = std::filesystem;
+    const auto triple = normalized_target(target_triple);
+    if (!triple.isWasm()) return {};
+    const auto name = triple.isArch64Bit() ? "libkeel_rt_core_wasm64.a" : "libkeel_rt_core_wasm32.a";
+    const auto executable = LlvmBackend::executable_directory();
+    const auto build_dir = fs::path(KEEL_RT_LIB_PATH).parent_path();
+    for (const auto& dir : {fs::path(executable), fs::path(executable).parent_path() / "lib",
+                           build_dir}) {
+        std::error_code error;
+        if (!dir.empty() && fs::is_regular_file(dir / name, error)) return (dir / name).string();
+    }
+    return {};
 }
 
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
@@ -8147,6 +8162,10 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.target_triple = target_triple;
     opts.contracts = &source.contracts;
     const bool wasm = normalized_target(target_triple).isWasm();
+    if (wasm && !shared_library) {
+        if (auto runtime = wasm_runtime_library(target_triple); !runtime.empty())
+            extra_libs.push_back(std::move(runtime));
+    }
     const auto link = [&](const std::vector<std::string>& objects) {
         if (wasm) return LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs);
         return shared_library
@@ -8279,7 +8298,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
 
 extern "C" int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
                                               const char* keep_obj_path, int64_t opt_level,
-                                              const char* target_triple, int wasm_chunk_mode,
+                                              const char* target_triple, int64_t wasm_chunk_mode,
                                               const char* link_libraries) {
     if (!target_triple || !normalized_target(target_triple).isWasm() ||
         (wasm_chunk_mode != 0 && wasm_chunk_mode != 1)) return 1;

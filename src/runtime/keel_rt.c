@@ -817,18 +817,6 @@ char* keel_rt_alloc_cstr(size_t len) {
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);
 }
 
-const char* keel_str_concat(const char* a, const char* b) {
-    const size_t la = a && *a ? strlen(a) : 0;
-    const size_t lb = b && *b ? strlen(b) : 0;
-    if (la > SIZE_MAX - lb) keel_trap("out of memory concatenating string");
-    char* out = keel_rt_alloc_cstr(la + lb);
-    if (!out) keel_trap("out of memory concatenating string");
-    if (la > 0) memcpy(out, a, la);
-    if (lb > 0) memcpy(out + la, b, lb);
-    out[la + lb] = '\0';
-    return out;
-}
-
 void keel_ctx_push(uint64_t type_id, const void* ptr) {
     keel_scope_stacks_t* scopes = current_scopes();
     if (scopes->ctx_depth == KEEL_SCOPE_CTX_MAX) keel_trap("context stack overflow");

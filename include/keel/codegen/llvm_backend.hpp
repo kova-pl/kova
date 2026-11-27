@@ -66,6 +66,9 @@ struct CodegenTimings {
     double llvm_codegen_us = 0;
 };
 
+// Resolves the target-built archive in an installed or source build.
+[[nodiscard]] std::string wasm_runtime_library(std::string_view target_triple);
+
 // Source metadata carried by the optional Wave B KIR comment lines:
 //   ; @file <id> "<path>"
 //   ; @loc <file_id> <line> <column>

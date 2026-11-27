@@ -32,11 +32,11 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
 // Pending (1) can be polled again with the same slot. To cancel, destroy the
 // saved continuation with keel_sl_coro_destroy and clear the slot.
 //
-// Emits a standalone (0) or layered (1) WebAssembly module. Supply any
-// target-built runtime archives as newline-separated linker inputs.
+// Emits a standalone (0) or layered (1) WebAssembly module. Standalone
+// linking discovers the target runtime archive. Extra inputs are newline-separated.
 int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
                                   const char* keep_obj_path, int64_t opt_level,
-                                  const char* target_triple, int wasm_chunk_mode,
+                                  const char* target_triple, int64_t wasm_chunk_mode,
                                   const char* link_libraries);
 
 // Same inputs as keel_backend_link_kir_ex, but emits a native shared library

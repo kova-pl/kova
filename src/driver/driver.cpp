@@ -572,8 +572,9 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
         !options.output_specified && !options.shared_library) {
         fs::create_directories("keel-out/bin");
         options.output_path = "keel-out/bin/" + mod.name;
+        if (options.target_triple.starts_with("wasm")) options.output_path += ".wasm";
 #if defined(_WIN32)
-        options.output_path += ".exe";
+        else options.output_path += ".exe";
 #endif
     }
     return execute_impl(options, &overlay, wasm_chunks, project);
@@ -937,6 +938,11 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
+    if (is_wasm && (opts.command == Options::Command::Run || opts.command == Options::Command::Test ||
+                    opts.shared_library)) {
+        std::cerr << "use keelc build with a WebAssembly target and run the output in a WebAssembly host\n";
+        return 2;
+    }
     if (layered && (!is_wasm ||
         (opts.command != Options::Command::Build && opts.command != Options::Command::Check))) {
         std::cerr << "--wasm-chunks=layered requires a WASM target and the check or build command\n";
@@ -1008,7 +1014,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         return 1;
     }
     Options eff = opts;
-    if (eff.command == Options::Command::Build && eff.shared_library && !eff.output_specified) {
+    if (is_wasm && eff.command == Options::Command::Build && !eff.output_specified && eff.output_path == "a.out") {
+        eff.output_path = "a.wasm";
+    } else if (eff.command == Options::Command::Build && eff.shared_library && !eff.output_specified) {
         const auto stem = fs::path(eff.input_path).stem().string();
 #if defined(_WIN32)
         eff.output_path = stem + ".dll";
@@ -1171,7 +1179,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     const codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt,
                                                .opt_level = opts.opt_level,
                                                .coro_mode = selected_coro_mode(),
-                                               .shared_library = eff.shared_library};
+                                               .shared_library = eff.shared_library,
+                                               .target_triple = is_wasm ? eff.target_triple : std::string{}};
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
@@ -1199,6 +1208,10 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     }
     const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
     std::string err;
+    if (is_wasm) {
+        if (auto runtime = codegen::wasm_runtime_library(eff.target_triple); !runtime.empty())
+            eff.extra_libs.push_back(std::move(runtime));
+    }
     if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
         std::cerr << "error[E0301]: " << err << "\n";
         return 1;
@@ -1220,7 +1233,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
             if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
         }
     }
-    const bool linked = eff.shared_library
+    const bool linked = is_wasm
+        ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
+        : eff.shared_library
         ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
         : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
     std::error_code ec;
@@ -2839,8 +2854,8 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
                 if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
             }
             if (action == "build" && !project->inputs.empty()) {
-                project->output = (root / "keel-out/bin" /
-                    (manifest.name + keel_host_executable_suffix())).generic_string();
+                const auto suffix = std::string_view(target).starts_with("wasm") ? ".wasm" : keel_host_executable_suffix();
+                project->output = (root / "keel-out/bin" / (manifest.name + suffix)).generic_string();
             }
         }
         return static_cast<int64_t>(reinterpret_cast<uintptr_t>(project.release()));

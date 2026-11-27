@@ -328,6 +328,10 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) { wasm_trap(kin
 void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
 void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
 
+void keel_assert_eq(int64_t lhs, int64_t rhs) {
+    if (lhs != rhs) keel_trap("assertion failed");
+}
+
 KEEL_WASM_EXPORT(keel_wasm_last_trap_kind)
 int32_t keel_wasm_last_trap_kind(void) {
     return wasm_trap_info.message ? (int32_t)wasm_trap_info.kind : -1;
@@ -404,6 +408,26 @@ void keel_mem_pop(void) {
 
 keel_chunk_mgr_t* keel_mem_scoped_arena(void) { return keel_mem_current(); }
 bool keel_mem_has_scoped_arena(void) { return keel_mem_current() != NULL; }
+
+void* keel_arena_create(int64_t capacity) {
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(capacity > 0 ? capacity : KEEL_CHUNK_SIZE);
+    if (!arena) keel_trap("out of memory creating 64KB chunk MemManager");
+    return arena;
+}
+
+void keel_arena_destroy(void* arena) { keel_chunk_mgr_dispose(arena); }
+
+int64_t keel_arena_used(void* arena) { return keel_chunk_mgr_stats(arena).used_bytes; }
+
+int64_t keel_arena_live(void* arena) { return keel_chunk_mgr_stats(arena).live_objects; }
+
+void* keel_arena_alloc(void* arena, int64_t size) {
+    if (size <= 0) size = 8;
+    if ((uint64_t)size > SIZE_MAX) keel_trap("MemManager allocation too large");
+    void* ptr = keel_chunk_mgr_alloc_bytes(arena ? arena : keel_mem_current(), (size_t)size);
+    if (!ptr) keel_trap("MemManager allocation failed");
+    return ptr;
+}
 
 void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* arena, size_t size, size_t alignment) {
     if (size == 0) size = 8;

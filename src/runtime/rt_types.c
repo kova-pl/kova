@@ -704,6 +704,18 @@ bool keel_fixed_vec_i64_pop(keel_fixed_vec_i64_t* v, int64_t* out) {
 }
 
 /* Minimal byte/string/buffer primitives for pure-Keel std.json / std.net / std.sql */
+const char* keel_str_concat(const char* a, const char* b) {
+    const size_t la = a && *a ? strlen(a) : 0;
+    const size_t lb = b && *b ? strlen(b) : 0;
+    if (la > SIZE_MAX - lb) keel_trap("out of memory concatenating string");
+    char* out = keel_rt_alloc_cstr(la + lb);
+    if (!out) keel_trap("out of memory concatenating string");
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+
 int64_t keel_str_byte_len(const char* s) {
     return s ? (int64_t)strlen(s) : 0;
 }

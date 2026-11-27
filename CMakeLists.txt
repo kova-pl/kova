@@ -93,16 +93,58 @@ endfunction()
 
 # 0. runtime: Build the core and system objects once, and preserve the
 # self-contained native archive consumed by generated programs.
-add_library(keel_rt_core_objects OBJECT
+set(_keel_rt_core_sources
     src/runtime/rt_mem.c
     src/runtime/rt_types.c
     src/runtime/rt_collections.c
     src/runtime/rt_stackless.c
 )
+add_library(keel_rt_core_objects OBJECT ${_keel_rt_core_sources})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rt_wasm_core.c")
     target_sources(keel_rt_core_objects PRIVATE src/runtime/rt_wasm_core.c)
 endif()
+
+# Use a target-capable Clang independently of the host C/C++ compiler.
+find_program(KEEL_WASM_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}")
+find_program(KEEL_WASM_AR NAMES llvm-ar HINTS "${LLVM_TOOLS_BINARY_DIR}")
+set(_keel_wasm_archives "")
+if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
+    file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
+    foreach(arch IN ITEMS wasm32 wasm64)
+        execute_process(
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${arch}-unknown-unknown" -c
+                "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/keel-${arch}-probe.o"
+            RESULT_VARIABLE _keel_wasm_probe ERROR_QUIET)
+        if(NOT _keel_wasm_probe STREQUAL "0")
+            message(STATUS "Clang does not support ${arch}. Skipping its Keel runtime archive.")
+            continue()
+        endif()
+        set(objects "")
+        foreach(source IN ITEMS src/runtime/rt_wasm_core.c ${_keel_rt_core_sources})
+            get_filename_component(stem "${source}" NAME_WE)
+            set(object "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${stem}.o")
+            add_custom_command(OUTPUT "${object}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}"
+                COMMAND "${KEEL_WASM_CLANG}" "--target=${arch}-unknown-unknown"
+                    -std=c11 -ffreestanding -fno-builtin -fPIC -Oz
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c
+                    "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${object}"
+                DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
+            list(APPEND objects "${object}")
+        endforeach()
+        set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkeel_rt_core_${arch}.a")
+        add_custom_command(OUTPUT "${archive}"
+            COMMAND "${KEEL_WASM_AR}" rcsD "${archive}" ${objects}
+            DEPENDS ${objects} VERBATIM)
+        list(APPEND _keel_wasm_archives "${archive}")
+        set(KEEL_HAS_RUNTIME_${arch} TRUE)
+    endforeach()
+endif()
+add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
 add_library(keel_rt_sys_objects OBJECT
     src/runtime/keel_rt.c
     src/runtime/rt_core.c
@@ -315,6 +357,7 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 add_dependencies(keel_codegen keel_rt)
+add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
@@ -404,6 +447,9 @@ add_custom_target(keelc ALL
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
+if(_keel_wasm_archives)
+    install(FILES ${_keel_wasm_archives} DESTINATION lib)
+endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY x/ DESTINATION x)
 
