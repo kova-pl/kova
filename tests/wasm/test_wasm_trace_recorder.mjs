@@ -110,6 +110,7 @@ EXPORT void overflow(void) {
       hits: hostCalls.map(([fn_id, caller_fn_id], first_call_order) => ({fn_id, caller_fn_id,
         first_call_order, first_call_ms: [1, 1, 11, 22, 22][first_call_order],
         phase: ["boot", "boot", "open_editor", "export_pdf", "export_pdf"][first_call_order],
+        phase_index: [0, 0, 1, 2, 2][first_call_order],
         hit_count: 1})),
       total_unique_functions: 5})
 
@@ -140,6 +141,6 @@ test("recorder preserves the first event when hosts repeat hits", () => {
   hit(-2, 42)
   assert.deepEqual(JSON.parse(api.downloadTrace()).hits, [{
     fn_id: 0xfffffffe, caller_fn_id: noCaller, first_call_order: 0,
-    first_call_ms: 0, phase: "boot", hit_count: 2,
+    first_call_ms: 0, phase: "boot", phase_index: 0, hit_count: 2,
   }])
 })

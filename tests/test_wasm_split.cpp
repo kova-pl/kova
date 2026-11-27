@@ -154,6 +154,33 @@ void test_analysis() {
     rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
 }
 
+void test_phase_indices() {
+    const auto symbols = symbols_fixture();
+    WasmRuntimeTrace trace{symbols.build_id, {{"boot", 0, 1}, {"interaction", 1, 1}, {"boot", 1, 2}},
+        {{0, 0, 1, "boot", wasm_trace_no_caller, 1, 0}, {1, 1, 1, "boot", 0, 1, 2}}, 2};
+    round_trip(trace);
+    const auto report = analyze_wasm_trace(symbols, WasmRuntimeTrace::parse(trace.json()));
+    check(report.boot_hot.raw_bytes == 15 && report.deferred_by_phase.at("boot").raw_bytes == 20,
+          "first touches in repeated phases must follow their interval index");
+    check(report.functions.at(1).first_touch.phase_index == 2 &&
+          report.functions.at(1).classification == "deferred_by_phase", report.json());
+    check(report.deferred_packages_by_phase.at("boot").raw_bytes == 200, "later boot package placed in startup");
+
+    trace.hits[1].phase_index.reset();
+    rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+    trace.hits[1].phase_index = 1;
+    rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+    trace.hits[1].phase_index = 3;
+    rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+    trace.hits[0].phase_index = 2;
+    trace.hits[0].first_call_ms = 0;
+    trace.hits[1].phase_index = 2;
+    rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+    trace.hits[0].first_call_ms = 1;
+    trace.hits[1].phase_index = 0;
+    rejects([&] { (void)analyze_wasm_trace(symbols, trace); });
+}
+
 const WasmSplitError& diagnostic(const WasmSplitValidation& validation, std::string_view code) {
     const auto match = std::ranges::find_if(validation.errors, [&](const auto& error) { return error.code == code; });
     check(!validation.ok && match != validation.errors.end(), validation.json());
@@ -364,6 +391,7 @@ void test_concurrent_apply() {
 int main() {
     try {
         for (const auto& [name, run] : {std::pair{"JSON codecs", &test_json}, std::pair{"analysis", &test_analysis},
+                std::pair{"phase indices", &test_phase_indices},
                 std::pair{"validation", &test_validation}, std::pair{"source application", &test_apply},
                 std::pair{"concurrent application", &test_concurrent_apply}}) {
             run();

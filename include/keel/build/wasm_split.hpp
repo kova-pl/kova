@@ -119,11 +119,13 @@ struct WasmTraceHit {
     std::string phase;
     uint32_t caller_fn_id = wasm_trace_no_caller;
     uint64_t hit_count = 0;
+    std::optional<uint32_t> phase_index = std::nullopt;
 
     static constexpr auto fields = std::tuple{
         std::pair{"fn_id", &WasmTraceHit::fn_id}, std::pair{"first_call_order", &WasmTraceHit::first_call_order},
         std::pair{"first_call_ms", &WasmTraceHit::first_call_ms}, std::pair{"phase", &WasmTraceHit::phase},
         std::pair{"caller_fn_id", &WasmTraceHit::caller_fn_id}, std::pair{"hit_count", &WasmTraceHit::hit_count},
+        std::pair{"phase_index", &WasmTraceHit::phase_index},
     };
 };
 
@@ -359,12 +361,19 @@ void encode(std::string& json, const T& value) {
     } else if constexpr (requires { T::fields; }) {
         json += '{';
         bool comma = false;
-        const auto field = [&](std::string_view key, const auto& member) {
+        const auto append_field = [&](std::string_view key, const auto& member) {
             if (comma) json += ',';
             comma = true;
             quote(json, key);
             json += ':';
             encode(json, member);
+        };
+        const auto field = [&](std::string_view key, const auto& member) {
+            if constexpr (requires { member.has_value(); }) {
+                if (member) append_field(key, *member);
+            } else {
+                append_field(key, member);
+            }
         };
         if constexpr (requires { T::schema; }) field("schema", T::schema);
         std::apply([&](const auto&... entry) { (field(entry.first, value.*entry.second), ...); }, T::fields);
@@ -415,12 +424,18 @@ T decode(const Json& json) {
             if (json.at("schema").text() != T::schema) invalid("unexpected WASM JSON schema");
         T value{};
         const auto field = [&](std::string_view key, auto& member) {
+            const auto& source = json.at(key);
             if constexpr (std::is_same_v<T, WasmTraceFunction> || std::is_same_v<T, WasmTraceSymbols>) {
-                if (json.at(key).source.empty() && (key == "target" || key == "is_pub" || key == "layer" ||
+                if (source.source.empty() && (key == "target" || key == "is_pub" || key == "layer" ||
                     key == "is_no_suspend" || key == "static_callees")) return;
             }
             try {
-                member = decode<std::remove_cvref_t<decltype(member)>>(json.at(key));
+                using Member = std::remove_cvref_t<decltype(member)>;
+                if constexpr (requires { member.has_value(); }) {
+                    if (!source.source.empty()) member = decode<typename Member::value_type>(source);
+                } else {
+                    member = decode<Member>(source);
+                }
             } catch (const std::invalid_argument& error) {
                 invalid(std::string(key) + ": " + error.what());
             }
@@ -806,10 +821,19 @@ inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbo
         invalid("missing trace phases or inconsistent function count");
 
     double previous_end = 0;
-    for (const auto& phase : trace.phases) {
+    const auto phase_count = trace.phases.size();
+    std::vector<size_t> next_same_phase(phase_count, phase_count);
+    std::map<std::string_view, size_t> last_phase_by_name;
+    for (size_t i = 0; i < phase_count; ++i) {
+        const auto& phase = trace.phases[i];
         if (phase.name.empty() || !std::isfinite(phase.start_ms) || !std::isfinite(phase.end_ms) ||
             phase.start_ms < previous_end || phase.end_ms < phase.start_ms) invalid("invalid trace phase interval");
         previous_end = phase.end_ms;
+        const auto [previous, first] = last_phase_by_name.try_emplace(phase.name, i);
+        if (!first) {
+            next_same_phase[previous->second] = i;
+            previous->second = i;
+        }
     }
     std::vector<const WasmTraceHit*> ordered;
     for (const auto& hit : trace.hits) ordered.push_back(&hit);
@@ -830,14 +854,26 @@ inline PlanValidation check_plan(const WasmSplitPlan& plan, const WasmTraceSymbo
     double previous_hit = 0;
     for (size_t i = 0; i < ordered.size(); ++i) {
         const auto& hit = *ordered[i];
-        while (phase_index < trace.phases.size() &&
-               (hit.phase != trace.phases[phase_index].name || hit.first_call_ms > trace.phases[phase_index].end_ms))
-            ++phase_index;
-        if (phase_index == trace.phases.size() || hit.first_call_ms < trace.phases[phase_index].start_ms ||
-            !std::isfinite(hit.first_call_ms) || hit.first_call_ms < previous_hit || hit.first_call_order != i ||
+        if (!std::isfinite(hit.first_call_ms) || hit.first_call_ms < previous_hit || hit.first_call_order != i ||
             !hit.hit_count || !index.functions.contains(hit.fn_id) ||
-            (hit.caller_fn_id != wasm_trace_no_caller && !index.functions.contains(hit.caller_fn_id)) ||
-            !first_touches.emplace(hit.fn_id, std::pair{&hit, phase_index}).second)
+            (hit.caller_fn_id != wasm_trace_no_caller && !index.functions.contains(hit.caller_fn_id)))
+            invalid("invalid first-touch event");
+        if (hit.phase_index) {
+            if (*hit.phase_index < phase_index) invalid("first-touch phase indices are out of order");
+            phase_index = *hit.phase_index;
+        } else {
+            while (phase_index < phase_count && (hit.phase != trace.phases[phase_index].name ||
+                                                hit.first_call_ms > trace.phases[phase_index].end_ms))
+                ++phase_index;
+        }
+        if (phase_index >= phase_count) invalid("invalid first-touch phase");
+        const auto& phase = trace.phases[phase_index];
+        if (hit.phase != phase.name || hit.first_call_ms < phase.start_ms || hit.first_call_ms > phase.end_ms)
+            invalid("invalid first-touch phase");
+        const auto next_same = next_same_phase[phase_index];
+        if (!hit.phase_index && next_same < phase_count && trace.phases[next_same].start_ms <= hit.first_call_ms)
+            invalid("ambiguous legacy first-touch phase; record phase_index");
+        if (!first_touches.emplace(hit.fn_id, std::pair{&hit, phase_index}).second)
             invalid("invalid first-touch event");
         previous_hit = hit.first_call_ms;
         package_phase.try_emplace(index.functions.at(hit.fn_id)->package, phase_index);
