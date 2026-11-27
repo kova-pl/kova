@@ -296,6 +296,7 @@ async function verifyExhaustedWasiRandom(module) {
 }
 
 const pureFixture = `
+import std.collections.{Vec}
 import std.math.{sin, sqrt, pow, total_cmp_f64, Decimal}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}
@@ -312,6 +313,13 @@ fn main() -> i64 {
     let sum = product.add(one) catch |_| { return 7 }
     if sum.format() != "43.010" { return 8 }
     let mut rng = Rng.seeded(1)
+    let items = Vec[i64].new()
+    defer items.destroy()
+    rng.shuffle_i64(items)
+    if items.len() != 0 { return 13 }
+    items.push(42)
+    rng.shuffle_i64(items)
+    if items.len() != 1 || (items.get(0) orelse 0) != 42 { return 14 }
     if rng.next_u64() != 0xb3f2af6d0fc710c5 { return 9 }
     if Duration.from_micros(-1500).as_millis() != -1 { return 10 }
     let calendar = DateTime.parse_rfc3339("2000-02-29T23:59:59.123Z") catch |_| { return 11 }
