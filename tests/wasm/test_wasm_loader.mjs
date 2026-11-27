@@ -1,0 +1,173 @@
+import assert from "node:assert/strict"
+import {readFile} from "node:fs/promises"
+import test from "node:test"
+import {gzipSync} from "node:zlib"
+import {createLoader} from "../../std/wasm/loader/keel-loader.mjs"
+
+const leb = number => {
+  const bytes = []
+  do {
+    const digit = number % 128
+    number = Math.floor(number / 128)
+    bytes.push(digit | (number ? 128 : 0))
+  } while (number)
+  return bytes
+}
+const vector = entries => [...leb(entries.length), ...entries.flat()]
+const bytes = contents => [...leb(contents.length), ...contents]
+const string = text => bytes([...new TextEncoder().encode(text)])
+const section = (kind, payload) => [kind, ...bytes(payload)]
+
+function makeChunk({dependency, seed, memorySize = 4, memoryAlign = 2, tableAlign = 0, runtime = false}) {
+  const getMemoryBase = [0x23, 0]
+  const getTableBase = [0x23, 1]
+  const load = [0x28, 2, 0]
+  const store = [0x36, 2, 0]
+  const functions = [
+    ["base", 0, getMemoryBase],
+    ["slot", 0, getTableBase],
+    ["read", 0, [...getMemoryBase, ...load]],
+    ["write", 1, [...getMemoryBase, 0x20, 0, ...store]],
+    ["indirect", 0, [...getTableBase, 0x11, 0, 0]],
+  ]
+  const imports = [
+    [...string("env"), ...string("memory"), 2, 0, 1],
+    [...string("env"), ...string("__indirect_function_table"), 1, 0x70, 0, 1],
+    [...string("env"), ...string("__memory_base"), 3, 0x7f, 0],
+    [...string("env"), ...string("__table_base"), 3, 0x7f, 0],
+  ]
+  if (dependency) {
+    imports.push([...string(dependency), ...string("base"), 0, 0])
+    functions.push(["readDependency", 0, [0x10, 0, ...load]])
+  }
+  if (runtime) functions.push(["keel_wasm_wake", 1, functions[3][2]])
+
+  const firstFunction = Number(Boolean(dependency))
+  const memoryInfo = [memorySize, memoryAlign, 1, tableAlign].flatMap(leb)
+  return Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(0, [...string("dylink.0"), 2, 1, 0, 1, ...bytes(memoryInfo)]),
+    ...section(1, vector([[0x60, 0, 1, 0x7f], [0x60, 1, 0x7f, 0]])),
+    ...section(2, vector(imports)),
+    ...section(3, vector(functions.map(([, type]) => leb(type)))),
+    ...section(7, vector([
+      ...functions.map(([name], i) => [...string(name), 0, ...leb(firstFunction + i)]),
+      [...string("memory"), 2, 0],
+      [...string("table"), 1, 0],
+    ])),
+    ...section(9, vector([[0, ...getTableBase, 0x0b, 1, ...leb(firstFunction + 2)]])),
+    ...section(10, vector(functions.map(([, , code]) => bytes([0, ...code, 0x0b])))),
+    ...section(11, vector([[0, ...getMemoryBase, 0x0b, 4, seed, 0, 0, 0]])),
+  )
+}
+
+function streamingServer(files, importmap) {
+  let depth = 0, active = 0, peak = 0
+  const requests = [], failOnce = new Set()
+  return {
+    failOnce,
+    reset() { depth = peak = requests.length = 0 },
+    metrics() { return {max_waterfall_depth: depth, peak, requests: [...requests]} },
+    async fetch(url) {
+      const name = new URL(url).pathname.split("/").at(-1)
+      if (name === "importmap.json") return Response.json(importmap)
+      assert.ok(files[name], `missing fixture for ${name}`)
+      requests.push(name)
+      if (failOnce.delete(name)) return new Response(null, {status: 503})
+      if (active++ === 0) depth++
+      peak = Math.max(peak, active)
+      const binary = files[name]
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(binary.subarray(0, 8))
+          setTimeout(() => {
+            active--
+            controller.enqueue(binary.subarray(8))
+            controller.close()
+          }, 10)
+        },
+      })
+      return new Response(body, {headers: {"Content-Type": "application/wasm"}})
+    },
+  }
+}
+
+test("loader source and gzip fit the byte budgets", async () => {
+  const source = await readFile(new URL("../../std/wasm/loader/keel-loader.mjs", import.meta.url))
+  const gzip = gzipSync(source).length
+  assert.ok(source.length < 3000, `loader source is ${source.length} bytes`)
+  assert.ok(gzip < 1500, `loader gzip is ${gzip} bytes`)
+  console.log(`loader: ${source.length} bytes raw, ${gzip} bytes gzip`)
+})
+
+test("one streaming batch links a route and three transitive dependencies in shared memory", async () => {
+  const rt = "keel:keel_rt_core@00"
+  const json = "keel:std.json@01"
+  const order = "keel:domain_order@02"
+  const ui = "keel:ui_kit@03"
+  const route = "keel:editor@04"
+  const retry = "keel:retry@05"
+  const server = streamingServer({
+    "runtime.wasm": makeChunk({runtime: true, seed: 0}),
+    "json.wasm": makeChunk({seed: 11, memorySize: 70000, memoryAlign: 17, tableAlign: 2}),
+    "order.wasm": makeChunk({dependency: json, seed: 22, memoryAlign: 4}),
+    "ui.wasm": makeChunk({dependency: order, seed: 33, tableAlign: 3}),
+    "editor.wasm": makeChunk({dependency: ui, seed: 44, memoryAlign: 6}),
+    "retry.wasm": makeChunk({seed: 55}),
+  }, {
+    imports: {
+      [rt]: "runtime.wasm", [json]: "json.wasm", [order]: "order.wasm",
+      [ui]: "ui.wasm", [route]: "editor.wasm", [retry]: "retry.wasm",
+    },
+    preload: {
+      [json]: [rt], [order]: [rt, json], [ui]: [rt, json, order],
+      [route]: [rt, json, order, ui], [retry]: [rt],
+    },
+  })
+
+  const loader = await createLoader("https://keel.test/assets/importmap.json", {fetch: server.fetch})
+  const runtime = await loader.loadChunk(rt)
+  const runtimePage = loader.memory.grow(1) * 65536
+  new Uint8Array(loader.memory.buffer)[runtimePage] = 77
+  server.reset()
+
+  const [editor, overlapping] = await Promise.all([loader.loadChunk(route, 37), loader.ensureLoaded(route)])
+  assert.equal(editor, overlapping)
+  assert.deepEqual(server.metrics(), {
+    max_waterfall_depth: 1, peak: 4, requests: ["json.wasm", "order.wasm", "ui.wasm", "editor.wasm"],
+  })
+
+  const jsonExports = loader.ensureLoaded(json)
+  const orderExports = loader.ensureLoaded(order)
+  const uiExports = loader.ensureLoaded(ui)
+  for (const chunk of [runtime, jsonExports, orderExports, uiExports, editor]) {
+    assert.equal(chunk.memory, loader.memory)
+    assert.equal(chunk.table, loader.table)
+  }
+  assert.equal(new Uint8Array(loader.memory.buffer)[runtimePage], 77, "loader leaves runtime-grown pages intact")
+  assert.equal(jsonExports.base() % 2 ** 17, 0, "memory alignment from dylink.0")
+  assert.ok(orderExports.base() >= jsonExports.base() + 70000, "reserves BSS beyond the active data")
+  assert.equal(editor.base() % 64, 0)
+  assert.equal(jsonExports.slot() % 4, 0)
+  assert.equal(uiExports.slot() % 8, 0)
+  assert.equal(editor.indirect(), 44, "active element initializes the aligned shared table slot")
+  assert.equal(loader.table.get(jsonExports.slot())(), 11)
+
+  assert.equal(editor.readDependency(), 33)
+  uiExports.write(99)
+  assert.equal(editor.readDependency(), 99, "a WASM store is visible across instances")
+  assert.equal(runtime.read(), 37, "successful instantiation calls keel_wasm_wake")
+
+  server.reset()
+  assert.equal(loader.ensureLoaded(route), editor, "warm ensureLoaded returns the existing exports synchronously")
+  assert.equal(await loader.loadChunk(route, 0), editor)
+  assert.equal(runtime.read(), 0, "waker ID zero is valid on a warm load")
+  assert.deepEqual(server.metrics(), {max_waterfall_depth: 0, peak: 0, requests: []})
+
+  server.failOnce.add("retry.wasm")
+  await assert.rejects(loader.loadChunk(retry, 12))
+  assert.equal(runtime.read(), 0, "failed download never wakes the suspended call")
+  assert.equal((await loader.loadChunk(retry, 12)).read(), 55)
+  assert.deepEqual(server.metrics().requests, ["retry.wasm", "retry.wasm"])
+  assert.equal(runtime.read(), 12)
+})
