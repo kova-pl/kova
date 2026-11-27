@@ -840,7 +840,18 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
             }
         }
     }
-    if (ready) rec->phase = KEEL_CARRIER_READY;
+    if (ready) {
+        /* A freeze-eligible task may return RUNNING (yield), with a concurrent
+         * pending wake, or after its deadline expired. It must not remain on
+         * the shared fixed-VA stack while another task can be dispatched over
+         * it. Freeze inline before publishing READY; if the copy is impossible
+         * the scheduler promotes it off *shared instead. */
+        if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0 &&
+            !rec->isolation.isolation_top) {
+            (void)freeze_record(rec);
+        }
+        rec->phase = KEEL_CARRIER_READY;
+    }
     keel_os_mutex_unlock(&rec->gate);
     if (ready) rec->scheduler_ops->ready(rec->owner, rec);
     return false;
