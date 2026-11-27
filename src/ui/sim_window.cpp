@@ -6,6 +6,7 @@
 #include <ostream>
 #include <sstream>
 #include <set>
+#include <utility>
 
 namespace keel::ui {
 namespace {
