@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
-    WIRE_TEST = COMPILER.with_name("keel_view_wire_tests" + COMPILER.suffix)
+    WIRE_TEST = COMPILER.with_name("keelc_view_wire_tests" + COMPILER.suffix)
     FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
 else:
     WIRE_TEST, FIXTURES = map(Path, sys.argv[2:])
@@ -70,6 +70,7 @@ def check_basic(temp):
     assert [(edge["kind"], edge["index"]) for edge in root["children"]] == [(1, 1), (0, 1)]
     assert root["children"][0]["else_template"] == 2
     assert root["children"][0]["expression"][0]["value"]["bits"] == 1
+    assert then["nodes"][0]["boundary_flags"] == 0
     for branch, text in [(then, "Hello from ViewHIR"), (otherwise, "Hidden")]:
         leaf, = branch["nodes"]
         assert leaf["primitive"] == 1

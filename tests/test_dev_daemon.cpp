@@ -377,6 +377,44 @@ void test_refresh_routing_and_retry() {
     check(engine.refresh().path == DevRefreshPath::PathB_StateMigration && engine.generation() == 4);
 }
 
+void test_multi_view_artifact_refresh_and_deletion() {
+    TempWorkspace workspace;
+    const DevCompileTarget target{"cards", "ui"};
+    const fs::path file = "cards.view_hir.json";
+    auto first = make_view(1, target.package, 8, 0x123456ff, "first");
+    const auto second = make_view(2, target.package, 8, 0x123456ff, "second");
+    const auto write_artifact = [&] {
+        workspace.write(file, serialize_view_hir_json(first) + "\r\n \t\r\n" +
+            serialize_view_hir_json(second) + "\n" +
+            R"({"schema":"keel.ui_state_schemas.v1","target_abi_id":1,"ui_state_schemas":[]})" + "\n");
+    };
+    write_artifact();
+    DevPatchEngine engine(WorkspaceWatcher(workspace.root, {{".", target}}));
+    engine.initialize();
+    const auto before_first = engine.cached_view(first.view_id);
+    const auto before_second = engine.cached_view(second.view_id);
+    check(before_first && before_second);
+
+    first.templates.front().nodes.front().props.front().value.text = "updated first";
+    write_artifact();
+    const auto edit = engine.refresh();
+    check(edit.path == DevRefreshPath::Path0 && edit.patch && edit.patch->dirty_views.size() == 1);
+    check(edit.patch->dirty_views.front().view_id == first.view_id);
+    check(engine.cached_view(first.view_id)->ssr_html.find("updated first") != std::string::npos);
+    check(engine.cached_view(second.view_id) == before_second);
+
+    fs::remove(workspace.root / file);
+    const auto deletion = engine.refresh();
+    check(deletion.path == DevRefreshPath::PathA_LogicHotSwap &&
+          deletion.affected_targets == std::vector<DevCompileTarget>{target});
+    engine.complete_compiled_refresh({});
+    check(!engine.cached_view(first.view_id) && !engine.cached_view(second.view_id));
+
+    workspace.write("moved.view_hir.json", serialize_view_hir_json(first) + "\n" +
+                    serialize_view_hir_json(second));
+    check(engine.refresh().path == DevRefreshPath::PathA_LogicHotSwap);
+}
+
 void test_reactive_ssr_and_atomic_publication() {
     TempWorkspace workspace;
     auto first = make_view(1, "cards", 8, 0x123456ff, "first");
@@ -702,6 +740,7 @@ int main() {
     test_workspace_watcher();
     test_fifty_package_path0_latency();
     test_refresh_routing_and_retry();
+    test_multi_view_artifact_refresh_and_deletion();
     test_reactive_ssr_and_atomic_publication();
     test_loopback_preview_and_agent_stream();
     test_watch_stop_wakes_poll();

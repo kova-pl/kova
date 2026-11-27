@@ -22,14 +22,8 @@ bool has_text(PrimitiveKind kind) {
     return kind == PrimitiveKind::Text || kind == PrimitiveKind::Input;
 }
 
-uint8_t boundaries(const NodeSpec& spec, uint8_t declared) {
-    const Style& s = spec.style;
-    if ((s.width >= 0 && s.height >= 0) || s.flex > 0 || s.sized_by_parent ||
-        scrolls(spec.primitive) || spec.primitive == PrimitiveKind::Overlay) {
-        declared |= BOUNDARY_RELAYOUT_RIGID;
-    }
-    if (s.repaint_boundary || scrolls(spec.primitive)) declared |= BOUNDARY_REPAINT_LAYER;
-    return declared;
+bool sized_by_parent(const NodeSpec& spec) {
+    return spec.style.sized_by_parent || scrolls(spec.primitive) || spec.primitive == PrimitiveKind::Overlay;
 }
 
 bool same_external_size(const Style& a, const Style& b) {
@@ -364,10 +358,12 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
     static_cast<NodeSpec&>(n) = std::move(spec);
     n.depth = depth;
     n.declared_boundaries = n.boundary_flags;
-    n.boundary_flags = boundaries(n, n.declared_boundaries);
+    // Older HIR used the rigid flag for every flex child. Derive it from layout instead.
+    if (n.style.flex > 0) n.declared_boundaries &= ~BOUNDARY_RELAYOUT_RIGID;
     n.fingerprint = TextFingerprint::of(n.text);
     n.hitbox.node_id = id;
     link(id, parent, before);
+    n.boundary_flags = boundaries(n);
     string_bytes_ = strings;
     update_layers(id, parent == kNoNode ? id : get(parent).repaint_layer);
     tree_changes_.push_back({CreateNode, id, {parent, before}});
@@ -479,7 +475,7 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
     if (style == old) return;
     const uint8_t old_flags = n.boundary_flags;
     n.style = style;
-    n.boundary_flags = boundaries(n, n.declared_boundaries);
+    n.boundary_flags = boundaries(n);
     if ((old_flags ^ n.boundary_flags) & BOUNDARY_REPAINT_LAYER) {
         n.layer_dirty = true;
         update_layers(id, n.parent == kNoNode ? id : get(n.parent).repaint_layer);
@@ -532,6 +528,44 @@ void LayoutPipeline::queue(NodeId id, DirtyTier tier) {
     }
 }
 
+bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
+    // Follow inherited constraints back to an explicit extent or the viewport.
+    for (const Node* n = &node; n->parent != kNoNode;) {
+        const auto& parent = get(n->parent);
+        const bool main = width == (parent.style.direction == Direction::Row);
+        const bool overlay = n->primitive == PrimitiveKind::Overlay;
+        const bool unbounded = main && scrolls(parent.primitive) && !overlay;
+        const bool flexed = main && n->style.flex > 0 && !unbounded && !overlay;
+        if (!flexed) {
+            if ((width ? n->style.width : n->style.height) >= 0) return true;
+            const bool stretched = !main && parent.style.align == Align::Stretch;
+            if (!stretched && !(sized_by_parent(*n) && !unbounded)) return false;
+        }
+        n = &parent;
+    }
+    return true; // The root is sized by its style or the viewport.
+}
+
+bool LayoutPipeline::relayout_stops_here(const Node& node) const {
+    const auto& style = node.style;
+    if ((style.width >= 0 && style.height >= 0) || sized_by_parent(node)) return true;
+    if (style.flex <= 0) return (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
+    if (node.parent == kNoNode) return false;
+    const auto& parent = get(node.parent);
+    if (scrolls(parent.primitive)) return false;
+    const bool row = parent.style.direction == Direction::Row;
+    const bool cross_solved = (row ? style.height : style.width) >= 0 ||
+                              (parent.style.align == Align::Stretch && definite_extent(parent, !row));
+    return cross_solved && definite_extent(parent, row);
+}
+
+uint8_t LayoutPipeline::boundaries(const Node& node) const {
+    uint8_t flags = node.declared_boundaries & ~BOUNDARY_RELAYOUT_RIGID;
+    if (relayout_stops_here(node)) flags |= BOUNDARY_RELAYOUT_RIGID;
+    if (node.style.repaint_boundary || scrolls(node.primitive)) flags |= BOUNDARY_REPAINT_LAYER;
+    return flags;
+}
+
 void LayoutPipeline::mark_dirty(NodeId id, DirtyTier tier) {
     require_node(id);
     switch (tier) {
@@ -543,8 +577,8 @@ void LayoutPipeline::mark_dirty(NodeId id, DirtyTier tier) {
         return;
     case DIRTY_LAYOUT:
     case DIRTY_TREE:
-        while (get(id).parent != kNoNode && !(get(id).boundary_flags & BOUNDARY_RELAYOUT_RIGID)) {
-            id = get(id).parent;
+        for (const auto* n = &get(id); n->parent != kNoNode && !relayout_stops_here(*n); n = &get(id)) {
+            id = n->parent;
         }
         queue(id, tier);
         return;
@@ -592,6 +626,7 @@ void LayoutPipeline::emit_tree(const TreeChange& change) {
     op.opcode = static_cast<uint8_t>(change.opcode);
     op.node_id = change.id;
     if (change.opcode == CreateNode) {
+        n.boundary_flags = boundaries(n);
         op.payload.create = {change.placement, n.structural_slot_id, static_cast<uint8_t>(n.primitive),
                              static_cast<uint8_t>(n.role), n.boundary_flags, 0, arena_.copy_string(n.name)};
     } else if (change.opcode == MoveNode) {
@@ -615,9 +650,8 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
     auto& n = get(id);
     if (n.measure_frame == frame_ && n.measure_offer == available) return n.measured;
     const auto& s = n.style;
-    const bool parent_sized = s.sized_by_parent || scrolls(n.primitive) || n.primitive == PrimitiveKind::Overlay;
     Viewport result{s.width, s.height};
-    if (parent_sized) {
+    if (sized_by_parent(n)) {
         if (result.w < 0 && std::isfinite(available.w)) result.w = available.w;
         if (result.h < 0 && std::isfinite(available.h)) result.h = available.h;
     }
@@ -660,6 +694,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
 void LayoutPipeline::layout(NodeId id, Rect rect) {
     auto& n = get(id);
     const auto& s = n.style;
+    if (s.flex > 0) n.boundary_flags = boundaries(n);
     n.layout_frame = frame_;
     ++trace_.relayout_nodes;
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;

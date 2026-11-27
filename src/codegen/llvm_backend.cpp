@@ -1595,7 +1595,16 @@ private:
             const bool internal = internalize_ && !external && !chunk_export &&
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
-            const bool host_text = host_entry && (fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_format_source");
+            const bool has_borrowed_params = std::ranges::any_of(borrowed, [](auto type) {
+                return type != sema::kInvalidType;
+            });
+            const auto string_type = tp_.string_type();
+            const auto i64_type = tp_.i64_type();
+            const bool host_text = host_entry && !has_borrowed_params && fn.ret_type == string_type &&
+                ((fn.name == "stage1_analyze_snapshot" && fn.params.size() == 3 &&
+                  fn.params[0].type == string_type && fn.params[1].type == i64_type && fn.params[2].type == i64_type) ||
+                 (fn.name == "stage1_format_source" && fn.params.size() == 2 &&
+                  fn.params[0].type == string_type && fn.params[1].type == string_type));
             auto* lfn = llvm::Function::Create(ft,
                                                internal ? llvm::GlobalValue::InternalLinkage
                                                         : llvm::GlobalValue::ExternalLinkage,
@@ -1613,7 +1622,7 @@ private:
                 // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
             }
-            if (std::ranges::any_of(borrowed, [](auto type) { return type != sema::kInvalidType; }))
+            if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
             if (contracts_) {

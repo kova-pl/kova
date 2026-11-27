@@ -244,6 +244,65 @@ void test_flex_layout() {
     check(!pipeline.has_layout_overflow() && !pipeline.has_overlapping_hitboxes());
 }
 
+void test_flex_intrinsic_cross_relayout() {
+    constexpr std::string_view wrapped = "abcdefghijklmnopqrst";
+    for (const bool nested : {false, true}) {
+        LayoutPipeline pipeline({50, 100});
+        NodeSpec row;
+        row.style.direction = Direction::Row;
+        row.style.align = Align::Center;
+        const auto root = pipeline.create_node(kNoNode, row);
+        (void)pipeline.create_node(root, box(15, 20));
+        auto label = text("short");
+        label.style.font_size = 10;
+        auto flex = nested ? NodeSpec{} : label;
+        flex.style.flex = 1;
+        flex.boundary_flags = BOUNDARY_RELAYOUT_RIGID; // Legacy ViewHIR flag.
+        const auto flex_child = pipeline.create_node(root, flex);
+        const auto leaf = nested ? pipeline.create_node(flex_child, label) : flex_child;
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 44, 35, 12});
+        check(!(pipeline.node(flex_child).boundary_flags & BOUNDARY_RELAYOUT_RIGID));
+
+        pipeline.set_text(leaf, wrapped);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 32, 35, 36});
+        check(pipeline.visited_in_last_layout(root));
+
+        auto style = pipeline.node(leaf).style;
+        style.font_size = 5;
+        pipeline.set_style(leaf, style);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 44, 35, 12});
+        check(pipeline.visited_in_last_layout(root));
+
+        row.style.align = Align::Stretch;
+        pipeline.set_style(root, row.style);
+        (void)pipeline.commit();
+        check(pipeline.node(flex_child).bounds == Rect{15, 0, 35, 100});
+        check(pipeline.node(flex_child).boundary_flags & BOUNDARY_RELAYOUT_RIGID);
+        pipeline.set_text(leaf, "short");
+        (void)pipeline.commit();
+        check(!pipeline.visited_in_last_layout(root) && pipeline.visited_in_last_layout(flex_child));
+    }
+
+    LayoutPipeline pipeline({35, 100});
+    const auto root = pipeline.create_node(kNoNode, {});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto container = pipeline.create_node(root, row);
+    auto label = text("short");
+    label.style.flex = 1;
+    label.style.font_size = 10;
+    const auto leaf = pipeline.create_node(container, label);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds.h == 12);
+    pipeline.set_text(leaf, wrapped);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds.h == 36, "stretch must follow its parent's intrinsic height");
+    check(pipeline.visited_in_last_layout(root));
+}
+
 void test_text_cache() {
     ShapedTextCache cache(2);
     const auto a = cache.measure("alpha", 0, 14, 80.06f);
@@ -475,6 +534,73 @@ void test_view_hir_and_trace() {
     check(first.str() == second.str() && first.str().find("\"text\":\"1006\"") != std::string::npos);
 }
 
+void test_signal_retries_failed_each_plan() {
+    SimWindow sim({300, 200});
+    const auto count = sim.create_signal({U32, 3, {}});
+    std::vector<uint64_t> keys{11, 22, 33};
+    std::vector<uint32_t> requested_counts;
+
+    ViewHirUnit unit;
+    unit.field_imports = {{1, 0, SignalHandle8, 8, 0, 8}};
+    auto root = hir_node(1);
+    auto each = child(1);
+    each.kind = ChildKind::Each;
+    each.structural_slot_id = 3;
+    each.expression = {{ExprOp::ReadSignal, {}, 0}};
+    auto when = child(2);
+    when.kind = ChildKind::When;
+    when.structural_slot_id = 4;
+    when.expression = {each.expression.front(), constant(U32, 4), {ExprOp::Equal, {}, 0}};
+    root.children = {child(1), when, each};
+    root.rx_bindings = {{PropertyId::Bg, DIRTY_PAINT, each.expression},
+                        {PropertyId::Color, DIRTY_PAINT, each.expression}};
+    auto count_label = hir_node(2, PrimitiveKind::Text);
+    count_label.rx_bindings = {{PropertyId::Text, DIRTY_LAYOUT,
+                                {{ExprOp::ReadSignal, {}, 0}, {ExprOp::ToString, {}, 0}}}};
+    unit.templates = {{0, {root, count_label}}, {1, {count_label}}, {2, {hir_node(5)}}};
+
+    HirHostBindings host;
+    host.resolve_signal = [count](const FieldImport&) { return count; };
+    host.item_keys = [&](HirLocation, uint32_t requested) {
+        requested_counts.push_back(requested);
+        return keys;
+    };
+    sim.mount_view_hir(unit, std::move(host));
+    const auto root_id = sim.layout().root();
+    const auto initial = children(sim.layout(), root_id);
+    check(initial.size() == 4);
+
+    try {
+        sim.set_signal(count, {U32, 4, {}});
+        check(false, "an Each key count mismatch must reject the signal update");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()) == "HIR Each key count mismatch");
+    }
+    check(children(sim.layout(), root_id) == initial);
+    check(sim.layout().node(root_id).style.paint.bg == 3 && sim.layout().node(root_id).style.paint.color == 3);
+    for (const auto id : initial) check(sim.layout().node(id).text == "3");
+    check(sim.commit().size() == 0, "failed planning must leave no mount operations");
+
+    keys.push_back(44);
+    sim.set_signal(count, {U32, 4, {}});
+    const auto batch = sim.commit();
+    const auto updated = children(sim.layout(), root_id);
+    check(requested_counts == std::vector<uint32_t>{3, 4, 4});
+    check(updated.size() == 6 && updated.front() == initial.front());
+    check(sim.layout().node(updated[1]).structural_slot_id == 5);
+    check(std::equal(initial.begin() + 1, initial.end(), updated.begin() + 2));
+    check(count_ops(batch, CreateNode) == 2 && count_ops(batch, SetText) == 5);
+    check(sim.layout().node(root_id).style.paint.bg == 4 && sim.layout().node(root_id).style.paint.color == 4);
+    check(sim.layout().node(updated.front()).text == "4");
+    for (size_t i = 2; i < updated.size(); ++i) check(sim.layout().node(updated[i]).text == "4");
+
+    keys.pop_back();
+    sim.set_signal(count, {U32, 3, {}});
+    check(count_ops(sim.commit(), RemoveNode) == 2);
+    check(children(sim.layout(), root_id) == initial);
+    for (const auto id : initial) check(sim.layout().node(id).text == "3");
+}
+
 void test_release_gate() {
     using Clock = std::chrono::steady_clock;
     constexpr size_t samples = 1001;
@@ -565,9 +691,11 @@ int main() {
     test_mount_abi();
     test_dirty_tiers();
     test_flex_layout();
+    test_flex_intrinsic_cross_relayout();
     test_text_cache();
     test_text_run();
     test_sim_events_and_invariants();
     test_view_hir_and_trace();
+    test_signal_retries_failed_each_plan();
     test_release_gate();
 }

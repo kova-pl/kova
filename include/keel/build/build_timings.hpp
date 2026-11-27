@@ -55,13 +55,19 @@ public:
 
     void record_span(BuildPhase phase, std::string name, uint64_t ts_us, uint64_t dur_us,
                      uint32_t thread_id = 1) {
-        if (name.empty()) throw std::invalid_argument("build timing span needs a name");
-        const auto end = add(ts_us, dur_us);
         const auto index = static_cast<size_t>(phase);
         auto& aggregate = phase_totals_.at(index);
         const auto total = add(aggregate, dur_us);
-        spans_.push_back({std::move(name), std::string(phases_[index]), ts_us, dur_us, thread_id});
+        record_activity(phases_[index], std::move(name), ts_us, dur_us, thread_id);
         aggregate = total;
+    }
+
+    // Wall-clock work that spans several phases or falls outside them.
+    void record_activity(std::string_view category, std::string name, uint64_t ts_us,
+                         uint64_t dur_us, uint32_t thread_id = 1) {
+        if (name.empty()) throw std::invalid_argument("build timing span needs a name");
+        const auto end = add(ts_us, dur_us);
+        spans_.push_back({std::move(name), std::string(category), ts_us, dur_us, thread_id});
         total_wall_us_ = std::max(total_wall_us_, end);
     }
 

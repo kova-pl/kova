@@ -438,7 +438,10 @@ test("Tier 2 WebAssembly stdlib", async t => {
 
   const stage0 = join(buildDir, "keelc-bootstrap" + suffix)
   const stage1 = join(buildDir, "keelc" + suffix)
-  for (const [compiler, label] of [[stage0, "Stage-0"], [stage1, "Stage-1"]]) {
+  const bootstrappedFromSource = !cacheValue(cache, "KEELC_BOOTSTRAP")
+  const compilers = [[stage1, "Stage-1"]]
+  if (bootstrappedFromSource) compilers.unshift([stage0, "Stage-0"])
+  for (const [compiler, label] of compilers) {
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       await writeFile(join(fixtures, "pure.keel"), pureFixture)
@@ -456,7 +459,8 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const state = await verifyFixture(fixtures, stage1, "uuid-services", [wallImport, randomImport])
     assert.deepEqual(state.lengths, [8, 8, 8, 8, 10])
   })
-  await t.test("Stage-0 reports its tuple syntax limitation in std.uuid", async () => {
+  await t.test("Stage-0 reports its tuple syntax limitation in std.uuid",
+    {skip: !bootstrappedFromSource}, async () => {
     const source = join(work, "uuid-stage0.keel")
     await writeFile(source, "import std.uuid.{Uuid}\nfn main() -> i64 { return Uuid.nil().version() }\n")
     const {stderr} = run(stage0, ["check", source], work, "failure")

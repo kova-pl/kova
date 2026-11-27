@@ -259,9 +259,10 @@ struct LinkResult {
 };
 
 LinkResult build_kir(const std::string& kir, const std::filesystem::path& executable,
-                     const char* keep_object, int level = 0, bool retain_debug = false) {
+                     const char* keep_object, int level = 0, bool retain_debug = false,
+                     bool verify_llvm = false) {
     const int code = static_cast<int>(keel_backend_link_kir_ex(
-        kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, 0,
+        kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, verify_llvm ? 1 : 0,
         retain_debug ? 1 : 0));
     LinkResult result;
     result.code = code;
@@ -488,24 +489,54 @@ ENDFN
 
 void test_host_entry_symbols(const std::filesystem::path& work) {
     constexpr std::string_view kir = R"(KIR 2
-FN stage1_analyze_snapshot i64 entry:i64 overlay:i64 lints:i64
+FN stage1_analyze_snapshot str entry:str overlay:i64 lints:i64
 RET (var entry)
 ENDFN
 FN stage1_analyzer_available i64
 RET (int 1)
+ENDFN
+FN stage1_format_source str source:str path:str
+RET (var source)
 ENDFN
 FN main i64
 RET (int 0)
 ENDFN
 )";
     const auto object = work / "host-entry.o";
-    const auto built = build_kir(std::string(kir), work / "host-entry", object.string().c_str(), 2);
+    const auto built = build_kir(std::string(kir), work / "host-entry", object.string().c_str(), 2, false, true);
     check(built.code == 0, "release KIR with host bridge entries compiles");
     if (built.code != 0) return;
     check(has_global_symbol(object, "keel_fn_stage1_analyze_snapshot"),
           "Stage-1 analyzer entry keeps external linkage");
     check(has_global_symbol(object, "keel_fn_stage1_analyzer_available"),
           "Stage-1 analyzer probe keeps external linkage");
+    check(has_global_symbol(object, "keel_fn_stage1_format_source"),
+          "Stage-1 formatter entry keeps external linkage");
+    for (const auto name : {"keel_fn_stage1_analyze_snapshot", "keel_fn_stage1_format_source"}) {
+        check(has_global_symbol(object, std::string(name) + ".value"),
+              std::string(name) + " has a separate String implementation");
+    }
+
+    constexpr std::string_view mismatched_kir = R"(KIR 2
+FN stage1_analyze_snapshot str entry:str overlay:u64 lints:i64
+RET (var entry)
+ENDFN
+FN stage1_format_source void
+ENDFN
+FN main i64
+RET (int 0)
+ENDFN
+)";
+    const auto mismatched_object = work / "host-entry-mismatched.o";
+    const auto mismatched = build_kir(std::string(mismatched_kir), work / "host-entry-mismatched",
+                                      mismatched_object.string().c_str(), 2, false, true);
+    check(mismatched.code == 0, "host entry names with mismatched signatures link normally");
+    if (mismatched.code != 0) return;
+    for (const auto name : {"keel_fn_stage1_analyze_snapshot", "keel_fn_stage1_format_source"}) {
+        check(has_global_symbol(mismatched_object, name) &&
+                  !has_global_symbol(mismatched_object, std::string(name) + ".value"),
+              std::string(name) + " lowers without a host wrapper when its signature differs");
+    }
 }
 
 void test_default_debug_cache(const std::filesystem::path& work,

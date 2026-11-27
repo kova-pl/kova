@@ -1870,12 +1870,11 @@ fn sum_bytes(text: String) -> i64 {
         std::string llvm_ir, error;
         check(backend.emit_llvm_ir(module, llvm_ir, error, {.opt_level = level}), error.c_str());
         check(llvm_ir.find("keel.abi.fingerprint") != std::string::npos, "LLVM IR carries target ABI fingerprint");
-        constexpr std::string_view length_call = "call i64 @keel_str_byte_len(";
-        const auto first_length = llvm_ir.find(length_call);
-        const auto second_length = first_length != std::string::npos
-            ? llvm_ir.find(length_call, first_length + length_call.size()) : std::string::npos;
-        check(first_length != std::string::npos && (second_length != std::string::npos) == (level == 0),
-              "optimized string indexing reuses the byte length of an unchanged string");
+        check(llvm_ir.find("call i64 @keel_str_byte_len(") == std::string::npos &&
+              llvm_ir.find("extractvalue") != std::string::npos,
+              "String byte length is read from the inline or external metadata");
+        check((llvm_ir.find("call i64 @keel.foreign.abi.keel_str_byte_len(") != std::string::npos) == (level == 0),
+              "optimized builds inline the String byte length adapter");
         if (level == 0) {
             check(llvm_ir.find("call i64 @keel_fn_square") != std::string::npos &&
                   llvm_ir.find("llvm.smul.with.overflow") != std::string::npos,
@@ -2625,12 +2624,6 @@ fn main() {
     legacy.send(-42) catch |_| { assert_eq(0, 1) }
     assert_eq(legacy.try_recv() orelse 0, -42)
 
-    let words: std.sync.Channel[String] = Channel[String].create(2)
-    defer words.destroy()
-    words.send("hello") catch |_| { assert_eq(0, 1) }
-    assert_eq(if (words.recv() catch |_| { "" }) == "hello" { 1 } else { 0 }, 1)
-    assert_eq(if (words.try_recv() orelse "") == "" { 1 } else { 0 }, 1)
-
     let bits = Channel[bool].create(1)
     defer bits.destroy()
     bits.send(true) catch |_| { assert_eq(0, 1) }
@@ -2704,6 +2697,10 @@ fn main() {
     assert_eq(if first.name == "boxed" { 1 } else { 0 }, 1)
     assert_eq(if manager.join(0) { 1 } else { 0 }, 1)
 
+    assert_eq(sizeof[String](), 24)
+    text.send("hello") catch |_| { assert_eq(0, 1) }
+    assert_eq(if (text.recv() catch |_| { "" }) == "hello" { 1 } else { 0 }, 1)
+    assert_eq(if (text.try_recv() orelse "") == "" { 1 } else { 0 }, 1)
     text.send("select") catch |_| { assert_eq(0, 1) }
     assert_eq(select {
         recv(queue) => |received| { value(received catch |_| { fallback }) },
@@ -2747,11 +2744,11 @@ LET unboxed Large (CHANNEL_UNPACK Large (var boxed))
 EXPR (call assert_eq (bin + (field (var unboxed) first 0) (field (var unboxed) second 1)) (int 42))
 EXPR (CHANNEL_DISCARD Large (CHANNEL_PACK Large (var large)))
 EXPR (CHANNEL_DISCARD Small (var direct))
-LET text i64 (CHANNEL_PACK String (str "direct pointer"))
+LET text i64 (CHANNEL_PACK String (str "boxed string"))
 EXPR (call println (CHANNEL_UNPACK String (var text)))
 RET (int 0)
 ENDFN
-)", "direct pointer\n", true);
+)", "boxed string\n", true);
 }
 
 void test_restricted_const_generics() {

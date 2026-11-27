@@ -129,7 +129,7 @@ find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DI
 set(_keel_wasm_archives "")
 
 function(keel_compile_wasm_objects result triple directory)
-    cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS")
+    cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS;EXTRA_DEPENDS")
     set(objects "")
     foreach(source IN LISTS pack_SOURCES)
         get_filename_component(stem "${source}" NAME_WE)
@@ -142,7 +142,7 @@ function(keel_compile_wasm_objects result triple directory)
                 -mbulk-memory -msign-ext -mnontrapping-fptoint ${pack_FLAGS}
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
                 -o "${object}"
-            DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
+            DEPENDS "${source}" ${_keel_runtime_headers} ${pack_EXTRA_DEPENDS} VERBATIM)
         list(APPEND objects "${object}")
     endforeach()
     set(${result} "${objects}" PARENT_SCOPE)
@@ -181,7 +181,8 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(KEEL_HAS_RUNTIME_${arch} TRUE)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
-            keel_compile_wasm_objects(objects "${triple}" "${directory}" SOURCES src/runtime/rt_wasip2.c)
+            keel_compile_wasm_objects(objects "${triple}" "${directory}"
+                SOURCES src/runtime/rt_wasip2.c EXTRA_DEPENDS src/runtime/rt_wasm_math.c)
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -204,6 +205,13 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND compat_objects ${objects})
             endif()
         endforeach()
+        keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
+            SOURCES src/runtime/rt_wasm_math.c)
+        keel_add_wasm_archive("math_${arch}" ${math_objects})
+        keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
+            SOURCES src/runtime/rt_wasm_math.c FLAGS ${pic_flags})
+        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
+
         # Let the linker pull SQLite stubs into only the chunks that call them.
         keel_compile_wasm_objects(sqlite_objects "${triple}" "${directory}/pic"
             SOURCES src/runtime/rt_sqlite_dyn.c FLAGS ${pic_flags})
@@ -236,6 +244,9 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_http_tls.c
     src/runtime/rt_fs.c
     src/runtime/rt_os_crypto.c
+    src/runtime/rt_ed25519.c
+    src/runtime/rt_view_sandbox.c
+    src/runtime/rt_kview_vm.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
     src/runtime/rt_sqlite_dyn.c
@@ -467,9 +478,24 @@ target_link_libraries(keel_codegen PRIVATE keel_build)
 keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
-add_library(keel_obs STATIC src/obs/obs_client.cpp)
+add_library(keel_obs STATIC
+    src/obs/obs_client.cpp
+    src/obs/mtls_transport.cpp
+    src/obs/obsd_server.cpp
+)
 target_include_directories(keel_obs PUBLIC include)
+if(WIN32)
+    target_link_libraries(keel_obs PRIVATE ws2_32)
+else()
+    target_link_libraries(keel_obs PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 keel_enable_warnings(keel_obs)
+if(UNIX)
+    add_executable(keel-obsd src/obs/obsd_main.cpp)
+    target_link_libraries(keel-obsd PRIVATE keel_obs ${CMAKE_DL_LIBS})
+    keel_enable_warnings(keel-obsd)
+    install(TARGETS keel-obsd RUNTIME DESTINATION bin)
+endif()
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp src/driver/host_process.cpp
     src/driver/stage1_bridge.cpp src/driver/obs_tool.cpp src/driver/governance_tool.cpp)
 target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime PRIVATE keel_obs)
@@ -562,7 +588,7 @@ install(DIRECTORY x/ DESTINATION x)
 # Tests
 enable_testing()
 
-option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its tests" OFF)
+option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and their tests" OFF)
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
 option(KEEL_ENABLE_GTK4_NATIVE "Link ui.host_gtk4 against the system GTK 4 and Pango" OFF)
 if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
@@ -578,29 +604,58 @@ if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
 endif()
 
 if(KEEL_ENABLE_VIEW_BACKEND)
-    add_executable(keel_view_wire_tests tests/test_view_wire.cpp)
-    target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
-    keel_enable_warnings(keel_view_wire_tests)
-    add_test(NAME keel_view_wire_tests COMMAND keel_view_wire_tests)
-    add_test(NAME keel_stage1_ui_views
+    add_library(keel_dev STATIC
+        src/dev/redbox_stream.cpp
+        src/dev/fast_refresh.cpp
+        src/dev/dev_daemon.cpp
+    )
+    target_link_libraries(keel_dev PUBLIC keel_view_backend PRIVATE keel_rt ${CMAKE_DL_LIBS})
+    keel_enable_warnings(keel_dev)
+    target_link_libraries(keel_driver PRIVATE keel_dev)
+    target_compile_definitions(keel_driver PRIVATE KEEL_HAS_DEV_TOOLS=1)
+
+    foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
+        set(target keelc_${suite}_tests)
+        add_executable(${target} tests/test_${suite}.cpp)
+        target_link_libraries(${target} PRIVATE keel_dev)
+        keel_enable_warnings(${target})
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
+    set_tests_properties(keelc_dev_daemon_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(keelc_view_wire_tests tests/test_view_wire.cpp)
+    target_link_libraries(keelc_view_wire_tests PRIVATE keel_view_backend)
+    keel_enable_warnings(keelc_view_wire_tests)
+    add_test(NAME keelc_view_wire_tests COMMAND keelc_view_wire_tests)
+    add_test(NAME keelc_stage1_ui_views
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_ui_views.py"
-                "${_keel_public_exe}" "$<TARGET_FILE:keel_view_wire_tests>"
+                "${_keel_public_exe}" "$<TARGET_FILE:keelc_view_wire_tests>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
 
-    add_executable(keel_stage1_state_snap_migration tests/test_stage1_state_snap_migration.cpp
-        src/dev/fast_refresh.cpp src/dev/redbox_stream.cpp)
-    target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_view_backend keel_rt Threads::Threads ${CMAKE_DL_LIBS})
+    add_executable(keel_stage1_state_snap_migration tests/test_stage1_state_snap_migration.cpp)
+    target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_rt ${CMAKE_DL_LIBS})
     keel_enable_warnings(keel_stage1_state_snap_migration)
-    add_test(NAME keel_stage1_state_snap
+    add_test(NAME keelc_stage1_state_snap
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_state_snap.py"
                 "${_keel_public_exe}" "$<TARGET_FILE:keel_stage1_state_snap_migration>")
 
-    add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
-    target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
-    target_compile_definitions(keel_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
-    keel_enable_warnings(keel_view_ssr_html_tests)
-    add_test(NAME keel_view_ssr_html_tests COMMAND keel_view_ssr_html_tests)
+    add_executable(keelc_view_ssr_html_tests tests/test_view_ssr_html.cpp)
+    target_link_libraries(keelc_view_ssr_html_tests PRIVATE keel_view_backend)
+    target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
+    keel_enable_warnings(keelc_view_ssr_html_tests)
+    add_test(NAME keelc_view_ssr_html_tests COMMAND keelc_view_ssr_html_tests)
+
+    add_executable(keelc_rt_kview_vm_tests tests/test_rt_kview_vm.cpp)
+    target_link_libraries(keelc_rt_kview_vm_tests PRIVATE keel_rt keel_view_backend)
+    keel_enable_warnings(keelc_rt_kview_vm_tests)
+    add_test(NAME keelc_rt_kview_vm_tests COMMAND keelc_rt_kview_vm_tests)
 endif()
+
+add_executable(keelc_ed25519_sandbox_tests tests/test_ed25519_sandbox.cpp)
+target_link_libraries(keelc_ed25519_sandbox_tests PRIVATE keel_rt)
+keel_enable_warnings(keelc_ed25519_sandbox_tests)
+add_test(NAME keelc_ed25519_sandbox_tests COMMAND keelc_ed25519_sandbox_tests)
 
 if(KEEL_ENABLE_UI_SIM)
     add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
@@ -672,6 +727,12 @@ if(KEEL_NODE_EXECUTABLE)
     if(_keel_node_test_support STREQUAL "0")
         add_test(NAME keelc_wasm_loader_node_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_loader.mjs")
+        if(KEEL_ENABLE_VIEW_BACKEND)
+            add_test(NAME keelc_wasm_ui_resume COMMAND "${KEEL_NODE_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ui_resume.mjs")
+            set_tests_properties(keelc_wasm_ui_resume PROPERTIES
+                ENVIRONMENT "KEEL_SSR_TEST_BINARY=$<TARGET_FILE:keelc_view_ssr_html_tests>")
+        endif()
         if(KEEL_HAS_RUNTIME_wasm32)
             add_test(NAME keelc_wasm_trace_recorder_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_trace_recorder.mjs")
@@ -694,6 +755,9 @@ if(KEEL_NODE_EXECUTABLE)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" ${_keel_wasm_test_compilers})
             if(KEEL_HAS_RUNTIME_wasip2)
                 keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
+                add_test(NAME keelc_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
@@ -726,6 +790,11 @@ target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
 keel_enable_warnings(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
 
+add_executable(keelc_wasm_size_timings_tests tests/test_wasm_size_timings.cpp)
+target_link_libraries(keelc_wasm_size_timings_tests PRIVATE keel_build)
+keel_enable_warnings(keelc_wasm_size_timings_tests)
+add_test(NAME keelc_wasm_size_timings_tests COMMAND keelc_wasm_size_timings_tests)
+
 add_executable(keelc_governance_cli_tests tests/test_governance_cli.cpp)
 target_link_libraries(keelc_governance_cli_tests PRIVATE keel_driver)
 keel_enable_warnings(keelc_governance_cli_tests)
@@ -757,6 +826,13 @@ add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
     "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests" "${_keel_public_exe}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel")
 add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")
+
+if(UNIX)
+    add_executable(keelc_obsd_mtls_tests tests/test_obsd_mtls.cpp)
+    target_link_libraries(keelc_obsd_mtls_tests PRIVATE keel_obs keel_rt_obs_stub Threads::Threads)
+    keel_enable_warnings(keelc_obsd_mtls_tests)
+    add_test(NAME keelc_obsd_mtls_tests COMMAND keelc_obsd_mtls_tests)
+endif()
 
 add_executable(keelc_runtime_tests tests/test_runtime.cpp)
 target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)

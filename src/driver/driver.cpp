@@ -14,6 +14,7 @@
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/build/tidy.hpp"
+#include "keel/build/build_timings.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
@@ -25,6 +26,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/wasm_chunks.hpp"
+#include "keel/build/wasm_size.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
@@ -37,6 +39,11 @@
 #include "keel/sema/json.hpp"
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_test.h"
+
+#if KEEL_HAS_DEV_TOOLS
+#include "keel/dev/dev_daemon.hpp"
+#include <csignal>
+#endif
 
 extern "C" uint64_t keel_monotonic_now_ns(void);
 
@@ -343,7 +350,7 @@ void print_usage(std::ostream& out) {
         << "  keelc build [dir_or_file] [-o <output>] [optimization] [--release-symbols=none|line-tables]\n"
         << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered] [--wasm-trace]\n"
         << "              [--wasm-split-plan=<path> [--apply-plan] [--dry-run]]\n"
-        << "              [--verify-perf-lock] [--obs-anchors=explicit|service-boundaries]\n"
+        << "              [--verify-perf-lock] [--obs-anchors=explicit]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -365,6 +372,7 @@ void print_usage(std::ostream& out) {
         << "  keelc profile <fixture> [--metric <metric>] --json\n"
         << "  keelc debug decode <packet> --symbols <dir> [--json]\n"
         << "  keelc obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n"
+        << "  keelc dev <dir> [--port <p>] [--agent-stream] [--once]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].\n"
         << "Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.\n"
@@ -383,6 +391,17 @@ int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  const WasmSplitBuild* split = nullptr);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
+int run_dev_cli(int argc, char** argv);
+
+bool validate_obs_anchors(std::string_view mode) {
+    if (mode == "explicit") return true;
+    if (mode == "service-boundaries") {
+        std::cerr << "--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted\n";
+    } else {
+        std::cerr << "invalid --obs-anchors (expected explicit)\n";
+    }
+    return false;
+}
 std::string wasm_stage1_compiler();
 int run_bench(const Options& opts, const std::string& compiler);
 int run_profile(const Options& opts, const std::string& compiler);
@@ -806,6 +825,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
     if (sub == "wasm") return run_wasm_cli(argc, argv);
     if (sub == "obs") return run_obs_cli(argc, argv);
+    if (sub == "dev") return run_dev_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
     if ((sub == "run" || sub == "test") && has_probe_option(argc, argv)) {
         const auto companion = wasm_stage1_compiler();
@@ -965,10 +985,7 @@ int run_cli(int argc, char** argv) {
             opts.verify_perf_lock = true;
         } else if (arg.starts_with("--obs-anchors=") && opts.command == Options::Command::Build) {
             opts.obs_anchors = arg.substr(14);
-            if (opts.obs_anchors != "explicit" && opts.obs_anchors != "service-boundaries") {
-                std::cerr << "invalid --obs-anchors (expected explicit|service-boundaries)\n";
-                return 2;
-            }
+            if (!validate_obs_anchors(opts.obs_anchors)) return 2;
         } else if (arg.starts_with("--wasm-split-plan=") && arg.size() > 18) {
             opts.wasm_split_plan = arg.substr(18);
         } else if (arg == "--apply-plan") {
@@ -1820,10 +1837,53 @@ int analyze_wasm_trace_cli(int argc, char** argv) {
     }
 }
 
+int wasm_size_cli(int argc, char** argv) {
+    constexpr std::string_view usage = "usage: keelc wasm size <file|dir> [--symbols <path>] [--json]\n";
+    fs::path input;
+    build::WasmSizeOptions options;
+    bool json = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << usage;
+            return 0;
+        }
+        if (arg == "--json") json = true;
+        else if (!options.trace_symbols && arg == "--symbols" && i + 1 < argc && argv[i + 1][0] != '-')
+            options.trace_symbols = argv[++i];
+        else if (!options.trace_symbols && arg.starts_with("--symbols=") && arg.size() > 10)
+            options.trace_symbols = arg.substr(10);
+        else if (input.empty() && !arg.empty() && !arg.starts_with('-')) input = arg;
+        else {
+            std::cerr << usage;
+            return 2;
+        }
+    }
+    if (input.empty()) {
+        std::cerr << usage;
+        return 2;
+    }
+    if (codegen::measure_gzip_size("")) {
+        options.measure_gzip = [](std::span<const uint8_t> bytes) {
+            return codegen::measure_gzip_size({reinterpret_cast<const char*>(bytes.data()), bytes.size()}).value();
+        };
+    }
+    try {
+        const auto report = build::analyze_wasm_size(input, options);
+        std::cout << (json ? report.to_json() : report.to_human());
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int run_wasm_cli(int argc, char** argv) {
     if (argc >= 3 && std::string_view(argv[2]) == "analyze-trace") return analyze_wasm_trace_cli(argc, argv);
+    if (argc >= 3 && std::string_view(argv[2]) == "size") return wasm_size_cli(argc, argv);
     constexpr std::string_view usage =
-        "usage: keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...]";
+        "usage: keelc wasm size <file|dir> [--symbols <path>] [--json]\n"
+        "       keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...]";
     if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
         std::cout << usage << '\n';
         return 0;
@@ -2228,7 +2288,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
     const auto root = wasm_project_root(opts.input_path, project);
     build::ObsManifest manifest;
-    manifest.anchor_mode = opts.obs_anchors.empty() ? "explicit" : opts.obs_anchors;
+    manifest.anchor_mode = "explicit";
     manifest.target = opts.target_triple.empty()
         ? std::string(native_target_arch) + "-" + std::string(native_target_os) : opts.target_triple;
     manifest.build_id = codegen::executable_build_id(output);
@@ -2250,7 +2310,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     std::set<uint32_t> ids;
     for (const auto& anchor : sema.at("obs_anchors").items()) {
         const auto tier = anchor.at("tier").number<unsigned>().value_or(1);
-        if (tier == 2 && manifest.anchor_mode != "service-boundaries") continue;
+        if (tier == 2) continue;
         const auto id = anchor.at("site_id").number<uint32_t>();
         if (!id || !ids.insert(*id).second) continue;
         manifest.sites.push_back({.site_id = *id, .tier = tier, .symbol = anchor.at("qualified_name").text(),
@@ -2401,6 +2461,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
     const bool observe = opts.verify_perf_lock || !opts.obs_anchors.empty();
+    if (!opts.obs_anchors.empty() && !validate_obs_anchors(opts.obs_anchors)) return 2;
     if (observe && (is_wasm || opts.shared_library || opts.command != Options::Command::Build)) {
         std::cerr << "--obs-anchors and --verify-perf-lock require a native executable build\n";
         return 2;
@@ -4763,7 +4824,7 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
     constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs", "profile",
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs", "profile", "dev",
     };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {
@@ -4778,6 +4839,49 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
 
 extern "C" int64_t keel_host_valid_test_seed(const char* seed) {
     return seed && build::parse_cli_uint(seed).has_value();
+}
+
+namespace {
+thread_local std::optional<build::BuildTimingsReport> build_timings;
+}
+
+extern "C" void keel_host_begin_build_timings() {
+    build_timings.emplace();
+}
+
+extern "C" void keel_host_build_timing_span(int64_t phase, int64_t start_ns, int64_t elapsed_ns) {
+    if (!build_timings) return;
+    const auto start = static_cast<uint64_t>(start_ns / 1000);
+    const auto elapsed = static_cast<uint64_t>(elapsed_ns / 1000);
+    using build::BuildPhase;
+    switch (phase) {
+    case 1: build_timings->record_activity("project", "resolve", start, elapsed); break;
+    case 2: build_timings->record_span(BuildPhase::Parse, "load and lex", start, elapsed); break;
+    case 3: build_timings->record_span(BuildPhase::Parse, "parse and collect", start, elapsed); break;
+    case 4: build_timings->record_span(BuildPhase::Sema, "comptime", start, elapsed); break;
+    case 5: build_timings->record_span(BuildPhase::Sema, "sema and KIR emission", start, elapsed); break;
+    case 6: build_timings->record_activity("backend", "compile and link", start, elapsed); break;
+    }
+}
+
+extern "C" int64_t keel_host_finish_build_timings(const char* chrome, int64_t format, int64_t wall,
+    int64_t deserialize, int64_t lower, int64_t codegen, int64_t link, int64_t hits, int64_t misses) {
+    auto report = std::move(*build_timings);
+    build_timings.reset();
+    using build::BuildPhase;
+    report.record_phase(BuildPhase::KirDeserialize, deserialize);
+    report.record_phase(BuildPhase::LlvmLower, lower);
+    report.record_phase(BuildPhase::LlvmCodegen, codegen);
+    report.record_phase(BuildPhase::LldLink, link);
+    report.record_cgus(hits, misses);
+    report.finish_at(wall);
+    if (format == 1) std::cerr << report.to_human();
+    if (format == 2) std::cout << report.to_json();
+    if (*chrome && !write_atomic(chrome, report.to_chrome_trace_json())) {
+        std::cerr << "error: cannot write build timings trace `" << chrome << "`\n";
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" int64_t keel_host_link_release_kir(const char* kir, const char* output, const char* object,
@@ -5136,6 +5240,7 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
 extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
     const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    if (*anchors && !validate_obs_anchors(anchors)) return 2;
     const auto& project = host_project(handle);
     try {
         Options options;
@@ -5329,5 +5434,180 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
     const auto found = overlay.find(fs::path(path).make_preferred().string());
     return found == overlay.end() ? "" : found->second.c_str();
 }
+
+#if KEEL_HAS_DEV_TOOLS
+#if defined(_MSC_VER)
+extern "C" int64_t keel_missing_dev_view_lowerer(const char*, int64_t, const char*) { return 1; }
+extern "C" int64_t keel_stage1_lower_dev_views(const char*, int64_t, const char*);
+#pragma comment(linker, "/alternatename:keel_stage1_lower_dev_views=keel_missing_dev_view_lowerer")
+#else
+extern "C" __attribute__((weak)) int64_t
+keel_stage1_lower_dev_views(const char*, int64_t, const char*) { return 1; }
+#endif
+#endif
+
+namespace {
+
+#if KEEL_HAS_DEV_TOOLS
+volatile std::sig_atomic_t dev_stop_requested = 0;
+
+void request_dev_stop(int) { dev_stop_requested = 1; }
+
+std::vector<dev::DevViewInput> lower_dev_views(HostProject& project, const dev::DevCompileTarget& target,
+                                             const fs::path& output) {
+    std::map<uint64_t, dev::DevViewInput> views;
+    const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&project));
+    for (const auto& entry : project.inputs) {
+        if (keel_stage1_lower_dev_views(entry.c_str(), handle, output.string().c_str()) != 0)
+            throw std::runtime_error("could not lower ViewHIR for " + entry);
+        std::ifstream file(output, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot read generated ViewHIR");
+        for (std::string line; std::getline(file, line);) {
+            const auto document = sema::JsonReader(line).read();
+            if (document.at("schema").text() == "keel.ui_state_schemas.v1") continue;
+            auto unit = view_backend::parse_view_hir_json(line);
+            const auto id = unit.view_id;
+            views.try_emplace(id, dev::DevViewInput{std::move(unit), target});
+        }
+        if (file.bad()) throw std::runtime_error("cannot read generated ViewHIR");
+    }
+    std::vector<dev::DevViewInput> result;
+    for (auto& [id, input] : views) result.push_back(std::move(input));
+    return result;
+}
+
+int run_dev_preview(const fs::path& root, uint16_t port, bool agent_stream, bool once) {
+    if (!fs::is_directory(root)) throw std::invalid_argument("dev workspace must be a directory");
+    dev_stop_requested = 0;
+    struct SignalHandlers {
+        using Handler = void (*)(int);
+        Handler interrupt = std::signal(SIGINT, request_dev_stop);
+        Handler terminate = std::signal(SIGTERM, request_dev_stop);
+        ~SignalHandlers() {
+            if (interrupt != SIG_ERR) std::signal(SIGINT, interrupt);
+            if (terminate != SIG_ERR) std::signal(SIGTERM, terminate);
+        }
+    } signals;
+    const auto workspace = fs::canonical(root);
+    dev::DevCompileTarget target{workspace.filename().empty() ? "workspace" : workspace.filename().string(), "main"};
+    dev::WorkspaceWatcher watcher(workspace, {{".", target}});
+    const auto& edits = watcher.scan();
+    const bool has_artifacts = std::ranges::any_of(edits, [](const auto& edit) {
+        return edit.kind == dev::WorkspaceEditKind::ViewHir;
+    });
+    HostProject project;
+    if (fs::is_regular_file(workspace / "keel.mod")) {
+        const auto handle = keel_host_resolve_project(workspace.string().c_str(), "check", "", 0, 0, 0, "");
+        if (!handle) throw std::runtime_error(keel_host_project_error());
+        std::unique_ptr<HostProject> resolved(&host_project(handle));
+        project = std::move(*resolved);
+    } else {
+        for (const auto& edit : edits) {
+            if (edit.path.extension() == ".keel") project.inputs.push_back((workspace / edit.path).generic_string());
+        }
+    }
+    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-dev-");
+    const auto view_hir = scratch.path / "views.jsonl";
+    const auto initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
+                                            : lower_dev_views(project, target, view_hir);
+
+    using dev::JsonValue;
+    dev::AgentStreamSink stream(1);
+    dev::DevIsolationController isolation(0, stream);
+    dev::DevPatchOptions options;
+    if (agent_stream) options.isolation = &isolation;
+    options.lower_views = [&](const dev::WorkspaceEdit& edit) {
+        auto snapshot = project;
+        if (edit.contents) snapshot.overlay.insert_or_assign(fs::weakly_canonical(workspace / edit.path).string(),
+                                                             *edit.contents);
+        return lower_dev_views(snapshot, edit.target, view_hir);
+    };
+
+    dev::DevPatchEngine engine(std::move(watcher), std::move(options));
+    engine.initialize(initial_views);
+    if (dev_stop_requested) return 0;
+    dev::DevPreviewServer preview(engine, {.resume_module =
+        fs::path(keel_backend_source_root()) / "std/wasm/loader/keel-ui-resume.mjs"});
+    const auto bound = preview.start(port);
+    if (agent_stream) {
+        (void)stream.emit("dev_ready", JsonValue::object({{"port", JsonValue::integer(bound)},
+            {"generation", JsonValue::integer(engine.generation())}}));
+    } else {
+        std::cout << "Keel preview at http://127.0.0.1:" << bound << std::endl;
+    }
+    std::string last_notice;
+    const auto notice = [&](std::string_view event, std::string message) {
+        if (message == last_notice) return;
+        last_notice = std::move(message);
+        if (agent_stream) (void)stream.emit(event, JsonValue::object({{"message", JsonValue::string(last_notice)}}));
+        else std::cerr << last_notice << '\n';
+    };
+    while (!once && !dev_stop_requested) {
+        try {
+            const auto refresh = engine.refresh();
+            if (refresh.path == dev::DevRefreshPath::PathA_LogicHotSwap)
+                notice("dev_refresh_pending", "Logic edit requires publishing a new dev host");
+            else if (refresh.path == dev::DevRefreshPath::PathB_StateMigration)
+                notice("dev_refresh_pending", "State layout edit requires host migration");
+            else last_notice.clear();
+        } catch (const std::runtime_error& error) {
+            notice("dev_refresh_error", error.what());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    preview.stop();
+    return 0;
+}
+#endif
+
+int run_dev_cli(int argc, char** argv) {
+    constexpr std::string_view usage = "usage: keelc dev <dir> [--port <p>] [--agent-stream] [--once]\n";
+    fs::path directory;
+    std::optional<uint16_t> port;
+    bool agent_stream = false, once = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << usage;
+            return 0;
+        }
+        if (arg == "--agent-stream") agent_stream = true;
+        else if (arg == "--once") once = true;
+        else if (!port && (arg.starts_with("--port=") || (arg == "--port" && i + 1 < argc))) {
+            const auto number = build::parse_cli_uint(arg == "--port" ? argv[++i] : arg.substr(7));
+            if (!number || *number > UINT16_MAX) {
+                std::cerr << "invalid --port (expected 0 to 65535)\n";
+                return 2;
+            }
+            port = static_cast<uint16_t>(*number);
+        } else if (directory.empty() && !arg.empty() && !arg.starts_with('-')) directory = arg;
+        else {
+            std::cerr << usage;
+            return 2;
+        }
+    }
+    if (directory.empty()) {
+        std::cerr << usage;
+        return 2;
+    }
+#if KEEL_HAS_DEV_TOOLS
+    try {
+        return run_dev_preview(directory, port.value_or(0), agent_stream, once);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 2;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+#else
+    (void)agent_stream;
+    (void)once;
+    std::cerr << "dev requires a compiler built with KEEL_ENABLE_VIEW_BACKEND=ON\n";
+    return 2;
+#endif
+}
+
+}  // namespace
 
 }  // namespace keel::driver
