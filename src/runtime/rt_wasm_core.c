@@ -1,5 +1,15 @@
+#ifndef KEEL_RT_WASM_INTERNAL
 #define KEEL_RT_WASM_INTERNAL
+#endif
 #include "keel/runtime/rt_wasm.h"
+
+#if defined(__wasm__)
+#include "keel/runtime/rt_stackless.h"
+#define KEEL_WASM_EXPORT(name) __attribute__((export_name(#name)))
+#else
+#include <stdlib.h>
+#define KEEL_WASM_EXPORT(name)
+#endif
 
 #if defined(__wasm__)
 void* memcpy(void* dst, const void* src, size_t len) {
@@ -318,12 +328,12 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) { wasm_trap(kin
 void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
 void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
 
-__attribute__((export_name("keel_wasm_last_trap_kind")))
+KEEL_WASM_EXPORT(keel_wasm_last_trap_kind)
 int32_t keel_wasm_last_trap_kind(void) {
     return wasm_trap_info.message ? (int32_t)wasm_trap_info.kind : -1;
 }
 
-__attribute__((export_name("keel_wasm_last_trap_message")))
+KEEL_WASM_EXPORT(keel_wasm_last_trap_message)
 const char* keel_wasm_last_trap_message(void) {
     return wasm_trap_info.message;
 }
@@ -415,3 +425,89 @@ char* keel_rt_alloc_cstr(size_t len) {
     return arena ? keel_chunk_mgr_alloc_bytes(arena, len + 1) : malloc(len + 1);
 }
 #endif
+
+enum { WASM_WAKER_CAP = 256, WASM_WAKER_MASK = WASM_WAKER_CAP - 1 };
+
+typedef struct {
+    void* frame;
+    void (*resume)(void*);
+#if defined(__wasm__)
+    keel_cleanup_node_t* cleanup;
+    keel_async_frame_hdr_t* frame_head;
+#endif
+    uint32_t id;
+    bool ready;
+} wasm_waker_t;
+
+static wasm_waker_t wasm_wakers[WASM_WAKER_CAP];
+static unsigned wasm_next_waker;
+static uint8_t wasm_ready[WASM_WAKER_CAP];
+static unsigned wasm_ready_head;
+static unsigned wasm_ready_count;
+static bool wasm_stepping;
+
+KEEL_WASM_EXPORT(keel_wasm_register_waker)
+uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*)) {
+    if (!resume_fn) return 0;
+    for (unsigned i = 0; i < WASM_WAKER_CAP; ++i) {
+        unsigned index = (wasm_next_waker + i) & WASM_WAKER_MASK;
+        wasm_waker_t* waker = &wasm_wakers[index];
+        /* The low bits locate the slot. Each reuse advances the generation.
+         * Retire the slot before wrapping so an old host ID stays stale. */
+        if (waker->resume || waker->id > UINT32_MAX - WASM_WAKER_CAP) continue;
+        uint32_t generation = (waker->id & ~(uint32_t)WASM_WAKER_MASK) + WASM_WAKER_CAP;
+        *waker = (wasm_waker_t){.frame = async_frame, .resume = resume_fn, .id = generation | index};
+#if defined(__wasm__)
+        waker->cleanup = wasm_cleanup_top;
+        wasm_cleanup_top = NULL;
+        waker->frame_head = keel_wasm_swap_frame_head(NULL);
+#endif
+        wasm_next_waker = (index + 1) & WASM_WAKER_MASK;
+        return waker->id;
+    }
+    return 0;
+}
+
+KEEL_WASM_EXPORT(keel_wasm_wake)
+void keel_wasm_wake(uint32_t waker_id) {
+    unsigned index = waker_id & WASM_WAKER_MASK;
+    wasm_waker_t* waker = &wasm_wakers[index];
+    if (waker->id != waker_id || !waker->resume || waker->ready) return;
+    waker->ready = true;
+    wasm_ready[(wasm_ready_head + wasm_ready_count) & WASM_WAKER_MASK] = (uint8_t)index;
+    ++wasm_ready_count;
+}
+
+KEEL_WASM_EXPORT(keel_wasm_step)
+uint32_t keel_wasm_step(void) {
+    if (wasm_stepping) return 0;
+    wasm_stepping = true;
+    unsigned count = wasm_ready_count;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned index = wasm_ready[wasm_ready_head];
+        wasm_ready_head = (wasm_ready_head + 1) & WASM_WAKER_MASK;
+        --wasm_ready_count;
+        wasm_waker_t* entry = &wasm_wakers[index];
+        wasm_waker_t waker = *entry;
+        *entry = (wasm_waker_t){.id = waker.id};
+
+#if defined(__wasm__)
+        keel_cleanup_node_t* host_cleanup = wasm_cleanup_top;
+        wasm_cleanup_top = waker.cleanup;
+        keel_async_frame_hdr_t* host_frame = keel_wasm_swap_frame_head(waker.frame_head);
+#endif
+        waker.resume(waker.frame);
+#if defined(__wasm__)
+        keel_wasm_swap_frame_head(host_frame);
+        wasm_cleanup_top = host_cleanup;
+#endif
+    }
+    wasm_stepping = false;
+    return count;
+}
+
+KEEL_WASM_EXPORT(keel_wasm_alloc_bytes)
+void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
+
+KEEL_WASM_EXPORT(keel_wasm_free_bytes)
+void keel_wasm_free_bytes(void* ptr) { free(ptr); }

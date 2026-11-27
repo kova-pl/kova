@@ -72,6 +72,11 @@ void keel_async_frame_pop(keel_async_frame_hdr_t* hdr);
 /* Formats "leaf@suspend#2 -> mid@suspend#1 -> root" and returns the length. */
 size_t keel_async_backtrace_format(char* out, size_t capacity);
 
+#if defined(__wasm__) && defined(KEEL_RT_WASM_INTERNAL)
+/* Transfer the current backtrace chain at a host suspension boundary. */
+keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head);
+#endif
+
 #if !defined(__wasm__)
 /* Stackless scheduler. Isolated mode runs detached OS worker threads; local
  * mode is driven only by the creating thread through wait_idle/destroy. */

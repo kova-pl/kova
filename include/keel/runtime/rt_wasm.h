@@ -12,6 +12,22 @@
 extern "C" {
 #endif
 
+/* Drive the bridge from one host event-loop thread. Register a frame at
+ * the suspension boundary, after installing its cleanup and backtrace nodes.
+ * Those nodes must live in suspended storage until the frame resumes.
+ * A successful registration returns a one-shot ID. Returns 0 for a null
+ * callback or when all 256 waker slots are in use. */
+uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*));
+/* Enqueue a live ID once. Duplicate, invalid, and consumed IDs are ignored. */
+void keel_wasm_wake(uint32_t waker_id);
+/* Resume the frames ready at entry, in wake order. Wakes from a callback
+ * are queued for the next step. A recursive step returns 0. */
+uint32_t keel_wasm_step(void);
+
+/* Returns NULL on exhaustion. Release storage through the same module. */
+void* keel_wasm_alloc_bytes(size_t len);
+void keel_wasm_free_bytes(void* ptr);
+
 #if defined(__wasm__)
 /* A trapped module exposes the last runtime trap's kind and NUL-terminated
  * message. Returns -1 and NULL before the first trap. */

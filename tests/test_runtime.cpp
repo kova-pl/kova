@@ -19,6 +19,7 @@
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_wasm.h"
 #include <vector>
 
 #include <cstdlib>
@@ -49,6 +50,76 @@ void check(bool cond, const char* msg) {
         std::cerr << "[FAIL] " << msg << "\n";
         ++g_failed;
     }
+}
+
+struct WasmWakerFrame {
+    std::vector<int>* log;
+    int value;
+    uint32_t next_waker = 0;
+};
+
+void resume_wasm_frame(void* raw) {
+    auto* frame = static_cast<WasmWakerFrame*>(raw);
+    frame->log->push_back(frame->value);
+}
+
+void suspend_wasm_frame_again(void* raw) {
+    auto* frame = static_cast<WasmWakerFrame*>(raw);
+    resume_wasm_frame(frame);
+    ++frame->value;
+    frame->next_waker = keel_wasm_register_waker(frame, resume_wasm_frame);
+    keel_wasm_wake(frame->next_waker);
+    check(keel_wasm_step() == 0, "recursive host step must leave the queue to the outer step");
+}
+
+void test_wasm_host_bridge() {
+    std::vector<int> log;
+    WasmWakerFrame first{&log, 1};
+    WasmWakerFrame second{&log, 2};
+    auto first_id = keel_wasm_register_waker(&first, resume_wasm_frame);
+    auto second_id = keel_wasm_register_waker(&second, suspend_wasm_frame_again);
+    check(first_id && second_id && first_id != second_id, "live wakers have distinct nonzero IDs");
+    check(keel_wasm_register_waker(nullptr, nullptr) == 0, "reject a missing resume callback");
+    check(keel_wasm_step() == 0, "registration alone leaves frames suspended");
+
+    keel_wasm_wake(second_id);
+    keel_wasm_wake(second_id);
+    keel_wasm_wake(0);
+    keel_wasm_wake(first_id);
+    check(log.empty(), "waking a frame queues it for the step");
+    check(keel_wasm_step() == 2 && log == std::vector<int>{2, 1},
+          "one step resumes each ready frame once in wake order");
+    check(second.next_waker && second.next_waker != second_id, "resuspension returns a fresh ID");
+    keel_wasm_wake(first_id);
+    keel_wasm_wake(second_id);
+    check(keel_wasm_step() == 1 && log == std::vector<int>{2, 1, 3},
+          "the next step resumes the new ID and ignores consumed IDs");
+    check(keel_wasm_step() == 0, "drained queue is idle");
+
+    // Force the ring to wrap and reuse the slots of the consumed IDs.
+    std::vector<uint32_t> ids;
+    for (int i = 0; i < 256; ++i) {
+        auto id = keel_wasm_register_waker(&first, resume_wasm_frame);
+        check(id && id != first_id && id != second_id, "slot reuse keeps old IDs stale");
+        ids.push_back(id);
+    }
+    check(keel_wasm_register_waker(&first, resume_wasm_frame) == 0,
+          "full waker table reports exhaustion");
+    keel_wasm_wake(first_id);
+    keel_wasm_wake(second_id);
+    check(keel_wasm_step() == 0, "stale IDs cannot wake a reused slot");
+    for (auto id : ids) {
+        keel_wasm_wake(id);
+        keel_wasm_wake(id);
+    }
+    check(keel_wasm_step() == ids.size() && log.size() == 3 + ids.size(),
+          "the queue holds every registered waker and wraps without dropping wakes");
+    check(keel_wasm_step() == 0, "step empties a full ring");
+
+    auto* bytes = static_cast<unsigned char*>(keel_wasm_alloc_bytes(64));
+    check(bytes != nullptr, "host allocates a writable span");
+    if (bytes) std::memset(bytes, 0xa5, 64);
+    keel_wasm_free_bytes(bytes);
 }
 
 struct CoroTrace {
@@ -903,6 +974,7 @@ static void test_stage1_path_realpath_and_temp_dir() {
 }
 
 int main() {
+    test_wasm_host_bridge();
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
     test_german_text();

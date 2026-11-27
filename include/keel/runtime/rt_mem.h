@@ -4,11 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__cplusplus)
+#if !defined(__wasm__) || defined(__wasm_atomics__)
+#ifdef __cplusplus
 #include <atomic>
-extern "C" {
-#elif !defined(__wasm__) || defined(__wasm_atomics__)
+#else
 #include <stdatomic.h>
+#endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 #define KEEL_CHUNK_SIZE 65536ULL

@@ -1,5 +1,5 @@
-#include "keel/runtime/rt_stackless.h"
 #define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_wasm.h"
 
 #if !defined(__wasm__)
@@ -121,6 +121,12 @@ static void sl_signal(keel_sl_sched_t* sched);
 static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task);
 #else
 static KEEL_WASM_TLS keel_async_frame_hdr_t* sl_frame_head;
+
+keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head) {
+    keel_async_frame_hdr_t* previous = sl_frame_head;
+    sl_frame_head = head;
+    return previous;
+}
 #endif
 
 static KEEL_RT_ATOMIC(int64_t) g_sl_fallbacks;
@@ -1063,3 +1069,9 @@ void keel_sl_coro_destroy(void* handle) {
     keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
     if (destroy) destroy(handle);
 }
+
+#if !defined(__wasm__)
+/* The native runtime source list already owns this translation unit.
+ * WASM builds compile the bridge as a separate translation unit. */
+#include "rt_wasm_core.c"
+#endif
