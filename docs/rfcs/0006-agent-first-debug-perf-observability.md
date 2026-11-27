@@ -1,7 +1,7 @@
 # RFC-0006：面向 AI Agent 的全栈 Debug、Perf 与线上动态交互观测架构
 
 - **RFC 编号**：0006
-- **状态**：Active Draft（近期规划推进）
+- **状态**：Implemented（已实装并通过 v1.0 门禁）
 - **归属模块**：`stage1/` (`keelc_s1.keel`, `hir*.keel`, `sema_json.keel`, `evacuation.keel`)、`keel_codegen` (`src/codegen/llvm_backend.cpp`)、`keel_driver` (`src/driver/driver.cpp`, `lint_tool.hpp`, `include/keel/driver/ai_context.hpp`)、`keel_rt` (`src/runtime/rt_debug.c`, `keel_rt.c`, `rt_mem_*.c`, `rt_sched.c`, `rt_sim.h`, `rt_test.h`, 新增 `rt_obs_stub.c`)、`std.testing`、`std.obs`、`keel-obsd`
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 七条黄金法则与 P0–P2 路线图）、[`docs/keel_v0.1_compiler_abi_spec.md`](../keel_v0.1_compiler_abi_spec.md)、[`docs/guide/09-testing-dst-build-and-ffi.md`](../guide/09-testing-dst-build-and-ffi.md)
 

@@ -1,7 +1,7 @@
 # Keel v1.0 最终架构定稿：世界级模态 `MemManager` 内核、纯净故障隔离与 AI-First 契约规范
 
-> **状态**：**已冻结为 Keel v1.0 最终目标架构契约（2026-11-27）**
-> **定位**：本文档收口自多轮 PLT / 类型论审计与 Stage-1 编译器现状核查，作为 [设计总纲](../DESIGN_GOALS.md) 之下的核心语义基线；所有既有规范（`docs/keel_v0.1_*.md`）与教程指南（`docs/guide/*.md`）均以本文档为演进与裁决准绳（标注 `v0.2 已实装` 的章节反映当前自举编译器基线，其余规则按本文档 P0–P2 路线逐步落盘）。
+> **状态**：**Keel v1.0 已交付核心架构契约（`3f97e3d` / `51007d8`）**
+> **定位**：本文档作为 [设计总纲](../DESIGN_GOALS.md) 之下的核心语义基线，确立世界分级模态 `MemManager` 内核（R1–R7 七条黄金法则）与消融收敛边界：**默认 v1.0 核心**（MVS + Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程 + 24B German `String` + Stage-1 单前端 + 零开销全命中 CAS），以及**按需启用模块**（Tier 2 `Region` / Tier 3 `Pinned` / Slab / `io_uring`、UI/View/Dev、mTLS `keel-obsd` 与 AI WASM `--apply-plan`）。所有既定规范（`docs/keel_v0.1_*.md`）、教程指南（`docs/guide/*.md`）与全部 8 项已实装 RFC（`docs/rfcs/`）均以此为最高语义准绳。
 
 ---
 

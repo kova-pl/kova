@@ -1,12 +1,12 @@
-# Keel 编程语言官方文档中心（v0.2 现状 · v1.0 架构定稿）
+# Keel 编程语言官方文档中心（v1.0 正式发布）
 
-> **[必读：Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](DESIGN_GOALS.md)** · **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)** — 确立 Keel 以 **AI Agent 为默认第一代码作者** 的演进方向与四项最高原则：无 GC（或可选单岛静默微 GC `LocalGcMgr`）低尾延迟、Go 级体验 + 亚秒级 Debug + 全局缓存多 Worktree 复用、基于 Stage-1 Typed HIR 的渐进式注解诊断与逐条确认闭环、库作者高优化上限与业务开发者低犯错概率。
+> **[必读：Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](DESIGN_GOALS.md)** · **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)** — 确立 Keel 以 **AI Agent 为默认第一代码作者** 的演进方向与四项最高原则：无全局 GC 尾延迟抖动、Go 级体验 + 亚秒级 Debug + 全局缓存多 Worktree 复用、基于 Stage-1 Typed HIR 的渐进式注解诊断与逐条确认闭环、库作者高优化上限与业务开发者低犯错概率。
 
 欢迎来到 **Keel（龙骨）** 官方中文文档。Keel 是一门面向**高并发、多租户服务端与云原生基础设施**以及 **AI 协同编程（AI Coding）** 设计的现代静态编译型系统编程语言——追求如 [Go](https://go.dev/doc/) 一般直观的无染色开发体验与开箱即用标准库，同时具备如 [Rust](https://doc.rust-lang.org/) 一般可在编译期验证的内存、借用、错误与资源安全边界，并通过**世界分级模态 `MemManager` 孤岛**消除全局追踪式 GC 尾延迟毛刺。
 
 本目录参照 [Go Documentation](https://go.dev/doc/) 与 [The Rust Bookshelf](https://doc.rust-lang.org/) 的组织方式，提供从入门教程、专题深潜、工程惯用法到底层编译器规范的完整文档矩阵。
 
-> **版本诚实边界提示**：当前 `keelc` 处于 **v0.2 自举实装阶段**（文档中可运行示例与基准数据均对应 v0.2 真实代码）；**v1.0 世界分级模态内核（R1–R7 七条黄金法则）** 已在 [`design/v1-modal-kernel.md`](design/v1-modal-kernel.md) 锁定为最终目标架构，各章节均已同步对齐并明确区分「v0.2 已实装现状」与「v1.0 目标架构契约」。
+> **v1.0 交付与消融收敛说明**：`keelc` v1.0 已完成全量自举与 **RFC-0001 至 RFC-0008** 全部 8 项扩展能力落地（`57/57` CTest、`506/506` Stage-1 一致性、`13/13` LSP stdio、`stage2 == stage3` 字节级自举）。默认 v1.0 核心收敛为 **MVS + Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程 + 24B German `String` + Stage-1 单前端 + 零开销全命中 CAS**；Tier 2 `Region` / Tier 3 `Pinned` / `io_uring`、UI/View/Dev（`-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）、`keel-obsd` 与 AI WASM `--apply-plan` 作为可选模块化能力按需启用，非 UI 工程零额外开销。
 > **网页版阅读提示**：交互式网页文档已独立发布在仓库的 `gh-pages` 分支（适配 GitHub Pages），提供左侧目录树、全文即时搜索、明/暗/护眼主题切换以及分栏对照的“实例学 Keel”浏览体验。
 
 ## 一、从哪里开始阅读？
@@ -47,11 +47,11 @@
 - **[隐式 `context` 与作用域依赖注入](guide/06-context.md)**
   `DomainSlot` vs `ScopedSlot` 统一槽位模型、`BudgetLedger` 原子分层预算、`net.allow_egress` 出口收窄、逃逸闭包 `AttenuationCap`、`Key[T]` 与多槽位同块绑定、`.bmeta` 头部契约 vs `.sema.json` 遥测分离及工程红线。
 - **[统一 `Manager` 架构与自定义 Mem / Task / Error 管理器](guide/07-custom-managers.md)**
-  **含 v0.2 已实装可运行演示与 v1.0 最终目标契约对照**：`OwnerGuard` 栈守卫与 16B 栈帧证据记录、`with (mgr)` 多 Trait 静态展开、`MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `LocalGcMgr` / `SlotMap`）+ `std.alloc`、`TaskManager`（`BoundedTaskMgr`）、`ErrorManager`（`ServiceErrMgr` / `decide` + `std.err.isolate`）与三合一 `HttpMgr`。
+  **v1.0 模态契约与自定义扩展指南**：`OwnerGuard` 栈守卫与 16B 栈帧证据记录、`with (mgr)` 多 Trait 静态展开、`MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `LocalGcMgr` / `SlotMap`）+ `std.alloc`、`TaskManager`（`BoundedTaskMgr`）、`ErrorManager`（`ServiceErrMgr` / `decide` + `std.err.isolate`）与三合一 `HttpMgr`。
 
 ## 三、核心特性一图速览
 
-| 工程痛点 | Go 的做法 | Rust 的做法 | Keel 的融合解法（v1.0 目标架构） |
+| 工程痛点 | Go 的做法 | Rust 的做法 | Keel 的融合解法（v1.0 核心架构） |
 | :---- | :---- | :---- | :---- |
 | **内存与尾延迟** | 全局并发追踪式 GC，高吞吐下易有尾延迟抖动与内存放大 | 编译期所有权 + `<'a>` 生命周期标注，跨结构心智负担重 | **世界分级模态 `MemManager` 孤岛**：栈值 `let` 零分配、`ArenaMgr` O(1) 复位、`FrozenIsland` O(1) 共享、可选单岛静默微 GC `LocalGcMgr`、0%-RC 24B `String`，全程免 `<'a>` |
 | **异步与并发** | 无染色 Goroutine，但默认缺少父子作用域收敛，易泄漏协程 | 无栈 `async/await` 函数染色，Trait 与同步生态分裂 | **有栈协程 + 强制结构化作用域**：无 `async` 染色（`with_mut` 内原生可挂起）、`task.scope` 父岛只读 + 子岛 `adopt`、粘滞电平取消 + `io_uring` `@unique IoBuf` |

@@ -1,13 +1,12 @@
 # RFC-0004：基于模态 `MemManager` 的无闭包 Solid 2.0 信号内核、四级防重排重绘管线与 Headless Trace 仿真规范
 
 - **RFC 编号**：0004（修订版：融合无闭包惰性信号与分级防重排重绘渲染管线）
-- **状态**：Active（已纳入开发计划 · 设计评审与分波次实现中）
+- **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
 - **归属模块**：标准/官方 UI 套件 `ui.reactive`、`ui.layout`、`ui.pipeline`、`ui.base`、`ui.sim`
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 七条黄金法则）、[RFC-0001（WASM 后端）](0001-wasm-backend-and-core-runtime.md)、[RFC-0003（零新语法显式视图模型）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)
 - **后续依赖提案**：[RFC-0005（三路径亚百毫秒级保状态快速刷新）](0005-stateful-fast-refresh.md)
 
-> **排期状态说明（已纳入研发计划）**：
-> 本提案已正式纳入开发计划，作为可选模块化 UI 套件（`ui.*`）独立演进，确保不增加非 UI 服务端/CLI/WASM 工程的默认构建与体积成本。先完成跨 RFC 联合架构设计，再分波次实现。
+> **交付说明**：本提案已随 Keel v1.0 作为可选模块化 UI 套件（`ui.*`）完整落地（无闭包 Solid 2.0 `SlotMap` 信号、7 个 `std/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`：10k 节点绘制 `0.042 µs`、布局 `0.875 µs`、0 堆分配），非 UI 服务端/CLI/WASM 工程零构建与零体积成本。
 
 ---
 

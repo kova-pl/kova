@@ -1,13 +1,12 @@
 # RFC-0003：面向 AI Agent 编写与人类审阅的零新语法显式视图模型、跨平台属性契约与静态整洁度门禁规范
 
 - **RFC 编号**：0003（修订版：正式取代早期声明式语法糖脱糖草案）
-- **状态**：Active（已纳入开发计划 · 设计评审与分波次实现中）
+- **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
 - **归属模块**：`std/ui`（`Props` 契约与 `Rx[T]` 类型）、`stage1/`（`fmt.keel`, `sema_json.keel`, `lint` 静态门禁）
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（公理 1 局部上下文可判定性）、[`docs/keel_v0.1_grammar.md`](../keel_v0.1_grammar.md)、`include/keel/ir/ir.hpp`
 - **后续依赖提案**：[RFC-0004（无闭包 Solid 2.0 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)
 
-> **排期状态说明（已纳入研发计划）**：
-> 本提案已从远期储备正式转入研发排期，严格保持对 Keel 冻结文法的**零扩容边界**与对非 UI 工程的零编译/零体积开销。先完成与 RFC-0004 / 0005 / 0008 的联合架构设计与契约锁定，随后按波次并行实现。
+> **交付说明**：本提案已随 Keel v1.0 完整落地（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁、Stage-1 `@view fn` 派发与 `--emit-sema-json ui_views`），严格保持对 Keel 冻结文法的**零扩容边界**与对非 UI 工程的零编译/零体积开销。
 
 ---
 

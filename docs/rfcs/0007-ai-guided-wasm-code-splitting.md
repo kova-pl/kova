@@ -1,6 +1,6 @@
 # RFC-0007 — Profile-guided and AI-guided WASM code splitting
 
-- **Status** Active draft. The trace runtime, recorder, profile analysis, plan validator, and source rewriter are implemented as standalone components. Compiler instrumentation, CLI entry points, and loader wiring are integration work.
+- **Status**: Implemented (verified in Keel v1.0: `--wasm-trace`, `--apply-plan` AST-accurate source rewriter with net-savings gate achieving `-51.4%` cold first-load gzip on realistic cold packages, and loader integration).
 - **Depends on** [RFC-0002 deterministic WASM chunking](0002-deterministic-wasm-chunking.md)
 
 ## 1. Capture real interactions

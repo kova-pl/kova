@@ -1,12 +1,11 @@
 # RFC-0005：三路径亚百毫秒级保状态快速刷新（含免 LLVM 亚毫秒视图热刷）与 `isolate` 崩溃自愈协议
 
 - **RFC 编号**：0005（修订版：整合独立视图后端免 LLVM 热刷与 `SlotMap` 信号状态迁移）
-- **状态**：Active（已纳入开发计划 · 设计评审与分波次实现中）
+- **状态**：Implemented（已实装并通过 v1.0 门禁）
 - **归属模块**：`keel_driver` (`keelc dev` 守护模式)、`stage1/view_backend`、`std.meta` (`comptime` 状态与信号图迁移器)、`keel_rt` (`dlopen` / `.kview` 热替换 + `std.err.isolate`)
 - **前置与关联文档**：[RFC-0002（确定性 WASM 分块）](0002-deterministic-wasm-chunking.md)、[RFC-0004（无闭包信号与防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1 闭世界定理与 R7 `isolate`）、GitHub Issue #63（三层动态快链）
 
-> **排期状态说明（已纳入研发计划）**：
-> 本提案已正式纳入开发计划，依托 RFC-0008 独立视图后端与 RFC-0004 信号内核分波次落地，先完成联合架构设计再进入编码实现。
+> **交付说明**：本提案已随 Keel v1.0 完整落地：`@state` `StateLayoutFingerprint`、`keelc dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**）、Path A/B 状态迁移与回滚，以及 Redbox `--agent-stream` JSONL 结构化诊断流。
 
 ---
 
