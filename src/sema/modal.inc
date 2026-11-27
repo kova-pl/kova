@@ -25,7 +25,7 @@ const Checker::Activation* Checker::active_mut_island() const {
 bool Checker::check_pinned(ExprId expression, Span span) {
     const auto* activation = activation_of(expression);
     if (!activation) return false;
-    diag_.error("E0904", span, "pinned island cannot be moved, destroyed, or collected",
+    diag_.error("E0904", span, "operation is forbidden while the island is pinned",
                 "`" + activation->handle + "` is borrowed by an enclosing activation");
     return true;
 }
@@ -223,7 +223,8 @@ std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr&
         const auto kind = field.field == "with_mut" ? Kind::WithMut : frozen ? Kind::WithFrozen : Kind::WithRef;
         return check_activation(id, field.base, call.args.front(), root, kind, expected);
     }
-    if (field.field == "destroy" || field.field == "collect" || field.field == "freeze") {
+    if (field.field == "destroy" || field.field == "collect" || field.field == "freeze" ||
+        field.field == "pin_mut" || field.field == "unpin_mut") {
         if (check_pinned(field.base, span)) return error;
     }
     if (field.field == "freeze" && res_.types.contains_unsafe_cell(root)) {
