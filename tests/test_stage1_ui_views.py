@@ -150,6 +150,32 @@ def check_color_tokens(temp):
     }
 
 
+def check_call_spans(temp):
+    source = temp / "spans.keel"
+    source.write_text("""import std.ui
+
+@view fn spans() -> UiNode {
+    return Column(ColumnProps { children: [
+        Text(TextProps { text: Rx.const("same") }),
+        Text(TextProps { text: Rx.const("same") }),
+        When(WhenProps {
+            cond: Rx.const(true),
+            then_view: || Text(TextProps { text: Rx.const("same") }),
+            else_view: || Text(TextProps { text: Rx.const("same") }),
+        }),
+    ] })
+}
+""")
+    unit, = emit_view(source, temp / "spans.jsonl")
+    spans = [
+        (node["source_span"]["line"], node["source_span"]["col"])
+        for template in unit["templates"]
+        for node in template["nodes"]
+        if node["primitive"] == 1
+    ]
+    assert spans == [(5, 9), (6, 9), (9, 27), (10, 27)], spans
+
+
 def check_diagnostics():
     cases = {
         "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 11, 23, "`create_effect` compute closure cannot write a signal"),
@@ -316,6 +342,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_basic(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
+    check_call_spans(temp)
     check_diagnostics()
     check_child_contract(temp)
     check_reactive_fields(temp)

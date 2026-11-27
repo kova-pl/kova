@@ -23,6 +23,7 @@ struct UiTerm {
     form: SnapshotForm,
     at: i64,
     env: i64,
+    owner: String = "",
 }
 
 struct UiBinding {
@@ -60,7 +61,6 @@ struct UiLowering {
     signature: i64,
     child_indices: i64,
     slots: StateCell,
-    owner: i64,
     pos: i64,
 }
 
@@ -71,7 +71,7 @@ fn ui_empty() -> UiTerm {
 }
 
 fn ui_at(term: UiTerm, i: i64) -> UiTerm {
-    return UiTerm { form: term.form, at: i, env: term.env }
+    return UiTerm { form: term.form, at: i, env: term.env, owner: term.owner }
 }
 
 fn ui_token(term: UiTerm, offset: i64) -> String {
@@ -174,7 +174,7 @@ fn ui_return(ctx: UiLowering, name: String, args: UiTerm, first_arg: i64) -> UiT
     }
     let mut limit = svec_len(form.tokens)
     if str_eq(body_token(form, i), "EXPR") && str_eq(body_token(form, i + 2), "with_expr") {
-        let wrapper = UiTerm { form: form, at: i + 1, env: env }
+        let wrapper = UiTerm { form: form, at: i + 1, env: env, owner: name }
         let block = ui_operand(wrapper, 2)
         if !str_eq(ui_head(block), "block") { return ui_empty() }
         i = block.at + 2
@@ -185,11 +185,12 @@ fn ui_return(ctx: UiLowering, name: String, args: UiTerm, first_arg: i64) -> UiT
         let head = if nested { i + 1 } else { i }
         let op = body_token(form, head)
         if str_eq(op, "RET") || str_eq(op, "ret") || str_eq(op, "tail") {
-            return UiTerm { form: form, at: head + 1, env: env }
+            return UiTerm { form: form, at: head + 1, env: env, owner: name }
         }
         if !str_eq(op, "LET") && !str_eq(op, "let") { return ui_empty() }
         let value = body_next(form, head + 2)
-        env = ui_binding(ctx, env, body_token(form, head + 1), UiTerm { form: form, at: value, env: env })
+        env = ui_binding(ctx, env, body_token(form, head + 1),
+            UiTerm { form: form, at: value, env: env, owner: name })
         i = if nested { body_next(form, i) } else { body_next(form, value) }
     }
     return ui_empty()
@@ -568,9 +569,14 @@ fn ui_builder(st: CompilerState, id: i64) -> String {
     return token_text(st, pos)
 }
 
-fn ui_call_key(id: i64, form: SnapshotForm, start: i64, end: i64) -> String {
+struct UiCallKey {
+    normalized: String,
+    occurrence: i64,
+}
+
+fn ui_normalized_call(owner: String, form: SnapshotForm, start: i64, end: i64) -> String {
     let key = buf_new()
-    buf_push_str(key, i64_text(id))
+    buf_push_str(key, owner)
     let mut i = start
     while i < end {
         buf_push_byte(key, 32)
@@ -580,24 +586,48 @@ fn ui_call_key(id: i64, form: SnapshotForm, start: i64, end: i64) -> String {
     return buf_as_str(key)
 }
 
-fn ui_record_call(st: CompilerState, id: i64, text: String, start: i64, end: i64) {
+fn ui_call_key(call: UiTerm) -> UiCallKey {
+    let form = call.form
+    let end = body_next(form, call.at)
+    let length = end - call.at
+    let mut occurrence = 0
+    let mut i = 0
+    while i < call.at {
+        if str_eq(body_token(form, i), "(") && str_eq(body_token(form, i + 1), "call") &&
+            body_next(form, i) - i == length {
+            let mut j = 2
+            while j < length && str_eq(body_token(form, i + j), body_token(form, call.at + j)) { j += 1 }
+            if j == length { occurrence += 1 }
+        }
+        i += 1
+    }
+    return UiCallKey { normalized: ui_normalized_call(call.owner, form, call.at, end), occurrence: occurrence }
+}
+
+fn ui_record_call(st: CompilerState, id: i64, owner: String, text: String, start: i64, end: i64) {
     if !fn_is_view(st, id) && ui_primitive(ui_builder(st, id)) < 0 { return }
     let form = snapshot_form(text)
     if !form.valid { return }
-    let owner = read_state_cell(st.current_fn_id)
-    let key = ui_call_key(owner, form, 0, svec_len(form.tokens))
+    let key = ui_normalized_call(owner, form, 0, svec_len(form.tokens))
     let index = read_state_cell(st.ui_source_index)
-    if sym_index_find(index, key) >= 0 { return }
+    let mut occurrences = sym_index_find(index, key)
+    if occurrences < 0 {
+        occurrences = ivec_new()
+        sym_index_insert(index, key, occurrences)
+    }
     let spans = read_state_cell(st.ui_source_spans)
     let offset = ivec_push(spans, start)
     let _end = ivec_push(spans, end)
-    sym_index_insert(index, key, offset)
+    // Each offset's position in this list is its source occurrence ordinal.
+    let _occurrence = ivec_push(occurrences, offset)
 }
 
-fn ui_call_span(st: CompilerState, ctx: UiLowering, call: UiTerm) -> i64 {
-    if call.at < 0 { return -1 }
-    let key = ui_call_key(ctx.owner, call.form, call.at, body_next(call.form, call.at))
-    return sym_index_find(read_state_cell(st.ui_source_index), key)
+fn ui_call_span(st: CompilerState, call: UiTerm) -> i64 {
+    if str_eq(call.owner, "") || !str_eq(ui_head(call), "call") { return -1 }
+    let key = ui_call_key(call)
+    let occurrences = sym_index_find(read_state_cell(st.ui_source_index), key.normalized)
+    if occurrences < 0 || key.occurrence >= ivec_len(occurrences) { return -1 }
+    return ivec_get(occurrences, key.occurrence)
 }
 
 // This layout subset admits plain struct fields whose complete prefix has a
@@ -774,7 +804,7 @@ fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm,
     if str_eq(ui_head(call), "call") {
         let callee = lookup_fn(st, ui_token(call, 2))
         let builder = ui_builder(st, callee)
-        let span = ui_call_span(st, ctx, call)
+        let span = ui_call_span(st, call)
         let pos = if span < 0 { ctx.pos } else { ivec_get(read_state_cell(st.ui_source_spans), span) }
         if callee >= 0 && fn_is_view(st, callee) { return ui_invocation(st, ctx, call, callee, pos) }
         if str_eq(builder, "When") { return ui_when(st, ctx, ui_operand(call, 1), pos, depth) }
@@ -790,7 +820,7 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm,
         return -1
     }
     let call = ui_resolve(st, ctx, root, 0)
-    let span = ui_call_span(st, ctx, call)
+    let span = ui_call_span(st, call)
     let spans = read_state_cell(st.ui_source_spans)
     let pos = if span < 0 { ctx.pos } else { ivec_get(spans, span) }
     let end = if span < 0 { pos } else { ivec_get(spans, span + 1) }
@@ -900,7 +930,7 @@ fn emit_ui_view_hir(st: CompilerState, kir: String, path: String, catalog: UiSta
                     styles: svec_new(), imports: svec_new(), child_indices: sym_index_new(),
                     fields: svec_new(), field_indices: sym_index_new(), signature: ivec_get(decl, 1),
                     callbacks: svec_new(), callback_indices: sym_index_new(),
-                    slots: new_state_cell(1), owner: id, pos: pos,
+                    slots: new_state_cell(1), pos: pos,
                 }
                 let _template = ui_template(st, ctx, ui_return(ctx, name, ui_empty(), 0), 0)
                 let hash = ui_hex_u64(bmeta_fingerprint(ui_view_identity(st, id)))
