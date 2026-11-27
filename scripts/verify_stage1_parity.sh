@@ -594,6 +594,8 @@ verify_struct_field_defaults() {
     verify check "$fixtures/struct_field_defaults_neg.keel" 1 E0202
     verify check "$fixtures/struct_field_defaults_neg_missing.keel" 1 E0202
     verify check "$fixtures/struct_field_defaults_neg_impure.keel" 1 E0804
+    verify check "$fixtures/struct_field_defaults_cycle.keel" 1 E0804
+    verify check "$fixtures/struct_field_defaults_cycle_expr.keel" 1 E0804
 
     local fixture_dir="$fixtures/struct_field_defaults_cross_pkg"
     verify run "$fixture_dir/main.keel" 0

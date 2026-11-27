@@ -382,13 +382,15 @@ private:
     SemTypeId resolve_type(TypeId id);
     SemTypeId check_expr(ExprId id, SemTypeId expected = kInvalidType);
     bool pure_field_default(ExprId id) const;
-    void validate_field_default(ExprId id, SemTypeId expected, Span span,
+    bool validate_field_default(ExprId id, SemTypeId expected, Span span,
                                 std::unordered_map<uint32_t, SemTypeId>* expr_types = nullptr);
     void check_stmt(StmtId id);
     bool is_lvalue_mutable(ExprId id, Span span);
     void record_expr_type(ExprId id, SemTypeId ty);
     void record_call_target(ExprId id, std::string target);
     std::unordered_map<uint32_t, SemTypeId>* expr_type_sink_ = nullptr;
+    std::unordered_set<uint32_t> active_field_defaults_;
+    std::unordered_set<uint32_t> invalid_field_defaults_;
 };
 
 }  // namespace keel::sema

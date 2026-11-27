@@ -1554,8 +1554,8 @@ SemaResult Checker::check(const FileAst& file) {
         for (const auto& field : structure->fields) {
             if (!field.default_value.valid()) continue;
             std::unordered_map<uint32_t, SemTypeId> instantiation_types;
-            validate_field_default(field.default_value, resolve_type(field.type), field.span,
-                                   &instantiation_types);
+            (void)validate_field_default(field.default_value, resolve_type(field.type), field.span,
+                                         &instantiation_types);
         }
         active_type_subst_ = saved_subst;
     }
@@ -1647,12 +1647,22 @@ bool Checker::pure_field_default(ExprId id) const {
         node.kind);
 }
 
-void Checker::validate_field_default(ExprId id, SemTypeId expected, Span span,
+bool Checker::validate_field_default(ExprId id, SemTypeId expected, Span span,
                                      std::unordered_map<uint32_t, SemTypeId>* expr_types) {
-    if (!id.valid()) return;
+    if (!id.valid()) return true;
+    if (!active_field_defaults_.insert(id.index).second) {
+        invalid_field_defaults_.insert(id.index);
+        diag_.error("E0804", span, "cyclic struct field default");
+        return false;
+    }
+    const auto finish = [&](bool valid) {
+        active_field_defaults_.erase(id.index);
+        if (!valid) invalid_field_defaults_.insert(id.index);
+        return valid;
+    };
     if (!pure_field_default(id)) {
         diag_.error("E0804", span, "struct field default must be a pure compile-time constant");
-        return;
+        return finish(false);
     }
     const auto saved_sink = std::exchange(expr_type_sink_, expr_types);
     const auto actual = check_expr(id, expected);
@@ -1664,7 +1674,9 @@ void Checker::validate_field_default(ExprId id, SemTypeId expected, Span span,
     if (!res_.types.is_error(actual) && !compatible) {
         diag_.error("E0202", span, "struct field default expects `" + res_.types.to_string(expected) +
                         "`, got `" + res_.types.to_string(actual) + "`");
+        return finish(false);
     }
+    return finish(true);
 }
 
 void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::string& mangled_name) {
@@ -2847,11 +2859,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                             (st ? st->name : name) + "`");
                             continue;
                         }
+                        if (invalid_field_defaults_.contains(sf.default_value.index)) continue;
                         ResolvedStructDefault resolved;
                         resolved.name = sf.name;
                         resolved.value = sf.default_value;
                         resolved.type = sf.type;
-                        validate_field_default(sf.default_value, sf.type, node.span, &resolved.expr_types);
+                        (void)validate_field_default(sf.default_value, sf.type, node.span, &resolved.expr_types);
                         if (const auto found = resolved.expr_types.find(sf.default_value.index);
                             found != resolved.expr_types.end() &&
                             sf.type != kInvalidType && !res_.types.is_error(found->second) &&
