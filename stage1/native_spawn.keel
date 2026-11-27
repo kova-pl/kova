@@ -4,6 +4,8 @@ import runtime_abi
 import state
 import aggregates
 import move_flow
+import hir_frontend
+import kinds
 
 fn task_spawn_owner(st: CompilerState, owner: i64) -> bool {
     if aggregate_kind(st, owner) != 1 || !str_eq(package_name(st, ivec_get(aggregate_entry(st, owner), 0)), "std.task") {
@@ -66,7 +68,25 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     let has_env: bool = aggregate_kind(st, ty) == 17
     let mut actual: i64 = ty
     if has_env { actual = type_component(st, ty, 0) }
-    let valid: bool = require_type(st, arg_pos, signature, actual, "spawn callable")
+    let output = type_component(st, actual, 0)
+    let facts = frontend_hir_type_facts(st, output)
+    let crossing = aggregate_kind(st, actual) != AGG_FN || hir_modal_type_can_cross(facts)
+    if !crossing {
+        report_error_at(st, arg_pos, "E0905", "spawn result must satisfy ModeCrossing")
+    }
+    let valid: bool = crossing && require_type(st, arg_pos, signature, actual, "spawn callable")
+    if has_env && modal_package(st, pos) {
+        let captures = member_types(st, ty)
+        let mut i = 2
+        while i < ivec_len(captures) {
+            let captured = frontend_hir_type_facts(st, ivec_get(captures, i))
+            if (captured & HIR_MODAL_RAW_REF) != 0 {
+                report_error_at(st, arg_pos, "E0908", "spawn cannot carry a raw island reference into another pool")
+                break
+            }
+            i += 1
+        }
+    }
     if has_env && !explicit_move(st, arg_pos) {
         report_error_at(st, arg_pos, "E0202", "spawn closure with captures requires `move`")
     }
