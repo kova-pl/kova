@@ -1,10 +1,13 @@
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
-#include "keel/runtime/rt_internal.h"
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
 
-#include <stdatomic.h>
+#if !defined(__wasm__)
+#include "keel/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 _Static_assert(sizeof(keel_str_t) == 24, "keel_str_t must be exactly 24 bytes");
 _Static_assert(sizeof(keel_german_bytes_t) == 24, "German bytes must be exactly 24 bytes");
@@ -15,14 +18,14 @@ _Static_assert(offsetof(keel_str_t, u.view.len) == 16, "view length must be at b
 _Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "SSO tag must be at byte 23");
 _Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "view tag must be at byte 23");
 
-static _Atomic(keel_chunk_mgr_t*) process_text_arena;
+static KEEL_RT_ATOMIC(keel_chunk_mgr_t*) process_text_arena;
 
 static keel_chunk_mgr_t* text_root_arena(void) {
-    keel_chunk_mgr_t* arena = atomic_load_explicit(&process_text_arena, memory_order_acquire);
+    keel_chunk_mgr_t* arena = keel_rt_atomic_load(&process_text_arena, memory_order_acquire);
     if (arena) return arena;
     keel_chunk_mgr_t* created = keel_chunk_mgr_create(INT64_MAX);
     if (!created) return NULL;
-    if (atomic_compare_exchange_strong_explicit(&process_text_arena, &arena, created,
+    if (keel_rt_atomic_cas(&process_text_arena, &arena, created,
                                                 memory_order_acq_rel, memory_order_acquire)) {
         return created;
     }
@@ -192,9 +195,17 @@ struct cold_err_slab {
 
 _Static_assert(COLD_CELL_SIZE % _Alignof(max_align_t) == 0, "cold slabs must align every cell");
 
+#if defined(__wasm__)
+static keel_wasm_lock_t cold_err_gate;
+#define cold_err_lock keel_wasm_lock
+#define cold_err_unlock keel_wasm_unlock
+#else
 static keel_wait_gate_t cold_err_gate;
+#define cold_err_lock keel_wait_gate_lock
+#define cold_err_unlock keel_wait_gate_unlock
+#endif
 static cold_err_slab_t* cold_err_available;
-static _Atomic int64_t cold_err_live;
+static KEEL_RT_ATOMIC(int64_t) cold_err_live;
 
 static void cold_err_link_slab(cold_err_slab_t* slab) {
     slab->next = cold_err_available;
@@ -216,12 +227,12 @@ static cold_err_block_t* cold_err_alloc_block(size_t size) {
         return block;
     }
 
-    keel_wait_gate_lock(&cold_err_gate);
+    cold_err_lock(&cold_err_gate);
     cold_err_slab_t* slab = cold_err_available;
     if (!slab) {
         slab = malloc(sizeof(*slab));
         if (!slab) {
-            keel_wait_gate_unlock(&cold_err_gate);
+            cold_err_unlock(&cold_err_gate);
             return NULL;
         }
         slab->used = 0;
@@ -237,7 +248,7 @@ static cold_err_block_t* cold_err_alloc_block(size_t size) {
     cold_err_block_t* block = slab->available;
     slab->available = block->next;
     if (++slab->used == COLD_SLAB_CELLS) cold_err_unlink_slab(slab);
-    keel_wait_gate_unlock(&cold_err_gate);
+    cold_err_unlock(&cold_err_gate);
     return block;
 }
 
@@ -248,7 +259,7 @@ static void cold_err_free_block(cold_err_block_t* block) {
         return;
     }
 
-    keel_wait_gate_lock(&cold_err_gate);
+    cold_err_lock(&cold_err_gate);
     if (slab->used-- == COLD_SLAB_CELLS) cold_err_link_slab(slab);
     block->next = slab->available;
     slab->available = block;
@@ -256,7 +267,7 @@ static void cold_err_free_block(cold_err_block_t* block) {
         cold_err_unlink_slab(slab);
         free(slab);
     }
-    keel_wait_gate_unlock(&cold_err_gate);
+    cold_err_unlock(&cold_err_gate);
 }
 
 typedef struct cold_err_field {
@@ -346,7 +357,7 @@ keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, con
         text = value + context_size;
     }
     cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
-    atomic_fetch_add_explicit(&cold_err_live, 1, memory_order_relaxed);
+    keel_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
     return (keel_cold_err_t)(intptr_t)&packet->root;
 }
 
@@ -480,11 +491,11 @@ void keel_cold_err_free(keel_cold_err_t h) {
         cold_err_free_block(block);
         block = next;
     }
-    atomic_fetch_sub_explicit(&cold_err_live, 1, memory_order_relaxed);
+    keel_rt_atomic_sub(&cold_err_live, 1, memory_order_relaxed);
 }
 
 int64_t keel_cold_err_live_count(void) {
-    return atomic_load_explicit(&cold_err_live, memory_order_relaxed);
+    return keel_rt_atomic_load(&cold_err_live, memory_order_relaxed);
 }
 
 bool keel_collection_check_unpinned(uint32_t pin) {

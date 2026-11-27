@@ -1,12 +1,13 @@
 #include "keel/runtime/rt_stackless.h"
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
 
+#if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_sync.h"
 
-#include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -91,13 +92,10 @@ struct keel_sl_task {
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
 
-static _Atomic int64_t g_sl_spawned;
-static _Atomic int64_t g_sl_completed;
-static _Atomic int64_t g_sl_active;
-static _Atomic int64_t g_sl_suspends;
-static _Atomic int64_t g_sl_fallbacks;
-static _Atomic int64_t g_frame_live;
-static _Atomic int64_t g_frame_peak;
+static KEEL_RT_ATOMIC(int64_t) g_sl_spawned;
+static KEEL_RT_ATOMIC(int64_t) g_sl_completed;
+static KEEL_RT_ATOMIC(int64_t) g_sl_active;
+static KEEL_RT_ATOMIC(int64_t) g_sl_suspends;
 
 static int64_t sl_now_ns(void) {
 #if defined(_WIN32)
@@ -121,19 +119,34 @@ static void sl_lock(keel_sl_sched_t* sched);
 static void sl_unlock(keel_sl_sched_t* sched);
 static void sl_signal(keel_sl_sched_t* sched);
 static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task);
+#else
+static KEEL_WASM_TLS keel_async_frame_hdr_t* sl_frame_head;
+#endif
+
+static KEEL_RT_ATOMIC(int64_t) g_sl_fallbacks;
+static KEEL_RT_ATOMIC(int64_t) g_frame_live;
+static KEEL_RT_ATOMIC(int64_t) g_frame_peak;
+
+static keel_async_frame_hdr_t** sl_frame_slot(void) {
+#if defined(__wasm__)
+    return &sl_frame_head;
+#else
+    return sl_current_task ? &sl_current_task->frame_head : NULL;
+#endif
+}
 
 static void sl_global_frame_add(size_t bytes) {
-    int64_t live = atomic_fetch_add_explicit(&g_frame_live, (int64_t)bytes, memory_order_acq_rel) +
+    int64_t live = keel_rt_atomic_add(&g_frame_live, (int64_t)bytes, memory_order_acq_rel) +
                    (int64_t)bytes;
-    int64_t peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
+    int64_t peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
     while (live > peak &&
-           !atomic_compare_exchange_weak_explicit(&g_frame_peak, &peak, live,
+           !keel_rt_atomic_cas_weak(&g_frame_peak, &peak, live,
                                                   memory_order_acq_rel, memory_order_relaxed)) {
     }
 }
 
 static void sl_global_frame_sub(size_t bytes) {
-    atomic_fetch_sub_explicit(&g_frame_live, (int64_t)bytes, memory_order_acq_rel);
+    keel_rt_atomic_sub(&g_frame_live, (int64_t)bytes, memory_order_acq_rel);
 }
 
 static size_t sl_align16(size_t value) {
@@ -144,14 +157,12 @@ static size_t sl_align16(size_t value) {
 #define SLAB_HEADER_SIZE ((sizeof(keel_async_slab_chunk_t) + 15u) & ~(size_t)15u)
 
 static void sl_budget_trap(void) {
-    char backtrace[512];
-    char message[640];
-    size_t written = keel_async_backtrace_format(backtrace, sizeof(backtrace));
-    if (written > 0) {
-        snprintf(message, sizeof(message), "async frame budget exceeded: %s", backtrace);
-        keel_rt_fatal_trap(message);
+    char message[640] = "async frame budget exceeded: ";
+    const size_t prefix = sizeof("async frame budget exceeded: ") - 1;
+    if (keel_async_backtrace_format(message + prefix, sizeof(message) - prefix) == 0) {
+        message[prefix - 2] = '\0';
     }
-    keel_rt_fatal_trap("async frame budget exceeded");
+    keel_rt_fatal_trap(message);
 }
 
 static uint8_t* slab_chunk_data(keel_async_slab_chunk_t* chunk) {
@@ -191,6 +202,10 @@ void keel_async_slab_destroy(keel_async_slab_t* slab) {
 
 void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) {
     if (!slab) return malloc(bytes ? bytes : 1);
+    if (bytes > SIZE_MAX - 15u) {
+        sl_budget_trap();
+        return NULL;
+    }
     const size_t need = sl_align16(bytes);
     keel_async_slab_chunk_t* chunk = slab->current;
     if (chunk && chunk->capacity - chunk->used >= need) {
@@ -199,9 +214,14 @@ void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) {
         return result;
     }
 
-    size_t capacity = chunk ? chunk->capacity * 2u : (size_t)KEEL_ASYNC_FRAME_INITIAL;
-    if (capacity < need) capacity = sl_align16(need);
-    if (slab->live > slab->limit || capacity > slab->limit - slab->live) sl_budget_trap();
+    size_t capacity = chunk ? chunk->capacity : (size_t)KEEL_ASYNC_FRAME_INITIAL / 2u;
+    if (capacity <= SIZE_MAX / 2u) capacity *= 2u;
+    if (capacity < need) capacity = need;
+    if (slab->live > slab->limit || capacity > slab->limit - slab->live ||
+        capacity > SIZE_MAX - SLAB_HEADER_SIZE) {
+        sl_budget_trap();
+        return NULL;
+    }
 
     keel_async_slab_chunk_t* next = slab_new_chunk(capacity);
     next->prev = chunk;
@@ -215,7 +235,7 @@ void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) {
 }
 
 void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) {
-    if (!slab || !ptr) return;
+    if (!slab || !ptr || bytes > SIZE_MAX - 15u) return;
     const size_t need = sl_align16(bytes);
     keel_async_slab_chunk_t* chunk = slab->current;
     if (!chunk || chunk->used < need) return;
@@ -232,26 +252,33 @@ void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) {
 }
 
 void* keel_async_frame_alloc(size_t bytes) {
+#if !defined(__wasm__)
     if (sl_current_task) return keel_async_slab_alloc(&sl_current_task->slab, bytes);
+#endif
     return malloc(bytes ? bytes : 1);
 }
 
 void keel_async_frame_free(void* ptr, size_t bytes) {
     if (!ptr) return;
+#if defined(__wasm__)
+    (void)bytes;
+#else
     if (sl_current_task) {
         keel_async_slab_free(&sl_current_task->slab, ptr, bytes);
         return;
     }
+#endif
     free(ptr);
 }
 
 void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
     if (!hdr) return;
-    hdr->parent = sl_current_task ? sl_current_task->frame_head : NULL;
+    keel_async_frame_hdr_t** slot = sl_frame_slot();
+    hdr->parent = slot ? *slot : NULL;
     hdr->fn_name = fn_name ? fn_name : "?";
     hdr->suspend_point = 0;
     hdr->frame_size = frame_size;
-    if (sl_current_task) sl_current_task->frame_head = hdr;
+    if (slot) *slot = hdr;
 }
 
 void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) {
@@ -259,8 +286,8 @@ void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) {
 }
 
 void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) {
-    if (!hdr || !sl_current_task) return;
-    keel_async_frame_hdr_t** link = &sl_current_task->frame_head;
+    keel_async_frame_hdr_t** link = sl_frame_slot();
+    if (!hdr || !link) return;
     while (*link && *link != hdr) link = &(*link)->parent;
     if (*link == hdr) *link = hdr->parent;
 }
@@ -268,34 +295,44 @@ void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) {
 size_t keel_async_backtrace_format(char* out, size_t capacity) {
     if (!out || capacity == 0) return 0;
     out[0] = '\0';
-    keel_async_frame_hdr_t* hdr = sl_current_task ? sl_current_task->frame_head : NULL;
+    keel_async_frame_hdr_t** slot = sl_frame_slot();
+    keel_async_frame_hdr_t* hdr = slot ? *slot : NULL;
     size_t used = 0;
+    const char suffix[] = "@suspend#";
     while (hdr) {
-        char part[192];
-        int written;
+        char digits[10];
+        size_t digit_count = 0;
         if (hdr->parent) {
-            written = snprintf(part, sizeof(part), "%s@suspend#%u", hdr->fn_name,
-                               (unsigned)hdr->suspend_point);
-        } else {
-            written = snprintf(part, sizeof(part), "%s", hdr->fn_name);
+            uint32_t point = hdr->suspend_point;
+            do {
+                digits[sizeof(digits) - 1 - digit_count++] = (char)('0' + point % 10);
+                point /= 10;
+            } while (point);
         }
-        if (written < 0) break;
-        const char* separator = used ? " -> " : "";
-        const size_t separator_len = used ? 4u : 0u;
-        const size_t part_len = (size_t)written;
-        if (used + separator_len + part_len + 1u > capacity) break;
+        size_t suffix_len = hdr->parent ? sizeof(suffix) - 1 : 0;
+        size_t separator_len = used ? sizeof(" -> ") - 1 : 0;
+        size_t name_len = strlen(hdr->fn_name);
+        size_t extra = suffix_len + separator_len + digit_count;
+        if (extra >= capacity - used || name_len >= capacity - used - extra) break;
         if (separator_len) {
-            memcpy(out + used, separator, separator_len);
+            memcpy(out + used, " -> ", separator_len);
             used += separator_len;
         }
-        memcpy(out + used, part, part_len);
-        used += part_len;
+        memcpy(out + used, hdr->fn_name, name_len);
+        used += name_len;
+        if (suffix_len) {
+            memcpy(out + used, suffix, suffix_len);
+            used += suffix_len;
+            memcpy(out + used, digits + sizeof(digits) - digit_count, digit_count);
+            used += digit_count;
+        }
         out[used] = '\0';
         hdr = hdr->parent;
     }
     return used;
 }
 
+#if !defined(__wasm__)
 static void sl_lock(keel_sl_sched_t* sched) {
 #if defined(_WIN32)
     EnterCriticalSection(&sched->lock);
@@ -513,8 +550,8 @@ static int64_t next_timer_deadline(keel_sl_sched_t* sched) {
 static void task_complete(keel_sl_task_t* task) {
     keel_sl_sched_t* sched = task->sched;
     keel_async_slab_destroy(&task->slab);
-    atomic_fetch_add_explicit(&g_sl_completed, 1, memory_order_acq_rel);
-    atomic_fetch_sub_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    keel_rt_atomic_add(&g_sl_completed, 1, memory_order_acq_rel);
+    keel_rt_atomic_sub(&g_sl_active, 1, memory_order_acq_rel);
     sl_lock(sched);
     if (sched->completed < SIZE_MAX) sched->completed += 1;
     if (sched->active > 0) sched->active -= 1;
@@ -694,7 +731,7 @@ static void task_destroy_idle(keel_sl_sched_t* sched, keel_sl_task_t* task) {
     }
     sl_current_task = previous;
     keel_async_slab_destroy(&task->slab);
-    atomic_fetch_sub_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    keel_rt_atomic_sub(&g_sl_active, 1, memory_order_acq_rel);
     if (sched->active > 0) sched->active -= 1;
     free(task);
 }
@@ -787,8 +824,8 @@ int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, vo
     ready_push(sched, task);
     sl_signal(sched);
     sl_unlock(sched);
-    atomic_fetch_add_explicit(&g_sl_spawned, 1, memory_order_acq_rel);
-    atomic_fetch_add_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    keel_rt_atomic_add(&g_sl_spawned, 1, memory_order_acq_rel);
+    keel_rt_atomic_add(&g_sl_active, 1, memory_order_acq_rel);
     return KEEL_SPAWN_OK;
 }
 
@@ -845,34 +882,39 @@ keel_sl_stats_t keel_sl_sched_stats(keel_sl_sched_t* sched) {
     stats.completed = (int64_t)sched->completed;
     stats.active = (int64_t)sched->active;
     sl_unlock(sched);
-    stats.suspends = atomic_load_explicit(&g_sl_suspends, memory_order_relaxed);
-    stats.frame_bytes_live = atomic_load_explicit(&g_frame_live, memory_order_relaxed);
-    stats.frame_bytes_peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
-    stats.stackful_fallbacks = atomic_load_explicit(&g_sl_fallbacks, memory_order_relaxed);
+    stats.suspends = keel_rt_atomic_load(&g_sl_suspends, memory_order_relaxed);
+    stats.frame_bytes_live = keel_rt_atomic_load(&g_frame_live, memory_order_relaxed);
+    stats.frame_bytes_peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
+    stats.stackful_fallbacks = keel_rt_atomic_load(&g_sl_fallbacks, memory_order_relaxed);
     return stats;
 }
 
+#endif
+
 keel_sl_stats_t keel_sl_global_stats(void) {
     keel_sl_stats_t stats = {0};
-    stats.spawned = atomic_load_explicit(&g_sl_spawned, memory_order_relaxed);
-    stats.completed = atomic_load_explicit(&g_sl_completed, memory_order_relaxed);
-    stats.active = atomic_load_explicit(&g_sl_active, memory_order_relaxed);
-    stats.suspends = atomic_load_explicit(&g_sl_suspends, memory_order_relaxed);
-    stats.frame_bytes_live = atomic_load_explicit(&g_frame_live, memory_order_relaxed);
-    stats.frame_bytes_peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
-    stats.stackful_fallbacks = atomic_load_explicit(&g_sl_fallbacks, memory_order_relaxed);
+#if !defined(__wasm__)
+    stats.spawned = keel_rt_atomic_load(&g_sl_spawned, memory_order_relaxed);
+    stats.completed = keel_rt_atomic_load(&g_sl_completed, memory_order_relaxed);
+    stats.active = keel_rt_atomic_load(&g_sl_active, memory_order_relaxed);
+    stats.suspends = keel_rt_atomic_load(&g_sl_suspends, memory_order_relaxed);
+#endif
+    stats.frame_bytes_live = keel_rt_atomic_load(&g_frame_live, memory_order_relaxed);
+    stats.frame_bytes_peak = keel_rt_atomic_load(&g_frame_peak, memory_order_relaxed);
+    stats.stackful_fallbacks = keel_rt_atomic_load(&g_sl_fallbacks, memory_order_relaxed);
     return stats;
 }
 
 void keel_sl_record_stackful_fallback(void) {
-    atomic_fetch_add_explicit(&g_sl_fallbacks, 1, memory_order_relaxed);
+    keel_rt_atomic_add(&g_sl_fallbacks, 1, memory_order_relaxed);
 }
 
+#if !defined(__wasm__)
 int32_t keel_sl_yield_arm(void) {
     keel_sl_task_t* task = sl_current_task;
     if (!task) return 0;
     task->rearm_ready = 1;
-    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
     return 1;
 }
 
@@ -914,7 +956,7 @@ int32_t keel_sl_sleep_arm(int64_t ns) {
     if (task->sleep_deadline == 0) task->sleep_deadline = sl_now_ns() + ns;
     task->wake_ns = task->sleep_deadline;
     task->parked = 1;
-    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
     return 0;
 }
 
@@ -971,7 +1013,7 @@ static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
         sl_unlock(sched);
         return 0;
     }
-    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    keel_rt_atomic_add(&g_sl_suspends, 1, memory_order_relaxed);
     return KEEL_SL_PENDING;
 }
 
@@ -1003,6 +1045,8 @@ int32_t keel_sl_chan_send_arm(int64_t channel, int64_t value) {
 int64_t keel_sl_last_status(void) {
     return sl_last_status ? sl_last_status : KEEL_WAIT_OK;
 }
+
+#endif
 
 int32_t keel_sl_coro_step(void* handle) {
     if (!handle) return 0;

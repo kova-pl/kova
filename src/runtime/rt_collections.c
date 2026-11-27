@@ -1,10 +1,15 @@
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#if !defined(__wasm__) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200112L
 #endif
 
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
+#if defined(__wasm__)
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
+typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
+#else
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_internal.h"
 
@@ -12,6 +17,8 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <malloc.h>
+#endif
+typedef keel_atomic_i64_t collection_word_t;
 #endif
 
 typedef struct {
@@ -68,7 +75,13 @@ char* keel_bytes_data(int64_t handle) { return bytes(handle)->ptr; }
 
 void keel_bytes_commit(int64_t handle, int64_t length) {
     bytes_t* buffer = bytes(handle);
-    if (length < 0 || (uint64_t)length > buffer->cap) abort();
+    if (length < 0 || (uint64_t)length > buffer->cap) {
+#if defined(__wasm__)
+        keel_trap("byte buffer commit exceeds capacity");
+#else
+        abort();
+#endif
+    }
     buffer->len = (size_t)length;
 }
 
@@ -238,6 +251,8 @@ static void* typed_heap_alloc(size_t size, size_t alignment) {
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
+#elif defined(__wasm__)
+    return keel_wasm_aligned_alloc(alignment, size);
 #else
     void* data;
     return posix_memalign(&data, alignment, size) == 0 ? data : NULL;
@@ -352,8 +367,8 @@ int32_t keel_typed_buf_is_arena_backed(int64_t handle) {
 }
 
 int64_t keel_collection_words_create(int64_t count) {
-    if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(keel_atomic_i64_t)) return 0;
-    return (int64_t)(intptr_t)calloc((size_t)count, sizeof(keel_atomic_i64_t));
+    if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(collection_word_t)) return 0;
+    return (int64_t)(intptr_t)calloc((size_t)count, sizeof(collection_word_t));
 }
 
 void keel_collection_words_destroy(int64_t address) {
@@ -361,11 +376,21 @@ void keel_collection_words_destroy(int64_t address) {
 }
 
 int64_t keel_collection_word_load(int64_t address, int64_t index) {
-    return keel_atomic_i64_load((const keel_atomic_i64_t*)(intptr_t)address + index, KEEL_MEM_RELAXED);
+    const collection_word_t* word = (const collection_word_t*)(intptr_t)address + index;
+#if defined(__wasm__)
+    return keel_rt_atomic_load(word, memory_order_relaxed);
+#else
+    return keel_atomic_i64_load(word, KEEL_MEM_RELAXED);
+#endif
 }
 
 void keel_collection_word_store(int64_t address, int64_t index, int64_t value) {
-    keel_atomic_i64_store((keel_atomic_i64_t*)(intptr_t)address + index, value, KEEL_MEM_RELAXED);
+    collection_word_t* word = (collection_word_t*)(intptr_t)address + index;
+#if defined(__wasm__)
+    keel_rt_atomic_store(word, value, memory_order_relaxed);
+#else
+    keel_atomic_i64_store(word, value, KEEL_MEM_RELAXED);
+#endif
 }
 
 int64_t keel_map_control_create(int64_t capacity) {
