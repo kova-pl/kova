@@ -2,6 +2,7 @@
 
 #include "keel/view_backend/view_hir.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 
@@ -70,7 +71,9 @@ struct SsrEventBinding {
     std::vector<ExprInstruction> capture;
 };
 
-// Web-only metadata keyed by the slots in ViewHIR v1.
+// Web-only metadata keyed by the slots in ViewHIR v1. Events without metadata
+// use chunk 0 and an empty capture. The lowest event ID uses data-keel-msg and
+// data-keel-event. Additional IDs use data-keel-msg-<event_id>.
 struct SsrCompileOptions {
     std::span<const SsrAttributeBinding> web_attributes = {};
     std::span<const SsrStyleVariantBinding> style_variants = {};
@@ -93,6 +96,7 @@ struct SsrRowScope {
     uint32_t index;
     // The current row's key is absent during key evaluation. Keyed rows are
     // delimited in the enclosing slot by <!--keel-row:HEX--> and <!--/keel-row-->.
+    // HEX encodes the canonical key bytes with lowercase hexadecimal digits.
     std::optional<std::string_view> key;
 };
 
@@ -120,6 +124,7 @@ struct SsrDataSource {
 namespace detail { struct HtmlProgram; }
 
 struct SsgAssets {
+    // The HTML fragment and separately publishable stylesheet.
     std::string html;
     std::string css;
     std::string css_filename;
@@ -146,7 +151,8 @@ private:
 [[nodiscard]] SsrCompiledView compile_view_hir_to_ssr(const ViewHirUnit& unit,
                                                       const SsrCompileOptions& options);
 
-// Returns build-time assets if the view has no runtime imports.
+// Returns build-time assets for views without field or callback imports or
+// calls to externally linked child views.
 [[nodiscard]] std::optional<SsgAssets> render_ssg(const SsrCompiledView& view);
 
 // Renders once, appending to out. Scratch and output must not overlap.

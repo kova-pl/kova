@@ -451,6 +451,7 @@ void test_expression_contracts_and_ssg() {
     auto constant_text = node(7, PrimitiveKind::Text);
     rx(constant_text, Text, {literal("static "), literal("build"), {ExprOp::Concat, {}, 0}});
     ViewHirUnit pure;
+    pure.child_imports = {{90, 91, "unused::child"}};
     pure.templates = {{30, {root}}, {40, {constant_text}}};
     const auto ssg = render_ssg(compile_view_hir_to_ssr(pure));
     check(ssg && ssg->html.find("<!--k:19--><span>static build</span><!--/k:19-->") != ssg->html.npos);

@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -537,7 +538,9 @@ public:
         for (const auto& [rule, css_class] : css_classes_) emit_css_rule(rule, css_class);
         program_->css_filename = "view-" + common::sha256_hex(program_->css) + ".css";
         program_->ssg = unit_.field_imports.empty() && unit_.callback_imports.empty() &&
-                        unit_.child_imports.empty();
+                        std::ranges::none_of(program_->children, [](const auto& child) {
+                            return child.kind == ChildKind::View;
+                        });
         if (options_.inline_critical_css && !program_->css.empty()) {
             auto& entry = program_->templates.front();
             auto critical = "<style>" + program_->css + "</style>";
