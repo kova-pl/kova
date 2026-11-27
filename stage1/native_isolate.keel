@@ -4,7 +4,6 @@ import annotations
 import annotation_recipes
 import aggregates
 import hir_frontend
-import hir_kir
 import hir_modal
 import kinds
 import runtime_abi
@@ -99,10 +98,9 @@ fn emit_isolate_runtime(st: CompilerState) {
     if lookup_fn(st, "keel_rt_isolate_call") < 0 {
         emit_line(st, "EXT keel_rt_isolate_call bool (fnptr:((i64)):(i64)) i64 i64 i64 i64 i64")
     }
-    if lookup_fn(st, "malloc") < 0 { emit_line(st, "EXT malloc i64 i64") }
 }
 
-fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_ty: i64, output_ty: i64) {
+fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_ty: i64, output_ty: i64, output_slot: String) {
     let captured = aggregate_kind(st, body_ty) == AGG_CLOSURE
     let mut invoke = "(INVOKE (field (var $env) body 0))"
     if captured {
@@ -117,12 +115,12 @@ fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_t
         invoke = invoke ++ ")"
     }
     let mut code = "FN " ++ entry ++ " i64 $raw:i64\n" ++
-        "LET $env " ++ env_type ++ " (BOX_LOAD " ++ env_type ++ " (var $raw))\n"
+        "LET $env " ++ env_type ++ " (PTR_LOAD " ++ env_type ++ " (var $raw) (int 0))\n"
     if output_ty == TY_VOID {
         code = code ++ "EXPR " ++ invoke
     } else {
-        code = code ++ "EXPR (PTR_STORE " ++ ty_to_kir(st, output_ty) ++
-            " (field (var $env) out 1) (int 0) " ++ invoke ++ ")"
+        code = code ++ "EXPR (PTR_STORE " ++ output_slot ++ " (field (var $env) out 1) (int 0)" ++
+            " (wrap some " ++ output_slot ++ " " ++ invoke ++ "))"
     }
     let _entry = svec_push(st.closure_functions, code ++ "\nRET (int 0)\nENDFN")
 }
@@ -136,7 +134,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    check_no_alloc(st, pos, "allocate storage for an isolated call")
+    check_no_alloc(st, pos, "retain the message from a recovered trap")
     let expected = read_state_cell(st.expected_expr_ty)
     let trap_ty = lookup_aggregate(st, "TrapInfo")
     let signature = if aggregate_kind(st, expected) == AGG_RESULT && type_component(st, expected, 1) == trap_ty {
@@ -165,42 +163,39 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     write_state_cell(st.isolate_trap_ty, trap_ty)
     let result_ty = result_type(st, pos, output_ty, trap_ty)
     let result_kir = ty_to_kir(st, result_ty)
-    let output_kir = ty_to_kir(st, output_ty)
+    let output_slot = if output_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, output_ty)) }
     let slot = new_temporary(st)
     let raw_trap = new_temporary(st)
     let native_trap = new_temporary(st)
     let environment_slot = new_temporary(st)
-    let result = new_temporary(st)
     let entry = "$isolate.entry." ++ new_temporary(st)
     let env = "$isolate.env." ++ new_temporary(st)
     let env_type = "struct:" ++ env
     let body_kir = ty_to_kir(st, body_ty)
     let _struct = svec_push(st.closure_structs, "STRUCT " ++ env ++ " body:" ++ body_kir ++ " out:i64")
-    emit_isolate_entry(st, entry, env_type, body_ty, output_ty)
-    let out_size = if output_ty == TY_VOID { "(int 1)" } else { "(sizeof " ++ output_kir ++ ")" }
+    emit_isolate_entry(st, entry, env_type, body_ty, output_ty, output_slot)
+    let output_storage = if output_ty == TY_VOID { "(int 0)" } else {
+        stack_slot(st, pos, "isolate_result:" ++ output_slot, "(wrap none " ++ output_slot ++ ")")
+    }
     let success = if output_ty == TY_VOID { "(wrap ok " ++ result_kir ++ ")" } else {
-        "(wrap ok " ++ result_kir ++ " (BOX_LOAD " ++ output_kir ++ " (var " ++ slot ++ ")))"
+        "(wrap ok " ++ result_kir ++ " (orelse (PTR_LOAD " ++ output_slot ++ " (var " ++ slot ++ ") (int 0))" ++
+            " " ++ pattern_unreachable_value(st, output_ty) ++ "))"
     }
     let mut entry_ptr = "(FN_ADDR (fnptr:((i64)):(i64)) " ++ entry ++ ")"
-    if lookup_fn(st, "keel_rt_isolate_call") >= 0 {
-        entry_ptr = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), entry_ptr, "i64")
+    let runtime = lookup_fn(st, "keel_rt_isolate_call")
+    if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 0) == 0 {
+        entry_ptr = "(PTR_LOAD i64 " ++ stack_slot(st, pos, "isolate_callback", entry_ptr) ++ " (int 0))"
     }
-    let release = " (expr (BOX_FREE (var " ++ environment_slot ++ ")))" ++
-        " (expr (BOX_FREE (var " ++ raw_trap ++ "))) (expr (BOX_FREE (var " ++ slot ++ ")))"
     let invoke = "(call keel_rt_isolate_call " ++ entry_ptr ++ " (var " ++ environment_slot ++ ")" ++
         " (int 0) (int 0) (int 0) (var " ++ raw_trap ++ "))"
     let failed = "(block (let " ++ native_trap ++ " struct:$isolate.native_trap" ++
-        " (BOX_LOAD struct:$isolate.native_trap (var " ++ raw_trap ++ ")))" ++
+        " (PTR_LOAD struct:$isolate.native_trap (var " ++ raw_trap ++ ") (int 0)))" ++
         " (tail (wrap err " ++ result_kir ++ " " ++ isolate_trap_info(st, trap_ty, native_trap, true) ++ ")))"
-    let init = " (let " ++ slot ++ " i64 (call malloc " ++ out_size ++ "))" ++
-        " (let " ++ raw_trap ++ " i64 (call malloc (sizeof struct:$isolate.native_trap)))" ++
-        " (let " ++ environment_slot ++ " i64 (BOX_ALLOC (struct " ++ env ++ " body=" ++ body ++ " out=(var " ++ slot ++ "))))"
-    let missing = "(bin || (bin == (var " ++ slot ++ ") (int 0))" ++
-        " (bin || (bin == (var " ++ raw_trap ++ ") (int 0)) (bin == (var " ++ environment_slot ++ ") (int 0))))"
-    let guard = " (if " ++ missing ++ " (block" ++ release ++
-        " (expr (call keel_trap (str \"cannot allocate isolation frame\")))))"
+    let closure_value = "(struct " ++ env ++ " body=" ++ body ++ " out=(var " ++ slot ++ "))"
+    let init = " (let " ++ slot ++ " i64 " ++ output_storage ++ ")" ++
+        " (let " ++ raw_trap ++ " i64 " ++ stack_words(st, pos, "isolate_trap", 11) ++ ")" ++
+        " (let " ++ environment_slot ++ " i64 " ++ stack_slot(st, pos, "isolate_env:" ++ env, closure_value) ++ ")"
     set_last_ty(st, result_ty)
-    return "(with_expr " ++ result_kir ++ " none (block" ++ init ++ guard ++ " (let " ++ result ++ " " ++
-        result_kir ++ " (ifexpr " ++ result_kir ++ " " ++ invoke ++ " " ++ success ++ " " ++ failed ++ "))" ++
-        release ++ " (tail (var " ++ result ++ "))))"
+    return "(with_expr " ++ result_kir ++ " none (block" ++ init ++
+        " (tail (ifexpr " ++ result_kir ++ " " ++ invoke ++ " " ++ success ++ " " ++ failed ++ "))))"
 }
