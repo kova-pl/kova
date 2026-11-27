@@ -1,5 +1,7 @@
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +27,11 @@ typedef struct {
 typedef struct {
     Task *tasks;
     size_t count;
+    _Atomic size_t next;
+    uint64_t *results;
+    _Atomic size_t completed;
     Barrier *barrier;
-    uint64_t sum;
-} Worker;
+} WorkQueue;
 
 static void check(int error) {
     if (!error) return;
@@ -47,20 +51,19 @@ static void wait_at_barrier(Barrier *barrier) {
 }
 
 static void *worker_main(void *arg) {
-    Worker *worker = arg;
-    for (size_t k = 0; k < worker->count; ++k) {
-        Task *task = &worker->tasks[k];
+    WorkQueue *queue = arg;
+    while (true) {
+        size_t index = atomic_fetch_add_explicit(&queue->next, 1, memory_order_relaxed);
+        if (index >= queue->count) break;
+        Task *task = &queue->tasks[index];
         if (task->state != SPAWNED) abort();
         uint64_t i = task->index;
         task->value = (i * i * 17 + i * 31 + 7) % 1000003;
         task->state = WAITING;
+        size_t slot = atomic_fetch_add_explicit(&queue->completed, 1, memory_order_relaxed);
+        queue->results[slot] = task->value;
     }
-    wait_at_barrier(worker->barrier);
-    for (size_t k = 0; k < worker->count; ++k) {
-        Task *task = &worker->tasks[k];
-        if (task->state != WAITING) abort();
-        worker->sum += task->value;
-    }
+    wait_at_barrier(queue->barrier);
     return NULL;
 }
 
@@ -70,24 +73,32 @@ static uint64_t batch(size_t count) {
         perror("malloc");
         exit(1);
     }
+    uint64_t *results = malloc(count * sizeof(*results));
+    if (!results) {
+        perror("malloc");
+        exit(1);
+    }
     for (size_t i = 0; i < count; ++i) {
         tasks[i] = (Task){ .index = i, .state = SPAWNED };
     }
     Barrier barrier = { .mutex = PTHREAD_MUTEX_INITIALIZER, .condition = PTHREAD_COND_INITIALIZER };
-    Worker workers[WORKERS];
+    WorkQueue queue = { .tasks = tasks, .count = count, .results = results, .barrier = &barrier };
+    atomic_init(&queue.next, 0);
+    atomic_init(&queue.completed, 0);
     pthread_t threads[WORKERS];
     for (size_t i = 0; i < WORKERS; ++i) {
-        size_t width = count / WORKERS;
-        workers[i] = (Worker){ .tasks = tasks + i * width, .count = width, .barrier = &barrier };
-        check(pthread_create(&threads[i], NULL, worker_main, &workers[i]));
+        check(pthread_create(&threads[i], NULL, worker_main, &queue));
     }
-    uint64_t sum = 0;
     for (size_t i = 0; i < WORKERS; ++i) {
         check(pthread_join(threads[i], NULL));
-        sum += workers[i].sum;
+    }
+    uint64_t sum = 0;
+    for (size_t i = 0; i < count; ++i) {
+        sum += results[i];
     }
     check(pthread_cond_destroy(&barrier.condition));
     check(pthread_mutex_destroy(&barrier.mutex));
+    free(results);
     free(tasks);
     return sum;
 }

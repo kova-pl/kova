@@ -1,43 +1,60 @@
-use std::{env, sync::Barrier, thread, time::Instant};
+use std::{
+    env,
+    sync::{
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Barrier,
+    },
+    thread,
+    time::Instant,
+};
 
 const WORKERS: usize = 4;
+const SPAWNED: u8 = 0;
+const WAITING: u8 = 1;
 
-enum Task {
-    Spawned(u64),
-    Waiting(u64),
+struct Task {
+    state: AtomicU8,
+    value: AtomicU64,
 }
 
 fn batch(count: usize) -> u64 {
-    let mut tasks: Vec<_> = (0..count as u64).map(Task::Spawned).collect();
+    let tasks: Vec<_> = (0..count)
+        .map(|_| Task {
+            state: AtomicU8::new(SPAWNED),
+            value: AtomicU64::new(0),
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let (results_tx, results_rx) = mpsc::channel();
     let barrier = Barrier::new(WORKERS);
     thread::scope(|scope| {
-        let workers: Vec<_> = tasks
-            .chunks_mut(count / WORKERS)
-            .map(|chunk| {
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    for task in &mut *chunk {
-                        let Task::Spawned(i) = *task else {
-                            unreachable!("task already started");
-                        };
-                        *task = Task::Waiting((i * i * 17 + i * 31 + 7) % 1000003);
+        for _ in 0..WORKERS {
+            let results_tx = results_tx.clone();
+            let tasks = &tasks;
+            let next = &next;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
                     }
-                    barrier.wait();
-                    chunk
-                        .iter()
-                        .map(|task| match *task {
-                            Task::Waiting(value) => value,
-                            Task::Spawned(_) => unreachable!("task missed the barrier"),
-                        })
-                        .sum::<u64>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| worker.join().unwrap())
-            .sum()
-    })
+                    let task = &tasks[index];
+                    if task.state.load(Ordering::Relaxed) != SPAWNED {
+                        unreachable!("task already started");
+                    }
+                    let i = index as u64;
+                    let value = (i * i * 17 + i * 31 + 7) % 1000003;
+                    task.value.store(value, Ordering::Relaxed);
+                    task.state.store(WAITING, Ordering::Relaxed);
+                    results_tx.send(value).unwrap();
+                }
+                barrier.wait();
+            });
+        }
+    });
+    drop(results_tx);
+    results_rx.iter().sum()
 }
 
 fn main() {

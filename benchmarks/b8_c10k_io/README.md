@@ -1,6 +1,6 @@
 # B8 C10K I/O and task spawn
 
-B8 measures Keel `-O3`, Go, Rust release, and Apple Clang `-O3` on native macOS arm64. It uses the prebuilt Keel compiler and runtime and the worktree's committed Keel standard library. The driver and load generator use their standard libraries, and builds require no package downloads.
+B8 measures Keel `-O3`, Go, Rust release, and Apple Clang `-O3` on native macOS arm64. It uses the prebuilt Keel compiler and runtime with the committed Keel standard library at `HEAD`. The driver and load generator use their standard libraries, and builds require no package downloads.
 
 ## A. Persistent connections and I/O tail latency
 
@@ -16,9 +16,9 @@ Darwin `time -l` measures the server's process-lifetime peak RSS in bytes, inclu
 
 ## B. Concurrent spawn, barrier and teardown
 
-Each of 10,000 tasks (1,000 in smoke) computes `(i*i*17 + i*31 + 7) % 1000003` for its index. All tasks reach a barrier before results are reduced and the batch is torn down. The expected sums are 4,966,622,851 and 454,645,343 respectively. Wall milliseconds cover setup, spawn, the barrier, reduction and teardown. Peak RSS covers the process lifetime.
+Each of 10,000 tasks (1,000 in smoke) computes `(i*i*17 + i*31 + 7) % 1000003` for its index. Every task reaches its waiting state before the batch is reduced and torn down. The expected sums are 4,966,622,851 and 454,645,343 respectively. Wall milliseconds cover setup, spawn, the barrier, reduction and teardown. Peak RSS covers the process lifetime.
 
-Keel uses a four-worker `TaskMgr` and channels. Go uses goroutines, channels, and `GOMAXPROCS=4`. The zero-dependency Rust std and C pthread baselines create lightweight task states and use four OS workers. Each worker advances its own slice to the barrier, then reduces the slice after every task has arrived. These baselines measure the state-machine approach with a bounded thread pool.
+Keel schedules 10,000 fibers on a four-worker `TaskMgr`; Go schedules 10,000 goroutines with `GOMAXPROCS=4`. The zero-dependency C and Rust baselines enqueue 10,000 task records and let four OS workers claim one task at a time. Keel, Go, C and Rust all send per-task completions back to the caller through channels or shared result queues, and only the caller performs the final reduction. The report labels these scheduling models explicitly so the wall-time and RSS columns are not read as equivalent task representations.
 
 ## Run
 
@@ -31,4 +31,4 @@ python3 -m unittest benchmarks/b8_c10k_io/test_run.py
 
 Normal runs default to three measured rounds. Smoke uses one measured round. Each profile and width runs one verified warmup whose timings are omitted. The driver raises the inherited soft `RLIMIT_NOFILE` toward 32,768 when needed and reports the effective budget. Widths above the per-process budget are reported as skipped. An unusable budget or any workload verification failure exits nonzero.
 
-The driver detects `build/keelc`, `build/macos-arm64-release/keelc`, or the shared prebuilt compiler when `--keelc` is omitted. Builds and caches use a temporary directory that is removed at exit. The driver atomically publishes `results.json` and `results.md` to `--out-dir`, which defaults to this suite's directory. JSON includes raw rounds, median/min/max aggregates, checksums and run provenance. Markdown embeds the JSON SHA-256 and the provenance block. Keep measured reports outside the worktree during development.
+The driver detects `build/keelc`, `build/macos-arm64-release/keelc`, or the shared prebuilt compiler when `--keelc` is omitted. Builds and caches use a temporary directory that is removed at exit. To keep provenance authoritative, the driver copies the selected compiler into an isolated install root, extracts `HEAD:std` there, and copies the selected full and compact runtime archives into its `lib/` directory before compiling. The report records the resolved stdlib path and tree SHA-256 plus both runtime archive SHA-256 values when present, alongside the original compiler installation's stdlib tree for comparison. The driver publishes `results.json` and `results.md` under one lock and rolls both back if publication is interrupted. JSON includes raw rounds, median/min/max aggregates, checksums and run provenance. Markdown embeds the JSON SHA-256 and the provenance block. Keep measured reports outside the worktree during development.
