@@ -78,6 +78,7 @@
 #endif
 
 namespace keel::driver {
+int run_obs_cli(int argc, char** argv);
 namespace {
 
 std::string current_executable_path(const char* argv0) {
@@ -339,6 +340,7 @@ void print_usage(std::ostream& out) {
         << "              [--sim] [--seed=N] [--shrink] [--track-alloc=<category>]\n"
         << "  keelc bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n"
         << "  keelc debug decode <packet> --symbols <dir> [--json]\n"
+        << "  keelc obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].\n"
         << "Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.\n"
@@ -785,6 +787,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "fetch") return fetch_cli(argc, argv);
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
     if (sub == "wasm") return run_wasm_cli(argc, argv);
+    if (sub == "obs") return run_obs_cli(argc, argv);
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
@@ -4417,7 +4420,7 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
     constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug",
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs",
     };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {

@@ -560,6 +560,7 @@ std::string event_json(const Event& event) {
 struct Slice {
     Evidence evidence;
     std::vector<std::string> edges;
+    std::vector<std::string> snapshots;
     std::vector<std::string> correlated;
     std::size_t offset = 0;
     std::size_t remaining = 0;
@@ -569,6 +570,7 @@ struct Slice {
 };
 
 void build_slice(Slice& slice, std::uint64_t tag) {
+    for (const auto& entity : slice.evidence.entities) slice.snapshots.push_back(entity_json(entity, true));
     auto& events = slice.evidence.events;
     std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
         return a.mono_ns < b.mono_ns;
@@ -675,13 +677,17 @@ void build_slice(Slice& slice, std::uint64_t tag) {
 
 std::string slice_json(const Slice& slice, std::size_t offset, std::size_t count) {
     const auto edges = std::span(slice.edges);
+    const auto snapshots = std::span(slice.snapshots);
     const auto samples = std::span(slice.correlated);
     const auto edge_start = std::min(offset, edges.size());
     const auto edge_end = std::min(offset + count, edges.size());
-    const auto sample_start = offset - edge_start;
-    const auto sample_count = count - (edge_end - edge_start);
+    const auto snapshot_start = std::min(offset - edge_start, snapshots.size());
+    const auto snapshot_end = std::min(offset + count - edge_end, snapshots.size());
+    const auto sample_start = offset - edge_start - snapshot_start;
+    const auto sample_count = count - (edge_end - edge_start) - (snapshot_end - snapshot_start);
     return std::string("{\"history_gap\":") + (slice.evidence.dropped ? "true" : "false") +
            ",\"causal_edges\":" + array(edges.subspan(edge_start, edge_end - edge_start)) +
+           (snapshots.empty() ? std::string{} : ",\"entities\":" + array(snapshots.subspan(snapshot_start, snapshot_end - snapshot_start))) +
            ",\"correlated\":" + array(samples.subspan(sample_start, sample_count)) + '}';
 }
 
@@ -1031,7 +1037,7 @@ std::optional<Slice> Client::Impl::ring_slice(std::uint64_t lease_id, Status& st
 Response Client::Impl::page(Slice& slice, std::uint64_t lease_id, std::uint32_t ttl,
                             std::size_t page_budget) {
     const auto limit = std::min(page_budget, slice.remaining);
-    const auto total = slice.edges.size() + slice.correlated.size();
+    const auto total = slice.edges.size() + slice.snapshots.size() + slice.correlated.size();
     const auto pending = total - slice.offset;
     const Envelope envelope{build_id, slice.status, &slice.evidence, slice.missing, ttl,
                             "unknown", lease_id};
@@ -1112,6 +1118,7 @@ Response Client::causal_slice(std::uint64_t lease_id, std::uint64_t request_tag,
             }
             slice.evidence = std::move(*evidence);
             slice.status = remote.status;
+            if (remote.status == Status::partial && slice.evidence.events.empty()) slice.missing = "event_history";
         }
     }
 

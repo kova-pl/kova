@@ -91,8 +91,8 @@ typedef struct {
     int64_t fields[KEEL_OBS_FIELD_COUNT];
 } keel_obs_event_rec_t;
 
-/* The shared field list occupies 68 bytes before tail padding. Keep these
- * fields as defined until the conflicting 64-byte wire size is resolved. */
+#define KEEL_OBS_ENTITY_WIRE_BYTES 68u
+/* The wire record ends at async_sites. Native tail padding is skipped. */
 typedef struct {
     uint64_t entity_id;
     uint64_t since_mono_ns;
@@ -221,6 +221,29 @@ typedef struct {
     keel_obs_tier0_site_t sites[KEEL_OBS_TIER0_COUNT];
 } keel_obs_manifest_t;
 
+#define KEEL_OBS_SNAPSHOT_WORKERS 16u
+#define KEEL_OBS_SNAPSHOT_PAGES 4u
+#define KEEL_OBS_SNAPSHOT_CAP (32u + 2u * KEEL_OBS_BUILD_ID_BYTES + \
+    24u * KEEL_OBS_SNAPSHOT_WORKERS + KEEL_OBS_PAGE_MAX * KEEL_OBS_ENTITY_WIRE_BYTES)
+
+typedef struct {
+    uint64_t start_mono_ns, end_mono_ns, dropped;
+    uint16_t shards, entities, events, build_id_bytes;
+} keel_obs_evidence_header_t;
+
+typedef struct {
+    uint32_t worker_id, epoch;
+    uint64_t running_since_mono_ns;
+    uint32_t last_site_id, flags;
+} keel_obs_shard_wire_t;
+
+typedef struct {
+    keel_obs_auth_t auth;
+    uint64_t lease_id;
+    uint64_t entity_or_tag;
+    uint32_t generation;
+} keel_obs_snapshot_req_t;
+
 typedef union {
     keel_obs_auth_t auth;
     keel_obs_open_req_t open;
@@ -230,10 +253,14 @@ typedef union {
     keel_obs_overview_t overview;
     keel_obs_page_t page;
     keel_obs_manifest_t manifest;
+    keel_obs_snapshot_req_t snapshot;
+    uint8_t evidence[KEEL_OBS_SNAPSHOT_CAP];
 } keel_obs_payload_t;
 
 typedef struct keel_obs_stub keel_obs_stub_t;
 typedef uint64_t (*keel_obs_clock_fn)(void *ctx);
+typedef keel_obs_status_t (*keel_obs_snapshot_fn)(void *ctx, uint16_t opcode, uint64_t entity_or_tag,
+    uint32_t generation, const uint8_t build_id[KEEL_OBS_BUILD_ID_BYTES], uint8_t *out, uint32_t *length);
 
 typedef struct {
     keel_obs_auth_t auth; /* Raw build ID, zero-padded, and a random instance token. */
@@ -253,6 +280,8 @@ typedef struct {
     void *clock_ctx;
     uint32_t peer_uid; /* Expected kernel UID when configured. */
     bool peer_uid_configured; /* Otherwise use the effective UID at init. */
+    keel_obs_snapshot_fn snapshot; /* Optional bounded scheduler query, on the control thread. */
+    void *snapshot_ctx;
 } keel_obs_config_t;
 
 typedef enum {
@@ -279,8 +308,8 @@ keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressur
 /* Request and response payloads share a buffer. Wire flags and request status
  * are zero. GET_MANIFEST takes no payload. OVERVIEW takes auth. OPEN_LEASE
  * takes the prefix through count and exactly count instructions. CLOSE_LEASE
- * and POLL_RING take their respective fixed requests. Other queries return
- * UNAVAILABLE. A poll advances the worker ring by a bounded page. Each page
+ * and POLL_RING take their respective fixed requests. DRILL_DOWN and
+ * CAUSAL_SLICE take a lease and identity or request tag. A poll advances the worker ring by a bounded page. Each page
  * attempt and each record returned costs one unit from that worker's page
  * slice. Zero remaining units yields PARTIAL with no payload.
  *

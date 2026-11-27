@@ -1,6 +1,7 @@
 #include "keel/obs/obs_client.hpp"
 #include "keel/runtime/rt_stackless.h"
 #include "keel/sema/json.hpp"
+#include "../src/driver/lint_tool.hpp"
 
 #include <array>
 #include <atomic>
@@ -647,11 +648,89 @@ void test_uds() {
     server.join();
     ::close(listener);
 }
+
+void test_cli(const char* compiler) {
+    TempDirectory directory;
+    const auto socket = directory.path / "watch.sock";
+    const auto plan = directory.path / "plan.json";
+    std::ofstream(plan) << R"({"site_id":12,"instructions":[{"op":2,"dst":0,"imm":1},{"op":13,"src0":0}]})";
+
+    auto* scheduler = keel_ws_sched_create(1, 1);
+    check(scheduler != nullptr, "live CLI scheduler allocation failed");
+    std::atomic<unsigned> entered = 0;
+    Parked task{.site = 456, .entered = &entered};
+    check(keel_ws_sched_spawn(scheduler, park_task, &task) == KEEL_SPAWN_OK, "live CLI park admission failed");
+    wait_for([&] {
+        keel_ws_worker_stats_t stats{};
+        return entered.load(std::memory_order_acquire) == 1 && keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
+    }, "live CLI task never parked");
+
+    keel_obs_config_t config{};
+    std::memset(config.auth.build_id, 0x42, sizeof(config.auth.build_id));
+    std::memset(config.auth.token, 0x11, sizeof(config.auth.token));
+    config.worker_count = 1;
+    config.ring_capacity = 16;
+    config.attempts_per_worker = 32;
+    config.page_units_per_worker = 64;
+    config.probe_units = 8;
+    config.soft_pressure = 2;
+    config.hard_pressure = 4;
+    config.max_ttl_ns = 15'000'000'000;
+    config.budget_window_ns = 1'000'000;
+    config.cooldown_ns = 10'000'000;
+    config.probe_window_ns = 1'000'000;
+    config.snapshot = keel_ws_sched_obs_snapshot;
+    config.snapshot_ctx = scheduler;
+    auto* stub = keel_obs_init(&config);
+    check(stub && keel_obs_listen(stub, socket.c_str()) >= 0, "live CLI UDS setup failed");
+    std::jthread server([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (keel_obs_serve_once(stub) != 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    const auto invoke = [&](std::vector<std::string> args) {
+        args.insert(args.begin(), "obs");
+        args.insert(args.end(), {"--json", "--target", socket.string(), "--token", std::string(64, '1')});
+        const auto reply = keel::driver::detail::run_process(compiler, args);
+        check(reply.status == 0, reply.err.empty() ? reply.out.c_str() : reply.err.c_str());
+        return reply.out;
+    };
+    const auto overview_text = invoke({"overview"});
+    const auto overview = JsonReader(overview_text).read();
+    const auto& candidates = overview.at("data").at("candidates").items();
+    check(overview.at("status").text() == "ok" && candidates.size() == 1, "missing live entity in overview");
+    const auto entity = std::string(candidates.front().at("entity_id").source) + ":" +
+        std::string(candidates.front().at("generation").source);
+    const auto open_text = invoke({"probe", "open", "--plan", plan.string(), "--idempotency-key", "live-cli", "--ttl", "10s"});
+    const auto open = JsonReader(open_text).read();
+    const auto lease = std::string(open.at("data").at("lease_id").source);
+    check(!lease.empty(), "missing live lease id");
+    const auto drill_text = invoke({"drill-down", "--lease", lease, "--entity", entity, "--max-tokens", "2000"});
+    const auto drill = JsonReader(drill_text).read();
+    const auto& record = drill.at("data").at("entity");
+    check(record.at("last_site_id").number<unsigned>() == 456 && record.at("async_sites").items().size() == 4,
+          "drill-down lost scheduler cursor fields");
+    const auto slice_text = invoke({"causal-slice", "--lease", lease, "--request-tag", "120", "--max-tokens", "2000"});
+    const auto slice = JsonReader(slice_text).read();
+    const auto& records = slice.at("data").at("entities").items();
+    check(records.size() == 1 && records.front().at("entity_id").source == record.at("entity_id").source,
+          "causal slice lost the tagged entity");
+    check(JsonReader(invoke({"probe", "close", "--lease", lease})).read().at("status").text() == "ok", "live lease close failed");
+
+    server.request_stop();
+    server.join();
+    keel_obs_destroy(stub);
+    keel_waker_wake(task.waker);
+    keel_ws_sched_destroy(scheduler);
+    keel_waker_release(task.waker);
+    std::puts("PASS live keelc obs UDS workflow");
+}
 #endif
 
 } // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     const std::pair<const char*, void(*)()> tests[] = {
         {"wire framing", test_wire},
         {"scheduler cursor and generation reuse", test_cursor},
@@ -668,5 +747,12 @@ int main() {
         test();
         std::printf("PASS %s\n", name);
     }
-    std::printf("%zu/%zu tests passed\n", std::size(tests), std::size(tests));
+    std::size_t total = std::size(tests);
+#ifndef _WIN32
+    if (argc == 2) {
+        test_cli(argv[1]);
+        ++total;
+    }
+#endif
+    std::printf("%zu/%zu tests passed\n", total, total);
 }

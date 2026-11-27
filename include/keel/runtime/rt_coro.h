@@ -5,12 +5,7 @@
 #include <stdint.h>
 #include "keel/runtime/rt_sync.h"
 
-/* Lane 7 supplies the shared wire record when its header is present. */
-#if defined(__has_include)
-#if __has_include("keel/runtime/rt_obs_stub.h")
 #include "keel/runtime/rt_obs_stub.h"
-#endif
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -209,24 +204,6 @@ typedef struct keel_os_sched keel_os_sched_t;
 #define KEEL_OBS_CURSOR_SLOTS 64u
 #define KEEL_OBS_ASYNC_SITES 4u
 
-/* KeelObsWire v1 entity record. The C++ codec serializes each field as LE. */
-#ifndef KEEL_RT_OBS_STUB_H
-typedef struct {
-    uint64_t entity_id;
-    uint64_t since_mono_ns;
-    uint64_t wait_target_id;
-    uint32_t generation;
-    uint32_t wait_target_gen;
-    uint32_t last_site_id;
-    uint16_t entity_kind;
-    uint16_t wait_kind;
-    uint32_t worker_id;
-    uint32_t epoch;
-    uint32_t async_depth;
-    uint32_t async_sites[KEEL_OBS_ASYNC_SITES];
-} keel_obs_entity_snap_t;
-#endif
-
 enum {
     KEEL_OBS_ENTITY_TASK = 1,
     KEEL_OBS_WAIT_READY = 0,
@@ -272,6 +249,9 @@ keel_sched_obs_page_t keel_sched_obs_cursor_tick(keel_sched_obs_worker_t* worker
  * the page published. A drained page lets the worker scan its next batch. */
 bool keel_sched_obs_poll(keel_sched_obs_worker_t* worker, keel_sched_obs_page_t* page,
                          keel_obs_entity_snap_t* out, size_t out_cap);
+/* keel_obs_config_t.snapshot adapter. The context is a keel_ws_sched_t*. */
+keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_t entity_or_tag,
+    uint32_t generation, const uint8_t build_id[KEEL_OBS_BUILD_ID_BYTES], uint8_t* out, uint32_t* length);
 
 struct keel_async_frame_hdr;
 /* Current task only. The frame chain must be alive on this thread for this

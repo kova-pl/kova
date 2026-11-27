@@ -34,6 +34,8 @@ _Static_assert(sizeof(keel_obs_pred_insn_t) == 16, "predicate layout");
 _Static_assert(sizeof(keel_obs_event_rec_t) == 64, "event record layout");
 _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52,
                "entity snapshot field offsets");
+_Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) + sizeof(((keel_obs_entity_snap_t*)0)->async_sites)
+               == KEEL_OBS_ENTITY_WIRE_BYTES, "entity snapshot wire size");
 
 static uint32_t crc_bytes(uint32_t crc, const unsigned char *bytes, size_t len) {
     for (size_t i = 0; i < len; ++i) {
@@ -153,6 +155,7 @@ typedef struct {
 
 struct keel_obs_stub {
     keel_obs_config_t config;
+    uint64_t next_snapshot;
     _Atomic uint32_t active_site;
     _Atomic uint64_t disabled_gen;
     uint64_t expires;
@@ -495,6 +498,11 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
     case KEEL_OBS_OP_OVERVIEW:
         if (input != sizeof(body->auth))
             return KEEL_OBS_BAD_REQUEST;
+        if (stub->config.snapshot && stub->state == KEEL_OBS_CLOSED && now >= stub->next_snapshot) {
+            stub->next_snapshot = deadline(now, stub->config.budget_window_ns);
+            return stub->config.snapshot(stub->config.snapshot_ctx, opcode, 0, 0,
+                                         stub->config.auth.build_id, body->evidence, len);
+        }
         body->overview = (keel_obs_overview_t){
             stub->cooldown_until,
             atomic_load_explicit(&stub->disabled_gen, memory_order_relaxed),
@@ -505,6 +513,28 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
         return KEEL_OBS_OK;
     case KEEL_OBS_OP_OPEN_LEASE:
         return open_lease(stub, body, input, len, now);
+    case KEEL_OBS_OP_DRILL_DOWN:
+    case KEEL_OBS_OP_CAUSAL_SLICE: {
+        if (!stub->config.snapshot) return KEEL_OBS_UNAVAILABLE;
+        const bool drill = opcode == KEEL_OBS_OP_DRILL_DOWN;
+        if (input != offsetof(keel_obs_snapshot_req_t, generation) + (drill ? sizeof(uint32_t) : 0) ||
+            !body->snapshot.entity_or_tag || (drill && !body->snapshot.generation)) return KEEL_OBS_BAD_REQUEST;
+        if (!atomic_load(&stub->active_site) || body->snapshot.lease_id != stub->used_keys) return KEEL_OBS_EXPIRED;
+        if (stub->state == KEEL_OBS_DEGRADED || stub->state == KEEL_OBS_OPEN) return KEEL_OBS_BREAKER_OPEN;
+        const uint32_t charge = KEEL_OBS_SNAPSHOT_PAGES + KEEL_OBS_PAGE_MAX;
+        const uint32_t workers = stub->config.worker_count < KEEL_OBS_SNAPSHOT_WORKERS ?
+            stub->config.worker_count : KEEL_OBS_SNAPSHOT_WORKERS;
+        for (uint32_t i = 0; i < workers; ++i)
+            if (stub->workers[i].page_units < charge) return KEEL_OBS_PARTIAL;
+        for (uint32_t i = 0; i < workers; ++i) stub->workers[i].page_units -= charge;
+        const keel_obs_status_t status = stub->config.snapshot(stub->config.snapshot_ctx, opcode,
+            body->snapshot.entity_or_tag, drill ? body->snapshot.generation : 0,
+            stub->config.auth.build_id, body->evidence, len);
+        if (obs_now(stub) < stub->expires) return status;
+        *len = 0;
+        retire(stub);
+        return KEEL_OBS_EXPIRED;
+    }
     case KEEL_OBS_OP_CLOSE_LEASE:
     case KEEL_OBS_OP_POLL_RING: {
         const bool close = opcode == KEEL_OBS_OP_CLOSE_LEASE;

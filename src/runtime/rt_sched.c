@@ -57,6 +57,7 @@ struct keel_sched_obs_worker {
     /* Owner-thread cursor. Its high-water mark and lifetime cutoff are set
      * once per epoch. No slot or live-frame pointer leaves the worker. */
     uint32_t scan_epoch;
+    uint64_t scan_request_tag;
     obs_slots_t* scan_block;
     size_t scan_pos;
     size_t scan_end;
@@ -168,6 +169,7 @@ struct ready_sched {
     ws_worker_t* workers;
     keel_sched_obs_worker_t* local_obs;
     _Atomic uint32_t obs_query_epoch;
+    _Atomic uint64_t obs_request_tag;
     size_t num_workers;
     size_t started;
     bool startup_failed;
@@ -272,6 +274,7 @@ keel_sched_obs_page_t keel_sched_obs_cursor_tick(keel_sched_obs_worker_t* worker
     if (!keel_os_mutex_trylock(&worker->gate)) return page;
     if (epoch != worker->scan_epoch) {
         worker->scan_epoch = epoch;
+        worker->scan_request_tag = atomic_load_explicit(&worker->sched->obs_request_tag, memory_order_relaxed);
         worker->scan_block = worker->first;
         worker->scan_pos = 0;
         worker->scan_end = worker->slots;
@@ -290,6 +293,7 @@ keel_sched_obs_page_t keel_sched_obs_cursor_tick(keel_sched_obs_worker_t* worker
          * born after the scan started cannot replace an earlier lifetime. */
         if (!slot->task || slot->birth > worker->scan_birth ||
             slot->generation != slot->task->progress.generation) continue;
+        if (worker->scan_request_tag && slot->task->request_tag != worker->scan_request_tag) continue;
         keel_obs_entity_snap_t snap = slot->task->progress;
         snap.epoch = epoch;
         if (slot->phase != KEEL_OBS_WAIT_PARKED) {
@@ -513,6 +517,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->deadline_count, 0);
     atomic_init(&sched->obs_query_epoch, 0);
+    atomic_init(&sched->obs_request_tag, 0);
     size_t watermark = 8;
     const char* env_watermark = getenv("KEEL_STACK_RECLAIM_WATERMARK");
     if (env_watermark && *env_watermark) {
@@ -594,10 +599,11 @@ static void publish_work_fast(ready_sched_t* sched, bool broadcast) {
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
-static bool obs_query(ready_sched_t* sched, uint32_t epoch) {
+static bool obs_query(ready_sched_t* sched, uint32_t epoch, uint64_t request_tag) {
     keel_os_mutex_lock(&sched->admission.gate);
     bool advanced = epoch > atomic_load_explicit(&sched->obs_query_epoch, memory_order_relaxed);
     if (advanced) {
+        atomic_store_explicit(&sched->obs_request_tag, request_tag, memory_order_relaxed);
         atomic_store_explicit(&sched->obs_query_epoch, epoch, memory_order_release);
         atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
         keel_os_cond_broadcast(&sched->work_changed);
@@ -607,11 +613,11 @@ static bool obs_query(ready_sched_t* sched, uint32_t epoch) {
 }
 
 bool keel_ws_sched_obs_query(keel_ws_sched_t* sched, uint32_t epoch) {
-    return sched && obs_query(&sched->ready, epoch);
+    return sched && obs_query(&sched->ready, epoch, 0);
 }
 
 bool keel_local_sched_obs_query(keel_local_sched_t* sched, uint32_t epoch) {
-    return sched && obs_query(&sched->ready, epoch);
+    return sched && obs_query(&sched->ready, epoch, 0);
 }
 
 keel_sched_obs_worker_t* keel_ws_sched_obs_worker(keel_ws_sched_t* sched, size_t index) {
@@ -633,6 +639,72 @@ bool keel_sched_obs_poll(keel_sched_obs_worker_t* worker, keel_sched_obs_page_t*
     atomic_store_explicit(&worker->page_ready, false, memory_order_release);
     if (!page->complete || page->epoch != obs_epoch(worker)) publish_work_fast(worker->sched, true);
     return true;
+}
+
+keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_t entity_or_tag,
+    uint32_t generation, const uint8_t build_id[KEEL_OBS_BUILD_ID_BYTES], uint8_t* out, uint32_t* length) {
+    keel_ws_sched_t* scheduler = ctx;
+    *length = 0;
+    if (!scheduler) return KEEL_OBS_UNAVAILABLE;
+    ready_sched_t* sched = &scheduler->ready;
+    const bool drill = opcode == KEEL_OBS_OP_DRILL_DOWN;
+    const bool causal = opcode == KEEL_OBS_OP_CAUSAL_SLICE;
+    const uint32_t epoch = atomic_load_explicit(&sched->obs_query_epoch, memory_order_acquire) + 1;
+    const uint64_t start = keel_monotonic_now_ns(), deadline = start + UINT64_C(10000000);
+    if (!epoch || !obs_query(sched, epoch, causal ? entity_or_tag : 0)) return KEEL_OBS_UNAVAILABLE;
+
+    _Static_assert(sizeof(keel_obs_evidence_header_t) == 32, "snapshot header size");
+    _Static_assert(sizeof(keel_obs_shard_wire_t) == 24, "snapshot shard size");
+    uint16_t workers = sched->num_workers > KEEL_OBS_SNAPSHOT_WORKERS ?
+        KEEL_OBS_SNAPSHOT_WORKERS : (uint16_t)sched->num_workers;
+    keel_obs_evidence_header_t header = { .start_mono_ns = start, .shards = workers,
+        .build_id_bytes = 2 * KEEL_OBS_BUILD_ID_BYTES };
+    bool partial = causal || workers < sched->num_workers;
+    const char* hex = "0123456789abcdef";
+    uint8_t* text_id = out + sizeof(header);
+    for (size_t byte = 0; byte < KEEL_OBS_BUILD_ID_BYTES; ++byte) {
+        text_id[2 * byte] = (uint8_t)hex[build_id[byte] >> 4];
+        text_id[2 * byte + 1] = (uint8_t)hex[build_id[byte] & 15];
+    }
+    uint8_t* shards = text_id + header.build_id_bytes;
+    uint8_t* next = shards + workers * sizeof(keel_obs_shard_wire_t);
+    for (uint16_t index = 0; index < workers; ++index) {
+        keel_sched_obs_worker_t* worker = &sched->workers[index].obs;
+        bool complete = false;
+        for (unsigned pages = 0; pages < KEEL_OBS_SNAPSHOT_PAGES && !complete;) {
+            if (keel_monotonic_now_ns() >= deadline || (drill && header.entities)) break;
+            keel_sched_obs_page_t page;
+            keel_obs_entity_snap_t records[KEEL_OBS_CURSOR_SLOTS];
+            if (!keel_sched_obs_poll(worker, &page, records, KEEL_OBS_CURSOR_SLOTS)) {
+                keel_wait_spin_yield();
+                continue;
+            }
+            ++pages;
+            if (page.epoch != epoch) continue;
+            complete = page.complete;
+            for (size_t i = 0; i < page.count; ++i) {
+                const keel_obs_entity_snap_t* record = &records[i];
+                if (drill && (record->entity_id != entity_or_tag || record->generation != generation)) continue;
+                if (header.entities == KEEL_OBS_PAGE_MAX) {
+                    partial = true;
+                    break;
+                }
+                memcpy(next, record, KEEL_OBS_ENTITY_WIRE_BYTES);
+                next += KEEL_OBS_ENTITY_WIRE_BYTES;
+                ++header.entities;
+                if (drill) break;
+            }
+        }
+        if (!complete && !(drill && header.entities)) partial = true;
+        const keel_sched_obs_summary_t summary = keel_sched_obs_summary(worker, epoch, deadline, keel_monotonic_now_ns());
+        const keel_obs_shard_wire_t shard = {index, summary.ack_epoch, summary.running_since_mono_ns,
+            summary.last_site_id, (summary.in_systemstack ? 1u : 0u) | (summary.stale ? 2u : 0u)};
+        memcpy(shards + index * sizeof(shard), &shard, sizeof(shard));
+    }
+    header.end_mono_ns = keel_monotonic_now_ns();
+    memcpy(out, &header, sizeof(header));
+    *length = (uint32_t)(next - out);
+    return partial ? KEEL_OBS_PARTIAL : KEEL_OBS_OK;
 }
 
 static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
