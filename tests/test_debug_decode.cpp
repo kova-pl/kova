@@ -125,9 +125,7 @@ struct TestDirectory {
     }
 };
 
-std::string nested_kir(const fs::path& root) {
-    const auto workspace_file = (root / "app" / "src" / "main.keel").generic_string();
-    const auto package_file = (root / "dep" / "lib" / "calc.keel").generic_string();
+std::string nested_kir_for_sources(const std::string& workspace_file, const std::string& package_file) {
     return "KIR 2\nPACKAGE \"app\"\n; @file 0 \"" + workspace_file +
            "\"\n; @file 1 \"" + package_file + "\"\n" + R"(EXT keel_argc i64
 ; @loc 1 10 1
@@ -148,6 +146,39 @@ LET divisor i64 (bin - (call keel_argc) (int 1))
 RET (call middle (var divisor))
 ENDFN
 )";
+}
+
+std::string nested_kir(const fs::path& root) {
+    return nested_kir_for_sources((root / "app" / "src" / "main.keel").generic_string(),
+                                  (root / "dep" / "lib" / "calc.keel").generic_string());
+}
+
+void test_external_source_paths(const fs::path& root) {
+    keel::build::PathVirtualizer paths;
+    paths.add_mapping((root / "app").generic_string(), "/keel-ws/app");
+    const CodegenOptions options{.opt_level = 3, .verify_llvm = true,
+                                .release_symbols = CodegenOptions::ReleaseSymbols::LineTables,
+                                .path_virtualizer = &paths};
+    const auto emit = [&](const std::string& first, const std::string& second) {
+        keel::sema::TypePool types;
+        keel::ir::IrModule module;
+        KirSourceLocationTable locations;
+        std::string error, ir;
+        require(keel::codegen::deserialize_kir_module(nested_kir_for_sources(first, second),
+                                                     types, module, error, &locations), error);
+        require(LlvmBackend{}.emit_llvm_ir(module, ir, error, options, &locations), error);
+        constexpr std::string_view metadata = "DIFile(filename: \"util.keel\", directory: \"/keel-ext/";
+        const auto first_file = ir.find(metadata);
+        require(first_file != std::string::npos && ir.find(metadata, first_file + metadata.size()) != std::string::npos,
+                "out-of-root sources sharing a basename were merged in the release line tables");
+        require(!ir.contains(root.generic_string()) && !ir.contains("../"),
+                "release line tables contain an unvirtualized out-of-root path");
+        return ir;
+    };
+    require(emit("../dep-a/src/../util.keel", "../dep-b/util.keel") ==
+                emit("../dep-a/util.keel", "../dep-b/util.keel"),
+            "equivalent relative source paths produced different release metadata");
+    emit((root / "dep-a" / "util.keel").generic_string(), (root / "dep-b" / "util.keel").generic_string());
 }
 
 std::string test_release_metadata(const fs::path& root, const fs::path& object) {
@@ -373,6 +404,7 @@ int main() {
         const auto first = test_release_metadata(work.path / "checkout-a", object);
         const auto second = test_release_metadata(work.path / "checkout-b", work.path / "other.o");
         require(first == second, "optimized objects differ across virtualized worktrees");
+        test_external_source_paths(work.path);
 #if !defined(_WIN32)
         const auto executable = test_release_sidecar(work.path, object);
         test_symbolization(executable);

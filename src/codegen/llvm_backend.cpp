@@ -451,8 +451,11 @@ private:
         if (mapped.starts_with("/keel-ws/") || mapped.starts_with("/keel-pkg/")) return mapped;
 
         fs::path path(mapped);
-        if (path.has_root_path() || mapped == ".." || mapped.starts_with("../"))
-            path = path.filename();
+        if (path.has_root_path() || mapped == ".." || mapped.starts_with("../")) {
+            auto name = path.filename();
+            if (name.empty() || name == "." || name == "..") name = "module.keel";
+            return fs::path("/keel-ext") / build::blake3_hex(mapped) / name;
+        }
         if (path.empty() || path == "." || path == "..") path = "module.keel";
         const auto package = fs::path(llvm_mod_->getName().str()).filename().generic_string();
         const auto workspace = package.empty() || package == "." || package == ".."
