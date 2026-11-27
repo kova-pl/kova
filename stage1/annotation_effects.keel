@@ -201,6 +201,77 @@ fn function_annotation(st: CompilerState, id: i64, name: String) -> i64 {
     return annotation_named(st, function_subject(st, ivec_get(st.fn_positions, id)), name)
 }
 
+const SIGNATURE_EFFECT_PARAM: i64 = 14
+
+fn signature_effect_parameter(signature: i64) -> i64 {
+    return ivec_get(signature, SIGNATURE_EFFECT_PARAM) - 1
+}
+
+fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) -> bool {
+    let ty = ivec_get(ivec_get(signature, 0), index)
+    if callable_type(st, ty) { return true }
+    if ty >= 0 { return false }
+    // A function type mentioning symbolic generic parameters resolves at specialization.
+    let mut pos = ivec_get(ivec_get(signature, 4), index)
+    let end = ivec_get(ivec_get(signature, 8), index)
+    while pos >= 0 && pos < end {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == TOK_IDENT && str_eq(token_text(st, pos), "fn") { return true }
+        if kind != TOK_AT { return false }
+        pos += 2
+    }
+    return false
+}
+
+fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -> i64 {
+    let entry = annotation_named(st, function_subject(st, name_pos), "effects_of")
+    if entry == 0 { return -1 }
+    let name = ivec_get(entry, 1)
+    let positions = ivec_get(signature, 1)
+    if name + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, name) == TOK_IDENT {
+        let mut i = 0
+        while i < ivec_len(positions) {
+            if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, name)) &&
+                declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
+                return i
+            }
+            i += 1
+        }
+    }
+    report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires the name of a callable parameter")
+    return -1
+}
+
+fn effect_parameter_index(st: CompilerState, id: i64) -> i64 {
+    return if id >= 0 { ivec_get(st.fn_effect_params, id) } else { -1 }
+}
+
+fn call_effect_requirements(st: CompilerState) -> i64 {
+    let effects = effect_mask(read_state_cell(st.current_fn_flags))
+    return if read_state_cell(st.guard_depth) > 0 { add_decl_flag(effects, 1) } else { effects }
+}
+
+fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
+    let id = read_state_cell(st.current_fn_id)
+    let source = effect_parameter_index(st, id)
+    if source >= 0 && current_suspend_scope(st) == id && operand_binding(st, value, false) == source {
+        return effects | effect_mask(read_state_cell(st.current_fn_flags))
+    }
+    return effects
+}
+
+fn effect_callback_expectation(st: CompilerState, pos: i64, ty: i64, required: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_FN { return ty }
+    let types = member_types(st, ty)
+    let params = ivec_new()
+    let mut i = 2
+    while i < ivec_len(types) {
+        let _parameter = ivec_push(params, ivec_get(types, i))
+        i += 1
+    }
+    return function_type(st, pos, params, ivec_get(types, 0), function_effects(st, ty) | required)
+}
+
 fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
     let annotation = function_annotation(st, id, "deprecated")
     if annotation == 0 { return }

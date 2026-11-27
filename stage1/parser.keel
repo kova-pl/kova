@@ -1440,7 +1440,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
+    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     set_last_ty(st, ret_ty)
     return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
 }
@@ -1534,7 +1534,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         set_last_ty(st, -1)
         return "(void)"
     }
-    let effects: i64 = function_effects(st, ty)
+    let effects = conditional_callback_effects(st, value, function_effects(st, ty))
     if !has_decl_flag(effects, 1) {
         mark_suspend_root(st)
         if err_boundary_active(st) {
@@ -1919,7 +1919,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let params: i64 = fn_param_types(st, id)
     let mut args: String = ""
     if explicit != 0 {
-        args = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
+        args = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     } else {
         let types: i64 = ivec_get(operands, 2)
         let arity: i64 = ivec_len(params)
@@ -1974,7 +1974,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
             source = ivec_get(sources, i)
         }
         let expected: i64 = resolve_signature_type(st, source, parameters, args)
-        capture_operand(st, operands, expected, true)
+        capture_call_operand(st, operands, expected, true, i, signature_effect_parameter(signature))
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), i), get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
@@ -2483,7 +2483,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
-    let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
+    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     write_state_cell(st.receiver_loans, previous)
     if instance {
         let receiver_depth: i64 = expression_arena_depth(st, receiver)
@@ -2542,7 +2542,8 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         report_error_at(st, pos, "E0886", "`mut self` requires a mutable dyn receiver")
     }
     let params: i64 = dyn_method_params(st, pos, dyn_ty, signature)
-    let args: String = parse_arguments(st, pos, name, params, ivec_get(signature, 11), operands)
+    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(signature, 11), operands,
+        signature_effect_parameter(signature))
     let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
     set_last_ty(st, ret)
     let slot: i64 = dyn_contract_slot(st, dyn_ty, index)
@@ -2739,7 +2740,12 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
 }
 
 fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64, operands: i64) -> String {
-    let argc: i64 = collect_arguments(st, name, params, moves, operands, false)
+    return parse_effect_arguments(st, pos, name, params, moves, operands, -1)
+}
+
+fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64,
+                          operands: i64, effect_param: i64) -> String {
+    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param)
     if params != 0 {
         check_call_arity(st, pos, name, ivec_len(params), argc)
     }
@@ -2758,6 +2764,39 @@ fn parameter_use(moves: i64, index: i64) -> i64 {
 }
 
 fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, operands: i64, defer_numbers: bool) -> i64 {
+    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1)
+}
+
+fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_numbers: bool,
+                        index: i64, effect_param: i64) {
+    let required = if index == effect_param { call_effect_requirements(st) } else { 0 }
+    if required == 0 {
+        capture_operand(st, operands, expected, defer_numbers)
+        return
+    }
+    let pos = cur_pos(st)
+    let mut start = pos
+    while ivec_get(st.tok_kinds, start) == 40 { start += 1 }
+    let kind = ivec_get(st.tok_kinds, start)
+    let previous = read_state_cell(st.checking_effect_argument)
+    let closure = kind == 124 || kind == 16
+    write_state_cell(st.checking_effect_argument, 1)
+    capture_operand(st, operands, if closure { effect_callback_expectation(st, pos, expected, required) } else { expected },
+        defer_numbers)
+    write_state_cell(st.checking_effect_argument, previous)
+    let ty = get_last_ty(st)
+    if callable_type(st, ty) {
+        let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
+        let value = svec_get(ivec_get(operands, 0), index)
+        let effects = conditional_callback_effects(st, value, function_effects(st, signature))
+        if !effect_superset(effects, required) {
+            report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
+        }
+    }
+}
+
+fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
+                            operands: i64, defer_numbers: bool, effect_param: i64) -> i64 {
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
@@ -2766,7 +2805,7 @@ fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, o
         if argc < arity {
             expected = ivec_get(params, argc)
         }
-        capture_operand(st, operands, expected, defer_numbers)
+        capture_call_operand(st, operands, expected, defer_numbers, argc, effect_param)
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), argc), get_last_ty(st), parameter_use(moves, argc))
         if expected >= 0 {
             coerce_operand(st, operands, argc, arg_pos, expected, name)
@@ -6022,6 +6061,7 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     let _moves: i64 = ivec_push(signature, param_moves)
     let _generic: i64 = ivec_push(signature, 0)
     let _name: i64 = ivec_push(signature, name_pos)
+    let _effect_param = ivec_push(signature, 0)
     return signature
 }
 
@@ -6040,6 +6080,7 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
         return false
     }
     check_generic_definition(st, parameters, signature, cur_pos(st))
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, name_pos, signature) + 1)
     let template: i64 = ivec_new()
     let _name: i64 = ivec_push(template, name_pos)
     let _params: i64 = ivec_push(template, parameters)
@@ -6056,6 +6097,8 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
 }
 
 fn register_signature(st: CompilerState, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64, flags: i64) -> i64 {
+    let effect_param = declared_effect_parameter(st, name_pos, signature)
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param + 1)
     let param_types: i64 = ivec_get(signature, 0)
     let start: i64 = ivec_get(signature, 7)
     if str_eq(name, "main") && (start < 0 || ivec_len(param_types) != 0) {
@@ -6080,6 +6123,7 @@ fn register_signature(st: CompilerState, name_pos: i64, name: String, signature:
         return -1
     }
     let id: i64 = reg_fn(st, name, ivec_get(signature, 6), param_types, name_pos, flags)
+    ivec_set(st.fn_effect_params, id, effect_param)
     if has_decl_flag(flags, 1024) {
         ivec_set(st.comptime_signatures, id, signature)
     }
@@ -6276,6 +6320,7 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
         }
         ivec_set(signature, 12, parameters)
         ivec_set(signature, 13, method_pos)
+        ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, method_pos, signature) + 1)
         let _name: i64 = svec_push(member_names(st, trait_ty), method)
         let _signature: i64 = ivec_push(member_types(st, trait_ty), signature)
         let _flags: i64 = ivec_push(ivec_get(aggregate_entry(st, trait_ty), 8), flags)
@@ -6419,6 +6464,9 @@ fn same_trait_type(st: CompilerState, expected: i64, actual: i64, implementation
 }
 
 fn matches_trait_signature(st: CompilerState, signature: i64, contract: i64, implementation: i64, flags: i64, guarantees: i64) -> bool {
+    if ivec_get(signature, SIGNATURE_EFFECT_PARAM) != ivec_get(contract, SIGNATURE_EFFECT_PARAM) {
+        return false
+    }
     let actual: i64 = ivec_get(signature, 0)
     let params: i64 = ivec_get(contract, 0)
     if ivec_len(actual) != ivec_len(params) || ivec_get(signature, 3) != ivec_get(contract, 3) ||
