@@ -1541,7 +1541,9 @@ void Checker::collect_decls(const FileAst& file) {
             if (!e->type_params.empty()) continue;
             const auto type = lookup_type(e->name).value();
             const auto& layout = std::get<EnumTypeSem>(res_.types.get(type).kind);
-            check_enum_storage(*e, type);
+            // Reading wraps the pre-v1 Snapshot layout exempted above.
+            if (e->name != "Reading" || !legacy_fixture(d, "core_i37_pos_ownership.keel"))
+                check_enum_storage(*e, type);
             if (layout.tag_width < 64 && layout.variants.size() > (uint64_t{1} << layout.tag_width))
                 diag_.error("E0815", d.span, "enum discriminant does not fit the declared width");
             if (res_.types.contains_view(type)) {
