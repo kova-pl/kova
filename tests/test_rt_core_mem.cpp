@@ -1288,6 +1288,78 @@ static void test_allocation_tracking_environment() {
     set_track_alloc_env(was_set ? saved.c_str() : nullptr);
 }
 
+static void test_domain_resource_tracking() {
+    keel_test_domain_t td{}, other{};
+    keel_test_domain_init(&td, 23);
+    keel_test_domain_init(&other, 23);
+    check(keel_alloc_track_enable("all"), "enable native resource tracking");
+    const auto site = [](const void* resource) {
+        return "\"resource_id\":" + std::to_string(reinterpret_cast<uintptr_t>(resource)) + ",";
+    };
+    auto* frame = keel_current_frame();
+    auto* previous_domain = frame->domain;
+    frame->domain = &td.domain;
+    auto* parent = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    auto* child = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    auto cold = keel_cold_err_new("tracked", "cold error");
+    auto context = keel_cold_err_context(cold, "context", "more details");
+    check(parent && child && cold && context, "create tracked islands, chunks and cold error blocks");
+    auto* root = keel_chunk_mgr_alloc(child->chunk_mgr, KEEL_CHUNK_SIZE).ptr;
+    check(root, "allocate an oversized island chunk");
+    keel_island_set_root(child, root);
+    const auto child_site = site(child);
+    const auto parent_site = site(parent);
+    const auto root_chunk_site = site(keel_chunk_from_ptr(root));
+    const auto cold_site = site(reinterpret_cast<const void*>(cold));
+    const auto context_site = site(reinterpret_cast<const void*>(context));
+
+    frame->domain = &other.domain;
+    auto* cacheable = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    check(cacheable, "create another domain's arena");
+    const auto cache_site = site(cacheable->chunk);
+    auto json = allocation_audit_json(td);
+    check(json.contains("\"clean\":false") && json.contains(child_site) && json.contains(parent_site) &&
+              json.contains(root_chunk_site) && json.contains(cold_site) && json.contains(context_site) &&
+              !json.contains(cache_site) && json.contains("\"category\":\"chunk\",\"bytes\":131072") &&
+              json.contains("\"category\":\"island\"") && json.contains("\"category\":\"cold_err\"") &&
+              !json.contains("\"uninstrumented_chunk\"") && !json.contains("\"uninstrumented_island\"") &&
+              !json.contains("\"uninstrumented_cold_err\""),
+          "audit attributes live native resources and oversized bytes to their creation domain");
+    json = allocation_audit_json(other);
+    check(json.contains(cache_site) && !json.contains(child_site) && !json.contains(cold_site),
+          "domains with the same seed keep their own allocation sites");
+
+    struct Adoption {
+        keel_island_t* parent;
+        keel_island_t* child;
+        void* root;
+    } adoption{parent, child, root};
+    auto adopt = +[](void* arg) {
+        auto& a = *static_cast<Adoption*>(arg);
+        check(keel_island_adopt(a.parent, a.child) == a.root, "adopt the tracked island on another task");
+    };
+    auto* scheduler = keel_ws_sched_create(1, 1);
+    check(scheduler && keel_ws_sched_spawn(scheduler, adopt, &adoption) == KEEL_SPAWN_OK &&
+              keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + UINT64_C(5000000000)),
+          "run the adoption on a virtual thread");
+    keel_ws_sched_destroy(scheduler);
+    json = allocation_audit_json(td);
+    check(!json.contains(child_site) && json.contains(root_chunk_site) && json.contains("\"transferred\":true"),
+          "adoption releases the consumed island and transfers its chunks with provenance");
+
+    keel_alloc_track_disable();
+    keel_chunk_mgr_dispose(cacheable);
+    keel_cold_err_free(context);
+    keel_island_release_frozen(keel_island_freeze(parent));
+    check(allocation_audit_json(td).contains("\"clean\":true") &&
+              allocation_audit_json(other).contains("\"clean\":true"),
+          "cross-domain teardown and cached arena retirement release all sites after disable");
+    keel_alloc_track_reset();
+    frame->domain = previous_domain;
+    keel_domain_shutdown(&td.domain);
+    keel_domain_shutdown(&other.domain);
+}
+
 static void test_allocation_sites_and_audit_json() {
     keel_alloc_track_disable();
     keel_alloc_track_reset();
@@ -2425,6 +2497,7 @@ int main() {
     test_manual_clock_and_audit();
     test_allocation_sites_and_audit_json();
     test_allocation_tracking_environment();
+    test_domain_resource_tracking();
     test_deterministic_sim_replay();
     test_trap_isolation();
     test_nested_trap_isolation();

@@ -1,5 +1,6 @@
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
+#include "keel/runtime/rt_test.h"
 #endif
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
@@ -149,6 +150,9 @@ static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
     if (!packet) packet = (void*)block->data;
     block->next = next;
     packet->blocks = block;
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_alloc_track_domain_record(block->data, KEEL_ALLOC_TRACK_COLD_ERR, size);
+#endif
     return block->data;
 }
 
@@ -329,6 +333,9 @@ KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     cold_err_block_t* block = cold_err_view(h)->packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_release(block->data, KEEL_ALLOC_TRACK_COLD_ERR);
+#endif
         cold_err_free_block(block);
         block = next;
     }

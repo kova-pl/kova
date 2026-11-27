@@ -6,6 +6,7 @@
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
@@ -524,6 +525,9 @@ chunk_record_t* keel_mem_find_chunk(const void* base) {
 }
 
 void keel_mem_detach_chunk(chunk_record_t* entry) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
     *entry->hash_link = entry->hash_next;
     if (entry->hash_next) entry->hash_next->hash_link = entry->hash_link;
     *entry->pool_link = entry->pool_next;
@@ -710,6 +714,7 @@ static chunk_record_t* take_cached_chunk(arena_cache_t* cache) {
     keel_rt_atomic_store(&cache->reused, reused + 1, memory_order_relaxed);
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+    keel_alloc_track_domain_record(cache->chunks[count - 1]->base, KEEL_ALLOC_TRACK_CHUNK, KEEL_CHUNK_SIZE);
 #endif
     return cache->chunks[count - 1];
 }
@@ -747,11 +752,15 @@ chunk_record_t* keel_mem_acquire_chunk(keel_chunk_pool_t* pool) {
     ++pool->checked_out;
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+    keel_alloc_track_domain_record(entry->base, KEEL_ALLOC_TRACK_CHUNK, KEEL_CHUNK_SIZE);
 #endif
     return entry;
 }
 
 void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
     keel_chunk_pool_t* pool = entry->pool;
     --pool->checked_out;
     if (entry->state == CHUNK_FROZEN) {
@@ -839,6 +848,7 @@ static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
             ++keel_mem_global_chunks.checked_out;
 #if !defined(KEEL_WASM_MINIMAL)
             keel_perf_count(KEEL_PERF_chunk_acquires, 1);
+            keel_alloc_track_domain_record(entry->base, KEEL_ALLOC_TRACK_CHUNK, size);
 #endif
         }
     }
@@ -938,6 +948,9 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
     }
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
         entry->arena = NULL;
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
         cache->chunks[cached++] = entry;
     }
     keel_rt_atomic_store(&cache->chunk_count, cached, memory_order_relaxed);
@@ -956,6 +969,9 @@ static void retire_shared(arena_mgr_t* mgr) {
     while (lease->available.first) {
         chunk_record_t* entry = lease->available.first;
         chain_remove(&lease->available, entry);
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
         if (poison && keel_mem_quarantine_enabled()) {
             quarantine_chunk(entry);
@@ -1132,6 +1148,9 @@ void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_
             const bool poison = keel_mem_sanitize_enabled();
             if (poison) poison_arena_chunk(entry);
             --keel_mem_global_chunks.checked_out;
+#if !defined(KEEL_WASM_MINIMAL)
+            keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
             if (entry->kind == CHUNK_ARENA) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
                 if (poison && keel_mem_quarantine_enabled()) {

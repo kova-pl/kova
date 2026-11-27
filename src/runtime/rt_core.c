@@ -501,11 +501,13 @@ static const char* const alloc_track_categories[] = {
 
 #define ALLOC_TRACK_HAS_LIVE (UINT32_C(1) << 31)
 #define ALLOC_TRACK_INDEX_MASK (KEEL_ALLOC_TRACK_CAP - 1)
-#define ALLOC_TRACK_INSTRUMENTED KEEL_ALLOC_TRACK_HEAP
+#define ALLOC_TRACK_INSTRUMENTED (KEEL_ALLOC_TRACK_HEAP | KEEL_ALLOC_TRACK_CHUNK | \
+                                  KEEL_ALLOC_TRACK_ISLAND | KEEL_ALLOC_TRACK_COLD_ERR)
 
 typedef struct {
     keel_alloc_track_entry_t entry;
-    const keel_test_domain_t* domain;
+    const keel_domain_t* domain;
+    uint32_t key_category;
 } alloc_track_slot_t;
 
 static atomic_uint_least32_t alloc_track_mask;
@@ -582,15 +584,15 @@ static size_t alloc_track_home(uint64_t id) {
     return (size_t)id & ALLOC_TRACK_INDEX_MASK;
 }
 
-/* With a domain, find its current generation by address. The allocator owns
- * the address until its record is removed, before it returns the memory. */
-static size_t alloc_track_find(uint64_t id, uint32_t generation, const keel_test_domain_t* domain) {
+/* Runtime resources own their address until their record is removed. Manual
+ * records use a separate key space and carry a caller-supplied generation. */
+static size_t alloc_track_find(uint64_t id, uint32_t generation, uint32_t key_category) {
     size_t index = alloc_track_home(id);
     for (size_t probes = 0; probes < KEEL_ALLOC_TRACK_CAP; ++probes) {
         const alloc_track_slot_t* slot = &alloc_track_slots[index];
         if (!slot->entry.category ||
-            (slot->entry.resource_id == id &&
-             (domain ? slot->domain == domain : slot->entry.generation == generation))) return index;
+            (slot->entry.resource_id == id && slot->key_category == key_category &&
+             (key_category || slot->entry.generation == generation))) return index;
         index = (index + 1) & ALLOC_TRACK_INDEX_MASK;
     }
     return KEEL_ALLOC_TRACK_CAP;
@@ -613,14 +615,15 @@ static void alloc_track_remove(size_t hole) {
 }
 
 static void alloc_track_insert(size_t index, uint64_t id, uint32_t generation, uint32_t category,
-                               size_t bytes, uint64_t owner, const keel_test_domain_t* domain) {
+                               size_t bytes, uint64_t owner, const keel_domain_t* domain,
+                               uint32_t key_category) {
     if (index == KEEL_ALLOC_TRACK_CAP) {
         ++alloc_track_unattributed;
         return;
     }
     alloc_track_slot_t* slot = &alloc_track_slots[index];
     if (slot->entry.category) return;  /* Preserve the creation site and current owner. */
-    *slot = (alloc_track_slot_t){{id, generation, category, bytes, owner, owner, {0}}, domain};
+    *slot = (alloc_track_slot_t){{id, generation, category, bytes, owner, owner, {0}}, domain, key_category};
 #if defined(_WIN32)
     void* pcs[KEEL_ALLOC_TRACK_MAX_PCS];
     unsigned count = CaptureStackBackTrace(1, KEEL_ALLOC_TRACK_MAX_PCS, pcs, NULL);
@@ -639,28 +642,37 @@ void keel_alloc_track_record(uint64_t resource_id, uint32_t generation, uint32_t
         !alloc_track_category_name(category)) return;
     lock_gate(&alloc_track_gate);
     if (alloc_track_flags() & category) {
-        alloc_track_insert(alloc_track_find(resource_id, generation, NULL), resource_id, generation,
-                           category, bytes, owner_task, NULL);
+        alloc_track_insert(alloc_track_find(resource_id, generation, 0), resource_id, generation,
+                           category, bytes, owner_task, NULL, 0);
     }
     unlock_gate(&alloc_track_gate);
 }
 
-void keel_alloc_track_release(uint64_t resource_id, uint32_t generation) {
+static void alloc_track_release(uint64_t resource_id, uint32_t generation, uint32_t key_category) {
     if (!(alloc_track_flags() & ALLOC_TRACK_HAS_LIVE)) return;
     lock_gate(&alloc_track_gate);
-    size_t index = alloc_track_find(resource_id, generation, NULL);
+    size_t index = alloc_track_find(resource_id, generation, key_category);
     if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) alloc_track_remove(index);
     unlock_gate(&alloc_track_gate);
 }
 
-void keel_alloc_track_transfer(uint64_t resource_id, uint32_t generation, uint64_t new_owner_task) {
+void keel_alloc_track_release(uint64_t resource_id, uint32_t generation) {
+    alloc_track_release(resource_id, generation, 0);
+}
+
+static void alloc_track_transfer(uint64_t resource_id, uint32_t generation, uint32_t key_category,
+                                 uint64_t new_owner_task) {
     if (!(alloc_track_flags() & ALLOC_TRACK_HAS_LIVE)) return;
     lock_gate(&alloc_track_gate);
-    size_t index = alloc_track_find(resource_id, generation, NULL);
+    size_t index = alloc_track_find(resource_id, generation, key_category);
     if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) {
         alloc_track_slots[index].entry.owner_task = new_owner_task;
     }
     unlock_gate(&alloc_track_gate);
+}
+
+void keel_alloc_track_transfer(uint64_t resource_id, uint32_t generation, uint64_t new_owner_task) {
+    alloc_track_transfer(resource_id, generation, 0, new_owner_task);
 }
 
 size_t keel_alloc_track_snapshot(keel_alloc_track_summary_t* out,
@@ -681,34 +693,43 @@ size_t keel_alloc_track_snapshot(keel_alloc_track_summary_t* out,
     return copied;
 }
 
-static void alloc_track_domain_record(const keel_test_domain_t* td, const void* ptr, size_t bytes) {
+static void alloc_track_record_in_domain(const keel_domain_t* domain, const void* resource,
+                                        uint32_t category, size_t bytes) {
     lock_gate(&alloc_track_gate);
-    if (alloc_track_flags() & KEEL_ALLOC_TRACK_HEAP) {
-        uint64_t id = (uintptr_t)ptr;
-        /* Generation zero is reserved for callers supplying their own IDs. */
+    if (alloc_track_flags() & category) {
+        uint64_t id = (uintptr_t)resource;
         if (++alloc_track_generation == 0) ++alloc_track_generation;
-        alloc_track_insert(alloc_track_find(id, 0, td), id, alloc_track_generation,
-                           KEEL_ALLOC_TRACK_HEAP, bytes, 0, td);
+        alloc_track_insert(alloc_track_find(id, 0, category), id, alloc_track_generation,
+                           category, bytes, (uintptr_t)keel_carrier_bound(), domain, category);
     }
     unlock_gate(&alloc_track_gate);
 }
 
-static void alloc_track_domain_update(const keel_test_domain_t* td, uint64_t old_id,
-                                      uint64_t new_id, size_t bytes, bool released) {
-    size_t index = alloc_track_find(old_id, 0, td);
+void keel_alloc_track_domain_record(const void* resource, uint32_t category, size_t bytes) {
+    if (!(alloc_track_flags() & category & KEEL_ALLOC_TRACK_ALL) ||
+        !alloc_track_category_name(category)) return;
+    alloc_track_record_in_domain(keel_current_frame()->domain, resource, category, bytes);
+}
+
+void keel_alloc_track_domain_release(const void* resource, uint32_t category) {
+    alloc_track_release((uintptr_t)resource, 0, category);
+}
+
+void keel_alloc_track_domain_transfer(const void* resource, uint32_t category) {
+    alloc_track_transfer((uintptr_t)resource, 0, category, (uintptr_t)keel_carrier_bound());
+}
+
+static void alloc_track_heap_resize(uint64_t old_id, uint64_t new_id, size_t bytes) {
+    size_t index = alloc_track_find(old_id, 0, KEEL_ALLOC_TRACK_HEAP);
     if (index < KEEL_ALLOC_TRACK_CAP && alloc_track_slots[index].entry.category) {
-        if (released) {
+        alloc_track_slots[index].entry.bytes = bytes;
+        if (old_id != new_id) {
+            alloc_track_slot_t moved = alloc_track_slots[index];
             alloc_track_remove(index);
-        } else {
-            alloc_track_slots[index].entry.bytes = bytes;
-            if (old_id != new_id) {
-                alloc_track_slot_t moved = alloc_track_slots[index];
-                alloc_track_remove(index);
-                moved.entry.resource_id = new_id;
-                size_t destination = alloc_track_find(new_id, 0, td);
-                alloc_track_slots[destination] = moved;
-                if (++alloc_track_live == 1) alloc_track_publish(alloc_track_flags() & KEEL_ALLOC_TRACK_ALL);
-            }
+            moved.entry.resource_id = new_id;
+            size_t destination = alloc_track_find(new_id, 0, KEEL_ALLOC_TRACK_HEAP);
+            alloc_track_slots[destination] = moved;
+            if (++alloc_track_live == 1) alloc_track_publish(alloc_track_flags() & KEEL_ALLOC_TRACK_ALL);
         }
     }
 }
@@ -730,7 +751,8 @@ static void* test_domain_alloc(void* ctx, keel_layout_t layout, keel_alloc_err_t
     if (ptr) {
         test_domain_adjust_allocations(td, 1, 0, layout.size);
 #if !defined(KEEL_WASM_MINIMAL)
-        if (alloc_track_flags() & KEEL_ALLOC_TRACK_HEAP) alloc_track_domain_record(td, ptr, layout.size);
+        if (alloc_track_flags() & KEEL_ALLOC_TRACK_HEAP)
+            alloc_track_record_in_domain(&td->domain, ptr, KEEL_ALLOC_TRACK_HEAP, layout.size);
 #endif
     }
     return ptr;
@@ -743,7 +765,7 @@ static bool test_domain_try_resize(void* ctx, void* ptr, size_t old_size, size_t
 #if !defined(KEEL_WASM_MINIMAL)
     if (alloc_track_flags() & ALLOC_TRACK_HAS_LIVE) {
         lock_gate(&alloc_track_gate);
-        alloc_track_domain_update(ctx, (uintptr_t)ptr, (uintptr_t)ptr, new_size, false);
+        alloc_track_heap_resize((uintptr_t)ptr, (uintptr_t)ptr, new_size);
         unlock_gate(&alloc_track_gate);
     }
 #endif
@@ -755,11 +777,7 @@ static void test_domain_free(void* ctx, void* ptr, size_t size, size_t align) {
     keel_test_domain_t* td = ctx;
     keel_allocator_t inner = keel_system_allocator();
 #if !defined(KEEL_WASM_MINIMAL)
-    if (alloc_track_flags() & ALLOC_TRACK_HAS_LIVE) {
-        lock_gate(&alloc_track_gate);
-        alloc_track_domain_update(td, (uintptr_t)ptr, 0, 0, true);
-        unlock_gate(&alloc_track_gate);
-    }
+    keel_alloc_track_domain_release(ptr, KEEL_ALLOC_TRACK_HEAP);
 #endif
     inner.free(inner.ctx, ptr, size, align);
     test_domain_adjust_allocations(td, -1, size, 0);
@@ -784,7 +802,7 @@ static void* test_domain_realloc(void* ctx, void* ptr, size_t old_size, size_t a
     void* replacement = inner.realloc(inner.ctx, ptr, old_size, align, new_size, err);
 #if !defined(KEEL_WASM_MINIMAL)
     if (tracking) {
-        if (replacement) alloc_track_domain_update(ctx, old_id, (uintptr_t)replacement, new_size, false);
+        if (replacement) alloc_track_heap_resize(old_id, (uintptr_t)replacement, new_size);
         unlock_gate(&alloc_track_gate);
     }
 #endif
@@ -889,14 +907,16 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     test_domain_metrics_t m = test_domain_metrics(td);
     lock_gate(&alloc_track_gate);
     size_t attributed = 0;
+    size_t attributed_heap = 0;
     bool missing_pcs = false;
     for (size_t i = 0; td && alloc_track_live && i < KEEL_ALLOC_TRACK_CAP; ++i) {
         const alloc_track_slot_t* slot = &alloc_track_slots[i];
-        if (slot->domain != td) continue;
+        if (slot->domain != &td->domain) continue;
         ++attributed;
+        attributed_heap += slot->entry.category == KEEL_ALLOC_TRACK_HEAP;
         if (!slot->entry.create_site_pcs[0]) missing_pcs = true;
     }
-    bool missing_sites = m.live_allocations > attributed;
+    bool missing_sites = m.live_allocations > attributed_heap;
     bool partial = !*build_id || missing_sites || missing_pcs || alloc_track_unattributed || alloc_track_missing;
     rt_json_envelope(&w, build_id, !td ? "unavailable" : partial ? "partial" : "ok");
     rt_json_append(&w, "\"window\":{\"start_mono_ns\":%" PRIu64 ",\"end_mono_ns\":%" PRIu64
@@ -921,14 +941,14 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
                        ",\"scheduled_tasks\":%zu,\"live_stacks\":%zu,\"live_allocations\":%zu"
                        ",\"allocated_bytes\":%zu,\"budget_bytes\":%" PRId64 ",\"pending_timers\":%zu"
                        "},\"unattributed_count\":%" PRIu64 ",\"live_sites\":[",
-                   !td ? "null" : test_domain_is_clean(m) ? "true" : "false",
+                   !td ? "null" : test_domain_is_clean(m) && !attributed ? "true" : "false",
                    m.live_objects, m.open_handles, m.active_tasks, m.scheduled_tasks, m.live_stacks,
                    m.live_allocations, m.allocated_bytes, m.budget_bytes, m.pending_timers,
                    alloc_track_unattributed);
     separator = "";
     for (size_t i = 0; td && attributed && i < KEEL_ALLOC_TRACK_CAP; ++i) {
         const alloc_track_slot_t* slot = &alloc_track_slots[i];
-        if (slot->domain != td) continue;
+        if (slot->domain != &td->domain) continue;
         const keel_alloc_track_entry_t* entry = &slot->entry;
         rt_json_append(&w, "%s{\"resource_id\":%" PRIu64 ",\"generation\":%" PRIu32
                            ",\"category\":\"%s\",\"bytes\":%zu,\"owner_task\":%" PRIu64

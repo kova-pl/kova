@@ -1,5 +1,6 @@
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
+#include "keel/runtime/rt_test.h"
 #endif
 #include "rt_mem_internal.h"
 
@@ -19,6 +20,7 @@ KEEL_WASM_ABI keel_island_t* keel_island_create(int64_t budget_bytes) {
     keel_rt_atomic_init(&island->island_refs, 0);
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_island_creates, 1);
+    keel_alloc_track_domain_record(island, KEEL_ALLOC_TRACK_ISLAND, sizeof(*island));
 #endif
     return island;
 }
@@ -128,6 +130,9 @@ static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
         hdr->mgr_id = parent->public.mgr_id;
         hdr->island_flags = &parent->island_flags;
         entry->arena = &parent->lease;
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_transfer(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
         /* Existing German values keep their allocation origin as a token. */
         if (!entry->origin) {
             entry->origin = &child->lease;
@@ -215,6 +220,9 @@ KEEL_WASM_ABI void* keel_island_adopt(keel_island_t* parent, keel_island_t* chil
     island_merge_imports(parent, child);
     void* root = child->root;
     free(child->imports);
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_alloc_track_domain_release(child, KEEL_ALLOC_TRACK_ISLAND);
+#endif
     free(child);
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_island_adopts, 1);
@@ -246,6 +254,9 @@ ISLAND_RELEASE_INTERNAL void keel_mem_island_reclaim(keel_island_t* pending) {
             keel_mem_island_drop_ref(island->imports[i], &pending);
         }
         free(island->imports);
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_release(island, KEEL_ALLOC_TRACK_ISLAND);
+#endif
         free(island);
     }
 }

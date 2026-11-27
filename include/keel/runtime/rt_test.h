@@ -115,14 +115,21 @@ void keel_alloc_track_record(uint64_t resource_id, uint32_t generation, uint32_t
                              size_t bytes, uint64_t owner_task);
 void keel_alloc_track_release(uint64_t resource_id, uint32_t generation);
 void keel_alloc_track_transfer(uint64_t resource_id, uint32_t generation, uint64_t new_owner_task);
+/* Runtime resources use their live address and category as the lookup key.
+ * Record attributes them to the current execution domain. Transfer updates
+ * the task owner without losing the creation domain or site. Release and
+ * transfer can run from another domain, including after capture is disabled. */
+void keel_alloc_track_domain_record(const void* resource, uint32_t category, size_t bytes);
+void keel_alloc_track_domain_release(const void* resource, uint32_t category);
+void keel_alloc_track_domain_transfer(const void* resource, uint32_t category);
 /* Returns the number copied. The summary counts all entries, even when cap is
  * smaller. A resource whose current owner differs from its creator has been
  * transferred and is still live under its current owner. */
 size_t keel_alloc_track_snapshot(keel_alloc_track_summary_t* out,
                                 keel_alloc_track_entry_t* entries, size_t cap);
 /* Audit after quiescence. Returns the required length excluding the NUL, even
- * when the buffer is absent or too small. Sites belong to td's allocator.
- * Task ownership changes do not discharge that allocator's lifetime contract. */
+ * when the buffer is absent or too small. Sites belong to td's allocator or
+ * executions bound to its domain. Task ownership changes preserve attribution. */
 size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size_t cap);
 
 /* Scalar C ABI used by std.testing. Zero indicates a failed constructor.
