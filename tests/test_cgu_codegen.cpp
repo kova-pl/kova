@@ -26,6 +26,10 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
                                             const char* keep_obj_path, int64_t opt_level,
                                             int64_t link_self_backend, const char* link_libraries,
                                             int64_t verify_llvm, int64_t retain_debug_obj);
+extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
+                                                   const char* keep_obj_path, int64_t opt_level,
+                                                   int64_t link_self_backend, const char* link_libraries,
+                                                   int64_t verify_llvm, int64_t retain_debug_obj);
 extern "C" const char* keel_backend_last_timings_json(void);
 
 namespace {
@@ -141,6 +145,21 @@ LinkResult build_kir(const std::string& kir, const std::filesystem::path& execut
                      const char* keep_object, int level = 0, bool retain_debug = false) {
     const int code = static_cast<int>(keel_backend_link_kir_ex(
         kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, 0,
+        retain_debug ? 1 : 0));
+    LinkResult result;
+    result.code = code;
+    result.timings = keel_backend_last_timings_json();
+    result.total = json_integer(result.timings, "cgu_total");
+    result.hits = json_integer(result.timings, "cgu_hits");
+    result.misses = json_integer(result.timings, "cgu_misses");
+    result.codegen_ms = static_cast<double>(json_integer(result.timings, "llvm_codegen_us")) / 1000.0;
+    return result;
+}
+
+LinkResult build_shared_kir(const std::string& kir, const std::filesystem::path& library,
+                            const char* keep_object, int level = 0, bool retain_debug = false) {
+    const int code = static_cast<int>(keel_backend_link_shared_kir_ex(
+        kir.c_str(), library.string().c_str(), keep_object, level, 0, nullptr, 0,
         retain_debug ? 1 : 0));
     LinkResult result;
     result.code = code;
@@ -365,6 +384,40 @@ int main() {
     const int sharded_exit = cold.code == 0 ? run_and_capture(sharded_exe, sharded_output) : -1;
     check(sharded_exit == single_exit && sharded_output == single_output,
           "sharded CGU output and exit code match the single-module build");
+
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "4");
+#else
+    setenv("KEEL_CGU_COUNT", "4", 1);
+#endif
+    const auto shared = build_shared_kir(original, work / "sharded_lib", nullptr);
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "");
+#else
+    unsetenv("KEEL_CGU_COUNT");
+#endif
+    check(shared.code == 0 && shared.total >= 2,
+          "sharded CGU shared library links cross-shard symbols (code=" +
+              std::to_string(shared.code) + ", total=" + std::to_string(shared.total) + ")");
+#if defined(__APPLE__)
+    const auto shared_symbols_path = work / "sharded_lib.symbols";
+    (void)std::system(("nm -gU \"" + (work / "sharded_lib").string() + "\" > \"" +
+                       shared_symbols_path.string() + "\" 2>&1")
+                          .c_str());
+    const auto shared_symbols = read_text(shared_symbols_path);
+    check(shared_symbols.find("_main") == std::string::npos &&
+              shared_symbols.find("_keel_fn_") == std::string::npos,
+          "sharded shared library hides Keel implementation symbols");
+#elif !defined(_WIN32)
+    const auto shared_symbols_path = work / "sharded_lib.symbols";
+    (void)std::system(("nm -D --defined-only \"" + (work / "sharded_lib").string() + "\" > \"" +
+                       shared_symbols_path.string() + "\" 2>&1")
+                          .c_str());
+    const auto shared_symbols = read_text(shared_symbols_path);
+    check(shared_symbols.find("main") == std::string::npos &&
+              shared_symbols.find("keel_fn_") == std::string::npos,
+          "sharded shared library hides Keel implementation symbols");
+#endif
 
     const auto warm = build_kir(original, sharded_exe, nullptr);
     check(warm.code == 0 && warm.hits == warm.total && warm.misses == 0,
