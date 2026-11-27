@@ -616,6 +616,8 @@ if(KEEL_ENABLE_VIEW_BACKEND)
         keel_enable_warnings(${target})
         add_test(NAME ${target} COMMAND ${target})
     endforeach()
+    set_tests_properties(keelc_dev_daemon_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(keelc_view_wire_tests tests/test_view_wire.cpp)
     target_link_libraries(keelc_view_wire_tests PRIVATE keel_view_backend)
