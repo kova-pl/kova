@@ -608,6 +608,8 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     )
     target_link_libraries(keel_dev PUBLIC keel_view_backend PRIVATE keel_rt ${CMAKE_DL_LIBS})
     keel_enable_warnings(keel_dev)
+    target_link_libraries(keel_driver PRIVATE keel_dev)
+    target_compile_definitions(keel_driver PRIVATE KEEL_HAS_DEV_TOOLS=1)
 
     foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
         set(target keelc_${suite}_tests)
