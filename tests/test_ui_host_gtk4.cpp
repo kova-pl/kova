@@ -232,6 +232,9 @@ void test_all_primitives_and_parity() {
         check(gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(host.native_widget(text))) ==
                   GTK_ACCESSIBLE_ROLE_HEADING,
               "GTK widget accessible role was not applied");
+        check(gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(host.native_widget(canvas))) ==
+                  GTK_ACCESSIBLE_ROLE_NONE,
+              "GTK widget role-none parity");
         check(host.native_render_node(canvas) != nullptr,
               "repaint boundary has no retained GSK render node");
         check(host.native_text_measurement(text).width > 0,

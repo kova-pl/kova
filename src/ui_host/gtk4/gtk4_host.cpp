@@ -765,10 +765,8 @@ struct Gtk4NativeHost::Impl {
         }
         if (!native.widget) throw std::runtime_error("failed to create GTK4 widget");
         g_object_ref_sink(native.widget);
-        if (node.role != Role::None) {
-            g_object_set(G_OBJECT(native.widget), "accessible-role",
-                         static_cast<int>(native_role(node.role)), nullptr);
-        }
+        g_object_set(G_OBJECT(native.widget), "accessible-role",
+                     static_cast<int>(native_role(node.role)), nullptr);
         native_nodes.emplace(id, std::move(native));
     }
 
