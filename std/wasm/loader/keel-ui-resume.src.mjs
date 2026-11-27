@@ -202,12 +202,15 @@ export function resumeKeelRoot(root, options = {}) {
   return state
 }
 
-const style = {
-  transform: "transform", opacity: "opacity", backgroundcolor: "backgroundColor",
-  color: "color", bordercolor: "borderColor",
+const styles = new Map()
+for (const [tier, names] of [
+  "transform opacity",
+  "background-color color border-color box-shadow border-radius",
+  "width height min-width min-height max-width max-height padding margin gap flex flex-direction align-items justify-content font-family font-size border-width",
+].entries()) {
+  for (const name of names.split(" ")) styles.set(name.replaceAll("-", ""), [name, tier])
 }
 const direct = {scrolltop: "scrollTop", scrollleft: "scrollLeft", classname: "className"}
-const composite = /^(?:transform|opacity|scrolltop|scrollleft)$/
 const valueOf = (op, key) => op.value ?? op.text ?? op[key]
 const prop = op => String(op.prop ?? op.property ?? op.attr ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase()
 
@@ -216,14 +219,22 @@ function patchNode(state, op) {
   if (!node) return
   const name = prop(op)
   const value = valueOf(op, name)
+  let tier = Math.min(op.op, DIRTY_LAYOUT)
   switch (op.op) {
     case OP_SET_COMPOSITE:
-    case OP_SET_PAINT:
-      if (composite.test(name) !== (op.op === OP_SET_COMPOSITE)) return
-      if (Object.hasOwn(style, name)) node.style[style[name]] = value
-      else if (Object.hasOwn(direct, name)) node[direct[name]] = name === "classname" ? String(value ?? "") : value
-      else return
+    case OP_SET_PAINT: {
+      const css = styles.get(name)
+      tier = css?.[1] ?? (name === "classname" ? DIRTY_PAINT : DIRTY_COMPOSITE)
+      if ((tier === DIRTY_COMPOSITE) !== (op.op === OP_SET_COMPOSITE)) return
+      if (css) {
+        const text = String(value ?? "")
+        if (/[;{}\\]|(?:url|expression)\s*\(/i.test(text)) return
+        node.style.setProperty(css[0], text)
+      } else if (Object.hasOwn(direct, name)) {
+        node[direct[name]] = name === "classname" ? String(value ?? "") : value
+      } else return
       break
+    }
     case OP_SET_TEXT: {
       const text = String(value ?? "")
       if (node.tagName === "IMG") node.setAttribute("alt", text)
@@ -241,14 +252,15 @@ function patchNode(state, op) {
     }
     case OP_SET_ATTR: {
       const name = String(op.attr ?? op.prop ?? op.property ?? "").toLowerCase()
-      const url = valueOf(op, name)
-      if (!/^(?:href|src)$/.test(name) || url == null) return
-      const text = String(url).trim()
-      if (!text || /^(?:\/\/|(?!https?:)[a-z][a-z\d+.-]*:)/i.test(text.replace(/[\x00-\x20]/g, ""))) return
+      const value = valueOf(op, name)
+      if (!/^(?:href|src|rel|aria-label|data-testid)$/.test(name) || value == null) return
+      const text = String(value)
+      if ((name === "href" || name === "src") && text &&
+          (/[\\\x00-\x20\x7f]/.test(text) || !/^(?:https?:\/\/|\/(?!\/)|\.\/|#)/i.test(text))) return
       node.setAttribute(name, text)
     }
   }
-  count(state, Math.min(op.op, DIRTY_LAYOUT))
+  count(state, tier)
 }
 
 function contents(range) {

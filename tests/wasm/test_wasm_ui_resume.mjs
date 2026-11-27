@@ -151,7 +151,12 @@ class DOMElement extends DOMNode {
     super(document, 1)
     this.tagName = String(tagName).toUpperCase()
     this.attributes = new Map()
-    this.style = {transform: "", opacity: ""}
+    this.style = {
+      transform: "", opacity: "",
+      setProperty(name, value) {
+        this[name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = value
+      },
+    }
     this.scrollTop = 0
     this.scrollLeft = 0
     this._class = ""
@@ -679,6 +684,52 @@ test("text patches preserve inner anchors, siblings, and void-element text field
   assert.equal(range.start.nextSibling.nextSibling, range.end)
   assert.equal(sibling.parentNode, label)
   assert.equal(sibling.textContent, "untouched")
+})
+
+test("reactive patches cover SSR web attributes and CSS properties", () => {
+  const root = parseHTML(`<main><a data-keel-node="link"></a><img data-keel-node="image"></main>`)
+  const state = resumeKeelRoot(root)
+  const link = state.nodes.get("link")
+  const image = state.nodes.get("image")
+  const attributes = {href: "/docs", rel: "nofollow noopener", "aria-label": 'Read "docs"', "data-testid": "guide"}
+  const paint = {backgroundColor: "red", color: "blue", borderColor: "black", boxShadow: "none", borderRadius: "3px"}
+  const layout = {
+    width: "20px", height: "30px", minWidth: "5px", minHeight: "5px", maxWidth: "40px", maxHeight: "50px",
+    padding: "4px", margin: "6px", gap: "2px", flex: "1", flexDirection: "row", alignItems: "center",
+    justifyContent: "flex-end", fontFamily: "serif", fontSize: "16px", borderWidth: "1px",
+  }
+  const styles = (values, op) => Object.entries(values).map(([name, value]) => ({
+    op, nodeId: "link", prop: name.replace(/[A-Z]/g, letter => "-" + letter.toLowerCase()), value,
+  }))
+  applyMountBatch(state, [
+    ...Object.entries(attributes).map(([attr, value]) => ({op: OP_SET_ATTR, nodeId: "link", attr, value})),
+    {op: OP_SET_ATTR, nodeId: "image", attr: "src", value: "https://example.test/img.png"},
+    ...styles({transform: "translateX(2px)", opacity: "0.4"}, OP_SET_COMPOSITE),
+    ...styles({...layout, ...paint}, OP_SET_PAINT),
+  ])
+  for (const [name, value] of Object.entries(attributes)) assert.equal(link.getAttribute(name), value)
+  for (const [name, value] of Object.entries({...layout, ...paint})) assert.equal(link.style[name], value)
+  assert.equal(link.style.transform, "translateX(2px)")
+  assert.equal(link.style.opacity, "0.4")
+  assert.equal(state.layoutOps, Object.keys(layout).length + 5)
+  assert.equal(state.paintOps, Object.keys(paint).length)
+  const operations = state.mountOps
+  for (const value of ["javascript:x", "data:image/png;base64,x", "/\\example.test/x", "/\t/example.test/x",
+    "//example.test/x", "https://example.test/ x", "https://example.test/\0x", "&#106;avascript:x"]) {
+    applyMountBatch(state, [
+      {op: OP_SET_ATTR, nodeId: "image", attr: "src", value},
+      {op: OP_SET_ATTR, nodeId: "link", attr: "href", value},
+    ])
+  }
+  applyMountBatch(state, [
+    {op: OP_SET_PAINT, nodeId: "link", prop: "backgroundImage", value: "url(https://example.test/x)"},
+    {op: OP_SET_PAINT, nodeId: "link", prop: "width", value: "1px; color:red"},
+    {op: OP_SET_COMPOSITE, nodeId: "link", prop: "transform", value: "expression(alert(1))"},
+    {op: OP_SET_ATTR, nodeId: "link", attr: "onclick", value: "alert(1)"},
+  ])
+  assert.equal(state.mountOps, operations)
+  assert.equal(link.getAttribute("href"), "/docs")
+  assert.equal(image.getAttribute("src"), "https://example.test/img.png")
 })
 
 test("dispose removes delegated listeners and resume remains zero-remount", async () => {

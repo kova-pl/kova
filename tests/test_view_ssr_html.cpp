@@ -269,12 +269,14 @@ void test_xss() {
     rx(hir.templates[0].nodes[3], Text, {field(0)});
     const std::array attrs{
         SsrAttributeBinding{{3, 92}, SsrWebAttribute::Href, {field(0)}},
+        SsrAttributeBinding{{3, 92}, SsrWebAttribute::Rel, {field(0)}},
+        SsrAttributeBinding{{3, 92}, SsrWebAttribute::AriaLabel, {field(0)}},
         SsrAttributeBinding{{3, 92}, SsrWebAttribute::DataTestId, {field(0)}},
         SsrAttributeBinding{{3, 93}, SsrWebAttribute::Src, {field(0)}}
     };
     const auto compiled = compile_view_hir_to_ssr(hir, {.web_attributes = attrs});
     check(!render_ssg(compiled), "view with field imports was eligible for SSG");
-    check(compiled.static_html_chunk_count() == 6, "expected one static run between adjacent holes");
+    check(compiled.static_html_chunk_count() == 8, "expected one static run between adjacent holes");
     auto for_value = [&](std::string_view value) {
         const auto state = german_string(value);
         return render(compiled, {.state = bytes(state)});
@@ -284,6 +286,8 @@ void test_xss() {
     check(html.find("<script>") == html.npos);
     html = for_value("\" onmouseover=\"alert(1)");
     check(html.find("data-testid=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
+    check(html.find("rel=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
+    check(html.find("aria-label=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
     check(html.find("value=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
     check(html.find("<!--k:91-->\" onmouseover=\"alert(1)<!--/k:91-->") != html.npos);
     check(occurrences(html, "\" onmouseover=\"") == 1);
@@ -541,6 +545,22 @@ void test_css_string_safety() {
     rejects([&] { (void)compile_view_hir_to_ssr(hir, {.inline_critical_css = true}); });
 }
 
+void test_reactive_css() {
+    ViewHirUnit hir;
+    hir.field_imports = {{8, 1, F32, 4, 0, 4}};
+    auto panel = node(11);
+    for (const auto property : {Width, Height, Padding, Margin, Gap, Radius, FontSize, BorderWidth, Opacity})
+        rx(panel, property, {field(0)});
+    hir.templates = {{0, {panel}}};
+    const auto compiled = compile_view_hir_to_ssr(hir);
+    const float value = 0.5f;
+    const auto html = render(compiled, {.state = bytes(value)});
+    for (const auto property : {"width", "height", "padding", "margin", "gap", "border-radius",
+                                "font-size", "border-width"})
+        check(html.find(std::string(property) + ":0.5px;") != html.npos, property);
+    check(html.find("opacity:0.5;") != html.npos);
+}
+
 void test_resumability(bool emit_fixture = false) {
     struct Item {
         keel_str_t key;
@@ -730,6 +750,7 @@ int main(int argc, char** argv) {
     test_expression_contracts_and_ssg();
     test_checked_arithmetic_parity();
     test_css_string_safety();
+    test_reactive_css();
     test_resumability();
     test_streaming_budget();
     std::cout << "view SSR HTML tests passed\n";
