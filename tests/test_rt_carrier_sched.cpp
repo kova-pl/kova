@@ -154,6 +154,21 @@ void test_stack_pool() {
             "stack pool did not release its mappings");
 }
 
+#if defined(__linux__)
+size_t linux_mapping_count() {
+    auto* maps = std::fopen("/proc/self/maps", "r");
+    require(maps, "could not read the Linux process map");
+    size_t count = 0;
+    char buffer[4096];
+    while (size_t bytes = std::fread(buffer, 1, sizeof(buffer), maps)) {
+        count += std::count(buffer, buffer + bytes, '\n');
+    }
+    require(!std::ferror(maps), "could not count Linux VMAs");
+    std::fclose(maps);
+    return count;
+}
+#endif
+
 void test_slab_stack_scale() {
     require(!keel_coro_set_slab_stack_size(4096), "invalid slab slot size was accepted");
 #if defined(_WIN32)
@@ -168,6 +183,9 @@ void test_slab_stack_scale() {
     std::vector<keel_stack_t*> stacks(100'000);
     std::vector<uintptr_t> addresses;
     addresses.reserve(stacks.size());
+#if defined(__linux__)
+    const size_t maps_before = linux_mapping_count();
+#endif
     for (auto*& stack : stacks) {
         stack = keel_stack_acquire(&pool);
         require(stack, "slab pool could not allocate 100,000 slots");
@@ -184,6 +202,10 @@ void test_slab_stack_scale() {
     require(live.active_stacks == stacks.size() && live.slab_count < 800 &&
                 live.slab_count * 128 >= stacks.size() && live.vma_count == live.slab_count,
             "100,000 slots exceeded the slab mapping budget");
+#if defined(__linux__)
+    require(linux_mapping_count() < maps_before + 800,
+            "kernel VMA count exceeded the 100,000-slot budget");
+#endif
     require(keel_stack_pool_reclaim_all(&pool) == 0, "reclaimed a slab with live stacks");
     for (auto* stack : stacks) keel_stack_release(&pool, stack);
     require(keel_stack_pool_reclaim_all(&pool) == live.slab_count * 128,
@@ -214,6 +236,17 @@ void* native_stack_checksum(void* arg) {
             "systemstack callback lost its worker or execution");
     keel_coro_stack_check(SIZE_MAX);
     volatile uint8_t big[128 * 1024];
+#if !defined(_WIN32)
+    if (call.exec) {
+        keel_machine_ctx_t native{};
+        keel_carrier_copy_stack_bounds(&native);
+        auto base = reinterpret_cast<uintptr_t>(native.stack_bottom);
+        auto buffer = reinterpret_cast<uintptr_t>(big);
+        require(native.stack_bytes >= 8 * 1024 * 1024 && buffer >= base &&
+                    buffer - base <= native.stack_bytes - sizeof(big),
+                "systemstack callback buffer is outside the worker's native 8 MiB stack");
+    }
+#endif
     for (size_t i = 0; i < sizeof(big); ++i) big[i] = static_cast<uint8_t>(i * 17 + 31);
     for (size_t i = 0; i < sizeof(big); ++i) call.checksum += big[i];
     return arg;
@@ -1820,7 +1853,9 @@ int chaos_child(keel_cancel_state_t*, void* arg, int64_t*) {
         keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task.id, 1);
     }
 #if !defined(_WIN32)
-    if (!limit || reinterpret_cast<uintptr_t>(&canary) < limit) {
+    auto* slot = keel_exec_stack(keel_task_current_exec());
+    auto base = reinterpret_cast<uintptr_t>(keel_stack_usable_low(slot));
+    if (limit != base + KEEL_CORO_GUARD_SIZE) {
         keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task.id, 2);
     }
 #endif
