@@ -729,14 +729,25 @@ private:
                "},\"range\":" + legacy_range(file, span) + "}";
     }
 
+    std::optional<std::string> format_document(const std::string& path,
+                                               const std::string& text) const {
+        if (has_stage1_formatter()) {
+            const auto formatted = format_with_stage1(path, text);
+            if (!formatted.ok) return std::nullopt;
+            return formatted.output;
+        }
+        const SourceFile file(path, text);
+        DiagEngine diagnostics;
+        return Formatter::format(file, diagnostics);
+    }
+
     std::string fallback_formatting(const std::string& path) const {
         const auto text = text_for(path);
         if (!text) return "[]";
+        const auto formatted = format_document(path, *text);
+        if (!formatted || *formatted == *text) return "[]";
         const SourceFile file(path, *text);
-        DiagEngine diagnostics;
-        const auto formatted = Formatter::format(file, diagnostics);
-        if (!formatted || *formatted == file.text()) return "[]";
-        return "[{\"range\":" + legacy_range(file, {0, static_cast<uint32_t>(file.text().size())}) +
+        return "[{\"range\":" + legacy_range(file, {0, static_cast<uint32_t>(text->size())}) +
                ",\"newText\":" + json_string(*formatted) + "}]";
     }
 
@@ -1852,10 +1863,8 @@ private:
     std::string formatting(const std::string& path) {
         const auto text_value = text_for(path);
         if (!text_value) return "[]";
-        const SourceFile file(path, *text_value);
-        DiagEngine diagnostics;
-        const auto formatted = Formatter::format(file, diagnostics);
-        if (!formatted || *formatted == file.text()) return "[]";
+        const auto formatted = format_document(path, *text_value);
+        if (!formatted || *formatted == *text_value) return "[]";
         const Text text(*text_value);
         return "[{\"range\":" + range_json(full_range(text)) + ",\"newText\":" + json_string(*formatted) + "}]";
     }

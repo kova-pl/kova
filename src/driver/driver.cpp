@@ -840,11 +840,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
             std::cerr << "error: cannot read `" << eff.input_path << "`\n";
             return 2;
         }
-        SourceFile sf(eff.input_path, orig);
-        DiagEngine diagnostics;
-        auto formatted = Formatter::format(sf, diagnostics);
+        auto formatted = fmt_detail::format_source(eff.input_path, orig, std::cerr);
         if (!formatted) {
-            diagnostics.emit_human(sf, std::cerr);
             return 2;
         }
         if (*formatted == orig) return 0;

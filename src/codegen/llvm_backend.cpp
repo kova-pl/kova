@@ -848,7 +848,8 @@ private:
             // The runtime dispatch and Stage-1 analyzer entries are resolved
             // from C, so they must stay externally visible.
             const bool host_entry = fn.name == "main" || fn.name == "keel_vthread_entry" ||
-                fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_analyzer_available";
+                fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_analyzer_available" ||
+                fn.name == "stage1_format_source" || fn.name == "stage1_format_available";
             const bool internal = internalize_ && shard_count_ <= 1 && !fn.is_extern && !host_entry &&
                 fn.export_symbol.empty();
             auto* lfn = llvm::Function::Create(ft,

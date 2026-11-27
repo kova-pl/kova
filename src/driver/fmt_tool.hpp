@@ -2,6 +2,7 @@
 
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
+#include "keel/driver/stage1_bridge.hpp"
 #include "keel/frontend/formatter.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -46,6 +48,24 @@ inline bool read_file(const std::filesystem::path& path, std::string& contents) 
     if (!input) return false;
     contents.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     return input.good() || input.eof();
+}
+
+inline std::optional<std::string> format_source(const std::string& path,
+                                                const std::string& source,
+                                                std::ostream& err) {
+    if (has_stage1_formatter()) {
+        const auto formatted = format_with_stage1(path, source);
+        if (!formatted.ok) {
+            err << "error: " << formatted.error << "\n";
+            return std::nullopt;
+        }
+        return formatted.output;
+    }
+    const SourceFile file(path, source);
+    DiagEngine diagnostics;
+    auto formatted = Formatter::format(file, diagnostics);
+    if (!formatted) diagnostics.emit_human(file, err);
+    return formatted;
 }
 
 inline bool write_file_atomic(const std::filesystem::path& path, std::string_view contents,
@@ -239,11 +259,8 @@ inline int format_paths(const std::vector<std::string>& paths, const FmtOptions&
             failed = true;
             continue;
         }
-        const SourceFile source_file(file.string(), source);
-        DiagEngine diagnostics;
-        const auto formatted = Formatter::format(source_file, diagnostics);
+        const auto formatted = fmt_detail::format_source(file.string(), source, err);
         if (!formatted) {
-            diagnostics.emit_human(source_file, err);
             failed = true;
             continue;
         }
@@ -299,11 +316,8 @@ inline int run_fmt_cli(int argc, char** argv) {
         }
         const std::string source{std::istreambuf_iterator<char>(std::cin),
                                  std::istreambuf_iterator<char>()};
-        const SourceFile source_file("<stdin>", source);
-        DiagEngine diagnostics;
-        const auto formatted = Formatter::format(source_file, diagnostics);
+        const auto formatted = fmt_detail::format_source("<stdin>", source, std::cerr);
         if (!formatted) {
-            diagnostics.emit_human(source_file, std::cerr);
             return 2;
         }
         const bool changed = *formatted != source;

@@ -12,6 +12,7 @@ extern "C" {
 using keel_stage1_analyze_fn = const char* (*)(const char* entry_path,
                                                int64_t overlay_handle,
                                                int64_t include_lints);
+using keel_stage1_format_fn = const char* (*)(const char* path, const char* content);
 
 void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn);
 int64_t keel_host_overlay_has(int64_t overlay_handle, const char* path);
@@ -120,7 +121,17 @@ struct Stage1Snapshot {
     std::vector<Stage1Lint> lints;
 };
 
+struct Stage1FormatResult {
+    bool ok = false;
+    std::string output;
+    std::string error;
+};
+
 [[nodiscard]] bool has_stage1_analyzer();
+[[nodiscard]] bool has_stage1_formatter();
+
+[[nodiscard]] Stage1FormatResult format_with_stage1(const std::string& path,
+                                                    const std::string& content);
 
 [[nodiscard]] std::optional<Stage1Snapshot> analyze_with_stage1(
     const std::string& entry_path,

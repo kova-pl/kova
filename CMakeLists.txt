@@ -352,7 +352,7 @@ install(DIRECTORY std/ DESTINATION std)
 enable_testing()
 
 add_executable(keelc_frontend_tests tests/test_frontend.cpp)
-target_link_libraries(keelc_frontend_tests PRIVATE keel_frontend)
+target_link_libraries(keelc_frontend_tests PRIVATE keel_frontend keel_driver)
 target_compile_definitions(keelc_frontend_tests PRIVATE
     KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
 )

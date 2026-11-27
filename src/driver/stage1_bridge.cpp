@@ -28,6 +28,15 @@ const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
 extern "C" __attribute__((weak)) int64_t keel_fn_stage1_analyzer_available() {
     return 0;
 }
+
+extern "C" __attribute__((weak))
+const char* keel_fn_stage1_format_source(const char*, const char*) {
+    return nullptr;
+}
+
+extern "C" __attribute__((weak)) int64_t keel_fn_stage1_format_available() {
+    return 0;
+}
 #endif
 
 keel_stage1_analyze_fn linked_analyzer() {
@@ -247,6 +256,45 @@ bool has_stage1_analyzer() {
 #else
     return false;
 #endif
+}
+
+bool has_stage1_formatter() {
+#if defined(__GNUC__) || defined(__clang__)
+    return keel_fn_stage1_format_available != nullptr &&
+        keel_fn_stage1_format_available() != 0;
+#else
+    return false;
+#endif
+}
+
+Stage1FormatResult format_with_stage1(const std::string& path,
+                                      const std::string& content) {
+    Stage1FormatResult result;
+#if defined(__GNUC__) || defined(__clang__)
+    if (!has_stage1_formatter()) {
+        result.error = "Stage-1 formatter is not linked";
+        return result;
+    }
+    const auto* text = keel_fn_stage1_format_source(path.c_str(), content.c_str());
+    if (!text) {
+        result.error = "Stage-1 formatter returned no result";
+        return result;
+    }
+    constexpr std::string_view ok_prefix = "KEELFMT1\n";
+    constexpr std::string_view error_prefix = "KEELFMTE1\n";
+    const std::string_view response(text);
+    if (response.starts_with(ok_prefix)) {
+        result.ok = true;
+        result.output = std::string(response.substr(ok_prefix.size()));
+    } else if (response.starts_with(error_prefix)) {
+        result.error = std::string(response.substr(error_prefix.size()));
+    } else {
+        result.error = "Stage-1 formatter returned an invalid response";
+    }
+#else
+    result.error = "Stage-1 formatter is unavailable on this compiler";
+#endif
+    return result;
 }
 
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
