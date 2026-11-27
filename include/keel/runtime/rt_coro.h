@@ -20,6 +20,16 @@ extern "C" {
  * selects 32 KiB). Returns false for unsupported sizes or backends. */
 bool keel_coro_set_slab_stack_size(size_t bytes);
 
+/* The bound is zero on a native stack or an OS-managed fiber. Call the
+ * prologue check before allocating or touching a frame on a coroutine stack. */
+uintptr_t keel_coro_current_stack_limit(void);
+void keel_coro_stack_check(size_t frame_bytes);
+
+/* Run a synchronous C callback on this thread's native stack. The callback
+ * must return normally and may call systemstack recursively. It may not
+ * suspend the requesting coroutine or unwind across the call boundary. */
+void* keel_systemstack_call(void* (*fn)(void*), void* arg);
+
 typedef struct keel_coro_slab_pool keel_coro_slab_pool_t;
 typedef struct {
     size_t stack_size;

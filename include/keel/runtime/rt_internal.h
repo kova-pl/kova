@@ -165,6 +165,7 @@ void keel_os_cond_broadcast(keel_os_cond_t* cond);
  * Returns false on timeout, with the mutex held in either case. */
 bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns);
 bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
 void keel_os_thread_join(keel_os_thread_t thread);
 void keel_os_thread_detach(keel_os_thread_t thread);
 keel_os_thread_id_t keel_os_thread_id(void);
@@ -415,6 +416,8 @@ typedef struct {
     void* sanitizer_fake_stack;
     void* stack_bottom;
     size_t stack_bytes;
+    uintptr_t stack_limit;
+    bool native_stack;
 #if defined(_WIN32)
     fenv_t fp_env;
 #else
@@ -451,6 +454,8 @@ void keel_stack_leave_thread(bool converted);
 void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting);
 void keel_stack_first_entry(keel_machine_ctx_t* ctx);
 void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx);
+bool keel_carrier_on_coro_stack(void);
+void* keel_carrier_call_on_native_stack(void* (*fn)(void*), void* arg);
 void keel_exec_entry(void);
 void keel_carrier_yield(void);
 

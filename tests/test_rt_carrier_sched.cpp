@@ -200,6 +200,84 @@ void test_slab_stack_scale() {
 #endif
 }
 
+struct NativeStackCall {
+    keel_exec_rec_t* exec{};
+    keel_os_thread_id_t thread{};
+    uint64_t checksum{};
+};
+
+void* native_stack_checksum(void* arg) {
+    auto& call = *static_cast<NativeStackCall*>(arg);
+    require(!keel_coro_current_stack_limit() && !keel_carrier_on_coro_stack(),
+            "systemstack callback is still on a coroutine stack");
+    require(keel_os_thread_is_current(call.thread) && keel_task_current_exec() == call.exec,
+            "systemstack callback lost its worker or execution");
+    keel_coro_stack_check(SIZE_MAX);
+    volatile uint8_t big[128 * 1024];
+    for (size_t i = 0; i < sizeof(big); ++i) big[i] = static_cast<uint8_t>(i * 17 + 31);
+    for (size_t i = 0; i < sizeof(big); ++i) call.checksum += big[i];
+    return arg;
+}
+
+void* nested_systemstack(void* arg) {
+    return keel_systemstack_call(native_stack_checksum, arg);
+}
+
+int64_t check_oversized_frame(void*) {
+    keel_coro_stack_check(SIZE_MAX);
+    return 1;
+}
+
+void run_systemstack_probe(void*) {
+    const auto limit = keel_coro_current_stack_limit();
+#if !defined(_WIN32)
+    auto* slot = keel_exec_stack(keel_task_current_exec());
+    auto base = reinterpret_cast<uintptr_t>(keel_stack_usable_low(slot));
+    require(limit == base + KEEL_CORO_GUARD_SIZE &&
+                reinterpret_cast<uintptr_t>(keel_stack_usable_top(slot)) - base ==
+                    KEEL_CORO_SLAB_SMALL_STACK_SIZE,
+            "16 KiB slot did not publish its prologue stack limit");
+    keel_coro_stack_check(256);
+    keel_trap_info_t info{};
+    require(!keel_rt_isolate_call(check_oversized_frame, nullptr, nullptr, nullptr, nullptr, &info) &&
+                info.kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED &&
+                std::string_view(info.message) == "coroutine stack overflow",
+            "oversized frame did not raise a typed stack-overflow trap");
+#endif
+    NativeStackCall call{keel_task_current_exec(), keel_os_thread_id()};
+    require(keel_systemstack_call(nested_systemstack, &call) == &call &&
+                call.checksum == UINT64_C(16711680),
+            "systemstack returned an incorrect pointer or 128 KiB checksum");
+    require(keel_carrier_on_coro_stack() && keel_coro_current_stack_limit() == limit,
+            "systemstack did not restore the coroutine stack limit");
+}
+
+void run_nested_legacy_probe(void*) {
+    keel_task_mgr_t nested;
+    keel_task_mgr_init(&nested, KEEL_CONC_LOCAL, 1);
+    require(keel_task_mgr_spawn(&nested, run_systemstack_probe, nullptr) == KEEL_SPAWN_OK,
+            "could not spawn a nested legacy coroutine");
+    keel_task_mgr_shutdown(&nested);
+}
+
+void test_systemstack() {
+    NativeStackCall call{keel_task_current_exec(), keel_os_thread_id()};
+    require(keel_systemstack_call(native_stack_checksum, &call) == &call &&
+                call.checksum == UINT64_C(16711680), "native systemstack fast path failed");
+#if !defined(_WIN32)
+    require(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_SMALL_STACK_SIZE),
+            "could not select a 16 KiB slab stack");
+#endif
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws && keel_ws_sched_spawn(ws, run_systemstack_probe, nullptr) == KEEL_SPAWN_OK &&
+                keel_ws_sched_spawn(ws, run_nested_legacy_probe, nullptr) == KEEL_SPAWN_OK,
+            "could not start systemstack probes");
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 5 * second_ns),
+            "systemstack probes did not return");
+    keel_ws_sched_destroy(ws);
+    require(keel_coro_set_slab_stack_size(0), "could not restore stack configuration");
+}
+
 void check_drained(keel_task_stats_t stats, uint64_t expected) {
     require(stats.spawned_total == expected && stats.completed_total == expected &&
             stats.active_tasks == 0, "incorrect scheduler task accounting");
@@ -552,6 +630,7 @@ struct IsolatedMigration {
     std::thread::id before, after;
     std::array<int, 4> order{};
     size_t count{};
+    uintptr_t stack_limit{};
 };
 
 struct MigrationCleanup {
@@ -587,6 +666,12 @@ int64_t migrating_isolate_body(void* arg) {
     test.after = os_thread_id();
     require(test.after != test.before && std::fegetround() == FE_UPWARD,
             "isolate did not migrate with its floating-point environment");
+    require(keel_coro_current_stack_limit() == test.stack_limit,
+            "migration changed the coroutine stack limit");
+    NativeStackCall call{keel_task_current_exec(), keel_os_thread_id()};
+    require(keel_systemstack_call(native_stack_checksum, &call) == &call &&
+                call.checksum == UINT64_C(16711680),
+            "systemstack did not select the resumed worker's native stack");
     keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap after migration");
     return 1;
 }
@@ -594,6 +679,7 @@ int64_t migrating_isolate_body(void* arg) {
 void migrating_isolate(void* arg) {
     auto& test = *static_cast<IsolatedMigration*>(arg);
     test.before = os_thread_id();
+    test.stack_limit = keel_coro_current_stack_limit();
     keel_cleanup_node_t outer;
     MigrationCleanup outer_callback{&test, 0};
     keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, record_migration_cleanup, &outer_callback);
@@ -615,7 +701,12 @@ void migrating_isolate(void* arg) {
 
 void test_isolate_migrates_after_park() {
     IsolatedMigration test{};
+#if !defined(_WIN32)
+    require(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE),
+            "could not enable slab stacks for migration");
+#endif
     test.scheduler = keel_ws_sched_create(2, 0);
+    require(keel_coro_set_slab_stack_size(0), "could not restore stack configuration");
     test.channel = keel_mpmc_chan_create(1);
     require(test.scheduler && test.channel, "could not create isolation migration resources");
     BlockWorker receiver_worker;
@@ -1577,6 +1668,7 @@ void test_channel_freeze() {
 int main() {
     test_stack_pool();
     test_slab_stack_scale();
+    test_systemstack();
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();

@@ -10,6 +10,7 @@
 
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
+#define WORKER_STACK_BYTES (8u * 1024u * 1024u)
 
 typedef struct {
     keel_os_thread_fn_t fn;
@@ -66,11 +67,13 @@ static DWORD WINAPI thread_entry(void* arg) {
     return 0;
 }
 
-bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg,
+                         size_t stack_bytes) {
     thread_start_t* start = malloc(sizeof(*start));
     if (!start) return false;
     *start = (thread_start_t){fn, arg};
-    *thread = CreateThread(NULL, 0, thread_entry, start, 0, NULL);
+    DWORD flags = stack_bytes ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0;
+    *thread = CreateThread(NULL, stack_bytes, thread_entry, start, flags, NULL);
     if (*thread) return true;
     free(start);
     return false;
@@ -155,13 +158,25 @@ static void* thread_entry(void* arg) {
     return NULL;
 }
 
-bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg,
+                         size_t stack_bytes) {
+    pthread_attr_t attrs;
+    if (stack_bytes) {
+        if (pthread_attr_init(&attrs)) return false;
+        if (pthread_attr_setstacksize(&attrs, stack_bytes)) {
+            pthread_attr_destroy(&attrs);
+            return false;
+        }
+    }
     thread_start_t* start = malloc(sizeof(*start));
-    if (!start) return false;
-    *start = (thread_start_t){fn, arg};
-    if (pthread_create(thread, NULL, thread_entry, start) == 0) return true;
-    free(start);
-    return false;
+    bool started = false;
+    if (start) {
+        *start = (thread_start_t){fn, arg};
+        started = pthread_create(thread, stack_bytes ? &attrs : NULL, thread_entry, start) == 0;
+        if (!started) free(start);
+    }
+    if (stack_bytes) pthread_attr_destroy(&attrs);
+    return started;
 }
 void keel_os_thread_join(keel_os_thread_t thread) {
     if (pthread_join(thread, NULL)) abort();
@@ -172,6 +187,14 @@ void keel_os_thread_detach(keel_os_thread_t thread) {
 keel_os_thread_id_t keel_os_thread_id(void) { return pthread_self(); }
 bool keel_os_thread_is_current(keel_os_thread_id_t thread) { return pthread_equal(thread, pthread_self()); }
 #endif
+
+bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+    return thread_start(thread, fn, arg, 0);
+}
+
+bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+    return thread_start(thread, fn, arg, WORKER_STACK_BYTES);
+}
 
 struct keel_wake_target {
     _Atomic size_t refs;
@@ -242,7 +265,32 @@ static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_context_frame_t thread_frame;
 static KEEL_THREAD_LOCAL keel_context_frame_t* thread_frame_current;
 
+typedef struct {
+    keel_exec_rec_t* caller;
+    void* (*fn)(void*);
+    void* arg;
+    void* result;
+} systemstack_request_t;
+
+static KEEL_THREAD_LOCAL keel_machine_ctx_t* native_scheduler;
+static KEEL_THREAD_LOCAL systemstack_request_t* systemstack_pending;
+static KEEL_THREAD_LOCAL keel_exec_rec_t* systemstack_running;
+
 keel_exec_rec_t* keel_carrier_bound(void) { return bound_rec; }
+
+bool keel_carrier_on_coro_stack(void) {
+    return bound_rec && bound_rec->coroutine && bound_rec != systemstack_running;
+}
+
+void* keel_carrier_call_on_native_stack(void* (*fn)(void*), void* arg) {
+    if (!keel_carrier_on_coro_stack()) return fn(arg);
+    if (!native_scheduler || systemstack_pending) abort();
+    keel_exec_rec_t* rec = bound_rec;
+    systemstack_request_t request = {rec, fn, arg, NULL};
+    systemstack_pending = &request;
+    keel_stack_switch(&rec->machine, native_scheduler, false);
+    return request.result;
+}
 
 keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec) {
     return &rec->cleanup_top;
@@ -522,6 +570,10 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
         rec->interruptible_park = !rec->cancel_shield_depth;
     }
     if (!rec->pending_wake && (!deadline_ns || keel_monotonic_now_ns() < deadline_ns)) {
+        if (rec == systemstack_running) {
+            keel_os_mutex_unlock(&rec->gate);
+            keel_rt_fatal_trap("systemstack callback cannot suspend");
+        }
         rec->deadline_ns = deadline_ns;
         if (rec->observer || rec->coroutine) {
             keel_os_mutex_unlock(&rec->gate);
@@ -884,9 +936,13 @@ void keel_exec_entry(void) {
 }
 
 void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
-    if (bound_rec && bound_rec->coroutine) {
-        ctx->stack_bottom = bound_rec->machine.stack_bottom;
-        ctx->stack_bytes = bound_rec->machine.stack_bytes;
+    const keel_machine_ctx_t* active = NULL;
+    if (keel_carrier_on_coro_stack()) active = &bound_rec->machine;
+    else if (systemstack_running) active = native_scheduler;
+    if (active) {
+        ctx->stack_bottom = active->stack_bottom;
+        ctx->stack_bytes = active->stack_bytes;
+        ctx->stack_limit = active->stack_limit;
     }
 }
 
@@ -949,8 +1005,29 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     keel_os_mutex_unlock(&rec->gate);
 
     keel_exec_rec_t* root = bound_rec;
+    keel_machine_ctx_t* previous_native = native_scheduler;
+    if (scheduler->native_stack) native_scheduler = scheduler;
     bound_rec = rec;
     keel_stack_switch(scheduler, &rec->machine, false);
+    /* The native dispatcher services requests directly, including those
+     * from a coroutine nested inside another local scheduler. Keep the
+     * task bound and resume it without a READY transition or migration. */
+    while (systemstack_pending) {
+        systemstack_request_t* request = systemstack_pending;
+        systemstack_pending = NULL;
+        keel_exec_rec_t* caller = request->caller;
+        keel_exec_rec_t* previous_running = systemstack_running;
+        systemstack_running = caller;
+        /* An unhandled callback trap must stay on the native stack until it
+         * terminates. A callback may create its own isolation boundary. */
+        struct keel_isolation_frame* boundary = caller->isolation.isolation_top;
+        caller->isolation.isolation_top = NULL;
+        request->result = request->fn(request->arg);
+        caller->isolation.isolation_top = boundary;
+        systemstack_running = previous_running;
+        keel_stack_switch(scheduler, &caller->machine, false);
+    }
+    native_scheduler = previous_native;
     bound_rec = root;
     if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
 
@@ -996,6 +1073,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
 void keel_carrier_yield(void) {
     keel_exec_rec_t* rec = bound_rec;
     if (!rec || !rec->coroutine) return;
+    if (rec == systemstack_running) keel_rt_fatal_trap("systemstack callback cannot suspend");
     if (keel_trap_policy_active()) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     bool running = rec->phase == KEEL_CARRIER_RUNNING;

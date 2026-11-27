@@ -43,6 +43,31 @@ struct keel_stack {
 };
 
 static _Atomic size_t slab_size_override;
+static KEEL_THREAD_LOCAL uintptr_t current_stack_limit;
+
+uintptr_t keel_coro_current_stack_limit(void) { return current_stack_limit; }
+
+void keel_coro_stack_check(size_t frame_bytes) {
+    const uintptr_t limit = current_stack_limit;
+    if (!limit) return;
+    uintptr_t sp;
+#if defined(_WIN32) && defined(_MSC_VER)
+    sp = (uintptr_t)_AddressOfReturnAddress();
+#elif defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
+    sp = (uintptr_t)__builtin_frame_address(0);
+#endif
+    if (sp < limit || frame_bytes > sp - limit) {
+        keel_trap_with_kind(KEEL_TRAP_KIND_QUOTA_EXCEEDED, "coroutine stack overflow");
+    }
+}
+
+void* keel_systemstack_call(void* (*fn)(void*), void* arg) {
+    return keel_carrier_call_on_native_stack(fn, arg);
+}
 
 bool keel_coro_set_slab_stack_size(size_t bytes) {
     if (bytes && bytes != KEEL_CORO_SLAB_SMALL_STACK_SIZE &&
@@ -614,14 +639,10 @@ static void load_fp_env(const keel_machine_ctx_t* ctx) {
 #endif
 
 void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
-    ctx->coro.stack_size = stack->bytes;
+    keel_stack_attach(stack, ctx);
 #if defined(_WIN32)
-    ctx->coro.ctx.fiber = stack->base;
     if (fegetenv(&ctx->fp_env)) abort();
 #else
-    ctx->coro.stack_base = stack->base;
-    ctx->stack_bottom = (char*)stack->base + stack->guard;
-    ctx->stack_bytes = stack->bytes - stack->guard;
     uintptr_t top = ((uintptr_t)stack->base + stack->bytes) & ~(uintptr_t)15;
 #if defined(__x86_64__)
     /* ret pops the entry address, leaving rsp % 16 == 8 at C entry. */
@@ -649,11 +670,13 @@ void keel_stack_attach(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
     ctx->coro.stack_base = stack->base;
     ctx->stack_bottom = (char*)stack->base + stack->guard;
     ctx->stack_bytes = stack->bytes - stack->guard;
+    ctx->stack_limit = (uintptr_t)ctx->stack_bottom + KEEL_CORO_GUARD_SIZE;
 #endif
 }
 
 bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
     *converted = false;
+    ctx->native_stack = !keel_carrier_on_coro_stack();
 #if defined(_WIN32)
     if (IsThreadAFiber()) {
         ctx->coro.ctx.fiber = GetCurrentFiber();
@@ -663,7 +686,21 @@ bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
         *converted = true;
     }
 #else
-    keel_carrier_copy_stack_bounds(ctx);
+    if (!ctx->native_stack) {
+        keel_carrier_copy_stack_bounds(ctx);
+    } else {
+#if defined(__APPLE__)
+        pthread_t self = pthread_self();
+        ctx->stack_bytes = pthread_get_stacksize_np(self);
+        ctx->stack_bottom = (char*)pthread_get_stackaddr_np(self) - ctx->stack_bytes;
+#elif defined(__linux__)
+        pthread_attr_t attrs;
+        if (!pthread_getattr_np(pthread_self(), &attrs)) {
+            (void)pthread_attr_getstack(&attrs, &ctx->stack_bottom, &ctx->stack_bytes);
+            pthread_attr_destroy(&attrs);
+        }
+#endif
+    }
 #endif
     return true;
 }
@@ -688,6 +725,7 @@ void keel_stack_first_entry(keel_machine_ctx_t* ctx) {
 }
 
 void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting) {
+    current_stack_limit = to->stack_limit;
 #if defined(_WIN32)
     if (fegetenv(&from->fp_env)) abort();
     SwitchToFiber(to->coro.ctx.fiber);

@@ -673,7 +673,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
     }
     for (; started < sched->num_workers; ++started) {
         ws_worker_t* worker = &sched->workers[started];
-        if (!keel_os_thread_start(&worker->thread, worker_main, worker)) goto fail;
+        if (!keel_os_worker_start(&worker->thread, worker_main, worker)) goto fail;
     }
     keel_os_mutex_lock(&sched->admission.gate);
     while (sched->started != started) {
