@@ -34,6 +34,8 @@ extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String,
 extern "c" fn keel_host_wasm_trace(project: i64, input: String, target: String, opt: i64,
                                  output: String, object: String, wasm_debug: i64, libraries: String, kir: String) -> i64
 extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, apply: i64, dry_run: i64) -> i64
+extern "c" fn keel_host_observed_build(project: i64, input: String, kir: String, output: String, object: String,
+    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
@@ -314,6 +316,8 @@ struct CliOptions {
     wasm_split_plan: String,
     apply_plan: bool,
     dry_run: bool,
+    obs_anchors: String,
+    verify_perf_lock: bool,
     wasm_static_manifest: String,
     wasm_base_url: String,
     definitions: i64,
@@ -348,10 +352,12 @@ struct CliOptions {
 fn print_usage() {
     println("Usage: keelc <command> [options]")
     println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
+    println("  check [file|project] --ci-governance [--governance-base=<ref>] [--governance-evidence=<path>] [--json]")
     println("  build [file|project] [-o <out>] [--release-symbols=none|line-tables] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [--sanitize=mem] [--timings] [--verify-llvm] [-- <args...>]")
     println("  test  [file|project] [--sanitize=mem[,quarantine]] [--sim] [--seed=N] [--shrink] [--track-alloc=<category>] [--json] [--doc] [--timings] [--verify-llvm]")
     println("  bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]")
+    println("  profile <fixture> [--metric <metric>] --json")
     println("  debug decode <packet> --symbols <dir> [--json]")
     println("  obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>")
     println("  fmt   [file|dir] [--check] [--stdin]")
@@ -445,6 +451,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
+        obs_anchors: "", verify_perf_lock: false,
         opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
         test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
         args_start: argc, emit_bmeta: false, emit_llvm: false,
@@ -503,6 +510,11 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         } else if str_starts_with(arg, "--release-symbols=") && str_eq(command, "build") {
             opts.release_symbols = option_value(arg, 18)
             opts.valid = str_eq(opts.release_symbols, "none") || str_eq(opts.release_symbols, "line-tables")
+        } else if str_eq(arg, "--verify-perf-lock") && str_eq(command, "build") {
+            opts.verify_perf_lock = true
+        } else if str_starts_with(arg, "--obs-anchors=") && str_eq(command, "build") {
+            opts.obs_anchors = option_value(arg, 14)
+            opts.valid = str_eq(opts.obs_anchors, "explicit") || str_eq(opts.obs_anchors, "service-boundaries")
         } else if str_eq(arg, "--release") {
             release = true
         } else if str_eq(arg, "-O0") || str_eq(arg, "--opt=0") {
@@ -603,6 +615,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
 
 fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
     return str_eq(command, "build") && str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
+        !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") &&
         !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
@@ -734,7 +747,7 @@ fn debug_object_path(project: i64, output: String) -> String {
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
     if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
-        str_eq(opts.release_symbols, "line-tables") {
+        str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
     }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
@@ -798,6 +811,9 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         let rc: i64 = if opts.wasm_trace {
             unsafe { keel_host_wasm_trace(project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir) }
+        } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
+            unsafe { keel_host_observed_build(project, input, kir, output, object_path, opts.opt_level, libraries,
+                flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables"))) }
         } else if wasm_target(opts.target) {
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
@@ -867,6 +883,10 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     if opts.wasm_trace && (!str_eq(command, "build") || !str_eq(opts.wasm_chunks, "single") ||
         (!str_eq(opts.target, "wasm32-unknown-unknown") && !str_eq(opts.target, "wasm64-unknown-unknown"))) {
         cli_error("--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build")
+        return 2
+    }
+    if (opts.verify_perf_lock || !str_eq(opts.obs_anchors, "")) && (wasm_target(opts.target) || opts.shared) {
+        cli_error("--obs-anchors and --verify-perf-lock require a native executable build")
         return 2
     }
     if (!str_eq(opts.wasm_split_plan, "") && (!str_eq(command, "build") || !str_eq(opts.wasm_chunks, "layered"))) ||
@@ -960,7 +980,7 @@ fn main() -> i64 {
         print_usage()
         return 0
     }
-    if str_eq(command, "check") && unsafe { keel_host_check_uses_tool(argc) } != 0 {
+    if str_eq(command, "check") && (any_arg_equals("--ci-governance") || unsafe { keel_host_check_uses_tool(argc) } != 0) {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
     if str_eq(command, "test") && test_uses_host_tool() {
@@ -974,7 +994,7 @@ fn main() -> i64 {
         str_eq(command, "fmt") || str_eq(command, "lint") || str_eq(command, "doc") ||
         str_eq(command, "inspect") || str_eq(command, "lsp") || str_eq(command, "tidy") ||
         str_eq(command, "cache") || str_eq(command, "wasm") ||
-        str_eq(command, "bench") || str_eq(command, "debug") || str_eq(command, "obs") {
+        str_eq(command, "bench") || str_eq(command, "debug") || str_eq(command, "obs") || str_eq(command, "profile") {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
     print_usage()

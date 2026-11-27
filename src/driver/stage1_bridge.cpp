@@ -837,4 +837,15 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
     return parse_snapshot(json);
 }
 
+std::string raw_stage1_snapshot(const std::string& entry_path, const ModuleLoader::Overlay* source,
+                                bool include_lints) {
+    const auto analyzer = effective_analyzer();
+    if (!analyzer || entry_path.empty()) return {};
+    std::optional<OverlayView> view;
+    if (source && !source->empty()) view.emplace(*source);
+    const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;
+    const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
+    return json ? json : "";
+}
+
 }  // namespace keel::driver

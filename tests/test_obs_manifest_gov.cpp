@@ -238,7 +238,7 @@ void test_governance() {
     check(count("E1901") == 2 && count("E1904") == 2);
 }
 
-void test_profile_cli(const std::filesystem::path& compiler) {
+void test_profile_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
     namespace fs = std::filesystem;
     namespace driver = keel::driver::detail;
     using keel::sema::JsonReader;
@@ -349,14 +349,39 @@ pub fn build_batch(items: i64) -> String {
         check(unmapped.at("profile").at("hot_sites").items().empty());
         write_profile(manifest.build_id, site.site_id);
     }
+
+    fs::copy_file(coro_fixture, root / "observed.keel");
+    const auto build_observed = [&](std::string option) {
+        return driver::run_process(compiler.string(), {"build", "observed.keel", "-O3", std::move(option),
+            "-o", "observed"}, root.string());
+    };
+    const auto initial = build_observed("--obs-anchors=explicit");
+    if (initial.status) std::cerr << initial.err;
+    check(initial.status == 0);
+    const auto observed = ObsManifest::from_json(driver::read_text_file(root / "observed.obs-manifest.json"));
+    const auto frame = std::ranges::find(observed.sites, "coro_stackless_demo.spill_child", &ObsSite::symbol);
+    check(frame != observed.sites.end() && frame->coro_frame_bytes.value_or(0) > 1024);
+    const auto lock = [&](uint64_t limit) {
+        write("keel.perf-lock.json", R"({"schema":"keel.perf-lock.v1","forbid_effects":[],"frame_budgets":[)"
+            R"({"symbol":"coro_stackless_demo.spill_child","opt_mode":"-O3","require_zero_stackful_fallbacks":true,"target":)" +
+            obs_detail::quote(observed.target) + ",\"max_coro_frame_bytes\":" + std::to_string(limit) + "}]}");
+    };
+    lock(*frame->coro_frame_bytes);
+    check(build_observed("--verify-perf-lock").status == 0);
+    lock(*frame->coro_frame_bytes - 1);
+    const auto rejected = build_observed("--verify-perf-lock");
+    check(rejected.status == 1 && rejected.err.find("exceeded") != std::string::npos);
+
+    const auto governance = driver::run_process(compiler.string(), {"check", "--ci-governance", "--ack-all", "--json"}, root.string());
+    check(governance.status == 1 && governance.out.find("E1901") != std::string::npos);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    check(argc == 2);
+    check(argc == 3);
     test_manifest();
     test_perf_lock();
     test_governance();
-    test_profile_cli(std::filesystem::absolute(argv[1]));
+    test_profile_cli(std::filesystem::absolute(argv[1]), argv[2]);
 }

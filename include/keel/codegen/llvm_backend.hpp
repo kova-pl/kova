@@ -51,6 +51,12 @@ struct KirModuleContracts {
     const WasmChunkLinkage* wasm_chunk = nullptr;
 };
 
+struct CoroFrameEvidence {
+    std::string symbol;
+    std::optional<uint64_t> frame_bytes;
+    bool stackful_fallback = false;
+};
+
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
 
@@ -81,6 +87,7 @@ struct CodegenOptions {
     const build::PathVirtualizer* path_virtualizer = nullptr;
     build::WasmTraceSymbols* wasm_trace = nullptr;
     bool instrument_wasm_trace = false;
+    std::vector<CoroFrameEvidence>* coro_frame_evidence = nullptr;
 };
 
 struct CodegenTimings {

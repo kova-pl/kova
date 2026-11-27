@@ -35,6 +35,9 @@ struct Options {
     bool apply_plan = false;
     bool dry_run = false;
     std::string keep_object;
+    std::string obs_anchors;
+    bool verify_perf_lock = false;
+    std::string profile_metric;
     std::string wasm_static_manifest;
     std::string wasm_base_url;
     std::string init_mode = "bin";

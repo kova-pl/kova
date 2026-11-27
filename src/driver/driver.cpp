@@ -3,6 +3,7 @@
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/ai_context.hpp"
+#include "keel/codegen/debug_decode.hpp"
 #include "check_tool.hpp"
 #include "c_interop.hpp"
 #include "doc_tool.hpp"
@@ -19,6 +20,7 @@
 #include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
+#include "keel/build/obs_manifest.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/wasm_chunks.hpp"
@@ -75,6 +77,7 @@
 
 namespace keel::driver {
 int run_obs_cli(int argc, char** argv);
+int run_ci_governance_cli(int argc, char** argv, const std::string& compiler);
 namespace {
 
 std::string current_executable_path(const char* argv0) {
@@ -133,6 +136,14 @@ bool enable_memory_sanitizer() {
 
 bool is_check_positional(const std::string_view argument) {
     return !argument.empty() && !argument.starts_with('-');
+}
+
+bool has_cli_option(int argc, char** argv, std::string_view option) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--") break;
+        if (std::string_view(argv[i]) == option) return true;
+    }
+    return false;
 }
 
 bool check_uses_host_tool(int argc, char** argv) {
@@ -312,12 +323,14 @@ void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file|dir|./...> [--all-targets] [--watch|--watch-once] [--watch-cycles=N]\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
+        << "  keelc check [file|project] --ci-governance [--governance-base=<ref>] [--governance-evidence=<path>] [--json]\n"
         << "  keelc init  [dir]\n"
         << "  keelc fetch [project_dir] [--update] [--offline]\n"
         << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [optimization] [--release-symbols=none|line-tables]\n"
         << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered] [--wasm-trace]\n"
         << "              [--wasm-split-plan=<path> [--apply-plan] [--dry-run]]\n"
+        << "              [--verify-perf-lock] [--obs-anchors=explicit|service-boundaries]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -335,6 +348,7 @@ void print_usage(std::ostream& out) {
         << "  keelc test  [dir_or_file] [--sanitize=mem[,quarantine]] [--doc] [--json]\n"
         << "              [--sim] [--seed=N] [--shrink] [--track-alloc=<category>]\n"
         << "  keelc bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n"
+        << "  keelc profile <fixture> [--metric <metric>] --json\n"
         << "  keelc debug decode <packet> --symbols <dir> [--json]\n"
         << "  keelc obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
@@ -355,7 +369,9 @@ int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  const WasmSplitBuild* split = nullptr);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
+std::string wasm_stage1_compiler();
 int run_bench(const Options& opts, const std::string& compiler);
+int run_profile(const Options& opts, const std::string& compiler);
 int run_test_json(int argc, char** argv);
 int run_test_program(const Options& opts, const std::string& executable);
 bool set_process_env(const char* key, const char* value);
@@ -398,6 +414,29 @@ int bench_cli(Options opts, int argc, char** argv) {
         return 2;
     }
     return run_bench(opts, dispatch_executable_path(argc, argv));
+}
+
+int profile_cli(Options opts, int argc, char** argv) {
+    opts.bench_iterations = 1;
+    opts.bench_warmup = 0;
+    opts.profile_metric = "evacuate_bytes";
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--json") opts.json_diag = true;
+        else if (arg == "--metric" && i + 1 < argc && argv[i + 1][0] != '-') opts.profile_metric = argv[++i];
+        else if (arg.starts_with("--metric=") && arg.size() > 9) opts.profile_metric = arg.substr(9);
+        else if (const auto level = build::parse_opt_flag(arg)) opts.opt_level = *level;
+        else if (opts.input_path.empty() && !arg.starts_with('-')) opts.input_path = arg;
+        else {
+            std::cerr << "usage: keelc profile <fixture> [--metric <metric>] --json\n";
+            return arg == "--help" || arg == "-h" ? 0 : 2;
+        }
+    }
+    if (opts.input_path.empty()) {
+        std::cerr << "usage: keelc profile <fixture> [--metric <metric>] --json\n";
+        return 2;
+    }
+    return run_profile(opts, dispatch_executable_path(argc, argv));
 }
 
 int debug_cli(Options opts, int argc, char** argv) {
@@ -753,6 +792,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
     if (sub == "wasm") return run_wasm_cli(argc, argv);
     if (sub == "obs") return run_obs_cli(argc, argv);
+    if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
@@ -777,6 +817,8 @@ int run_cli(int argc, char** argv) {
         if (doc_test)
             return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
     }
+    if (sub == "check" && has_cli_option(argc, argv, "--ci-governance"))
+        return run_ci_governance_cli(argc, argv, has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : wasm_stage1_compiler());
     if (sub == "check" && check_uses_host_tool(argc, argv))
         return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
     if (sub == "check") opts.command = Options::Command::Check;
@@ -896,6 +938,14 @@ int run_cli(int argc, char** argv) {
             opts.target_triple = std::string(arg.substr(9));
         } else if (arg == "--wasm-trace") {
             opts.wasm_trace = true;
+        } else if (arg == "--verify-perf-lock" && opts.command == Options::Command::Build) {
+            opts.verify_perf_lock = true;
+        } else if (arg.starts_with("--obs-anchors=") && opts.command == Options::Command::Build) {
+            opts.obs_anchors = arg.substr(14);
+            if (opts.obs_anchors != "explicit" && opts.obs_anchors != "service-boundaries") {
+                std::cerr << "invalid --obs-anchors (expected explicit|service-boundaries)\n";
+                return 2;
+            }
         } else if (arg.starts_with("--wasm-split-plan=") && arg.size() > 18) {
             opts.wasm_split_plan = arg.substr(18);
         } else if (arg == "--apply-plan") {
@@ -2105,12 +2155,127 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     return split ? finish_wasm_split(plan, destination, *split) : 0;
 }
 
+std::string observation_snapshot(const std::string& input, const ModuleLoader::Overlay* overlay) {
+    auto snapshot = raw_stage1_snapshot(input, overlay);
+    if (!snapshot.empty()) return snapshot;
+    const auto report = detail::run_process(wasm_stage1_compiler(), {"check", fs::absolute(input).string(), "--emit-sema-json"});
+    if (report.status != 0 || report.out.empty())
+        throw std::runtime_error("could not collect Stage-1 semantic evidence\n" + report.err);
+    return report.out;
+}
+
+std::string build_opt_name(int level) {
+    if (level == build::opt_size) return "-Os";
+    if (level == build::opt_min_size) return "-Oz";
+    return "-O" + std::to_string(level);
+}
+
+int finish_observed_build(const Options& opts, const std::string& output, const ProjectImportContext& project,
+                           const ModuleLoader::Overlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
+                           const codegen::KirSourceLocationTable* locations = nullptr) {
+    const auto snapshot = observation_snapshot(opts.input_path, overlay);
+    const auto sema = sema::JsonReader(snapshot).read();
+    for (const auto& diagnostic : sema.at("diagnostics").items())
+        if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
+    const auto root = wasm_project_root(opts.input_path, project);
+    build::ObsManifest manifest;
+    manifest.anchor_mode = opts.obs_anchors.empty() ? "explicit" : opts.obs_anchors;
+    manifest.target = opts.target_triple.empty()
+        ? std::string(native_target_arch) + "-" + std::string(native_target_os) : opts.target_triple;
+    manifest.build_id = codegen::executable_build_id(output);
+    if (manifest.build_id.empty()) manifest.build_id = "blake3:" + build::blake3_hex(read_wasm_input(output));
+
+    auto package = root.filename().string();
+    if (const auto& files = sema.at("files").items(); !files.empty())
+        package = files.front().at("package").text(package);
+    if (package.empty()) package = "program";
+    build::PathVirtualizer paths;
+    const auto prefix = "/keel-ws/" + package;
+    paths.add_mapping(root.generic_string(), prefix);
+    const auto virtual_file = [&](const std::string& path) {
+        if (build::obs_detail::virtual_path(path)) return path;
+        const auto absolute = fs::weakly_canonical(fs::path(opts.input_path).parent_path() / path).generic_string();
+        auto result = paths.virtualize(absolute);
+        return build::obs_detail::virtual_path(result) ? result : prefix + "/" + fs::path(path).filename().generic_string();
+    };
+    std::set<uint32_t> ids;
+    for (const auto& anchor : sema.at("obs_anchors").items()) {
+        const auto tier = anchor.at("tier").number<unsigned>().value_or(1);
+        if (tier == 2 && manifest.anchor_mode != "service-boundaries") continue;
+        const auto id = anchor.at("site_id").number<uint32_t>();
+        if (!id || !ids.insert(*id).second) continue;
+        manifest.sites.push_back({.site_id = *id, .tier = tier, .symbol = anchor.at("qualified_name").text(),
+            .virtual_file = virtual_file(anchor.at("file").text(opts.input_path)),
+            .line = anchor.at("line").number<uint32_t>().value_or(0)});
+    }
+    for (const auto& frame : frames) {
+        build::ObsSite site{.tier = 0, .symbol = frame.symbol, .virtual_file = virtual_file(opts.input_path),
+            .coro_frame_bytes = frame.frame_bytes, .stackful_fallback = frame.stackful_fallback};
+        if (frame.frame_bytes) site.coro_frame_includes_header_align = true;
+        if (locations) {
+            const auto loc = locations->functions.find(frame.symbol);
+            if (loc != locations->functions.end()) {
+                site.virtual_file = virtual_file(loc->second.file);
+                site.line = loc->second.first.line;
+            }
+        }
+        const auto& symbols = sema.at("symbols").items();
+        const auto symbol = std::ranges::find_if(symbols, [&](const auto& row) {
+            return row.at("kind").text() == "fn" && (row.at("qualified_name").text() == frame.symbol ||
+                (row.at("name").text() == frame.symbol && (site.line == 0 ||
+                    virtual_file(row.at("file").text()) == site.virtual_file)));
+        });
+        if (symbol != symbols.end()) {
+            site.symbol = symbol->at("qualified_name").text();
+            site.virtual_file = virtual_file(symbol->at("file").text());
+            site.line = symbol->at("line").number<uint32_t>().value_or(site.line);
+        }
+        const auto id = build::blake3_hex("coro-frame\n" + site.virtual_file + "\n" + frame.symbol);
+        std::from_chars(id.data(), id.data() + 8, site.site_id, 16);
+        while (site.site_id == 0 || !ids.insert(site.site_id).second) ++site.site_id;
+        manifest.sites.push_back(std::move(site));
+    }
+    const auto manifest_path = output + ".obs-manifest.json";
+    if (!write_atomic(manifest_path, manifest.to_json())) throw std::runtime_error("cannot write " + manifest_path);
+    if (!opts.verify_perf_lock) return 0;
+
+    auto lock = build::KeelPerfLock::from_json(read_wasm_input(root / "keel.perf-lock.json"));
+    for (auto& rule : lock.frame_budgets) {
+        build::TargetTriple target;
+        if (!build::TargetTriple::parse(rule.target, target) || target.abi != "gnu") continue;
+        if (target.arch == "arm64") target.arch = "aarch64";
+        if (target.os.starts_with("darwin") || target.os.starts_with("macosx")) target.os = "macos";
+        if (target.arch == native_target_arch && target.os == native_target_os) rule.target = manifest.target;
+    }
+    bool passed = true;
+    for (const auto& effect : lock.check_effects(snapshot)) {
+        if (effect.passed()) continue;
+        std::cerr << "perf-lock: " << effect.symbol << " " << effect.effect << ": "
+                  << (effect.observed ? "forbidden effect" : "missing semantic evidence") << '\n';
+        passed = false;
+    }
+    const auto opt = build_opt_name(opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
+    for (const auto& frame : lock.check_frames(manifest, manifest.target, opt)) {
+        if (frame.passed) continue;
+        std::cerr << "perf-lock: " << frame.symbol << ": " << frame.status;
+        if (frame.coro_frame_bytes) std::cerr << " (" << *frame.coro_frame_bytes << " B)";
+        std::cerr << '\n';
+        passed = false;
+    }
+    return passed ? 0 : 1;
+}
+
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split) {
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
+    const bool observe = opts.verify_perf_lock || !opts.obs_anchors.empty();
+    if (observe && (is_wasm || opts.shared_library || opts.command != Options::Command::Build)) {
+        std::cerr << "--obs-anchors and --verify-perf-lock require a native executable build\n";
+        return 2;
+    }
     if (opts.wasm_trace && (layered || opts.command != Options::Command::Build ||
         (opts.target_triple != wasm32_target_triple && opts.target_triple != "wasm64-unknown-unknown"))) {
         std::cerr << "--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build\n";
@@ -2394,6 +2559,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
 
     // 4. Static LLVM 23 + Embedded LLD 23 Backend
     codegen::LlvmBackend backend;
+    std::vector<codegen::CoroFrameEvidence> coro_frames;
     codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt,
                                        .opt_level = opts.opt_level,
                                        .coro_mode = selected_coro_mode(),
@@ -2402,6 +2568,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                                        .wasm_debug = opts.wasm_debug};
     if (opts.release_symbols == build::ReleaseSymbols::LineTables)
         codegen_opts.release_symbols = codegen::CodegenOptions::ReleaseSymbols::LineTables;
+    if (observe) codegen_opts.coro_frame_evidence = &coro_frames;
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
@@ -2494,6 +2661,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     }
     const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
     std::string err;
+#if defined(__linux__)
+    if (observe) eff.extra_libs.emplace_back("--build-id");
+#endif
     if (is_wasm) codegen::append_wasm_runtime_libraries(eff.target_triple, eff.extra_libs);
     if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
         std::cerr << "error[E0301]: " << err << "\n";
@@ -2526,6 +2696,15 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     if (!linked) {
         std::cerr << "error[E0302]: " << err << "\n";
         return 1;
+    }
+    if (observe) {
+        try {
+            eff.target_triple.clear();
+            return finish_observed_build(eff, bin_path, project, overlay, coro_frames);
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
     }
 
     if (eff.command == Options::Command::Test) return run_test_program(eff, bin_path);
@@ -2887,6 +3066,7 @@ struct BenchResult {
     std::vector<uint64_t> instructions;
     std::string pmu_reason;
     std::string baseline_diff = "{\"status\":\"not_requested\"}";
+    int64_t start_ns = 0, end_ns = 0;
     int exit_code = 0;
 };
 
@@ -2996,7 +3176,7 @@ void print_bench_json(const Options& opts, const BenchResult& result, uint64_t s
     out << ",\"baseline_diff\":" << result.baseline_diff << "}}\n";
 }
 
-int run_bench(const Options& opts, const std::string& compiler) {
+BenchResult collect_bench(const Options& opts, const std::string& compiler) {
 #if defined(_WIN32)
     constexpr auto program_name = "program.exe";
     constexpr auto discard = "NUL";
@@ -3011,8 +3191,7 @@ int run_bench(const Options& opts, const std::string& compiler) {
     };
     BenchResult result;
     const int level = opts.opt_level < 0 ? 3 : opts.opt_level;
-    result.optimization = level == build::opt_size ? "-Os" : level == build::opt_min_size ? "-Oz" :
-        "-O" + std::to_string(level);
+    result.optimization = build_opt_name(level);
     result.coro_mode = level == 0 ? "stackful" : "stackless";
     if (selected_coro_mode() == codegen::CoroMode::Stackful) result.coro_mode = "stackful";
     if (selected_coro_mode() == codegen::CoroMode::Stackless) result.coro_mode = "stackless";
@@ -3089,7 +3268,8 @@ int run_bench(const Options& opts, const std::string& compiler) {
         result.missing.emplace_back("benchmark_execution");
         result.exit_code = 1;
     }
-    const auto end = Clock::now();
+    result.start_ns = mono_ns(start);
+    result.end_ns = mono_ns(Clock::now());
     std::ranges::sort(result.latency);
     if (result.logical_samples != opts.bench_iterations) {
         result.missing.emplace_back("logical_counters");
@@ -3106,8 +3286,13 @@ int run_bench(const Options& opts, const std::string& compiler) {
             result.exit_code = 1;
         }
     }
+    return result;
+}
+
+int run_bench(const Options& opts, const std::string& compiler) {
+    const auto result = collect_bench(opts, compiler);
     if (opts.json_diag) {
-        print_bench_json(opts, result, mono_ns(start), mono_ns(end));
+        print_bench_json(opts, result, result.start_ns, result.end_ns);
     } else {
         std::cout << "bench " << opts.input_path << " (" << result.optimization << ", "
                   << result.logical_samples << "/" << opts.bench_iterations << " counter samples)\n";
@@ -3121,6 +3306,40 @@ int run_bench(const Options& opts, const std::string& compiler) {
         if (!opts.bench_baseline.empty()) std::cout << "  baseline " << result.baseline_diff << '\n';
         if (opts.bench_pmu && !result.pmu_reason.empty()) std::cout << "  PMU " << result.pmu_reason << '\n';
     }
+    return result.exit_code;
+}
+
+int run_profile(const Options& opts, const std::string& compiler) {
+#define KEEL_PROFILE_METRIC(name) #name,
+    constexpr std::string_view metrics[]{KEEL_PERF_TOTALS(KEEL_PROFILE_METRIC) KEEL_PERF_PEAKS(KEEL_PROFILE_METRIC)
+        KEEL_PERF_FINAL_VALUES(KEEL_PROFILE_METRIC)};
+#undef KEEL_PROFILE_METRIC
+    const auto& metric = opts.profile_metric;
+    if (std::ranges::find(metrics, metric) == std::end(metrics)) {
+        std::cerr << "unknown profile metric: " << metric << '\n';
+        return 2;
+    }
+    const auto result = collect_bench(opts, compiler);
+    const auto measurement = result.counters.find(metric);
+    const bool available = measurement != result.counters.end();
+    const auto missing = available ? "site_attribution" : "logical_counter";
+    if (!opts.json_diag) {
+        std::cout << metric << ' ';
+        if (available) write_bench_counter(std::cout, measurement->second);
+        else std::cout << "unavailable";
+        std::cout << '\n';
+        return result.exit_code;
+    }
+    using doc_detail::json_quote;
+    auto& out = std::cout;
+    out << "{\"schema_version\":1,\"build_id\":" << json_quote(result.build_id)
+        << ",\"status\":\"" << (available ? "partial" : "unavailable") << "\",\"metric\":" << json_quote(metric)
+        << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << result.start_ns << ",\"end_mono_ns\":" << result.end_ns
+        << "},\"dropped\":0,\"missing\":[" << json_quote(missing) << "]},\"hot_sites\":[],\"data\":{\"value\":";
+    if (available) write_bench_counter(out, measurement->second);
+    else out << "null";
+    out << ",\"fixture_digest\":" << json_quote(result.fixture_digest) << ",\"target\":" << json_quote(result.target)
+        << ",\"optimization\":" << json_quote(result.optimization) << ",\"coro_mode\":" << json_quote(result.coro_mode) << "}}\n";
     return result.exit_code;
 }
 
@@ -4402,11 +4621,11 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
     constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs",
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs", "profile",
     };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {
-        if (command == "check")
+        if (command == "check" && !has_cli_option(argc, argv, "--ci-governance"))
             return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
         return run_cli(argc, argv);
     } catch (const std::exception& error) {
@@ -4742,6 +4961,48 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
     const auto& project = host_project(handle);
     try {
         return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    const auto& project = host_project(handle);
+    try {
+        Options options;
+        options.input_path = input;
+        options.target_triple.clear();
+        options.obs_anchors = anchors;
+        options.verify_perf_lock = verify_lock != 0;
+        options.opt_level = static_cast<int>(opt);
+        sema::TypePool types;
+        ir::IrModule module;
+        codegen::KirModuleContracts contracts;
+        codegen::KirSourceLocationTable locations;
+        std::vector<codegen::CoroFrameEvidence> frames;
+        std::string error;
+        if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
+            throw std::runtime_error(error);
+        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-observed-");
+        const auto object = *keep_object ? std::string(keep_object) : (scratch.path / "program.o").string();
+        auto link = self_link ? codegen::LlvmBackend::bootstrap_link_libraries() : std::vector<std::string>{};
+        std::istringstream requested(libraries);
+        for (std::string library; std::getline(requested, library);)
+            if (!library.empty()) link.push_back(std::move(library));
+#if defined(__linux__)
+        link.emplace_back("--build-id");
+#endif
+        codegen::LlvmBackend backend;
+        const codegen::CodegenOptions codegen_options{.opt_level = options.opt_level, .verify_llvm = true,
+            .contracts = &contracts, .release_symbols = release_symbols ? codegen::CodegenOptions::ReleaseSymbols::LineTables :
+                codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames};
+        if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
+            !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
+            throw std::runtime_error(error);
+        return finish_observed_build(options, output, {project.root, project.x_dependency}, &project.overlay, frames, &locations);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

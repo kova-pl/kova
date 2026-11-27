@@ -313,6 +313,15 @@ std::string decode_crash_packet_json(std::string_view packet_path, std::string_v
     decode_frames(report, crash, kind, fs::path(symbols_dir));
     return std::move(report).finish();
 }
+std::string executable_build_id(std::string_view path) {
+    auto object = ObjectFile::createObjectFile(llvm::StringRef(path));
+    if (!object) {
+        llvm::consumeError(object.takeError());
+        return {};
+    }
+    return llvm::toHex(object_id(*object->getBinary()), /*LowerCase=*/true);
+}
+
 }  // namespace keel::codegen
 
 extern "C" const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir) {

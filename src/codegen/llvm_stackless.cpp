@@ -870,7 +870,7 @@ std::unordered_set<std::string> infer_stackless_functions(llvm::Module& module) 
 }
 
 bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out,
-                                  bool wasm_entry, bool compact_wasm) {
+                                  bool wasm_entry, bool compact_wasm, bool collect_frames) {
     Analysis analysis;
     analyze_module(module, analysis);
     SmallVector<Function*, 16> annotated, spawn_roots;
@@ -933,6 +933,7 @@ bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::s
     contexts.reserve(ordered.size());
     for (Function* original : ordered) {
         CloneContext context = create_clone(original, sink, explicit_slab.contains(original));
+        if (collect_frames) context.clone->addFnAttr(kCoroFrameOrigin, original->getName());
         clones[original] = context.clone;
         contexts.push_back(context);
     }

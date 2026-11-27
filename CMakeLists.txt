@@ -462,7 +462,7 @@ add_library(keel_obs STATIC src/obs/obs_client.cpp)
 target_include_directories(keel_obs PUBLIC include)
 keel_enable_warnings(keel_obs)
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp src/driver/host_process.cpp
-    src/driver/stage1_bridge.cpp src/driver/obs_tool.cpp)
+    src/driver/stage1_bridge.cpp src/driver/obs_tool.cpp src/driver/governance_tool.cpp)
 target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime PRIVATE keel_obs)
 keel_enable_warnings(keel_driver)
 
@@ -627,7 +627,8 @@ target_link_libraries(keelc_ephemeral_probe_tests PRIVATE keel_build)
 target_link_libraries(keelc_obs_client_cursor_tests PRIVATE keel_obs keel_rt keel_rt_obs_stub)
 add_dependencies(keelc_obs_client_cursor_tests keelc)
 add_test(NAME keelc_wasm_split_tests COMMAND keelc_wasm_split_tests)
-add_test(NAME keelc_obs_manifest_gov_tests COMMAND keelc_obs_manifest_gov_tests "${_keel_public_exe}")
+add_test(NAME keelc_obs_manifest_gov_tests COMMAND keelc_obs_manifest_gov_tests "${_keel_public_exe}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel")
 add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
     "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests")
 add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")

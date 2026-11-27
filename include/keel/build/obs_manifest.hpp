@@ -157,6 +157,7 @@ struct ObsManifest {
         out.imbue(std::locale::classic());
         out << "{\"schema\":" << quote(schema) << ",\"build_id\":" << quote(build_id)
             << ",\"target\":" << quote(target) << ",\"anchor_mode\":" << quote(anchor_mode)
+            << ",\"stackful_fallbacks\":" << std::ranges::count(sites, true, &ObsSite::stackful_fallback)
             << ",\"sites\":[";
         bool first = true;
         for (const auto* site : ordered) {

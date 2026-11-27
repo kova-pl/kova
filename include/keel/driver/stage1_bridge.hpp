@@ -196,5 +196,7 @@ struct Stage1FormatResult {
     const std::string& entry_path,
     const ModuleLoader::Overlay* overlay = nullptr,
     bool include_lints = true);
+[[nodiscard]] std::string raw_stage1_snapshot(const std::string& entry_path,
+    const ModuleLoader::Overlay* source = nullptr, bool include_lints = false);
 
 }  // namespace keel::driver

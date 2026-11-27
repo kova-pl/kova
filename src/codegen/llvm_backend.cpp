@@ -4335,6 +4335,36 @@ void instrument_wasm_trace(llvm::Module& module) {
     }
 }
 
+void collect_coro_frame_evidence(llvm::Module& module, std::vector<CoroFrameEvidence>& output) {
+    std::map<std::string, CoroFrameEvidence> records;
+    const auto record = [&](llvm::StringRef linker_symbol) -> CoroFrameEvidence& {
+        linker_symbol.consume_front("keel_fn_");
+        auto [result, inserted] = records.try_emplace(linker_symbol.str());
+        if (inserted) result->second.symbol = result->first;
+        return result->second;
+    };
+    for (auto& fn : module) {
+        auto* frame = fn.hasFnAttribute(kCoroFrameOrigin) ?
+            &record(fn.getFnAttribute(kCoroFrameOrigin).getValueAsString()) : nullptr;
+        for (auto& block : fn) for (auto& instruction : block) {
+            const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+            if (!call) continue;
+            const auto* callee = call->getCalledFunction();
+            if (!callee) continue;
+            const auto name = callee->getName();
+            if (frame && (name == "keel_async_frame_alloc" || name == "keel_async_slab_alloc")) {
+                if (const auto* size = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(call->arg_size() - 1)))
+                    frame->frame_bytes = std::max(frame->frame_bytes.value_or(0), size->getZExtValue());
+            } else if (name == "keel_vthread_spawn_native" && call->arg_size() == 3) {
+                const auto* root = llvm::dyn_cast<llvm::Function>(call->getArgOperand(1)->stripPointerCasts());
+                record(root ? root->getName() : fn.getName()).stackful_fallback = true;
+            }
+        }
+    }
+    output.clear();
+    for (auto& [_, evidence] : records) output.push_back(std::move(evidence));
+}
+
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, const CodegenOptions& opts,
@@ -4419,9 +4449,11 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         const auto* chunk = contracts ? contracts->wasm_chunk : nullptr;
         const bool compact_wasm = module->getTargetTriple().isWasm() && optimize_size && !opts.wasm_debug;
         if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out,
-                                        chunk && chunk->exports.contains("main"), compact_wasm)) return nullptr;
+                                        chunk && chunk->exports.contains("main"), compact_wasm,
+                                        opts.coro_frame_evidence != nullptr)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
+    if (opts.coro_frame_evidence) collect_coro_frame_evidence(*module, *opts.coro_frame_evidence);
     if (opts.instrument_wasm_trace) instrument_wasm_trace(*module);
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
         for (auto& fn : *module) {
