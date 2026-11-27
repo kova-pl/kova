@@ -1283,6 +1283,45 @@ void test_check_all_targets(const std::string& compiler) {
             "--all-targets JSON summary is inconsistent");
 }
 
+void test_stage1_comptime_companion(const std::string& compiler) {
+    FixtureDirectory fixture;
+    const auto producer = fixture.write("lib/api.keel", R"(package api
+comptime fn helper(n: i64) -> i64 { return n + 1 }
+pub comptime fn answer(n: i64) -> i64 { return helper(n) }
+)");
+    const auto consumer = fixture.write("lib/main.keel", R"(package consumer
+import api
+fn main() -> i64 {
+    assert_eq(comptime answer(40), 42)
+    return 0
+}
+)");
+    const auto header_path = producer.parent_path() / "api.bmeta";
+    const auto companion_path = producer.parent_path() / "api.comptime";
+    using keel::driver::detail::shell_quote;
+    const auto export_header = [&] {
+        const auto command = shell_quote(compiler) + " check " + shell_quote(producer.string()) +
+            " --emit-bmeta > " + shell_quote(header_path.string());
+        require(std::system(command.c_str()) == 0, "Stage-1 could not export comptime metadata");
+    };
+    export_header();
+    const auto header = read_file(header_path);
+    const auto companion = read_file(companion_path);
+    require(header.find("comptime_body") == std::string::npos,
+            "the executable comptime body must be stored outside .bmeta");
+
+    fixture.write("lib/api.keel", R"(package api
+comptime fn helper(n: i64) -> i64 { return n + 2 }
+pub comptime fn answer(n: i64) -> i64 { return helper(n) }
+)");
+    export_header();
+    require(read_file(header_path) == header && read_file(companion_path) != companion,
+            "changing a private comptime function must refresh its executable asset and preserve the header");
+    fs::rename(producer, fixture.path / "producer.keel");
+    const auto result = keel::driver::detail::run_process(compiler, {"run", consumer.string()});
+    require(result.status == 0, result.out + result.err);
+}
+
 void test_memory_sanitizer_cli(const std::string& compiler) {
     FixtureDirectory fixture;
     const auto main = fixture.write("main.keel", R"(package sanitize_demo
@@ -1529,6 +1568,7 @@ int main(int argc, char** argv) {
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler);
         test_stage1_body_snapshot(compiler);
+        test_stage1_comptime_companion(compiler);
         test_memory_sanitizer_cli(compiler);
         test_check_raw_modes(compiler);
         test_check_watch(compiler);

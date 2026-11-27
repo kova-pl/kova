@@ -2667,6 +2667,23 @@ extern "C" const char* keel_host_source_path(int64_t handle, const char* candida
 }
 
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
+    if (path && fs::path(path).extension() == ".bmeta") {
+        // The loader supplies the resolved absolute path even when its
+        // diagnostics use a path relative to the program entry.
+        thread_local std::string metadata;
+        constexpr uint64_t metadata_limit = 64ull * 1024 * 1024;
+        const auto asset_path = fs::path(path).replace_extension(".comptime");
+        const auto asset = read_binary_file(asset_path, metadata_limit);
+        if (!asset.empty()) {
+            metadata = read_binary_file(path, metadata_limit);
+            std::string_view header(metadata);
+            if (header.ends_with('\n')) header.remove_suffix(1);
+            if (header.ends_with('\r')) header.remove_suffix(1);
+            const auto prefix = build::blake3_hex(header) + "\n";
+            if (asset.starts_with(prefix)) metadata = asset.substr(prefix.size());
+            return metadata.c_str();
+        }
+    }
     if (!handle) return "";
     const auto& overlay = host_project(handle).overlay;
     const auto found = overlay.find(fs::path(path).make_preferred().string());
