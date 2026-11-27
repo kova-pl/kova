@@ -17,6 +17,20 @@ function run(binary, args) {
   assert.equal(result.status, 0, [binary, ...args, result.stdout, result.stderr].join(" "))
 }
 
+function wasmClang() {
+  if (process.env.CLANG) return process.env.CLANG
+  const candidates = ["clang", "clang-23"]
+  if (process.env.LLVM_ROOT) candidates.push(join(process.env.LLVM_ROOT, "bin", "clang"))
+  if (process.platform === "darwin") {
+    candidates.push("/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang")
+  }
+  for (const compiler of candidates) {
+    const targets = spawnSync(compiler, ["--print-targets"], {encoding: "utf8"})
+    if (targets.status === 0 && /\bwasm32\b/.test(targets.stdout)) return compiler
+  }
+  assert.fail("set CLANG to a compiler with the wasm32 target")
+}
+
 test("live WASM reports one first touch with its active caller across interaction phases", async () => {
   const work = await mkdtemp(join(tmpdir(), "keel-trace-"))
   try {
@@ -54,10 +68,11 @@ EXPORT void overflow(void) {
 `)
     const args = ["--target=wasm32-unknown-unknown", "-std=c11", "-ffreestanding", "-fno-builtin",
       "-Oz", "-Wall", "-Wextra", "-Werror", "-I" + join(root, "include")]
+    const clang = wasmClang()
     const sources = [harness, join(root, "src/runtime/rt_wasm_trace.c")]
     const objects = sources.map((source, index) => {
       const object = join(work, `trace-${index}.o`)
-      run(process.env.CLANG || "clang", [...args, "-c", source, "-o", object])
+      run(clang, [...args, "-c", source, "-o", object])
       return object
     })
     run(process.env.WASM_LD || "wasm-ld", ["--no-entry", "--export-dynamic", ...objects, "-o", binary])
