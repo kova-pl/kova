@@ -40,6 +40,14 @@ int64_t keel_wall_now_ns(void) {
     return (int64_t)(now.seconds * nanos_per_second + now.nanoseconds);
 }
 
+typedef struct {
+    void* bytes;
+    size_t capacity;
+} random_scratch_t;
+
+/* The synchronous random import lowers its list<u8> via cabi_realloc. */
+static const random_scratch_t* random_scratch;
+
 /* Canonical ABI list storage comes from the same heap as the Keel runtime. */
 KEEL_WASM_HOST_EXPORT(cabi_realloc)
 void* cabi_realloc(void* old, size_t old_size, size_t alignment, size_t new_size) {
@@ -51,6 +59,11 @@ void* cabi_realloc(void* old, size_t old_size, size_t alignment, size_t new_size
         return (void*)(uintptr_t)alignment; /* aligned sentinel for empty lists */
     }
     if (old_size == new_size) return old;
+    if (random_scratch && !old_size && alignment == 1 && new_size <= random_scratch->capacity) {
+        void* bytes = random_scratch->bytes;
+        random_scratch = NULL;
+        return bytes;
+    }
     void* bytes = keel_wasm_aligned_alloc(alignment, new_size);
     if (!bytes) keel_trap("canonical ABI allocation failed");
     if (old_size) {
@@ -72,22 +85,38 @@ int32_t keel_crypto_random_buffer(int64_t out) {
     if (!out) return KEEL_CRYPTO_INVALID;
     char* bytes = keel_bytes_data(out);
     const size_t count = (size_t)keel_bytes_capacity(out);
-    wipe_bytes(bytes, (size_t)keel_bytes_len(out));
-    keel_bytes_commit(out, 0);
-    if (count == 0) return 0;
+    for (size_t offset = 0; offset < count;) {
+        const size_t remaining = count - offset;
+        const size_t chunk = remaining > 4096 ? 4096 : remaining;
+        void* scratch = keel_wasm_aligned_alloc(1, chunk);
+        if (!scratch) goto failed;
 
-    wasi_byte_list_t random;
-    wasi_get_random_bytes(count, &random);
-    void* result = (void*)(uintptr_t)random.address;
-    const bool complete = result && random.length == count;
-    if (result && random.length) {
-        if (complete) memcpy(bytes, result, count);
-        wipe_bytes(result, random.length);
-        free(result);
+        const random_scratch_t reservation = {scratch, chunk};
+        const random_scratch_t* previous = random_scratch;
+        random_scratch = &reservation;
+        wasi_byte_list_t random = {0};
+        wasi_get_random_bytes(chunk, &random);
+        random_scratch = previous;
+
+        void* result = (void*)(uintptr_t)random.address;
+        const bool complete = result && random.length == chunk;
+        if (complete) memcpy(bytes + offset, result, chunk);
+        if (result && result != scratch && random.length) {
+            wipe_bytes(result, random.length);
+            free(result);
+        }
+        wipe_bytes(scratch, chunk);
+        free(scratch);
+        if (!complete) goto failed;
+        offset += chunk;
     }
-    if (!complete) return KEEL_CRYPTO_SYSTEM;
     keel_bytes_commit(out, (int64_t)count);
     return 0;
+
+failed:
+    wipe_bytes(bytes, count);
+    keel_bytes_commit(out, 0);
+    return KEEL_CRYPTO_SYSTEM;
 }
 
 WASI_IMPORT("wasi:cli/stdout@0.2.0", "get-stdout")
