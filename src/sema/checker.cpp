@@ -3256,8 +3256,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return res_.types.make_option(vt);
                         }
                         const auto generic = generic_fns_.find(name);
-                        const auto* gdecl = qualified ? (qualified->type_params.empty() ? nullptr : qualified) :
+                        const auto* direct = res_.symbols.lookup_fn(name);
+                        auto* gdecl = qualified ? (qualified->type_params.empty() ? nullptr : qualified) :
                             (generic == generic_fns_.end() ? nullptr : generic->second);
+                        if (!qualified && direct && direct->defining_pkg == current_pkg_ && gdecl &&
+                            fn_owners_.at(gdecl) != current_pkg_) gdecl = nullptr;
                         if (gdecl) {
                             std::vector<SemTypeId> targs;
                             if (!id_e->type_args.empty()) {
@@ -3293,7 +3296,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
-                        if (const auto* fn = res_.symbols.lookup_fn(name);
+                        if (const auto* fn = direct;
                             fn && (!qualified || fn->defining_pkg == reference->package)) {
                             if (fn->is_extern && fn->extern_abi == "c" && !in_unsafe_) {
                                 diag_.error("E0224", node.span,

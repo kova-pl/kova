@@ -372,9 +372,11 @@ bool Checker::match_isolate(const FunctionReference& reference) const {
     if (reference.name != "isolate") return false;
     if (!reference.package.empty())
         return reference.package == "std.err" && qualified_functions_.contains("std.err.isolate");
-    if (const auto* fn = res_.symbols.lookup_fn(reference.name)) return fn->defining_pkg == "std.err";
+    const auto* fn = res_.symbols.lookup_fn(reference.name);
+    if (fn && fn->defining_pkg == current_pkg_) return fn->defining_pkg == "std.err";
     if (const auto generic = generic_fns_.find(reference.name); generic != generic_fns_.end())
         return fn_owners_.at(generic->second) == "std.err";
+    if (fn) return fn->defining_pkg == "std.err";
     // The unqualified intrinsic is available without importing std.err.
     return true;
 }
