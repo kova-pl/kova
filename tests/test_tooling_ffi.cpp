@@ -380,16 +380,14 @@ pub trait Contract { type Item }
             "libkeel_demo_stage0.so";
 #endif
         const auto stage0_header = fixtures.path / "keel_demo_stage0.h";
-        const auto stage0_source = fixtures.write(
-            "stage0_shared.keel",
-            "@repr(c) pub struct CPoint { x: i64, y: i64 }\n"
-            "@export(\"stage0_alias\") fn stage0_alias(value: i64) -> i64 { value + 1 }\n"
-            "@export fn stage0_point(p: CPoint) -> CPoint { p }\n");
-        const auto stage0 = cli({"build", "--shared", stage0_source.string(), "-o",
+        const auto stage0 = cli({"build", "--shared", shared_fixture.string(), "-o",
                                  stage0_library.string(), "--emit-c-header", stage0_header.string()});
         require(stage0.status == 0 && fs::is_regular_file(stage0_library) &&
                     fs::is_regular_file(stage0_header),
                 "the C++ driver --shared path must emit both outputs: " + stage0.err);
+        const auto stage0_declarations = read(stage0_header);
+        require(stage0_declarations.find("int64_t keel_fib_runtime(int64_t n);") != std::string::npos,
+                "the C++ driver shared header is missing keel_fib_runtime");
 
         const auto shared_declarations = read(shared_header);
         for (const auto declaration : {
@@ -452,6 +450,36 @@ pub trait Contract { type Item }
         }
         require(nm.out.find(" main") == std::string::npos,
                 "shared library must not export main");
+#endif
+        require(nm.out.find("keel_fn_") == std::string::npos &&
+                    nm.out.find("keel_arena_") == std::string::npos &&
+                    nm.out.find("keel_chunk_") == std::string::npos,
+                "shared library must not publish Keel implementation symbols");
+
+        const auto main_source = fixtures.write(
+            "shared_with_main.keel",
+            "@export fn shared_value(value: i64) -> i64 { value + 1 }\n"
+            "fn main() -> i64 { return 7 }\n");
+        const auto main_library = fixtures.path /
+#if defined(_WIN32)
+            "shared_with_main.dll";
+#elif defined(__APPLE__)
+            "libshared_with_main.dylib";
+#else
+            "libshared_with_main.so";
+#endif
+        check({"build", "--shared", main_source.string(), "-o", main_library.string()});
+#if defined(__APPLE__)
+        const auto main_nm = run_process(find_program("nm"), {"-gU", main_library.string()});
+        require(main_nm.status == 0 && main_nm.out.find("_shared_value") != std::string::npos &&
+                    main_nm.out.find("_main") == std::string::npos,
+                "shared libraries must not emit a C main wrapper");
+#elif !defined(_WIN32)
+        const auto main_nm =
+            run_process(find_program("nm"), {"-D", "--defined-only", main_library.string()});
+        require(main_nm.status == 0 && main_nm.out.find("shared_value") != std::string::npos &&
+                    main_nm.out.find(" main") == std::string::npos,
+                "shared libraries must not emit a C main wrapper");
 #endif
 
         struct CPoint {
