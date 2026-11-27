@@ -4434,7 +4434,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-shared");
     arg_storage.push_back("--eh-frame-hdr");
     arg_storage.push_back("--gc-sections");
-    arg_storage.push_back("--exclude-libs,ALL");
+    arg_storage.push_back("--exclude-libs=ALL");
     arg_storage.push_back("-soname");
     arg_storage.push_back(basename);
     arg_storage.push_back("-o");
