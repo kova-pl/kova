@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -526,6 +526,7 @@ verify_fmt() {
         "$fixtures/core_i7_pos_annotations_comptime.keel" \
         "$fixtures/core_i38_pos_templates.keel" \
         "$fixtures/core_i41_pos_patterns_guards.keel" \
+        "$fixtures/struct_field_defaults.keel" \
         "$fixtures/generic_static_trait_call.keel" \
         "$examples/backend_service/main.keel"; do
         label="${source#"$root_dir"/}"
@@ -538,6 +539,80 @@ verify_fmt() {
             ((failures += 1))
         fi
     done
+}
+
+verify_struct_field_defaults_bmeta() {
+    local fixture_dir="$fixtures/struct_field_defaults_cross_pkg"
+    local package_dir=struct-defaults-bmeta
+    local baseline changed_fingerprint
+    mkdir -- "$package_dir"
+    cp -- "$fixture_dir/lib.keel" "$fixture_dir/main.keel" "$fixture_dir/neg_private.keel" "$package_dir/"
+
+    ((total += 1))
+    if emit_bmeta "$package_dir/lib.keel" "$package_dir/lib.bmeta" &&
+        grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.bmeta" &&
+        grep -Fq '"name":"tls","type":"bool","default":"false"' "$package_dir/lib.bmeta"; then
+        printf 'PASS check --emit-bmeta %s\n' "${fixture_dir#"$root_dir"/}/lib.keel"
+    else
+        printf 'FAIL check --emit-bmeta %s (default metadata missing)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+        return
+    fi
+
+    mv -- "$package_dir/lib.keel" "$package_dir/lib.source"
+    verify run "$package_dir/main.keel" 0 '' "$fixture_dir/main.stdout"
+    verify check "$package_dir/neg_private.keel" 1 E0212
+
+    sed 's/pub port: i64 = 5432,/pub port: i64 = 5433,/' "$package_dir/lib.source" > "$package_dir/changed.keel"
+    if ! grep -Fxq '    pub port: i64 = 5433,' "$package_dir/changed.keel"; then
+        printf 'FAIL check --emit-bmeta %s (could not edit the public default)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+        return
+    fi
+    ((total += 1))
+    if ! emit_bmeta "$package_dir/changed.keel" "$package_dir/changed.bmeta"; then
+        printf 'FAIL check --emit-bmeta %s (changed default)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+        return
+    fi
+    baseline=$(bmeta_fingerprint "$package_dir/lib.bmeta") || baseline=
+    changed_fingerprint=$(bmeta_fingerprint "$package_dir/changed.bmeta") || changed_fingerprint=
+    if [[ ! $baseline =~ ^[[:xdigit:]]{16}$ || ! $changed_fingerprint =~ ^[[:xdigit:]]{16}$ ]]; then
+        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+    elif [[ $baseline == "$changed_fingerprint" ]]; then
+        printf 'FAIL check --emit-bmeta %s (default edit kept fingerprint %s)\n' "${fixture_dir#"$root_dir"/}/lib.keel" "$baseline" >&2
+        ((failures += 1))
+    else
+        printf 'PASS check --emit-bmeta %s (default edit changed fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel"
+    fi
+}
+
+verify_struct_field_defaults() {
+    verify run "$fixtures/struct_field_defaults.keel" 0
+    verify check "$fixtures/struct_field_defaults_neg.keel" 1 E0202
+    verify check "$fixtures/struct_field_defaults_neg_missing.keel" 1 E0202
+    verify check "$fixtures/struct_field_defaults_neg_impure.keel" 1 E0804
+
+    local fixture_dir="$fixtures/struct_field_defaults_cross_pkg"
+    verify run "$fixture_dir/main.keel" 0
+    verify check "$fixture_dir/neg_private.keel" 1 E0212
+    verify_struct_field_defaults_bmeta
+
+    if $stage0_only; then
+        return
+    fi
+
+    verify_stage1 run "$fixtures/struct_field_defaults_context.keel" 0
+
+    ((total += 1))
+    if "$stage1" fmt --check "$fixtures/struct_field_defaults.keel" >fmt.stdout 2>fmt.stderr; then
+        printf 'PASS fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel"
+    else
+        printf 'FAIL fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel" >&2
+        cat -- fmt.stderr >&2
+        ((failures += 1))
+    fi
 }
 
 verify_runtime() {
@@ -923,6 +998,7 @@ case "$gate" in
     select) verify_select ;;
     generators) verify_generators ;;
     fmt) verify_fmt ;;
+    struct-defaults) verify_struct_field_defaults ;;
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
     s1-sound-ergo) verify_s1_sound_ergo ;;
@@ -978,6 +1054,7 @@ if [[ $gate == all ]]; then
         verify_we57
         verify_wf
         verify_mgr
+        verify_struct_field_defaults
         verify_wfix_d
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
