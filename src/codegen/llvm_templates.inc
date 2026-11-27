@@ -17,6 +17,8 @@
     }
 
     void emit_debug_string(llvm::Value* buffer, llvm::Value* text) {
+        auto* data = string_data(text);
+        auto* end = builder_.CreateGEP(i8_ty(), data, string_length(text));
         append_template_text(buffer, template_text("\""));
         const auto string_byte = [&](unsigned value) { return llvm::ConstantInt::get(i8_ty(), value); };
         auto* start = builder_.GetInsertBlock();
@@ -26,15 +28,15 @@
         builder_.CreateBr(scan);
         builder_.SetInsertPoint(scan);
         auto* cursor = builder_.CreatePHI(ptr_ty(), 2);
-        cursor->addIncoming(text, start);
-        auto* byte = builder_.CreateLoad(i8_ty(), cursor);
-        builder_.CreateCondBr(builder_.CreateICmpEQ(byte, string_byte(0)), done, emit);
+        cursor->addIncoming(data, start);
+        builder_.CreateCondBr(builder_.CreateICmpEQ(cursor, end), done, emit);
         builder_.SetInsertPoint(emit);
+        auto* byte = builder_.CreateLoad(i8_ty(), cursor);
         auto* raw = llvm::BasicBlock::Create(ctx_, "debug.raw", cur_llvm_fn_);
         auto* next = llvm::BasicBlock::Create(ctx_, "debug.next", cur_llvm_fn_);
-        auto* escape = builder_.CreateSwitch(byte, raw, 5);
+        auto* escape = builder_.CreateSwitch(byte, raw, 6);
         for (const auto& [value, escaped] : std::initializer_list<std::pair<char, const char*>>{
-                {'\n', "\\n"}, {'\r', "\\r"}, {'\t', "\\t"}, {'\\', "\\\\"}, {'"', "\\\""}}) {
+                {'\0', "\\0"}, {'\n', "\\n"}, {'\r', "\\r"}, {'\t', "\\t"}, {'\\', "\\\\"}, {'"', "\\\""}}) {
             auto* arm = llvm::BasicBlock::Create(ctx_, "debug.escape", cur_llvm_fn_);
             escape->addCase(string_byte(static_cast<unsigned char>(value)), arm);
             builder_.SetInsertPoint(arm);
@@ -95,7 +97,8 @@
         if (!value || builder_.GetInsertBlock()->hasTerminator()) return;
         if (expr.type == tp_.string_type()) {
             if (spec == "?") emit_debug_string(buffer, value);
-            else append_template_text(buffer, value);
+            else island_runtime("keel_buf_push_span", void_ty(),
+                {buffer, string_data(value), builder_.CreateZExtOrTrunc(string_length(value), intptr_ty())});
         } else if (expr.type == tp_.bool_type()) {
             append_template_text(buffer, builder_.CreateSelect(value, template_text("true"), template_text("false")));
         } else if (expr.type == tp_.char_type()) {
@@ -140,10 +143,12 @@
         llvm::BasicBlock* skip = nullptr;
         if (expr.log) {
             auto* value = builder_.CreateCall(platform_function("getenv", ptr_ty(), {ptr_ty()}), {template_text("KEEL_LOG")});
-            auto* enabled = builder_.CreateCall(fn_map_.at("keel_str_eq_cstr"), {value, template_text("1")});
+            auto* text = builder_.CreateSelect(builder_.CreateIsNull(value), template_text(""), value);
+            auto* comparison = builder_.CreateCall(platform_function("strcmp", i32_ty(), {ptr_ty(), ptr_ty()}),
+                                                   {text, template_text("1")});
             auto* write = llvm::BasicBlock::Create(ctx_, "log.enabled", cur_llvm_fn_);
             skip = llvm::BasicBlock::Create(ctx_, "log.end", cur_llvm_fn_);
-            builder_.CreateCondBr(builder_.CreateIsNotNull(enabled), write, skip);
+            builder_.CreateCondBr(builder_.CreateIsNull(comparison), write, skip);
             builder_.SetInsertPoint(write);
         }
 
@@ -159,8 +164,8 @@
         }
         auto* text = builder_.CreateCall(platform_function("keel_buf_as_str", ptr_ty(), {i64_ty()}), {buffer});
         llvm::Value* result = nullptr;
-        if (expr.log) builder_.CreateCall(fn_map_.at("keel_println"), {text});
-        else result = builder_.CreateCall(fn_map_.at("keel_str_concat"), {text, template_text("")});
+        if (expr.log) builder_.CreateCall(platform_function("keel_println", void_ty(), {ptr_ty()}), {text});
+        else result = copy_string_segment(text, island_runtime("keel_buf_byte_len", intptr_ty(), {buffer}));
         builder_.CreateCall(platform_function("keel_buf_free", void_ty(), {i64_ty()}), {buffer});
         if (skip) {
             builder_.CreateBr(skip);
@@ -173,7 +178,7 @@
 
     SliceValue slice_value(llvm::Value* value, sema::SemTypeId type) {
         if (type == tp_.string_type() || type == tp_.bytes_type()) {
-            return {value, builder_.CreateCall(platform_function("keel_str_byte_len", i64_ty(), {ptr_ty()}), {value})};
+            return {string_data(value), string_length(value)};
         }
         return {builder_.CreateExtractValue(value, 0), builder_.CreateExtractValue(value, 1)};
     }

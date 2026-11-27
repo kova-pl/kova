@@ -98,15 +98,6 @@
         }
     }
 
-    llvm::Value* copy_string_segment(llvm::Value* data, llvm::Value* length) {
-        auto* allocated = builder_.CreateCall(fn_map_.at("keel_arena_alloc"),
-            {llvm::ConstantPointerNull::get(ptr_ty()), builder_.CreateAdd(length, builder_.getInt64(1))});
-        builder_.CreateMemCpy(allocated, llvm::Align(1), data, llvm::Align(1),
-                              builder_.CreateZExtOrTrunc(length, intptr_ty()));
-        builder_.CreateStore(builder_.getInt8(0), builder_.CreateInBoundsGEP(i8_ty(), allocated, length));
-        return allocated;
-    }
-
     void match_slice(const sema::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
         using Kind = sema::CheckedPattern::Kind;
         const auto slice = slice_value(value, pattern.type);

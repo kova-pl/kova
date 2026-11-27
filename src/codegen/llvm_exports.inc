@@ -273,3 +273,22 @@
             builder_.CreateRet(c_abi_pack_result(result, ret, value));
         }
     }
+
+    // The host and the self-hosted compiler link these two entry points
+    // directly. Their published signatures use C strings.
+    void emit_stage1_host_text_entry(const ir::IrFunction& fn, llvm::Function* implementation,
+                                     llvm::StringRef symbol) {
+        std::vector<llvm::Type*> params;
+        for (const auto& parameter : fn.params)
+            params.push_back(german_text(parameter.type) ? ptr_ty() : llvm_type(parameter.type));
+        auto* signature = llvm::FunctionType::get(ptr_ty(), params, false);
+        auto* wrapper = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, symbol, llvm_mod_.get());
+        llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", wrapper));
+        auto* saved_function = std::exchange(cur_llvm_fn_, wrapper);
+        std::vector<llvm::Value*> args;
+        for (auto& arg : wrapper->args())
+            args.push_back(german_text(fn.params[arg.getArgNo()].type) ? string_from_c(&arg) : &arg);
+        builder_.CreateRet(string_to_c(builder_.CreateCall(implementation, args), true));
+        cur_llvm_fn_ = saved_function;
+    }
