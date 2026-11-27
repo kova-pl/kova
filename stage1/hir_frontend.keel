@@ -1,0 +1,146 @@
+package keelc_stage1
+
+import state
+import hir_modal
+import kinds
+import runtime_abi
+import std.collections
+
+// Resolve semantic types from the parser's interned declarations. Reserve
+// each nominal row before descending into its fields so graph types can
+// refer to themselves through references.
+struct FrontendHirTypes {
+    table: HirTypeTable,
+    slots: i64,
+}
+
+fn frontend_hir_types() -> FrontendHirTypes {
+    return FrontendHirTypes {
+        table: HirTypeTable { rows: Vec[HirType].new() },
+        slots: ivec_new(),
+    }
+}
+
+fn declaration_in_package(st: CompilerState, ty: i64, package_name: String, name: String) -> bool {
+    let kind = aggregate_kind(st, ty)
+    return kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        str_eq(aggregate_base_name(st, ty), name) &&
+        str_eq(svec_get(st.module_packages, token_package(st, ivec_get(aggregate_entry(st, ty), 0))), package_name)
+}
+
+fn frontend_hir_kind(st: CompilerState, ty: i64) -> i64 {
+    if ty == TY_STRING { return HIR_TY_STRING }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_BUILTIN { return HIR_TY_I64 }
+    if kind == AGG_SLICE { return HIR_TY_SLICE }
+    if kind == AGG_OPTION { return HIR_TY_OPTION }
+    if kind == AGG_RESULT { return HIR_TY_RESULT }
+    if kind == AGG_ENUM { return HIR_TY_ENUM }
+    if kind == AGG_TUPLE || kind == AGG_ARRAY { return HIR_TY_STRUCT }
+    if is_struct_type(st, ty) {
+        if declaration_in_package(st, ty, "std.err", "AnyError") { return HIR_TY_ANY_ERROR }
+        if declaration_in_package(st, ty, "std.bytes", "Bytes") { return HIR_TY_BYTES }
+        if declaration_in_package(st, ty, "std.mem", "MutIsland") { return HIR_TY_MUT_ISLAND }
+        if declaration_in_package(st, ty, "std.mem", "FrozenIsland") { return HIR_TY_FROZEN_ISLAND }
+        if declaration_in_package(st, ty, "std.mem", "UnsafeCell") { return HIR_TY_UNSAFE_CELL }
+        if declaration_in_package(st, ty, "std.collections", "SlotMap") { return HIR_TY_SLOT_MAP }
+        if declaration_in_package(st, ty, "std.collections", "Handle") { return HIR_TY_HANDLE }
+        if declaration_in_package(st, ty, "std.collections", "Vec") ||
+            declaration_in_package(st, ty, "std.collections", "HashMap") ||
+            declaration_in_package(st, ty, "std.collections", "HashSet") ||
+            declaration_in_package(st, ty, "std.collections", "VecDequeOf") {
+            return HIR_TY_VEC
+        }
+        return HIR_TY_STRUCT
+    }
+    return HIR_TY_DYN_TRAIT
+}
+
+fn frontend_hir_fields(st: CompilerState, types: FrontendHirTypes, owner: HirTypeId,
+                       ty: i64, members: i64, fields: Vec[HirField], pos: i64) {
+    let named = is_struct_type(st, ty)
+    let infos = if named { ivec_get(aggregate_entry(st, ty), 12) } else { 0 }
+    let mut i = 0
+    while i < ivec_len(members) {
+        let member = frontend_hir_type(st, types, ivec_get(members, i))
+        if member.slot >= 0 {
+            let info = ivec_get(infos, i)
+            let field = HirField {
+                name: if named { svec_get(member_names(st, ty), i) } else { i64_text(i) },
+                type_id: member, span_pos: if info != 0 { ivec_get(info, 0) } else { pos },
+            }
+            if owner.slot >= 0 { hir_add_field(types.table, owner, field) }
+            else { fields.push(field) }
+        }
+        i += 1
+    }
+}
+
+fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirTypeId {
+    if ty < 0 { return HirTypeId { slot: -1 } }
+    while ivec_len(types.slots) <= ty {
+        let _slot = ivec_push(types.slots, -1)
+    }
+    let prior = ivec_get(types.slots, ty)
+    if prior >= 0 { return HirTypeId { slot: prior } }
+    let source_kind = aggregate_kind(st, ty)
+    let qualifier = managed_ref_kind(st, ty)
+    let name = if source_kind >= AGG_STRUCT && source_kind <= AGG_ENUM {
+        aggregate_name(st, ty)
+    } else { ty_to_kir(st, ty) }
+    let kind = frontend_hir_kind(st, ty)
+    let mut row = hir_type(kind, name)
+    row.ref_kind = qualifier
+    row.is_view = is_view_struct(st, ty)
+    row.is_unique = type_is_unique(st, ty)
+    row.slice_mut = slice_is_mutable(st, ty)
+    row.kir_type = ty_to_kir(st, ty)
+    let id = hir_add_type(types.table, row)
+    ivec_set(types.slots, ty, id.slot)
+    if qualifier != HIR_REF_NONE || kind == HIR_TY_SLICE || kind == HIR_TY_OPTION || kind == HIR_TY_RESULT {
+        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
+        if kind == HIR_TY_RESULT { row.second = frontend_hir_type(st, types, type_component(st, ty, 1)) }
+    } else if kind == HIR_TY_VEC || kind == HIR_TY_UNSAFE_CELL || kind == HIR_TY_MUT_ISLAND ||
+        kind == HIR_TY_FROZEN_ISLAND || kind == HIR_TY_SLOT_MAP || kind == HIR_TY_HANDLE {
+        let args = aggregate_arguments(st, ty)
+        if ivec_len(args) > 0 { row.element = frontend_hir_type(st, types, ivec_get(args, 0)) }
+        if ivec_len(args) > 1 { row.second = frontend_hir_type(st, types, ivec_get(args, 1)) }
+    }
+    let _updated = types.table.rows.set(id.slot, row)
+    if source_kind == AGG_ENUM {
+        let members = member_types(st, ty)
+        let mut i = 0
+        while i < ivec_len(members) {
+            let fields = Vec[HirField].new()
+            frontend_hir_fields(st, types, HirTypeId { slot: -1 }, ty, ivec_get(members, i), fields, ivec_get(aggregate_entry(st, ty), 0))
+            row.variants.push(HirVariant { name: svec_get(member_names(st, ty), i), fields: fields })
+            i += 1
+        }
+    } else if kind == HIR_TY_STRUCT {
+        let members = member_types(st, ty)
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if source_kind == AGG_ARRAY {
+            let element = frontend_hir_type(st, types, type_component(st, ty, 0))
+            hir_add_field(types.table, id, HirField { name: "element", type_id: element, span_pos: pos })
+        } else {
+            frontend_hir_fields(st, types, id, ty, members, row.fields, pos)
+        }
+    }
+    return id
+}
+
+fn frontend_hir_type_facts(st: CompilerState, ty: i64) -> i64 {
+    let types = frontend_hir_types()
+    let id = frontend_hir_type(st, types, ty)
+    return hir_modal_type_facts(types.table, id, hir_cfg_vector(types.table.rows.len(), 0))
+}
+
+fn report_hir_diagnostics(st: CompilerState, diagnostics: Vec[HirDiagnostic]) {
+    let mut i = 0
+    while i < diagnostics.len() {
+        let issue = diagnostics.index_get(i)
+        let message = if str_eq(issue.causal_trace, "") { issue.message } else { issue.message ++ " (" ++ issue.causal_trace ++ ")" }
+        report_error_at(st, issue.pos, issue.code, message)
+        i += 1
+    }
+}

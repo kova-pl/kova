@@ -7,7 +7,8 @@ import annotation_effects
 import const_generics
 import dyn_traits
 import kinds
-import hir
+import hir_frontend
+import std.collections
 
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let index = st.aggregate_index
@@ -215,6 +216,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     if consume_kw(st, "ref") {
         let qualifier = consume_ref_qualifier(st)
+        if qualifier != HIR_REF_ANY { enable_modal_package(st, pos) }
         return managed_ref_type(st, pos, parse_primary_type(st), qualifier)
     }
     if consume_kw(st, "dyn") {
@@ -1314,6 +1316,30 @@ fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
         i += 1
     }
     ivec_set(marks, index, 2)
+}
+
+fn validate_modal_aggregate_layouts(st: CompilerState) {
+    if ivec_len(st.modal_packages) == 0 { return }
+    let diagnostics = Vec[HirDiagnostic].new()
+    let types = frontend_hir_types()
+    let declarations = Vec[HirTypeId].new()
+    let mut i = 0
+    while i < ivec_len(aggregate_table(st)) {
+        let ty = i + first_aggregate_type()
+        let kind = aggregate_kind(st, ty)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM && modal_package(st, ivec_get(aggregate_entry(st, ty), 0)) {
+            declarations.push(frontend_hir_type(st, types, ty))
+        }
+        i += 1
+    }
+    let visiting = hir_cfg_vector(types.table.rows.len(), 0)
+    i = 0
+    while i < declarations.len() {
+        let row = hir_get_type(types.table, declarations.index_get(i))
+        hir_verify_modal_type(types.table, row, visiting, diagnostics)
+        i += 1
+    }
+    report_hir_diagnostics(st, diagnostics)
 }
 
 fn validate_aggregate_layouts(st: CompilerState) {

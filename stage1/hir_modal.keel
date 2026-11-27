@@ -93,21 +93,30 @@ fn hir_adapt_ref(receiver: i64, field: i64) -> i64 {
     return field
 }
 
-fn hir_modal_check_fields(hir: HirModule, owner: HirType, fields: Vec[HirField], visiting: i64, out: Vec[HirDiagnostic]) {
+fn hir_modal_check_fields(table: HirTypeTable, owner: HirType, fields: Vec[HirField], visiting: i64, out: Vec[HirDiagnostic]) {
     let mut i = 0
     while i < fields.len() {
         let field = fields.index_get(i)
-        let facts = hir_modal_type_facts(hir.types, field.type_id, visiting)
+        let facts = hir_modal_type_facts(table, field.type_id, visiting)
         let trace = owner.name ++ "." ++ field.name
         if (facts & HIR_MODAL_RO_REF) != 0 {
             hir_diagnose(out, "E0901", field.span_pos, "read-only universal reference cannot be stored in a field", trace)
         }
-        if owner.kind == HIR_TY_STRUCT && (facts & HIR_MODAL_SLICE) != 0 {
+        if owner.kind == HIR_TY_STRUCT && !owner.is_view && (facts & HIR_MODAL_SLICE) != 0 {
             hir_diagnose(out, "E0906", field.span_pos, "raw slice cannot be stored in an ordinary struct", trace)
         }
         if owner.is_arena_allocated && (facts & HIR_MODAL_ERROR) != 0 {
             hir_diagnose(out, "E0907", field.span_pos, "AnyError cannot be stored in an arena allocation", trace)
         }
+        i += 1
+    }
+}
+
+fn hir_verify_modal_type(table: HirTypeTable, ty: HirType, visiting: i64, out: Vec[HirDiagnostic]) {
+    hir_modal_check_fields(table, ty, ty.fields, visiting, out)
+    let mut i = 0
+    while i < ty.variants.len() {
+        hir_modal_check_fields(table, ty, ty.variants.index_get(i).fields, visiting, out)
         i += 1
     }
 }
@@ -118,12 +127,7 @@ fn hir_verify_modal_types(hir: HirModule, out: Vec[HirDiagnostic]) {
     while i < hir.types.rows.len() {
         let ty = hir.types.rows.index_get(i)
         if ty.ref_kind == HIR_REF_NONE {
-            hir_modal_check_fields(hir, ty, ty.fields, visiting, out)
-            let mut j = 0
-            while j < ty.variants.len() {
-                hir_modal_check_fields(hir, ty, ty.variants.index_get(j).fields, visiting, out)
-                j += 1
-            }
+            hir_verify_modal_type(hir.types, ty, visiting, out)
         }
         i += 1
     }

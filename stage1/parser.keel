@@ -9,7 +9,7 @@ import generics
 import scalar_literals
 import value_equality
 import move_flow
-import hir_modal
+import hir_frontend
 import patterns
 import templates
 import comptime_vm
@@ -2911,11 +2911,13 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     let mut manager: String = ""
     let mut manager_depth: i64 = 0
+    let mut arena = read_state_cell(st.arena_context) != 0
     if consume_kind(st, 40) {
         let operand: String = parse_expected(st, -1)
         let ty: i64 = get_last_ty(st)
         let _close: bool = expect_kind(st, 41, "`)` after placement manager")
         if is_memory_manager(st, ty) {
+            arena = is_arena_manager(st, ty)
             manager_depth = manager_scope(st, operand)
             manager = memory_manager_handle(st, ty, temporary_value(st, ty, operand))
         } else {
@@ -2935,7 +2937,9 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let inner: i64 = get_last_ty(st)
     let qualifier = if managed_ref_kind(st, expected) == HIR_REF_MUT { HIR_REF_MUT } else { HIR_REF_ANY }
     let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
-    if type_contains_view(st, inner) {
+    if arena && (frontend_hir_type_facts(st, inner) & HIR_MODAL_ERROR) != 0 {
+        report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena allocation")
+    } else if type_contains_view(st, inner) {
         report_error_at(st, pos, "E0712", "`" ++ type_name(st, inner) ++ "` contains an `@view` and cannot be allocated with `new`")
     } else if type_is_unique(st, inner) {
         report_error_at(st, pos, "E0714", "`new` cannot place an `@unique` value behind a shared reference")
@@ -4028,7 +4032,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
     } else if read_only_ref == HIR_REF_FROZEN {
         report_error_at(st, pos, "E0902", "cannot mutate through `ref frozen`")
     } else if read_only_ref == HIR_REF_ANY {
-        report_error_at(st, pos, "E0706", "cannot mutate through a shared-read `ref`")
+        let code = if modal_package(st, pos) { "E0902" } else { "E0706" }
+        report_error_at(st, pos, code, "cannot mutate through a shared-read `ref`")
     } else if id >= 0 && !writable {
         report_error_at(st, pos, "E0203", "cannot assign through immutable variable or field `" ++ name ++ "`")
     }
@@ -5020,6 +5025,7 @@ fn parse_with(st: CompilerState) -> String {
     }
     let with_pos: i64 = cur_pos(st)
     let ambient: i64 = read_state_cell(st.ambient_manager_depth)
+    let outer_arena = read_state_cell(st.arena_context)
     let kinds: i64 = ivec_new()
     let values: i64 = svec_new()
     let ids: i64 = ivec_new()
@@ -5100,6 +5106,7 @@ fn parse_with(st: CompilerState) -> String {
                     }
                     let _seen: i64 = ivec_push(seen, 9)
                     has_custom_mem = true
+                    write_state_cell(st.arena_context, 0)
                     write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
                     let _kind: i64 = ivec_push(kinds, 3)
                     let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
@@ -5136,11 +5143,13 @@ fn parse_with(st: CompilerState) -> String {
                 let _value: i64 = svec_push(values, memory_manager_handle(st, ty, raw))
                 let _id: i64 = ivec_push(ids, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
+                write_state_cell(st.arena_context, if is_arena_manager(st, ty) { 1 } else { 0 })
             } else if is_custom_mem_manager(st, ty) {
                 let _kind: i64 = ivec_push(kinds, 3)
                 let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
                 let _id: i64 = ivec_push(ids, 0)
                 has_custom_mem = true
+                write_state_cell(st.arena_context, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
@@ -5191,6 +5200,7 @@ fn parse_with(st: CompilerState) -> String {
     if !expect_kind(st, 41, "`)` after with bindings") || peek_kind(st) != 123 {
         report_error_at(st, cur_pos(st), "E0101", "expected a block after with bindings")
         write_state_cell(st.ambient_manager_depth, ambient)
+        write_state_cell(st.arena_context, outer_arena)
         set_last_ty(st, -1)
         return "(void)"
     }
@@ -5223,6 +5233,7 @@ fn parse_with(st: CompilerState) -> String {
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.ambient_manager_depth, ambient)
+    write_state_cell(st.arena_context, outer_arena)
     if has_err {
         // A nested `with (err: ...)` may capture variables that the outer
         // helper must also receive. Replay the inner captures into the
