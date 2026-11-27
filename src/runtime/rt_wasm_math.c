@@ -96,7 +96,11 @@ static const uint32_t two_over_pi[] = {
 
 static unsigned reduce_angle(double* x) {
     const double magnitude = fabs(*x);
-    if (magnitude <= PI / 4 || !(magnitude < INF)) return 0;
+    if (magnitude <= PI / 4) return 0;
+    if (!(magnitude < INF)) {
+        *x = *x - *x;
+        return 0;
+    }
 
     const normalized_double angle = normalize(magnitude);
     const uint64_t m = (as_bits(angle.mantissa) & (HIDDEN_BIT - 1)) | HIDDEN_BIT;
