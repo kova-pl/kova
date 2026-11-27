@@ -286,7 +286,7 @@ fn panel(rows: Vec[Row]) -> UiNode {
     const auto lints = lint_source(file);
     const auto* lint = find_rule(lints, "ui-missing-list-key");
     check(lint != nullptr);
-    check_span(*lint, source, "map");
+    check_span(*lint, source, ".map");
     check(lint->message.find("key") != std::string::npos);
 }
 

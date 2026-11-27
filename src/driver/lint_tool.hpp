@@ -2134,6 +2134,12 @@ inline void ui_lints_for(const SourceFileModel& model,
             if (separator != std::string::npos) name = name.substr(separator + 1);
             suspending.insert(std::move(name));
         }
+        for (const auto& declared : snapshot->symbols) {
+            if (std::ranges::find(declared.effects, "may_suspend") == declared.effects.end()) {
+                continue;
+            }
+            suspending.insert(declared.name);
+        }
     }
     for (const auto& symbol : model.symbols) {
         if (symbol.kind == "fn" && model.symbol_has_annotation(symbol, "may_suspend")) {
@@ -2214,7 +2220,7 @@ inline void ui_lints_for(const SourceFileModel& model,
                 model, "ui-missing-list-key", "W1223",
                 "Dynamic `.map(...)` inside `@view` has no stable identity; use "
                 "`Each` or `VirtualList` with a `key:` field.",
-                tokens[i + 1], 3));
+                tokens[i], 4));
         }
 
         std::set<std::size_t> suspending_reported;
