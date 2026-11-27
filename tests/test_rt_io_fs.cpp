@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -84,6 +85,62 @@ void test_attenuation_cap() {
 
     *frame_slot = saved_frame;
     require(keel_cap_current().mask == ambient.mask, "leaving domain restores ambient capability");
+}
+
+void test_hierarchical_budget() {
+    constexpr size_t worker_count = 16;
+    constexpr int64_t charge = 3;
+    constexpr int64_t root_limit = 22;
+    constexpr unsigned rounds = 32;
+    keel_domain_t domain;
+    keel_domain_boot(&domain, 1, root_limit, 1);
+    keel_budget_ledger_t group;
+    keel_budget_ledger_init(&group, &domain.budget_ledger, 100);
+    std::array<keel_budget_ledger_t, worker_count> children;
+    std::array<std::thread, worker_count> workers;
+    std::atomic<int64_t> granted{0};
+    std::barrier phase(static_cast<std::ptrdiff_t>(worker_count + 1));
+    for (size_t i = 0; i < worker_count; ++i) {
+        keel_budget_ledger_init(&children[i], &group, charge);
+        workers[i] = std::thread([&, i] {
+            auto* child = &children[i];
+            for (unsigned round = 0; round < rounds; ++round) {
+                phase.arrive_and_wait();
+                bool charged = keel_budget_ledger_try_charge(child, charge);
+                if (charged) {
+                    require(granted.fetch_add(charge) + charge <= root_limit, "root never oversubscribed");
+                }
+                require(keel_budget_ledger_used(child) == (charged ? charge : 0),
+                        "failed ancestor admission rolls back the child reservation");
+                phase.arrive_and_wait();
+                phase.arrive_and_wait();
+                if (charged) require(keel_budget_ledger_release(child, charge), "release exact child charge");
+                phase.arrive_and_wait();
+            }
+        });
+    }
+    for (unsigned round = 0; round < rounds; ++round) {
+        granted = 0;
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        require(granted == 21 && keel_budget_ledger_used(&group) == 21 && keel_domain_budget_used(&domain) == 21,
+                "ancestors account for exactly the successful reservations");
+        require(keel_budget_ledger_remaining(&group) == 1, "remaining capacity observes the root ceiling");
+        require(!keel_budget_ledger_release(&group, 1), "parent cannot release a child's allocation");
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        require(keel_budget_ledger_used(&group) == 0 && keel_domain_budget_used(&domain) == 0,
+                "release restores exact ancestor accounting");
+    }
+    for (auto& worker : workers) worker.join();
+
+    keel_task_scope_t legacy;
+    keel_task_scope_init(&legacy, &domain, 0, 0, root_limit);
+    require(keel_task_budget_charge(&legacy, root_limit), "legacy TaskScope charges the same root");
+    require(!keel_budget_ledger_try_charge(&children[0], 1), "legacy charges limit descendant allocations");
+    require(keel_task_budget_release(&legacy, root_limit) && keel_domain_budget_used(&domain) == 0,
+            "legacy release restores root capacity");
+    keel_domain_shutdown(&domain);
 }
 
 struct IoPair {
@@ -1534,6 +1591,7 @@ void test_osfs_failed_write_cleans_up() {
 
 int main() {
     test_attenuation_cap();
+    test_hierarchical_budget();
 #if !defined(_WIN32)
     test_osfs_temp_entry_identity();
     test_osfs_failed_write_cleans_up();

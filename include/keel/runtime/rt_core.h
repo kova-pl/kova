@@ -5,7 +5,10 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <atomic>
 extern "C" {
+#else
+#include <stdatomic.h>
 #endif
 
 typedef enum {
@@ -188,6 +191,28 @@ typedef enum {
 typedef struct keel_domain keel_domain_t;
 typedef void (*keel_shutdown_fn)(keel_domain_t*, keel_shutdown_phase_t, void*);
 
+typedef struct keel_budget_ledger {
+    struct keel_budget_ledger* parent;
+#ifdef __cplusplus
+    std::atomic<int64_t> used;
+    std::atomic<int64_t> direct_used;
+#else
+    _Atomic int64_t used;
+    _Atomic int64_t direct_used;
+#endif
+    int64_t limit;
+} keel_budget_ledger_t;
+
+/* Limits are nonnegative (INT64_MAX is unbounded). Initialize before sharing,
+ * and keep the parent chain alive and immutable until all charges are released.
+ * Reserve all ancestors or roll back. Release at the original charge ledger. */
+void keel_budget_ledger_init(keel_budget_ledger_t* ledger, keel_budget_ledger_t* parent, int64_t limit);
+bool keel_budget_ledger_try_charge(keel_budget_ledger_t* ledger, int64_t bytes);
+bool keel_budget_ledger_release(keel_budget_ledger_t* ledger, int64_t bytes);
+int64_t keel_budget_ledger_used(const keel_budget_ledger_t* ledger);
+/* Includes ancestor limits. Observations may include concurrent reservations. */
+int64_t keel_budget_ledger_remaining(const keel_budget_ledger_t* ledger);
+
 #define KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS 16
 
 struct keel_domain {
@@ -209,6 +234,7 @@ struct keel_domain {
     } shutdown_hooks[KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS];
     /* DomainSlot set at boot, shared by executions in this domain. */
     keel_attenuation_cap_t capability_ceiling;
+    keel_budget_ledger_t budget_ledger;
 };
 
 typedef struct {
@@ -218,6 +244,7 @@ typedef struct {
     int64_t budget_used;
     uint64_t trace_span_id;
     bool budget_gate;       // Reserved for ABI compatibility.
+    keel_budget_ledger_t budget_ledger;
 } keel_task_scope_t;
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed);

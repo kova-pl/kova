@@ -109,6 +109,66 @@ bool keel_cap_require(uint64_t bit) {
     return (keel_cap_current().mask & bit) == bit;
 }
 
+void keel_budget_ledger_init(keel_budget_ledger_t* ledger, keel_budget_ledger_t* parent, int64_t limit) {
+    ledger->parent = parent;
+    atomic_init(&ledger->used, 0);
+    atomic_init(&ledger->direct_used, 0);
+    ledger->limit = limit > 0 ? limit : 0;
+}
+
+static bool budget_reserve(keel_budget_ledger_t* ledger, int64_t bytes) {
+    int64_t used = atomic_load_explicit(&ledger->used, memory_order_relaxed);
+    do {
+        if (bytes > ledger->limit - used) return false;
+    } while (!atomic_compare_exchange_weak_explicit(&ledger->used, &used, used + bytes,
+                                                     memory_order_relaxed, memory_order_relaxed));
+    return true;
+}
+
+static void budget_unreserve(keel_budget_ledger_t* first, const keel_budget_ledger_t* end, int64_t bytes) {
+    for (; first != end; first = first->parent) {
+        atomic_fetch_sub_explicit(&first->used, bytes, memory_order_relaxed);
+    }
+}
+
+bool keel_budget_ledger_try_charge(keel_budget_ledger_t* ledger, int64_t bytes) {
+    if (!ledger || bytes < 0) return false;
+    for (keel_budget_ledger_t* entry = ledger; entry; entry = entry->parent) {
+        if (!budget_reserve(entry, bytes)) {
+            budget_unreserve(ledger, entry, bytes);
+            return false;
+        }
+    }
+    /* Only completed reservations can be released at this ledger. */
+    atomic_fetch_add_explicit(&ledger->direct_used, bytes, memory_order_release);
+    return true;
+}
+
+bool keel_budget_ledger_release(keel_budget_ledger_t* ledger, int64_t bytes) {
+    if (!ledger || bytes < 0) return false;
+    int64_t used = atomic_load_explicit(&ledger->direct_used, memory_order_relaxed);
+    do {
+        if (bytes > used) return false;
+    } while (!atomic_compare_exchange_weak_explicit(&ledger->direct_used, &used, used - bytes,
+                                                     memory_order_acquire, memory_order_relaxed));
+    budget_unreserve(ledger, NULL, bytes);
+    return true;
+}
+
+int64_t keel_budget_ledger_used(const keel_budget_ledger_t* ledger) {
+    return ledger ? atomic_load_explicit(&ledger->used, memory_order_relaxed) : 0;
+}
+
+int64_t keel_budget_ledger_remaining(const keel_budget_ledger_t* ledger) {
+    if (!ledger) return 0;
+    int64_t remaining = INT64_MAX;
+    for (; ledger; ledger = ledger->parent) {
+        int64_t available = ledger->limit - keel_budget_ledger_used(ledger);
+        if (available < remaining) remaining = available;
+    }
+    return remaining;
+}
+
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
     keel_domain_boot_with_cap(dom, domain_id, budget_bytes, rng_seed,
                               (keel_attenuation_cap_t){UINT64_MAX});
@@ -121,6 +181,7 @@ void keel_domain_boot_with_cap(keel_domain_t* dom, uint64_t domain_id, int64_t b
     dom->domain_id = domain_id;
     dom->rng_seed = rng_seed ? rng_seed : 0x517CC1B727220A95ULL;
     dom->root_budget_bytes = budget_bytes;
+    keel_budget_ledger_init(&dom->budget_ledger, NULL, budget_bytes > 0 ? budget_bytes : INT64_MAX);
     dom->accepting_tasks = true;
 }
 
@@ -135,7 +196,7 @@ bool keel_domain_accepts_tasks(const keel_domain_t* dom) {
 int64_t keel_domain_budget_used(const keel_domain_t* dom) {
     if (!dom) return 0;
     lock_gate(&domain_gate);
-    int64_t used = dom->used_budget_bytes;
+    int64_t used = dom->budget_users ? 0 : keel_budget_ledger_used(&dom->budget_ledger);
     unlock_gate(&domain_gate);
     return used;
 }
@@ -187,6 +248,8 @@ void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
     memset(scope, 0, sizeof(*scope));
     scope->domain = dom;
     scope->budget_limit = budget_limit;
+    keel_budget_ledger_init(&scope->budget_ledger, dom ? &dom->budget_ledger : NULL,
+                            budget_limit > 0 ? budget_limit : INT64_MAX);
     if (timeout_ns > 0) {
         uint64_t now = keel_monotonic_now_ns();
         int64_t cand = now > (uint64_t)(INT64_MAX - timeout_ns)
@@ -197,31 +260,26 @@ void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
     }
 }
 
-static bool budget_fits(int64_t current, int64_t limit, int64_t delta) {
-    if (limit <= 0) limit = INT64_MAX;
-    return delta >= -current && delta <= limit - current;
-}
-
-static bool task_budget_adjust(keel_task_scope_t* scope, int64_t delta) {
+static bool task_budget_adjust(keel_task_scope_t* scope, int64_t bytes, bool release) {
     keel_domain_t* dom = scope->domain;
     lock_gate(&domain_gate);
-    bool adjusted = budget_fits(scope->budget_used, scope->budget_limit, delta) &&
-        (!dom || (!dom->budget_users &&
-                  budget_fits(dom->used_budget_bytes, dom->root_budget_bytes, delta)));
+    bool adjusted = (!dom || !dom->budget_users) &&
+        (release ? keel_budget_ledger_release(&scope->budget_ledger, bytes)
+                 : keel_budget_ledger_try_charge(&scope->budget_ledger, bytes));
     if (adjusted) {
-        scope->budget_used += delta;
-        if (dom) dom->used_budget_bytes += delta;
+        scope->budget_used = keel_budget_ledger_used(&scope->budget_ledger);
+        if (dom) dom->used_budget_bytes = keel_budget_ledger_used(&dom->budget_ledger);
     }
     unlock_gate(&domain_gate);
     return adjusted;
 }
 
 bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
-    return !scope || bytes <= 0 || task_budget_adjust(scope, bytes);
+    return !scope || bytes <= 0 || task_budget_adjust(scope, bytes, false);
 }
 
 bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
-    return !scope || bytes <= 0 || task_budget_adjust(scope, -bytes);
+    return !scope || bytes <= 0 || task_budget_adjust(scope, bytes, true);
 }
 
 enum { FATAL_EMPTY, FATAL_READY, FATAL_EMITTED };
