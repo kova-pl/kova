@@ -3032,9 +3032,11 @@ extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_j
 }
 
 extern "C" const char* keel_host_package_fingerprint(const char* package) {
-    static thread_local std::string result;
-    result = build::package_fingerprint(package);
-    return result.c_str();
+    // Stage-1 retains the C strings until it emits its aggregate and context records.
+    static thread_local std::unordered_map<std::string, std::string> fingerprints;
+    const auto [item, inserted] = fingerprints.try_emplace(package);
+    if (inserted) item->second = build::package_fingerprint(item->first);
+    return item->second.c_str();
 }
 
 extern "C" uint64_t keel_host_semantic_id_64(const char* fingerprint, const char* name) {
