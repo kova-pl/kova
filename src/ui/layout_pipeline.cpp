@@ -85,11 +85,20 @@ Rect intersection(Rect a, Rect b) {
                   std::max(0.0f, std::min(a.y + a.h, b.y + b.h) - y)};
 }
 
+float edge_tolerance(float a, float b) {
+    // World transforms and clipping round the same shared edge independently.
+    constexpr float rounding = 2 * std::numeric_limits<float>::epsilon();
+    return std::max(0.0001f, rounding * std::max(std::abs(a), std::abs(b)));
+}
+
+bool separated(float low, float high) {
+    return high - low > edge_tolerance(low, high);
+}
+
 bool outside(Rect child, Rect parent) {
-    constexpr float epsilon = 0.0001f;
-    return child.x < parent.x - epsilon || child.y < parent.y - epsilon ||
-           child.x + child.w > parent.x + parent.w + epsilon ||
-           child.y + child.h > parent.y + parent.h + epsilon;
+    return separated(child.x, parent.x) || separated(child.y, parent.y) ||
+           separated(parent.x + parent.w, child.x + child.w) ||
+           separated(parent.y + parent.h, child.y + child.h);
 }
 
 Composite multiply(const Composite& a, const Composite& b) {
@@ -779,13 +788,12 @@ void LayoutPipeline::check_overlap(NodeId id) {
     };
     std::sort(visible.begin(), visible.end(), [&](NodeId a, NodeId b) { return start(a) < start(b); });
     bool overlap = false;
-    constexpr float epsilon = 0.0001f;
     for (size_t i = 0; i < visible.size() && !overlap; ++i) {
         const auto a = get(visible[i]).hitbox.rect;
         const float end = row ? a.x + a.w : a.y + a.h;
-        for (size_t j = i + 1; j < visible.size() && start(visible[j]) < end - epsilon; ++j) {
+        for (size_t j = i + 1; j < visible.size() && separated(start(visible[j]), end); ++j) {
             const auto box = intersection(a, get(visible[j]).hitbox.rect);
-            if (box.w > epsilon && box.h > epsilon) {
+            if (separated(box.x, box.x + box.w) && separated(box.y, box.y + box.h)) {
                 overlap = true;
                 break;
             }
