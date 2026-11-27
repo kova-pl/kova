@@ -124,6 +124,7 @@ struct Win32ContractNode {
     std::u16string text_utf16;
     uint32_t font_token = 0;
     float font_size = 14;
+    float border_width = 0;
     // Parent-local logical bounds, exactly as delivered by SetBounds.
     Rect bounds{};
     // Root-local logical bounds, accumulated through the retained tree.
