@@ -1,5 +1,11 @@
-#if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#elif defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 
 #include "keel/runtime/rt_obs_stub.h"
@@ -8,6 +14,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "KeelObsWire requires a little-endian target"
@@ -152,6 +167,11 @@ struct keel_obs_stub {
     obs_key_t keys[KEEL_OBS_MAX_LEASE_KEYS];
     keel_obs_event_rec_t *rings;
     obs_worker_t *workers;
+#if !defined(_WIN32)
+    int listener;
+    uid_t peer_uid;
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#endif
 };
 
 static uint64_t obs_now(const keel_obs_stub_t *stub) {
@@ -205,6 +225,10 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
         ((volatile unsigned char *)stub)[i] = 0;
 
     stub->config = *config;
+#if !defined(_WIN32)
+    stub->listener = -1;
+    stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
+#endif
     const uintptr_t mask = _Alignof(obs_worker_t) - 1;
     const size_t padding = (-(uintptr_t)(stub + 1)) & mask;
     stub->workers = (void *)((unsigned char *)(stub + 1) + padding);
@@ -223,6 +247,12 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
 }
 
 void keel_obs_destroy(keel_obs_stub_t *stub) {
+#if !defined(_WIN32)
+    if (stub && stub->listener >= 0) {
+        close(stub->listener);
+        unlink(stub->socket_path);
+    }
+#endif
     free(stub);
 }
 
@@ -492,3 +522,129 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
         return KEEL_OBS_UNAVAILABLE;
     }
 }
+
+#if !defined(_WIN32)
+static bool peer_matches(int fd, uid_t expected) {
+#if defined(__linux__)
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+           len == sizeof(peer) && peer.uid == expected;
+#else
+    uid_t uid;
+    gid_t gid;
+    return getpeereid(fd, &uid, &gid) == 0 && uid == expected;
+#endif
+}
+
+int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
+    struct sockaddr_un addr = {0};
+    size_t len = strlen(path);
+    if (stub->listener >= 0 || !len || len >= sizeof(addr.sun_path))
+        return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len + 1);
+#if defined(__linux__)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+#else
+    addr.sun_len = sizeof(addr);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        if (chmod(path, 0600) == 0 && listen(fd, 16) == 0) {
+            memcpy(stub->socket_path, path, len + 1);
+            stub->listener = fd;
+            return fd;
+        }
+        unlink(path);
+    }
+    close(fd);
+    return -1;
+}
+
+typedef struct {
+    keel_obs_wire_hdr_t hdr;
+    keel_obs_payload_t body;
+} obs_frame_t;
+
+_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
+               "contiguous frame");
+
+static int serve_peer(keel_obs_stub_t *stub, int fd) {
+    const struct timeval timeout = {0, 100000};
+    if (!peer_matches(fd, stub->peer_uid) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
+        return -1;
+#if defined(SO_NOSIGPIPE)
+    const int no_sigpipe = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0)
+        return -1;
+#endif
+
+    obs_frame_t msg;
+    keel_obs_wire_hdr_t *hdr = &msg.hdr;
+    if (recv(fd, hdr, sizeof(*hdr), MSG_WAITALL) != (ssize_t)sizeof(*hdr) ||
+        hdr->magic != KEEL_OBS_WIRE_MAGIC || hdr->version != KEEL_OBS_WIRE_VERSION)
+        return -1;
+
+    uint32_t len = hdr->payload_len;
+    uint32_t status = KEEL_OBS_BAD_REQUEST;
+    if (len <= KEEL_OBS_WIRE_MAX_PAYLOAD && len <= sizeof(msg.body) &&
+        !hdr->flags && !hdr->status &&
+        (!len || recv(fd, &msg.body, len, MSG_WAITALL) == (ssize_t)len) &&
+        hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body)) {
+        status = keel_obs_request(stub, hdr->opcode, &msg.body, &len);
+    } else {
+        len = 0;
+    }
+
+    hdr->flags = 0;
+    hdr->status = status;
+    hdr->payload_len = len;
+    hdr->crc32 = keel_obs_wire_crc32(hdr, &msg.body);
+    const size_t reply_len = sizeof(*hdr) + len;
+#if defined(MSG_NOSIGNAL)
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
+    return send(fd, &msg, reply_len, send_flags) == (ssize_t)reply_len ? 0 : -1;
+}
+
+int keel_obs_serve_once(keel_obs_stub_t *stub) {
+#if defined(__linux__)
+    int fd = accept4(stub->listener, NULL, NULL, SOCK_CLOEXEC);
+#else
+    int fd = accept(stub->listener, NULL, NULL);
+#endif
+    if (fd < 0)
+        return -1;
+    int result = -1;
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_SETFL, 0) == 0)
+#endif
+        result = serve_peer(stub, fd);
+    close(fd);
+    return result;
+}
+#else
+int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
+    (void)stub;
+    (void)path;
+    return -1;
+}
+
+int keel_obs_serve_once(keel_obs_stub_t *stub) {
+    (void)stub;
+    return -1;
+}
+#endif

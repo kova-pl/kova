@@ -251,6 +251,8 @@ typedef struct {
     uint64_t probe_window_ns;
     keel_obs_clock_fn clock; /* Thread-safe monotonic nanoseconds, or NULL on POSIX. */
     void *clock_ctx;
+    uint32_t peer_uid; /* Expected kernel UID when configured. */
+    bool peer_uid_configured; /* Otherwise use the effective UID at init. */
 } keel_obs_config_t;
 
 typedef enum {
@@ -292,9 +294,9 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
                                     keel_obs_payload_t *payload, uint32_t *len);
 
 /* Listen on a new pathname in a deployment-owned private directory. One
- * credential-checked request/reply per connection. The caller can poll the
- * returned listener before calling serve_once. Returns -1 on I/O failure or
- * unsupported platform. */
+ * credential-checked request/reply per connection. Serve once accepts from
+ * the nonblocking listener and bounds I/O on the accepted socket. Returns -1
+ * on I/O failure, credential rejection or unsupported platform. */
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path);
 int keel_obs_serve_once(keel_obs_stub_t *stub);
 
