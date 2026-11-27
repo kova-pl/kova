@@ -1,12 +1,14 @@
 // Standalone use from the repository root after building keelc and keel_build:
-//   lane="$PWD/build/wave-sprint-c-timings-size-demo"
+//   lane="$PWD/build/wave-wfix-sprint-c"
 //   run="$lane/size-timings-tests"
 //   mkdir -p "$run/project" "$run/tmp"
 //   cp -R examples/wasm_split_demo/keel.mod examples/wasm_split_demo/src "$run/project/"
 //   (cd "$run/project" && export TMPDIR="$run/tmp" KEEL_GLOBAL_CACHE_DIR="$run/cas" KEEL_LOCAL_CACHE_DIR="$run/local" &&
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace --wasm-debug -o "$run/trace.wasm" &&
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o "$run/layered")
-//   c++ -std=c++23 -Iinclude tests/test_wasm_size_timings.cpp -o "$run/test_wasm_size_timings"
+//   c++ -std=c++23 -Iinclude tests/test_wasm_size_timings.cpp \
+//     "$lane/libkeel_build.a" "$lane/libkeel_frontend.a" -o "$run/test_wasm_size_timings"
+//   "$run/test_wasm_size_timings"
 //   "$run/test_wasm_size_timings" "$run/trace.wasm" "$run/layered"
 
 #include "keel/build/build_timings.hpp"
@@ -350,8 +352,8 @@ void timings_formats() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "Usage: test_wasm_size_timings <trace.wasm> <layered-directory>\n";
+    if (argc != 1 && argc != 3) {
+        std::cerr << "Usage: test_wasm_size_timings [<trace.wasm> <layered-directory>]\n";
         return 2;
     }
     unsigned passed = 0, count = 0;
@@ -365,10 +367,12 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL " << name << ": " << error.what() << '\n';
         }
     };
-    run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
-    run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });
     run("section framing, name fallback, and malformed input", section_edge_cases);
     run("build timings JSON, table, and Chrome trace round-trip", timings_formats);
+    if (argc == 3) {
+        run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
+        run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });
+    }
     std::cout << passed << '/' << count << " passed\n";
     return passed == count ? 0 : 1;
 }
