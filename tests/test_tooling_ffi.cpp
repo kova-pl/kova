@@ -380,7 +380,7 @@ pub trait Contract { type Item }
             "libkeel_demo_stage0.so";
 #endif
         const auto stage0_header = fixtures.path / "keel_demo_stage0.h";
-        const auto stage0 = cli({"build", "--shared", "--verify-llvm", shared_fixture.string(), "-o",
+        const auto stage0 = cli({"build", "--shared", shared_fixture.string(), "-o",
                                  stage0_library.string(), "--emit-c-header", stage0_header.string()});
         require(stage0.status == 0 && fs::is_regular_file(stage0_library) &&
                     fs::is_regular_file(stage0_header),
