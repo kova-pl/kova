@@ -279,6 +279,7 @@ keel_cancel_shield_state_t keel_task_shield_state(void);
 void keel_task_restore_shield(keel_cancel_shield_state_t state);
 bool keel_task_exec_canceled(const keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_task_interruptible_exec(void);
+void keel_cancel_notify_task(keel_exec_rec_t* task, struct keel_cancel_state* task_state);
 struct keel_cancel_state* keel_task_io_cancel(void);
 struct keel_cancel_state* keel_task_ambient_cancel(void);
 

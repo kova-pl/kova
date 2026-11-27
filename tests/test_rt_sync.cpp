@@ -2216,6 +2216,60 @@ static void test_cancel_subscription_outlives_task() {
     keel_cancel_unsubscribe(probe.subscription);
 }
 
+static void test_task_cancel_after_triggering_current_token() {
+    struct Probe {
+        std::array<keel_cancel_source_t, 3> sources{};
+        keel_completion_t parking{};
+        keel_exec_rec_t* exec = nullptr;
+        keel_carrier_waker_t waker{};
+        std::atomic<size_t> notified{0};
+    } probe;
+    keel_completion_init(&probe.parking);
+    auto run = +[](void* arg) {
+        auto& state = *static_cast<Probe*>(arg);
+        state.exec = keel_task_current_exec();
+        auto* current = keel_cancel_current();
+        check(current, "worker has a current task token");
+        keel_cancel_trigger(current);
+        check(keel_cancel_is_canceled(current) && !keel_task_is_canceled(),
+              "triggering the token leaves the task's sticky flag clear");
+
+        const auto carrier = keel_current_carrier();
+        state.waker = carrier.hooks->arm(carrier.carrier);
+        check(state.waker.target, "arm the worker's raw park");
+        auto notify = +[](void* ctx) {
+            auto& state = *static_cast<Probe*>(ctx);
+            if (++state.notified == state.sources.size()) keel_waker_wake(state.waker);
+        };
+        std::array<keel_cancel_subscription_t*, 3> subscriptions{};
+        for (size_t i = 0; i < state.sources.size(); ++i) {
+            keel_cancel_source_init(&state.sources[i]);
+            subscriptions[i] = keel_cancel_subscribe(keel_cancel_source_token(&state.sources[i]), notify, &state);
+            check(subscriptions[i], "subscribe to an independent token after triggering the current token");
+        }
+        keel_carrier_set_switch_observer(announce_park, &state.parking);
+        bool woke = carrier.hooks->park(carrier.carrier, state.waker, after(5 * second));
+        keel_carrier_set_switch_observer(nullptr, nullptr);
+        check(woke && keel_task_is_canceled(), "subscription callbacks wake the raw park after task cancellation");
+        for (auto* subscription : subscriptions) keel_cancel_unsubscribe(subscription);
+        carrier.hooks->disarm(carrier.carrier, state.waker);
+        keel_waker_release(state.waker);
+        std::atomic<int> late{0};
+        check(!keel_cancel_subscribe(keel_cancel_source_token(&state.sources.front()), count_cancel, &late) &&
+                  late == 1,
+              "a late subscriber observes sticky cancellation immediately");
+    };
+    auto* scheduler = keel_ws_sched_create(2, 0);
+    check(scheduler && keel_ws_sched_spawn(scheduler, run, &probe) == KEEL_SPAWN_OK,
+          "spawn a task with independent cancellation subscriptions");
+    check(keel_completion_wait(&probe.parking, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "task registered every callback and reached raw park");
+    keel_task_cancel_exec(probe.exec);
+    check(probe.notified == probe.sources.size(), "task cancellation notifies every subscriber exactly once");
+    check(keel_ws_sched_wait_idle(scheduler, after(5 * second)), "notified task finishes");
+    keel_ws_sched_destroy(scheduler);
+}
+
 struct ScopeGuardTest {
     keel_local_sched_t* scheduler;
     keel_cleanup_reason_t reason;
@@ -2404,6 +2458,7 @@ int main() {
     test_cancel_subscriptions();
     test_sticky_cancel_and_shields();
     test_cancel_subscription_outlives_task();
+    test_task_cancel_after_triggering_current_token();
     test_task_scope_guard();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();

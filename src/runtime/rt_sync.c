@@ -177,21 +177,25 @@ void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns)
     cs->shielded = true;
 }
 
-void keel_cancel_trigger(keel_cancel_state_t* cs) {
+static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
     if (!cs) return;
     sync_ensure_init();
     keel_os_mutex_lock(&cancel_gate);
-    if (cs->canceled) {
+    bool first = !cs->canceled;
+    if (!first && !task) {
         keel_os_mutex_unlock(&cancel_gate);
         return;
     }
-    cs->canceled = true;
-    keel_wait_queue_t legacy_waiters = cs->waiters;
-    keel_wait_queue_init(&cs->waiters);
+    keel_wait_queue_t legacy_waiters = {0};
+    if (first) {
+        cs->canceled = true;
+        legacy_waiters = cs->waiters;
+        keel_wait_queue_init(&cs->waiters);
+    }
     keel_cancel_subscription_t* pending = NULL;
     for (keel_cancel_subscription_t* sub = subscriptions; sub;) {
         keel_cancel_subscription_t* next = sub->next;
-        if (cancel_is_set_locked(sub->state) || keel_task_exec_canceled(sub->task)) {
+        if ((task && sub->task == task) || (first && cancel_is_set_locked(sub->state))) {
             cancel_unlink_locked(sub);
             sub->firing = true;
             sub->next = pending;
@@ -211,6 +215,14 @@ void keel_cancel_trigger(keel_cancel_state_t* cs) {
         keel_os_mutex_unlock(&cancel_gate);
     }
     keel_wait_queue_wake_all(&legacy_waiters);
+}
+
+void keel_cancel_trigger(keel_cancel_state_t* cs) { cancel_trigger(cs, NULL); }
+
+void keel_cancel_notify_task(keel_exec_rec_t* task, keel_cancel_state_t* task_state) {
+    /* The carrier publishes sticky cancellation before we scan. Concurrent
+     * attaches either join this scan or observe cancellation themselves. */
+    cancel_trigger(task_state, task);
 }
 
 bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {

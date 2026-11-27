@@ -400,8 +400,8 @@ void keel_task_cancel_exec(keel_exec_rec_t* rec) {
         target_release(target);
     }
     /* Raw I/O park resumes only after the resource-specific callback retires
-     * its registration. The task token also notifies waits on explicit tokens. */
-    keel_cancel_trigger(&rec->task_cancel);
+     * its registration. Notify subscribers even when the task token is set. */
+    keel_cancel_notify_task(rec, &rec->task_cancel);
 }
 
 void keel_task_cancel_current(void) { keel_task_cancel_exec(bound_rec); }
