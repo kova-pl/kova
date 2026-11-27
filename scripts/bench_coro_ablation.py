@@ -204,7 +204,7 @@ def latency_summary(samples):
             for key, rank in (("p50_ns", 500), ("p99_ns", 990), ("p999_ns", 999))}
 
 
-async def measure_connections(args, row, port, server):
+async def measure_connections(args, row, port, server, source_offset):
     sockets = []
     latencies = array("Q")
     try:
@@ -213,7 +213,7 @@ async def measure_connections(args, row, port, server):
         connect_batch = min(args.in_flight, CONNECT_BATCH_LIMIT)
         for base in range(0, row["connections"], connect_batch):
             batch = await asyncio.gather(*(
-                open_and_warm(index, port, source_span, args.timeout)
+                open_and_warm(source_offset + index, port, source_span, args.timeout)
                 for index in range(base, min(base + connect_batch, row["connections"]))
             ), return_exceptions=True)
             for connection in batch:
@@ -268,7 +268,7 @@ def ensure_descriptors(connections):
     resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
 
 
-def run_case(args, case, binary, work, env):
+def run_case(args, case, binary, work, env, source_offset):
     row = {
         **case, "connections_ready": 0, "planned_ops": case["connections"] * args.requests_per_conn,
         "attempted_ops": 0, "completed_ops": 0, "errors": 0, "first_error": None,
@@ -288,7 +288,7 @@ def run_case(args, case, binary, work, env):
                     message = server.stdout.readline().decode().split()
                 if len(message) != 2 or message[0] != "ready" or not 1 <= (port := int(message[1])) <= 65535:
                     raise ValueError(f"invalid server readiness message {message!r}")
-                asyncio.run(measure_connections(args, row, port, server))
+                asyncio.run(measure_connections(args, row, port, server, source_offset))
                 if server.poll() is not None:
                     raise ValueError(f"server exited with status {server.returncode}")
             finally:
@@ -408,9 +408,15 @@ def main(argv=None):
                 env.update(LC_ALL="C", TMPDIR=tmp, KEEL_GLOBAL_CACHE_DIR=str(work / "cas"),
                            KEEL_LOCAL_CACHE_DIR=str(work / "cache"))
                 binaries = build_servers(keelc, work, env, args.workers)
+                # Keep indexing Linux aliases across cases so sockets in TIME_WAIT
+                # from earlier profiles cannot exhaust the same source ports.
+                source_offset = 0
                 for case in report["matrix"]:
                     print(f"{case['profile']} · {case['connections']} connections", file=sys.stderr, flush=True)
-                    report["results"].append(run_case(args, case, binaries[case["coro_mode"]], work, env))
+                    report["results"].append(run_case(
+                        args, case, binaries[case["coro_mode"]], work, env, source_offset,
+                    ))
+                    source_offset += case["connections"]
             if digest(keelc) != report["provenance"]["keelc_sha256"] or git("rev-parse", "HEAD") != report["provenance"]["git_head_sha"]:
                 raise ValueError("compiler or HEAD changed during the sweep")
         json_text = json.dumps(report, indent=2, allow_nan=False) + "\n"
