@@ -433,7 +433,7 @@ fn parse_primary(st: CompilerState) -> String {
         set_modal_binding_type(st, pos, var_id)
         let evacuation = ivec_get(st.var_evacuation, var_id)
         if evacuation != 0 && !var_mutable(st, var_id) { write_state_cell(st.evacuated_from, evacuation) }
-        if str_eq(name, "self") && var_mutable(st, var_id) && is_struct_type(st, get_last_ty(st)) {
+        if var_mutable(st, var_id) {
             let place = ivec_new()
             let _root = ivec_push(place, var_id)
             write_state_cell(st.projection_place, place)
@@ -529,6 +529,7 @@ fn operand_list() -> i64 {
     let _exprs: i64 = ivec_push(list, svec_new())
     let _preludes: i64 = ivec_push(list, svec_new())
     let _types: i64 = ivec_push(list, ivec_new())
+    let _borrows = ivec_push(list, ivec_new())
     return list
 }
 
@@ -536,6 +537,7 @@ fn add_operand(list: i64, expr: String, prelude: String, ty: i64) {
     let _expr: i64 = svec_push(ivec_get(list, 0), expr)
     let _prelude: i64 = svec_push(ivec_get(list, 1), prelude)
     let _type: i64 = ivec_push(ivec_get(list, 2), ty)
+    let _borrow = ivec_push(ivec_get(list, 3), 0)
 }
 
 fn parse_operand(st: CompilerState, list: i64) {
@@ -683,7 +685,7 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
     while i <= last {
         let index: i64 = operand_index(i, first)
         emit_statements(st, svec_get(preludes, index))
-        if i < last && ivec_get(types, index) >= 0 {
+        if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
             svec_set(exprs, index, temporary_value(st, ivec_get(types, index), svec_get(exprs, index)))
         }
         i += 1
@@ -1536,7 +1538,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     }
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     set_last_ty(st, ret_ty)
-    return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
+    return finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
 }
 
 fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
@@ -1650,6 +1652,9 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         i += 1
     }
     let arguments: String = parse_arguments(st, pos, "function value", params, 0, operands)
+    if has_mutable_arguments(operands) {
+        report_error_at(st, pos, "E0203", "`mut` argument requires a direct function call")
+    }
     set_last_ty(st, ivec_get(types, 0))
     return "(INVOKE" ++ arguments ++ ")"
 }
@@ -2066,10 +2071,11 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
     }
     set_last_ty(st, fn_ret(st, id))
-    return "(call " ++ target ++ args ++ ")"
+    return finish_mutable_call(st, pos, id, target, args, operands)
 }
 
 fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i64, positions: i64) {
+    let loans = read_state_cell(st.receiver_loans)
     let parameters: i64 = ivec_get(template, 1)
     let signature: i64 = ivec_get(template, 3)
     let sources: i64 = ivec_get(signature, 4)
@@ -2086,7 +2092,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
             source = ivec_get(sources, i)
         }
         let expected: i64 = resolve_signature_type(st, source, parameters, args)
-        capture_call_operand(st, operands, expected, true, i, signature_effect_parameter(signature))
+        capture_borrowed_argument(st, arg_pos, operands, expected, true, i, signature_effect_parameter(signature))
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), i), get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
@@ -2097,6 +2103,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
             break
         }
     }
+    write_state_cell(st.receiver_loans, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
     let next: i64 = peek_kind(st)
     if is_numeric_type(expected_result) && !at_kw(st, "as") && next != 46 &&
@@ -2631,7 +2638,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     set_last_ty(st, ret_ty)
     if place_call { target = target ++ ".$place" }
-    return "(call " ++ target ++ args ++ ")"
+    return finish_mutable_call(st, pos, id, target, args, operands)
 }
 
 fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, name: String, explicit: i64) -> String {
@@ -2905,6 +2912,104 @@ fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, o
     return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1)
 }
 
+fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expected: i64,
+                             defer_numbers: bool, index: i64, effect_param: i64) {
+    let borrowed = consume_kw(st, "mut")
+    capture_call_operand(st, operands, expected, defer_numbers, index, effect_param)
+    if !borrowed { return }
+    let place = read_state_cell(st.projection_place)
+    let prelude = svec_get(ivec_get(operands, 1), index)
+    if place == 0 || !str_eq(prelude, "") {
+        report_error_at(st, pos, "E0203", "`mut` argument requires a mutable binding or field place")
+        return
+    }
+    if read_state_cell(st.guard_depth) != 0 {
+        report_error_at(st, pos, "E0845", "match guard cannot borrow a mutable argument")
+    }
+    let _prior = open_receiver_loan(st, place, pos)
+    ivec_set(ivec_get(operands, 3), index, place)
+}
+
+fn has_mutable_arguments(operands: i64) -> bool {
+    let borrows = ivec_get(operands, 3)
+    let mut i = 0
+    while i < ivec_len(borrows) {
+        if ivec_get(borrows, i) != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn mutable_value_parameter(st: CompilerState, id: i64, index: i64) -> bool {
+    return (!has_receiver(st, id) || index != 0) &&
+        ivec_get(ivec_get(st.fn_param_mut, id), index) != 0 &&
+        ivec_get(ivec_get(st.fn_moves, id), index) == 0
+}
+
+fn mutable_parameter_output(index: i64) -> String {
+    return "$mut.output." ++ i64_text(index)
+}
+
+fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
+    let call = "(call " ++ target ++ args ++ ")"
+    if !has_mutable_arguments(operands) || id < 0 { return call }
+    let flags = ivec_get(st.fn_flags, id)
+    let values = ivec_get(operands, 0)
+    let types = fn_param_types(st, id)
+    let borrowed = ivec_get(operands, 3)
+    let mut index = 0
+    let start_errors = error_count(st)
+    while index < ivec_len(borrowed) {
+        if ivec_get(borrowed, index) != 0 {
+            if is_extern_c(flags) || ivec_get(st.fn_positions, id) < 0 ||
+                !mutable_value_parameter(st, id, index) {
+                report_error_at(st, pos, "E0203", "`mut` argument requires a direct mutable Keel parameter")
+            } else if ivec_get(ivec_get(operands, 2), index) != ivec_get(types, index) {
+                report_error_at(st, pos, "E0902", "a mutable borrow requires the exact parameter type")
+            }
+        }
+        index += 1
+    }
+    if error_count(st) != start_errors || svec_len(values) != ivec_len(types) { return call }
+    let mut init = ""
+    let mut argument_values = ""
+    let mut output_slots = ""
+    let mut writeback = ""
+    index = 0
+    while index < ivec_len(types) {
+        let value = svec_get(values, index)
+        let kir = ty_to_kir(st, ivec_get(types, index))
+        let slot = new_temporary(st)
+        let is_receiver_place = index == 0 && str_ends_with(target, ".$place")
+        if is_receiver_place {
+            argument_values = argument_values ++ " " ++ value
+        } else {
+            init = init ++ " (let " ++ slot ++ " " ++ kir ++ " " ++ value ++ ")"
+            argument_values = argument_values ++ " (var " ++ slot ++ ")"
+        }
+        if mutable_value_parameter(st, id, index) {
+            let out = new_temporary(st)
+            init = init ++ " (let " ++ out ++ " i64 " ++
+                stack_slot(st, pos, mutable_parameter_output(index), "(var " ++ slot ++ ")") ++ ")"
+            output_slots = output_slots ++ " (var " ++ out ++ ")"
+            if ivec_get(borrowed, index) != 0 {
+                writeback = writeback ++ " (set " ++ value ++ " (PTR_LOAD " ++ kir ++ " (var " ++ out ++ ") (int 0)))"
+            }
+        }
+        index += 1
+    }
+    let result = fn_ret(st, id)
+    let kir = ty_to_kir(st, result)
+    let invoke = "(call " ++ kir_function_name(st, svec_get(st.fn_names, id)) ++ ".$mut" ++
+        argument_values ++ output_slots ++ ")"
+    let returned = new_temporary(st)
+    if result == TY_VOID {
+        return "(with_expr void none (block" ++ init ++ " (expr " ++ invoke ++ ")" ++ writeback ++ "))"
+    }
+    return "(with_expr " ++ kir ++ " none (block" ++ init ++ " (let " ++ returned ++ " " ++ kir ++
+        " " ++ invoke ++ ")" ++ writeback ++ " (tail (var " ++ returned ++ "))))"
+}
+
 fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_numbers: bool,
                         index: i64, effect_param: i64) {
     let required = if index == effect_param { call_effect_requirements(st) } else { 0 }
@@ -2935,6 +3040,7 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
 
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
                             operands: i64, defer_numbers: bool, effect_param: i64) -> i64 {
+    let loans = read_state_cell(st.receiver_loans)
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
@@ -2943,7 +3049,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         if argc < arity {
             expected = ivec_get(params, argc)
         }
-        capture_call_operand(st, operands, expected, defer_numbers, argc, effect_param)
+        capture_borrowed_argument(st, arg_pos, operands, expected, defer_numbers, argc, effect_param)
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), argc), get_last_ty(st), parameter_use(moves, argc))
         if expected >= 0 {
             coerce_operand(st, operands, argc, arg_pos, expected, name)
@@ -2953,6 +3059,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
             break
         }
     }
+    write_state_cell(st.receiver_loans, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
     return argc
 }
@@ -7425,9 +7532,16 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
         let place_receiver: bool = has_receiver(st, id) && is_struct_type(st, ivec_get(param_types, 0)) &&
             container_mut_receiver(st, id)
+        let mut has_outputs = false
+        let mut parameter_index = 0
+        while parameter_index < ivec_len(param_types) {
+            has_outputs = has_outputs || mutable_value_parameter(st, id, parameter_index)
+            parameter_index += 1
+        }
+        let captured_body = mutable_receiver || place_receiver || has_outputs
         let mode: i64 = read_state_cell(st.inline_mode)
         let mut previous: i64 = 0
-        if mutable_receiver || place_receiver {
+        if captured_body {
             write_state_cell(st.inline_mode, 1)
             previous = begin_capture(st)
         }
@@ -7442,6 +7556,20 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 parameter += 1
             }
         }
+        let setup = if has_outputs { end_capture(st, previous) } else { "" }
+        if has_outputs { previous = begin_capture(st) }
+        let mut outputs = ""
+        let mut snapshot = ""
+        parameter_index = 0
+        while has_outputs && parameter_index < ivec_len(param_types) {
+            if mutable_value_parameter(st, id, parameter_index) {
+                let output = mutable_parameter_output(parameter_index)
+                outputs = outputs ++ " " ++ output ++ ":i64"
+                snapshot = snapshot ++ " (expr (PTR_STORE " ++ ty_to_kir(st, ivec_get(param_types, parameter_index)) ++
+                    " (var " ++ output ++ ") (int 0) " ++ var_kir_value(st, parameter_index) ++ "))"
+            }
+            parameter_index += 1
+        }
         let tail: String = parse_block(st, ret_ty != 3)
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
@@ -7454,20 +7582,29 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             let value: String = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             emit_stmt(st, "RET", "ret", " " ++ value)
         }
-        if mutable_receiver || place_receiver {
+        if captured_body {
             let body: String = end_capture(st, previous)
             write_state_cell(st.inline_mode, mode)
-            let block: String = "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")"
+            let block: String = "EXPR (with_expr void none " ++ kir_block(setup ++ body, "") ++ ")"
             emit_line(st, block)
             emit_line(st, "ENDFN")
             if mutable_receiver {
-                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, body)
+                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup ++ body)
             }
             if place_receiver {
                 let header: String = buf_as_str(signature)
                 emit_line(st, "ATTR fn " ++ kir_name ++ ".$place borrow_mut_self")
                 emit_line(st, "FN " ++ kir_name ++ ".$place" ++ str_slice(header, 3 + str_len(kir_name), str_len(header)))
                 emit_line(st, block)
+                emit_line(st, "ENDFN")
+            }
+            if has_outputs {
+                let header = buf_as_str(signature)
+                if place_receiver { emit_line(st, "ATTR fn " ++ kir_name ++ ".$mut borrow_mut_self") }
+                emit_line(st, "FN " ++ kir_name ++ ".$mut" ++
+                    str_slice(header, 3 + str_len(kir_name), str_len(header)) ++ outputs)
+                let writeback = " (defer (block" ++ snapshot ++ "))"
+                emit_line(st, "EXPR (with_expr void none " ++ kir_block(setup ++ writeback ++ body, "") ++ ")")
                 emit_line(st, "ENDFN")
             }
         } else {
