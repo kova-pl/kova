@@ -646,6 +646,17 @@ void test_resumability(bool emit_fixture = false) {
     std::array<char, 4096> output;
     SsrBuffer out(output);
     check(render_ssr_stream(compiled, rows, out) == SsrRenderResult::InvalidData, "duplicate row key");
+    items[0].key = german_string("long canonical row key with --!> punctuation");
+    state.count = 3;
+    out.reset();
+    check(render_ssr_stream(compiled, rows, out) == SsrRenderResult::InvalidData, "missing row field");
+    check(occurrences(out.written(), "<!--/keel-row-->") == 2);
+    state.count = 2;
+    SsrBuffer rejecting([](void*, std::string_view chunk) noexcept {
+        return chunk != "-->"sv;
+    }, nullptr);
+    check(render_ssr_stream(compiled, rows, rejecting) == SsrRenderResult::OutputRejected,
+          "sink rejected a long row marker");
     state.show = false;
     html = render(compiled, rows);
     check(html.find("<!--k:74001--><span>hidden</span><!--/k:74001-->") != html.npos);
@@ -723,7 +734,7 @@ void test_streaming_budget() {
 #endif
         std::cout << '\n';
 #ifdef KEEL_SSR_BENCHMARK
-        if (!keys) check(median <= 50.0, "RFC-0008 latency budget exceeded");
+        check(median <= 50.0, "SSR latency budget exceeded");
 #endif
     };
     measure(unkeyed, false);

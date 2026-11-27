@@ -1118,14 +1118,13 @@ private:
         return {table, size};
     }
 
-    static bool remember_integer_key(std::span<char> table, uint64_t key, bool& seen_zero) noexcept {
+    static bool remember_integer_key(std::span<char> table, uint64_t key, bool& seen_zero,
+                                     unsigned bucket_shift) noexcept {
         if (key == 0) return !std::exchange(seen_zero, true);
         const auto mask = table.size() / sizeof(key) - 1;
-        // Mix the upper bits into the bucket index as keys can use the full
-        // 64-bit range, including IDs whose low bits are identical.
-        auto hash = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
-        auto index = static_cast<size_t>(hash ^ (hash >> 31)) & mask;
+        // Fibonacci hashing uses the high product bits so keys with the same
+        // low bits still spread across the table.
+        auto index = static_cast<size_t>((key * UINT64_C(11400714819323198485)) >> bucket_shift);
         for (;;) {
             auto* cell = table.data() + index * sizeof(key);
             const auto entry = load<uint64_t>(reinterpret_cast<const std::byte*>(cell));
@@ -1271,23 +1270,32 @@ private:
         return !began || (valid_or_written && write(";"));
     }
 
-    bool write_row_start(std::string_view key) noexcept {
-        constexpr auto prefix = "<!--keel-row:"sv;
-        constexpr auto suffix = "-->"sv;
-        if (key.size() > 32) {
-            auto sink = [this](std::string_view bytes) { return write(bytes); };
-            return write(prefix) && encode_bytes<false>(key, sink) && write(suffix);
-        }
-        constexpr char hex[] = "0123456789abcdef";
-        char buffer[prefix.size() + 64 + suffix.size()];
-        std::memcpy(buffer, prefix.data(), prefix.size());
-        char* next = buffer + prefix.size();
+    static constexpr auto row_prefix = "<!--keel-row:"sv;
+    static constexpr auto row_suffix = "-->"sv;
+    static constexpr size_t short_key_limit = 32;
+
+    KEEL_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
+        auto sink = [this](std::string_view bytes) { return write(bytes); };
+        return write(row_prefix) && encode_bytes<false>(key, sink) && write(row_suffix);
+    }
+
+    template<bool StringKeys>
+    bool write_row_start(std::string_view key, char* buffer) noexcept {
+        if constexpr (StringKeys)
+            if (key.size() > short_key_limit) return write_long_row_start(key);
+        static constexpr auto pairs = [] {
+            constexpr auto hex = "0123456789abcdef"sv;
+            std::array<std::array<char, 2>, 256> result{};
+            for (size_t i = 0; i < result.size(); ++i) result[i] = {hex[i >> 4], hex[i & 15]};
+            return result;
+        }();
+        char* next = buffer + row_prefix.size();
         for (const unsigned char ch : key) {
-            *next++ = hex[ch >> 4];
-            *next++ = hex[ch & 15];
+            std::memcpy(next, pairs[ch].data(), 2);
+            next += 2;
         }
-        std::memcpy(next, suffix.data(), suffix.size());
-        return write({buffer, static_cast<size_t>(next - buffer) + suffix.size()});
+        std::memcpy(next, row_suffix.data(), row_suffix.size());
+        return write({buffer, static_cast<size_t>(next - buffer) + row_suffix.size()});
     }
 
     template<bool StringKeys>
@@ -1297,11 +1305,19 @@ private:
         auto keys = key_table<Key>(count);
         if (keys.empty()) return false;
         bool seen_zero = false;
+        const auto bucket_shift = 64u - std::countr_zero(keys.size() / sizeof(Key));
+        const auto format_key = scalar_formatter(expression.result);
+        const FieldImport* key_field = nullptr;
+        if (expression.code.size() == 1 && expression.code.front().op == ExprOp::ReadField)
+            key_field = &program_.fields[expression.code.front().index];
+        char row_start[row_prefix.size() + short_key_limit * 2 + row_suffix.size()];
+        std::memcpy(row_start, row_prefix.data(), row_prefix.size());
         for (; row.index < count; ++row.index) {
             row.key.reset();
             SsrValue key;
             const auto mark = used_;
-            if (!evaluate(expression, &row, key)) return false;
+            if (key_field ? !read_field(*key_field, data_, &row, key) : !evaluate(expression, &row, key))
+                return false;
             used_ = mark;
             char buffer[64];
             if constexpr (StringKeys) {
@@ -1309,10 +1325,10 @@ private:
             } else {
                 if (key.codec == CodecId::I32 || key.codec == CodecId::U32)
                     key.bits = static_cast<uint32_t>(key.bits);
-                if (!remember_integer_key(keys, key.bits, seen_zero)) return false;
-                row.key = format_scalar(buffer, key);
+                if (!remember_integer_key(keys, key.bits, seen_zero, bucket_shift)) return false;
+                row.key = format_key(buffer, key.bits);
             }
-            if (!write_row_start(*row.key) ||
+            if (!write_row_start<StringKeys>(*row.key, row_start) ||
                 !render_template(child.target, &row) || !write("<!--/keel-row-->")) return false;
         }
         return true;
