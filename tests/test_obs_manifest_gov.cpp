@@ -384,7 +384,7 @@ pub fn build_batch(items: i64) -> String {
     const auto write_profile = [&](std::string_view build_id, std::uint32_t site_id) {
         write("profile with spaces.json", "{\"build_id\":" + obs_detail::quote(build_id) +
             ",\"metric\":\"alloc_bytes\",\"hot_sites\":[{\"site_id\":" + std::to_string(site_id) +
-            R"(,"symbol":"app.main.build_batch","cost":18446744073709551615,)"
+            ",\"symbol\":" + obs_detail::quote(site.symbol) + R"(,"cost":18446744073709551615,)"
             R"("call_path":["app.main.main","app.main.build_batch"],)"
             R"("candidate_fix":"reuse the per-request build buffer","verify_cmd":"keelc bench batch"}]})");
     };
@@ -446,6 +446,42 @@ pub fn build_batch(items: i64) -> String {
         const auto unmapped = JsonReader(unmapped_text).read();
         check(unmapped.at("status").text() == "partial");
         check(unmapped.at("profile").at("hot_sites").items().empty());
+        write_profile(manifest.build_id, site.site_id);
+
+        const auto package = package_virtual_prefix("app", "0.1.0", "aabbccdd");
+        site.virtual_file = package + "/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        const auto packaged_text = run({"--json"});
+        const auto packaged = JsonReader(packaged_text).read();
+        const auto& packaged_sites = packaged.at("profile").at("hot_sites").items();
+        check(packaged.at("status").text() == "ok" && packaged_sites.size() == 1);
+        check(packaged_sites.front().at("virtual_file").text() == site.virtual_file);
+        check(!packaged_sites.front().at("hir_hints").items().empty());
+
+        site.virtual_file = package + "/src/missing.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        const auto missing_text = run({"--json"});
+        const auto missing = JsonReader(missing_text).read();
+        check(missing.at("status").text() == "partial");
+        check(missing.at("profile").at("hot_sites").items().empty());
+        const auto& missing_paths = missing.at("profile").at("coverage").at("missing").items();
+        check(missing_paths.size() == 1 && missing_paths.front().text() == "unmapped virtual path " + site.virtual_file);
+        if (inspect) {
+            const auto filtered_text = run({"--json", "--symbol=other"});
+            check(JsonReader(filtered_text).read().at("status").text() == "ok");
+        }
+
+        site.symbol = "other.main.build_batch";
+        site.virtual_file = package_virtual_prefix("other", "0.1.0", "aabbccdd") + "/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
+        write_profile(manifest.build_id, site.site_id);
+        const auto unrelated_text = run({"--json"});
+        const auto unrelated = JsonReader(unrelated_text).read();
+        check(unrelated.at("status").text() == "ok" && unrelated.at("profile").at("hot_sites").items().empty());
+
+        site.symbol = "app.main.build_batch";
+        site.virtual_file = "/keel-ws/app/src/main.keel";
+        write("keel.obs-manifest.json", manifest.to_json());
         write_profile(manifest.build_id, site.site_id);
     }
 
