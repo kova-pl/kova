@@ -839,6 +839,10 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
+            for (size_t i = 0; i < fn.params.size(); ++i) {
+                if (tp_.is_heap_ref(fn.params[i].type))
+                    lfn->addParamAttr(static_cast<unsigned>(i), llvm::Attribute::NonNull);
+            }
             const bool hide_definition = !internal && (shared_library_
                 ? !fn.is_extern
                 : shard_count_ > 1 && fn.export_symbol.empty() && (!fn.is_extern || fn.from_metadata));
@@ -1034,6 +1038,14 @@ private:
             }
         }
         return nullptr;
+    }
+
+    llvm::LoadInst* managed_load(sema::SemTypeId type, llvm::Value* address, llvm::Align alignment,
+                                 const llvm::Twine& name = "") {
+        auto* load = builder_.CreateAlignedLoad(llvm_type(type), address, alignment, name);
+        if (tp_.is_heap_ref(type))
+            load->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(ctx_, {}));
+        return load;
     }
 
     llvm::Value* reusable_struct_slot(const ir::IrExpr& source, sema::SemTypeId type) {
@@ -1857,6 +1869,12 @@ private:
     }
 
     bool packed_place(const ir::IrExpr& place) const {
+        if (const auto* variable = std::get_if<ir::IrVar>(&place.kind)) {
+            for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+                if (const auto found = scope->find(variable->name); found != scope->end())
+                    return llvm::isa<llvm::Argument>(found->second.first);
+            }
+        }
         if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
             auto base = field->base->type;
             if (tp_.is_heap_ref(base)) base = std::get<sema::HeapRefSem>(tp_.get(base).kind).inner;
@@ -2516,7 +2534,8 @@ private:
                     return llvm::ConstantInt::get(i64_ty(), size);
                 } else if constexpr (std::is_same_v<T, ir::IrVar>) {
                     if (auto* found = lookup_var(e.name)) {
-                        return builder_.CreateLoad(llvm_type(found->second), found->first, e.name);
+                        return managed_load(found->second, found->first,
+                                            place_alignment(expr, llvm_type(found->second)), e.name);
                     }
                     return llvm::Constant::getNullValue(llvm_type(expr.type));
                 } else if constexpr (std::is_same_v<T, ir::IrTemplate>) {
@@ -2579,8 +2598,7 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
                     if (e.op == TokenKind::Star)
-                        return builder_.CreateAlignedLoad(llvm_type(expr.type), v,
-                                                          natural_alignment(llvm_type(expr.type)));
+                        return managed_load(expr.type, v, natural_alignment(llvm_type(expr.type)));
                     if (e.op == TokenKind::Minus) {
                         if (tp_.is_float_type(expr.type)) return builder_.CreateFNeg(v);
                         if (tp_.is_signed_int(expr.type)) {
@@ -2710,8 +2728,7 @@ private:
                         sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
                         llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
-                        return builder_.CreateAlignedLoad(llvm_type(expr.type), gep,
-                            place_alignment(expr, llvm_type(expr.type)));
+                        return managed_load(expr.type, gep, place_alignment(expr, llvm_type(expr.type)));
                     }
                     llvm::Value* bv = emit_expr(*e.base);
                     return extract_field(bv, e.field_index, e.field);
@@ -2913,8 +2930,9 @@ private:
                     if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     llvm::Type* scr_t = llvm_type(e.scrutinee->type);
                     const bool planned = !e.arms.empty() && e.arms.front().plan.has_value();
-                    auto* scr_slot = planned ? nullptr : create_entry_alloca(scr_t, "match.scr");
+                    auto* scr_slot = !planned || e.snapshot_enum ? create_entry_alloca(scr_t, "match.snapshot") : nullptr;
                     if (scr_slot) builder_.CreateStore(scr_val, scr_slot);
+                    if (e.snapshot_enum) scr_val = builder_.CreateLoad(scr_t, scr_slot);
 
                     llvm::Type* res_t = llvm_type(expr.type);
                     llvm::Value* res_slot = res_t->isVoidTy() ? nullptr : create_entry_alloca(res_t, "match.res");
@@ -6810,7 +6828,7 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.else_tail = clone_ir_expr_optional(value.else_tail);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrMatch>) {
-                ir::IrMatch copy{nullptr, {}};
+                ir::IrMatch copy{nullptr, {}, value.snapshot_enum};
                 copy.scrutinee = clone_ir_expr_optional(value.scrutinee);
                 copy.arms.reserve(value.arms.size());
                 for (const auto& arm : value.arms) copy.arms.push_back(clone_match_arm(arm));

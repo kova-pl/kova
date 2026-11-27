@@ -396,6 +396,10 @@ public:
     [[nodiscard]] bool is_dyn_trait(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<DynTraitSem>(types_[id].kind);
     }
+
+    [[nodiscard]] bool is_enum(SemTypeId id) const noexcept {
+        return id < types_.size() && std::holds_alternative<EnumTypeSem>(types_[id].kind);
+    }
     [[nodiscard]] SemTypeId make_dyn_trait(std::string trait_name, bool is_own = false,
         std::vector<SemTypeId> arguments = {}, std::vector<std::pair<std::string, SemTypeId>> associated = {}) {
         std::ranges::sort(associated, {}, &std::pair<std::string, SemTypeId>::first);

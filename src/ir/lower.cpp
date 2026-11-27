@@ -914,6 +914,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 IrMatch match;
                 match.scrutinee = lower_expr(e.scrutinee);
+                const auto& types = sema_.types;
+                if (const auto* ref = types.heap_ref(match.scrutinee->type); ref && types.is_enum(ref->inner)) {
+                    match.scrutinee = std::make_unique<IrExpr>(IrExpr{ref->inner,
+                        IrUnary{TokenKind::Star, std::move(match.scrutinee)}});
+                }
+                match.snapshot_enum = types.is_enum(match.scrutinee->type);
                 for (const auto& arm : e.arms) {
                     IrMatchArm lowered;
                     lowered.plan = *sema_.pattern(arm.pat, current_mono_fn_);

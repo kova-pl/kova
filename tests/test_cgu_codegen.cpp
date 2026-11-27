@@ -1,5 +1,8 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/frontend/lexer.hpp"
+#include "keel/frontend/parser.hpp"
+#include "keel/ir/lower.hpp"
 
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
@@ -60,6 +63,47 @@ std::string read_text(const std::filesystem::path& path) {
     std::ostringstream contents;
     contents << input.rdbuf();
     return contents.str();
+}
+
+void test_modal_reference_llvm() {
+    const keel::SourceFile source("modal_codegen.keel", R"(
+enum Choice { Value(i64), Empty }
+fn query(a: ref Choice, b: ref mut Choice, c: ref frozen Choice, optional: Option[ref Choice]) -> i64 {
+    return match a { Choice.Value(n) => n, Choice.Empty => 0 }
+}
+fn overwrite(value: ref mut Choice, alias: ref mut Choice) -> i64 {
+    return match *value {
+        Choice.Value(n) => { *alias = Choice.Empty; n },
+        Choice.Empty => 0,
+    }
+}
+)");
+    keel::DiagEngine diagnostics;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+    if (diagnostics.has_errors()) {
+        diagnostics.emit_human(source, std::cerr);
+        check(false, "Stage-0 parses modal references");
+        return;
+    }
+    const auto sema = keel::sema::Checker(ast, diagnostics).check(file);
+    if (diagnostics.has_errors()) {
+        diagnostics.emit_human(source, std::cerr);
+        check(false, "Stage-0 checks modal references");
+        return;
+    }
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    std::string ir, error;
+    keel::codegen::LlvmBackend backend;
+    check(backend.emit_llvm_ir(module, ir, error), "modal LLVM verifies " + error);
+    check(ir.find("ptr nonnull %a, ptr nonnull %b, ptr nonnull %c, ptr %optional") != std::string::npos,
+          "all managed reference capabilities use nonnull pointers and Option keeps its null niche");
+    check(ir.find("!nonnull") != std::string::npos && ir.find("RefCell") == std::string::npos &&
+              ir.find("keel_chunk_mgr_validate") == std::string::npos,
+          "normal reference reads carry nonnull metadata with no runtime generation guard");
+    check(ir.find("match.snapshot") != std::string::npos && ir.find("pattern.enum") != std::string::npos,
+          "enum match snapshots the tag and payload into stack storage");
 }
 
 std::string build_synthetic_kir(bool mutate_helper) {
@@ -341,6 +385,7 @@ void test_cgu_locations_key(const std::filesystem::path& work) {
 }  // namespace
 
 int main() {
+    test_modal_reference_llvm();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /
         ("keel-cgu-test-" + std::to_string(static_cast<long long>(KEEL_GETPID())));

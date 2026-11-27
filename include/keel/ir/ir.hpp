@@ -132,6 +132,7 @@ struct IrMatchArm {
 struct IrMatch {
     IrExprPtr scrutinee;
     std::vector<IrMatchArm> arms;
+    bool snapshot_enum = false;
 };
 struct IrSelectArm {
     enum class Kind { Recv, Send, Tick, Canceled };

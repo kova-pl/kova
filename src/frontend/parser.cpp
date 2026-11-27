@@ -1163,6 +1163,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::Bang:
         case TokenKind::Tilde:
         case TokenKind::Amp:
+        case TokenKind::Star:
         case TokenKind::KwTry:
         case TokenKind::KwMove: {
             const TokenKind op = advance().kind;

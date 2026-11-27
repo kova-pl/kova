@@ -3181,7 +3181,24 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         diag_.error("E0202", node.span, "incompatible dynamic branch result types");
                     }
                     tt = expected;
-                } else if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
+                } else if (e.else_branch.valid()) {
+                    const auto other = check_expr(e.else_branch, expected == kInvalidType ? tt : expected);
+                    if (res_.types.contains_ref(tt) && other != res_.types.void_type()) {
+                        const auto* first = res_.types.heap_ref(tt);
+                        const auto* second = res_.types.heap_ref(other);
+                        if (res_.types.contains_ref(expected) && res_.types.compatible(expected, tt) &&
+                            res_.types.compatible(expected, other)) {
+                            tt = expected;
+                        } else if (res_.types.compatible(other, tt)) {
+                            tt = other;
+                        } else if (first && second && first->inner == second->inner) {
+                            tt = res_.types.make_heap_ref(first->inner,
+                                first->cap == RefCap::TempRo || second->cap == RefCap::TempRo ? RefCap::TempRo : RefCap::Any);
+                        } else if (!value_compatible(tt, other, node.span)) {
+                            diag_.error("E0202", node.span, "incompatible branch reference types");
+                        }
+                    }
+                }
                 inherit_ref_scope(id, e.then_branch);
                 inherit_ref_scope(id, e.else_branch);
                 return tt;
@@ -3304,7 +3321,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 return result;
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
-                const auto subject = check_expr(e.scrutinee);
+                auto subject = check_expr(e.scrutinee);
+                if (const auto* ref = res_.types.heap_ref(subject); ref && res_.types.is_enum(ref->inner))
+                    subject = ref->inner;
+                const auto cap = reference_access(e.scrutinee);
                 const auto ref_scope = local_ref_scopes_[e.scrutinee.index];
                 auto result = expected == kInvalidType ? res_.types.void_type() : expected;
                 bool inferred = false;
@@ -3319,9 +3339,23 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         diag_.error("E0847", arm.span, "match arm is covered by previous unguarded arms");
                     }
                     if (!arm.guard.valid()) coverage.push_back(plan.pattern);
+                    if (cap && *cap != RefCap::Mut) {
+                        const auto adapt = [&](auto&& self, CheckedPattern& pattern) -> void {
+                            if (pattern.kind == CheckedPattern::Kind::Bind) {
+                                pattern.type = adapt_field_type(pattern.type, *cap);
+                                if (const auto binding = plan.bindings.find(pattern.binding); binding != plan.bindings.end())
+                                    binding->second.type = pattern.type;
+                            }
+                            for (auto& child : pattern.children) self(self, child);
+                        };
+                        adapt(adapt, plan.pattern);
+                    }
                     res_.symbols.push_scope();
                     for (const auto& [name, binding] : plan.bindings) {
                         auto variable = VarSymbol{name, binding.type, binding.mode == BindingMode::Mut, arm.span, 0, ref_scope};
+                        if (cap && *cap != RefCap::Mut &&
+                            (res_.types.contains_ref(binding.type) || res_.types.contains_unsafe_cell(binding.type)))
+                            variable.borrowed_view = cap;
                         variable.lint_binding = track_local(variable);
                         variable.is_mut = false;
                         res_.symbols.define_var(std::move(variable));
@@ -3346,6 +3380,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (!inferred) {
                             result = res_.types.is_dyn_trait(expected) && value_compatible(expected, value, arm.span)
                                 ? expected : value;
+                            if (res_.types.contains_ref(expected) && res_.types.compatible(expected, value))
+                                result = expected;
                             inferred = true;
                         } else if (!value_compatible(result, value, arm.span)) {
                             diag_.error("E0202", arm.span, "incompatible match arm result types");

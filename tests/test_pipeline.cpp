@@ -3197,6 +3197,9 @@ void test_modal_activations() {
     const auto projected = compile_and_run_keel((fixture_dir / "v1_p0_s0_mvs.keel").string(), "mvs", status);
     check(status == 0 && projected == "mutable projections and UnsafeCell PASS\n",
           "disjoint borrowed projections write back and shared UnsafeCell aliases observe updates");
+    const auto snapshot = compile_and_run_keel((fixture_dir / "v1_p0_s0_enum_snapshot.keel").string(), "snapshot", status);
+    check(status == 0 && snapshot == "enum snapshot PASS\n",
+          "enum payload bindings survive overwrite of the subject through a managed alias");
 
     for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
              {"e0901", "E0901"}, {"e0902", "E0902"}, {"e0903", "E0903"},
