@@ -2,6 +2,7 @@
 
 package std.err
 
+import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 import std.mem.{__alloc_state, __free_state}
 
@@ -75,10 +76,12 @@ extern "c" fn keel_cold_err_format_chain(handle: i64) -> String
 extern "c" fn keel_cold_err_free(handle: i64) -> void
 extern "c" fn keel_cold_err_live_count() -> i64
 
+struct ColdErrorTag {}
+
 // Context and field views share one cold packet, including across memory scopes.
 // Destroy the packet once after all views and their strings have been used.
 pub struct AnyError {
-    handle: i64,
+    handle: OpaqueHandle[ColdErrorTag],
 }
 
 impl AnyError {
@@ -87,13 +90,13 @@ impl AnyError {
     }
 
     pub fn coded(code: String, message: String) -> AnyError {
-        return AnyError { handle: unsafe { keel_cold_err_new(code, message) } }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message) }) }
     }
 
     pub fn from_report(report: ErrReport) -> AnyError {
         // Preserve flattened legacy fields verbatim, including embedded commas.
         return AnyError {
-            handle: unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text) },
+            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text) }),
         }
     }
 
@@ -102,25 +105,25 @@ impl AnyError {
     }
 
     pub fn context_coded(self, code: String, message: String) -> AnyError {
-        return AnyError { handle: unsafe { keel_cold_err_context(self.handle, code, message) } }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(self.handle.raw(), code, message) }) }
     }
 
     pub fn with_field(self, key: String, val: String) -> AnyError {
-        return AnyError { handle: unsafe { keel_cold_err_with_field(self.handle, key, val, false) } }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(self.handle.raw(), key, val, false) }) }
     }
 
-    pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle) } }
-    pub fn message(self) -> String { return unsafe { keel_cold_err_message(self.handle) } }
-    pub fn root_message(self) -> String { return unsafe { keel_cold_err_root_message(self.handle) } }
-    pub fn root_code(self) -> String { return unsafe { keel_cold_err_root_code(self.handle) } }
-    pub fn depth(self) -> i64 { return unsafe { keel_cold_err_depth(self.handle) } }
+    pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle.raw()) } }
+    pub fn message(self) -> String { return unsafe { keel_cold_err_message(self.handle.raw()) } }
+    pub fn root_message(self) -> String { return unsafe { keel_cold_err_root_message(self.handle.raw()) } }
+    pub fn root_code(self) -> String { return unsafe { keel_cold_err_root_code(self.handle.raw()) } }
+    pub fn depth(self) -> i64 { return unsafe { keel_cold_err_depth(self.handle.raw()) } }
     pub fn has_code(self, code: String) -> bool {
-        return unsafe { keel_cold_err_has_code(self.handle, code) }
+        return unsafe { keel_cold_err_has_code(self.handle.raw(), code) }
     }
     pub fn format_chain(self) -> String {
-        return unsafe { keel_cold_err_format_chain(self.handle) }
+        return unsafe { keel_cold_err_format_chain(self.handle.raw()) }
     }
-    pub fn destroy(move self) -> void { unsafe { keel_cold_err_free(self.handle) } }
+    pub fn destroy(move self) -> void { unsafe { keel_cold_err_free(self.handle.raw()) } }
     pub fn live_count() -> i64 { return unsafe { keel_cold_err_live_count() } }
 }
 
@@ -224,27 +227,27 @@ fn new_err_state() -> i64 {
 // Production ErrorManager: isolate the current task, count the trap, and keep
 // the message visible to the caller after the `with (err: ...)` scope closes.
 pub struct ServiceErrMgr {
-    state: i64,
+    state: OpaqueHandle[ErrMgrState],
 }
 
 impl ServiceErrMgr {
     pub fn create() -> ServiceErrMgr {
-        return ServiceErrMgr { state: new_err_state() }
+        return ServiceErrMgr { state: OpaqueHandle[ErrMgrState].from_raw(new_err_state()) }
     }
 
     pub fn destroy(self) -> void {
-        let state = err_mgr_state(self.state)
+        let state = err_mgr_state(self.state.raw())
         free_trap_message(state.last)
-        __free_state(self.state)
+        __free_state(self.state.raw())
     }
 }
 
 impl ErrorManager for ServiceErrMgr {
     pub fn on_trap(self, message: String) -> TrapAction {
-        let state = err_mgr_state(self.state)
+        let state = err_mgr_state(self.state.raw())
         let next = copy_trap_message(message)
         free_trap_message(state.last)
-        err_mgr_store(self.state, ErrMgrState {
+        err_mgr_store(self.state.raw(), ErrMgrState {
             traps: state.traps + 1,
             last: next,
         })
@@ -252,38 +255,38 @@ impl ErrorManager for ServiceErrMgr {
     }
 
     pub fn trap_count(self) -> i64 {
-        return err_mgr_state(self.state).traps
+        return err_mgr_state(self.state.raw()).traps
     }
 
     pub fn last_trap(self) -> String {
-        return err_mgr_state(self.state).last
+        return err_mgr_state(self.state.raw()).last
     }
 }
 
 // Fatal-policy ErrorManager: fatal traps still terminate through the normal
 // runtime diagnostic path.
 pub struct StrictErrMgr {
-    state: i64,
+    state: OpaqueHandle[ErrMgrState],
 }
 
 impl StrictErrMgr {
     pub fn create() -> StrictErrMgr {
-        return StrictErrMgr { state: new_err_state() }
+        return StrictErrMgr { state: OpaqueHandle[ErrMgrState].from_raw(new_err_state()) }
     }
 
     pub fn destroy(self) -> void {
-        let state = err_mgr_state(self.state)
+        let state = err_mgr_state(self.state.raw())
         free_trap_message(state.last)
-        __free_state(self.state)
+        __free_state(self.state.raw())
     }
 }
 
 impl ErrorManager for StrictErrMgr {
     pub fn on_trap(self, message: String) -> TrapAction {
-        let state = err_mgr_state(self.state)
+        let state = err_mgr_state(self.state.raw())
         let next = copy_trap_message(message)
         free_trap_message(state.last)
-        err_mgr_store(self.state, ErrMgrState {
+        err_mgr_store(self.state.raw(), ErrMgrState {
             traps: state.traps + 1,
             last: next,
         })
@@ -291,11 +294,11 @@ impl ErrorManager for StrictErrMgr {
     }
 
     pub fn trap_count(self) -> i64 {
-        return err_mgr_state(self.state).traps
+        return err_mgr_state(self.state.raw()).traps
     }
 
     pub fn last_trap(self) -> String {
-        return err_mgr_state(self.state).last
+        return err_mgr_state(self.state.raw()).last
     }
 }
 
