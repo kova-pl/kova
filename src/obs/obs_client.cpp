@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -193,7 +194,22 @@ std::optional<std::size_t> UnixTransport::exchange(Bytes request, MutableBytes r
 
 namespace {
 
-using MonoClock = std::chrono::steady_clock;
+struct MonoClock {
+    using time_point = std::chrono::time_point<MonoClock, std::chrono::nanoseconds>;
+
+    static time_point now() {
+#ifdef _WIN32
+        return time_point(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()));
+#else
+        // AF_UNIX peers share the stub's CLOCK_MONOTONIC epoch. In particular,
+        // steady_clock can use CLOCK_MONOTONIC_RAW on Darwin.
+        timespec ts{};
+        if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return time_point::max();
+        return time_point(std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec));
+#endif
+    }
+};
 constexpr std::size_t evidence_header_size = 32;
 constexpr std::size_t shard_size = 24;
 constexpr std::size_t entity_size = KEEL_OBS_ENTITY_WIRE_BYTES;
@@ -776,7 +792,7 @@ struct Client::Impl {
     std::uint32_t remaining_ms(const Lease* lease) const {
         if (!lease || lease->expires == MonoClock::time_point::max()) return 0;
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(lease->expires - MonoClock::now());
-        return static_cast<std::uint32_t>(std::max<std::int64_t>(remaining.count(), 0));
+        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(remaining.count(), 0, UINT32_MAX));
     }
 
     Response page(Slice& slice, std::uint64_t lease_id, std::uint32_t ttl,
@@ -878,7 +894,6 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
     if (!ttl_ms || !plan.site_id || plan.instructions.empty() || plan.instructions.size() > 32) {
         return self.failure(Status::bad_request, lease_reply_budget, "lease_plan");
     }
-    const auto started = MonoClock::now();
     const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const auto record = "{\"schema_version\":1,\"action\":\"open_lease\",\"unix_ms\":" +
@@ -904,6 +919,7 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
         writer.put(insn.field_idx);
         writer.put(std::bit_cast<std::uint64_t>(insn.imm));
     }
+    const auto sent = MonoClock::now();
     const auto remote = self.call(Opcode::open_lease, Bytes(args).first(writer.offset));
     if (remote.status != Status::ok || remote.payload.size() != 16 ||
         !load_le<std::uint64_t>(remote.payload, 0)) {
@@ -911,14 +927,21 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
                             lease_reply_budget, "lease");
     }
     const auto id = load_le<std::uint64_t>(remote.payload, 0);
-    auto [lease, created] = self.leases.try_emplace(id);
-    if (created || lease->second.expires == MonoClock::time_point::max()) {
-        lease->second.expires = started + std::chrono::milliseconds(ttl_ms);
-    }
-    if (expired(&lease->second)) {
+    const auto server_expires = load_le<std::uint64_t>(remote.payload, 8);
+    auto& lease = self.leases.try_emplace(id).first->second;
+    constexpr auto max_deadline_ns = MonoClock::time_point::max().time_since_epoch().count() - 1;
+    lease.expires = MonoClock::time_point(std::chrono::nanoseconds(
+        std::min<std::uint64_t>(server_expires, max_deadline_ns)));
+    if (lease.expires <= sent || expired(&lease)) {
+        std::array<std::byte, auth_size + 8> close_args;
+        self.authenticated(close_args).put(id);
+        self.call(Opcode::close_lease, close_args);
+        lease.closed = true;
+        lease.slices.clear();
+        lease.ring_capture.reset();
         return self.failure(Status::expired, lease_reply_budget, "lease");
     }
-    return render({self.build_id, Status::ok, nullptr, {}, self.remaining_ms(&lease->second),
+    return render({self.build_id, Status::ok, nullptr, {}, self.remaining_ms(&lease),
                    "unknown", id}, "{\"lease_id\":" + std::to_string(id) + "}");
 }
 

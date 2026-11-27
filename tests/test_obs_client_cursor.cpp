@@ -20,6 +20,7 @@
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -311,6 +312,16 @@ Credentials fixture_credentials() {
     return credentials;
 }
 
+std::uint64_t monotonic_ns() {
+#ifdef _WIN32
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+#else
+    timespec ts{};
+    check(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "cannot read monotonic clock");
+    return std::uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+#endif
+}
+
 Event event(std::uint64_t time, std::uint64_t entity, std::uint64_t request,
             EventKind kind, std::uint64_t peer, std::uint64_t gen, std::uint64_t interval = 0) {
     return {time, entity, request, 1, 4, 0, static_cast<std::uint16_t>(kind), 0, {peer, gen, interval}};
@@ -362,6 +373,9 @@ public:
     Evidence evidence;
     std::size_t calls = 0;
     std::size_t opens = 0;
+    std::size_t closes = 0;
+    std::optional<std::uint64_t> lease_deadline;
+    bool expire_on_reply = false;
     bool raw_stub = false;
     bool wrong_request_id = false;
     std::uint32_t poll_count = 0;
@@ -407,7 +421,8 @@ public:
                       le<std::uint32_t>(args, 92) == 2 && args[96] == std::byte{2} &&
                       args[112] == std::byte{13}, "OpenLease payload disagrees with stub");
                 put(std::span(payload), 0, lease_id);
-                put(std::span(payload), 8, std::uint64_t(100'000'000'000));
+                if (!lease_deadline) lease_deadline = monotonic_ns() + le<std::uint64_t>(args, 80);
+                put(std::span(payload), 8, expire_on_reply ? monotonic_ns() : *lease_deadline);
                 size = 16;
                 break;
             }
@@ -451,6 +466,7 @@ public:
                 }
                 break;
             case Opcode::close_lease:
+                ++closes;
                 check(args.size() == 72 && le<std::uint64_t>(args, 64) == lease_id,
                       "bad CloseLease payload");
                 break;
@@ -582,6 +598,25 @@ void test_audit_denial() {
           denied.json.find("audit_log") != std::string::npos, "unwritable audit sink issued a lease");
 }
 
+void test_expired_lease_reply() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "lease setup failed");
+    peer.lease_deadline = monotonic_ns() + 2'000'000'000;
+    const auto replay = client.open_lease({10, instructions}, 20'000, key);
+    check(replay.status == Status::ok &&
+          inspect(replay, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>() <= 2000,
+          "idempotent replay ignored the returned deadline");
+    peer.expire_on_reply = true;
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::expired && peer.closes == 1,
+          "expired lease reply did not trigger a close");
+    const auto calls = peer.calls;
+    check(client.causal_slice(lease_id, tag, 2048).status == Status::expired && peer.calls == calls,
+          "expired lease reply left the lease usable");
+}
+
 void test_stub_ring_fallback() {
     TempDirectory temp;
     const auto audit = temp.path / "audit.jsonl";
@@ -605,6 +640,59 @@ void test_stub_ring_fallback() {
 }
 
 #ifndef _WIN32
+void test_half_open_lease() {
+    TempDirectory temp;
+    const auto socket = temp.path / "obs.sock";
+    const auto credentials = fixture_credentials();
+    constexpr auto probe_window = 500ms;
+    keel_obs_config_t config{};
+    std::memcpy(config.auth.build_id, credentials.build_id.data(), credentials.build_id.size());
+    std::memcpy(config.auth.token, credentials.token.data(), credentials.token.size());
+    config.worker_count = 1;
+    config.ring_capacity = 16;
+    config.attempts_per_worker = 32;
+    config.page_units_per_worker = 64;
+    config.probe_units = 8;
+    config.soft_pressure = 2;
+    config.hard_pressure = 4;
+    config.max_ttl_ns = 15'000'000'000;
+    config.budget_window_ns = 1'000'000;
+    config.cooldown_ns = 1'000'000;
+    config.probe_window_ns = std::chrono::nanoseconds(probe_window).count();
+    std::unique_ptr<keel_obs_stub_t, decltype(&keel_obs_destroy)> stub(keel_obs_init(&config), keel_obs_destroy);
+    check(stub && keel_obs_listen(stub.get(), socket.c_str()) >= 0, "half-open UDS setup failed");
+    check(keel_obs_health(stub.get(), config.hard_pressure) == KEEL_OBS_OPEN, "breaker did not open");
+    wait_for([&] { return keel_obs_health(stub.get(), 0) == KEEL_OBS_HALF_OPEN; }, "breaker did not enter half-open");
+    std::jthread server([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (keel_obs_serve_once(stub.get()) != 0) std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    UnixTransport transport(socket.string());
+    Client client(transport, credentials, temp.path / "audit.jsonl");
+    const auto lease = client.open_lease({KEEL_OBS_TASK_PARK, instructions}, 10'000, key);
+    const auto ttl = inspect(lease, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>();
+    check(lease.status == Status::ok && ttl > 0 && ttl <= probe_window.count(),
+          "client ignored the real stub's half-open deadline");
+    const auto expires_by = Clock::now() + probe_window;
+    keel_obs_event_rec_t sample{};
+    sample.site_id = KEEL_OBS_TASK_PARK;
+    sample.generation = 1;
+    sample.entity_id = 123;
+    sample.request_tag = tag;
+    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record first event");
+    sample.entity_id = 124;
+    sample.request_tag = tag + 1;
+    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record second event");
+    const auto slice = client.causal_slice(lease.lease_id, tag, 2048);
+    check(slice.status == Status::partial && inspect(slice, 2048).at("data").at("correlated").items().size() == 1,
+          "half-open lease did not populate the ring cache");
+    std::this_thread::sleep_until(expires_by);
+    check(client.causal_slice(lease.lease_id, tag + 1, 2048).status == Status::expired,
+          "cached ring evidence escaped the half-open deadline");
+}
+
 void test_uds() {
     TempDirectory temp;
     auto path = (temp.path / "obs.sock").string();
@@ -738,8 +826,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         {"progressive disclosure and causal edges", test_funnel},
         {"complete and cumulative token budget", test_budget},
         {"fail-closed audit", test_audit_denial},
+        {"expired lease reply and replay", test_expired_lease_reply},
         {"runtime ring poll fallback", test_stub_ring_fallback},
 #ifndef _WIN32
+        {"half-open lease deadline over UDS", test_half_open_lease},
         {"local UDS framing", test_uds},
 #endif
     };
