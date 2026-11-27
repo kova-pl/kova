@@ -1479,12 +1479,16 @@ typedef struct local_gc_chunk {
     uint32_t first_payload;
     uint32_t slot_capacity;
     uint32_t slot_count;
+    struct local_gc_chunk* hash_next;
 } local_gc_chunk_t;
 
 struct keel_local_gc {
     uint64_t mgr_id;
     uint64_t budget_bytes;
     local_gc_chunk_t* chunks;
+    local_gc_chunk_t** chunk_buckets;
+    size_t chunk_bucket_count;
+    size_t chunk_count;
     local_gc_chunk_t* current[LOCAL_GC_CLASS_COUNT];
     local_gc_slot_t* free_slots[LOCAL_GC_CLASS_COUNT];
     uint64_t pinned_fiber;
@@ -1506,7 +1510,38 @@ keel_local_gc_t* keel_local_gc_create(int64_t budget_bytes) {
     return gc;
 }
 
-static void local_gc_return_chunk(local_gc_chunk_t* chunk) {
+static size_t local_gc_chunk_bucket(const void* base, size_t bucket_count) {
+    uintptr_t index = (uintptr_t)base / KEEL_CHUNK_SIZE;
+    return (index ^ (index >> 12)) & (bucket_count - 1);
+}
+
+static void local_gc_index_chunk(local_gc_chunk_t** buckets, size_t count, local_gc_chunk_t* chunk) {
+    size_t bucket = local_gc_chunk_bucket(chunk, count);
+    chunk->hash_next = buckets[bucket];
+    buckets[bucket] = chunk;
+}
+
+static bool local_gc_reserve_chunk(keel_local_gc_t* gc) {
+    if (gc->chunk_count < gc->chunk_bucket_count) return true;
+    if (gc->chunk_bucket_count > SIZE_MAX / 2 / sizeof(*gc->chunk_buckets)) return false;
+    size_t count = gc->chunk_bucket_count ? 2 * gc->chunk_bucket_count : 8;
+    local_gc_chunk_t** buckets = calloc(count, sizeof(*buckets));
+    if (!buckets) return false;
+    for (local_gc_chunk_t* chunk = gc->chunks; chunk; chunk = chunk->next) {
+        local_gc_index_chunk(buckets, count, chunk);
+    }
+    free(gc->chunk_buckets);
+    gc->chunk_buckets = buckets;
+    gc->chunk_bucket_count = count;
+    return true;
+}
+
+static void local_gc_return_chunk(keel_local_gc_t* gc, local_gc_chunk_t* chunk) {
+    size_t bucket = local_gc_chunk_bucket(chunk, gc->chunk_bucket_count);
+    local_gc_chunk_t** link = &gc->chunk_buckets[bucket];
+    while (*link != chunk) link = &(*link)->hash_next;
+    *link = chunk->hash_next;
+    --gc->chunk_count;
     chunk->header.mgr_id = 0;
     lock_chunks();
     release_chunk(chunk->entry, false);
@@ -1518,12 +1553,13 @@ void keel_local_gc_destroy(keel_local_gc_t* gc) {
     while (gc->chunks) {
         local_gc_chunk_t* chunk = gc->chunks;
         gc->chunks = chunk->next;
-        local_gc_return_chunk(chunk);
+        local_gc_return_chunk(gc, chunk);
     }
     keel_island_t* pending = NULL;
     for (size_t i = 0; i < gc->import_count; ++i) island_drop_ref(gc->imports[i], &pending);
     island_reclaim(pending);
     free(gc->imports);
+    free(gc->chunk_buckets);
     free(gc);
 }
 
@@ -1539,6 +1575,7 @@ void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
 
 static local_gc_chunk_t* local_gc_add_chunk(keel_local_gc_t* gc, uint32_t size_class,
                                             size_t stride, size_t start, size_t capacity) {
+    if (!local_gc_reserve_chunk(gc)) return NULL;
     lock_chunks();
     chunk_record_t* entry = acquire_chunk(&global_chunks);
     if (entry) entry->kind = CHUNK_LOCAL_GC;
@@ -1554,6 +1591,8 @@ static local_gc_chunk_t* local_gc_add_chunk(keel_local_gc_t* gc, uint32_t size_c
         .first_payload = (uint32_t)start,
         .slot_capacity = (uint32_t)capacity,
     };
+    local_gc_index_chunk(gc->chunk_buckets, gc->chunk_bucket_count, chunk);
+    ++gc->chunk_count;
     gc->chunks = chunk;
     gc->current[size_class] = chunk;
     return chunk;
@@ -1616,18 +1655,18 @@ void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* tra
 }
 
 static local_gc_slot_t* local_gc_find_slot(const keel_local_gc_t* gc, const void* ptr) {
-    keel_chunk_hdr_t* header = keel_chunk_from_ptr(ptr);
-    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)header;
-    /* An over-aligned arena object can start at an interior 64 KiB boundary
-     * of a large allocation, where masking lands on payload bytes. */
-    if (offset < sizeof(local_gc_chunk_t) + sizeof(local_gc_slot_t)) return NULL;
-    if (header->mgr_id != gc->mgr_id) return NULL;
-    local_gc_chunk_t* chunk = (local_gc_chunk_t*)header;
+    if (!gc->chunk_bucket_count) return NULL;
+    const void* base = keel_chunk_from_ptr(ptr);
+    size_t bucket = local_gc_chunk_bucket(base, gc->chunk_bucket_count);
+    local_gc_chunk_t* chunk = gc->chunk_buckets[bucket];
+    /* A traced address may mask to an unmapped page or foreign payload. */
+    while (chunk && chunk != base) chunk = chunk->hash_next;
+    if (!chunk || !chunk->size_class || !chunk->stride) return NULL;
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)base;
     if (offset < chunk->first_payload) return NULL;
     offset -= chunk->first_payload;
     if (offset % chunk->stride || offset / chunk->stride >= chunk->slot_count) return NULL;
-    local_gc_slot_t* slot = (local_gc_slot_t*)((unsigned char*)chunk + chunk->first_payload +
-                                              offset - sizeof(local_gc_slot_t));
+    local_gc_slot_t* slot = local_gc_slot_at(chunk, (uint32_t)(offset / chunk->stride));
     return slot->object.trace && slot->object.size_class == chunk->size_class ? slot : NULL;
 }
 
@@ -1635,11 +1674,8 @@ void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const keel_type_tra
     if (!gc) return;
     bool valid = !root && !root_trace;
     if (root && root_trace) {
-        lock_chunks();
-        chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(root));
-        local_gc_slot_t* slot = entry && entry->kind == CHUNK_LOCAL_GC ? local_gc_find_slot(gc, root) : NULL;
+        local_gc_slot_t* slot = local_gc_find_slot(gc, root);
         valid = slot && slot->object.trace == root_trace;
-        unlock_chunks();
     }
     if (!valid) {
         keel_trap("local GC root must be a live object with its exact trace descriptor");
@@ -1720,7 +1756,7 @@ static void local_gc_sweep(keel_local_gc_t* gc, uint32_t epoch) {
         } else {
             *link = chunk->next;
             if (gc->current[size_class] == chunk) gc->current[size_class] = NULL;
-            local_gc_return_chunk(chunk);
+            local_gc_return_chunk(gc, chunk);
             ++gc->stats.empty_chunks_returned;
         }
     }

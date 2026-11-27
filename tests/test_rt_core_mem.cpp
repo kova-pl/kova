@@ -27,6 +27,7 @@
 #include <mach/mach.h>
 #endif
 #if !defined(_WIN32)
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1990,15 +1991,21 @@ static void test_local_gc_exact_island_edges() {
         const void* foreign_mut;
         const void* foreign_frozen;
         const void* boundary_frozen;
+        const void* large_interior;
+        const void* stack;
+        const void* heap;
+        const void* guarded;
         const void* interior;
         const void* declared_frozen;
     };
     static constexpr uint32_t offsets[] = {
         offsetof(Edges, foreign_mut), offsetof(Edges, foreign_frozen),
-        offsetof(Edges, boundary_frozen), offsetof(Edges, interior),
+        offsetof(Edges, boundary_frozen), offsetof(Edges, large_interior),
+        offsetof(Edges, stack), offsetof(Edges, heap), offsetof(Edges, guarded),
+        offsetof(Edges, interior),
     };
     static constexpr keel_type_trace_info_t trace = {
-        "Edges", sizeof(Edges), alignof(Edges), 4, offsets, 1,
+        "Edges", sizeof(Edges), alignof(Edges), std::size(offsets), offsets, 1,
     };
     const auto before = keel_global_chunk_pool_stats().checked_out;
     auto* gc = keel_local_gc_create(KEEL_CHUNK_SIZE);
@@ -2014,6 +2021,15 @@ static void test_local_gc_exact_island_edges() {
           "allocate frozen objects including one at an interior chunk boundary");
     std::memset(boundary, 0, aligned_size);
     *boundary = keel_local_gc_mgr_id(gc);
+    constexpr size_t large_size = 70000;
+    auto* large = static_cast<unsigned char*>(keel_chunk_mgr_alloc(source->chunk_mgr, large_size).ptr);
+    check(large, "allocate a frozen object larger than a chunk");
+    const auto manager_id = keel_local_gc_mgr_id(gc);
+    const auto* large_base = reinterpret_cast<unsigned char*>(keel_chunk_from_ptr(large));
+    const size_t interior_boundary = static_cast<size_t>(large_base + KEEL_CHUNK_SIZE - large);
+    std::vector<unsigned char> expected(large_size, 0);
+    std::memcpy(expected.data() + interior_boundary, &manager_id, sizeof(manager_id));
+    std::memcpy(large, expected.data(), expected.size());
     *frozen = 42;
     keel_island_set_root(source, frozen);
     keel_island_freeze(leaf);
@@ -2031,9 +2047,37 @@ static void test_local_gc_exact_island_edges() {
     keel_local_gc_set_root(foreign, foreign_node, &gc_node_trace);
     foreign_node->value = 21;
     foreign_node->next = alloc_gc_node(gc);
+    uint64_t stack_value = 123;
+    auto* heap_value = static_cast<uint64_t*>(std::malloc(sizeof(uint64_t)));
+    check(heap_value, "allocate a foreign heap object");
+    *heap_value = 456;
+    constexpr size_t mapping_size = 2 * KEEL_CHUNK_SIZE;
+#if defined(_WIN32)
+    void* mapping = VirtualAlloc(nullptr, mapping_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SYSTEM_INFO system_info;
+    GetSystemInfo(&system_info);
+    const size_t page_size = system_info.dwPageSize;
+    check(mapping, "allocate guarded test mapping");
+#else
+    void* mapping = mmap(nullptr, mapping_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    check(mapping != MAP_FAILED && page_size > 0, "allocate guarded test mapping");
+#endif
+    const auto aligned = (reinterpret_cast<uintptr_t>(mapping) + KEEL_CHUNK_SIZE - 1) & KEEL_CHUNK_MASK;
+    auto* guard = reinterpret_cast<unsigned char*>(aligned);
+#if defined(_WIN32)
+    DWORD old_protection;
+    check(VirtualProtect(guard, page_size, PAGE_NOACCESS, &old_protection), "protect masked chunk base");
+#else
+    check(mprotect(guard, static_cast<size_t>(page_size), PROT_NONE) == 0, "protect masked chunk base");
+#endif
     root->foreign_mut = foreign_node;
     root->foreign_frozen = frozen;
     root->boundary_frozen = boundary;
+    root->large_interior = large + interior_boundary + 256;
+    root->stack = &stack_value;
+    root->heap = heap_value;
+    root->guarded = guard + KEEL_CHUNK_SIZE - 128;
     root->interior = reinterpret_cast<unsigned char*>(alloc_gc_node(gc)) + 1;
     // Use a local address here to distinguish descriptor skipping from the ID filter.
     root->declared_frozen = alloc_gc_node(gc);
@@ -2043,10 +2087,19 @@ static void test_local_gc_exact_island_edges() {
               keel_local_gc_stats(foreign).live_objects == 1 && foreign_node->value == 21 &&
               *frozen == 42 && *boundary == keel_local_gc_mgr_id(gc) && leaf->island_refs.load() == 2,
           "mark follows exact local slots and preserves foreign and frozen islands");
+    check(stack_value == 123 && *heap_value == 456 &&
+              std::memcmp(large, expected.data(), expected.size()) == 0,
+          "mark leaves foreign stack, heap and oversized island storage intact");
     keel_local_gc_destroy(gc);
     check(leaf->island_refs.load() == 1, "destroy releases frozen imports through the DAG");
     keel_local_gc_destroy(foreign);
     keel_island_release_frozen(leaf);
+    std::free(heap_value);
+#if defined(_WIN32)
+    check(VirtualFree(mapping, 0, MEM_RELEASE), "release guarded test mapping");
+#else
+    check(munmap(mapping, mapping_size) == 0, "release guarded test mapping");
+#endif
     check(keel_global_chunk_pool_stats().checked_out == before, "destroy returns all imported chunks");
 }
 
