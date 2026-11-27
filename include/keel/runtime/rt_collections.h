@@ -6,6 +6,19 @@
 extern "C" {
 #endif
 
+/* Process-wide counts for audited heap collections and HTTP wire storage.
+ * Bytes count requested storage, and alloc_total includes failed attempts. */
+int64_t keel_rt_audit_live_bytes(void);
+int64_t keel_rt_audit_live_handles(void);
+int64_t keel_rt_audit_alloc_total(void);
+
+/* Fail one allocation after allowing fail_after_allocs attempts through.
+ * Negative values are treated as zero. Arming resets the hit count.
+ * Disarming cancels a pending failure and preserves the hit count. */
+void keel_rt_audit_oom_arm(int64_t fail_after_allocs);
+void keel_rt_audit_oom_disarm(void);
+int64_t keel_rt_audit_oom_hits(void);
+
 /* A Bytes handle uses the arena active at creation, or owns its heap storage.
  * Destroy releases heap storage. Arena storage lives until arena teardown.
  * Borrowed spans are valid until mutation or storage reclamation. The owner

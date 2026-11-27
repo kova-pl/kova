@@ -5,9 +5,10 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
-#if defined(__wasm__)
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
+#include "keel/runtime/rt_audit_internal.h"
+#if defined(__wasm__)
 typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 #else
 #include "keel/runtime/rt_coro.h"
@@ -20,6 +21,61 @@ typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 #endif
 typedef keel_atomic_i64_t collection_word_t;
 #endif
+
+static KEEL_RT_ATOMIC(uint64_t) audit_live_bytes;
+static KEEL_RT_ATOMIC(int64_t) audit_live_handles;
+static KEEL_RT_ATOMIC(uint64_t) audit_alloc_total;
+
+/* 0 is disarmed, 1 records a hit, and larger values encode the countdown
+ * plus two. One atomic transition records the hit and ends injection. */
+static KEEL_RT_ATOMIC(uint64_t) audit_oom_state;
+
+int64_t keel_rt_audit_live_bytes(void) {
+    return (int64_t)keel_rt_atomic_load(&audit_live_bytes, memory_order_relaxed);
+}
+
+int64_t keel_rt_audit_live_handles(void) {
+    return keel_rt_atomic_load(&audit_live_handles, memory_order_relaxed);
+}
+
+int64_t keel_rt_audit_alloc_total(void) {
+    return (int64_t)keel_rt_atomic_load(&audit_alloc_total, memory_order_relaxed);
+}
+
+void keel_rt_audit_oom_arm(int64_t fail_after_allocs) {
+    uint64_t countdown = fail_after_allocs > 0 ? (uint64_t)fail_after_allocs : 0;
+    keel_rt_atomic_store(&audit_oom_state, countdown + 2, memory_order_release);
+}
+
+void keel_rt_audit_oom_disarm(void) {
+    uint64_t state = keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed);
+    while (state >= 2 &&
+           !keel_rt_atomic_cas_weak(&audit_oom_state, &state, 0,
+                                    memory_order_acq_rel, memory_order_relaxed)) {}
+}
+
+int64_t keel_rt_audit_oom_hits(void) {
+    return keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed) == 1;
+}
+
+bool keel_rt_audit_allow_alloc(void) {
+    keel_rt_atomic_add(&audit_alloc_total, 1, memory_order_relaxed);
+    uint64_t state = keel_rt_atomic_load(&audit_oom_state, memory_order_relaxed);
+    while (state >= 2) {
+        if (keel_rt_atomic_cas_weak(&audit_oom_state, &state, state - 1,
+                                    memory_order_acq_rel, memory_order_relaxed)) return state > 2;
+    }
+    return true;
+}
+
+void keel_rt_audit_resize(size_t old_size, size_t new_size) {
+    keel_rt_atomic_add(&audit_live_bytes, (uint64_t)new_size - (uint64_t)old_size,
+                       memory_order_relaxed);
+}
+
+void keel_rt_audit_change_handles(int delta) {
+    keel_rt_atomic_add(&audit_live_handles, delta, memory_order_relaxed);
+}
 
 typedef struct {
     char* ptr;
@@ -45,26 +101,28 @@ int64_t keel_bytes_create(int64_t capacity) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
     void* arena = scoped_arena();
     bytes_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
-                            : calloc(1, sizeof(*buffer));
+                            : keel_rt_audit_malloc(sizeof(*buffer));
     if (!buffer) return 0;
     *buffer = (bytes_t){.owner_arena = arena, .arena_backed = arena != NULL};
     if (capacity != 0) {
         buffer->ptr = arena ? keel_mem_scoped_alloc(arena, (size_t)capacity, 16)
-                            : malloc((size_t)capacity);
+                            : keel_rt_audit_malloc((size_t)capacity);
         if (!buffer->ptr) {
-            if (!arena) free(buffer);
+            if (!arena) keel_rt_audit_free(buffer, sizeof(*buffer));
             return 0;
         }
         buffer->cap = (size_t)capacity;
     }
+    if (!arena) keel_rt_audit_change_handles(1);
     return (int64_t)(intptr_t)buffer;
 }
 
 void keel_bytes_destroy(int64_t handle) {
     bytes_t* buffer = bytes(handle);
     if (!buffer || buffer->arena_backed) return;
-    free(buffer->ptr);
-    free(buffer);
+    keel_rt_audit_free(buffer->ptr, buffer->cap);
+    keel_rt_audit_free(buffer, sizeof(*buffer));
+    keel_rt_audit_change_handles(-1);
 }
 
 int64_t keel_bytes_len(int64_t handle) { return (int64_t)bytes(handle)->len; }
@@ -101,7 +159,7 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     if (capacity <= limit / 2) capacity *= 2;
     if (capacity < needed) capacity = needed;
     char* data = buffer->arena_backed ? keel_mem_scoped_alloc(buffer->owner_arena, capacity, 16)
-                                     : realloc(buffer->ptr, capacity);
+                                     : keel_rt_audit_realloc(buffer->ptr, buffer->cap, capacity);
     if (!data) return false;
     if (buffer->arena_backed && buffer->len) memcpy(data, buffer->ptr, buffer->len);
     buffer->ptr = data;
@@ -223,6 +281,7 @@ const char* keel_bytes_to_str(int64_t handle) {
     const bytes_t* buffer = bytes(handle);
     if (!buffer->len) return "";
     if (buffer->len == SIZE_MAX) return NULL;
+    if (!scoped_arena() && !keel_rt_audit_allow_alloc()) return NULL;
     char* text = keel_rt_alloc_cstr(buffer->len);
     if (!text) return NULL;
     memcpy(text, buffer->ptr, buffer->len);
@@ -249,22 +308,27 @@ static typed_buf_t* typed_buf(int64_t handle) {
 
 static void* typed_heap_alloc(size_t size, size_t alignment) {
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
-#if defined(_WIN32)
-    return _aligned_malloc(size, alignment);
-#elif defined(__wasm__)
-    return keel_wasm_aligned_alloc(alignment, size);
-#else
+    if (!keel_rt_audit_allow_alloc()) return NULL;
     void* data;
-    return posix_memalign(&data, alignment, size) == 0 ? data : NULL;
+#if defined(_WIN32)
+    data = _aligned_malloc(size, alignment);
+#elif defined(__wasm__)
+    data = keel_wasm_aligned_alloc(alignment, size);
+#else
+    if (posix_memalign(&data, alignment, size) != 0) return NULL;
 #endif
+    if (data) keel_rt_audit_resize(0, size);
+    return data;
 }
 
-static void typed_heap_free(void* data) {
+static void typed_heap_free(void* data, size_t size) {
+    if (!data) return;
 #if defined(_WIN32)
     _aligned_free(data);
 #else
     free(data);
 #endif
+    keel_rt_audit_resize(size, 0);
 }
 
 int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
@@ -275,10 +339,11 @@ int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t ini
 
     void* arena = scoped_arena();
     typed_buf_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
-                               : malloc(sizeof(*buffer));
+                               : keel_rt_audit_malloc(sizeof(*buffer));
     if (!buffer) return 0;
     *buffer = (typed_buf_t){.elem_size = (size_t)elem_size, .elem_align = (size_t)elem_align,
                             .owner_arena = arena};
+    if (!arena) keel_rt_audit_change_handles(1);
     int64_t handle = (int64_t)(intptr_t)buffer;
     if (!keel_typed_buf_reserve(handle, initial_cap)) {
         keel_typed_buf_destroy(handle);
@@ -321,7 +386,7 @@ int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
         if (!data) return 0;
     }
     if (buffer->len) memcpy(data, buffer->ptr, buffer->len * buffer->elem_size);
-    if (!arena) typed_heap_free(buffer->ptr);
+    if (!arena) typed_heap_free(buffer->ptr, buffer->cap * buffer->elem_size);
     buffer->ptr = data;
     buffer->cap = capacity;
     ++buffer->version;
@@ -342,8 +407,9 @@ void keel_typed_buf_destroy(int64_t handle) {
     typed_buf_t* buffer = typed_buf(handle);
     if (!buffer || !keel_collection_check_unpinned(buffer->iter_pin)) return;
     if (buffer->owner_arena) return;
-    typed_heap_free(buffer->ptr);
-    free(buffer);
+    typed_heap_free(buffer->ptr, buffer->cap * buffer->elem_size);
+    keel_rt_audit_free(buffer, sizeof(*buffer));
+    keel_rt_audit_change_handles(-1);
 }
 
 uint32_t keel_typed_buf_version(int64_t handle) {
@@ -366,13 +432,36 @@ int32_t keel_typed_buf_is_arena_backed(int64_t handle) {
     return handle && typed_buf(handle)->owner_arena != NULL;
 }
 
+/* These destroy ABIs receive only the address. Keep the allocation size in
+ * a prefix that also preserves the alignment of the returned atomic words. */
+typedef union {
+    size_t size;
+    collection_word_t alignment;
+} raw_collection_header_t;
+
+static int64_t raw_collection_create(uint64_t count, size_t stride) {
+    if (count > (SIZE_MAX - sizeof(raw_collection_header_t)) / stride) return 0;
+    const size_t size = sizeof(raw_collection_header_t) + (size_t)count * stride;
+    raw_collection_header_t* header = keel_rt_audit_calloc(size);
+    if (!header) return 0;
+    header->size = size;
+    keel_rt_audit_change_handles(1);
+    return (int64_t)(intptr_t)(header + 1);
+}
+
+static void raw_collection_destroy(int64_t address) {
+    if (!address) return;
+    raw_collection_header_t* header = (raw_collection_header_t*)(intptr_t)address - 1;
+    keel_rt_audit_free(header, header->size);
+    keel_rt_audit_change_handles(-1);
+}
+
 int64_t keel_collection_words_create(int64_t count) {
-    if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(collection_word_t)) return 0;
-    return (int64_t)(intptr_t)calloc((size_t)count, sizeof(collection_word_t));
+    return count < 0 ? 0 : raw_collection_create((uint64_t)count, sizeof(collection_word_t));
 }
 
 void keel_collection_words_destroy(int64_t address) {
-    free((void*)(intptr_t)address);
+    raw_collection_destroy(address);
 }
 
 int64_t keel_collection_word_load(int64_t address, int64_t index) {
@@ -394,12 +483,11 @@ void keel_collection_word_store(int64_t address, int64_t index, int64_t value) {
 }
 
 int64_t keel_map_control_create(int64_t capacity) {
-    if (capacity <= 0 || (uint64_t)capacity > SIZE_MAX) return 0;
-    return (int64_t)(intptr_t)calloc((size_t)capacity, sizeof(uint8_t));
+    return capacity <= 0 ? 0 : raw_collection_create((uint64_t)capacity, sizeof(uint8_t));
 }
 
 void keel_map_control_destroy(int64_t control) {
-    free((void*)(intptr_t)control);
+    raw_collection_destroy(control);
 }
 
 int64_t keel_map_control_get(int64_t control, int64_t index) {
