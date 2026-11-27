@@ -56,9 +56,6 @@ inline constexpr AnnotationSpec annotation_registry[] = {
     {"validate", AnnotationTier::Recipe, FieldTarget},
     {"invariant", AnnotationTier::Recipe, StructTarget, true},
     {"error", AnnotationTier::Recipe, VariantTarget},
-    {"config", AnnotationTier::Recipe, StructTarget},
-    {"cli", AnnotationTier::Recipe, StructTarget},
-    {"arg", AnnotationTier::Recipe, FieldTarget},
     {"derive", AnnotationTier::Recipe, StructTarget | EnumTarget, true},
 };
 

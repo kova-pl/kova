@@ -225,13 +225,6 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
     let entry: i64 = aggregate_entry(st, ty)
     let pos: i64 = ivec_get(entry, 0)
     let records: i64 = annotations_at(st, pos - 1)
-    let config: i64 = find_annotation(st, records, "config")
-    let cli: i64 = find_annotation(st, records, "cli")
-    let derived_cli: bool = has_derive_recipe(st, pos - 1, "Cli")
-    if config != 0 { validate_config_annotation(st, config) }
-    let longs: i64 = svec_new()
-    let shorts: i64 = svec_new()
-    let environment: i64 = svec_new()
     let constraints: i64 = buf_new()
     let fields: i64 = ivec_get(entry, 12)
     let mut i: i64 = 0
@@ -240,27 +233,10 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
         let field: i64 = ivec_get(ivec_get(fields, i), 0)
         let name: String = token_text(st, field)
         let field_ty: i64 = ivec_get(member_types(st, ty), i)
-        let args: i64 = annotation_named(st, field, "arg")
         let validation: i64 = annotation_named(st, field, "validate")
         if validation != 0 {
             field_validation(st, constraints, field, field_ty, name, validation)
             validation_pos = ivec_get(validation, 0)
-        }
-        if args != 0 && cli == 0 && !derived_cli {
-            report_error_at(st, ivec_get(args, 0), "E0824", "`@arg` requires a `@cli` command struct")
-        }
-        if config != 0 {
-            if !recipe_mapping_type(st, field_ty) {
-                report_error_at(st, field, "E0824", "unsupported configuration field type")
-            }
-            let key: String = mapping_field_name(name, false)
-            if pattern_keys_have(environment, key) {
-                report_error_at(st, field, "E0824", "duplicate environment mapping `" ++ key ++ "`")
-            }
-            let _env: i64 = svec_push(environment, key)
-        }
-        if cli != 0 && annotation_named(st, field, "cli") == 0 && !derived_cli {
-            cli_option(st, field, name, field_ty, args, longs, shorts)
         }
         i += 1
     }
@@ -287,204 +263,6 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
         buf_push_str(body, buf_as_str(constraints))
         buf_push_str(body, "if failures != \"\" { return Err(failures) }\nreturn Ok(void)\n}\n")
     }
-    if cli != 0 && recipe_method(st, ty, ivec_get(cli, 0), "cli_spec_count", methods) {
-        buf_push_str(body, "pub fn cli_spec_count() -> i64 { return " ++ i64_text(ivec_len(fields)) ++ " }\n")
-    }
-    if config != 0 && recipe_method(st, ty, ivec_get(config, 0), "config_spec_count", methods) {
-        buf_push_str(body, "pub fn config_spec_count() -> i64 { return " ++ i64_text(ivec_len(fields)) ++ " }\n")
-    }
-}
-
-fn recipe_mapping_type(st: CompilerState, ty: i64) -> bool {
-    if aggregate_kind(st, ty) == 4 { return recipe_mapping_type(st, type_component(st, ty, 0)) }
-    return ty == 1 || ty == 2 || ty == 16 || is_integer_type(ty) || is_float_type(ty)
-}
-
-fn mapping_field_name(name: String, cli: bool) -> String {
-    let out: i64 = buf_new()
-    let mut i: i64 = 0
-    while i < str_len(name) {
-        let mut byte: i64 = str_at(name, i)
-        if cli && byte == 95 { byte = 45 }
-        if !cli && byte >= 97 && byte <= 122 { byte -= 32 }
-        buf_push_byte(out, byte)
-        i += 1
-    }
-    return buf_as_str(out)
-}
-
-fn validate_config_annotation(st: CompilerState, entry: i64) {
-    let args: i64 = annotation_arguments(st, entry)
-    let prefix: i64 = annotation_argument_named(st, args, "env_prefix")
-    let name: String = token_text(st, ivec_get(prefix, 1))
-    let mut valid: bool = ivec_len(args) == 1 && annotation_string_argument(st, prefix) && is_alpha(str_at(name, 0))
-    let mut i: i64 = 0
-    while valid && i < str_len(name) {
-        valid = is_alnum(str_at(name, i))
-        i += 1
-    }
-    if !valid {
-        report_error_at(st, ivec_get(entry, 0), "E0824", "`@config` requires a valid env_prefix string")
-    }
-}
-
-fn option_short(st: CompilerState, arg: i64) -> String {
-    let first: i64 = ivec_get(arg, 1)
-    if first + 1 != ivec_get(arg, 2) { return "" }
-    let kind: i64 = ivec_get(st.tok_kinds, first)
-    if kind == 3 { return template_text(token_text(st, first)) }
-    if kind == 5 {
-        let out: i64 = buf_new()
-        let byte: i64 = annotation_small_integer(st, first)
-        if byte > 0 && byte < 128 { buf_push_byte(out, byte) }
-        return buf_as_str(out)
-    }
-    return ""
-}
-
-fn option_long_valid(name: String) -> bool {
-    if str_len(name) == 0 || !is_alpha(str_at(name, 0)) { return false }
-    let mut i: i64 = 1
-    while i < str_len(name) {
-        let byte: i64 = str_at(name, i)
-        if (!is_alnum(byte) || byte == 95) && byte != 45 { return false }
-        i += 1
-    }
-    return true
-}
-
-fn cli_option(st: CompilerState, pos: i64, name: String, ty: i64, entry: i64, longs: i64, shorts: i64) {
-    let mut long: String = mapping_field_name(name, true)
-    let mut short: String = ""
-    let mut valid: bool = recipe_mapping_type(st, ty)
-    if entry != 0 {
-        let args: i64 = annotation_arguments(st, entry)
-        let short_arg: i64 = annotation_argument_named(st, args, "short")
-        let long_arg: i64 = annotation_argument_named(st, args, "long")
-        let help: i64 = annotation_argument_named(st, args, "help")
-        let mut count: i64 = 0
-        if short_arg != 0 {
-            short = option_short(st, short_arg)
-            valid = valid && str_len(short) == 1 && is_alnum(str_at(short, 0)) && str_at(short, 0) != 95
-            count += 1
-        }
-        if long_arg != 0 {
-            valid = valid && annotation_string_argument(st, long_arg)
-            long = template_text(token_text(st, ivec_get(long_arg, 1)))
-            count += 1
-        }
-        if help != 0 {
-            valid = valid && annotation_string_argument(st, help)
-            count += 1
-        }
-        valid = valid && count > 0 && count == ivec_len(args)
-    }
-    if !valid || !option_long_valid(long) {
-        report_error_at(st, pos, "E0824", "invalid CLI option mapping or unsupported field type")
-        return
-    }
-    if pattern_keys_have(longs, long) || (!str_eq(short, "") && pattern_keys_have(shorts, short)) {
-        report_error_at(st, pos, "E0823", "duplicate CLI option on field `" ++ name ++ "`")
-    }
-    let _long: i64 = svec_push(longs, long)
-    if !str_eq(short, "") {
-        let _short: i64 = svec_push(shorts, short)
-    }
-}
-
-fn cli_trim(text: String) -> String {
-    let mut first: i64 = 0
-    let mut last: i64 = str_len(text)
-    while first < last && (str_at(text, first) == 32 || str_at(text, first) == 9) { first += 1 }
-    while last > first && (str_at(text, last - 1) == 32 || str_at(text, last - 1) == 9) { last -= 1 }
-    return str_slice(text, first, last)
-}
-
-fn cli_digits_within(digits: String, limit: String) -> bool {
-    let size: i64 = str_len(digits)
-    if size < str_len(limit) { return true }
-    if size > str_len(limit) { return false }
-    let mut i: i64 = 0
-    while i < size {
-        let digit: i64 = str_at(digits, i)
-        let bound: i64 = str_at(limit, i)
-        if digit < bound { return true }
-        if digit > bound { return false }
-        i += 1
-    }
-    return true
-}
-
-fn cli_integer_literal(text: String) -> String {
-    let trimmed: String = cli_trim(text)
-    let size: i64 = str_len(trimmed)
-    if size == 0 { return "" }
-    let negative: bool = str_at(trimmed, 0) == 45
-    let mut start: i64 = if negative { 1 } else { 0 }
-    if start == size { return "" }
-    let mut i: i64 = start
-    while i < size {
-        let digit: i64 = str_at(trimmed, i)
-        if digit < 48 || digit > 57 { return "" }
-        i += 1
-    }
-    while start + 1 < size && str_at(trimmed, start) == 48 { start += 1 }
-    let digits: String = str_slice(trimmed, start, size)
-    let limit: String = if negative { "9223372036854775808" } else { "9223372036854775807" }
-    if !cli_digits_within(digits, limit) { return "" }
-    if negative && str_eq(digits, "0") { return "0" }
-    if negative { return "-" ++ digits }
-    return digits
-}
-
-fn cli_float_literal(text: String) -> String {
-    let trimmed: String = cli_trim(text)
-    let size: i64 = str_len(trimmed)
-    if size == 0 { return "" }
-    let mut i: i64 = 0
-    if str_at(trimmed, 0) == 45 { i = 1 }
-    if i == size { return "" }
-    let mut digits: i64 = 0
-    let mut fraction: i64 = 0
-    let mut dot: bool = false
-    while i < size {
-        let ch: i64 = str_at(trimmed, i)
-        if ch >= 48 && ch <= 57 {
-            digits += 1
-            if dot { fraction += 1 }
-            i += 1
-        } else if ch == 46 && !dot {
-            dot = true
-            i += 1
-        } else {
-            break
-        }
-    }
-    if digits == 0 || (dot && fraction == 0) { return "" }
-    let mut exponent: bool = false
-    if i < size && (str_at(trimmed, i) == 101 || str_at(trimmed, i) == 69) {
-        exponent = true
-        i += 1
-        if i < size && (str_at(trimmed, i) == 43 || str_at(trimmed, i) == 45) { i += 1 }
-        let mut exponent_digits: i64 = 0
-        while i < size {
-            let ch: i64 = str_at(trimmed, i)
-            if ch < 48 || ch > 57 { return "" }
-            exponent_digits += 1
-            i += 1
-        }
-        if exponent_digits == 0 { return "" }
-    }
-    if i != size { return "" }
-    let mut out: String = trimmed
-    if !dot && !exponent {
-        out = out ++ ".0"
-    } else if dot && str_at(out, 0) == 46 {
-        out = "0" ++ out
-    } else if str_len(out) > 1 && str_at(out, 0) == 45 && str_at(out, 1) == 46 {
-        out = "-0" ++ str_slice(out, 1, str_len(out))
-    }
-    return out
 }
 
 fn error_template_index(text: String) -> i64 {
@@ -806,7 +584,7 @@ fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i6
                 } else if str_eq(recipe, "Json") {
                     append_json_recipe(st, ty, recipe_pos, body, methods)
                 } else if str_eq(recipe, "Cli") {
-                    append_cli_recipe(st, ty, recipe_pos, body, methods)
+                    report_error_at(st, recipe_pos, "E0827", "`@derive(Cli)` was removed in the v1.0 kernel")
                 } else {
                     report_error_at(st, recipe_pos, "E0827", "unknown derive recipe `" ++ recipe ++ "`")
                 }

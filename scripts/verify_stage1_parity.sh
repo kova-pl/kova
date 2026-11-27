@@ -374,7 +374,6 @@ verify_issue7() {
     verify check "$fixtures/core_i7_neg_validate_constraint.keel" 1 E0820
     verify check "$fixtures/core_i7_neg_invariant_type.keel" 1 E0821
     verify check "$fixtures/core_i7_neg_error_payload.keel" 1 E0822
-    verify check "$fixtures/core_i7_neg_cli_duplicate.keel" 1 E0823
     verify check "$fixtures/core_i7_neg_unknown_derive.keel" 1 E0827
 }
 
@@ -916,8 +915,6 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_method_push_closure_escape.keel E0707
     verify_stage1_v02_case run v02_pos_closure_arena_placement.keel
     verify_stage1_v02_case run lang2_derive_macros.keel
-    verify_stage1_v02_case run derive_cli_demo.keel
-    verify_stage1_v02_case check derive_cli_neg.keel E0827
     verify_stage1_v02_case check v02_neg_derive_display_trait.keel E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.keel E0827
     verify_stage1_v02_case check v02_neg_derive_generic.keel E0827
@@ -1136,6 +1133,8 @@ for source in "$fixtures"/neg_*.keel; do
         neg_v1_gen.keel|neg_v1_yield.keel|neg_v1_yield_type.keel) verify check "$source" 1 E0860 ;;
         neg_v1_unbound_generic.keel|neg_v1_unbound_none.keel) verify check "$source" 1 E0202 ;;
         neg_v1_derive_copy_from.keel) verify check "$source" 1 E0827 ;;
+        neg_v1_derive_cli.keel) verify check "$source" 1 E0827 ;;
+        neg_v1_arg.keel|neg_v1_cli.keel|neg_v1_config.keel) verify check "$source" 1 E0800 ;;
         neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;

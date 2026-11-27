@@ -393,12 +393,13 @@ private:
                 const auto recipe = annotation_word(&ast_.exprs.get(arg.value.index));
                 if (recipe == "copy_from") {
                     diag_.error("E0827", a.span, "`@derive(copy_from)` was removed in the v1.0 kernel");
+                } else if (recipe == "Cli") {
+                    diag_.error("E0827", a.span, "`@derive(Cli)` was removed in the v1.0 kernel");
                 } else if (recipe != "Debug" && recipe != "Eq") {
                     diag_.error("E0827", a.span, "unknown derive recipe `" + std::string(recipe) + "`");
                 }
             }
-        } else if (a.name != "validate" && a.name != "invariant" && a.name != "error" &&
-                   a.name != "config" && a.name != "arg" && !a.arguments.empty()) {
+        } else if (a.name != "validate" && a.name != "invariant" && a.name != "error" && !a.arguments.empty()) {
             diag_.error("E0803", a.span, "annotation @" + a.name + " takes no arguments");
         }
     }

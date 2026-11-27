@@ -34,13 +34,11 @@ public:
             ImplDecl generated;
             if (const auto* st = std::get_if<StructDecl>(&node.kind)) {
                 if (!find_annotation(st->annotations, "derive") && !find_annotation(st->annotations, "invariant") &&
-                    !find_annotation(st->annotations, "cli") && !find_annotation(st->annotations, "config") &&
                     std::ranges::none_of(st->fields, [](const auto& item) {
-                        return find_annotation(item.annotations, "validate") || find_annotation(item.annotations, "arg");
+                        return find_annotation(item.annotations, "validate");
                     })) continue;
                 generated = receiver(st->name, st->type_params, node.span);
                 validate_struct(*st, generated);
-                map_options(*st, generated);
                 derive(*st, generated);
             } else if (const auto* en = std::get_if<EnumDecl>(&node.kind)) {
                 if (!find_annotation(en->annotations, "derive") && std::ranges::none_of(en->variants, [](const auto& item) {
@@ -242,79 +240,6 @@ private:
         constraints.push_back(ast_.add_stmt({span, ReturnStmt{variant("Ok", expression(span, VoidExpr{}), span)}}));
         const auto result = named("Result", span, {ast_.add_type({span, VoidType{}}), named("String", span)});
         method(generated, span, "validate", result, block(std::move(constraints), {}, span));
-    }
-
-    static bool mapping_name(std::string_view name, bool flag) {
-        if (name.empty() || (!std::isalpha(static_cast<unsigned char>(name.front())) && name.front() != '_')) return false;
-        return std::ranges::all_of(name, [&](unsigned char value) {
-            return std::isalnum(value) || value == (flag ? '-' : '_');
-        });
-    }
-
-    static bool mapping_type(std::string_view type) {
-        return numeric(type) || type == "String" || type == "bool" || type == "char" || type == "Option";
-    }
-
-    void map_options(const StructDecl& st, ImplDecl& generated) {
-        const auto* cli = find_annotation(st.annotations, "cli");
-        const auto* config = find_annotation(st.annotations, "config");
-        if (config) {
-            const auto prefix = annotation_string(annotation_argument(ast_, *config, "env_prefix"));
-            if (config->arguments.size() != 1 || !prefix || !mapping_name(*prefix, false))
-                diag_.error("E0824", config->span, "@config requires a valid env_prefix");
-        }
-        std::unordered_set<std::string> long_options, short_options, env;
-        for (const auto& item : st.fields) {
-            const auto* arg = find_annotation(item.annotations, "arg");
-            if (arg && !cli) diag_.error("E0824", arg->span, "@arg requires a surrounding @cli struct");
-            if (!cli && !config) continue;
-            if (!mapping_type(field_type(item.type))) {
-                diag_.error("E0824", item.span, "unsupported mapping type for field `" + item.name + "`");
-                continue;
-            }
-            if (config) {
-                auto name = item.name;
-                for (auto& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                if (!env.insert(name).second) diag_.error("E0824", item.span, "duplicate environment mapping " + name);
-            }
-            if (!cli) continue;
-            std::string long_name = item.name;
-            std::replace(long_name.begin(), long_name.end(), '_', '-');
-            std::optional<std::string> short_name;
-            if (arg) {
-                if (arg->arguments.empty()) diag_.error("E0824", arg->span, "@arg requires short or long");
-                for (const auto& argument : arg->arguments) {
-                    const auto& value = ast_.exprs.get(argument.value.index);
-                    const auto string = annotation_string(&value);
-                    if (argument.name == "long" && string && mapping_name(*string, true)) {
-                        long_name = *string;
-                    } else if (argument.name == "short") {
-                        if (string && string->size() == 1 && std::isalnum(static_cast<unsigned char>((*string)[0]))) {
-                            short_name = std::string(*string);
-                        } else if (const auto* literal = std::get_if<CharExpr>(&value.kind)) {
-                            const auto byte = decode_character_literal(literal->text);
-                            if (byte && *byte <= 127 && std::isalnum(static_cast<unsigned char>(*byte)))
-                                short_name = std::string(1, static_cast<char>(*byte));
-                        }
-                        if (!short_name) diag_.error("E0824", arg->span, "short option must be one ASCII letter or digit");
-                    } else {
-                        diag_.error("E0824", arg->span, "invalid command option mapping");
-                    }
-                }
-            }
-            if (!mapping_name(long_name, true)) diag_.error("E0824", item.span, "invalid long option " + long_name);
-            if (!long_options.insert(long_name).second || (short_name && !short_options.insert(*short_name).second))
-                diag_.error("E0823", arg ? arg->span : item.span, "duplicate CLI option on `" + item.name + "`");
-        }
-        const auto count = [&](const Annotation* origin, const char* name) {
-            if (origin) {
-                const auto span = origin->span;
-                method(generated, span, name, named("i64", span),
-                    block({}, integer(static_cast<int64_t>(st.fields.size()), span), span), false);
-            }
-        };
-        count(cli, "cli_spec_count");
-        count(config, "config_spec_count");
     }
 
     ExprId error_template(const Annotation& annotation, const EnumVariant& variant_decl,

@@ -903,12 +903,6 @@ struct Config {
     @validate(non_empty, min_len: 3)
     label: String,
 }
-@cli @config(env_prefix: "APP_")
-struct Cli {
-    @arg(short: 'p', long: "port")
-    port: i64,
-    verbose: bool,
-}
 enum Fault {
     @error("invalid value {0:X}")
     Invalid(i64),
@@ -927,8 +921,6 @@ fn main() -> i64 {
     println(invalid.debug())
     println(Fault.Invalid(42).error_message())
     println(Fault.Other.error_message())
-    assert_eq(Cli.cli_spec_count(), 2)
-    assert_eq(Cli.config_spec_count(), 2)
     return 0
 }
 )");
@@ -945,10 +937,10 @@ fn main() -> i64 {
              {"@invariant(self.x) struct S { x: i64 }", "E0821"},
              {R"(enum E { @error("bad {0:X}") A(String) })", "E0822"},
              {R"(enum E { @error("missing {name}") A(i64) })", "E0822"},
-             {R"(@cli struct C { @arg(short: 'p') first: i64, @arg(short: "p") second: i64 })", "E0823"},
-             {R"(@cli struct C { @arg(long: "same") first: i64, @arg(long: "same") second: i64 })", "E0823"},
-             {R"(@cli struct C { @arg(short: "bad") first: i64 })", "E0824"},
-             {R"(@config(env_prefix: "BAD-") struct C { first: i64 })", "E0824"},
+             {"@cli struct C {}", "E0800"},
+             {"@config struct C {}", "E0800"},
+             {"struct C { @arg field: i64 }", "E0800"},
+             {"@derive(Cli) struct C {}", "E0827"},
              {"@derive(copy_from) struct S {}", "E0827"},
              {"@derive(Debug) struct S { next: ref S }", "E0826"},
              {"@derive(Unsupported) struct S {}", "E0827"},
