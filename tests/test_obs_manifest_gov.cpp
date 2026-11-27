@@ -393,17 +393,35 @@ fn invoke_opaque() -> i64 { return unsafe { opaque() } }
         check(effects[i].observed == expected && effects[i].passed() == !expected);
     }
 
-    const auto managed = fs::path(__FILE__).parent_path() /
-        "stage1_conformance/v1_p0_s1_ref_lattice.keel";
+    write("retention.keel", R"(package retention
+import std.mem.{MutIsland}
+
+struct Node { value: i64 }
+struct Entry { child: Option[ref mut Node] }
+struct Wrapper { interior: Option[ref mut Node] }
+
+fn update(arena: MutIsland[i64], link: bool) -> i64 {
+    return arena.with_mut(|root: ref mut i64| -> i64 {
+        let mut entry = Entry { child: None }
+        if link { entry.child = Some(new Node { value: 1 }) }
+        else { entry.child = None }
+        let holder = new Wrapper { interior: entry.child }
+        if holder.interior.is_some() { 1 } else { 0 }
+    })
+}
+)");
     const auto managed_json = driver::run_process(compiler.string(),
-        {"check", managed.string(), "--emit-sema-json"}, root.string());
+        {"check", "retention.keel", "--emit-sema-json"}, root.string());
     if (managed_json.status != 0) std::cerr << managed_json.out << managed_json.err;
     check(managed_json.status == 0);
     const auto managed_snapshot = keel::driver::parse_stage1_snapshot(managed_json.out);
-    check(managed_snapshot && std::ranges::any_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
-        return edge.function == "v1_p0_s1_ref_lattice.main" && edge.field == "child" &&
-            edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
-    }));
+    check(managed_snapshot && managed_snapshot->has_body_facts);
+    for (const auto field : {"child", "interior"}) {
+        check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [&](const auto& edge) {
+            return edge.function == "retention.update" && edge.field == field &&
+                edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
+        }));
+    }
 
     write("keel.mod", ".{name: \"app\"}\n");
     write("src/main.keel", R"(package app.main

@@ -83,6 +83,7 @@ struct SnapshotWalk {
     name: String,
     line: i64,
     loops: i64,
+    branches: i64,
     memory: i64,
     scopes: i64,
     scope_depth: StateCell,
@@ -292,6 +293,10 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
     let mut nested = w
     let scope_depth = read_state_cell(w.scope_depth)
     let with_scope = str_eq(head, "with_expr")
+    if str_eq(head, "if") || str_eq(head, "ifexpr") || str_eq(head, "match_expr") ||
+        str_eq(head, "orelse") || str_eq(head, "catch") {
+        nested.branches += 1
+    }
     let mut i = first
     let mut first_child = SnapshotManagedValue {}
     let mut last_child = SnapshotManagedValue {}
@@ -318,7 +323,7 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
                 if len > 0 && str_at(key, len - 1) == 61 {
                     fields = body_managed_field(w.body, fields, str_slice(key, 0, len - 1), child)
                 } else {
-                    fields = child.fields
+                    fields = body_copy_fields(child.fields)
                 }
             }
             if with_scope && str_eq(form_head, "mem") && str_eq(body_token(form, i + 2), "(") {
@@ -359,7 +364,7 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
         let manager = if managed { first_child.manager } else { w.manager }
         let owner = if manager == 0 { BODY_MANAGER_UNKNOWN } else { manager }
         body_retain_fields(w, owner, last_child.fields)
-        return SnapshotManagedValue { refs: owner, fields: last_child.fields, ty: "ref:" ++ last_child.ty }
+        return SnapshotManagedValue { refs: owner, fields: last_child.fields, ty: "ref:" ++ last_child.ty, object: true }
     } else if str_eq(head, "TYPED_ALLOC") {
         body_allocation(w, "new", false)
     } else if str_eq(head, "BOX_ALLOC") {
@@ -374,16 +379,18 @@ fn body_visit(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64, end
         body_effect(w, BODY_IMPURE)
     } else if str_eq(head, "SET") || str_eq(head, "set") || str_eq(head, "UPDATE") || str_eq(head, "update") {
         let place = if str_eq(head, "UPDATE") || str_eq(head, "update") { first + 1 } else { first }
+        let conditional = w.branches != 0 || w.loops != 0
         if str_eq(body_token(form, place), "(") && !str_eq(body_token(form, place + 1), "var") {
             body_effect(w, BODY_IMPURE)
         }
         if str_eq(body_token(form, place + 1), "field") {
             body_retain(w, first_child.home, body_managed_refs(w.body, last_child),
                 body_token(form, body_next(form, place + 2)))
+            body_store_place(w, form, place, last_child, conditional)
         } else {
             let name = if str_eq(body_token(form, place), "(") { body_token(form, place + 2) }
                 else { body_token(form, place) }
-            body_managed_assign(w, name, last_child)
+            body_write_binding(w, name, last_child, conditional)
         }
     }
     if record {
@@ -428,7 +435,8 @@ fn body_collect(b: SnapshotBody, forms: Vec[SnapshotInstruction]) {
     }
     i = 0
     let mut w = SnapshotWalk {
-        body: b, function: -1, name: "", line: 0, loops: 0, memory: 0, scopes: svec_new(), scope_depth: new_state_cell(0),
+        body: b, function: -1, name: "", line: 0, loops: 0, branches: 0, memory: 0,
+        scopes: svec_new(), scope_depth: new_state_cell(0),
         bindings: sym_index_new(), binding_values: Vec[SnapshotManagedValue].new(), manager: BODY_MANAGER_GLOBAL,
         manager_stack: ivec_new(),
     }
@@ -447,6 +455,7 @@ fn body_collect(b: SnapshotBody, forms: Vec[SnapshotInstruction]) {
             w.name = body_display(b, link)
             w.line = if decl >= 0 { ivec_get(b.lines, decl) } else { 0 }
             w.loops = 0
+            w.branches = 0
             w.memory = 0
             w.manager = BODY_MANAGER_GLOBAL
             w.bindings = sym_index_new()
@@ -464,6 +473,8 @@ fn body_collect(b: SnapshotBody, forms: Vec[SnapshotInstruction]) {
                 let value = body_visit(w, form, head, 1, svec_len(form.tokens))
                 if str_eq(head, "WHILE") || str_eq(head, "FOR") { w.loops += 1 }
                 if str_eq(head, "ENDWHILE") || str_eq(head, "ENDFOR") { w.loops -= 1 }
+                if str_eq(head, "IF") || str_eq(head, "MATCH") { w.branches += 1 }
+                if str_eq(head, "ENDIF") || str_eq(head, "ENDMATCH") { w.branches -= 1 }
                 if str_eq(head, "WITH_MEM") {
                     body_bind_scope(w, "mem", body_operand(b, form, 1))
                     if w.memory == ivec_len(w.manager_stack) { let _owner = ivec_push(w.manager_stack, w.manager) }
@@ -531,6 +542,7 @@ struct SnapshotManagedValue {
     home: i64 = 0,
     manager: i64 = 0,
     ty: String = "",
+    object: bool = false,
 }
 
 struct SnapshotManagedField {
@@ -556,6 +568,9 @@ fn body_unknown_value(ty: String) -> SnapshotManagedValue {
 
 fn body_managed_refs(b: SnapshotBody, value: SnapshotManagedValue) -> i64 {
     let mut refs = value.refs
+    // A reference retains its allocation. The allocation's stored fields
+    // have their own edges and can include references back to this object.
+    if value.object { return refs }
     let mut i = 0
     while i < ivec_len(value.fields) {
         refs = refs | body_managed_refs(b, b.field_values.index_get(ivec_get(value.fields, i)).value)
@@ -568,8 +583,28 @@ fn body_managed_field(b: SnapshotBody, fields: i64, name: String, value: Snapsho
     let result = if fields == 0 { ivec_new() } else { fields }
     let id = b.field_values.len()
     b.field_values.push(SnapshotManagedField { name: name, value: value })
+    let mut i = 0
+    while i < ivec_len(result) {
+        let prior = b.field_values.index_get(ivec_get(result, i))
+        if str_eq(prior.name, name) {
+            ivec_set(result, i, id)
+            return result
+        }
+        i += 1
+    }
     let _field = ivec_push(result, id)
     return result
+}
+
+fn body_copy_fields(fields: i64) -> i64 {
+    if fields == 0 { return 0 }
+    let copy = ivec_new()
+    let mut i = 0
+    while i < ivec_len(fields) {
+        let _field = ivec_push(copy, ivec_get(fields, i))
+        i += 1
+    }
+    return copy
 }
 
 fn body_role(role: i64) -> String {
@@ -624,14 +659,62 @@ fn body_managed_bind(w: SnapshotWalk, name: String, value: SnapshotManagedValue)
     }
 }
 
-fn body_managed_assign(w: SnapshotWalk, name: String, value: SnapshotManagedValue) {
+fn body_write_binding(w: SnapshotWalk, name: String, value: SnapshotManagedValue, conditional: bool) {
     let id = sym_index_find(w.bindings, name)
     if id < 0 { return }
     let prior = w.binding_values.index_get(id)
     let mut updated = value
+    if conditional { updated = body_merge_managed(w.body, prior, value) }
     updated.home = prior.home
     let mut values = w.binding_values
     values.index_set(id, updated)
+}
+
+fn body_merge_managed(b: SnapshotBody, prior: SnapshotManagedValue, next: SnapshotManagedValue) -> SnapshotManagedValue {
+    let mut merged = next
+    merged.refs = merged.refs | prior.refs
+    merged.manager = merged.manager | prior.manager
+    merged.object = merged.object || prior.object
+    if str_eq(merged.ty, "") { merged.ty = prior.ty }
+    if merged.fields == 0 { merged.fields = prior.fields }
+    else if prior.fields != 0 && prior.fields != merged.fields && !merged.object {
+        // Join the origins of a by-value record field by field.
+        merged.fields = body_copy_fields(next.fields)
+        let mut i = 0
+        while i < ivec_len(prior.fields) {
+            let field = b.field_values.index_get(ivec_get(prior.fields, i))
+            let current = body_stored_field(b, merged.fields, field.name)
+            merged.fields = body_managed_field(b, merged.fields, field.name, body_merge_managed(b, field.value, current))
+            i += 1
+        }
+    }
+    return merged
+}
+
+fn body_store_place(w: SnapshotWalk, form: SnapshotForm, place: i64, value: SnapshotManagedValue, conditional: bool) {
+    let head = body_token(form, place + 1)
+    if str_eq(head, "var") {
+        body_write_binding(w, body_token(form, place + 2), value, conditional)
+    } else if str_eq(head, "field") {
+        let base = place + 2
+        let name = body_token(form, body_next(form, base))
+        let mut record = body_load_place(w, form, base)
+        let mut stored = value
+        if conditional { stored = body_merge_managed(w.body, body_read_field(w, record, name), value) }
+        if !str_starts_with(record.ty, "ref:") { record.fields = body_copy_fields(record.fields) }
+        record.fields = body_managed_field(w.body, record.fields, name, stored)
+        body_store_place(w, form, base, record, false)
+    }
+}
+
+fn body_load_place(w: SnapshotWalk, form: SnapshotForm, place: i64) -> SnapshotManagedValue {
+    let head = body_token(form, place + 1)
+    let first = place + 2
+    if str_eq(head, "var") { return body_managed_binding(w, body_token(form, first)) }
+    if str_eq(head, "field") {
+        return body_read_field(w, body_load_place(w, form, first), body_token(form, body_next(form, first)))
+    }
+    return SnapshotManagedValue {}
 }
 
 fn body_register_return(b: SnapshotBody, form: SnapshotForm) {
@@ -689,19 +772,31 @@ fn body_bind_parameters(w: SnapshotWalk, form: SnapshotForm) {
     }
 }
 
+fn body_stored_field(b: SnapshotBody, fields: i64, name: String) -> SnapshotManagedValue {
+    let mut i = ivec_len(fields)
+    while i > 0 {
+        i -= 1
+        let field = b.field_values.index_get(ivec_get(fields, i))
+        if str_eq(field.name, name) { return field.value }
+    }
+    return SnapshotManagedValue {}
+}
+
 fn body_read_field(w: SnapshotWalk, base: SnapshotManagedValue, name: String) -> SnapshotManagedValue {
-    let mut found = SnapshotManagedValue {}
-    let ty = if str_starts_with(base.ty, "ref:") { str_slice(base.ty, 4, str_len(base.ty)) } else { base.ty }
-    let slot = sym_index_find(w.body.field_types, body_display_type(ty) ++ "." ++ name)
-    if base.refs != 0 { found = body_unknown_value(svec_get(w.body.type_names, slot)) }
-    let mut i = 0
-    while i < ivec_len(base.fields) {
-        let field = w.body.field_values.index_get(ivec_get(base.fields, i))
-        if str_eq(field.name, name) { found = field.value }
-        i += 1
+    let mut found = body_stored_field(w.body, base.fields, name)
+    if str_eq(found.ty, "") && base.refs != 0 {
+        let ty = if str_starts_with(base.ty, "ref:") { str_slice(base.ty, 4, str_len(base.ty)) } else { base.ty }
+        let slot = sym_index_find(w.body.field_types, body_display_type(ty) ++ "." ++ name)
+        found = body_unknown_value(svec_get(w.body.type_names, slot))
     }
     found.home = if base.refs == 0 { base.home } else { base.refs }
     return found
+}
+
+fn body_managed_binding(w: SnapshotWalk, name: String) -> SnapshotManagedValue {
+    let slot = sym_index_find(w.bindings, name)
+    if slot >= 0 { return w.binding_values.index_get(slot) }
+    return SnapshotManagedValue {}
 }
 
 fn body_managed_value(w: SnapshotWalk, form: SnapshotForm, head: String, first: i64,
@@ -715,8 +810,7 @@ fn body_managed_value(w: SnapshotWalk, form: SnapshotForm, head: String, first: 
         value.ty = body_token(form, first + 1)
         body_managed_bind(w, arg, value)
     } else if str_eq(head, "var") {
-        let slot = sym_index_find(w.bindings, arg)
-        if slot >= 0 { return w.binding_values.index_get(slot) }
+        return body_managed_binding(w, arg)
     } else if str_eq(head, "field") {
         return body_read_field(w, left, body_token(form, body_next(form, first)))
     } else if str_eq(head, "call") {
@@ -726,7 +820,11 @@ fn body_managed_value(w: SnapshotWalk, form: SnapshotForm, head: String, first: 
         return body_unknown_value(body_return_type(w.body, arg))
     } else if str_eq(head, "PTR_LOAD") || str_eq(head, "ARRAY_GET") {
         return body_unknown_value(arg)
-    } else if str_eq(head, "wrap") || str_eq(head, "cast") || str_eq(head, "widen") ||
+    } else if str_eq(head, "wrap") {
+        let mut wrapped = right
+        wrapped.ty = body_token(form, first + 1)
+        return wrapped
+    } else if str_eq(head, "cast") || str_eq(head, "widen") ||
         str_eq(head, "block") || str_eq(head, "with_expr") || str_eq(head, "tail") ||
         str_eq(head, "try") || str_eq(head, "mem") || str_eq(head, "make_dyn") {
         return right
