@@ -565,6 +565,7 @@ option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its wire tes
 if(KEEL_ENABLE_VIEW_BACKEND)
     add_library(keel_view_backend STATIC
         src/view_backend/view_hir.cpp
+        src/view_backend/html_emitter.cpp
         src/view_backend/kview_wire.cpp
         src/view_backend/kview_verifier.cpp
     )
