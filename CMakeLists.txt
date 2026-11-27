@@ -601,6 +601,17 @@ if(KEEL_ENABLE_UI_SIM)
     target_link_libraries(keel_ui_sim_pipeline_tests PRIVATE keel_ui)
     keel_enable_warnings(keel_ui_sim_pipeline_tests)
     add_test(NAME keel_ui_sim_pipeline_tests COMMAND keel_ui_sim_pipeline_tests)
+
+    if(APPLE)
+        enable_language(OBJCXX)
+        add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
+        set_target_properties(keel_ui_host_macos PROPERTIES
+            OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+        target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
+        target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
+            PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
+        keel_enable_warnings(keel_ui_host_macos)
+    endif()
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
