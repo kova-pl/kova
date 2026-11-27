@@ -16,6 +16,7 @@ import patterns
 import templates
 import comptime_vm
 import annotation_recipes
+import native_isolate
 import native_select
 import native_spawn
 import native_channel
@@ -232,6 +233,11 @@ fn parse_primary(st: CompilerState) -> String {
         let pos: i64 = cur_pos(st)
         let name: String = peek_text(st)
         advance(st)
+        let isolate = isolate_call_prefix(st, pos)
+        if isolate == 5 || (isolate == 1 && lookup_var(st, name) < 0 && lookup_fn(st, name) < 0) {
+            set_pos(st, pos + isolate)
+            return parse_isolate(st, pos)
+        }
         let meta_prefix = meta_prefix_length(st, pos)
         if meta_prefix > 0 || (str_eq(name, "fields_of") && peek_kind(st) == 91) {
             set_pos(st, pos + meta_prefix)
@@ -1623,10 +1629,10 @@ fn record_closure_return(st: CompilerState, pos: i64, ty: i64) {
 }
 
 fn parse_closure(st: CompilerState) -> String {
-    return parse_closure_with_policy(st, false)
+    return parse_closure_with_policy(st, false, false)
 }
 
-fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
+fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool) -> String {
     let pos: i64 = cur_pos(st)
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     let mut ret: i64 = -1
@@ -1651,6 +1657,11 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_ret: i64 = read_state_cell(st.return_ty)
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
+    let old_isolate = read_state_cell(st.isolate_base)
+    if isolating {
+        write_state_cell(st.isolate_base, base)
+        effects = effects | effect_mask(old_flags)
+    }
     let old_flow: i64 = read_state_cell(st.move_flow)
     let old_activation_return = read_state_cell(st.island_return)
     let old_loans = read_state_cell(st.receiver_loans)
@@ -1697,6 +1708,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         tail = parse_expected(st, ret)
     }
     write_state_cell(st.suspend_scope, old_suspend_scope)
+    write_state_cell(st.isolate_base, old_isolate)
     let actual: i64 = get_last_ty(st)
     if ret < 0 {
         let inferred: i64 = read_state_cell(st.closure_return_ty)
@@ -1754,7 +1766,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let initializers: i64 = buf_new()
     let capture_parameters: i64 = buf_new()
     let loads: i64 = buf_new()
-    let mut stack_only: bool = spawning
+    let mut stack_only: bool = spawning || isolating
     let mut managed_depth: i64 = old_ambient
     i = 0
     while i < ivec_len(captures) {
@@ -1768,7 +1780,11 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         flow_binding_event(st, binding, 1, pos)
         flow_binding_event(st, binding, 8, pos)
         if type_contains_view(st, ty) { stack_only = true }
-        if !spawning && read_state_cell(st.island_frame) != 0 && managed_ref_kind(st, ty) != HIR_REF_NONE {
+        if isolating && var_mutable(st, binding) {
+            report_error_at(st, pos, "E0911", "isolate cannot capture outer mutable binding `" ++
+                token_text(st, ivec_get(st.var_positions, binding)) ++ "`")
+        }
+        if !spawning && !isolating && read_state_cell(st.island_frame) != 0 && managed_ref_kind(st, ty) != HIR_REF_NONE {
             report_error_at(st, pos, "E0905", "closure cannot capture a reference from an activation")
         }
         let scope: i64 = ivec_get(st.var_managers, binding)
@@ -6097,6 +6113,7 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
 }
 
 fn register_signature(st: CompilerState, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64, flags: i64) -> i64 {
+    check_error_manager_decide(st, read_state_cell(st.active_trait), name_pos, flags)
     let effect_param = declared_effect_parameter(st, name_pos, signature)
     ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param + 1)
     let param_types: i64 = ivec_get(signature, 0)
@@ -6300,6 +6317,7 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
         }
         let method_pos: i64 = cur_pos(st)
         let method: String = peek_text(st)
+        check_error_manager_decide(st, trait_ty, method_pos, flags)
         if !expect_kind(st, 1, "a method name") {
             return false
         }
@@ -6982,6 +7000,7 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
         if lookup_member(st, ivec_get(entry, 1), name) < 0 || ivec_get(find_impl_signature(st, entry, name, -1), 0) != 0 {
             report_error_at(st, name_pos, "E0724", "unexpected or duplicate method `" ++ name ++ "` in trait impl")
         }
+        check_error_manager_decide(st, ivec_get(entry, 1), name_pos, flags)
         let signature: i64 = read_signature(st, false, owner)
         if signature == 0 { return false }
         let method: i64 = ivec_new()
