@@ -3068,6 +3068,10 @@ private:
                         }
                         if (arena_ffi_name(target) && callee->getArg(i)->getType()->isPointerTy() &&
                             av->getType()->isIntegerTy()) av = builder_.CreateIntToPtr(av, ptr_ty());
+                        if (target == "keel_cleanup_push" && i == 2 && tp_.function(operand.type) &&
+                            callee->getArg(i)->getType() == i64_ty()) {
+                            av = builder_.CreatePtrToInt(av, i64_ty());
+                        }
                         args.push_back(av);
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
@@ -5089,6 +5093,7 @@ private:
     std::unordered_map<uint64_t, Type> context_types_;
     std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
     bool legacy_ = false;
+    bool cleanup_push_compatibility_ = false;
     Type return_type_ = sema::kInvalidType;
     sema::TemplateTypes template_types_{};
     std::vector<Type> parameter_types_;
@@ -5569,6 +5574,20 @@ private:
         functions_.emplace("keel_trap", Signature{v, {s}, true});
     }
 
+    bool is_cleanup_callback(Type type) const {
+        const auto* function = tp_.function(type);
+        return function && function->requires_unsafe && function->ret == tp_.void_type() &&
+            function->params.size() == 2 && function->params[0] == tp_.i64_type() &&
+            function->params[1] == tp_.i32_type();
+    }
+
+    bool is_cleanup_push_signature(const Signature& signature) const {
+        const auto& params = signature.params;
+        return signature.ret == tp_.void_type() && params.size() == 4 && params[0] == tp_.i64_type() &&
+            params[1] == tp_.i32_type() && params[3] == tp_.i64_type() &&
+            (params[2] == tp_.i64_type() || is_cleanup_callback(params[2]));
+    }
+
     void declare_function(KirLine& line, bool external) {
         ir::IrFunction fn;
         fn.is_extern = external;
@@ -5602,6 +5621,19 @@ private:
             line.fail("main must be defined with no parameters");
         }
         if (const auto it = functions_.find(fn.name); it != functions_.end() && !legacy_) {
+            if (external && fn.name == "keel_cleanup_push" && !cleanup_push_compatibility_ &&
+                is_cleanup_push_signature(sig) && is_cleanup_push_signature(it->second) &&
+                sig.params[2] != it->second.params[2]) {
+                const auto prior = std::ranges::find(mod_.functions, fn.name, &ir::IrFunction::name);
+                if (prior != mod_.functions.end() && prior->is_extern) {
+                    // std.task already uses a word callback for this runtime ABI.
+                    // Convert only the typed operand when both spellings coexist.
+                    prior->params[2].type = tp_.i64_type();
+                    it->second.params[2] = tp_.i64_type();
+                    cleanup_push_compatibility_ = true;
+                    return;
+                }
+            }
             if (external && it->second.runtime && it->second.ret == sig.ret && it->second.params == sig.params) {
                 return;  // LlvmLowerer already declares this runtime function.
             }
@@ -5788,6 +5820,8 @@ private:
         if (args.size() != params.size()) line.fail("wrong number of operands for " + target);
         for (size_t i = 0; i < args.size(); ++i) {
             const auto type = args[i]->type;
+            if (i == 2 && auto_deref && cleanup_push_compatibility_ && target == "keel_cleanup_push" &&
+                is_cleanup_callback(type)) continue;
             if (auto_deref && i == 0 && unwrap_ref(type) == params[i] &&
                 params[i] != tp_.string_type() && params[i] != tp_.arena_mgr_type() &&
                 !tp_.is_heap_ref(params[i])) {

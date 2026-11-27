@@ -142,6 +142,46 @@ fn normal() { errdefer print_i64(9) }
           llvm.find("nounwind") != std::string::npos, "cleanup thunks use stack storage and nounwind");
 }
 
+void test_cleanup_kir_compatibility() {
+    const std::string word = "EXT keel_cleanup_push void i64 i32 i64 i64\n";
+    const std::string typed = "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64\n";
+    constexpr std::string_view callbacks = R"(FN cleanup void context:i64 reason:i32
+ENDFN
+FN main i64
+EXPR (call keel_cleanup_push (int 0) (scalar i32 1) (FN_ADDR (fnptr:((i64),(i32)):(void)) cleanup) (int 0))
+EXPR (call keel_cleanup_push (int 0) (scalar i32 3) (int 0) (int 0))
+RET (int 0)
+ENDFN
+)";
+    for (const auto& declarations : {word + typed, typed + word}) {
+        keel::sema::TypePool types;
+        keel::ir::IrModule module;
+        std::string error;
+        const bool parsed = keel::codegen::deserialize_kir_module("KIR 2\n" + declarations +
+            std::string(callbacks), types, module, error);
+        check(parsed, "KIR accepts both runtime cleanup declarations in either order " + error);
+        if (!parsed) continue;
+        std::string llvm;
+        check(keel::codegen::LlvmBackend().emit_llvm_ir(module, llvm, error), "paired cleanup LLVM verifies " + error);
+        check(llvm.contains("declare void @keel_cleanup_push(i64, i32, i64, i64)") &&
+              llvm.contains("ptrtoint (ptr @keel_fn_cleanup to i64)"),
+              "mixed cleanup declarations normalize to the existing word ABI");
+    }
+
+    const auto rejected = [&](const std::string& kir, std::string_view message) {
+        keel::sema::TypePool types;
+        keel::ir::IrModule module;
+        std::string error;
+        return !keel::codegen::deserialize_kir_module("KIR 2\n" + kir, types, module, error) &&
+            error.contains(message);
+    };
+    check(rejected(word + word, "duplicate function"), "identical cleanup declarations still diagnose duplicates");
+    check(rejected(word + "EXT keel_cleanup_push void i64 i32 (fnptr:((i32),(i32)):(void)) i64\n",
+                   "duplicate function"), "cleanup compatibility requires the exact callback signature");
+    check(rejected(typed + std::string(callbacks), "expected"),
+          "the typed cleanup declaration alone rejects word callback operands");
+}
+
 std::string build_synthetic_kir(bool mutate_helper) {
     std::ostringstream kir;
     kir << "KIR 2\n";
@@ -423,6 +463,7 @@ void test_cgu_locations_key(const std::filesystem::path& work) {
 int main() {
     test_modal_reference_llvm();
     test_cleanup_llvm();
+    test_cleanup_kir_compatibility();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /
         ("keel-cgu-test-" + std::to_string(static_cast<long long>(KEEL_GETPID())));
