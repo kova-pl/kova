@@ -179,6 +179,33 @@ void test_formatter_token_spacing_and_comments() {
     check(format_source(s2) == f1, "formatter is strictly idempotent on messy input");
 }
 
+void test_formatter_colon_colon_spacing() {
+    const std::string code =
+        "fn decode[T](raw:String)->i64{\n"
+        "return T::from_json(raw)\n"
+        "}\n"
+        "fn make()->i64{\n"
+        "return Vec[i64]::new()\n"
+        "}\n";
+    keel::SourceFile src("qualified.keel", code);
+    const std::string formatted = format_source(src);
+    check(formatted.find("return T::from_json(raw)") != std::string::npos,
+          "formatter keeps `::` compact");
+    check(formatted.find("return Vec[i64]::new()") != std::string::npos,
+          "formatter keeps generic `::` compact");
+    check(format_source({src.path(), formatted}) == formatted,
+          "qualified static calls format idempotently");
+
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    const auto tokens = lex.tokenize();
+    check(!diag.has_errors(), "`::` lexes without errors");
+    check(std::ranges::count_if(tokens, [](const keel::Token& token) {
+              return token.kind == keel::TokenKind::ColonColon;
+          }) == 2,
+          "`::` is a dedicated token");
+}
+
 void test_formatter_corpus_and_asi() {
     const keel::SourceFile source("formatter.keel", R"KEEL(//! module documentation
 /// declaration documentation
@@ -664,6 +691,7 @@ int main() {
     test_v01_grammar_and_fmt();
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
+    test_formatter_colon_colon_spacing();
     test_formatter_corpus_and_asi();
     test_formatter_milestone_syntax();
     test_formatter_multiline_import_sort();

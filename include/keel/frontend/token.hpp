@@ -77,6 +77,7 @@ enum class TokenKind : uint16_t {
     RBrace,     // }
     Comma,      // ,
     Colon,      // :
+    ColonColon, // ::
     Dot,        // .
     DotDot,     // ..
     DotDotEq,   // ..=

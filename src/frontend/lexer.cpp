@@ -161,6 +161,7 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::RBrace: return "}";
         case TokenKind::Comma: return ",";
         case TokenKind::Colon: return ":";
+        case TokenKind::ColonColon: return "::";
         case TokenKind::Dot: return ".";
         case TokenKind::DotDot: return "..";
         case TokenKind::DotDotEq: return "..=";
@@ -396,7 +397,9 @@ Token Lexer::lex_punct() {
         case '{': return make(TokenKind::LBrace);
         case '}': return make(TokenKind::RBrace);
         case ',': return make(TokenKind::Comma);
-        case ':': return make(TokenKind::Colon);
+        case ':':
+            if (peek() == ':') { advance(); return make(TokenKind::ColonColon); }
+            return make(TokenKind::Colon);
         case ';': return make(TokenKind::Semi);
         case '@': return make(TokenKind::At);
         case '~': return make(TokenKind::Tilde);

@@ -1015,14 +1015,17 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
     while (!at_end()) {
         // Postfix operators (bp 140)
         if (140 >= min_bp) {
-            if (at(TokenKind::Dot)) {
+            if (at(TokenKind::Dot) || at(TokenKind::ColonColon)) {
+                const bool qualified = at(TokenKind::ColonColon);
                 advance();
                 const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
                 std::string field;
                 if (at(TokenKind::Ident) || at(TokenKind::IntLit) || at(TokenKind::KwNew)) {
                     field = std::string(text_of(advance()));
                 } else {
-                    diag_.error("E0140", cur().span(), "expected field or method name after `.`");
+                    diag_.error("E0140", cur().span(), qualified
+                        ? "expected associated function name after `::`"
+                        : "expected field or method name after `.`");
                 }
                 std::vector<TypeId> targs;
                 // Only a direct method call can take type arguments on a member.
@@ -1242,6 +1245,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 if (!diagnostics.has_errors() && trial.at(TokenKind::RBracket)) index = value;
                 const auto following = after_bracket_suffix();
                 if (index.valid() || following == TokenKind::LParen || following == TokenKind::Dot ||
+                    following == TokenKind::ColonColon ||
                     (allow_struct_lit && following == TokenKind::LBrace)) {
                     targs = parse_type_arg_list();
                     // Indexing is a candidate only when both parses consume the same bracket.

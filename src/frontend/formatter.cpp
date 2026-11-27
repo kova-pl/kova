@@ -40,9 +40,11 @@ bool is_prefix(Kind kind, Kind before) {
 
 bool wants_space(Kind left, Kind right, bool prefix) {
     if (right == Kind::Comma || right == Kind::Semi || right == Kind::Colon ||
+        right == Kind::ColonColon ||
         right == Kind::RParen || right == Kind::RBracket || right == Kind::DotDot ||
         right == Kind::DotDotEq) return false;
     if (left == Kind::LParen || left == Kind::LBracket || left == Kind::Dot ||
+        left == Kind::ColonColon ||
         left == Kind::At || left == Kind::DotDot || left == Kind::DotDotEq) return false;
     if (right == Kind::Dot) return left == Kind::Comma || left == Kind::Colon ||
                                     left == Kind::LBrace || is_operator(left);
