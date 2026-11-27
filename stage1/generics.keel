@@ -201,10 +201,9 @@ fn bounded_type_parameter(st: CompilerState, parameter: i64) -> bool {
 }
 
 // The signature preserves symbolic parameter positions before monomorphization.
-// Check directly bound receivers here, including functions with no callers.
 struct GenericBodyBinding {
     pos: i64,
-    parameter: i64,
+    type_pos: i64,
     depth: i64,
 }
 
@@ -213,17 +212,170 @@ fn generic_definition_binding(st: CompilerState, locals: Vec[GenericBodyBinding]
     while i > 0 {
         i -= 1
         let binding = locals.index_get(i)
-        if str_eq(token_text(st, binding.pos), name) { return binding.parameter }
+        if str_eq(token_text(st, binding.pos), name) { return binding.type_pos }
     }
     return -1
 }
 
 fn generic_definition_type(st: CompilerState, parameters: i64, pos: i64) -> i64 {
+    if pos < 0 { return -1 }
     let index = type_parameter_index(st, parameters, token_text(st, pos))
     return if index < 0 { -1 } else { ivec_get(parameters, index) }
 }
 
-fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, end: i64) {
+fn generic_definition_type_atom(st: CompilerState, pos: i64) -> i64 {
+    let mut start = pos
+    if str_eq(token_text(st, start), "ref") {
+        start += 1
+        if str_eq(token_text(st, start), "mut") || str_eq(token_text(st, start), "frozen") { start += 1 }
+    }
+    return start
+}
+
+fn generic_definition_left_paren(st: CompilerState, close: i64) -> i64 {
+    let mut pos = close
+    let mut depth = 1
+    while depth > 0 && pos > 0 {
+        pos -= 1
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == TOK_RPAREN { depth += 1 }
+        if kind == TOK_LPAREN { depth -= 1 }
+    }
+    return pos
+}
+
+// Find the argument token of a generic application without resolving its type.
+fn generic_definition_argument(st: CompilerState, start: i64, index: i64) -> i64 {
+    let mut pos = start
+    let mut depth = 0
+    let mut item = 0
+    let mut first = true
+    while ivec_get(st.tok_kinds, pos) != TOK_EOF {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if depth == 0 && (kind == TOK_RPAREN || kind == TOK_RBRACKET) { break }
+        if depth == 0 && first && item == index { return pos }
+        first = depth == 0 && kind == TOK_COMMA
+        if first { item += 1 }
+        if kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE { depth -= 1 }
+        pos += 1
+    }
+    return -1
+}
+
+fn generic_definition_field(st: CompilerState, type_pos: i64, field: String) -> i64 {
+    if type_pos < 0 { return -1 }
+    let aggregate = lookup_aggregate_template(st, token_text(st, type_pos))
+    if aggregate == 0 || ivec_get(st.tok_kinds, type_pos + 1) != TOK_LBRACKET { return -1 }
+    let entry = ivec_get(aggregate, 5)
+    let index = find_member_name(ivec_get(entry, 2), field)
+    if index < 0 { return -1 }
+    let declared = generic_definition_type_atom(st, ivec_get(ivec_get(entry, 9), index * 2))
+    let parameter = type_parameter_index(st, ivec_get(aggregate, 2), token_text(st, declared))
+    if parameter < 0 { return declared }
+    return generic_definition_argument(st, type_pos + 2, parameter)
+}
+
+fn generic_definition_receiver(st: CompilerState, locals: Vec[GenericBodyBinding], end: i64, start: i64) -> i64 {
+    if end < start { return -1 }
+    let kind = ivec_get(st.tok_kinds, end)
+    if kind == TOK_RPAREN {
+        let open = generic_definition_left_paren(st, end)
+        if open <= start || ivec_get(st.tok_kinds, open - 1) != TOK_IDENT ||
+            str_eq(token_text(st, open - 1), "return") {
+            return generic_definition_receiver(st, locals, end - 1, open + 1)
+        }
+        let callee = lookup_function_template(st, token_text(st, open - 1))
+        if callee == 0 { return -1 }
+        let signature = ivec_get(callee, 3)
+        let params = ivec_get(callee, 1)
+        let result = generic_definition_type(st, params, ivec_get(signature, 5))
+        if result < 0 { return ivec_get(signature, 5) }
+        let sources = ivec_get(signature, 4)
+        let mut i = 0
+        while i < ivec_len(sources) {
+            if generic_definition_type(st, params, ivec_get(sources, i)) == result {
+                let argument = generic_definition_argument(st, open + 1, i)
+                return generic_definition_binding(st, locals, token_text(st, argument))
+            }
+            i += 1
+        }
+        return -1
+    }
+    if kind != TOK_IDENT { return -1 }
+    if ivec_get(st.tok_kinds, end - 1) == TOK_DOT {
+        let base = generic_definition_receiver(st, locals, end - 2, start)
+        return generic_definition_field(st, base, token_text(st, end))
+    }
+    return generic_definition_binding(st, locals, token_text(st, end))
+}
+
+fn generic_definition_bounds(st: CompilerState, parameter: i64) -> i64 {
+    let bounds = ivec_new()
+    if !bounded_type_parameter(st, parameter) { return bounds }
+    let saved = cur_pos(st)
+    set_pos(st, parameter + 2)
+    let mut more = true
+    while more {
+        let mut name = peek_text(st)
+        advance(st)
+        while consume_kind(st, TOK_DOT) {
+            name = peek_text(st)
+            advance(st)
+        }
+        if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+        let _bound = ivec_push(bounds, lookup_trait(st, name))
+        more = consume_kind(st, TOK_PLUS)
+    }
+    set_pos(st, saved)
+    return bounds
+}
+
+fn generic_bound_includes(st: CompilerState, bounds: i64, required: i64, visited: i64) -> bool {
+    let mut i = 0
+    while i < ivec_len(bounds) {
+        let bound = ivec_get(bounds, i)
+        if bound == required { return true }
+        if bound >= 0 && !contains_number(visited, bound) {
+            let _visit = ivec_push(visited, bound)
+            if generic_bound_includes(st, trait_supertraits(st, bound), required, visited) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn check_generic_definition_call(st: CompilerState, parameters: i64, locals: Vec[GenericBodyBinding], pos: i64) {
+    let callee = lookup_function_template(st, token_text(st, pos))
+    if callee == 0 { return }
+    let signature = ivec_get(callee, 3)
+    let sources = ivec_get(signature, 4)
+    let mut i = 0
+    while i < ivec_len(sources) {
+        let formal = generic_definition_type(st, ivec_get(callee, 1), ivec_get(sources, i))
+        if bounded_type_parameter(st, formal) {
+            let argument = generic_definition_argument(st, pos + 2, i)
+            let actual = generic_definition_type(st, parameters,
+                generic_definition_binding(st, locals, token_text(st, argument)))
+            if actual >= 0 {
+                let available = generic_definition_bounds(st, actual)
+                let required = generic_definition_bounds(st, formal)
+                let mut trait_index = 0
+                while trait_index < ivec_len(required) {
+                    let trait_ty = ivec_get(required, trait_index)
+                    if trait_ty >= 0 && !generic_bound_includes(st, available, trait_ty, ivec_new()) {
+                        report_error_at(st, argument, "E0913", "generic argument requires bound `" ++
+                            aggregate_base_name(st, trait_ty) ++ "` on `" ++ token_text(st, actual) ++ "`")
+                    }
+                    trait_index += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, impl_type: i64, end: i64) {
     let mut i = 0
     let mut bounded = false
     while i < ivec_len(parameters) && !bounded {
@@ -235,20 +387,17 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
     let locals = Vec[GenericBodyBinding].new()
     let positions = ivec_get(signature, 1)
     let types = ivec_get(signature, 4)
-    let type_ends = ivec_get(signature, 8)
     i = 0
     while i < ivec_len(positions) {
-        let last = ivec_get(type_ends, i) - 1
-        let first = ivec_get(types, i)
-        let simple = first >= 0 && (first == last ||
-            (str_eq(token_text(st, first), "ref") && last - first <= 2))
-        let parameter = if simple { generic_definition_type(st, parameters, last) } else { -1 }
-        locals.push(GenericBodyBinding { pos: ivec_get(positions, i), parameter: parameter, depth: 0 })
+        let source = ivec_get(types, i)
+        let type_pos = if source < 0 { impl_type } else { generic_definition_type_atom(st, source) }
+        locals.push(GenericBodyBinding { pos: ivec_get(positions, i), type_pos: type_pos, depth: 0 })
         i += 1
     }
 
+    let start = ivec_get(signature, 7)
     let mut depth = 0
-    i = ivec_get(signature, 7)
+    i = start
     while i < end {
         let kind = ivec_get(st.tok_kinds, i)
         let name = token_text(st, i)
@@ -263,39 +412,59 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
             let binding = if str_eq(token_text(st, i + 1), "mut") { i + 2 } else { i + 1 }
             if ivec_get(st.tok_kinds, binding) == TOK_IDENT {
                 let separator = ivec_get(st.tok_kinds, binding + 1)
-                let mut parameter = -1
-                if separator == TOK_COLON && ivec_get(st.tok_kinds, binding + 3) == TOK_EQ {
-                    parameter = generic_definition_type(st, parameters, binding + 2)
+                let mut type_pos = -1
+                if separator == TOK_COLON {
+                    type_pos = generic_definition_type_atom(st, binding + 2)
                 } else if separator == TOK_EQ {
                     let source = if str_eq(token_text(st, binding + 2), "move") { binding + 3 } else { binding + 2 }
                     let next = ivec_get(st.tok_kinds, source + 1)
                     if next == TOK_SEMI || next == TOK_RBRACE || token_line(st, source + 1) > token_line(st, source) {
-                        parameter = generic_definition_binding(st, locals, token_text(st, source))
+                        type_pos = generic_definition_receiver(st, locals, source, start)
                     }
                 }
-                locals.push(GenericBodyBinding { pos: binding, parameter: parameter, depth: depth })
+                locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos, depth: depth })
             }
-        } else if kind == TOK_IDENT {
-            let access = ivec_get(st.tok_kinds, i + 1)
-            let prior = ivec_get(st.tok_kinds, i - 1)
-            let args = ivec_get(st.tok_kinds, i + 3)
-            if (access == TOK_DOT || access == TOK_COLON_COLON) && prior != TOK_DOT && prior != TOK_COLON_COLON &&
-                (args == TOK_LPAREN || args == TOK_LBRACKET) && ivec_get(st.tok_kinds, i + 2) == TOK_IDENT {
-                let value = generic_definition_binding(st, locals, name)
-                let parameter = if value >= 0 || access == TOK_DOT {
-                    value
-                } else {
-                    generic_definition_type(st, parameters, i)
-                }
-                let method = token_text(st, i + 2)
-                if bounded_type_parameter(st, parameter) && param_trait_bound(st, parameter, -1, method) == -1 {
-                    report_error_at(st, i + 2, "E0913", "method `" ++ method ++
+        } else if kind == TOK_DOT || kind == TOK_COLON_COLON {
+            let receiver = generic_definition_receiver(st, locals, i - 1, start)
+            let parameter = generic_definition_type(st, parameters, if receiver < 0 { i - 1 } else { receiver })
+            if bounded_type_parameter(st, parameter) {
+                let member = token_text(st, i + 1)
+                let suffix = ivec_get(st.tok_kinds, i + 2)
+                if suffix != TOK_LPAREN && suffix != TOK_LBRACKET {
+                    report_error_at(st, i + 1, "E0913", "cannot project a field from type parameter `" ++
+                        token_text(st, parameter) ++ "`")
+                } else if param_trait_bound(st, parameter, -1, member) == -1 {
+                    report_error_at(st, i + 1, "E0913", "method `" ++ member ++
                         "` is absent from the declared bounds of `" ++ token_text(st, parameter) ++ "`")
                 }
             }
+        } else if kind == TOK_EQEQ || kind == TOK_NE || is_ordering(kind) ||
+            kind == TOK_PLUS || kind == TOK_MINUS || kind == TOK_STAR || kind == 47 || kind == 37 {
+            let receiver = generic_definition_receiver(st, locals, i - 1, start)
+            let parameter = generic_definition_type(st, parameters, receiver)
+            if bounded_type_parameter(st, parameter) {
+                report_error_at(st, i, "E0913", "operator `" ++ name ++
+                    "` is unavailable on type parameter `" ++ token_text(st, parameter) ++ "`")
+            }
+        } else if kind == TOK_IDENT && ivec_get(st.tok_kinds, i + 1) == TOK_LPAREN &&
+            ivec_get(st.tok_kinds, i - 1) != TOK_DOT && ivec_get(st.tok_kinds, i - 1) != TOK_COLON_COLON {
+            check_generic_definition_call(st, parameters, locals, i)
         }
         i += 1
     }
+}
+
+fn check_generic_definitions(st: CompilerState) {
+    let saved = cur_pos(st)
+    let mut i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        let signature = ivec_get(template, 3)
+        set_pos(st, ivec_get(template, 0))
+        check_generic_definition(st, ivec_get(template, 1), signature, ivec_get(template, 4), ivec_get(template, 8))
+        i += 1
+    }
+    set_pos(st, saved)
 }
 
 // Unify type parameters with the concrete shape of an argument. The
