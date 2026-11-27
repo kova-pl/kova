@@ -235,31 +235,69 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
 fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
     let symbol = annotation_arg(st, entry, "symbol")
     if symbol >= 0 { return token_text(st, symbol) }
+    let name = annotation_arg(st, entry, "name")
+    if name >= 0 { return token_text(st, name) }
+    let args = annotation_arguments(st, entry)
+    let mut i = 0
+    while i < ivec_len(args) {
+        let arg = ivec_get(args, i)
+        if ivec_get(arg, 0) < 0 && annotation_string_argument(st, arg) {
+            return token_text(st, ivec_get(arg, 1))
+        }
+        i += 1
+    }
     return fallback
+}
+
+fn valid_export_symbol(symbol: String) -> bool {
+    if str_len(symbol) == 0 { return false }
+    let first = str_at(symbol, 0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    let mut i = 1
+    while i < str_len(symbol) {
+        let byte = str_at(symbol, i)
+        if !((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            (byte >= 48 && byte <= 57) || byte == 95) {
+            return false
+        }
+        i += 1
+    }
+    return true
 }
 
 fn validate_export_arguments(st: CompilerState, entry: i64) {
     let args = annotation_arguments(st, entry)
     let pos = ivec_get(entry, 0)
+    let mut positional = false
+    let mut named_symbol = false
+    let mut named_name = false
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
-        let label = token_text(st, ivec_get(arg, 0))
+        let label_pos = ivec_get(arg, 0)
+        let label = token_text(st, label_pos)
         let symbol = token_text(st, ivec_get(arg, 1))
-        let mut valid = str_eq(label, "abi") && str_eq(annotation_word_argument(st, arg), "c")
-        if str_eq(label, "symbol") && annotation_string_argument(st, arg) && str_len(symbol) > 0 {
-            valid = true
-            let mut j = 0
-            while j < str_len(symbol) {
-                if str_at(symbol, j) == BYTE_BACKSLASH { valid = false }
-                j += 1
-            }
+        let mut valid = false
+        if label_pos < 0 {
+            valid = !positional && annotation_string_argument(st, arg) && valid_export_symbol(symbol)
+            positional = true
+        } else if str_eq(label, "abi") {
+            valid = str_eq(annotation_word_argument(st, arg), "c")
+        } else if str_eq(label, "symbol") || str_eq(label, "name") {
+            valid = annotation_string_argument(st, arg) && valid_export_symbol(symbol)
+            if str_eq(label, "symbol") { named_symbol = true }
+            if str_eq(label, "name") { named_name = true }
         }
-        if !valid || annotation_argument_named(st, args, label) != arg {
+        if !valid || (label_pos >= 0 && annotation_argument_named(st, args, label) != arg) {
             report_error_at(st, pos, "E0817", "export requires C ABI and a valid symbol name")
             return
         }
         i += 1
+    }
+    if (named_symbol && named_name) || (positional && (named_symbol || named_name)) {
+        report_error_at(st, pos, "E0817", "export requires C ABI and a valid symbol name")
     }
 }
 

@@ -321,14 +321,32 @@ private:
                 diag_.error("E0816", a.span, "alignment must be a power of two in 1..4096");
             }
         } else if (a.name == "export") {
+            bool valid = true;
+            bool positional = false;
+            bool named_symbol = false;
+            bool named_name = false;
             for (const auto& arg : a.arguments) {
                 const auto* value = &ast_.exprs.get(arg.value.index);
-                if (arg.name == "abi" && annotation_word(value) == "c") continue;
-                const auto symbol = annotation_string(value);
-                if (arg.name == "symbol" && symbol && !symbol->empty() &&
-                    symbol->find('\\') == std::string_view::npos) continue;
+                if (arg.name.empty()) {
+                    const auto symbol = annotation_string(value);
+                    if (positional || !symbol || !valid_export_symbol(*symbol)) valid = false;
+                    positional = true;
+                } else if (arg.name == "abi") {
+                    valid = annotation_word(value) == "c" || annotation_string(value) == "c";
+                } else if (arg.name == "symbol" || arg.name == "name") {
+                    const auto symbol = annotation_string(value);
+                    if (!symbol || !valid_export_symbol(*symbol)) valid = false;
+                    named_symbol |= arg.name == "symbol";
+                    named_name |= arg.name == "name";
+                } else {
+                    valid = false;
+                }
+                if (!valid) break;
+            }
+            if (named_symbol && named_name) valid = false;
+            if (positional && (named_symbol || named_name)) valid = false;
+            if (!valid) {
                 diag_.error("E0817", a.span, "export requires C ABI and a valid symbol name");
-                break;
             }
         } else if (a.name == "inline") {
             if (!a.arguments.empty() && (a.arguments.size() != 1 ||

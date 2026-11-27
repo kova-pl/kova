@@ -157,9 +157,30 @@ inline uint32_t explicit_alignment(const AstContext& ast, const std::vector<Anno
     return 0;
 }
 
+inline bool valid_export_symbol(std::string_view symbol) {
+    if (symbol.empty()) return false;
+    const auto start = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    const auto cont = [&](char c) {
+        return start(c) || (c >= '0' && c <= '9');
+    };
+    return start(symbol.front()) && std::ranges::all_of(symbol.substr(1), cont);
+}
+
+inline const ExprNode* export_symbol_argument(const AstContext& ast, const Annotation& annotation) {
+    if (const auto* symbol = annotation_argument(ast, annotation, "symbol")) return symbol;
+    if (const auto* name = annotation_argument(ast, annotation, "name")) return name;
+    for (const auto& argument : annotation.arguments) {
+        if (argument.name.empty()) return &ast.exprs.get(argument.value.index);
+    }
+    return nullptr;
+}
+
 inline std::string export_name(const AstContext& ast, const FnDecl& fn) {
     if (const auto* annotation = find_annotation(fn.annotations, "export")) {
-        return std::string(annotation_string(annotation_argument(ast, *annotation, "symbol")).value_or(fn.name));
+        const auto* argument = export_symbol_argument(ast, *annotation);
+        return std::string(annotation_string(argument).value_or(fn.name));
     }
     return {};
 }

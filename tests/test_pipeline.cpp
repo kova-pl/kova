@@ -633,6 +633,9 @@ void test_annotation_codegen() {
 @repr(.c) struct CFloat { x: f64, y: f64 }
 @export(symbol: "point_roundtrip") fn point(p: CPoint) -> CPoint { return p }
 @export(symbol: "float_roundtrip") fn float_point(p: CFloat) -> CFloat { return p }
+@export("positional_export") fn positional(value: i64) -> i64 { return value }
+@export(name: "named_export") fn named(value: i64) -> i64 { return value }
+@export(abi: "c", symbol: "string_abi_export") fn string_abi(value: i64) -> i64 { return value }
 @inline fn hint() {}
 @inline(.never) @cold fn slow(flag: bool) -> i64 {
     if @unlikely(flag) { return 1 }
@@ -664,6 +667,7 @@ fn main() -> i64 {
     for (auto directive : {"inlinehint", "alwaysinline", "noinline", "cold", "hot", "@fast_flag",
                            "musttail call", "branch_weights", "align 32", "type <{ i8, i64 }>",
                            "@point_roundtrip", "@float_roundtrip",
+                           "@positional_export", "@named_export", "@string_abi_export",
                            "%enum.Tiny = type { i8, [0 x i8] }"}) {
         check(llvm_ir.find(directive) != std::string::npos, directive);
     }
@@ -672,6 +676,10 @@ fn main() -> i64 {
              {"@repr(.transparent) struct Pair { a: i64, b: i64 }", "E0815"},
              {"@export fn f(x: Option[i64]) {}", "E0817"},
              {R"(@export(symbol: "same") fn f() {} @export(symbol: "same") fn g() {})", "E0818"},
+             {R"(@export(name: "a", symbol: "b") fn f() {})", "E0817"},
+             {R"(@export("") fn f() {})", "E0817"},
+             {R"(@export("not-valid") fn f() {})", "E0817"},
+             {R"(@export("dup") fn f() {} @export("dup") fn g() {})", "E0818"},
              {"fn f() -> i64 { @must_tail return 1 }", "E0819"},
              {"fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }", "E0819"},
          }) {
