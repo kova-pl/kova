@@ -82,13 +82,13 @@ function closure(nfa, seed) {
 }
 
 function regexMatch(nfa, sample, alternate) {
-  const length = alternate ? 2n + sample % 2n : 128n + sample % 64n
+  const length = alternate ? 2 + Number(sample % 2n) : 128 + Number(sample % 64n)
   let states = closure(nfa, 1)
-  for (let pos = 0n; pos < length; pos++) {
+  for (let pos = 0; pos < length; pos++) {
     let ch
-    if (pos === length - 1n) {
+    if (pos === length - 1) {
       ch = sample % 5n === 0n ? 120 : alternate ? 99 : 98
-    } else if (alternate && pos === 1n) {
+    } else if (alternate && pos === 1) {
       ch = 98
     } else {
       ch = 97

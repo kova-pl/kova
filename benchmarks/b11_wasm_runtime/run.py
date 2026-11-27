@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import gzip
 import hashlib
 import json
@@ -81,14 +83,24 @@ def run_capture(
     return proc.stdout
 
 
-def run_json(args: list[str], *, cwd: Path | None = None, timeout: int = 300) -> dict:
-    output = run_capture(args, cwd=cwd, timeout=timeout).strip()
+def parse_json_output(output: str, args: list[str]) -> dict:
+    output = output.strip()
     try:
         value = json.loads(output)
     except json.JSONDecodeError as error:
         raise ValueError(f"invalid JSON from {' '.join(args)}: {output[-2000:]}") from error
     require(isinstance(value, dict), f"expected a JSON object from {' '.join(args)}")
     return value
+
+
+def run_json(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 300,
+) -> dict:
+    return parse_json_output(run_capture(args, cwd=cwd, env=env, timeout=timeout), args)
 
 
 def sha256_file(path: Path) -> str:
@@ -123,16 +135,17 @@ def default_keelc() -> Path:
 
 
 def wasm_runtime_archive(keelc: Path) -> Path:
-    directory = keelc.resolve().parent
-    candidates = (
-        directory / "libkeel_rt_wasip2.a",
-        directory / "libkeel_rt_math_wasm32.a",
-        directory / "libkeel_rt.a",
+    compiler_dir = keelc.resolve().parent
+    search_dirs = (compiler_dir, compiler_dir.parent / "lib")
+    for name in ("libkeel_rt_wasip2.a", "libkeel_rt.a"):
+        for directory in search_dirs:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    raise FileNotFoundError(
+        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {keelc} "
+        f"or in {compiler_dir.parent / 'lib'}"
     )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"no Keel runtime archive found beside {keelc}")
 
 
 def build_environment(work: Path) -> dict[str, str]:
@@ -145,6 +158,13 @@ def build_environment(work: Path) -> dict[str, str]:
         "KEEL_GLOBAL_CACHE_DIR": str(work / "keel-cache"),
         "KEEL_LOCAL_CACHE_DIR": str(work / "keel-local-cache"),
     }
+
+
+def node_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for name in ("NODE_V8_COVERAGE", "NODE_COMPILE_CACHE"):
+        environment.pop(name, None)
+    return environment
 
 
 def cpu_name() -> str:
@@ -201,8 +221,13 @@ def optional_tool(name: str) -> dict:
 
 
 def toolchain_provenance(keelc: Path) -> dict:
-    node_version = run_capture(["node", "--version"], timeout=30).strip()
-    v8_version = run_capture(["node", "-p", "process.versions.v8"], timeout=30).strip()
+    node_env = node_environment()
+    node_version = run_capture(["node", "--version"], env=node_env, timeout=30).strip()
+    v8_version = run_capture(
+        ["node", "-p", "process.versions.v8"],
+        env=node_env,
+        timeout=30,
+    ).strip()
     rustc_version = run_capture(["rustc", "--version"], timeout=30).strip()
     try:
         keelc_version = run_capture([str(keelc), "--version"], timeout=30).strip()
@@ -304,8 +329,9 @@ def cold_host_sample(path: Path, minimal: bool) -> dict:
     if minimal:
         args.extend(["--probe-export", "run"])
     started = time.perf_counter()
-    result = run_json(args, timeout=180)
+    output = run_capture(args, env=node_environment(), timeout=180)
     wall_ms = (time.perf_counter() - started) * 1000.0
+    result = parse_json_output(output, args)
     require(result.get("imports") == [], f"{path.name} unexpectedly imports host functions")
     if minimal:
         require(result.get("probe") == "42", f"{path.name} minimal kernel did not return 42")
@@ -367,6 +393,7 @@ def execution_samples(
     if profile == "js-v8":
         return run_json(
             ["node", str(HOST), "--mode", "native-run", "--module", str(JS_COMPUTE), *common],
+            env=node_environment(),
             timeout=300,
         )
     export = "compute" if workload == "b" else "math_kernel"
@@ -382,6 +409,7 @@ def execution_samples(
             export,
             *common,
         ],
+        env=node_environment(),
         timeout=300,
     )
 
@@ -487,6 +515,7 @@ def wasmtime_checks(
     toolchains: dict,
     artifacts: dict[str, dict[str, Path]],
     iterations: int,
+    expected_checksum: str,
 ) -> dict:
     wasmtime = toolchains["wasmtime"]
     if not wasmtime.get("available"):
@@ -506,16 +535,26 @@ def wasmtime_checks(
                 ],
                 timeout=180,
             )
-            matches = re.findall(r"[-+]?\d+", output)
-            checks.append(
-                {
-                    "profile": profile,
-                    "status": "ok",
-                    "checksum": matches[-1] if matches else None,
-                }
-            )
         except ValueError as error:
             checks.append({"profile": profile, "status": "skipped", "reason": str(error)[-1000:]})
+            continue
+        match = re.fullmatch(r"\s*([-+]?\d+)\s*", output)
+        require(
+            match is not None,
+            f"wasmtime {profile} did not print a single signed integer",
+        )
+        checksum = match.group(1)
+        require(
+            int(checksum) == int(expected_checksum),
+            f"wasmtime {profile} checksum {checksum} does not match {expected_checksum}",
+        )
+        checks.append(
+            {
+                "profile": profile,
+                "status": "ok",
+                "checksum": checksum,
+            }
+        )
     return {"status": "available", "checks": checks}
 
 
@@ -523,10 +562,11 @@ def optional_engines(
     toolchains: dict,
     artifacts: dict[str, dict[str, Path]],
     iterations: int,
+    expected_checksum: str,
 ) -> dict:
     tinygo = toolchains["tinygo"]
     return {
-        "wasmtime": wasmtime_checks(toolchains, artifacts, iterations),
+        "wasmtime": wasmtime_checks(toolchains, artifacts, iterations, expected_checksum),
         "tinygo": {
             "status": "detected" if tinygo.get("available") else "skipped",
             "reason": tinygo.get("reason", "optional TinyGo comparison not selected"),
@@ -678,7 +718,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
             "## Provenance",
             "",
             "```json",
-            json.dumps(meta, indent=2),
+            json.dumps(meta, indent=2, sort_keys=True),
             "```",
             "",
             f"Report JSON SHA-256 `{json_sha256}`",
@@ -705,14 +745,45 @@ def atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+@contextmanager
+def report_lock(directory: Path, mode: int):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, mode)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def publish(report: dict, out_dir: Path) -> tuple[Path, Path]:
     json_data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
     json_sha256 = sha256_bytes(json_data)
     markdown = render_markdown(report, json_sha256).encode()
+    out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "results.json"
     markdown_path = out_dir / "results.md"
-    atomic_write(json_path, json_data)
-    atomic_write(markdown_path, markdown)
+    with report_lock(out_dir, fcntl.LOCK_EX), tempfile.TemporaryDirectory(
+        dir=out_dir, prefix=".b11-results-"
+    ) as staging:
+        staged_json = Path(staging) / json_path.name
+        staged_markdown = Path(staging) / markdown_path.name
+        for path, data in ((staged_json, json_data), (staged_markdown, markdown)):
+            with path.open("wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+        backup = Path(staging) / "previous.json"
+        if json_path.exists():
+            os.link(json_path, backup)
+        staged_json.replace(json_path)
+        try:
+            staged_markdown.replace(markdown_path)
+        except OSError:
+            if backup.exists():
+                backup.replace(json_path)
+            else:
+                json_path.unlink(missing_ok=True)
+            raise
     return json_path, markdown_path
 
 
@@ -721,8 +792,13 @@ def verify_sync(directory: Path) -> None:
     markdown_path = directory / "results.md"
     require(json_path.is_file(), f"missing {json_path}")
     require(markdown_path.is_file(), f"missing {markdown_path}")
-    json_data = json_path.read_bytes()
-    markdown = markdown_path.read_text(encoding="utf-8")
+    with report_lock(directory, fcntl.LOCK_SH):
+        json_data = json_path.read_bytes()
+        markdown_data = markdown_path.read_bytes()
+    try:
+        markdown_data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"results.md is not valid UTF-8: {error}") from error
     try:
         report = json.loads(json_data)
     except json.JSONDecodeError as error:
@@ -730,15 +806,11 @@ def verify_sync(directory: Path) -> None:
     require(isinstance(report, dict), "results.json must contain an object")
     require(report.get("schema_version") == "1.0", "results.json has an unsupported schema_version")
     require(report.get("suite") == "b11_wasm_runtime", "results.json belongs to another suite")
-    match = re.search(
-        r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`\n\Z",
-        markdown,
-        re.M | re.S,
+    expected_markdown = render_markdown(report, sha256_bytes(json_data)).encode("utf-8")
+    require(
+        markdown_data == expected_markdown,
+        "results.md does not match the deterministic render of results.json",
     )
-    require(match is not None, "results.md lacks the shared provenance trailer")
-    embedded = json.loads(match.group(1))
-    require(embedded == report.get("provenance"), "results.md provenance differs from results.json")
-    require(match.group(2) == sha256_bytes(json_data), "results.md embeds a different JSON digest")
 
 
 def execution_report(
@@ -757,7 +829,12 @@ def execution_report(
         b_rows = measure_execution("b", b_iterations, rounds, warmup, artifacts)
         c_rows = measure_execution("c", c_iterations, rounds, warmup, artifacts)
         verification = verify_parity(b_rows, c_rows)
-        optional = optional_engines(toolchains, artifacts, b_iterations)
+        optional = optional_engines(
+            toolchains,
+            artifacts,
+            b_iterations,
+            verification["workload_b"]["checksum"],
+        )
     return {
         "schema_version": "1.0",
         "suite": "b11_wasm_runtime",

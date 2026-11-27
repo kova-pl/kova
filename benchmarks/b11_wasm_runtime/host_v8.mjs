@@ -131,10 +131,10 @@ async function nativeRun(options) {
   const workload = options.workload
   const fn = workload === "b" ? module.runCompute : workload === "c" ? module.mathKernel : undefined
   if (typeof fn !== "function") throw new Error(`module does not export workload ${workload}`)
-  const rawIterations = numberOption(options, "iterations")
+  const iterations = BigInt(numberOption(options, "iterations"))
   const samples = timedRounds(
-    value => fn(BigInt(value)),
-    rawIterations,
+    fn,
+    iterations,
     numberOption(options, "rounds", 1),
     numberOption(options, "warmup", 0),
   )

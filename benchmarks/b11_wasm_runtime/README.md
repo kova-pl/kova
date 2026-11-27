@@ -25,6 +25,10 @@ Keel uses `wasm32-wasip2` because that prebuilt runtime archive contains the
 freestanding `rt_wasm_math.c` symbols used by Workload C. Both WASM profiles
 produce standalone modules with no host imports.
 
+Runtime provenance resolves `libkeel_rt_wasip2.a` (or `libkeel_rt.a`) both
+beside `keelc` and in the packaged `../lib` directory, matching the compiler's
+archive search.
+
 ## Run
 
 ```sh
@@ -39,8 +43,9 @@ python3 -m unittest benchmarks/b11_wasm_runtime/test_run.py
 ```
 
 Without `--smoke`, the driver uses the default `--rounds 3` and one warmup
-round. `--out-dir` defaults to this folder. `--verify-sync` checks that the JSON
-digest embedded in `results.md` matches the exact bytes of `results.json`.
+round. `--out-dir` defaults to this folder. `--verify-sync` re-renders the
+complete Markdown report from `results.json` and requires byte-exact equality
+with `results.md`.
 
 `wasmtime` and `tinygo` are detected in `PATH`. Missing tools are recorded as
 `skipped` and do not fail the run; optional Wasmtime checks are included when
@@ -55,9 +60,14 @@ the CLI is available.
   are removed on exit. No WASM or object files are written into the repo.
 - Native JS has no WebAssembly artifact step, so it participates in execution
   workloads B and C but not the A compile/instantiate comparison.
-- Reports are written atomically. The suite intentionally does not commit
-  smoke or loaded `results.json` / `results.md`; canonical results are generated
-  unloaded by the coordinator.
+- Node benchmark subprocesses run without inherited V8 coverage or compile-cache
+  artifacts, and warmup arguments are prepared before timed execution.
+- Optional Wasmtime checks are recorded as `ok` only when they print a single
+  signed checksum matching the verified V8 Workload B result.
+- Reports are staged and published under an advisory lock, then replaced
+  atomically. The suite intentionally does not commit smoke or loaded
+  `results.json` / `results.md`; canonical results are generated unloaded by the
+  coordinator.
 
 ## Files
 
