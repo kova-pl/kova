@@ -18,11 +18,14 @@ extern const char* keel_argv(int64_t idx);
 
 typedef struct {
     bool isolated;
+    size_t workers;
+    size_t max_tasks;
+    _Atomic bool shutting_down;
     union {
         keel_ws_sched_t* ws;
         keel_local_sched_t* local;
     } sched;
-    keel_sl_sched_t* stackless;
+    _Atomic(keel_sl_sched_t*) stackless;
 } vthread_manager_t;
 
 static atomic_flag stackless_gate = ATOMIC_FLAG_INIT;
@@ -37,15 +40,45 @@ static void unlock_stackless(void) {
 
 static keel_sl_sched_t* manager_stackless(vthread_manager_t* manager) {
     if (!manager) return NULL;
-    if (manager->stackless) return manager->stackless;
+    if (atomic_load_explicit(&manager->shutting_down, memory_order_acquire)) return NULL;
+    keel_sl_sched_t* sched = atomic_load_explicit(&manager->stackless, memory_order_acquire);
+    if (sched) return sched;
     lock_stackless();
-    if (!manager->stackless) {
-        manager->stackless = manager->isolated ? keel_sl_sched_create(2, 0)
-                                               : keel_sl_sched_create_local(0);
+    sched = atomic_load_explicit(&manager->stackless, memory_order_relaxed);
+    if (!sched && !atomic_load_explicit(&manager->shutting_down, memory_order_relaxed)) {
+        sched = manager->isolated
+                    ? keel_sl_sched_create(manager->workers, manager->max_tasks)
+                    : keel_sl_sched_create_local(manager->max_tasks);
+        if (sched) {
+            atomic_store_explicit(&manager->stackless, sched, memory_order_release);
+        }
     }
-    keel_sl_sched_t* sched = manager->stackless;
     unlock_stackless();
     return sched;
+}
+
+static int64_t manager_ws_wait_idle(vthread_manager_t* manager, int64_t deadline_ns) {
+    if (manager->isolated) {
+        return keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns);
+    }
+    return keel_local_sched_wait_idle(manager->sched.local, (uint64_t)deadline_ns);
+}
+
+static bool manager_has_active(vthread_manager_t* manager, keel_sl_sched_t* stackless) {
+    keel_task_stats_t stats = manager->isolated ? keel_ws_sched_stats(manager->sched.ws)
+                                                : keel_local_sched_stats(manager->sched.local);
+    if (stats.active_tasks != 0) return true;
+    return stackless && keel_sl_sched_stats(stackless).active != 0;
+}
+
+static bool manager_drained(vthread_manager_t* manager, keel_sl_sched_t* stackless,
+                            int64_t slice_deadline) {
+    int64_t ws_idle = manager_ws_wait_idle(manager, slice_deadline);
+    int64_t sl_idle = stackless ? keel_sl_sched_wait_idle(stackless, slice_deadline) : 1;
+    if (!ws_idle || !sl_idle) return false;
+    // A task may have spawned onto the other scheduler while that side was
+    // draining. The non-driving counter check gives one simultaneous snapshot.
+    return !manager_has_active(manager, stackless);
 }
 
 static bool fits_size(int64_t value) {
@@ -105,7 +138,10 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
     manager->isolated = true;
-    manager->stackless = NULL;
+    manager->workers = (size_t)workers;
+    manager->max_tasks = (size_t)max_tasks;
+    atomic_init(&manager->shutting_down, false);
+    atomic_init(&manager->stackless, NULL);
     manager->sched.ws = keel_ws_sched_create((size_t)workers, (size_t)max_tasks);
     if (!manager->sched.ws) {
         free(manager);
@@ -119,7 +155,10 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
     manager->isolated = false;
-    manager->stackless = NULL;
+    manager->workers = 0;
+    manager->max_tasks = (size_t)max_tasks;
+    atomic_init(&manager->shutting_down, false);
+    atomic_init(&manager->stackless, NULL);
     manager->sched.local = keel_local_sched_create((size_t)max_tasks);
     if (!manager->sched.local) {
         free(manager);
@@ -131,9 +170,18 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
 void keel_vthread_destroy(int64_t handle) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager) return;
-    if (manager->stackless) {
-        keel_sl_sched_destroy(manager->stackless);
-        manager->stackless = NULL;
+    atomic_store_explicit(&manager->shutting_down, true, memory_order_release);
+    keel_sl_sched_t* stackless =
+        atomic_exchange_explicit(&manager->stackless, NULL, memory_order_acq_rel);
+    if (stackless) {
+        for (;;) {
+            int64_t now = (int64_t)(keel_monotonic_now_ns() & (uint64_t)INT64_MAX);
+            int64_t slice = now + INT64_C(1000000);
+            if (manager_drained(manager, stackless, slice)) break;
+        }
+        keel_sl_sched_destroy(stackless);
+    } else {
+        (void)manager_ws_wait_idle(manager, 0);
     }
     if (manager->isolated) keel_ws_sched_destroy(manager->sched.ws);
     else keel_local_sched_destroy(manager->sched.local);
@@ -143,7 +191,12 @@ void keel_vthread_destroy(int64_t handle) {
 int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || !fn) return KEEL_SPAWN_SHUTTING_DOWN;
-    if (manager->stackless) keel_sl_record_stackful_fallback();
+    if (atomic_load_explicit(&manager->shutting_down, memory_order_acquire)) {
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+    if (atomic_load_explicit(&manager->stackless, memory_order_acquire)) {
+        keel_sl_record_stackful_fallback();
+    }
     return manager->isolated ? keel_ws_sched_spawn(manager->sched.ws, fn, arg)
                              : keel_local_sched_spawn(manager->sched.local, fn, arg);
 }
@@ -151,6 +204,9 @@ int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) 
 int64_t keel_vthread_spawn_stackless(int64_t handle, keel_sl_entry_fn_t entry, void* arg) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || !entry) return KEEL_SPAWN_SHUTTING_DOWN;
+    if (atomic_load_explicit(&manager->shutting_down, memory_order_acquire)) {
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
     keel_sl_sched_t* sched = manager_stackless(manager);
     if (!sched) return KEEL_SPAWN_OVERLOADED;
     int32_t status = keel_sl_sched_spawn(sched, entry, arg);
@@ -160,22 +216,20 @@ int64_t keel_vthread_spawn_stackless(int64_t handle, keel_sl_entry_fn_t entry, v
 int64_t keel_vthread_join(int64_t handle, int64_t deadline_ns) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || deadline_ns < 0) return 0;
-    if (!manager->stackless) {
-        return manager->isolated ? keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns)
-                                 : keel_local_sched_wait_idle(manager->sched.local, (uint64_t)deadline_ns);
-    }
-    if (manager->isolated) {
-        int64_t ws_idle = keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns);
-        int64_t sl_idle = keel_sl_sched_wait_idle(manager->stackless, deadline_ns);
-        return ws_idle && sl_idle;
-    }
     for (;;) {
+        keel_sl_sched_t* stackless =
+            atomic_load_explicit(&manager->stackless, memory_order_acquire);
         int64_t now = (int64_t)(keel_monotonic_now_ns() & (uint64_t)INT64_MAX);
         int64_t slice = now + INT64_C(1000000);
         if (deadline_ns > 0 && deadline_ns < slice) slice = deadline_ns;
-        int64_t ws_idle = keel_local_sched_wait_idle(manager->sched.local, (uint64_t)slice);
-        int64_t sl_idle = keel_sl_sched_wait_idle(manager->stackless, slice);
-        if (ws_idle && sl_idle) return 1;
+        bool drained;
+        if (stackless) {
+            drained = manager_drained(manager, stackless, slice);
+        } else {
+            drained = manager_ws_wait_idle(manager, slice) &&
+                      !atomic_load_explicit(&manager->stackless, memory_order_acquire);
+        }
+        if (drained) return 1;
         if (deadline_ns > 0 && (int64_t)(keel_monotonic_now_ns() & (uint64_t)INT64_MAX) >= deadline_ns) return 0;
         if (slice == deadline_ns) return 0;
     }
@@ -186,8 +240,10 @@ static keel_task_stats_t vthread_stats(int64_t handle) {
     if (!manager) return (keel_task_stats_t){0};
     keel_task_stats_t stats = manager->isolated ? keel_ws_sched_stats(manager->sched.ws)
                                                 : keel_local_sched_stats(manager->sched.local);
-    if (manager->stackless) {
-        keel_sl_stats_t sl = keel_sl_sched_stats(manager->stackless);
+    keel_sl_sched_t* stackless =
+        atomic_load_explicit(&manager->stackless, memory_order_acquire);
+    if (stackless) {
+        keel_sl_stats_t sl = keel_sl_sched_stats(stackless);
         stats.spawned_total += (uint64_t)sl.spawned;
         stats.completed_total += (uint64_t)sl.completed;
         stats.active_tasks += (size_t)sl.active;
