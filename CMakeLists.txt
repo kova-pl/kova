@@ -306,7 +306,27 @@ function(keel_apply_rpath target)
 endfunction()
 
 # Private source bootstrap seed
-add_executable(keelc-bootstrap src/main.cpp)
+set(KEELC_BOOTSTRAP "" CACHE FILEPATH
+    "Optional path to an existing keelc binary to bootstrap stage1 without building the C++ Stage-0 seed")
+set(_keel_bootstrap_exclude_from_all "")
+if(KEELC_BOOTSTRAP)
+    if(NOT EXISTS "${KEELC_BOOTSTRAP}")
+        message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
+    endif()
+    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
+    set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
+    set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
+    # The C++ seed adds keel_backend_libs.rsp automatically when it sees the
+    # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
+    # explicit equivalent so its output links the host driver symbols.
+    set(_keel_stage1_bootstrap_flags --self-link)
+    message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
+else()
+    set(_keel_stage1_bootstrap_command keelc-bootstrap)
+    set(_keel_stage1_bootstrap_dep keelc-bootstrap)
+    set(_keel_stage1_bootstrap_flags "")
+endif()
+add_executable(keelc-bootstrap ${_keel_bootstrap_exclude_from_all} src/main.cpp)
 target_link_libraries(keelc-bootstrap PRIVATE keel_driver)
 keel_enable_warnings(keelc-bootstrap)
 keel_apply_rpath(keelc-bootstrap)
@@ -324,13 +344,14 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
             "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
-    COMMAND keelc-bootstrap build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
+    COMMAND "${_keel_stage1_bootstrap_command}" build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
+            ${_keel_stage1_bootstrap_flags}
             # Keep the bootstrap seed at -O0 in Debug builds, and optimize the
             # self-hosted compiler for Release/RelWithDebInfo (single- and
             # multi-config generators).
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-    DEPENDS ${_keel_stage1_sources} keelc-bootstrap keel_codegen keel_driver keel_rt
+    DEPENDS ${_keel_stage1_sources} ${_keel_stage1_bootstrap_dep} keel_codegen keel_driver keel_rt
             scripts/gen_backend_rsp.py
     VERBATIM
     COMMENT "Bootstrapping the self-hosted keelc"
