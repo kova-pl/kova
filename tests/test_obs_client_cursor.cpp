@@ -1,0 +1,672 @@
+#include "keel/obs/obs_client.hpp"
+#include "keel/runtime/rt_stackless.h"
+#include "keel/sema/json.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace keel::obs;
+using keel::sema::Json;
+using keel::sema::JsonReader;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Bytes = std::span<const std::byte>;
+
+void check(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "%s\n", message);
+    std::abort();
+}
+
+template<class Predicate>
+void wait_for(Predicate done, const char* message) {
+    const auto deadline = Clock::now() + 20s;
+    while (!done()) {
+        check(Clock::now() < deadline, message);
+        std::this_thread::sleep_for(100us);
+    }
+}
+
+struct TempDirectory {
+    std::filesystem::path path;
+
+    TempDirectory() {
+#ifdef _WIN32
+        const auto base = std::filesystem::temp_directory_path();
+#else
+        const auto base = std::filesystem::path("/tmp");
+#endif
+        std::random_device random;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            path = base / ("keel-obs-test-" + std::to_string(random()));
+            if (std::filesystem::create_directory(path)) return;
+        }
+        check(false, "could not create temporary test directory");
+    }
+
+    ~TempDirectory() { std::filesystem::remove_all(path); }
+};
+
+template<class T>
+T le(Bytes input, std::size_t at) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        value |= std::to_integer<std::uint64_t>(input[at + i]) << (i * 8);
+    }
+    return static_cast<T>(value);
+}
+
+template<class T>
+void put(std::span<std::byte> out, std::size_t at, T value) {
+    for (std::size_t i = 0; i < sizeof(T); ++i) out[at + i] = std::byte(value >> (i * 8));
+}
+
+Json inspect(const Response& response, std::size_t cap) {
+    check(response.tokens_used == response.json.size() && response.tokens_used <= cap,
+          "serialized response exceeded its token budget");
+    check(!response.json.empty(), "response did not contain its JSON envelope");
+    auto json = JsonReader(response.json).read();
+    check(json.at("schema_version").number<unsigned>() == 1, "schema version missing");
+    check(!json.at("build_id").text().empty() && !json.at("status").text().empty(),
+          "build identity or status missing");
+    check(json.at("budget").at("tokenizer_id").text() == "byte_bounded", "wrong tokenizer");
+    check(json.at("budget").at("bytes_used").number<std::size_t>() == response.json.size() &&
+          json.at("budget").at("tokens_used").number<std::size_t>() == response.json.size(),
+          "envelope was excluded from accounting");
+    return json;
+}
+
+void test_wire() {
+    std::array<std::byte, max_frame> storage{};
+    const std::array payload{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+    const auto count = encode_frame({Opcode::causal_slice, 0x01020304, 0x1122334455667788,
+                                     Status::partial, payload}, storage);
+    check(count == 35, "incorrect wire header length");
+    check(std::memcmp(storage.data(), "KOBS", 4) == 0 &&
+          le<std::uint16_t>(storage, 4) == 1 && le<std::uint16_t>(storage, 6) == 5 &&
+          le<std::uint32_t>(storage, 8) == 3 && le<std::uint32_t>(storage, 12) == 0x01020304 &&
+          le<std::uint64_t>(storage, 16) == 0x1122334455667788 &&
+          le<std::uint32_t>(storage, 24) == 1 && le<std::uint32_t>(storage, 28) == 0x1334fe29,
+          "KeelObsWire golden frame or IEEE CRC mismatch");
+    const auto frame = decode_frame(Bytes(storage).first(*count));
+    check(frame && frame->status == Status::partial && frame->payload.size() == payload.size(),
+          "golden frame did not decode");
+    check(!decode_frame(Bytes(storage).first(*count - 1)), "truncated frame admitted");
+    check(!decode_frame(Bytes(storage).first(*count + 1)), "frame trailing byte admitted");
+    storage[*count - 1] ^= std::byte{1};
+    check(!decode_frame(Bytes(storage).first(*count)), "corrupt payload CRC admitted");
+    std::vector<std::byte> max(max_payload + 1);
+    check(!encode_frame({Opcode::overview, 0, 1, Status::ok, max}, storage),
+          "oversized frame admitted");
+    check(encode_frame({Opcode::overview, 0, 1, Status::ok, Bytes(max).first(max_payload)},
+                       storage) == max_frame && decode_frame(storage),
+          "maximum legal payload rejected");
+}
+
+struct Parked {
+    keel_carrier_waker_t waker{};
+    std::uint32_t site = 0;
+    std::atomic<unsigned>* entered = nullptr;
+};
+
+void park_task(void* arg) {
+    auto& task = *static_cast<Parked*>(arg);
+    task.waker = keel_coro_arm_waker();
+    check(task.waker.target != nullptr, "waker allocation failed");
+    std::array<keel_async_frame_hdr_t, 6> frames{};
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        frames[i].suspend_point = static_cast<std::uint32_t>(100 + i);
+        if (i + 1 < frames.size()) frames[i].parent = &frames[i + 1];
+    }
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_LOCK, 987, 4, task.site, 120, frames.data());
+    task.entered->fetch_add(1, std::memory_order_release);
+    check(keel_coro_park_with_waker(task.waker, 0), "parked task lost wake");
+    keel_coro_disarm_waker(task.waker);
+    // The test owns the caller's waker reference.
+}
+
+void yield_task(void* arg) {
+    auto& switches = *static_cast<std::uint32_t*>(arg);
+    for (; switches < 1'000'000; ++switches) keel_coro_yield();
+}
+
+struct Scan {
+    std::vector<keel_obs_entity_snap_t> records;
+    std::size_t pages = 0;
+};
+
+keel_sched_obs_page_t read_page(keel_sched_obs_worker_t* worker, std::uint32_t epoch, Scan& scan) {
+    keel_sched_obs_page_t page{};
+    std::array<keel_obs_entity_snap_t, KEEL_OBS_CURSOR_SLOTS> records{};
+    wait_for([&] { return keel_sched_obs_poll(worker, &page, records.data(), records.size()); },
+             "worker did not publish the next cursor page");
+    check(page.epoch == epoch && page.slots_scanned <= 64 && page.count <= page.slots_scanned,
+          "cursor tick exceeded the 64-slot limit");
+    ++scan.pages;
+    scan.records.insert(scan.records.end(), records.begin(), records.begin() + page.count);
+    return page;
+}
+
+void test_cursor() {
+    constexpr unsigned parked_count = 1105;
+    std::vector<Parked> tasks(parked_count + 1);
+    std::atomic<unsigned> entered = 0;
+    auto* scheduler = keel_ws_sched_create(1, parked_count + 2);
+    check(scheduler != nullptr, "scheduler allocation failed");
+    auto* worker = keel_ws_sched_obs_worker(scheduler, 0);
+    for (unsigned index = 0; index < parked_count; ++index) {
+        tasks[index].site = 10'000 + index;
+        tasks[index].entered = &entered;
+        check(keel_ws_sched_spawn(scheduler, park_task, &tasks[index]) == KEEL_SPAWN_OK,
+              "parked task admission failed");
+    }
+
+    auto sleeping = [&] {
+        keel_ws_worker_stats_t stats{};
+        return keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
+    };
+    wait_for([&] { return entered.load(std::memory_order_acquire) == parked_count && sleeping(); },
+             "worker did not suspend every task");
+    std::uint32_t switches = 0;
+    check(keel_ws_sched_spawn(scheduler, yield_task, &switches) == KEEL_SPAWN_OK, "churn admission failed");
+    wait_for([&] { return keel_ws_sched_stats(scheduler).completed_total == 1 && sleeping(); },
+             "one million unrelated switches did not finish");
+    check(switches == 1'000'000, "switch test performed less work than expected");
+    keel_sched_obs_page_t no_page{};
+    check(!keel_sched_obs_poll(worker, &no_page, nullptr, 0) &&
+          keel_sched_obs_summary(worker, 0, 1, 2).ack_epoch == 0,
+          "scheduler published a page while observations were disabled");
+
+    check(keel_ws_sched_obs_query(scheduler, 1), "epoch 1 rejected");
+    Scan snapshot;
+    while (!read_page(worker, 1, snapshot).complete) {}
+    check(snapshot.pages >= 18 && snapshot.records.size() == parked_count,
+          "live parked tasks were lost after scheduler churn");
+    std::map<std::uint32_t, keel_obs_entity_snap_t> by_site;
+    for (const auto& record : snapshot.records) {
+        check(record.entity_id && record.generation == 1 && record.wait_kind == KEEL_OBS_WAIT_LOCK &&
+              record.wait_target_id == 987 && record.wait_target_gen == 4 &&
+              record.async_depth == 4 && record.async_sites[0] == 100 && record.async_sites[3] == 103,
+              "suspended value metadata was corrupted");
+        check(by_site.emplace(record.last_site_id, record).second, "duplicate parked entity");
+    }
+    check(!keel_ws_sched_obs_query(scheduler, 1), "epoch reuse accepted");
+    check(!keel_sched_obs_poll(worker, &no_page, nullptr, 0), "completed scan emitted extra records");
+
+    // Begin a new scan and hold the first page in the mailbox while a
+    // later slot is retired and reused. The replacement is from a new lifetime.
+    check(keel_ws_sched_obs_query(scheduler, 2), "epoch 2 rejected");
+    wait_for([&] { return keel_sched_obs_summary(worker, 2, 0, 0).ack_epoch == 2 && sleeping(); },
+             "worker did not begin the second scan");
+    constexpr unsigned replaced = 1000;
+    keel_waker_wake(tasks[replaced].waker);
+    wait_for([&] { return keel_ws_sched_stats(scheduler).completed_total == 2; }, "old lifetime still active");
+    keel_waker_release(tasks[replaced].waker);
+    tasks.back().site = 30'000;
+    tasks.back().entered = &entered;
+    check(keel_ws_sched_spawn(scheduler, park_task, &tasks.back()) == KEEL_SPAWN_OK,
+          "replacement lifetime admission failed");
+    wait_for([&] { return entered.load(std::memory_order_acquire) == parked_count + 1 && sleeping(); },
+             "replacement lifetime did not park");
+
+    Scan during_reuse;
+    while (!read_page(worker, 2, during_reuse).complete) {}
+    check(during_reuse.records.size() == parked_count - 1, "scan included a reused or retired slot");
+    const auto original = by_site.at(10'000 + replaced);
+    for (const auto& record : during_reuse.records) {
+        check(record.entity_id != original.entity_id, "later page used the wrong slot generation");
+    }
+    check(keel_ws_sched_obs_query(scheduler, 3), "epoch 3 rejected");
+    Scan after_reuse;
+    while (!read_page(worker, 3, after_reuse).complete) {}
+    bool generation_matched = false;
+    for (const auto& record : after_reuse.records) {
+        if (record.entity_id == original.entity_id) {
+            generation_matched = record.generation == original.generation + 1 &&
+                                 record.last_site_id == tasks.back().site;
+        }
+    }
+    check(generation_matched && after_reuse.records.size() == parked_count,
+          "next epoch failed to see the replacement generation");
+    for (unsigned index = 0; index < tasks.size(); ++index) {
+        if (index == replaced) continue;
+        keel_waker_wake(tasks[index].waker);
+    }
+    keel_ws_sched_destroy(scheduler);
+    for (unsigned index = 0; index < tasks.size(); ++index) {
+        if (index == replaced) continue;
+        keel_waker_release(tasks[index].waker);
+    }
+}
+
+struct Stall {
+    std::binary_semaphore entered{0};
+    std::binary_semaphore release{0};
+};
+
+void stalled_task(void* arg) {
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 0, 0, 1234, 0, nullptr);
+    keel_sched_obs_systemstack_call([](void* payload) -> void* {
+        auto& stall = *static_cast<Stall*>(payload);
+        stall.entered.release();
+        stall.release.acquire();
+        return nullptr;
+    }, arg);
+}
+
+void test_stale_worker() {
+    Stall stall;
+    auto* scheduler = keel_ws_sched_create(1, 1);
+    check(scheduler != nullptr, "stale-worker scheduler allocation failed");
+    auto* worker = keel_ws_sched_obs_worker(scheduler, 0);
+    check(keel_ws_sched_spawn(scheduler, stalled_task, &stall) == KEEL_SPAWN_OK,
+          "stalled task admission failed");
+    check(stall.entered.try_acquire_for(5s), "worker did not enter native callback");
+    check(keel_ws_sched_obs_query(scheduler, 1), "stalled query rejected");
+    const auto before = keel_sched_obs_summary(worker, 1, 100, 99);
+    const auto after = keel_sched_obs_summary(worker, 1, 100, 100);
+    check(!before.stale && after.stale && after.ack_epoch == 0 && after.in_systemstack &&
+          after.last_site_id == 1234 && after.running_since_mono_ns > 0,
+          "stalled worker did not report its atomic summary after the deadline");
+    keel_sched_obs_page_t page{};
+    check(!keel_sched_obs_poll(worker, &page, nullptr, 0), "stalled worker published live stack data");
+    stall.release.release();
+    Scan scan;
+    check(read_page(worker, 1, scan).complete && !keel_sched_obs_summary(worker, 1, 100, 100).stale,
+          "recovered worker did not acknowledge the epoch");
+    keel_ws_sched_destroy(scheduler);
+}
+
+constexpr std::uint64_t tag = 81;
+constexpr std::uint64_t lease_id = 37;
+constexpr std::array<PredicateInstruction, 2> instructions{{
+    {2, 0, 0, 0, 0, 1}, {13, 0, 0, 0, 0, 0}
+}};
+constexpr std::array<std::byte, 16> key{std::byte{42}};
+
+Credentials fixture_credentials() {
+    Credentials credentials{};
+    credentials.build_id[0] = std::byte{0x4b};
+    credentials.token[0] = std::byte{0x18};
+    return credentials;
+}
+
+Event event(std::uint64_t time, std::uint64_t entity, std::uint64_t request,
+            EventKind kind, std::uint64_t peer, std::uint64_t gen, std::uint64_t interval = 0) {
+    return {time, entity, request, 1, 4, 0, static_cast<std::uint16_t>(kind), 0, {peer, gen, interval}};
+}
+
+class Peer final : public Transport {
+public:
+    explicit Peer(std::filesystem::path audit) : audit_(std::move(audit)) {
+        evidence.build_id = "4b" + std::string(62, '0');
+        evidence.start_mono_ns = 100;
+        evidence.end_mono_ns = 10'000;
+        evidence.dropped = 1;
+        evidence.shards = {{0, 3, 0, 0, false, false}, {1, 2, 88, 1234, true, true}};
+        for (std::uint32_t index = 0; index < 16; ++index) {
+            keel_obs_entity_snap_t record{};
+            record.entity_id = 555 + index;
+            record.since_mono_ns = 120 + index;
+            record.generation = 7;
+            record.last_site_id = 8;
+            record.entity_kind = KEEL_OBS_ENTITY_TASK;
+            record.wait_kind = KEEL_OBS_WAIT_LOCK;
+            record.wait_target_id = 987;
+            record.wait_target_gen = 4;
+            record.epoch = 3;
+            record.async_depth = 4;
+            record.async_sites[0] = 7;
+            record.async_sites[1] = 8;
+            record.async_sites[2] = 9;
+            record.async_sites[3] = 10;
+            evidence.entities.push_back(record);
+        }
+        evidence.events = {
+            event(104, 101, tag, EventKind::handoff, 102, 4),
+            event(109, 102, tag, EventKind::scope_child, 103, 3),
+            event(105, 201,   2, EventKind::lock_acquire, 400, 1, 11),
+            event(130, 201,   2, EventKind::lock_release, 400, 1, 11),
+            event(110, 202, tag, EventKind::lock_wait_begin, 400, 1, 12),
+            event(140, 202, tag, EventKind::lock_wait_end, 400, 1, 12),
+            event(106, 211,   2, EventKind::lock_acquire, 400, 2, 21),
+            event(130, 211,   2, EventKind::lock_release, 400, 2, 21),
+            event(112, 301, tag, EventKind::io_submit, 619, 1),
+            event(120, 302, tag, EventKind::io_complete, 619, 1),
+            event(115, 311, tag, EventKind::io_submit, 620, 1),
+            event(124, 312, tag, EventKind::io_complete, 620, 2),
+            event(113, 999,  90, static_cast<EventKind>(22), 101, 1),
+        };
+    }
+
+    Evidence evidence;
+    std::size_t calls = 0;
+    std::size_t opens = 0;
+    bool raw_stub = false;
+    bool wrong_request_id = false;
+    std::uint32_t poll_count = 0;
+
+    std::optional<std::size_t> exchange(Bytes request, std::span<std::byte> reply) override {
+        ++calls;
+        const auto frame = decode_frame(request);
+        check(frame && frame->flags == 0 && frame->status == Status::ok, "client sent malformed frame");
+        const auto args = frame->payload;
+        const auto credentials = fixture_credentials();
+        check(args.size() >= 64 && std::memcmp(args.data(), credentials.build_id.data(), 32) == 0 &&
+              std::memcmp(args.data() + 32, credentials.token.data(), 32) == 0, "wrong wire auth");
+        std::array<std::byte, max_payload> payload{};
+        std::size_t size = 0;
+        Status status = Status::ok;
+        auto sample = evidence;
+        switch (frame->opcode) {
+            case Opcode::overview:
+                check(args.size() == 64, "bad overview request size");
+                if (raw_stub) {
+                    put(std::span(payload), 20, std::uint32_t(1));
+                    size = 24;
+                    break;
+                }
+                sample.events.clear();
+                size = encode_evidence(sample, payload).value();
+                break;
+            case Opcode::open_lease: {
+                ++opens;
+                std::ifstream audit(audit_);
+                std::string line;
+                std::size_t lines = 0;
+                while (std::getline(audit, line)) {
+                    ++lines;
+                    const auto record = JsonReader(line).read();
+                    check(record.at("action").text() == "open_lease" &&
+                          record.at("idempotency_key").text() == "2a" + std::string(30, '0'),
+                          "pre-lease audit was not immutable JSONL");
+                }
+                check(lines >= opens, "lease request arrived before its audit record");
+                check(args.size() == 128 && args[64] == key[0] &&
+                      le<std::uint64_t>(args, 80) > 0 && le<std::uint32_t>(args, 88) == 10 &&
+                      le<std::uint32_t>(args, 92) == 2 && args[96] == std::byte{2} &&
+                      args[112] == std::byte{13}, "OpenLease payload disagrees with stub");
+                put(std::span(payload), 0, lease_id);
+                put(std::span(payload), 8, std::uint64_t(100'000'000'000));
+                size = 16;
+                break;
+            }
+            case Opcode::drill_down:
+                check(args.size() == 84 && le<std::uint64_t>(args, 64) == lease_id &&
+                      le<std::uint64_t>(args, 72) == 555 && le<std::uint32_t>(args, 80) > 0,
+                      "wrong drill-down identity on wire");
+                if (raw_stub) {
+                    status = Status::unavailable;
+                    break;
+                }
+                sample.entities.resize(1);
+                sample.events.clear();
+                size = encode_evidence(sample, payload).value();
+                break;
+            case Opcode::causal_slice:
+                check(args.size() == 80 && le<std::uint64_t>(args, 64) == lease_id &&
+                      le<std::uint64_t>(args, 72) == tag, "bad causal request");
+                if (raw_stub) {
+                    status = Status::unavailable;
+                    break;
+                }
+                sample.entities.clear();
+                size = encode_evidence(sample, payload).value();
+                break;
+            case Opcode::poll_ring:
+                check(raw_stub && args.size() == 80 && le<std::uint64_t>(args, 64) == lease_id &&
+                      le<std::uint32_t>(args, 72) == 0 && le<std::uint32_t>(args, 76) == 16,
+                      "bad runtime ring poll");
+                ++poll_count;
+                put(std::span(payload), 4, std::uint32_t(3));
+                size = 8;
+                status = Status::partial;
+                if (poll_count == 1) {
+                    put(std::span(payload), 0, std::uint32_t(1));
+                    put(std::span(payload), 8, std::uint64_t(100));
+                    put(std::span(payload), 16, std::uint64_t(202));
+                    put(std::span(payload), 24, tag);
+                    put(std::span(payload), 32, std::uint32_t(1));
+                    size += 64;
+                }
+                break;
+            case Opcode::close_lease:
+                check(args.size() == 72 && le<std::uint64_t>(args, 64) == lease_id,
+                      "bad CloseLease payload");
+                break;
+            default:
+                check(false, "unexpected opcode");
+        }
+        return encode_frame({frame->opcode, 0, frame->request_id + wrong_request_id, status,
+                             Bytes(payload).first(size)}, reply);
+    }
+private:
+    std::filesystem::path audit_;
+};
+
+void test_funnel() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    const auto overview = client.overview(8192);
+    const auto summary = inspect(overview, 8192);
+    const auto& shards = summary.at("coverage").at("shard_epochs").items();
+    check(overview.status == Status::partial && shards.size() == 2 &&
+          shards[0].at("status").text() == "ok" && shards[1].at("status").text() == "stale" &&
+          shards[1].at("running_since").number<unsigned>() == 88 &&
+          shards[1].at("last_site").number<unsigned>() == 1234 && shards[1].at("in_systemstack").flag(),
+          "overview lacks honest stale-worker coverage");
+    check(summary.at("data").at("anomaly_distribution").items().front().at("count").number<unsigned>() == 16,
+          "overview did not aggregate anomalies");
+    check(summary.at("data").at("candidates").items().size() == 16, "overview candidates missing");
+    auto trimmed = client.overview(1150);
+    auto compact = inspect(trimmed, 1150);
+    check(trimmed.status == Status::partial &&
+          compact.at("data").at("candidates").items().size() < 16 &&
+          !compact.at("coverage").at("missing").items().empty() &&
+          compact.at("data").at("anomaly_distribution").items().size() == 1,
+          "overview budget discarded coverage or distribution ahead of samples");
+
+    const auto lease = client.open_lease({10, instructions}, 20'000, key);
+    check(lease.status == Status::ok && lease.lease_id == lease_id, "OpenLease failed");
+    const auto repeated = client.open_lease({10, instructions}, 30'000, key);
+    check(repeated.lease_id == lease_id &&
+          inspect(repeated, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>() <= 20'000,
+          "idempotent lease extended the original TTL");
+    const auto detail = client.drill_down(lease_id, 555, 7, 4096);
+    const auto entity = inspect(detail, 4096).at("data").at("entity");
+    check(entity.at("entity_id").number<unsigned>() == 555 &&
+          entity.at("generation").number<unsigned>() == 7 && entity.at("async_sites").items().size() == 4,
+          "drill-down did not return one verified entity");
+    const auto mismatch = client.drill_down(lease_id, 555, 6, 4096);
+    check(mismatch.status == Status::unavailable && mismatch.json.find("entity_generation") != std::string::npos &&
+          mismatch.json.find("async_sites") == std::string::npos, "wrong generation escaped validation");
+
+    const auto slice = client.causal_slice(lease_id, tag, 8192);
+    const auto data = inspect(slice, 8192).at("data");
+    check(data.at("history_gap").flag(), "dropped ring history was hidden");
+    const auto& edges = data.at("causal_edges").items();
+    check(edges.size() == 4 && edges[0].at("kind").text() == "task_handoff" &&
+          edges[1].at("kind").text() == "task_scope" && edges[2].at("kind").text() == "io_token_match" &&
+          edges[3].at("kind").text() == "lock_overlap", "causal edge evidence was overclaimed or lost");
+    const auto& correlated = data.at("correlated").items();
+    bool adjacent = false, mismatch_correlated = false;
+    for (const auto& sample : correlated) {
+        const auto id = sample.at("entity_id").number<unsigned>();
+        adjacent |= id == 999;
+        mismatch_correlated |= id == 312;
+        check(id != 101 && id != 201 && id != 302, "proven evidence leaked into correlated samples");
+    }
+    check(adjacent && mismatch_correlated, "time-adjacent evidence was not separated");
+    check(client.close_lease(lease_id).status == Status::ok &&
+          client.drill_down(lease_id, 555, 7, 4096).status == Status::expired,
+          "closed lease could still drill down");
+}
+
+void test_budget() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    for (unsigned index = 0; index < 140; ++index) {
+        peer.evidence.events.push_back(event(200 + index, 900 + index, 90,
+                                             static_cast<EventKind>(10), 0, 0));
+    }
+    const auto denied = client.overview(15);
+    check(denied.status == Status::denied && denied.json.empty() && peer.calls == 0,
+          "undersized budget reached the wire or emitted an oversized denial");
+    const auto lease = client.open_lease({10, instructions}, 20'000, key);
+    check(lease.status == Status::ok, "budget fixture could not lease");
+
+    constexpr std::size_t budget = 8500;
+    auto page = client.causal_slice(lease_id, tag, budget);
+    check(inspect(page, budget).at("data").at("causal_edges").items().size() == 4 &&
+          !page.cursor.empty(), "sample tails displaced critical causal edges");
+    const auto first_cursor = page.cursor;
+    const auto calls = peer.calls;
+    const auto wrong_tag = client.causal_slice(lease_id, tag + 1, budget, first_cursor);
+    const auto wrong_lease = client.causal_slice(lease_id + 1, tag, budget, first_cursor);
+    check(wrong_tag.status == Status::denied && wrong_lease.status == Status::denied,
+          "cursor escaped its original lease or request tag");
+    const auto too_small = client.causal_slice(lease_id, tag, 510, first_cursor);
+    check(too_small.status == Status::denied && too_small.json.empty(),
+          "undersized continuation emitted JSON or consumed its cursor");
+    std::size_t total = page.tokens_used;
+    std::size_t pages = 1;
+    std::size_t samples = inspect(page, budget).at("data").at("correlated").items().size();
+    while (!page.cursor.empty()) {
+        page = client.causal_slice(lease_id, tag, budget * 100, page.cursor);
+        const auto json = inspect(page, budget - total);
+        check(json.at("coverage").at("window").at("start_mono_ns").number<unsigned>() == 100 &&
+              json.at("coverage").at("window").at("end_mono_ns").number<unsigned>() == 10'000,
+              "pagination changed the evidence window");
+        total += page.tokens_used;
+        samples += json.at("data").at("correlated").items().size();
+        ++pages;
+        check(pages < 8, "pagination continued after exhausting its cap");
+    }
+    check(pages >= 2 && total <= budget && samples < 140 && peer.calls == calls,
+          "pagination bypassed the cumulative budget or fetched a new window");
+    check(client.causal_slice(lease_id, tag, budget * 100, first_cursor).status == Status::denied &&
+          client.causal_slice(lease_id, tag, budget * 100).status == Status::denied,
+          "replayed cursor or restarted slice reset the original budget");
+}
+
+void test_audit_denial() {
+    TempDirectory temp;
+    Peer peer(temp.path);
+    Client client(peer, fixture_credentials(), temp.path);
+    const auto denied = client.open_lease({10, instructions}, 1000, key);
+    check(denied.status == Status::denied && peer.opens == 0 && peer.calls == 0 &&
+          denied.json.find("audit_log") != std::string::npos, "unwritable audit sink issued a lease");
+}
+
+void test_stub_ring_fallback() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    peer.raw_stub = true;
+    Client client(peer, fixture_credentials(), audit);
+    auto overview = client.overview(2048);
+    check(overview.status == Status::partial &&
+          inspect(overview, 2048).at("data").at("worker_count").number<unsigned>() == 1,
+          "stub overview did not expose the scheduler evidence gap");
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "stub lease failed");
+    auto slice = client.causal_slice(lease_id, tag, 2048);
+    auto json = inspect(slice, 2048);
+    check(slice.status == Status::partial && peer.poll_count == 2 &&
+          json.at("data").at("history_gap").flag() &&
+          json.at("coverage").at("dropped").number<unsigned>() == 3,
+          "stub ring fallback lost or double-counted ring drops");
+    peer.wrong_request_id = true;
+    check(client.close_lease(lease_id).status == Status::unavailable,
+          "client accepted an unrelated response");
+}
+
+#ifndef _WIN32
+void test_uds() {
+    TempDirectory temp;
+    auto path = (temp.path / "obs.sock").string();
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    check(path.size() < sizeof(addr.sun_path), "test socket path too long");
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    const auto listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && ::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+          ::listen(listener, 1) == 0, "test UDS bind failed");
+    std::thread server([&] {
+        const auto fd = ::accept(listener, nullptr, nullptr);
+        check(fd >= 0, "test UDS accept failed");
+        std::array<std::byte, header_size> request{};
+        for (std::size_t pos = 0; pos < request.size();) {
+            const auto size = ::recv(fd, request.data() + pos, request.size() - pos, 0);
+            check(size > 0, "test UDS request truncated");
+            pos += static_cast<std::size_t>(size);
+        }
+        auto frame = decode_frame(request);
+        check(frame && frame->opcode == Opcode::get_manifest, "invalid request on real UDS");
+        const std::array payload{std::byte{4}, std::byte{6}};
+        std::array<std::byte, header_size + payload.size()> reply{};
+        check(encode_frame({frame->opcode, 0, frame->request_id, Status::ok, payload}, reply) == reply.size(),
+              "test UDS peer could not encode reply");
+        for (const auto& byte : reply) {
+            check(::send(fd, &byte, 1, 0) == 1, "test UDS reply write failed");
+        }
+        ::close(fd);
+    });
+    UnixTransport transport(path);
+    std::array<std::byte, header_size> request{};
+    std::array<std::byte, max_frame> reply{};
+    check(encode_frame({Opcode::get_manifest, 0, 9, Status::ok, {}}, request) == request.size(),
+          "test UDS encoding failed");
+    const auto count = transport.exchange(request, reply);
+    check(count == header_size + 2, "UDS short transfers lost framing");
+    auto frame = decode_frame(Bytes(reply).first(*count));
+    check(frame && frame->request_id == 9 && frame->payload.back() == std::byte{6},
+          "wrong response from real UDS peer");
+    server.join();
+    ::close(listener);
+}
+#endif
+
+} // namespace
+
+int main() {
+    const std::pair<const char*, void(*)()> tests[] = {
+        {"wire framing", test_wire},
+        {"scheduler cursor and generation reuse", test_cursor},
+        {"stalled worker summary", test_stale_worker},
+        {"progressive disclosure and causal edges", test_funnel},
+        {"complete and cumulative token budget", test_budget},
+        {"fail-closed audit", test_audit_denial},
+        {"runtime ring poll fallback", test_stub_ring_fallback},
+#ifndef _WIN32
+        {"local UDS framing", test_uds},
+#endif
+    };
+    for (const auto& [name, test] : tests) {
+        test();
+        std::printf("PASS %s\n", name);
+    }
+    std::printf("%zu/%zu tests passed\n", std::size(tests), std::size(tests));
+}
