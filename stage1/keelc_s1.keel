@@ -36,6 +36,8 @@ extern "c" fn keel_host_wasm_trace(project: i64, input: String, target: String, 
 extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, apply: i64, dry_run: i64) -> i64
 extern "c" fn keel_host_observed_build(project: i64, input: String, kir: String, output: String, object: String,
     opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64) -> i64
+extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
+    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
@@ -318,6 +320,7 @@ struct CliOptions {
     dry_run: bool,
     obs_anchors: String,
     verify_perf_lock: bool,
+    probe: String,
     wasm_static_manifest: String,
     wasm_base_url: String,
     definitions: i64,
@@ -356,6 +359,7 @@ fn print_usage() {
     println("  build [file|project] [-o <out>] [--release-symbols=none|line-tables] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [--sanitize=mem] [--timings] [--verify-llvm] [-- <args...>]")
     println("  test  [file|project] [--sanitize=mem[,quarantine]] [--sim] [--seed=N] [--shrink] [--track-alloc=<category>] [--json] [--doc] [--timings] [--verify-llvm]")
+    println("  run|test <file> --probe '<spec>' [--json]")
     println("  bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]")
     println("  profile <fixture> [--metric <metric>] --json")
     println("  debug decode <packet> --symbols <dir> [--json]")
@@ -414,6 +418,7 @@ fn positional_input_count() -> i64 {
 }
 
 fn test_uses_host_tool() -> bool {
+    if any_arg_equals("--probe") || any_arg_starts_with("--probe=") { return false }
     let argc: i64 = unsafe { keel_argc() }
     let mut i: i64 = 2
     while i < argc {
@@ -451,7 +456,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
-        obs_anchors: "", verify_perf_lock: false,
+        obs_anchors: "", verify_perf_lock: false, probe: "",
         opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
         test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
         args_start: argc, emit_bmeta: false, emit_llvm: false,
@@ -517,6 +522,13 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.valid = str_eq(opts.obs_anchors, "explicit") || str_eq(opts.obs_anchors, "service-boundaries")
         } else if str_eq(arg, "--release") {
             release = true
+        } else if str_eq(arg, "--probe") && i + 1 < argc && (str_eq(command, "run") || str_eq(command, "test")) {
+            i += 1
+            opts.probe = unsafe { keel_argv(i) }
+            opts.valid = !str_eq(opts.probe, "")
+        } else if str_starts_with(arg, "--probe=") && (str_eq(command, "run") || str_eq(command, "test")) {
+            opts.probe = option_value(arg, 8)
+            opts.valid = !str_eq(opts.probe, "")
         } else if str_eq(arg, "-O0") || str_eq(arg, "--opt=0") {
             opts.opt_level = 0
         } else if str_eq(arg, "-O2") || str_eq(arg, "--opt=2") {
@@ -673,7 +685,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st))
-    } else if opts.json_diagnostics {
+    } else if opts.json_diagnostics && (str_eq(opts.probe, "") || error_count(st) != 0) {
         println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
@@ -747,7 +759,7 @@ fn debug_object_path(project: i64, output: String) -> String {
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
     if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
-        str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
+        str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
     }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
@@ -785,6 +797,11 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     }
     if str_eq(command, "check") { return 0 }
     let libraries: String = buf_as_str(opts.libraries)
+    if !str_eq(opts.probe, "") {
+        if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
+        return unsafe { keel_host_run_probe(project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
+            flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+    }
     if str_eq(command, "build") {
         let mut output: String = opts.output
         if str_eq(output, "") {
@@ -878,6 +895,10 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     let opts: CliOptions = parse_cli(argc, command)
     if !opts.valid {
         print_usage()
+        return 2
+    }
+    if !str_eq(opts.probe, "") && opts.opt_level != 0 {
+        cli_error("--probe requires -O0")
         return 2
     }
     if opts.wasm_trace && (!str_eq(command, "build") || !str_eq(opts.wasm_chunks, "single") ||

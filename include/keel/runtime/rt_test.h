@@ -12,6 +12,16 @@
 extern "C" {
 #endif
 
+#define KEEL_EPHEMERAL_PROBE_FIELDS 16u
+#define KEEL_EPHEMERAL_PROBE_HITS 1024u
+typedef struct {
+    uint64_t mono_ns;
+    uint32_t count;
+    uint32_t reserved;
+    int64_t values[KEEL_EPHEMERAL_PROBE_FIELDS];
+} keel_ephemeral_probe_hit_t;
+void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t limit);
+
 // Deterministic local ManualClock with timer wakeups
 typedef struct {
     int64_t fire_at_ns;

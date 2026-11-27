@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::build { class PathVirtualizer; struct WasmTraceSymbols; }
+namespace keel::build { class EphemeralProbeSpec; class PathVirtualizer; struct WasmTraceSymbols; }
 
 namespace keel::codegen {
 
@@ -57,6 +57,18 @@ struct CoroFrameEvidence {
     bool stackful_fallback = false;
 };
 
+struct ProbeArgument {
+    unsigned index;
+    std::optional<unsigned> field;
+    bool is_signed;
+};
+
+struct EphemeralProbeOptions {
+    std::string symbol;
+    const build::EphemeralProbeSpec* spec;
+    std::unordered_map<std::string, ProbeArgument> arguments;
+};
+
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
 
@@ -88,6 +100,7 @@ struct CodegenOptions {
     build::WasmTraceSymbols* wasm_trace = nullptr;
     bool instrument_wasm_trace = false;
     std::vector<CoroFrameEvidence>* coro_frame_evidence = nullptr;
+    const EphemeralProbeOptions* ephemeral_probe = nullptr;
 };
 
 struct CodegenTimings {

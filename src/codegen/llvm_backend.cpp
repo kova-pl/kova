@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "llvm_stackless.hpp"
 #include "keel/build/options.hpp"
+#include "keel/build/ephemeral_probe.hpp"
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
@@ -4365,6 +4366,75 @@ void collect_coro_frame_evidence(llvm::Module& module, std::vector<CoroFrameEvid
     for (auto& [_, evidence] : records) output.push_back(std::move(evidence));
 }
 
+bool instrument_ephemeral_probe(llvm::Module& module, const EphemeralProbeOptions& options,
+                                std::string& error) {
+    auto* function = module.getFunction("keel_fn_" + options.symbol);
+    if (!function || function->isDeclaration()) {
+        error = "ephemeral probe target was not emitted";
+        return false;
+    }
+    auto& entry = function->getEntryBlock();
+    auto* first = &*entry.getFirstInsertionPt();
+    llvm::IRBuilder<> builder(first);
+    auto* i64 = builder.getInt64Ty();
+    const auto field = [&](const std::string& name) -> llvm::Value* {
+        const auto binding = options.arguments.find(name);
+        if (binding == options.arguments.end() || binding->second.index >= function->arg_size()) return nullptr;
+        const auto& projection = binding->second;
+        llvm::Value* value = function->getArg(projection.index);
+        if (projection.field) {
+            const auto* structure = llvm::dyn_cast<llvm::StructType>(value->getType());
+            if (!structure || *projection.field >= structure->getNumElements()) return nullptr;
+            value = builder.CreateExtractValue(value, *projection.field);
+        }
+        if (!value->getType()->isIntegerTy() || value->getType()->getIntegerBitWidth() > 64) return nullptr;
+        return builder.CreateIntCast(value, i64, projection.is_signed);
+    };
+    llvm::SmallVector<llvm::Value*, build::ephemeral_probe_max_ops> values;
+    for (const auto& node : options.spec->predicate()) {
+        using build::ProbeOp;
+        llvm::Value* value = nullptr;
+        switch (node.op) {
+        case ProbeOp::field: value = field(node.field); break;
+        case ProbeOp::integer: case ProbeOp::boolean: value = builder.getInt64(node.value); break;
+        case ProbeOp::eq: value = builder.CreateICmpEQ(values[node.left], values[node.right]); break;
+        case ProbeOp::ne: value = builder.CreateICmpNE(values[node.left], values[node.right]); break;
+        case ProbeOp::lt: value = builder.CreateICmpSLT(values[node.left], values[node.right]); break;
+        case ProbeOp::le: value = builder.CreateICmpSLE(values[node.left], values[node.right]); break;
+        case ProbeOp::gt: value = builder.CreateICmpSGT(values[node.left], values[node.right]); break;
+        case ProbeOp::ge: value = builder.CreateICmpSGE(values[node.left], values[node.right]); break;
+        case ProbeOp::logical_and: value = builder.CreateAnd(values[node.left], values[node.right]); break;
+        case ProbeOp::logical_or: value = builder.CreateOr(values[node.left], values[node.right]); break;
+        case ProbeOp::logical_not: value = builder.CreateICmpEQ(values[node.left], builder.getInt64(0)); break;
+        }
+        if (!value) {
+            error = "ephemeral probe predicate field is unavailable in LLVM";
+            return false;
+        }
+        values.push_back(builder.CreateZExtOrTrunc(value, i64));
+    }
+    llvm::SmallVector<llvm::Value*, build::ephemeral_probe_max_fields> captures;
+    for (const auto& name : options.spec->capture()) {
+        if (auto* value = field(name)) captures.push_back(value);
+        else {
+            error = "ephemeral probe capture is unavailable in LLVM";
+            return false;
+        }
+    }
+    if (!values.empty()) {
+        const auto match = builder.CreateICmpNE(values.back(), builder.getInt64(0));
+        builder.SetInsertPoint(llvm::SplitBlockAndInsertIfThen(match, first, false));
+    }
+    auto* stored = builder.CreateAlloca(i64, builder.getInt32(static_cast<unsigned>(std::max<size_t>(1, captures.size()))));
+    for (unsigned i = 0; i < captures.size(); ++i)
+        builder.CreateStore(captures[i], builder.CreateInBoundsGEP(i64, stored, builder.getInt32(i)));
+    const auto hit = module.getOrInsertFunction("keel_rt_ephemeral_probe_hit", builder.getVoidTy(),
+        stored->getType(), builder.getInt32Ty(), builder.getInt32Ty());
+    builder.CreateCall(hit, {stored, builder.getInt32(static_cast<unsigned>(captures.size())),
+        builder.getInt32(options.spec->max_hits())})->setDoesNotThrow();
+    return true;
+}
+
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, const CodegenOptions& opts,
@@ -4454,6 +4524,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         run_coroutine_passes(*module, mam);
     }
     if (opts.coro_frame_evidence) collect_coro_frame_evidence(*module, *opts.coro_frame_evidence);
+    if (opts.ephemeral_probe && !instrument_ephemeral_probe(*module, *opts.ephemeral_probe, error_out)) return nullptr;
     if (opts.instrument_wasm_trace) instrument_wasm_trace(*module);
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
         for (auto& fn : *module) {

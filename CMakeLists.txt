@@ -624,13 +624,15 @@ target_link_libraries(keelc_obs_manifest_gov_tests PRIVATE keel_driver)
 keel_apply_rpath(keelc_obs_manifest_gov_tests)
 add_dependencies(keelc_obs_manifest_gov_tests keelc)
 target_link_libraries(keelc_ephemeral_probe_tests PRIVATE keel_build)
+add_dependencies(keelc_ephemeral_probe_tests keelc)
 target_link_libraries(keelc_obs_client_cursor_tests PRIVATE keel_obs keel_rt keel_rt_obs_stub)
 add_dependencies(keelc_obs_client_cursor_tests keelc)
 add_test(NAME keelc_wasm_split_tests COMMAND keelc_wasm_split_tests)
 add_test(NAME keelc_obs_manifest_gov_tests COMMAND keelc_obs_manifest_gov_tests "${_keel_public_exe}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel")
 add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
-    "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests")
+    "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests" "${_keel_public_exe}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel")
 add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")
 
 add_executable(keelc_runtime_tests tests/test_runtime.cpp)

@@ -1,4 +1,5 @@
 #include "keel/build/ephemeral_probe.hpp"
+#include "../src/driver/lint_tool.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -231,6 +232,40 @@ void test_recorder() {
     require(recorder.record(5, second) && !recorder.record(6, second) && recorder.dropped() == 1, "max_hits");
 }
 
+void test_probe_cli(const fs::path& scratch, const char* compiler, const char* fixture) {
+    const auto file = scratch / "live.keel";
+    const auto bmeta = scratch / "live.bmeta";
+    const auto cas = scratch / "untouched-cas";
+    const auto source = read(fixture);
+    write(file, source);
+    write(bmeta, "original ABI metadata");
+    const auto invoke = [&](std::string command, const fs::path& input, std::string spec) {
+        return keel::driver::detail::run_process(compiler, {std::move(command), input.string(), "--json",
+            "--global-cache-dir=" + cas.string(), "--probe", std::move(spec)}, scratch.string());
+    };
+
+    const auto run = invoke("run", file, "at rfc6_p1_sensitive_anchors::observe when count > 10 capture {count} max_hits=1");
+    require(run.status == 0, run.out + run.err);
+    const auto captured = JsonReader(run.out).read();
+    const auto& hits = captured.at("data").at("hits").items();
+    require(hits.size() == 1 && hits[0].at("values").items().at(0).number<int>() == 42, "live struct field capture");
+    const auto denied = invoke("run", file, "at rfc6_p1_sensitive_anchors::observe capture {credential}");
+    require(denied.status != 0 && JsonReader(denied.out).read().at("status").text() == "denied", "live sensitive denial");
+
+    const auto test_file = scratch / "live_test.keel";
+    write(test_file, R"(package probe_fixture
+fn observe(value: i64) -> i64 { return value }
+test "capture function input" { assert_eq(observe(1), 1); assert_eq(observe(15), 15) }
+)");
+    const auto test = invoke("test", test_file, "at probe_fixture::observe when value > 10 capture {value}");
+    require(test.status == 0, test.out + test.err);
+    const auto results = JsonReader(test.out).read();
+    const auto& test_hits = results.at("data").at("hits").items();
+    require(test_hits.size() == 1 && test_hits[0].at("values").items().at(0).number<int>() == 15, "live test capture");
+    require(read(file) == source && read(bmeta) == "original ABI metadata" && !fs::exists(cas),
+        "probe must leave source, bmeta, and global CAS untouched");
+}
+
 // The optional inputs are emitted by two Stage-1 semantic checks and by
 // Stage-0/Stage-1 bmeta checks of rfc6_p1_sensitive_anchors.keel.
 void test_stage1_snapshot(const char* const* paths) {
@@ -275,12 +310,19 @@ void test_stage1_snapshot(const char* const* paths) {
 } // namespace
 
 int main(int argc, char** argv) {
-    require(argc == 2 || argc == 6,
-            "usage: test_ephemeral_probe scratch_dir [sema.json repeat.sema.json stage0.bmeta stage1.bmeta]");
+    require(argc == 2 || argc == 4 || argc == 6,
+            "usage: test_ephemeral_probe scratch_dir [compiler fixture | sema.json repeat.sema.json stage0.bmeta stage1.bmeta]");
+    const auto scratch = fs::absolute(argv[1]) / std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    require(fs::create_directories(scratch), "could not reserve probe test directory");
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{scratch};
     test_parser();
     test_resolution();
-    test_shadow_cache(argv[1]);
+    test_shadow_cache(scratch);
     test_recorder();
+    if (argc == 4) test_probe_cli(scratch, argv[2], argv[3]);
     if (argc == 6) test_stage1_snapshot(argv + 2);
     std::cout << "Ephemeral probe checks passed\n";
 }

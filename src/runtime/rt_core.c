@@ -969,6 +969,23 @@ static FILE* open_test_evidence(void) {
     return path && *path ? fopen(path, "a") : NULL;
 }
 
+void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t limit) {
+    static _Atomic uint32_t hits;
+    if (count > KEEL_EPHEMERAL_PROBE_FIELDS || limit > KEEL_EPHEMERAL_PROBE_HITS) return;
+    uint32_t current = atomic_load_explicit(&hits, memory_order_relaxed);
+    do {
+        if (current >= limit) return;
+    } while (!atomic_compare_exchange_weak_explicit(&hits, &current, current + 1,
+                                                   memory_order_relaxed, memory_order_relaxed));
+    const char* path = getenv("KEEL_EPHEMERAL_PROBE_OUT");
+    FILE* output = path && *path ? fopen(path, "ab") : NULL;
+    if (!output) return;
+    keel_ephemeral_probe_hit_t hit = {.mono_ns = keel_monotonic_now_ns(), .count = count};
+    memcpy(hit.values, values, count * sizeof(*values));
+    (void)fwrite(&hit, sizeof(hit), 1, output);
+    fclose(output);
+}
+
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
     if (td) {

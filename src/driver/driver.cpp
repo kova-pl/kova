@@ -17,6 +17,7 @@
 #include "keel/common/diag.hpp"
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
+#include "keel/build/ephemeral_probe.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
@@ -35,6 +36,9 @@
 #include "keel/sema/checker.hpp"
 #include "keel/sema/json.hpp"
 #include "keel/runtime/rt_perf_counters.h"
+#include "keel/runtime/rt_test.h"
+
+extern "C" uint64_t keel_monotonic_now_ns(void);
 
 #include <algorithm>
 #include <atomic>
@@ -142,6 +146,15 @@ bool has_cli_option(int argc, char** argv, std::string_view option) {
     for (int i = 2; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--") break;
         if (std::string_view(argv[i]) == option) return true;
+    }
+    return false;
+}
+
+bool has_probe_option(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--") break;
+        if (arg == "--probe" || arg.starts_with("--probe=")) return true;
     }
     return false;
 }
@@ -345,6 +358,7 @@ void print_usage(std::ostream& out) {
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc run|test <file> --probe '<spec>' [--json]\n"
         << "  keelc test  [dir_or_file] [--sanitize=mem[,quarantine]] [--doc] [--json]\n"
         << "              [--sim] [--seed=N] [--shrink] [--track-alloc=<category>]\n"
         << "  keelc bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n"
@@ -793,6 +807,15 @@ int run_cli(int argc, char** argv) {
     if (sub == "wasm") return run_wasm_cli(argc, argv);
     if (sub == "obs") return run_obs_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
+    if ((sub == "run" || sub == "test") && has_probe_option(argc, argv)) {
+        const auto companion = wasm_stage1_compiler();
+        if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
+            std::cerr << "ephemeral probes require the Stage-1 frontend\n";
+            return 2;
+        }
+        std::vector<const char*> arguments(argv + 1, argv + argc);
+        return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
+    }
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
@@ -2263,6 +2286,64 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
         passed = false;
     }
     return passed ? 0 : 1;
+}
+
+build::ProbeScalar probe_scalar(const sema::TypePool& types, sema::SemTypeId id, bool& is_signed) {
+    if (id == sema::kInvalidType) return build::ProbeScalar::unsupported;
+    const auto* primitive = std::get_if<sema::PrimType>(&types.get(id).kind);
+    if (!primitive) return build::ProbeScalar::unsupported;
+    using Kind = sema::PrimType::Kind;
+    switch (primitive->kind) {
+    case Kind::Bool: return build::ProbeScalar::boolean;
+    case Kind::U8: case Kind::U16: case Kind::U32: return build::ProbeScalar::integer;
+    case Kind::I8: case Kind::I16: case Kind::I32: case Kind::I64: case Kind::ISize:
+        is_signed = true;
+        return build::ProbeScalar::integer;
+    default: return build::ProbeScalar::unsupported;
+    }
+}
+
+struct BoundProbeSymbol {
+    build::ProbeCguSymbol metadata;
+    std::unordered_map<std::string, codegen::ProbeArgument> arguments;
+};
+
+BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePool& types,
+                                   std::string target, const std::string& key) {
+    BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
+    const auto field = [&](std::string name, sema::SemTypeId type, unsigned argument,
+                           std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
+        bool is_signed = false;
+        const auto scalar = probe_scalar(types, type, is_signed);
+        if (scalar == build::ProbeScalar::unsupported) return;
+        result.metadata.fields.push_back({name, scalar, std::move(origins), false});
+        result.arguments.emplace(std::move(name), codegen::ProbeArgument{argument, index, is_signed});
+    };
+    for (unsigned argument = 0; argument < fn.params.size(); ++argument) {
+        const auto& parameter = fn.params[argument];
+        if (parameter.type == sema::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
+        field(parameter.name, parameter.type, argument, std::nullopt);
+        const auto* structure = std::get_if<sema::StructTypeSem>(&types.get(parameter.type).kind);
+        if (!structure || structure->transparent || structure->is_unique || structure->is_view) continue;
+        for (unsigned index = 0; index < structure->fields.size(); ++index) {
+            const auto& member = structure->fields[index];
+            std::vector<build::ProbeFieldOrigin> origins{{structure->name, index}};
+            if (!structure->defining_pkg.empty()) origins.push_back({structure->defining_pkg + "." + structure->name, index});
+            if (!structure->generic_name.empty()) {
+                origins.push_back({structure->generic_name, index});
+                if (!structure->defining_pkg.empty())
+                    origins.push_back({structure->defining_pkg + "." + structure->generic_name, index});
+            }
+            field(member.name, member.type, argument, index, std::move(origins));
+        }
+    }
+    return result;
+}
+
+void print_probe_status(std::string_view status, std::string_view data) {
+    std::cout << "{\"schema_version\":1,\"build_id\":null,\"status\":" << doc_detail::json_quote(status)
+              << ",\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"probe_capture\"]},\"data\":"
+              << data << "}\n";
 }
 
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
@@ -5005,6 +5086,114 @@ extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, c
         return finish_observed_build(options, output, {project.root, project.x_dependency}, &project.overlay, frames, &locations);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,
+    const char* text, const char* libraries, int64_t args_start, int64_t testing,
+    int64_t sim, const char* seed, int64_t shrink, const char* track_alloc, int64_t quarantine) {
+    const auto& project = host_project(handle);
+    try {
+        const auto spec = build::parse_ephemeral_probe(text);
+        if (!spec) {
+            print_probe_status("denied", R"({"reason":"invalid probe specification"})");
+            return 2;
+        }
+        if (project.inputs.size() != 1) throw std::runtime_error("specify a single probe fixture source file");
+        const auto snapshot = observation_snapshot(input, &project.overlay);
+        const auto semantic = sema::JsonReader(snapshot).read();
+        const auto& declarations = semantic.at("symbols").items();
+        const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
+            return item.at("kind").text() == "fn" && item.at("qualified_name").text() == spec->target();
+        });
+        sema::TypePool types;
+        ir::IrModule module;
+        codegen::KirSourceLocationTable locations;
+        codegen::KirModuleContracts contracts;
+        std::string error;
+        if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
+            throw std::runtime_error(error);
+        const auto root = wasm_project_root(input, {project.root, project.x_dependency});
+        const auto key = build::blake3_hex(kir);
+        std::vector<BoundProbeSymbol> bound;
+        std::vector<build::ProbeCguSymbol> symbols;
+        if (declaration != declarations.end()) {
+            const auto name = declaration->at("name").text();
+            const auto file = fs::weakly_canonical(fs::path(input).parent_path() / declaration->at("file").text());
+            const auto line = declaration->at("line").number<uint32_t>().value_or(0);
+            for (const auto& fn : module.functions) {
+                if (fn.is_extern || fn.from_metadata) continue;
+                const auto loc = locations.functions.find(fn.name);
+                if (loc == locations.functions.end() ||
+                    fs::weakly_canonical(fs::path(input).parent_path() / loc->second.file) != file) continue;
+                const bool same_name = fn.name == name || fn.name == spec->target();
+                if (!same_name && loc->second.first.line != line) continue;
+                bound.push_back(bind_probe_symbol(fn, types, spec->target(), key));
+                symbols.push_back(bound.back().metadata);
+            }
+        }
+        const auto resolution = build::resolve_ephemeral_probe(*spec, snapshot, symbols);
+        const auto compiler = current_executable_path(nullptr);
+        auto toolchain = codegen::executable_build_id(compiler);
+        if (toolchain.empty()) toolchain = build::blake3_hex(read_wasm_input(compiler));
+        toolchain += codegen::coro_mode_name(selected_coro_mode());
+        const auto shadow = build::plan_ephemeral_probe_shadow(root, resolution, 1, toolchain);
+        if (!shadow) {
+            const auto status = resolution.status() == build::ProbeStatus::denied ? "denied" : "unavailable";
+            print_probe_status(status, resolution.json());
+            return 1;
+        }
+
+        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-probe-");
+        const auto object = (scratch.path / "probe.o").string();
+        const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
+        const auto hits_path = (scratch.path / "hits").string();
+        const auto stdout_path = (scratch.path / "stdout").string();
+        const codegen::EphemeralProbeOptions probe{shadow->site().symbol, &*spec, std::move(bound.front().arguments)};
+        const codegen::CodegenOptions options{.opt_level = 0, .enable_cgu_cache = false, .verify_llvm = true,
+            .contracts = &contracts, .ephemeral_probe = &probe};
+        if (!fs::is_regular_file(shadow->object_path())) {
+            codegen::LlvmBackend backend;
+            if (!backend.compile_object(module, object, error, options, &locations)) throw std::runtime_error(error);
+            if (!shadow->store_object(read_wasm_input(object))) throw std::runtime_error("cannot publish the local shadow CGU");
+        }
+        std::vector<std::string> link;
+        std::istringstream requested(libraries);
+        for (std::string library; std::getline(requested, library);)
+            if (!library.empty()) link.push_back(std::move(library));
+#if defined(__linux__)
+        link.emplace_back("--build-id");
+#endif
+        if (!codegen::LlvmBackend::link_executable(shadow->object_path().string(), executable, error, link, options))
+            throw std::runtime_error(error);
+        const auto start = keel_monotonic_now_ns();
+        int64_t status;
+        {
+            ScopedEnvironment env;
+            env.set("KEEL_EPHEMERAL_PROBE_OUT", hits_path.c_str());
+            if (testing) set_test_environment(env, sim != 0, seed, shrink != 0, track_alloc, quarantine != 0);
+            RedirectStdout redirect(stdout_path.c_str());
+            status = keel_host_run(executable.c_str(), testing ? INT64_MAX : args_start, project.cwd.c_str());
+        }
+        const auto end = keel_monotonic_now_ns();
+        auto build_id = codegen::executable_build_id(executable);
+        if (build_id.empty()) build_id = "blake3:" + build::blake3_hex(read_wasm_input(executable));
+        build::EphemeralProbeRecorder<KEEL_EPHEMERAL_PROBE_HITS> recorder(spec->max_hits());
+        std::ifstream hits(hits_path, std::ios::binary);
+        keel_ephemeral_probe_hit_t hit{};
+        while (hits.read(reinterpret_cast<char*>(&hit), sizeof(hit))) {
+            if (hit.count != spec->capture().size() || hit.count > KEEL_EPHEMERAL_PROBE_FIELDS)
+                throw std::runtime_error("invalid ephemeral probe record");
+            if (!recorder.record(hit.mono_ns, std::span(hit.values).first(hit.count))) break;
+        }
+        auto report = recorder.json(build_id, start, end);
+        report.pop_back();
+        std::cout << report << ",\"process\":{\"exit_code\":" << status << ",\"output\":"
+                  << doc_detail::json_quote(read_binary_file(stdout_path, 1024 * 1024)) << "}}\n";
+        return status;
+    } catch (const std::exception& error) {
+        print_probe_status("unavailable", "{\"reason\":" + doc_detail::json_quote(error.what()) + "}");
         return 1;
     }
 }
