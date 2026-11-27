@@ -1548,6 +1548,10 @@ void Checker::validate_exports(const FileAst& file) {
         "keel_assert_eq", "keel_str_concat", "keel_str_eq_cstr", "keel_arena_create", "keel_arena_destroy",
         "keel_arena_used", "keel_arena_live", "keel_arena_alloc", "keel_mem_push", "keel_mem_pop",
         "keel_ctx_push", "keel_ctx_pop", "keel_ctx_get",
+        "keel_cleanup_push", "keel_cleanup_pop", "keel_cleanup_disarm", "keel_cleanup_unwind_to",
+        "keel_evidence_mem_push", "keel_evidence_mem_pop", "keel_evidence_task_push", "keel_evidence_task_pop",
+        "keel_evidence_err_push", "keel_evidence_err_pop", "keel_evidence_ctx_push", "keel_evidence_ctx_pop",
+        "keel_rt_isolate_call", "keel_trap_with_kind",
     };
     for (const auto& [name, fn] : res_.symbols.all_fns())
         if (fn.is_extern && (!fn.from_metadata || fn.extern_abi == "c")) symbols.insert(name);

@@ -116,6 +116,7 @@ fn release(consume: bool) -> Result[void, i64] {
     if consume { resource.destroy(); return Err(3) }
     return Ok(void)
 }
+fn normal() { errdefer print_i64(9) }
 )");
     keel::DiagEngine diagnostics;
     keel::AstContext ast;
@@ -134,6 +135,7 @@ fn release(consume: bool) -> Result[void, i64] {
     check(llvm.find("alloca { ptr, ptr, ptr, i32, i32 }") != std::string::npos &&
           llvm.find("call void @keel_cleanup_push") != std::string::npos &&
           llvm.find("call void @keel_cleanup_disarm") != std::string::npos &&
+          llvm.find("call void @keel_cleanup_pop") != std::string::npos &&
           llvm.find("call void @keel_cleanup_unwind_to") != std::string::npos,
           "using and errdefer use intrusive runtime cleanup nodes");
     check(llvm.find("landingpad") == std::string::npos && llvm.find("@malloc(") == std::string::npos &&

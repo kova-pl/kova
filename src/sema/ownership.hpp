@@ -263,7 +263,7 @@ private:
         const auto kind = obligation(type);
         if (use == Use::Return && sema_.types.is_result(type)) use = Use::Move;
         if (use == Use::Observe && kind == Obligation::Unique) use = Use::Move;
-        if (use == Use::Discard && kind != Obligation::None) {
+        if (use == Use::Discard && kind != Obligation::None && !bindings_[binding].using_stmt.valid()) {
             event(Op::Drop, binding, span, std::move(projection));
             return;
         }

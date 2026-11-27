@@ -3324,6 +3324,15 @@ fn use() {
     handle.close()
 }
 )");
+    expect_compile_error("E0910", R"(
+@unique struct Handle { value: i64 }
+impl Handle { fn destroy(self) {} }
+fn use() {
+    using let handle = Handle { value: 1 }
+    handle.destroy()
+    handle;
+}
+)");
 }
 
 void test_p1_definition_bounds() {

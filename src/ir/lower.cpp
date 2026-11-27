@@ -62,7 +62,7 @@ void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out,
             const auto& item = cleanup_scopes_[s - 1][i - 1];
             if (auto* d = std::get_if<DeferCleanup>(&item)) {
                 if (!d->name.empty())
-                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrCleanupRun{d->name, error, result}}));
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrCleanupRun{d->name, error, result, d->error_only}}));
             } else if (auto* c = std::get_if<ContextPopCleanup>(&item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
             } else if (std::holds_alternative<MemPopCleanup>(item)) {
@@ -418,7 +418,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     const auto kind = s.error_only ? IrCleanupPush::Kind::Errdefer : IrCleanupPush::Kind::Defer;
                     auto body = lower_expr(s.expr);
                     out.push_back(std::make_unique<IrStmt>(IrStmt{IrCleanupPush{name, kind, std::move(body)}}));
-                    cleanup_scopes_.back().push_back(DeferCleanup{name});
+                    cleanup_scopes_.back().push_back(DeferCleanup{name, s.error_only});
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;

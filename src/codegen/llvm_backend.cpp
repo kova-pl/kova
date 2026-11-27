@@ -808,6 +808,10 @@ private:
 
     void run_cleanup(const ir::IrCleanupRun& cleanup) {
         auto* node = cleanup_nodes_.at(cleanup.name);
+        if (cleanup.error_only && !cleanup.error && cleanup.result.empty()) {
+            island_runtime("keel_cleanup_pop", void_ty(), {node});
+            return;
+        }
         auto* previous = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(cleanup_layout(), node, 0));
         llvm::Value* reason = builder_.getInt32(cleanup.error ? KEEL_CLEANUP_ERROR : KEEL_CLEANUP_NORMAL);
         if (!cleanup.result.empty()) {

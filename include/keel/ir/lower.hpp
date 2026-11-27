@@ -24,7 +24,7 @@ private:
     size_t return_scope_base_ = 0;
     std::vector<IrFunction> outlined_functions_;
 
-    struct DeferCleanup { std::string name; };
+    struct DeferCleanup { std::string name; bool error_only = false; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
     struct MemPopCleanup {};
     using CleanupItem = std::variant<DeferCleanup, ContextPopCleanup, MemPopCleanup>;

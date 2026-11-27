@@ -232,6 +232,7 @@ struct IrCleanupRun {
     std::string name;
     bool error = false;
     std::string result{};
+    bool error_only = false;
 };
 struct IrBlock {
     std::vector<IrStmtPtr> stmts;
