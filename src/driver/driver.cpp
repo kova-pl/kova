@@ -2961,7 +2961,7 @@ struct FrontendCacheSession {
     std::string all_key;
     std::vector<std::pair<std::string, std::string>> files;
     std::vector<std::filesystem::path> absolute_files;
-    std::vector<std::string> skipped_bundled_roots;
+    std::unordered_set<std::string> fingerprinted_sources;
     FrontendCacheEntry base;
     bool base_valid = false;
     bool cacheable = true;
@@ -3765,51 +3765,101 @@ bool is_frontend_source_file(const std::filesystem::path& path) {
     return extension == ".keel" || extension == ".bmeta";
 }
 
-bool skip_frontend_directory(std::string_view name) {
-    return name == ".git" || name == ".keel-cache" || name == "keel-out" ||
-        name == "node_modules";
+bool is_import_identifier(std::string_view name) {
+    constexpr std::string_view identifier_chars =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
+    return !name.empty() && !(name.front() >= '0' && name.front() <= '9') &&
+        name.find_first_not_of(identifier_chars) == std::string_view::npos;
 }
 
 struct FrontendSourceFile {
     std::string relative;
     std::filesystem::path absolute;
+    bool aliased;
 };
 
-std::vector<FrontendSourceFile> collect_frontend_sources(const std::filesystem::path& project_root) {
+struct FrontendSourceTree {
     std::vector<FrontendSourceFile> files;
+    std::vector<std::pair<std::string, std::string>> links;
+};
+
+// Walk physical directories while retaining the lexical import paths. Only
+// resolve actual links, and check cycles on the current branch so sibling
+// aliases of one directory remain distinct inputs.
+bool collect_frontend_tree(const std::filesystem::path& root, bool bundled,
+                           FrontendSourceTree& tree) {
+    std::vector<std::filesystem::path> ancestors;
     std::error_code error;
-    std::filesystem::recursive_directory_iterator iterator(
-        project_root, std::filesystem::directory_options::skip_permission_denied, error);
-    const std::filesystem::recursive_directory_iterator end;
-    while (!error && iterator != end) {
-        const auto path = iterator->path();
-        if (iterator->is_directory(error)) {
-            if (skip_frontend_directory(path.filename().string())) iterator.disable_recursion_pending();
-        } else if (iterator->is_regular_file(error) && is_frontend_source_file(path)) {
-            auto relative = std::filesystem::relative(path, project_root, error).generic_string();
-            if (!error) files.push_back({std::move(relative), path});
+    const auto walk = [&](const auto& self, const std::filesystem::path& directory,
+                          const std::filesystem::path& prefix, bool aliased) -> bool {
+        ancestors.push_back(directory);
+        std::filesystem::directory_iterator entry(directory, error), end;
+        for (; !error && entry != end; entry.increment(error)) {
+            const auto& path = entry->path();
+            const auto status = entry->symlink_status(error);
+            if (error) return false;
+            const bool link = std::filesystem::is_symlink(status);
+            const auto target_status = link ? entry->status(error) : status;
+            if (error == std::errc::no_such_file_or_directory ||
+                error == std::errc::too_many_symbolic_link_levels) {
+                error.clear();
+                continue;
+            }
+            if (error) return false;
+
+            const auto name = path.filename();
+            const bool is_directory = std::filesystem::is_directory(target_status);
+            if (is_directory) {
+                if (bundled ? !is_import_identifier(name.string())
+                            : (name == ".git" || name == ".keel-cache" || name == "keel-out")) {
+                    continue;
+                }
+            } else {
+                if (!std::filesystem::is_regular_file(target_status)) continue;
+                if (bundled ? (path.extension() != ".keel" && path.extension() != ".bmeta")
+                            : !is_frontend_source_file(path)) {
+                    continue;
+                }
+            }
+
+            const auto relative = prefix / name;
+            auto target = link ? std::filesystem::canonical(path, error) : path;
+            if (error) return false;
+            if (link) {
+                // Keep links inside a root portable across worktrees. External
+                // targets keep their absolute identity, including on retargets
+                // that leave the mounted files byte-identical.
+                const auto local_target = target.lexically_relative(root);
+                const auto& identity = !local_target.empty() && *local_target.begin() != ".."
+                    ? local_target : target;
+                auto label = relative.generic_string();
+                label.push_back('\0');
+                label += "target";
+                tree.links.emplace_back(std::move(label), build::blake3_hex(identity.generic_string()));
+            }
+            if (!is_directory) {
+                tree.files.push_back({relative.generic_string(), std::move(target), aliased || link});
+            } else if ((!link || std::ranges::find(ancestors, target) == ancestors.end()) &&
+                       !self(self, target, relative, aliased || link)) {
+                return false;
+            }
         }
-        iterator.increment(error);
-    }
-    std::ranges::sort(files, {}, &FrontendSourceFile::relative);
-    return files;
+        ancestors.pop_back();
+        return !error;
+    };
+    return walk(walk, root, {}, false);
 }
 
 // Stage-1 replaces the dots between import identifiers with path separators.
 // An ancestor directory named std or x can be an unrelated system directory.
-// Probe its immediate entries before walking it. If it has a potential package,
-// fingerprint the full tree to cover relative imports and symlink targets.
+// Probe its immediate entries before walking it for importable paths.
 bool has_bundled_import_candidates(const std::filesystem::path& root) {
-    constexpr std::string_view identifier_chars =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
     std::error_code error;
     std::filesystem::directory_iterator entry(root, error), end;
     for (; !error && entry != end; entry.increment(error)) {
         const auto extension = entry->path().extension();
         if (extension == ".keel" || extension == ".bmeta") return true;
-        const auto name = entry->path().filename().string();
-        if (!name.empty() && !(name.front() >= '0' && name.front() <= '9') &&
-            name.find_first_not_of(identifier_chars) == std::string::npos &&
+        if (is_import_identifier(entry->path().filename().string()) &&
             entry->is_directory(error)) {
             return true;
         }
@@ -3818,12 +3868,8 @@ bool has_bundled_import_candidates(const std::filesystem::path& root) {
     return bool(error);
 }
 
-// Labels are relative to each root so two worktrees can share a cache key.
-// Additional roots are labelled by index.
-std::vector<FrontendSourceFile> collect_bundled_sources(
-    const std::filesystem::path& project_root, const char* directory, std::string_view label,
-    std::vector<std::string>& skipped_roots) {
-    std::vector<FrontendSourceFile> files;
+std::vector<std::filesystem::path> bundled_source_roots(
+    const std::filesystem::path& project_root, const char* directory) {
     std::vector<std::filesystem::path> roots;
     const bool extension_root = std::string_view(directory) == "x";
     const auto add_root = [&](const std::filesystem::path& candidate) {
@@ -3831,10 +3877,7 @@ std::vector<FrontendSourceFile> collect_bundled_sources(
         if (!std::filesystem::is_directory(candidate, error)) return;
         auto canonical = std::filesystem::weakly_canonical(candidate, error);
         if (error) canonical = candidate.lexically_normal();
-        const auto key = canonical.generic_string();
-        if (std::ranges::any_of(roots, [&](const auto& existing) {
-                return existing.generic_string() == key;
-            })) return;
+        if (std::ranges::find(roots, canonical) != roots.end()) return;
         roots.push_back(std::move(canonical));
     };
     std::string installed = keel_backend_installed_root();
@@ -3842,93 +3885,63 @@ std::vector<FrontendSourceFile> collect_bundled_sources(
     if (!installed.empty()) add_root(std::filesystem::path(installed) / directory);
     const std::string source_root = keel_backend_source_root();
     if (!source_root.empty()) add_root(std::filesystem::path(source_root) / directory);
-    std::error_code error;
-    auto canonical_project = std::filesystem::weakly_canonical(project_root, error);
-    if (error) canonical_project = project_root;
-    add_root(canonical_project / directory);
-    const auto explicit_root_count = roots.size();
-    auto ancestor = canonical_project.parent_path();
+    add_root(project_root / directory);
+    auto ancestor = project_root.parent_path();
     while (!ancestor.empty()) {
-        add_root(ancestor / directory);
+        const auto candidate = ancestor / directory;
+        std::error_code error;
+        if (std::filesystem::is_directory(candidate, error) && has_bundled_import_candidates(candidate))
+            add_root(candidate);
         const auto parent = ancestor.parent_path();
         if (parent.empty() || parent == ancestor) break;
         ancestor = parent;
     }
-    const auto ancestor_root_end = roots.size();
     if (!extension_root) {
+        std::error_code error;
         auto working = std::filesystem::current_path(error);
         if (!error) add_root(working / directory);
     }
-    auto walk_options = std::filesystem::directory_options::skip_permission_denied;
-    if (extension_root) walk_options |= std::filesystem::directory_options::follow_directory_symlink;
-    for (size_t root_index = 0; root_index < roots.size(); ++root_index) {
-        const auto& root = roots[root_index];
-        if (root_index >= explicit_root_count && root_index < ancestor_root_end &&
-            !has_bundled_import_candidates(root)) {
-            skipped_roots.push_back(root.generic_string() + "/");
-            continue;
-        }
-        auto label_prefix = std::string(label);
-        if (root_index != 0) label_prefix += "-" + std::to_string(root_index);
-        label_prefix += "/";
-        error.clear();
-        std::filesystem::recursive_directory_iterator iterator(root, walk_options, error);
-        const std::filesystem::recursive_directory_iterator end;
-        std::vector<std::filesystem::path> canonical_ancestors{root};
-        while (!error && iterator != end) {
-            const auto path = iterator->path();
-            std::error_code entry_error;
-            if (iterator->is_directory(entry_error)) {
-                if (skip_frontend_directory(path.filename().string())) {
-                    iterator.disable_recursion_pending();
-                } else if (extension_root) {
-                    // Check this branch only so two aliases of one directory
-                    // each retain their own import path in the fingerprint.
-                    canonical_ancestors.resize(static_cast<size_t>(iterator.depth()) + 1);
-                    auto canonical = std::filesystem::canonical(path, entry_error);
-                    if (entry_error || std::ranges::find(canonical_ancestors, canonical) != canonical_ancestors.end())
-                        iterator.disable_recursion_pending();
-                    else
-                        canonical_ancestors.push_back(std::move(canonical));
-                }
-            } else {
-                if (extension_root) iterator.disable_recursion_pending();
-                if (iterator->is_regular_file(entry_error)) {
-                    const auto extension = path.extension().string();
-                    if (extension == ".keel" || extension == ".bmeta") {
-                        auto target = std::filesystem::relative(path, root, entry_error).generic_string();
-                        if (!entry_error) {
-                            auto relative = extension_root ? path.lexically_relative(root).generic_string() : target;
-                            if (relative != target) {
-                                // Include both the mount and its resolved target.
-                                relative.push_back('\0');
-                                relative += target;
-                            }
-                            files.push_back({label_prefix + relative, path});
-                        }
-                    }
-                }
-            }
-            iterator.increment(error);
-        }
-    }
-    std::ranges::sort(files, {}, &FrontendSourceFile::relative);
-    return files;
+    return roots;
 }
 
-// Digests every frontend input that lives outside `project_root`: bundled
-// bundled packages and the sources mounted by `dependency_overlay` for path
-// dependencies. Both are content-addressed so a change forces a full rebuild
-// instead of patching a stale base entry.
-std::string frontend_dependency_fingerprint(const HostProject& project,
-                                            std::vector<std::string>& skipped_roots,
-                                            std::string& error) {
+// Aliased sources, bundled packages and dependency overlays are part of the
+// options key. A change to any of these inputs also invalidates the patch base.
+std::string fingerprint_frontend_inputs(FrontendCacheSession& session) {
+    const auto& project = *session.project;
     std::vector<std::pair<std::string, std::string>> entries;
-    for (const auto& [directory, label] : {std::pair{"std", "@stdlib"}, std::pair{"x", "@x"}}) {
-        for (const auto& source : collect_bundled_sources(project.root, directory, label, skipped_roots)) {
+    std::string error;
+    const auto hash_tree = [&](const FrontendSourceTree& tree, const std::string& prefix,
+                               bool bundled) {
+        for (const auto& [label, digest] : tree.links) entries.emplace_back(prefix + label, digest);
+        for (const auto& source : tree.files) {
             const auto digest = hash_file_contents(source.absolute, error);
-            if (!digest) return {};
-            entries.emplace_back(source.relative, *digest);
+            if (!digest) return false;
+            session.fingerprinted_sources.insert(source.absolute.generic_string());
+            if (bundled || source.aliased) {
+                entries.emplace_back(prefix + source.relative, *digest);
+            } else {
+                session.files.emplace_back(source.relative, *digest);
+                session.absolute_files.push_back(source.absolute);
+            }
+        }
+        return true;
+    };
+
+    FrontendSourceTree project_tree;
+    if (!collect_frontend_tree(project.root, false, project_tree)) return {};
+    std::ranges::sort(project_tree.files, {}, &FrontendSourceFile::relative);
+    if (!hash_tree(project_tree, "@project/", false) || session.files.empty()) return {};
+
+    for (const auto& [directory, label] : {std::pair{"std", "@stdlib"}, std::pair{"x", "@x"}}) {
+        size_t contributing_roots = 0;
+        for (const auto& root : bundled_source_roots(project.root, directory)) {
+            FrontendSourceTree tree;
+            if (!collect_frontend_tree(root, true, tree)) return {};
+            if (tree.files.empty() && tree.links.empty()) continue;
+            auto prefix = std::string(label);
+            if (contributing_roots != 0) prefix += "-" + std::to_string(contributing_roots);
+            ++contributing_roots;
+            if (!hash_tree(tree, prefix + "/", true)) return {};
         }
     }
     for (const auto& [path, content] : project.overlay) {
@@ -4553,26 +4566,8 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     if (session->compiler_fingerprint.empty()) return false;
     open_ms("compiler");
 
-    const auto sources = collect_frontend_sources(project->root);
-    if (sources.empty()) return false;
-    std::string error;
-    for (const auto& source : sources) {
-        const auto digest = hash_file_contents(source.absolute, error);
-        if (!digest) {
-            frontend_session.reset();
-            return false;
-        }
-        session->files.emplace_back(source.relative, *digest);
-        session->absolute_files.push_back(source.absolute);
-    }
-    // Bundled packages and mounted dependency sources can live outside the project root.
-    // Fold their digests into the options key so both the entry key and the
-    // local patch anchor change when any of them changes.
-    const auto dependency = frontend_dependency_fingerprint(*project, session->skipped_bundled_roots, error);
-    if (dependency.empty()) {
-        frontend_session.reset();
-        return false;
-    }
+    const auto dependency = fingerprint_frontend_inputs(*session);
+    if (dependency.empty()) return false;
     session->options_key += "\ndeps=" + dependency;
     open_ms("hash-sources");
     session->all_key = compose_frontend_key(
@@ -5452,21 +5447,19 @@ extern "C" const char* keel_host_source_path(int64_t handle, const char* candida
 }
 
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
-    if (frontend_session && frontend_session->cacheable &&
-        !frontend_session->skipped_bundled_roots.empty() && path) {
-        // An alias can lead the loader into a skipped namespace through a
-        // different search root. Such a compile can use sources we did not hash.
-        std::string_view resolved(path);
+    if (frontend_session && frontend_session->cacheable && path) {
+        // Relative imports from a resolved link can reach files outside the
+        // walked trees. Only publish entries whose source reads were covered.
+        std::string resolved(path);
 #if defined(_WIN32)
         // Stage-1's realpath uses _fullpath on Windows, which preserves links.
         std::error_code error;
         const auto canonical = fs::canonical(path, error).generic_string();
         if (!error) resolved = canonical;
 #endif
-        if (std::ranges::any_of(frontend_session->skipped_bundled_roots, [&](const auto& root) {
-                return resolved.starts_with(root);
-            })) {
-            frontend_debug("source reached a skipped bundled root; disabling cache storage");
+        if (!frontend_session->fingerprinted_sources.contains(resolved) &&
+            !frontend_session->project->overlay.contains(fs::path(path).make_preferred().string())) {
+            frontend_debug("source outside frontend fingerprint; disabling cache storage");
             frontend_session->cacheable = false;
         }
     }
