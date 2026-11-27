@@ -91,6 +91,7 @@ struct Shard {
     std::uint32_t last_site_id;
     bool in_systemstack;
     bool stale;
+    bool missed_slots = false;
 };
 
 struct Evidence {

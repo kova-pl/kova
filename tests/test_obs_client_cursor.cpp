@@ -24,6 +24,37 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(KEEL_TEST_WRAP_CALLOC)
+extern "C" void* __real_calloc(std::size_t count, std::size_t size);
+#endif
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+static thread_local bool record_calloc_size = false;
+static thread_local std::size_t last_calloc_size = 0;
+static thread_local std::size_t fail_calloc_size = 0;
+static thread_local bool calloc_failed = false;
+
+#ifdef __APPLE__
+extern "C" void* calloc(std::size_t count, std::size_t size) {
+#else
+extern "C" void* __wrap_calloc(std::size_t count, std::size_t size) {
+#endif
+    if (record_calloc_size) last_calloc_size = count * size;
+    if (fail_calloc_size && count * size == fail_calloc_size) {
+        fail_calloc_size = 0;
+        calloc_failed = true;
+        return nullptr;
+    }
+#ifdef __APPLE__
+    return malloc_zone_calloc(malloc_default_zone(), count, size);
+#else
+    return __real_calloc(count, size);
+#endif
+}
+#endif
+
 namespace {
 
 using namespace keel::obs;
@@ -377,6 +408,7 @@ public:
     std::optional<std::uint64_t> lease_deadline;
     bool expire_on_reply = false;
     bool raw_stub = false;
+    keel_ws_sched_t* snapshot_scheduler = nullptr;
     bool wrong_request_id = false;
     std::uint32_t poll_count = 0;
     std::uint32_t fail_poll_at = 0;
@@ -397,6 +429,14 @@ public:
         switch (frame->opcode) {
             case Opcode::overview:
                 check(args.size() == 64, "bad overview request size");
+                if (snapshot_scheduler) {
+                    std::uint32_t length = 0;
+                    status = static_cast<Status>(keel_ws_sched_obs_snapshot(snapshot_scheduler, KEEL_OBS_OP_OVERVIEW,
+                        0, 0, reinterpret_cast<const std::uint8_t*>(credentials.build_id.data()),
+                        reinterpret_cast<std::uint8_t*>(payload.data()), &length));
+                    size = length;
+                    break;
+                }
                 if (raw_stub) {
                     put(std::span(payload), 20, std::uint32_t(1));
                     size = 24;
@@ -487,6 +527,72 @@ public:
 private:
     std::filesystem::path audit_;
 };
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+void test_missed_observation_slot() {
+    auto* calibration = keel_ws_sched_create(1, 1);
+    check(calibration != nullptr, "scheduler calibration setup failed");
+    // The first registry block is the last allocation on this spawn path.
+    record_calloc_size = true;
+    const auto baseline = keel_ws_sched_spawn(calibration, [](void*) {}, nullptr);
+    record_calloc_size = false;
+    keel_ws_sched_destroy(calibration);
+    check(baseline == KEEL_SPAWN_OK && last_calloc_size > 0, "could not identify the registry allocation");
+
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    auto* scheduler = keel_ws_sched_create(1, 2);
+    check(scheduler != nullptr, "scheduler setup failed");
+    auto* worker = keel_ws_sched_obs_worker(scheduler, 0);
+    std::atomic<unsigned> entered = 0;
+    Parked untracked{.site = 123, .entered = &entered};
+    Parked tracked{.site = 456, .entered = &entered};
+    fail_calloc_size = last_calloc_size;
+    const auto admission = keel_ws_sched_spawn(scheduler, park_task, &untracked);
+    check(calloc_failed && admission == KEEL_SPAWN_OK &&
+          keel_sched_obs_summary(worker, 0, 0, 0).missed_slots == 1,
+          "registry allocation failure rejected admission or was not counted");
+    check(keel_ws_sched_spawn(scheduler, park_task, &tracked) == KEEL_SPAWN_OK,
+          "scheduler did not recover registry allocation for a later admission");
+    wait_for([&] {
+        keel_ws_worker_stats_t stats{};
+        return entered.load(std::memory_order_acquire) == 2 &&
+               keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
+    }, "tasks did not park after registry allocation failure");
+
+    peer.snapshot_scheduler = scheduler;
+    const auto overview = client.overview(2048);
+    const auto json = inspect(overview, 2048);
+    const auto& missing = json.at("coverage").at("missing").items();
+    const auto& candidates = json.at("data").at("candidates").items();
+    check(overview.status == Status::partial && missing.size() == 1 &&
+          missing.front().text() == "scheduler_snapshot" && candidates.size() == 1 &&
+          candidates.front().at("last_site_id").number<unsigned>() == tracked.site,
+          "snapshot did not report the missed task or lost the tracked task");
+    keel_waker_wake(untracked.waker);
+    keel_waker_wake(tracked.waker);
+    keel_ws_sched_destroy(scheduler);
+    keel_waker_release(untracked.waker);
+    keel_waker_release(tracked.waker);
+
+    auto* local = keel_local_sched_create(1);
+    check(local != nullptr, "local scheduler setup failed");
+    bool ran = false;
+    calloc_failed = false;
+    fail_calloc_size = last_calloc_size;
+    const auto local_admission = keel_local_sched_spawn(local, [](void* arg) {
+        keel_coro_yield();
+        *static_cast<bool*>(arg) = true;
+    }, &ran);
+    check(calloc_failed && local_admission == KEEL_SPAWN_OK &&
+          keel_sched_obs_summary(keel_local_sched_obs_worker(local), 0, 0, 0).missed_slots == 1,
+          "local scheduler rejected or failed to report the untracked task");
+    check(keel_local_sched_wait_idle(local, 0) && ran, "untracked local task did not resume after yielding");
+    keel_local_sched_destroy(local);
+}
+#endif
 
 void test_funnel() {
     TempDirectory temp;
@@ -897,6 +1003,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         {"wire framing", test_wire},
         {"scheduler cursor and generation reuse", test_cursor},
         {"stalled worker summary", test_stale_worker},
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+        {"scheduler admission with observation allocation failure", test_missed_observation_slot},
+#endif
         {"progressive disclosure and causal edges", test_funnel},
         {"complete and cumulative token budget", test_budget},
         {"smaller continuation token cap", test_smaller_continuation_cap},

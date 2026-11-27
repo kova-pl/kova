@@ -289,9 +289,12 @@ std::optional<Evidence> decode_evidence(Bytes bytes) {
         shard.running_since_mono_ns = in.get<std::uint64_t>();
         shard.last_site_id = in.get<std::uint32_t>();
         const auto flags = in.get<std::uint32_t>();
-        if (flags > 3) return std::nullopt;
-        shard.in_systemstack = (flags & 1) != 0;
-        shard.stale = (flags & 2) != 0;
+        constexpr std::uint32_t valid_shard_flags = KEEL_OBS_SHARD_IN_SYSTEMSTACK |
+            KEEL_OBS_SHARD_STALE | KEEL_OBS_SHARD_MISSED_SLOTS;
+        if (flags & ~valid_shard_flags) return std::nullopt;
+        shard.in_systemstack = (flags & KEEL_OBS_SHARD_IN_SYSTEMSTACK) != 0;
+        shard.stale = (flags & KEEL_OBS_SHARD_STALE) != 0;
+        shard.missed_slots = (flags & KEEL_OBS_SHARD_MISSED_SLOTS) != 0;
         result.shards.push_back(shard);
     }
     for (std::size_t i = 0; i < entities; ++i) {
@@ -390,6 +393,9 @@ Response render(const Envelope& envelope, std::string_view data, std::string_vie
                              ",\"last_site\":" + std::to_string(shard.last_site_id) +
                              ",\"in_systemstack\":" + (shard.in_systemstack ? "true}" : "false}"));
             if (shard.stale) missing.push_back(quote("worker:" + std::to_string(shard.worker_id)));
+        }
+        if (std::ranges::any_of(evidence->shards, &Shard::missed_slots)) {
+            missing.emplace_back("\"scheduler_snapshot\"");
         }
         if (evidence->dropped) missing.emplace_back("\"ring_history\"");
     }
@@ -509,7 +515,10 @@ std::optional<std::size_t> encode_evidence(const Evidence& evidence, MutableByte
         writer.put(shard.epoch);
         writer.put(shard.running_since_mono_ns);
         writer.put(shard.last_site_id);
-        writer.put(static_cast<std::uint32_t>((shard.in_systemstack ? 1 : 0) | (shard.stale ? 2 : 0)));
+        writer.put(static_cast<std::uint32_t>(
+            (shard.in_systemstack ? KEEL_OBS_SHARD_IN_SYSTEMSTACK : 0u) |
+            (shard.stale ? KEEL_OBS_SHARD_STALE : 0u) |
+            (shard.missed_slots ? KEEL_OBS_SHARD_MISSED_SLOTS : 0u)));
     }
     for (const auto& entity : evidence.entities) {
         writer.put(entity.entity_id);
