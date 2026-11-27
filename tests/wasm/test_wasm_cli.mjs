@@ -504,6 +504,25 @@ async function nestedSuspension(compiler, work) {
   runtime.keel_wasm_free_bytes(slot)
 }
 
+async function stage1ComptimeLoop(compiler, work) {
+  const input = join(work, "stage1-loop.keel")
+  await writeFile(input, `package stage1_loop
+fn main() -> i64 {
+    let mut total = 39
+    comptime for i in 0..3 { total += i }
+    return total
+}
+`)
+  const output = join(work, "stage1-loop")
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 async function selectiveLazyType(compiler, work) {
   const input = join(work, "selective.keel")
   await writeFile(join(work, "widgets.keel"), `package widgets
@@ -702,6 +721,10 @@ for (const compiler of compilers) {
         await layered(compiler, work, t)
         await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t))
         await nestedSuspension(compiler, work)
+        const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
+        assert.ifError(version.error)
+        if (version.status === 0 && version.stdout.includes("(stage1 self-hosted)"))
+          await t.test("Stage-1 compile-time loop in a layered app", () => stage1ComptimeLoop(compiler, work))
         await selectiveLazyType(compiler, work)
         await genericHomes(compiler, work)
         await entryResultLayouts(compiler, work)
