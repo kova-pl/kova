@@ -34,7 +34,6 @@
 #include "keel/runtime/rt_perf_counters.h"
 
 #if __has_include("keel/codegen/debug_decode.hpp")
-#include "keel/codegen/debug_decode.hpp"
 #define KEEL_HAS_DEBUG_DECODE 1
 #endif
 
@@ -364,6 +363,17 @@ void set_release_symbols(BackendOptions& options, build::ReleaseSymbols mode) {
     if constexpr (requires { typename BackendOptions::ReleaseSymbols; }) {
         using Symbols = typename BackendOptions::ReleaseSymbols;
         options.release_symbols = mode == build::ReleaseSymbols::LineTables ? Symbols::LineTables : Symbols::None;
+    }
+}
+
+template<class Backend>
+bool link_native_executable(const std::string& object, const std::string& executable,
+                            std::string& error, const std::vector<std::string>& libraries,
+                            const codegen::CodegenOptions& options) {
+    if constexpr (requires { Backend::link_executable(object, executable, error, libraries, options); }) {
+        return Backend::link_executable(object, executable, error, libraries, options);
+    } else {
+        return Backend::link_executable(object, executable, error, libraries);
     }
 }
 
@@ -2168,7 +2178,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
         : eff.shared_library
         ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
-        : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
+        : link_native_executable<codegen::LlvmBackend>(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts);
     std::error_code ec;
     fs::remove(obj_path, ec);
     if (!linked) {
@@ -4045,6 +4055,25 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
 
 extern "C" int64_t keel_host_valid_test_seed(const char* seed) {
     return seed && build::parse_cli_uint(seed).has_value();
+}
+
+extern "C" int64_t keel_host_link_release_kir(const char* kir, const char* output, const char* object,
+                                              int64_t opt_level, int64_t self_link, const char* libraries,
+                                              int64_t verify, int64_t retain) {
+    // The mode makes the lookup dependent so the same driver also builds
+    // with the bootstrap backend before Lane 0A's ABI is present.
+    const auto link = [&](auto line_tables) {
+        if constexpr (requires {
+            keel_backend_link_kir_with_symbols(kir, output, object, opt_level, self_link, libraries,
+                                              verify, retain, line_tables);
+        }) {
+            return keel_backend_link_kir_with_symbols(kir, output, object, opt_level, self_link, libraries,
+                                                      verify, retain, line_tables);
+        } else {
+            return keel_backend_link_kir_ex(kir, output, object, opt_level, self_link, libraries, verify, retain);
+        }
+    };
+    return link(int64_t{1});
 }
 
 extern "C" int64_t keel_host_run_test(const char* executable, const char* cwd,
