@@ -157,6 +157,7 @@ bool is_allowed_external(StringRef name) {
 struct Sink {
     Module& module;
     LLVMContext& ctx;
+    bool compact_wasm;
     PointerType* ptr_ty;
     IntegerType* word_ty;
     IntegerType* i64_ty;
@@ -190,9 +191,10 @@ struct Sink {
     unsigned name_sequence = 0;
     DenseMap<Function*, GlobalVariable*> name_globals;
 
-    explicit Sink(Module& mod)
+    explicit Sink(Module& mod, bool compact = false)
         : module(mod),
           ctx(mod.getContext()),
+          compact_wasm(compact),
           ptr_ty(PointerType::get(mod.getContext(), 0)),
           word_ty(mod.getDataLayout().getIntPtrType(mod.getContext())),
           i64_ty(Type::getInt64Ty(mod.getContext())),
@@ -380,7 +382,9 @@ struct CloneContext {
     bool has_out;
     Argument* out_arg;
 
-    unsigned next_point() { return ++suspend_id; }
+    void mark_suspend(IRBuilder<>& builder) {
+        if (header) builder.CreateCall(sink.set_point, {header, builder.getInt32(++suspend_id)});
+    }
 };
 
 void rewrite_primitive(CallInst* call, CloneContext& ctx) {
@@ -403,7 +407,7 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
         auto* wait = BasicBlock::Create(ctx_llvm, "sl.chunk.wait", ctx.clone);
         builder.CreateCondBr(builder.CreateIsNull(pending), cont_block, wait);
         IRBuilder<> suspend(wait);
-        suspend.CreateCall(sink.set_point, {ctx.header, suspend.getInt32(ctx.next_point())});
+        ctx.mark_suspend(suspend);
         emit_suspend_switch(suspend, sink.coro_suspend, ctx.suspend, ctx.cleanup, retry);
         call->eraseFromParent();
         return;
@@ -411,8 +415,7 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
 
     if (name == "keel_coro_yield") {
         builder.CreateCall(sink.yield_arm, {});
-        builder.CreateCall(sink.set_point,
-                           {ctx.header, builder.getInt32(ctx.next_point())});
+        ctx.mark_suspend(builder);
         emit_suspend_switch(builder, sink.coro_suspend, ctx.suspend, ctx.cleanup, cont_block);
         call->eraseFromParent();
         return;
@@ -430,7 +433,7 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
 
         IRBuilder<> arm(arm_block);
         arm.CreateCall(sink.sleep_arm, {ns});
-        arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
+        ctx.mark_suspend(arm);
         emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
 
         IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
@@ -458,8 +461,7 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     arm.CreateCondBr(armed_pending, arm_suspend, cont_block);
 
     IRBuilder<> arm_suspend_builder(arm_suspend);
-    arm_suspend_builder.CreateCall(sink.set_point,
-                                   {ctx.header, arm_suspend_builder.getInt32(ctx.next_point())});
+    ctx.mark_suspend(arm_suspend_builder);
     emit_suspend_switch(arm_suspend_builder, sink.coro_suspend, ctx.suspend, ctx.cleanup,
                         cont_block);
 
@@ -509,7 +511,7 @@ void rewrite_nested_call(CallInst* call, Function* original_callee, Function* ch
     child_cleanup_builder.CreateBr(ctx.cleanup);
 
     IRBuilder<> arm(arm_block);
-    arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
+    ctx.mark_suspend(arm);
     // Resume re-checks the child; the child itself is created exactly once.
     emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, child_cleanup, step_block);
 
@@ -579,13 +581,13 @@ CloneContext create_clone(Function* original, Sink& sink, bool explicit_slab) {
 
     IRBuilder<> builder(entry);
     Value* null_ptr = ConstantPointerNull::get(sink.ptr_ty);
-    AllocaInst* header = builder.CreateAlloca(sink.header_ty, nullptr, "sl.hdr");
+    AllocaInst* header = sink.compact_wasm ? nullptr : builder.CreateAlloca(sink.header_ty, nullptr, "sl.hdr");
     Value* id = builder.CreateCall(sink.coro_id, {builder.getInt32(0), null_ptr, null_ptr, null_ptr});
     Value* size = builder.CreateCall(sink.coro_size, {});
     Value* slab = explicit_slab ? static_cast<Value*>(clone->getArg(0)) : null_ptr;
     Value* context_frame = explicit_slab ? static_cast<Value*>(clone->getArg(1)) : null_ptr;
     Value* memory = nullptr;
-    if (explicit_slab) {
+    if (explicit_slab && !sink.compact_wasm) {
         auto* implicit = BasicBlock::Create(ctx, "sl.alloc.current", clone);
         auto* supplied = BasicBlock::Create(ctx, "sl.alloc.slab", clone);
         auto* merge = BasicBlock::Create(ctx, "sl.alloc.done", clone);
@@ -604,9 +606,11 @@ CloneContext create_clone(Function* original, Sink& sink, bool explicit_slab) {
         memory = builder.CreateCall(sink.frame_alloc, {size});
     }
     Value* handle = builder.CreateCall(sink.coro_begin, {id, memory});
-    GlobalVariable* name_global = sink.function_name(original->getName());
-    builder.CreateCall(sink.frame_push,
-                       {header, name_global, builder.CreateZExtOrTrunc(size, sink.i32_ty)});
+    if (header) {
+        auto* name_global = sink.function_name(original->getName());
+        builder.CreateCall(sink.frame_push,
+                           {header, name_global, builder.CreateZExtOrTrunc(size, sink.i32_ty)});
+    }
     Value* initial = builder.CreateCall(
         sink.coro_suspend, {ConstantTokenNone::get(ctx), builder.getFalse()});
     // The ramp function branches on `-1` for the initial suspend; that path
@@ -616,8 +620,8 @@ CloneContext create_clone(Function* original, Sink& sink, bool explicit_slab) {
     initial_switch->addCase(builder.getInt8(1), cleanup);
 
     IRBuilder<> cleanup_builder(cleanup);
-    cleanup_builder.CreateCall(sink.frame_pop, {header});
-    if (explicit_slab) {
+    if (header) cleanup_builder.CreateCall(sink.frame_pop, {header});
+    if (explicit_slab && !sink.compact_wasm) {
         auto* implicit = BasicBlock::Create(ctx, "sl.free.current", clone);
         auto* supplied = BasicBlock::Create(ctx, "sl.free.slab", clone);
         cleanup_builder.CreateCondBr(cleanup_builder.CreateIsNull(slab), implicit, supplied);
@@ -810,7 +814,7 @@ void rewrite_poll_call(CallInst* call, Function& original, Function* poll, Clone
     builder.CreateBr(ctx.cleanup);
 
     builder.SetInsertPoint(pending);
-    builder.CreateCall(sink.set_point, {ctx.header, builder.getInt32(ctx.next_point())});
+    ctx.mark_suspend(builder);
     emit_suspend_switch(builder, sink.coro_suspend, ctx.suspend, cancel, step);
 
     if (!call->getType()->isVoidTy()) {
@@ -862,7 +866,8 @@ std::unordered_set<std::string> infer_stackless_functions(llvm::Module& module) 
     return names;
 }
 
-bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out, bool wasm_entry) {
+bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out,
+                                  bool wasm_entry, bool compact_wasm) {
     Analysis analysis;
     analyze_module(module, analysis);
     SmallVector<Function*, 16> annotated, spawn_roots;
@@ -885,7 +890,7 @@ bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::s
     }
     if (annotated.empty() && spawn_roots.empty()) return true;
 
-    Sink sink(module);
+    Sink sink(module, compact_wasm);
     DenseMap<Function*, Function*> polls, clones;
     DenseSet<Function*> explicit_slab;
     SmallVector<Function*, 32> ordered;

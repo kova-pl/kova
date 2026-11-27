@@ -5,28 +5,19 @@ package std.cache
 import std.internal.opaque.{OpaqueHandle}
 import std.json
 
-struct NativeCacheBlock {
-    address: i64,
-    generation: u64,
-}
-
-extern "c" fn keel_chunk_mgr_create(bytes: i64) -> i64
-extern "c" fn keel_chunk_mgr_alloc(handle: i64, bytes: i64) -> NativeCacheBlock
-extern "c" fn keel_chunk_mgr_dispose(handle: i64) -> void
-extern "c" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
+extern "c" fn keel_chunk_mgr_alloc_bytes(handle: usize, bytes: usize) -> usize
+extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
 extern "c" fn memset(address: i64, byte: i32, bytes: i64) -> i64
 
 fn cache_page_words() -> i64 { return 4096 }
 
 fn read_cache_word(address: i64) -> i64 {
-    return unsafe { keel_atomic_i64_fetch_add(address, 0, 0) }
+    return unsafe { ptr_load[i64](address, 0) }
 }
 
 fn write_cache_word(address: i64, value: i64) -> void {
-    // Each block has one owner. Widen the difference before reducing to
-    // the modulo-64-bit delta used by the runtime atomic operation.
-    let change = (value as i128) - (read_cache_word(address) as i128)
-    let _previous = unsafe { keel_atomic_i64_fetch_add(address, change as i64, 0) }
+    unsafe { ptr_store[i64](address, 0, value) }
 }
 
 struct CachePageTag {}
@@ -57,12 +48,12 @@ impl CacheWordStorage {
             let budget = if wanted < 4096 { 4096 } else if wanted > 65536 { 65536 } else { wanted }
             let chunk = unsafe { keel_chunk_mgr_create(budget) }
             assert_eq(if chunk != 0 { 1 } else { 0 }, 1)
-            let raw = unsafe { keel_chunk_mgr_alloc(chunk, bytes) }
-            assert_eq(if raw.address != 0 { 1 } else { 0 }, 1)
-            let _cleared = unsafe { memset(raw.address, 0, bytes) }
-            write_cache_word(raw.address, chunk)
-            write_cache_word(raw.address + 8, head)
-            head = raw.address
+            let address = unsafe { keel_chunk_mgr_alloc_bytes(chunk, bytes as usize) } as i64
+            assert_eq(if address != 0 { 1 } else { 0 }, 1)
+            let _cleared = unsafe { memset(address, 0, bytes) }
+            write_cache_word(address, chunk as i64)
+            write_cache_word(address + 8, head)
+            head = address
         }
         return CacheWordStorage { head: OpaqueHandle[CachePageTag].from_raw(head), size: count }
     }
@@ -88,7 +79,7 @@ impl CacheWordStorage {
         while page != 0 {
             let next = read_cache_word(page + 8)
             let chunk = read_cache_word(page)
-            unsafe { keel_chunk_mgr_dispose(chunk) }
+            unsafe { keel_chunk_mgr_dispose(chunk as usize) }
             page = next
         }
     }

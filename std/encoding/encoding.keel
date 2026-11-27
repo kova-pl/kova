@@ -67,13 +67,21 @@ impl ByteBuilder {
     }
 
     fn push(self, byte: u8) -> ByteBuilder {
-        let shift = (self.size * 8) as u128
-        return ByteBuilder { packed: self.packed | ((byte as u128) << shift), size: self.size + 1 }
+        // Shift within a word so WebAssembly needs no 128-bit shift helper.
+        let shift = ((self.size & 7) * 8) as u64
+        let word = ((byte as u64) << shift) as u128
+        let value = if self.size < 8 { word } else { word << 64 }
+        return ByteBuilder { packed: self.packed | value, size: self.size + 1 }
     }
 
     fn finish(self) -> ByteString {
         return ByteString { source: ByteSource.Packed, text: "", size: self.size, packed: self.packed, address: 0 }
     }
+}
+
+fn packed_byte(packed: u128, index: i64) -> u8 {
+    let word = if index < 8 { packed as u64 } else { (packed >> 64) as u64 }
+    return (word >> (((index & 7) * 8) as u64)) as u8
 }
 
 fn encoding_byte(s: String, index: i64) -> i64 {
@@ -113,7 +121,7 @@ impl ByteString {
             return None
         }
         let byte = match self.source {
-            ByteSource.Packed => (self.packed >> ((index * 8) as u128)) as u8,
+            ByteSource.Packed => packed_byte(self.packed, index),
             ByteSource.Text => byte_at_address(self.address, index) as u8,
             ByteSource.Hex => hex_pair_at(self.address, index * 2) as u8,
             ByteSource.Base64 => base64_byte_at(self.address, index) as u8,

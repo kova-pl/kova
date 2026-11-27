@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import {createHash} from "node:crypto"
 import {readFile} from "node:fs/promises"
 import test from "node:test"
 import {gzipSync} from "node:zlib"
@@ -19,7 +20,7 @@ const bytes = contents => [...leb(contents.length), ...contents]
 const string = text => bytes([...new TextEncoder().encode(text)])
 const section = (kind, payload) => [kind, ...bytes(payload)]
 
-function makeChunk({dependency, seed, memorySize = 4, memoryAlign = 2, tableAlign = 0, runtime = false}) {
+function makeChunk({dependency, seed, memorySize = 4, memoryAlign = 2, tableAlign = 0, runtime = false, useRuntime = false}) {
   const getMemoryBase = [0x23, 0]
   const getTableBase = [0x23, 1]
   const load = [0x28, 2, 0]
@@ -42,8 +43,12 @@ function makeChunk({dependency, seed, memorySize = 4, memoryAlign = 2, tableAlig
     functions.push(["readDependency", 0, [0x10, 0, ...load]])
   }
   if (runtime) functions.push(["keel_wasm_wake", 1, functions[3][2]])
+  if (useRuntime) {
+    imports.push([...string("env"), ...string("read"), 0, 0])
+    functions.push(["readRuntime", 0, [0x10, Number(Boolean(dependency))]])
+  }
 
-  const firstFunction = Number(Boolean(dependency))
+  const firstFunction = Number(Boolean(dependency)) + Number(useRuntime)
   const memoryInfo = [memorySize, memoryAlign, 1, tableAlign].flatMap(leb)
   return Uint8Array.of(
     0, 97, 115, 109, 1, 0, 0, 0,
@@ -193,4 +198,37 @@ test("host rejects unterminated chunk IDs and cancels untracked waits", async ()
   host.chunk_wait(0, 29, -1)
   await new Promise(setImmediate)
   assert.deepEqual(canceled, [29])
+})
+
+test("external runtime packs share env and fetch verifies SRI", async () => {
+  const core = "keel:keel_rt_core@00", gc = "keel:keel_rt_gc@01", app = "keel:app@02"
+  const staticURL = "https://cdn.example/wasm/gc.wasm"
+  const files = {
+    "https://app.example/core.wasm": makeChunk({seed: 1, runtime: true}),
+    [staticURL]: makeChunk({seed: 42}),
+    "https://app.example/app.wasm": makeChunk({seed: 3, useRuntime: true}),
+  }
+  const digest = binary => "sha256-" + createHash("sha256").update(binary).digest("base64")
+  const map = {
+    entry: app,
+    imports: {[core]: "core.wasm", [gc]: staticURL, [app]: "app.wasm"},
+    preload: {[gc]: [core], [app]: [core, gc]},
+    integrity: {[gc]: digest(files[staticURL])},
+  }
+  let corrupt = true
+  const loader = await createLoader(map, {
+    baseURL: "https://app.example/importmap.json",
+    fetch(url, options) {
+      const binary = files[url.href]
+      assert.ok(binary, url.href)
+      assert.equal(options.integrity, url.href === staticURL ? map.integrity[gc] : undefined)
+      const body = url.href === staticURL && corrupt ? makeChunk({seed: 41}) : binary
+      return fetch("data:application/wasm;base64," + Buffer.from(body).toString("base64"), options)
+    },
+  })
+  await assert.rejects(loader.loadChunk(app), /integrity|fetch failed/i)
+  corrupt = false
+  const entry = await loader.loadChunk(app, 99)
+  assert.equal(entry.readRuntime(), 42, "app sees the optional pack's env export")
+  assert.equal(loader.ensureLoaded(core).read(), 99, "wake remains bound to core")
 })

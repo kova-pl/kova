@@ -12,6 +12,16 @@
 
 namespace keel::build {
 
+std::optional<int> parse_opt_flag(std::string_view flag) {
+    if (flag.starts_with("--opt=")) flag.remove_prefix(6);
+    else if (flag.starts_with("-O")) flag.remove_prefix(2);
+    else return std::nullopt;
+    if (flag == "0" || flag == "2" || flag == "3") return flag.front() - '0';
+    if (flag == "s") return opt_size;
+    if (flag == "z") return opt_min_size;
+    return std::nullopt;
+}
+
 bool TargetTriple::parse(const std::string& triple, TargetTriple& out) {
     size_t p1 = triple.find('-');
     if (p1 == std::string::npos) return false;

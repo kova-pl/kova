@@ -24,7 +24,10 @@ struct Options {
     std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
-    int opt_level = -1;
+    int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
+    bool wasm_debug = false;
+    std::string wasm_static_manifest;
+    std::string wasm_base_url;
     std::string init_mode = "bin";
     std::string target_triple = "x86_64-linux-gnu";
     bool system_libs = false;

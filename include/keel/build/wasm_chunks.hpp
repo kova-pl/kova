@@ -1,9 +1,12 @@
 #pragma once
 
 #include "keel/build/registry.hpp"
+#include "keel/build/options.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -13,7 +16,28 @@
 namespace keel::build {
 
 enum class WasmChunkMode { Single, Layered };
-enum class WasmLayer { L0, L1, L2 };
+enum class WasmLayer { L0, L0Std, L1, L2 };
+
+inline constexpr std::array<std::string_view, 16> wasm_standard_packages{
+    "std_core", "std.alloc", "std.mem", "std.bytes", "std.collections", "std.json",
+    "std.err", "std.fmt", "std.iter", "std.encoding", "std.regex", "std.url",
+    "std.text", "std.compress", "std.cache", "std.internal.opaque",
+};
+inline constexpr std::array<std::string_view, 6> wasm_runtime_packages{
+    "keel_rt_core", "keel_rt_gc", "keel_rt_collections", "keel_rt_bytes", "keel_rt_err", "keel_rt_debug",
+};
+
+inline bool is_wasm_standard_package(std::string_view name) {
+    return std::ranges::find(wasm_standard_packages, name) != wasm_standard_packages.end();
+}
+
+inline bool is_wasm_runtime_package(std::string_view name) {
+    return std::ranges::find(wasm_runtime_packages, name) != wasm_runtime_packages.end();
+}
+
+inline bool is_wasm_base_package(std::string_view name) {
+    return is_wasm_runtime_package(name) || is_wasm_standard_package(name);
+}
 
 struct WasmPackage {
     std::string name;
@@ -31,6 +55,34 @@ struct WasmChunk {
     std::string url;
     std::vector<std::string> dependencies;  // Direct eager package names.
     std::vector<std::string> preload;       // Transitive eager logical IDs in dependency order.
+    bool external = false;
+    std::string integrity;
+
+    [[nodiscard]] bool is_base() const { return layer == WasmLayer::L0 || layer == WasmLayer::L0Std; }
+    [[nodiscard]] int optimization(int app_opt) const { return is_base() ? opt_min_size : app_opt; }
+};
+
+struct WasmStaticPackage {
+    std::string logical_id;
+    std::string semantic_fingerprint;
+    std::string key;
+    std::string url;
+    std::string sha256;
+    std::string integrity;
+    std::vector<std::string> preload;
+};
+
+struct WasmStaticManifest {
+    static constexpr std::string_view schema = "keel.wasm-static-manifest.v1";
+
+    std::string target;
+    std::string abi_fingerprint;
+    std::string base_url;
+    std::map<std::string, WasmStaticPackage> packages;
+
+    [[nodiscard]] std::string json() const;
+    [[nodiscard]] static WasmStaticManifest parse(std::string_view json);
+    [[nodiscard]] static std::string sri(std::string_view sha256);
 };
 
 struct WasmChunkPlan {
@@ -42,6 +94,13 @@ struct WasmChunkPlan {
     int opt_level;
     std::map<std::string, WasmChunk> chunks;
     std::vector<std::string> order;
+
+    void apply_static_manifest(const WasmStaticManifest& manifest, std::string_view target,
+                               std::string_view base_url_override = {});
+
+    [[nodiscard]] auto materialized_order() const {
+        return order | std::views::filter([this](const std::string& name) { return !chunks.at(name).external; });
+    }
 
     // The dependency order is part of the loader protocol. All requests can
     // start together, while imports must be instantiated before their callers.
@@ -86,7 +145,18 @@ struct WasmChunkPlan {
             }
             json += ']';
         }
-        return json + "}}\n";
+        json += '}';
+        comma = false;
+        for (const auto& [name, chunk] : chunks) {
+            if (chunk.integrity.empty()) continue;
+            json += comma ? "," : ",\"integrity\":{";
+            comma = true;
+            quote(chunk.logical_id);
+            json += ':';
+            quote(chunk.integrity);
+        }
+        if (comma) json += '}';
+        return json + "}\n";
     }
 };
 
@@ -114,11 +184,10 @@ struct WasmMonoHome {
 
 class WasmChunkPlanner {
 public:
-    // Include both L0 packages in packages. Their artifact names are pinned by
-    // the toolchain's runtime ABI and std_core contract, respectively.
+    // The runtime is required. An empty entry plans a base pack with no application.
     [[nodiscard]] static WasmChunkPlan plan(std::string entry, std::string target_abi_fingerprint,
                                            int opt_level, std::vector<WasmPackage> packages) {
-        if (!valid_fingerprint(target_abi_fingerprint) || (opt_level != 0 && opt_level != 2 && opt_level != 3))
+        if (!valid_fingerprint(target_abi_fingerprint) || !valid_opt_level(opt_level))
             throw std::invalid_argument("invalid WASM target ABI fingerprint or optimization level");
         WasmChunkPlan result{std::move(entry), std::move(target_abi_fingerprint), opt_level, {}, {}};
         std::set<std::string> routes;
@@ -130,18 +199,22 @@ public:
             sort_unique(package.eager_imports);
             sort_unique(package.lazy_imports);
             routes.insert(package.lazy_imports.begin(), package.lazy_imports.end());
-            result.chunks.emplace(name, WasmChunk{std::move(package), WasmLayer::L1, {}, {}, {}, {}, {}});
+            result.chunks.emplace(name, WasmChunk{std::move(package), WasmLayer::L1, {}, {}, {}, {}, {}, false, {}});
         }
-        if (!result.chunks.contains(result.entry) || !result.chunks.contains(WasmChunkPlan::runtime.data()) ||
-            !result.chunks.contains(WasmChunkPlan::std_core.data()) || is_base(result.entry) ||
-            routes.contains(result.entry) || std::ranges::any_of(routes, is_base))
-            throw std::invalid_argument("WASM chunk plan needs distinct entry, L0 and lazy route packages");
+        if (!result.chunks.contains(WasmChunkPlan::runtime.data()) ||
+            (!result.entry.empty() && (!result.chunks.contains(result.entry) ||
+                !result.chunks.contains(WasmChunkPlan::std_core.data()))) ||
+            is_wasm_base_package(result.entry) || routes.contains(result.entry) ||
+            std::ranges::any_of(routes, is_wasm_base_package))
+            throw std::invalid_argument("WASM chunk plan needs distinct entry, base and lazy route packages");
         for (auto& [name, chunk] : result.chunks) {
-            if (is_base(name)) chunk.layer = WasmLayer::L0;
+            if (is_wasm_runtime_package(name)) chunk.layer = WasmLayer::L0;
+            else if (is_wasm_standard_package(name)) chunk.layer = WasmLayer::L0Std;
+            else if (result.entry.empty()) throw std::invalid_argument("application package in WASM base plan");
             else if (name == result.entry || routes.contains(name)) chunk.layer = WasmLayer::L2;
             chunk.dependencies = chunk.package.eager_imports;
             if (name != WasmChunkPlan::runtime) {
-                chunk.dependencies.emplace_back(name == WasmChunkPlan::std_core ?
+                chunk.dependencies.emplace_back(chunk.layer == WasmLayer::L0 || name == WasmChunkPlan::std_core ?
                     WasmChunkPlan::runtime : WasmChunkPlan::std_core);
                 sort_unique(chunk.dependencies);
             }
@@ -171,13 +244,12 @@ public:
                 direct.push_back(dependency.package.semantic_fingerprint);
             }
             for (const auto& dep : chunk.package.lazy_imports) {
-                if (chunk.layer == WasmLayer::L0 || !result.chunks.contains(dep))
+                if (chunk.is_base() || !result.chunks.contains(dep))
                     throw std::invalid_argument("invalid lazy WASM import `" + name + "` -> `" + dep + "`");
                 direct.push_back(result.chunks.at(dep).package.semantic_fingerprint);
             }
-            // L0 artifacts are built at the toolchain's fixed optimization level.
             chunk.key = chunk_key(result.target_abi_fingerprint,
-                                  chunk.layer == WasmLayer::L0 ? 3 : opt_level, chunk.package.sources,
+                                  chunk.optimization(opt_level), chunk.package.sources,
                                   std::move(direct));
             auto stem = name;
             std::ranges::replace(stem, '.', '_');
@@ -193,7 +265,7 @@ public:
             done.insert(name);
             result.order.push_back(name);
         };
-        for (const auto layer : {WasmLayer::L0, WasmLayer::L1, WasmLayer::L2})
+        for (const auto layer : {WasmLayer::L0, WasmLayer::L0Std, WasmLayer::L1, WasmLayer::L2})
             for (const auto& [name, chunk] : result.chunks)
                 if (chunk.layer == layer) visit(visit, name);
         return result;
@@ -264,9 +336,6 @@ public:
     }
 
 private:
-    static bool is_base(std::string_view name) {
-        return name == WasmChunkPlan::runtime || name == WasmChunkPlan::std_core;
-    }
     static bool valid_package(std::string_view name) {
         return !name.empty() && name.front() != '.' && name.back() != '.' &&
             name.find("..") == std::string_view::npos &&

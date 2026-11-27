@@ -1,5 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "llvm_stackless.hpp"
+#include "keel/build/options.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
@@ -25,6 +27,9 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
+#include <llvm/Object/Archive.h>
+#include <llvm/Object/Wasm.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
@@ -197,7 +202,8 @@ llvm::Triple normalized_target(std::string_view target_triple) {
 std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view target_triple,
                                                            llvm::OptimizationLevel level,
                                                            std::string& error_out,
-                                                           std::string split_dwarf_file = {}) {
+                                                           std::string split_dwarf_file = {},
+                                                           bool shared_library = false) {
     ensure_targets_initialized();
     auto triple = normalized_target(target_triple);
     std::string target_err;
@@ -207,16 +213,20 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view targ
         return nullptr;
     }
     const auto opt_level = level == llvm::OptimizationLevel::O3 ? llvm::CodeGenOptLevel::Aggressive
-                           : level == llvm::OptimizationLevel::O2 ? llvm::CodeGenOptLevel::Default
-                                                                  : llvm::CodeGenOptLevel::None;
+                           : level == llvm::OptimizationLevel::O0 ? llvm::CodeGenOptLevel::None
+                                                                  : llvm::CodeGenOptLevel::Default;
     const std::string cpu = triple.isAArch64() && triple.isOSDarwin() ? "apple-m1" : "generic";
     llvm::TargetOptions options;
+    const bool wasm = triple.isWasm();
+    options.FunctionSections = wasm;
+    options.DataSections = wasm;
     if (!split_dwarf_file.empty()) {
         options.MCOptions.SplitDwarfFile = std::move(split_dwarf_file);
         options.MCOptions.DwarfVersion = 5;
     }
     std::unique_ptr<llvm::TargetMachine> tm(
-        target->createTargetMachine(triple, cpu, "", options, llvm::Reloc::PIC_,
+        target->createTargetMachine(triple, cpu, wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "",
+                                    options, wasm && !shared_library ? llvm::Reloc::Static : llvm::Reloc::PIC_,
                                     std::nullopt, opt_level));
     if (!tm) error_out = "LLVM failed to create TargetMachine";
     return tm;
@@ -315,6 +325,7 @@ private:
     const sema::TypePool& tp_;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
+    std::string_view current_package_;
     bool release_opt_;
     bool internalize_;
     bool shared_library_;
@@ -1406,6 +1417,7 @@ private:
     }
 
     void emit_function(const ir::IrFunction& fn) {
+        current_package_ = fn.package_name;
         last_uses_ = ir::analyze_last_uses(fn);
         borrowed_array_slots_.clear();
         cleanup_nodes_.clear();
@@ -3196,8 +3208,11 @@ private:
                         }
                         args.push_back(av);
                     }
-                    if (const auto* chunk = wasm_chunk(); e.lazy_import && chunk && chunk->lazy_modules) {
-                        if (const auto it = chunk->lazy_modules->find(target); it != chunk->lazy_modules->end()) {
+                    if (const auto* chunk = wasm_chunk(); chunk && chunk->lazy_modules) {
+                        const auto it = chunk->lazy_modules->find(target);
+                        // Stage-1 KIR supplies the package graph instead of per-call lazy markers.
+                        if (it != chunk->lazy_modules->end() && (e.lazy_import || (chunk->stage1_abi &&
+                            !it->second.starts_with("keel:" + std::string(current_package_) + "@")))) {
                             const auto require = llvm_mod_->getOrInsertFunction(kWasmRequireChunk, void_ty(), ptr_ty());
                             builder_.CreateCall(require, {builder_.CreateGlobalString(it->second)});
                         }
@@ -4186,6 +4201,9 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
         case 0: return llvm::OptimizationLevel::O0;
         case 2: return llvm::OptimizationLevel::O2;
         case 3: return llvm::OptimizationLevel::O3;
+        // LLVM 23 uses function attributes for the size-optimized O2 pipelines.
+        case build::opt_size:
+        case build::opt_min_size: return llvm::OptimizationLevel::O2;
         default:
             error_out = "unsupported optimization level: " + std::to_string(opts.opt_level);
             return std::nullopt;
@@ -4215,7 +4233,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                bool release_opt = false,
                                                std::string split_dwarf_file = {},
                                                bool shared_library = false,
-                                               const KirModuleContracts* contracts = nullptr) {
+                                               const KirModuleContracts* contracts = nullptr,
+                                               bool wasm_debug = false) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize, shared_library, contracts,
@@ -4277,10 +4296,19 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         error_out = "KIR may_suspend contracts require stackless lowering";
         return nullptr;
     }
+    const bool optimize_size = opt_level == build::opt_size || opt_level == build::opt_min_size;
+    if (optimize_size) {
+        for (auto& fn : *module) {
+            if (fn.isDeclaration() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+            fn.addFnAttr(llvm::Attribute::OptimizeForSize);
+            if (opt_level == build::opt_min_size) fn.addFnAttr(llvm::Attribute::MinSize);
+        }
+    }
     if (legacy_stackless || has_effect_contracts) {
         const auto* chunk = contracts ? contracts->wasm_chunk : nullptr;
+        const bool compact_wasm = module->getTargetTriple().isWasm() && optimize_size && !wasm_debug;
         if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out,
-                                        chunk && chunk->exports.contains("main"))) return nullptr;
+                                        chunk && chunk->exports.contains("main"), compact_wasm)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
@@ -4291,7 +4319,12 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
             if (fn.isDeclaration()) {
                 if (const auto it = chunk->imports.find(name.str()); it != chunk->imports.end()) {
                     fn.addFnAttr("wasm-import-module", it->second);
-                    fn.addFnAttr("wasm-import-name", fn.getName());
+                    auto provider = std::string_view(it->second);
+                    if (provider.starts_with("keel:")) provider.remove_prefix(5);
+                    if (chunk->stage1_abi && build::is_wasm_standard_package(provider.substr(0, provider.find('@'))))
+                        fn.addFnAttr("wasm-import-name", "keel_s1_" + fn.getName().drop_front(5).str());
+                    else
+                        fn.addFnAttr("wasm-import-name", fn.getName());
                 }
             } else if (poll && (name == "main" || !chunk->exports.contains(name.str()))) {
                 // Keep private poll entries local. The entry point itself is
@@ -4299,6 +4332,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                 fn.setLinkage(llvm::GlobalValue::InternalLinkage);
                 fn.setDSOLocal(true);
             } else if (chunk->exports.contains(name.str())) {
+                if (chunk->stage1_abi && build::is_wasm_standard_package(chunk->package))
+                    fn.setName("keel_s1_" + fn.getName().drop_front(5).str());
                 fn.addFnAttr("wasm-export-name", fn.getName());
             }
         }
@@ -4374,13 +4409,13 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                const KirSourceLocationTable* locations) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    const auto tm = create_target_machine(opts.target_triple, *level, error_out);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out, {}, opts.shared_library);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/false, -1, 1, locations, opts.coro_mode,
-                                      opts.opt_level, opts.release_opt, {}, opts.shared_library, opts.contracts);
+                                      opts.opt_level, opts.release_opt, {}, opts.shared_library, opts.contracts, opts.wasm_debug);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -4414,14 +4449,14 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #else
     (void)split_dwarf_file;
 #endif
-    const auto tm = create_target_machine(opts.target_triple, *level, error_out, split);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out, split, opts.shared_library);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
                                       /*internalize=*/true, shard_index, shard_count, locations,
                                       opts.coro_mode, opts.opt_level, opts.release_opt, split,
-                                      opts.shared_library, opts.contracts);
+                                      opts.shared_library, opts.contracts, opts.wasm_debug);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -4465,19 +4500,25 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
 
     std::vector<const char*> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32"};
     if (opts.shared_library) {
-        args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined"});
+        args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined", "--gc-sections"});
     } else {
-        args.insert(args.end(), {"--no-entry", "--export-dynamic", "--export-if-defined=keel_fn_main"});
+        args.insert(args.end(), {"--no-entry", "--gc-sections", "--export-if-defined=keel_fn_main"});
         // The runtime archive is optional for raw object links. A standalone
         // compiler build includes it and must expose the full host bridge.
         const auto core = wasm_runtime_library(opts.target_triple);
-        if (!core.empty() && std::ranges::find(extra_libs, core) != extra_libs.end()) {
+        const auto micro = wasm_runtime_pack(opts.target_triple, "micro", false);
+        if ((!core.empty() && std::ranges::find(extra_libs, core) != extra_libs.end()) ||
+            (!micro.empty() && std::ranges::find(extra_libs, micro) != extra_libs.end())) {
             args.insert(args.end(), {"--undefined=keel_wasm_wake", "--export=keel_wasm_wake",
                                      "--undefined=keel_wasm_step", "--export=keel_wasm_step",
                                      "--undefined=keel_wasm_alloc_bytes", "--export=keel_wasm_alloc_bytes",
-                                     "--undefined=keel_wasm_free_bytes", "--export=keel_wasm_free_bytes"});
+                                     "--undefined=keel_wasm_free_bytes", "--export=keel_wasm_free_bytes",
+                                     "--export-if-defined=keel_wasm_last_trap_kind",
+                                     "--export-if-defined=keel_wasm_last_trap_message"});
         }
     }
+    const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
+    if (!opts.wasm_debug && (opts.shared_library || optimized)) args.push_back("--strip-all");
     args.insert(args.end(), {"-o", out_path.c_str()});
     for (const auto& object : obj_paths) args.push_back(object.c_str());
     for (const auto& library : extra_libs) args.push_back(library.c_str());
@@ -4520,13 +4561,66 @@ std::string wasm_runtime_library(std::string_view target_triple) {
     return find_wasm_archive(triple.isArch64Bit() ? "libkeel_rt_core_wasm64.a" : "libkeel_rt_core_wasm32.a");
 }
 
+std::string wasm_runtime_pack(std::string_view target_triple, std::string_view pack, bool pic) {
+    const auto triple = normalized_target(target_triple);
+    if (!triple.isWasm()) return {};
+    return find_wasm_archive("libkeel_rt_" + std::string(pack) + (triple.isArch64Bit() ? "_wasm64" : "_wasm32")
+                             + (pic ? "_pic.a" : ".a"));
+}
+
+bool append_wasm_archive_exports(const std::string& path, std::vector<std::string>& libraries,
+                                 std::string& error) {
+    auto buffer = llvm::MemoryBuffer::getFile(path);
+    if (!buffer) {
+        error = path + ": " + buffer.getError().message();
+        return false;
+    }
+    auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
+    if (!archive) {
+        error = llvm::toString(archive.takeError());
+        return false;
+    }
+    std::set<std::string> exports;
+    llvm::Error children_error = llvm::Error::success();
+    for (const auto& child : (*archive)->children(children_error)) {
+        auto binary = child.getAsBinary();
+        if (!binary) {
+            error = llvm::toString(binary.takeError());
+            llvm::consumeError(std::move(children_error));
+            return false;
+        }
+        const auto* object = llvm::dyn_cast<llvm::object::WasmObjectFile>(binary->get());
+        if (!object) continue;
+        for (const auto& symbol : object->symbols()) {
+            const auto& wasm = object->getWasmSymbol(symbol);
+            if (!wasm.isDefined() || wasm.isBindingLocal() || wasm.isHidden()) continue;
+            exports.insert(wasm.Info.Name.str());
+        }
+    }
+    if (children_error) {
+        error = llvm::toString(std::move(children_error));
+        return false;
+    }
+    for (const auto& name : exports) libraries.push_back("--export-if-defined=" + name);
+    libraries.push_back(path);
+    return true;
+}
+
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries) {
-    if (normalized_target(target_triple).getOS() == llvm::Triple::WASIp2) {
+    const auto triple = normalized_target(target_triple);
+    if (triple.isWasm() && !triple.isArch64Bit() && triple.getOS() == llvm::Triple::WASIp2) {
         if (auto wasi = find_wasm_archive("libkeel_rt_wasip2.a"); !wasi.empty())
             libraries.push_back(std::move(wasi));
     }
-    if (auto core = wasm_runtime_library(target_triple); !core.empty())
+    if (auto micro = wasm_runtime_pack(target_triple, "micro", false); !micro.empty()) {
+        for (const auto pack : {"gc", "collections", "bytes", "err", "json", "debug"}) {
+            if (auto archive = wasm_runtime_pack(target_triple, pack, false); !archive.empty())
+                libraries.push_back(std::move(archive));
+        }
+        libraries.push_back(std::move(micro));
+    } else if (auto core = wasm_runtime_library(target_triple); !core.empty()) {
         libraries.push_back(std::move(core));
+    }
 }
 
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
@@ -7838,6 +7932,8 @@ std::string cgu_key_material(const CguShard& shard, bool has_locations,
     material += std::string("coro=") + std::string(coro_mode_name(effective_coro_mode(opts.coro_mode))) + "\n";
     material += std::string("shared=") + (opts.shared_library ? "1" : "0") + "\n";
     material += "debug=1\n";
+    if (normalized_target(opts.target_triple).isWasm())
+        material += opts.wasm_debug ? "wasm=v2-debug\n" : "wasm=v2\n";
     material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
     material += shard.key_source;
     return material;
@@ -8214,8 +8310,9 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries,
                              int64_t verify_llvm, int64_t retain_debug_obj,
-                             bool shared_library, std::string_view target_triple = {}) {
-    if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
+                             bool shared_library, std::string_view target_triple = {},
+                             bool wasm_debug = false) {
+    if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     g_last_kir_link_timings = {};
     sema::TypePool tp;
     ir::IrModule mod;
@@ -8247,6 +8344,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.verify_llvm = verify_llvm != 0;
     opts.shared_library = shared_library;
     opts.target_triple = target_triple;
+    opts.wasm_debug = wasm_debug;
     opts.contracts = &source.contracts;
     const bool wasm = normalized_target(target_triple).isWasm();
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
@@ -8384,10 +8482,18 @@ extern "C" int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* 
                                               const char* keep_obj_path, int64_t opt_level,
                                               const char* target_triple, int64_t wasm_chunk_mode,
                                               const char* link_libraries) {
+    return keel_backend_link_wasm_kir_ex(kir_text, out_wasm_path, keep_obj_path, opt_level,
+                                         target_triple, wasm_chunk_mode, link_libraries, 0);
+}
+
+extern "C" int64_t keel_backend_link_wasm_kir_ex(const char* kir_text, const char* out_wasm_path,
+                                                 const char* keep_obj_path, int64_t opt_level,
+                                                 const char* target_triple, int64_t wasm_chunk_mode,
+                                                 const char* link_libraries, int64_t wasm_debug) {
     if (!target_triple || !normalized_target(target_triple).isWasm() ||
         (wasm_chunk_mode != 0 && wasm_chunk_mode != 1)) return 1;
     return link_kir_impl(kir_text, out_wasm_path, keep_obj_path, opt_level, 0,
-                         link_libraries, 1, 0, wasm_chunk_mode == 1, target_triple);
+                         link_libraries, 1, 0, wasm_chunk_mode == 1, target_triple, wasm_debug != 0);
 }
 
 extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
@@ -8413,6 +8519,13 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
 extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                                const char* graph_format, const char* header_path, int64_t dump_ir,
                                                const char* target_triple) {
+    return keel_backend_inspect_kir_target(kir_text, opt_level, emit_llvm, graph_format, header_path, dump_ir,
+                                           target_triple, 0);
+}
+
+extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                                   const char* graph_format, const char* header_path, int64_t dump_ir,
+                                                   const char* target_triple, int64_t wasm_debug) {
     sema::TypePool types;
     std::optional<sema::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
@@ -8441,6 +8554,7 @@ extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt
         std::string llvm_ir;
         const CodegenOptions options{.opt_level = static_cast<int>(opt_level),
                                      .target_triple = target_triple ? target_triple : "",
+                                     .wasm_debug = wasm_debug != 0,
                                      .contracts = &source.contracts};
         if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, options, &source.locations)) {
             std::cerr << "error[E0300]: " << error << '\n';
