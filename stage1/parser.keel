@@ -17,6 +17,7 @@ import templates
 import comptime_vm
 import annotation_recipes
 import native_cleanup
+import native_evidence
 import native_isolate
 import native_select
 import native_spawn
@@ -5053,12 +5054,8 @@ fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
 // which lets a `return` inside a nested closure still target that closure.
 const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
 
-// Extra sentinel bit for the `with (err: ...)` body. Trap dispatch runs under
-// setjmp/longjmp, so a suspension point inside the body could never be
-// recovered; the parser rejects raw primitives, direct calls whose callee
-// reaches one transitively, indirect/dyn calls without a `@no_suspend`
-// contract, and `select` with E0220. Closures reset `current_fn_flags`, so a
-// spawned task may still suspend while the boundary itself stays trap-only.
+// The legacy on_trap scope retains its no-suspend contract. The typed
+// decide policy and isolate callbacks use the Wave 2 recovery ABI.
 const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
 
 // `may_suspend` means "can switch the active Keel coroutine while the trap
@@ -5172,113 +5169,6 @@ fn check_with_err_suspension(st: CompilerState) {
     }
 }
 
-fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, result: String) -> String {
-    let state: String = new_temporary(st)
-    let handle: String = new_temporary(st)
-    let clause: String = "(mem (field (struct ArenaMgr handle=(var " ++ handle ++ ")) handle 0))"
-    let created: String = " (if (bin == (var " ++ handle ++ ") (int 0)) (block" ++
-        " (expr (call free (var " ++ state ++ ")))" ++
-        " (expr (call keel_trap (str \"custom MemManager creation failed\")))))"
-    let scoped_body: String = if str_starts_with(inner, "(block ") {
-        inner
-    } else if str_eq(result, "void") {
-        "(block (expr " ++ inner ++ "))"
-    } else {
-        "(block (tail " ++ inner ++ "))"
-    }
-    let scoped: String = "(with_expr " ++ result ++ " " ++ clause ++ " " ++ scoped_body ++ ")"
-    let body: String = if str_eq(result, "void") {
-        "(block" ++
-            " (let " ++ state ++ " i64 (BOX_ALLOC " ++ manager ++ "))" ++
-            " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
-            " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
-            " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
-            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++ created ++
-            " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
-            " (expr " ++ scoped ++ "))"
-    } else {
-        "(block" ++
-            " (let " ++ state ++ " i64 (BOX_ALLOC " ++ manager ++ "))" ++
-            " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
-            " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
-            " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
-            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++ created ++
-            " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
-            " (tail " ++ scoped ++ "))"
-    }
-    return "(with_expr " ++ result ++ " none " ++ body ++ ")"
-}
-
-fn with_err_expression(st: CompilerState, manager: String, body: String, tail: String,
-    captures: i64) -> String {
-    let id: i64 = read_state_cell(st.next_closure)
-    write_state_cell(st.next_closure, id + 1)
-    let function_name: String = "$trap." ++ i64_text(id)
-    let environment_name: String = "__keel_trap_env_" ++ i64_text(id)
-    let environment_var: String = "__keel_trap_env_var_" ++ i64_text(id)
-    let environment_type: String = "struct:" ++ environment_name
-    let mut fields: String = ""
-    let mut loads: String = ""
-    let mut initializers: String = ""
-    let mut i: i64 = 0
-    while i < ivec_len(captures) {
-        let binding: i64 = ivec_get(captures, i)
-        let ty: i64 = var_type(st, binding)
-        let field: String = "capture" ++ i64_text(i)
-        let name: String = var_kir_name(st, binding)
-        fields = fields ++ " " ++ field ++ ":" ++ ty_to_kir(st, ty)
-        initializers = initializers ++ " " ++ field ++ "=(var " ++ name ++ ")"
-        loads = loads ++ " (let " ++ name ++ " " ++ ty_to_kir(st, ty) ++
-            " (field (var " ++ environment_var ++ ") " ++ field ++ " " ++ i64_text(i) ++ "))"
-        i += 1
-    }
-    let mut helper: String = "FN " ++ function_name ++ " i64 $arg:i64\n"
-    if ivec_len(captures) > 0 {
-        let _struct: i64 = svec_push(st.closure_structs,
-            "STRUCT " ++ environment_name ++ fields)
-        helper = helper ++ "LET " ++ environment_var ++ " " ++ environment_type ++
-            " (PTR_LOAD " ++ environment_type ++ " (var $arg) (scalar i64 0))\n"
-        let mut capture_index: i64 = 0
-        while capture_index < ivec_len(captures) {
-            let binding: i64 = ivec_get(captures, capture_index)
-            let ty: i64 = var_type(st, binding)
-            let field: String = "capture" ++ i64_text(capture_index)
-            helper = helper ++ "LET " ++ var_kir_name(st, binding) ++ " " ++
-                ty_to_kir(st, ty) ++ " (field (var " ++ environment_var ++ ") " ++ field ++ " " ++
-                i64_text(capture_index) ++ ")\n"
-            capture_index += 1
-        }
-    }
-    helper = helper ++ "EXPR (with_expr void none " ++ kir_block(body, tail) ++ ")\n" ++
-        "RET (int 0)\nENDFN"
-    let _function: i64 = svec_push(st.closure_functions, helper)
-
-    let trap_ctx: String = new_temporary(st)
-    let mut setup: String = " (let " ++ trap_ctx ++ " i64 (call __open_error_manager " ++ manager ++ "))"
-    let mut argument: String = "(int 0)"
-    if ivec_len(captures) > 0 {
-        let environment: String = new_temporary(st)
-        argument = "(var " ++ environment ++ ")"
-        setup = setup ++ " (let " ++ environment ++ " i64 (call malloc (sizeof " ++ environment_type ++ ")))" ++
-            " (expr (PTR_STORE " ++ environment_type ++ " (var " ++ environment ++ ") (scalar i64 0) (struct " ++
-            environment_name ++ initializers ++ ")))"
-    }
-    return "(with_expr void none (block" ++ setup ++
-        " (expr (call keel_err_mgr_push (FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) __trap_dispatch) (var " ++
-        trap_ctx ++ ")))" ++
-        " (expr (call keel_rt_trap_try_call (FN_ADDR (fnptr:((i64)):(i64)) " ++ function_name ++ ") " ++
-        argument ++ " (FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) __trap_dispatch) (var " ++
-        trap_ctx ++ ") (int 0)))" ++
-        " (expr (call keel_err_mgr_pop))" ++
-        (if ivec_len(captures) > 0 {
-            " (expr (call free " ++ argument ++ "))"
-        } else {
-            ""
-        }) ++
-        " (expr (call __close_error_manager (var " ++ trap_ctx ++ ")))" ++
-        "))"
-}
-
 fn parse_with(st: CompilerState) -> String {
     if !expect_kind(st, 40, "`(` before with bindings") {
         set_last_ty(st, -1)
@@ -5294,7 +5184,6 @@ fn parse_with(st: CompilerState) -> String {
     let seen: i64 = ivec_new()
     let prelude: i64 = svec_new()
     let mut has_err: bool = false
-    let mut has_custom_mem: bool = false
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let pos: i64 = cur_pos(st)
         let mut slot: i64 = 0
@@ -5344,10 +5233,11 @@ fn parse_with(st: CompilerState) -> String {
         if str_eq(name, "") {
             if is_memory_manager(st, ty) {
                 slot = 9
-            } else if is_custom_mem_manager(st, ty) || is_task_manager(st, ty) || is_error_manager(st, ty) {
+            } else if is_custom_mem_manager(st, ty) || is_task_manager(st, ty) || is_error_manager(st, ty) || typed_error_trait(st, ty) >= 0 {
                 let custom_mem: bool = is_custom_mem_manager(st, ty)
                 let task_mgr: bool = is_task_manager(st, ty)
-                let err_mgr: bool = is_error_manager(st, ty)
+                let typed_err = typed_error_trait(st, ty) >= 0
+                let err_mgr = is_error_manager(st, ty) || typed_err
                 let mut manager_count: i64 = 0
                 if custom_mem { manager_count += 1 }
                 if task_mgr { manager_count += 1 }
@@ -5367,13 +5257,12 @@ fn parse_with(st: CompilerState) -> String {
                         report_error_at(st, pos, "E0732", "duplicate context binding `mem`")
                     }
                     let _seen: i64 = ivec_push(seen, 9)
-                    has_custom_mem = true
                     write_state_cell(st.arena_context, 0)
                     write_state_cell(st.island_memory, 0)
                     write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
                     let _kind: i64 = ivec_push(kinds, 3)
-                    let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
-                    let _id: i64 = ivec_push(ids, 0)
+                    let _value: i64 = svec_push(values, raw)
+                    let _id: i64 = ivec_push(ids, ty)
                 }
                 if task_mgr {
                     if contains_number(seen, 10) {
@@ -5382,17 +5271,17 @@ fn parse_with(st: CompilerState) -> String {
                     let _seen: i64 = ivec_push(seen, 10)
                     let _kind: i64 = ivec_push(kinds, 4)
                     let _value: i64 = svec_push(values, raw)
-                    let _id: i64 = ivec_push(ids, 0)
+                    let _id: i64 = ivec_push(ids, ty)
                 }
                 if err_mgr {
                     if contains_number(seen, 11) {
                         report_error_at(st, pos, "E0732", "duplicate context binding `err`")
                     }
                     let _seen: i64 = ivec_push(seen, 11)
-                    has_err = true
-                    let _kind: i64 = ivec_push(kinds, 5)
-                    let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "ErrorManager"))
-                    let _id: i64 = ivec_push(ids, 0)
+                    has_err = !typed_err
+                    let _kind = ivec_push(kinds, if typed_err { 6 } else { 5 })
+                    let _value = svec_push(values, raw)
+                    let _id = ivec_push(ids, ty)
                 }
                 slot = -1
             } else {
@@ -5410,9 +5299,8 @@ fn parse_with(st: CompilerState) -> String {
                 write_state_cell(st.island_memory, 0)
             } else if is_custom_mem_manager(st, ty) {
                 let _kind: i64 = ivec_push(kinds, 3)
-                let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
-                let _id: i64 = ivec_push(ids, 0)
-                has_custom_mem = true
+                let _value: i64 = svec_push(values, raw)
+                let _id: i64 = ivec_push(ids, ty)
                 write_state_cell(st.arena_context, 0)
                 write_state_cell(st.island_memory, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
@@ -5425,18 +5313,16 @@ fn parse_with(st: CompilerState) -> String {
             }
             let _kind: i64 = ivec_push(kinds, 4)
             let _value: i64 = svec_push(values, raw)
-            let _id: i64 = ivec_push(ids, 0)
-            // Stage-1 has no KIR form for an ambient TaskManager yet. Evaluate
-            // the binding exactly once so a constructor operand is not dropped.
-            let _eval: i64 = svec_push(prelude, " (expr " ++ raw ++ ")")
+            let _id = ivec_push(ids, ty)
         } else if slot == 11 {
-            if !is_error_manager(st, ty) {
+            let typed = typed_error_trait(st, ty) >= 0
+            if !typed && !is_error_manager(st, ty) {
                 report_error_at(st, pos, "E0202", "`with (err: ...)` requires an ErrorManager")
             }
-            has_err = true
-            let _kind: i64 = ivec_push(kinds, 5)
-            let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "ErrorManager"))
-            let _id: i64 = ivec_push(ids, 0)
+            has_err = !typed
+            let _kind = ivec_push(kinds, if typed { 6 } else { 5 })
+            let _value = svec_push(values, raw)
+            let _id = ivec_push(ids, ty)
         } else if slot > 0 || key != 0 {
             let mut id: i64 = key
             let mut value: String = raw
@@ -5470,11 +5356,7 @@ fn parse_with(st: CompilerState) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    if has_custom_mem {
-        check_no_alloc(st, with_pos, "lower `with (mem: ...)` through a custom MemManager bridge")
-    }
     if has_err {
-        check_no_alloc(st, with_pos, "lower `with (err: ...)` trap isolation")
         if has_decl_flag(read_state_cell(st.current_fn_flags), 128) {
             report_error_at(st, with_pos, "E0220",
                 "`@no_suspend` function cannot use `with (err: ...)` because trap dispatch may call `ErrorManager.on_trap`")
@@ -5525,7 +5407,8 @@ fn parse_with(st: CompilerState) -> String {
         while err_index > 0 {
             err_index -= 1
             if ivec_get(kinds, err_index) == 5 {
-                expression = with_err_expression(st, svec_get(values, err_index), body, tail, captures)
+                expression = with_err_expression(st, with_pos, ivec_get(ids, err_index),
+                    svec_get(values, err_index), body, tail, captures)
                 break
             }
         }
@@ -5540,7 +5423,11 @@ fn parse_with(st: CompilerState) -> String {
             expression = wrap_with_clause("(ctx " ++ i64_text(ivec_get(ids, i)) ++ " " ++
                 svec_get(values, i) ++ ")", expression, result)
         } else if kind == 3 {
-            expression = wrap_custom_mem_scope(st, svec_get(values, i), expression, result)
+            expression = wrap_custom_mem_scope(st, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)
+        } else if kind == 4 {
+            expression = wrap_task_evidence(st, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)
+        } else if kind == 6 {
+            expression = wrap_typed_error_scope(st, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)
         }
     }
     if svec_len(prelude) > 0 {

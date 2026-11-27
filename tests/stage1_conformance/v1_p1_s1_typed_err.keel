@@ -1,0 +1,42 @@
+import std.task.{TaskMgr}
+
+extern "c" fn keel_coro_yield()
+extern "c" fn keel_trap_with_kind(kind: i32, message: String)
+
+struct Policy { expected: String }
+
+impl ErrorManagerV1 for Policy {
+    @no_suspend
+    fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        if !holding_shared_lock && info.message == self.expected &&
+            match info.kind { TrapKind.ExplicitPanic => true, _ => false } {
+            return TrapDecision.IsolateTask
+        }
+        return TrapDecision.AbortProcess
+    }
+}
+
+fn worker() {
+    let policy = Policy { expected: "after suspension" }
+    let answer = with (err: policy) {
+        unsafe { keel_coro_yield() }
+        let result = isolate(|| -> i64 {
+            unsafe {
+                keel_coro_yield()
+                keel_trap_with_kind(8 as i32, "after suspension")
+            }
+            0
+        })
+        match result { Ok(_) => 0, Err(_) => 42 }
+    }
+    assert_eq(answer, 42)
+    println("typed error policy ok")
+}
+
+fn main() {
+    let tasks = TaskMgr.local(1)
+    defer tasks.destroy()
+    let spawned = tasks.spawn(|| { worker() })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(0))
+}
