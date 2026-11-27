@@ -308,9 +308,11 @@ function(keel_apply_rpath target)
 endfunction()
 
 # Private source bootstrap seed
+set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(KEELC_BOOTSTRAP "" CACHE FILEPATH
     "Optional path to an existing keelc binary to bootstrap stage1 without building the C++ Stage-0 seed")
 set(_keel_bootstrap_exclude_from_all "")
+set(_keel_stage1_bootstrap_env "")
 if(KEELC_BOOTSTRAP)
     if(NOT EXISTS "${KEELC_BOOTSTRAP}")
         message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
@@ -322,6 +324,8 @@ if(KEELC_BOOTSTRAP)
     # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
     # explicit equivalent so its output links the host driver symbols.
     set(_keel_stage1_bootstrap_flags --self-link)
+    set(_keel_stage1_bootstrap_env
+        "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
     message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
 else()
     set(_keel_stage1_bootstrap_command keelc-bootstrap)
@@ -339,14 +343,14 @@ set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
     BYPRODUCTS "${_keel_backend_rsp}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
             "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
-    COMMAND "${_keel_stage1_bootstrap_command}" build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
+    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage1_bootstrap_command}
+            build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
             ${_keel_stage1_bootstrap_flags}
             # Keep the bootstrap seed at -O0 in Debug builds, and optimize the

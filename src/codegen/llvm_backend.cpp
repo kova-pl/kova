@@ -4083,9 +4083,23 @@ static std::string runtime_library() {
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
     namespace fs = std::filesystem;
     const auto name = "keel_backend_libs.rsp";
-    auto rsp = fs::path(executable_directory()) / name;
+    std::vector<fs::path> candidates;
+    if (const char* configured = std::getenv("KEEL_BACKEND_RSP"); configured && *configured) {
+        candidates.emplace_back(configured);
+    }
     std::error_code error;
-    if (!fs::is_regular_file(rsp, error)) rsp = fs::path(KEEL_RT_LIB_PATH).parent_path() / name;
+    if (const auto cwd = fs::current_path(error); !error) candidates.push_back(cwd / name);
+    candidates.push_back(fs::path(executable_directory()) / name);
+    candidates.push_back(fs::path(KEEL_RT_LIB_PATH).parent_path() / name);
+
+    fs::path rsp;
+    for (const auto& candidate : candidates) {
+        if (fs::is_regular_file(candidate, error)) {
+            rsp = candidate;
+            break;
+        }
+    }
+    if (rsp.empty()) return {};
     std::ifstream input(rsp);
     std::vector<std::string> libraries;
     std::string line;
