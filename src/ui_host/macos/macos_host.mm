@@ -580,9 +580,11 @@ ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t fon
         CFRelease(font);
 
         ui::ShapedText result{};
-        const auto add_line = [&](CTLineRef line) {
+        const auto add_line = [&](CTLineRef line, bool wrapped) {
             CGFloat ascent, descent, leading;
-            const double advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            double advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            // CoreText includes the space consumed at a soft break in the advance.
+            if (wrapped) advance -= CTLineGetTrailingWhitespaceWidth(line);
             result.w = std::max(result.w, static_cast<float>(advance));
             result.h += static_cast<float>(ascent + descent + leading);
             ++result.lines;
@@ -600,7 +602,7 @@ ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t fon
                                                                                attributes:attributes];
                 auto chars = (__bridge CFAttributedStringRef)attributed;
                 if (!std::isfinite(width)) {
-                    add_line(CTLineCreateWithAttributedString(chars));
+                    add_line(CTLineCreateWithAttributedString(chars), false);
                 } else {
                     CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString(chars);
                     const auto length = static_cast<CFIndex>(paragraph.length);
@@ -609,7 +611,8 @@ ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t fon
                         if (count == 0) {
                             count = [paragraph rangeOfComposedCharacterSequenceAtIndex:pos].length;
                         }
-                        add_line(CTTypesetterCreateLine(typesetter, CFRangeMake(pos, count)));
+                        add_line(CTTypesetterCreateLine(typesetter, CFRangeMake(pos, count)),
+                                 pos + count < length);
                         pos += count;
                     }
                     CFRelease(typesetter);
