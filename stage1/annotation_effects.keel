@@ -4,45 +4,49 @@ import runtime_abi
 import state
 import lexer
 import move_flow
+import kinds
 
 // Argument slices allow intrinsic and schema checks to share the same
 // named-argument grammar, including either spelling of its separator.
 fn annotation_arguments(st: CompilerState, entry: i64) -> i64 {
-    let result: i64 = ivec_new()
-    let end: i64 = ivec_get(entry, 2)
-    let mut first: i64 = ivec_get(entry, 1)
+    let result = ivec_new()
+    let end = ivec_get(entry, 2)
+    let mut first = ivec_get(entry, 1)
     while first < end {
-        let separator: i64 = ivec_get(st.tok_kinds, first + 1)
-        let mut label: i64 = -1
-        let mut value: i64 = first
-        if ivec_get(st.tok_kinds, first) == 1 && (separator == 58 || separator == 61) {
+        let separator = ivec_get(st.tok_kinds, first + 1)
+        let mut label = -1
+        let mut value = first
+        if ivec_get(st.tok_kinds, first) == TOK_IDENT &&
+            (separator == TOK_COLON || separator == TOK_EQ) {
             label = first
             value += 2
         }
-        let mut last: i64 = value
-        let mut depth: i64 = 0
+        let mut last = value
+        let mut depth = 0
         while last < end {
-            let kind: i64 = ivec_get(st.tok_kinds, last)
-            if depth == 0 && kind == 44 { break }
-            if kind == 40 || kind == 91 || kind == 123 || kind == 24 { depth += 1 }
-            if kind == 41 || kind == 93 || kind == 125 || kind == 28 { depth -= 1 }
+            let kind = ivec_get(st.tok_kinds, last)
+            if depth == 0 && kind == TOK_COMMA { break }
+            if kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE ||
+                kind == TOK_TEMPLATE_START { depth += 1 }
+            if kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE ||
+                kind == TOK_TEMPLATE_END { depth -= 1 }
             last += 1
         }
-        let arg: i64 = ivec_new()
-        let _label: i64 = ivec_push(arg, label)
-        let _value: i64 = ivec_push(arg, value)
-        let _end: i64 = ivec_push(arg, last)
-        let _arg: i64 = ivec_push(result, arg)
+        let arg = ivec_new()
+        let _label = ivec_push(arg, label)
+        let _value = ivec_push(arg, value)
+        let _end = ivec_push(arg, last)
+        let _arg = ivec_push(result, arg)
         first = last + 1
     }
     return result
 }
 
 fn annotation_argument_named(st: CompilerState, args: i64, name: String) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(args) {
-        let arg: i64 = ivec_get(args, i)
-        let label: i64 = ivec_get(arg, 0)
+        let arg = ivec_get(args, i)
+        let label = ivec_get(arg, 0)
         if label >= 0 && str_eq(token_text(st, label), name) { return arg }
         i += 1
     }
@@ -50,29 +54,31 @@ fn annotation_argument_named(st: CompilerState, args: i64, name: String) -> i64 
 }
 
 fn annotation_string_argument(st: CompilerState, arg: i64) -> bool {
-    let first: i64 = ivec_get(arg, 1)
-    return arg != 0 && first + 1 == ivec_get(arg, 2) && ivec_get(st.tok_kinds, first) == 3
+    let first = ivec_get(arg, 1)
+    return arg != 0 && first + 1 == ivec_get(arg, 2) && ivec_get(st.tok_kinds, first) == TOK_STR
 }
 
 fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
     if arg == 0 { return "" }
-    let mut pos: i64 = ivec_get(arg, 1)
-    if ivec_get(st.tok_kinds, pos) == 46 { pos += 1 }
-    let kind: i64 = ivec_get(st.tok_kinds, pos)
-    if pos + 1 == ivec_get(arg, 2) && (kind == 1 || kind == 3) { return token_text(st, pos) }
+    let mut pos = ivec_get(arg, 1)
+    if ivec_get(st.tok_kinds, pos) == TOK_DOT { pos += 1 }
+    let kind = ivec_get(st.tok_kinds, pos)
+    if pos + 1 == ivec_get(arg, 2) && (kind == TOK_IDENT || kind == TOK_STR) {
+        return token_text(st, pos)
+    }
     return ""
 }
 
 fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
-    let first: i64 = ivec_get(annotation_arguments(st, entry), 0)
+    let first = ivec_get(annotation_arguments(st, entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
     return annotation_word_argument(st, first)
 }
 
 fn hard_diagnostic_name(name: String) -> bool {
-    if str_len(name) != 5 || str_at(name, 0) != 69 { return false }
-    let mut i: i64 = 1
-    while i < 5 {
+    if str_len(name) != DIAGNOSTIC_CODE_LEN || str_at(name, 0) != BYTE_UPPER_E { return false }
+    let mut i = 1
+    while i < DIAGNOSTIC_CODE_LEN {
         if !is_digit(str_at(name, i)) { return false }
         i += 1
     }
@@ -80,25 +86,25 @@ fn hard_diagnostic_name(name: String) -> bool {
 }
 
 fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
-    let entries: i64 = annotations_at(st, subject)
+    let entries = annotations_at(st, subject)
     if entries == 0 { return parent }
-    let scope: i64 = ivec_new()
-    let _records: i64 = ivec_push(scope, entries)
-    let _parent: i64 = ivec_push(scope, parent)
+    let scope = ivec_new()
+    let _records = ivec_push(scope, entries)
+    let _parent = ivec_push(scope, parent)
     return scope
 }
 
 fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
-    let mut i: i64 = 0
-    let mut result: i64 = 0
+    let mut i = 0
+    let mut result = POLICY_NONE
     while i < ivec_len(records) {
-        let annotation: i64 = ivec_get(records, i)
-        let name: String = annotation_name(annotation)
+        let annotation = ivec_get(records, i)
+        let name = annotation_name(annotation)
         if (str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
             str_eq(annotation_policy_rule(st, annotation), rule) {
-            if str_eq(name, "forbid") { return 3 }
-            result = 1
-            if str_eq(name, "deny") { result = 2 }
+            if str_eq(name, "forbid") { return POLICY_FORBID }
+            result = POLICY_ALLOW
+            if str_eq(name, "deny") { result = POLICY_DENY }
         }
         i += 1
     }
@@ -106,54 +112,55 @@ fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
 }
 
 fn effective_policy(st: CompilerState, pos: i64, rule: String) -> i64 {
-    let mut scope: i64 = read_state_cell(st.policy_scope)
-    let mut result: i64 = 0
+    let mut scope = read_state_cell(st.policy_scope)
+    let mut result = POLICY_NONE
     while scope != 0 {
-        let policy: i64 = policy_in_records(st, ivec_get(scope, 0), rule)
-        if policy == 3 { return policy }
-        if result == 0 { result = policy }
+        let policy = policy_in_records(st, ivec_get(scope, 0), rule)
+        if policy == POLICY_FORBID { return policy }
+        if result == POLICY_NONE { result = policy }
         scope = ivec_get(scope, 1)
     }
-    let module: i64 = token_package(st, pos)
-    let package_token: i64 = ivec_get(st.module_package_attributes, module)
-    let policy: i64 = policy_in_records(st, annotations_at(st, package_token), rule)
-    if policy == 3 || result == 0 { return policy }
+    let module = token_package(st, pos)
+    let package_token = ivec_get(st.module_package_attributes, module)
+    let policy = policy_in_records(st, annotations_at(st, package_token), rule)
+    if policy == POLICY_FORBID || result == POLICY_NONE { return policy }
     return result
 }
 
 fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name: String) {
-    let pos: i64 = ivec_get(entry, 0)
-    let rule: String = annotation_policy_rule(st, entry)
+    let pos = ivec_get(entry, 0)
+    let rule = annotation_policy_rule(st, entry)
     if hard_diagnostic_name(rule) {
         report_error_at(st, pos, "E0807", "policy cannot govern hard language error " ++ rule)
     } else if !str_eq(rule, "must_use") && !str_eq(rule, "deprecated") {
         report_error_at(st, pos, "E0808", "unknown policy rule `" ++ rule ++ "`")
     } else if str_eq(name, "allow") {
-        let texts: i64 = annotation_arguments(st, entry)
-        let reason: i64 = annotation_argument_named(st, texts, "reason")
+        let texts = annotation_arguments(st, entry)
+        let reason = annotation_argument_named(st, texts, "reason")
         if !annotation_string_argument(st, reason) || annotation_blank(token_text(st, ivec_get(reason, 1))) {
             report_error_at(st, pos, "E0805", "`@allow` requires a nonblank reason")
         }
-        if effective_policy(st, pos, rule) == 3 || policy_in_records(st, records, rule) == 3 {
+        if effective_policy(st, pos, rule) == POLICY_FORBID ||
+            policy_in_records(st, records, rule) == POLICY_FORBID {
             report_error_at(st, pos, "E0806", "cannot allow forbidden rule `" ++ rule ++ "`")
         }
     }
 }
 
 fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
-    let args: i64 = annotation_arguments(st, entry)
-    let pos: i64 = ivec_get(entry, 0)
+    let args = annotation_arguments(st, entry)
+    let pos = ivec_get(entry, 0)
     if str_eq(name, "must_use") {
-        let arg: i64 = ivec_get(args, 0)
+        let arg = ivec_get(args, 0)
         if ivec_len(args) != 1 || ivec_get(arg, 0) >= 0 || !annotation_string_argument(st, arg) {
             report_error_at(st, pos, "E0803", "`@must_use` requires a reason string")
         }
         return
     }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(args) {
-        let arg: i64 = ivec_get(args, i)
-        let label: String = token_text(st, ivec_get(arg, 0))
+        let arg = ivec_get(args, i)
+        let label = token_text(st, ivec_get(arg, 0))
         if (!str_eq(label, "since") && !str_eq(label, "note") && !str_eq(label, "replace_with")) ||
             !annotation_string_argument(st, arg) || annotation_argument_named(st, args, label) != arg {
             report_error_at(st, pos, "E0803", "`@deprecated` accepts since, note, and replace_with strings")
@@ -164,10 +171,10 @@ fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
 }
 
 fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
-    let policy: i64 = effective_policy(st, pos, rule)
-    if policy >= 2 {
+    let policy = effective_policy(st, pos, rule)
+    if policy >= POLICY_DENY {
         report_error_at(st, pos, "E0809", message)
-    } else if policy != 1 {
+    } else if policy != POLICY_ALLOW {
         save_diagnostic(st, "warning", rule, svec_get(st.tok_files, pos), token_line(st, pos),
             ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), message)
     }
@@ -176,12 +183,14 @@ fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
 fn function_subject(st: CompilerState, name_pos: i64) -> i64 {
     if name_pos < 0 { return -1 }
     if str_eq(token_text(st, name_pos - 2), "comptime") {
-        if str_eq(token_text(st, name_pos - 4), "extern") && ivec_get(st.tok_kinds, name_pos - 3) == 3 {
+        if str_eq(token_text(st, name_pos - 4), "extern") &&
+            ivec_get(st.tok_kinds, name_pos - 3) == TOK_STR {
             return name_pos - 4
         }
         return name_pos - 2
     }
-    if str_eq(token_text(st, name_pos - 3), "extern") && ivec_get(st.tok_kinds, name_pos - 2) == 3 {
+    if str_eq(token_text(st, name_pos - 3), "extern") &&
+        ivec_get(st.tok_kinds, name_pos - 2) == TOK_STR {
         return name_pos - 3
     }
     return name_pos - 1
@@ -193,11 +202,11 @@ fn function_annotation(st: CompilerState, id: i64, name: String) -> i64 {
 }
 
 fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
-    let annotation: i64 = function_annotation(st, id, "deprecated")
+    let annotation = function_annotation(st, id, "deprecated")
     if annotation == 0 { return }
-    let note: i64 = annotation_arg(st, annotation, "note")
-    let since: i64 = annotation_arg(st, annotation, "since")
-    let mut message: String = "call to deprecated function `" ++ name ++ "`"
+    let note = annotation_arg(st, annotation, "note")
+    let since = annotation_arg(st, annotation, "since")
+    let mut message = "call to deprecated function `" ++ name ++ "`"
     if since >= 0 { message = message ++ " (since " ++ template_text(token_text(st, since)) ++ ")" }
     if note >= 0 { message = message ++ ": " ++ template_text(token_text(st, note)) }
     warn_policy(st, pos, "deprecated", message)
@@ -205,16 +214,17 @@ fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
 
 fn kir_direct_target(value: String) -> String {
     if !str_starts_with(value, "(call ") { return "" }
-    let mut end: i64 = 6
-    while str_at(value, end) > 32 && str_at(value, end) != 41 { end += 1 }
+    let mut end = 6
+    while str_at(value, end) > BYTE_SPACE && str_at(value, end) != BYTE_RPAREN { end += 1 }
     return str_slice(value, 6, end)
 }
 
 fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
-    let name: String = kir_direct_target(value)
-    let id: i64 = lookup_fn(st, name)
-    let mut annotation: i64 = function_annotation(st, id, "must_use")
-    if annotation == 0 && aggregate_kind(st, ty) >= 1 && aggregate_kind(st, ty) <= 3 {
+    let name = kir_direct_target(value)
+    let id = lookup_fn(st, name)
+    let mut annotation = function_annotation(st, id, "must_use")
+    if annotation == 0 && aggregate_kind(st, ty) >= AGG_STRUCT &&
+        aggregate_kind(st, ty) <= AGG_ENUM {
         annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
     }
     if annotation != 0 {
@@ -223,25 +233,25 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
 }
 
 fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
-    let symbol: i64 = annotation_arg(st, entry, "symbol")
+    let symbol = annotation_arg(st, entry, "symbol")
     if symbol >= 0 { return token_text(st, symbol) }
     return fallback
 }
 
 fn validate_export_arguments(st: CompilerState, entry: i64) {
-    let args: i64 = annotation_arguments(st, entry)
-    let pos: i64 = ivec_get(entry, 0)
-    let mut i: i64 = 0
+    let args = annotation_arguments(st, entry)
+    let pos = ivec_get(entry, 0)
+    let mut i = 0
     while i < ivec_len(args) {
-        let arg: i64 = ivec_get(args, i)
-        let label: String = token_text(st, ivec_get(arg, 0))
-        let symbol: String = token_text(st, ivec_get(arg, 1))
-        let mut valid: bool = str_eq(label, "abi") && str_eq(annotation_word_argument(st, arg), "c")
+        let arg = ivec_get(args, i)
+        let label = token_text(st, ivec_get(arg, 0))
+        let symbol = token_text(st, ivec_get(arg, 1))
+        let mut valid = str_eq(label, "abi") && str_eq(annotation_word_argument(st, arg), "c")
         if str_eq(label, "symbol") && annotation_string_argument(st, arg) && str_len(symbol) > 0 {
             valid = true
-            let mut j: i64 = 0
+            let mut j = 0
             while j < str_len(symbol) {
-                if str_at(symbol, j) == 92 { valid = false }
+                if str_at(symbol, j) == BYTE_BACKSLASH { valid = false }
                 j += 1
             }
         }
@@ -254,37 +264,40 @@ fn validate_export_arguments(st: CompilerState, entry: i64) {
 }
 
 fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
-    return aggregate_kind(st, ty) != 20 && c_layout_type(st, ty, allow_void, true, 0)
+    return aggregate_kind(st, ty) != AGG_ARRAY && c_layout_type(st, ty, allow_void, true, 0)
 }
 
 fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent: bool, depth: i64) -> bool {
-    if ty < 0 || depth > 64 { return false }
-    if ty == 3 { return allow_void }
+    if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
+    if ty == TY_VOID { return allow_void }
     if (is_integer_type(ty) && integer_bit_width(ty) <= 64) || is_float_type(ty) ||
-        ty == 16 || ty == 2 || ty == 1 || aggregate_kind(st, ty) == 21 { return true }
+        ty == TY_CHAR || ty == TY_BOOL || ty == TY_STRING ||
+        aggregate_kind(st, ty) == AGG_RAW_POINTER { return true }
     if c_function_pointer(st, ty) {
-        let types: i64 = member_types(st, ty)
+        let types = member_types(st, ty)
         if !c_layout_type(st, ivec_get(types, 0), true, true, depth + 1) { return false }
-        let mut i: i64 = 2
+        let mut i = 2
         while i < ivec_len(types) {
             if !c_layout_type(st, ivec_get(types, i), false, true, depth + 1) { return false }
             i += 1
         }
         return true
     }
-    if aggregate_kind(st, ty) == 20 {
+    if aggregate_kind(st, ty) == AGG_ARRAY {
         return type_component(st, ty, 1) > 0 &&
             c_layout_type(st, type_component(st, ty, 0), false, false, depth + 1)
     }
     if !is_struct_type(st, ty) { return false }
-    let entry: i64 = aggregate_entry(st, ty)
-    let subject: i64 = ivec_get(entry, 0) - 1
-    let repr: i64 = annotation_named(st, subject, "repr")
-    let transparent: bool = repr != 0 && str_eq(annotation_mode(st, repr), "transparent")
-    if aggregate_kind(st, ty) != 2 && (!allow_transparent || !transparent) { return false }
-    let fields: i64 = member_types(st, ty)
+    let entry = aggregate_entry(st, ty)
+    let subject = ivec_get(entry, 0) - 1
+    let repr = annotation_named(st, subject, "repr")
+    let transparent = repr != 0 && str_eq(annotation_mode(st, repr), "transparent")
+    if aggregate_kind(st, ty) != AGG_C_STRUCT && (!allow_transparent || !transparent) {
+        return false
+    }
+    let fields = member_types(st, ty)
     if ivec_len(fields) == 0 || has_decl_flag(ivec_get(entry, 7), 8) { return false }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(fields) {
         if !c_layout_type(st, ivec_get(fields, i), transparent, transparent, depth + 1) { return false }
         i += 1
@@ -293,31 +306,32 @@ fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent
 }
 
 fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
-    let name: String = svec_get(st.fn_names, id)
-    let signature_name: String = kir_function_name(st, name)
-    let prefix: String = "ATTR fn " ++ signature_name ++ " "
-    let hint: i64 = function_annotation(st, id, "inline")
+    let name = svec_get(st.fn_names, id)
+    let signature_name = kir_function_name(st, name)
+    let prefix = "ATTR fn " ++ signature_name ++ " "
+    let hint = function_annotation(st, id, "inline")
     if hint != 0 {
-        let mode: String = annotation_mode(st, hint)
-        let mut attr: String = "inlinehint"
+        let mode = annotation_mode(st, hint)
+        let mut attr = "inlinehint"
         if str_eq(mode, "always") { attr = "alwaysinline" }
         if str_eq(mode, "never") { attr = "noinline" }
         emit_line(st, prefix ++ attr)
     }
     if function_annotation(st, id, "cold") != 0 { emit_line(st, prefix ++ "cold") }
     if function_annotation(st, id, "hot") != 0 { emit_line(st, prefix ++ "hot") }
-    let exporting: i64 = function_annotation(st, id, "export")
+    let exporting = function_annotation(st, id, "export")
     if exporting == 0 { return }
-    let pos: i64 = ivec_get(exporting, 0)
-    let types: i64 = fn_param_types(st, id)
-    let mut compatible: bool = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) && !has_receiver(st, id) && c_abi_type(st, fn_ret(st, id), true)
-    let mut i: i64 = 0
+    let pos = ivec_get(exporting, 0)
+    let types = fn_param_types(st, id)
+    let mut compatible = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) &&
+        !has_receiver(st, id) && c_abi_type(st, fn_ret(st, id), true)
+    let mut i = 0
     while compatible && i < ivec_len(types) {
-        let param: i64 = ivec_get(types, i)
+        let param = ivec_get(types, i)
         compatible = c_abi_type(st, param, false)
         i += 1
     }
-    let symbol: String = export_symbol(st, exporting, name)
+    let symbol = export_symbol(st, exporting, name)
     if !compatible || str_eq(name, "main") {
         report_error_at(st, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
         return
@@ -328,31 +342,31 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     }
     i = 0
     while i < ivec_len(st.declarations) {
-        let declaration: i64 = ivec_get(st.declarations, i)
-        let other: i64 = ivec_get(declaration, 0)
+        let declaration = ivec_get(st.declarations, i)
+        let other = ivec_get(declaration, 0)
         if ivec_get(ivec_get(declaration, 1), 7) < 0 && str_eq(svec_get(st.fn_names, other), symbol) {
             report_error_at(st, pos, "E0818", "duplicate exported symbol `" ++ symbol ++ "`")
             return
         }
         i += 1
     }
-    let _export: i64 = svec_push(st.export_symbols, symbol)
+    let _export = svec_push(st.export_symbols, symbol)
     emit_line(st, prefix ++ "export " ++ bmeta_quote(symbol))
 }
 
 fn must_tail_valid(st: CompilerState, value: String) -> bool {
-    let parent: i64 = read_state_cell(st.current_fn_id)
-    let target: i64 = lookup_fn(st, kir_direct_target(value))
+    let parent = read_state_cell(st.current_fn_id)
+    let target = lookup_fn(st, kir_direct_target(value))
     return target >= 0 && parent >= 0 && flow_defer_count(st) == 0 &&
         fn_ret(st, parent) == fn_ret(st, target) &&
         same_numbers(fn_param_types(st, parent), fn_param_types(st, target))
 }
 
 fn zero_sized_field(st: CompilerState, ty: i64, depth: i64) -> bool {
-    if ty == 3 { return true }
-    if depth >= 128 || !is_struct_type(st, ty) { return false }
-    let types: i64 = member_types(st, ty)
-    let mut i: i64 = 0
+    if ty == TY_VOID { return true }
+    if depth >= MAX_ZERO_SIZED_DEPTH || !is_struct_type(st, ty) { return false }
+    let types = member_types(st, ty)
+    let mut i = 0
     while i < ivec_len(types) {
         if !zero_sized_field(st, ivec_get(types, i), depth + 1) { return false }
         i += 1
@@ -361,19 +375,19 @@ fn zero_sized_field(st: CompilerState, ty: i64, depth: i64) -> bool {
 }
 
 fn emit_type_attributes(st: CompilerState, ty: i64) {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind < 1 || kind > 3 { return }
-    let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
-    let name: String = aggregate_name(st, ty)
-    let mut prefix: String = "ATTR struct " ++ name
-    if kind == 3 { prefix = "ATTR enum " ++ name }
-    let repr: i64 = annotation_named(st, pos - 1, "repr")
+    let kind = aggregate_kind(st, ty)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    let name = aggregate_name(st, ty)
+    let mut prefix = "ATTR struct " ++ name
+    if kind == AGG_ENUM { prefix = "ATTR enum " ++ name }
+    let repr = annotation_named(st, pos - 1, "repr")
     if repr != 0 {
-        let mode: String = annotation_mode(st, repr)
+        let mode = annotation_mode(st, repr)
         if str_eq(mode, "transparent") {
-            let types: i64 = member_types(st, ty)
-            let mut nonzero: i64 = 0
-            let mut i: i64 = 0
+            let types = member_types(st, ty)
+            let mut nonzero = 0
+            let mut i = 0
             while i < ivec_len(types) {
                 if !zero_sized_field(st, ivec_get(types, i), 0) { nonzero += 1 }
                 i += 1
@@ -382,27 +396,28 @@ fn emit_type_attributes(st: CompilerState, ty: i64) {
                 report_error_at(st, ivec_get(repr, 0), "E0815", "transparent representation requires exactly one non-zero-sized field")
             }
         }
-        if kind == 3 {
-            let count: i64 = svec_len(member_names(st, ty))
-            if (str_eq(mode, "u8") && count > 256) || (str_eq(mode, "u16") && count > 65536) {
+        if kind == AGG_ENUM {
+            let count = svec_len(member_names(st, ty))
+            if (str_eq(mode, "u8") && count > MAX_ENUM_U8_VARIANTS) ||
+                (str_eq(mode, "u16") && count > MAX_ENUM_U16_VARIANTS) {
                 report_error_at(st, ivec_get(repr, 0), "E0815", "enum discriminant exceeds declared representation")
             }
         }
         // The original STRUCT_C record already encodes repr(c).
-        if kind != 2 || !str_eq(mode, "c") { emit_line(st, prefix ++ " repr " ++ mode) }
+        if kind != AGG_C_STRUCT || !str_eq(mode, "c") { emit_line(st, prefix ++ " repr " ++ mode) }
     }
-    let align: i64 = annotation_named(st, pos - 1, "align")
+    let align = annotation_named(st, pos - 1, "align")
     if align != 0 {
         emit_line(st, prefix ++ " align " ++ i64_text(annotation_small_integer(st, ivec_get(align, 1))))
     }
-    if kind != 3 {
-        let fields: i64 = ivec_get(aggregate_entry(st, ty), 12)
-        let mut i: i64 = 0
+    if kind != AGG_ENUM {
+        let fields = ivec_get(aggregate_entry(st, ty), 12)
+        let mut i = 0
         while i < ivec_len(fields) {
-            let field: i64 = ivec_get(ivec_get(fields, i), 0)
-            let placement: i64 = annotation_named(st, field, "align")
+            let field = ivec_get(ivec_get(fields, i), 0)
+            let placement = annotation_named(st, field, "align")
             if placement != 0 {
-                let alignment: i64 = annotation_small_integer(st, ivec_get(placement, 1))
+                let alignment = annotation_small_integer(st, ivec_get(placement, 1))
                 emit_line(st, "ATTR field " ++ name ++ " " ++ svec_get(member_names(st, ty), i) ++ " align " ++ i64_text(alignment))
             }
             i += 1

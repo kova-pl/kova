@@ -2,74 +2,76 @@ package keelc_stage1
 
 import runtime_abi
 import state
+import kinds
 
 fn trait_supertraits(st: CompilerState, trait_ty: i64) -> i64 {
     return ivec_get(aggregate_entry(st, trait_ty), 13)
 }
 
 fn read_supertraits(st: CompilerState, trait_ty: i64, store: bool) -> bool {
-    if !consume_kind(st, 58) { return true }
-    let mut more: bool = true
+    if !consume_kind(st, TOK_COLON) { return true }
+    let mut more = true
     while more {
-        let pos: i64 = cur_pos(st)
-        let name: String = peek_text(st)
-        if !expect_kind(st, 1, "a supertrait name") { return false }
+        let pos = cur_pos(st)
+        let name = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a supertrait name") { return false }
         if store {
-            let bound: i64 = lookup_trait(st, name)
+            let bound = lookup_trait(st, name)
             if bound < 0 {
                 report_error_at(st, pos, "E0202", "unknown supertrait `" ++ name ++ "`")
             } else {
                 check_named_type_access(st, pos, bound)
-                let _bound: i64 = ivec_push(trait_supertraits(st, trait_ty), bound)
+                let _bound = ivec_push(trait_supertraits(st, trait_ty), bound)
             }
         }
-        more = consume_kind(st, 43)
+        more = consume_kind(st, TOK_PLUS)
     }
     return true
 }
 
 fn parse_dyn_type(st: CompilerState, pos: i64, trait_ty: i64) -> i64 {
-    if !consume_kind(st, 91) {
-        return validate_dyn_type(st, pos, unary_type(st, pos, 8, trait_ty))
+    if !consume_kind(st, TOK_LBRACKET) {
+        return validate_dyn_type(st, pos, unary_type(st, pos, AGG_DYN, trait_ty))
     }
-    let names: i64 = trait_assoc_names(st, trait_ty)
-    let bindings: i64 = ivec_new()
-    let seen: i64 = ivec_new()
-    let _trait: i64 = ivec_push(bindings, trait_ty)
-    let mut i: i64 = 0
+    let names = trait_assoc_names(st, trait_ty)
+    let bindings = ivec_new()
+    let seen = ivec_new()
+    let _trait = ivec_push(bindings, trait_ty)
+    let mut i = 0
     while i < svec_len(names) {
-        let _slot: i64 = ivec_push(bindings, -1)
+        let _slot = ivec_push(bindings, -1)
         i += 1
     }
-    while peek_kind(st) != 93 && peek_kind(st) != 0 {
-        let binding_pos: i64 = cur_pos(st)
-        let name: String = peek_text(st)
-        if !expect_kind(st, 1, "an associated type binding") || !expect_kind(st, 61, "`=` in the associated type binding") { return -1 }
-        let index: i64 = find_member_name(names, name)
-        let before: i64 = error_count(st)
-        let ty: i64 = parse_type(st)
-        if index < 0 || contains_number(seen, index) || ty == 3 || error_count(st) != before {
+    while peek_kind(st) != TOK_RBRACKET && peek_kind(st) != TOK_EOF {
+        let binding_pos = cur_pos(st)
+        let name = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "an associated type binding") ||
+            !expect_kind(st, TOK_EQ, "`=` in the associated type binding") { return -1 }
+        let index = find_member_name(names, name)
+        let before = error_count(st)
+        let ty = parse_type(st)
+        if index < 0 || contains_number(seen, index) || ty == TY_VOID || error_count(st) != before {
             report_error_at(st, binding_pos, "E0883", "cannot normalize associated type binding `" ++ name ++ "`")
         } else {
-            let _seen: i64 = ivec_push(seen, index)
+            let _seen = ivec_push(seen, index)
             ivec_set(bindings, index + 1, ty)
         }
-        if !consume_kind(st, 44) { break }
+        if !consume_kind(st, TOK_COMMA) { break }
     }
-    let _close: bool = expect_kind(st, 93, "`]` after the associated bindings")
+    let _close = expect_kind(st, TOK_RBRACKET, "`]` after the associated bindings")
     if trait_ty < 0 { return -1 }
     if ivec_len(seen) == 0 {
-        return validate_dyn_type(st, pos, unary_type(st, pos, 8, trait_ty))
+        return validate_dyn_type(st, pos, unary_type(st, pos, AGG_DYN, trait_ty))
     }
-    return validate_dyn_type(st, pos, intern_type(st, pos, 8, bindings))
+    return validate_dyn_type(st, pos, intern_type(st, pos, AGG_DYN, bindings))
 }
 
 fn validate_dyn_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
     if ty < 0 { return ty }
-    let pending: i64 = read_state_cell(st.pending_dyn_types)
+    let pending = read_state_cell(st.pending_dyn_types)
     if pending != 0 {
-        let _pos: i64 = ivec_push(pending, pos)
-        let _type: i64 = ivec_push(pending, ty)
+        let _pos = ivec_push(pending, pos)
+        let _type = ivec_push(pending, ty)
         return ty
     }
     if !check_dyn_contract(st, pos, ty) { return -1 }
@@ -77,30 +79,30 @@ fn validate_dyn_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
 }
 
 fn validate_pending_dyn_types(st: CompilerState) {
-    let pending: i64 = read_state_cell(st.pending_dyn_types)
+    let pending = read_state_cell(st.pending_dyn_types)
     write_state_cell(st.pending_dyn_types, 0)
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(pending) {
-        let _type: i64 = validate_dyn_type(st, ivec_get(pending, i), ivec_get(pending, i + 1))
+        let _type = validate_dyn_type(st, ivec_get(pending, i), ivec_get(pending, i + 1))
         i += 2
     }
 }
 
 fn dyn_binding(st: CompilerState, dyn_ty: i64, slot: i64) -> i64 {
-    let parts: i64 = member_types(st, dyn_ty)
+    let parts = member_types(st, dyn_ty)
     if slot + 1 >= ivec_len(parts) { return -1 }
     return ivec_get(parts, slot + 1)
 }
 
 fn dyn_contract_name(st: CompilerState, dyn_ty: i64) -> String {
-    let trait_name: String = aggregate_name(st, type_component(st, dyn_ty, 0))
-    let parts: i64 = member_types(st, dyn_ty)
+    let trait_name = aggregate_name(st, type_component(st, dyn_ty, 0))
+    let parts = member_types(st, dyn_ty)
     if ivec_len(parts) <= 1 { return trait_name }
-    let name: i64 = buf_new()
+    let name = buf_new()
     buf_push_str(name, "$dyn." ++ trait_name ++ "$")
-    let mut i: i64 = 1
+    let mut i = 1
     while i < ivec_len(parts) {
-        let ty: i64 = ivec_get(parts, i)
+        let ty = ivec_get(parts, i)
         if ty < 0 {
             buf_push_str(name, "_$")
         } else {
@@ -112,128 +114,128 @@ fn dyn_contract_name(st: CompilerState, dyn_ty: i64) -> String {
 }
 
 fn dyn_type_issue(st: CompilerState, dyn_ty: i64, ty: i64, symbolic: bool) -> i64 {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 13 {
-        let slot: i64 = type_component(st, ty, 1)
-        if slot < 0 { return 4 }
-        if symbolic { return 0 }
-        if type_component(st, ty, 0) != type_component(st, dyn_ty, 0) { return 3 }
-        let bound: i64 = dyn_binding(st, dyn_ty, slot)
-        if bound < 0 { return 2 }
-        if has_trait_projection(st, bound) { return 3 }
-        return 0
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_TRAIT_PROJECTION {
+        let slot = type_component(st, ty, 1)
+        if slot < 0 { return DYN_ISSUE_NOT_OBJECT_SAFE }
+        if symbolic { return DYN_ISSUE_NONE }
+        if type_component(st, ty, 0) != type_component(st, dyn_ty, 0) { return DYN_ISSUE_PROJECTION }
+        let bound = dyn_binding(st, dyn_ty, slot)
+        if bound < 0 { return DYN_ISSUE_UNBOUND_ASSOC }
+        if has_trait_projection(st, bound) { return DYN_ISSUE_PROJECTION }
+        return DYN_ISSUE_NONE
     }
-    if kind == 11 || kind == 18 || kind == 20 {
+    if kind == AGG_KEY || kind == AGG_SLICE || kind == AGG_ARRAY {
         return dyn_type_issue(st, dyn_ty, type_component(st, ty, 0), symbolic)
     }
-    let parts: i64 = pattern_parts(st, ty)
-    let mut i: i64 = 0
+    let parts = pattern_parts(st, ty)
+    let mut i = 0
     while i < ivec_len(parts) {
-        let issue: i64 = dyn_type_issue(st, dyn_ty, ivec_get(parts, i), symbolic)
-        if issue != 0 { return issue }
+        let issue = dyn_type_issue(st, dyn_ty, ivec_get(parts, i), symbolic)
+        if issue != DYN_ISSUE_NONE { return issue }
         i += 1
     }
-    if kind == 12 {
-        let issue: i64 = dyn_type_issue(st, dyn_ty, type_component(st, ty, 0), symbolic)
-        if issue != 0 { return issue }
-        let params: i64 = member_types(st, ty)
+    if kind == AGG_FN {
+        let issue = dyn_type_issue(st, dyn_ty, type_component(st, ty, 0), symbolic)
+        if issue != DYN_ISSUE_NONE { return issue }
+        let params = member_types(st, ty)
         i = 2
         while i < ivec_len(params) {
-            let param_issue: i64 = dyn_type_issue(st, dyn_ty, ivec_get(params, i), symbolic)
-            if param_issue != 0 { return param_issue }
+            let param_issue = dyn_type_issue(st, dyn_ty, ivec_get(params, i), symbolic)
+            if param_issue != DYN_ISSUE_NONE { return param_issue }
             i += 1
         }
     }
-    return 0
+    return DYN_ISSUE_NONE
 }
 
 fn dyn_signature_issue(st: CompilerState, dyn_ty: i64, signature: i64, symbolic: bool) -> i64 {
     if ivec_get(signature, 3) == 0 || ivec_get(ivec_get(signature, 11), 0) != 0 ||
-        ivec_len(ivec_get(signature, 13)) != 0 { return 4 }
-    let ret_issue: i64 = dyn_type_issue(st, dyn_ty, ivec_get(signature, 6), symbolic)
-    if ret_issue != 0 { return ret_issue }
-    let params: i64 = ivec_get(signature, 0)
-    let mut i: i64 = 1
+        ivec_len(ivec_get(signature, 13)) != 0 { return DYN_ISSUE_NOT_OBJECT_SAFE }
+    let ret_issue = dyn_type_issue(st, dyn_ty, ivec_get(signature, 6), symbolic)
+    if ret_issue != DYN_ISSUE_NONE { return ret_issue }
+    let params = ivec_get(signature, 0)
+    let mut i = 1
     while i < ivec_len(params) {
-        let issue: i64 = dyn_type_issue(st, dyn_ty, ivec_get(params, i), symbolic)
-        if issue != 0 { return issue }
+        let issue = dyn_type_issue(st, dyn_ty, ivec_get(params, i), symbolic)
+        if issue != DYN_ISSUE_NONE { return issue }
         i += 1
     }
-    return 0
+    return DYN_ISSUE_NONE
 }
 
 fn dyn_metadata_slot(st: CompilerState, trait_ty: i64, index: i64) -> i64 {
-    let signatures: i64 = member_types(st, trait_ty)
-    if dyn_signature_issue(st, 0, ivec_get(signatures, index), true) != 0 { return -1 }
-    let mut slot: i64 = 0
-    let mut i: i64 = 0
+    let signatures = member_types(st, trait_ty)
+    if dyn_signature_issue(st, 0, ivec_get(signatures, index), true) != DYN_ISSUE_NONE { return -1 }
+    let mut slot = 0
+    let mut i = 0
     while i < index {
-        if dyn_signature_issue(st, 0, ivec_get(signatures, i), true) == 0 { slot += 1 }
+        if dyn_signature_issue(st, 0, ivec_get(signatures, i), true) == DYN_ISSUE_NONE { slot += 1 }
         i += 1
     }
     return slot
 }
 
 fn check_dyn_contract(st: CompilerState, pos: i64, dyn_ty: i64) -> bool {
-    let trait_ty: i64 = type_component(st, dyn_ty, 0)
-    let methods: i64 = member_types(st, trait_ty)
+    let trait_ty = type_component(st, dyn_ty, 0)
+    let methods = member_types(st, trait_ty)
     if ivec_len(methods) == 0 {
         report_error_at(st, pos, "E0885", "dyn trait requires at least one callable method")
         return false
     }
-    let mut i: i64 = 0
-    let mut good: bool = true
+    let mut i = 0
+    let mut good = true
     while i < ivec_len(methods) {
-        let signature: i64 = ivec_get(methods, i)
-        let issue: i64 = dyn_signature_issue(st, dyn_ty, signature, false)
-        let method: String = svec_get(member_names(st, trait_ty), i)
-        if issue == 2 {
+        let signature = ivec_get(methods, i)
+        let issue = dyn_signature_issue(st, dyn_ty, signature, false)
+        let method = svec_get(member_names(st, trait_ty), i)
+        if issue == DYN_ISSUE_UNBOUND_ASSOC {
             report_error_at(st, pos, "E0882", "dyn trait requires a concrete associated type binding for `" ++ method ++ "`")
-        } else if issue == 3 {
+        } else if issue == DYN_ISSUE_PROJECTION {
             report_error_at(st, pos, "E0883", "cannot normalize associated projection in `" ++ method ++ "`")
-        } else if issue == 4 {
+        } else if issue == DYN_ISSUE_NOT_OBJECT_SAFE {
             report_error_at(st, pos, "E0884", "trait method `" ++ method ++ "` is not object-safe")
         }
-        if issue != 0 { good = false }
+        if issue != DYN_ISSUE_NONE { good = false }
         i += 1
     }
     if good && ivec_len(member_types(st, dyn_ty)) > 1 && !contains_number(st.dyn_contracts, dyn_ty) {
-        let _contract: i64 = ivec_push(st.dyn_contracts, dyn_ty)
+        let _contract = ivec_push(st.dyn_contracts, dyn_ty)
     }
     return good
 }
 
 fn normalize_dyn_type(st: CompilerState, pos: i64, dyn_ty: i64, ty: i64) -> i64 {
     if !has_trait_projection(st, ty) { return ty }
-    let kind: i64 = aggregate_kind(st, ty)
-    let first: i64 = type_component(st, ty, 0)
-    if kind == 13 { return dyn_binding(st, dyn_ty, type_component(st, ty, 1)) }
-    if kind == 4 { return option_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first)) }
-    if kind == 5 {
+    let kind = aggregate_kind(st, ty)
+    let first = type_component(st, ty, 0)
+    if kind == AGG_TRAIT_PROJECTION { return dyn_binding(st, dyn_ty, type_component(st, ty, 1)) }
+    if kind == AGG_OPTION { return option_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first)) }
+    if kind == AGG_RESULT {
         return result_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first),
             normalize_dyn_type(st, pos, dyn_ty, type_component(st, ty, 1)))
     }
-    if kind == 9 { return unary_type(st, pos, 9, normalize_dyn_type(st, pos, dyn_ty, first)) }
-    if kind == 11 { return key_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), context_key_id(st, ty)) }
-    if kind == 18 { return slice_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), slice_is_mutable(st, ty)) }
-    if kind == 20 {
+    if kind == AGG_REF { return unary_type(st, pos, AGG_REF, normalize_dyn_type(st, pos, dyn_ty, first)) }
+    if kind == AGG_KEY { return key_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), context_key_id(st, ty)) }
+    if kind == AGG_SLICE { return slice_type(st, pos, normalize_dyn_type(st, pos, dyn_ty, first), slice_is_mutable(st, ty)) }
+    if kind == AGG_ARRAY {
         return fixed_array_type(st, pos, type_component(st, ty, 1), normalize_dyn_type(st, pos, dyn_ty, first))
     }
-    let parts: i64 = member_types(st, ty)
-    let normalized: i64 = ivec_new()
-    let mut i: i64 = 0
-    if kind == 12 {
+    let parts = member_types(st, ty)
+    let normalized = ivec_new()
+    let mut i = 0
+    if kind == AGG_FN {
         i = 2
         while i < ivec_len(parts) {
-            let _param: i64 = ivec_push(normalized, normalize_dyn_type(st, pos, dyn_ty, ivec_get(parts, i)))
+            let _param = ivec_push(normalized, normalize_dyn_type(st, pos, dyn_ty, ivec_get(parts, i)))
             i += 1
         }
         return function_type(st, pos, normalized, normalize_dyn_type(st, pos, dyn_ty, first), function_effects(st, ty))
     }
-    let args: i64 = aggregate_arguments(st, ty)
+    let args = aggregate_arguments(st, ty)
     if args != 0 {
         while i < ivec_len(args) {
-            let _argument: i64 = ivec_push(normalized, normalize_dyn_type(st, pos, dyn_ty, ivec_get(args, i)))
+            let _argument = ivec_push(normalized, normalize_dyn_type(st, pos, dyn_ty, ivec_get(args, i)))
             i += 1
         }
         return instantiate_aggregate(st, pos, aggregate_base_name(st, ty), normalized)
@@ -242,24 +244,24 @@ fn normalize_dyn_type(st: CompilerState, pos: i64, dyn_ty: i64, ty: i64) -> i64 
 }
 
 fn dyn_method_params(st: CompilerState, pos: i64, dyn_ty: i64, signature: i64) -> i64 {
-    let types: i64 = ivec_get(signature, 0)
-    let params: i64 = ivec_new()
-    let _self: i64 = ivec_push(params, dyn_ty)
-    let mut i: i64 = 1
+    let types = ivec_get(signature, 0)
+    let params = ivec_new()
+    let _self = ivec_push(params, dyn_ty)
+    let mut i = 1
     while i < ivec_len(types) {
-        let _param: i64 = ivec_push(params, normalize_dyn_type(st, pos, dyn_ty, ivec_get(types, i)))
+        let _param = ivec_push(params, normalize_dyn_type(st, pos, dyn_ty, ivec_get(types, i)))
         i += 1
     }
     return params
 }
 
 fn dyn_receiver_mutable(st: CompilerState, value: String) -> bool {
-    let parts: i64 = kir_fragment_parts(value)
-    let head: String = svec_get(parts, 0)
+    let parts = kir_fragment_parts(value)
+    let head = svec_get(parts, 0)
     if str_eq(head, "field") { return dyn_receiver_mutable(st, svec_get(parts, 1)) }
     if !str_eq(head, "var") { return false }
-    let name: String = svec_get(parts, 1)
-    let mut i: i64 = var_count(st)
+    let name = svec_get(parts, 1)
+    let mut i = var_count(st)
     while i > 0 {
         i -= 1
         if str_eq(name, var_kir_name(st, i)) {
@@ -270,12 +272,12 @@ fn dyn_receiver_mutable(st: CompilerState, value: String) -> bool {
 }
 
 fn dyn_place_mutable(st: CompilerState, value: String) -> bool {
-    let parts: i64 = kir_fragment_parts(value)
-    let head: String = svec_get(parts, 0)
+    let parts = kir_fragment_parts(value)
+    let head = svec_get(parts, 0)
     if str_eq(head, "field") { return dyn_place_mutable(st, svec_get(parts, 1)) }
     if !str_eq(head, "var") { return false }
-    let name: String = svec_get(parts, 1)
-    let mut i: i64 = var_count(st)
+    let name = svec_get(parts, 1)
+    let mut i = var_count(st)
     while i > 0 {
         i -= 1
         if str_eq(name, var_kir_name(st, i)) {
@@ -286,8 +288,8 @@ fn dyn_place_mutable(st: CompilerState, value: String) -> bool {
 }
 
 fn trait_has_mut_method(st: CompilerState, trait_ty: i64) -> bool {
-    let signatures: i64 = member_types(st, trait_ty)
-    let mut i: i64 = 0
+    let signatures = member_types(st, trait_ty)
+    let mut i = 0
     while i < ivec_len(signatures) {
         if mutable_dyn_method(ivec_get(signatures, i)) { return true }
         i += 1
@@ -297,11 +299,11 @@ fn trait_has_mut_method(st: CompilerState, trait_ty: i64) -> bool {
 
 fn check_dyn_supertraits(st: CompilerState, trait_ty: i64, owner: i64, visited: i64) -> bool {
     if contains_number(visited, trait_ty) { return true }
-    let _visit: i64 = ivec_push(visited, trait_ty)
-    let bounds: i64 = trait_supertraits(st, trait_ty)
-    let mut i: i64 = 0
+    let _visit = ivec_push(visited, trait_ty)
+    let bounds = trait_supertraits(st, trait_ty)
+    let mut i = 0
     while i < ivec_len(bounds) {
-        let bound: i64 = ivec_get(bounds, i)
+        let bound = ivec_get(bounds, i)
         if !implements_trait(st, bound, owner) || !check_dyn_supertraits(st, bound, owner, visited) {
             return false
         }
@@ -311,30 +313,30 @@ fn check_dyn_supertraits(st: CompilerState, trait_ty: i64, owner: i64, visited: 
 }
 
 fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
-    let parameters: i64 = ivec_get(entry, 5)
+    let parameters = ivec_get(entry, 5)
     if parameters == 0 { return true }
-    let substitutions: i64 = ivec_new()
+    let substitutions = ivec_new()
     if !unify_impl_patterns(st, substitutions, ivec_get(entry, 2), owner) { return false }
-    let patterns: i64 = impl_type_parameters(st, parameters)
-    let saved: i64 = cur_pos(st)
-    let mut i: i64 = 0
-    let mut valid: bool = true
+    let patterns = impl_type_parameters(st, parameters)
+    let saved = cur_pos(st)
+    let mut i = 0
+    let mut valid = true
     while valid && i < ivec_len(parameters) {
-        let parameter: i64 = ivec_get(parameters, i)
+        let parameter = ivec_get(parameters, i)
         if const_parameter_type(st, parameter) < 0 && str_eq(token_text(st, parameter + 1), ":") {
-            let argument: i64 = pattern_binding(substitutions, ivec_get(patterns, i))
+            let argument = pattern_binding(substitutions, ivec_get(patterns, i))
             set_pos(st, parameter + 2)
-            let mut more: bool = true
+            let mut more = true
             while valid && more {
-                let mut name: String = peek_text(st)
+                let mut name = peek_text(st)
                 advance(st)
-                while consume_kind(st, 46) {
+                while consume_kind(st, TOK_DOT) {
                     name = peek_text(st)
                     advance(st)
                 }
-                if peek_kind(st) == 91 { skip_type_arguments(st) }
+                if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
                 valid = implements_trait(st, lookup_trait(st, name), argument)
-                more = consume_kind(st, 43)
+                more = consume_kind(st, TOK_PLUS)
             }
         }
         i += 1
@@ -344,19 +346,19 @@ fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
 }
 
 fn record_trait_conflict(st: CompilerState, pos: i64, trait_ty: i64, owner: i64) {
-    let entry: i64 = ivec_new()
-    let _pos: i64 = ivec_push(entry, pos)
-    let _trait: i64 = ivec_push(entry, trait_ty)
-    let _owner: i64 = ivec_push(entry, owner)
-    let _reported: i64 = ivec_push(entry, 0)
-    let _entry: i64 = ivec_push(st.trait_conflicts, entry)
+    let entry = ivec_new()
+    let _pos = ivec_push(entry, pos)
+    let _trait = ivec_push(entry, trait_ty)
+    let _owner = ivec_push(entry, owner)
+    let _reported = ivec_push(entry, 0)
+    let _entry = ivec_push(st.trait_conflicts, entry)
 }
 
 fn dyn_impl_conflicts(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
-    let mut i: i64 = 0
-    let mut found: bool = false
+    let mut i = 0
+    let mut found = false
     while i < ivec_len(st.trait_conflicts) {
-        let entry: i64 = ivec_get(st.trait_conflicts, i)
+        let entry = ivec_get(st.trait_conflicts, i)
         if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner) {
             ivec_set(entry, 3, 1)
             found = true
@@ -367,9 +369,9 @@ fn dyn_impl_conflicts(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
 }
 
 fn validate_trait_conflicts(st: CompilerState) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.trait_conflicts) {
-        let entry: i64 = ivec_get(st.trait_conflicts, i)
+        let entry = ivec_get(st.trait_conflicts, i)
         if ivec_get(entry, 3) == 0 {
             report_error_at(st, ivec_get(entry, 0), "E0721", "overlapping trait implementation")
         }
@@ -379,34 +381,34 @@ fn validate_trait_conflicts(st: CompilerState) {
 
 fn dyn_wrapped_owner(st: CompilerState, owner: i64) -> String {
     if is_struct_type(st, owner) { return aggregate_name(st, owner) }
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_str(out, "$dyn.box.")
     mangle_type(st, out, owner)
     return buf_as_str(out)
 }
 
 fn require_dyn_vtable(st: CompilerState, dyn_ty: i64, owner: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.dyn_vtables) {
-        let entry: i64 = ivec_get(st.dyn_vtables, i)
+        let entry = ivec_get(st.dyn_vtables, i)
         if ivec_get(entry, 0) == dyn_ty && ivec_get(entry, 1) == owner { return }
         i += 1
     }
-    let entry: i64 = ivec_new()
-    let _type: i64 = ivec_push(entry, dyn_ty)
-    let _owner: i64 = ivec_push(entry, owner)
-    let _entry: i64 = ivec_push(st.dyn_vtables, entry)
+    let entry = ivec_new()
+    let _type = ivec_push(entry, dyn_ty)
+    let _owner = ivec_push(entry, owner)
+    let _entry = ivec_push(st.dyn_vtables, entry)
 }
 
 fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: String) -> String {
-    let trait_ty: i64 = type_component(st, dyn_ty, 0)
-    if aggregate_kind(st, actual) == 8 {
+    let trait_ty = type_component(st, dyn_ty, 0)
+    if aggregate_kind(st, actual) == AGG_DYN {
         report_error_at(st, pos, "E0883", "dynamic receiver has incompatible associated type bindings")
         return value
     }
-    let owner: i64 = pointee_type(st, actual)
-    let entry: i64 = lookup_trait_impl(st, trait_ty, owner)
-    let conflict: bool = dyn_impl_conflicts(st, trait_ty, owner)
+    let owner = pointee_type(st, actual)
+    let entry = lookup_trait_impl(st, trait_ty, owner)
+    let conflict = dyn_impl_conflicts(st, trait_ty, owner)
     if entry == 0 || conflict {
         report_error_at(st, pos, "E0880", "dyn coercion requires a single implementation of `" ++
             aggregate_name(st, trait_ty) ++ "` for " ++ type_name(st, owner))
@@ -417,7 +419,7 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
         return value
     }
     if !check_dyn_contract(st, pos, dyn_ty) { return value }
-    if aggregate_kind(st, actual) == 9 && trait_has_mut_method(st, trait_ty) && !dyn_place_mutable(st, value) {
+    if aggregate_kind(st, actual) == AGG_REF && trait_has_mut_method(st, trait_ty) && !dyn_place_mutable(st, value) {
         report_error_at(st, pos, "E0886", "cannot coerce an immutable `" ++ type_name(st, actual) ++
             "` into `dyn " ++ aggregate_name(st, trait_ty) ++ "` because it has `mut self` methods; bind the reference with `let mut`")
         return value
@@ -426,14 +428,14 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
         report_error_at(st, pos, "E0712", "cannot erase a type containing an `@view` as `dyn`")
         return value
     }
-    let concrete: i64 = instantiate_trait_impl(st, entry, owner)
-    let associated: i64 = ivec_get(concrete, 4)
-    let bounds: i64 = trait_assoc_bounds(st, trait_ty)
-    let mut i: i64 = 0
+    let concrete = instantiate_trait_impl(st, entry, owner)
+    let associated = ivec_get(concrete, 4)
+    let bounds = trait_assoc_bounds(st, trait_ty)
+    let mut i = 0
     while i < ivec_len(bounds) {
-        let required: i64 = dyn_binding(st, dyn_ty, i)
-        let witness: i64 = ivec_get(associated, i)
-        let bound: i64 = ivec_get(bounds, i)
+        let required = dyn_binding(st, dyn_ty, i)
+        let witness = ivec_get(associated, i)
+        let bound = ivec_get(bounds, i)
         if required >= 0 && required != witness {
             report_error_at(st, pos, "E0883", "the selected impl does not normalize to the requested associated binding")
             return value
@@ -444,8 +446,8 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
         }
         i += 1
     }
-    let name: String = dyn_wrapped_owner(st, owner)
-    let mut receiver: String = value
+    let name = dyn_wrapped_owner(st, owner)
+    let mut receiver = value
     if !is_struct_type(st, owner) {
         if owner != actual {
             report_error_at(st, pos, "E0880", "dyn coercion requires a concrete receiver value")
@@ -461,25 +463,25 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
 }
 
 fn emit_dyn_contracts(st: CompilerState) {
-    let mut entry: i64 = 0
+    let mut entry = 0
     while entry < ivec_len(st.dyn_contracts) {
-        let dyn_ty: i64 = ivec_get(st.dyn_contracts, entry)
-        let trait_ty: i64 = type_component(st, dyn_ty, 0)
-        let pos: i64 = ivec_get(aggregate_entry(st, trait_ty), 0)
-        let methods: i64 = member_types(st, trait_ty)
-        let names: i64 = member_names(st, trait_ty)
-        let line: i64 = buf_new()
+        let dyn_ty = ivec_get(st.dyn_contracts, entry)
+        let trait_ty = type_component(st, dyn_ty, 0)
+        let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
+        let methods = member_types(st, trait_ty)
+        let names = member_names(st, trait_ty)
+        let line = buf_new()
         buf_push_str(line, "TRAIT " ++ dyn_contract_name(st, dyn_ty) ++ " [")
-        let mut i: i64 = 0
+        let mut i = 0
         while i < ivec_len(methods) {
-            let signature: i64 = ivec_get(methods, i)
-            if dyn_signature_issue(st, dyn_ty, signature, false) == 0 {
-                let params: i64 = dyn_method_params(st, pos, dyn_ty, signature)
-                let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
+            let signature = ivec_get(methods, i)
+            if dyn_signature_issue(st, dyn_ty, signature, false) == DYN_ISSUE_NONE {
+                let params = dyn_method_params(st, pos, dyn_ty, signature)
+                let ret = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
                 buf_push_str(line, " " ++ svec_get(names, i) ++ "(")
-                let mut j: i64 = 1
+                let mut j = 1
                 while j < ivec_len(params) {
-                    if j > 1 { buf_push_byte(line, 44) }
+                    if j > 1 { buf_push_byte(line, BYTE_COMMA) }
                     buf_push_str(line, ty_to_kir(st, ivec_get(params, j)))
                     j += 1
                 }
@@ -493,52 +495,52 @@ fn emit_dyn_contracts(st: CompilerState) {
 }
 
 fn emit_dyn_forwarder(st: CompilerState, wrapper: String, target: String, forwarder: String) {
-    let fn_id: i64 = lookup_fn(st, target)
-    let types: i64 = fn_param_types(st, fn_id)
-    let ret: i64 = fn_ret(st, fn_id)
-    let mut args: String = " (field (var self) inner 0)"
-    let mut signature: String = "FN " ++ forwarder ++ " " ++ ty_to_kir(st, ret) ++ " self:struct:" ++ wrapper
-    let mut i: i64 = 1
+    let fn_id = lookup_fn(st, target)
+    let types = fn_param_types(st, fn_id)
+    let ret = fn_ret(st, fn_id)
+    let mut args = " (field (var self) inner 0)"
+    let mut signature = "FN " ++ forwarder ++ " " ++ ty_to_kir(st, ret) ++ " self:struct:" ++ wrapper
+    let mut i = 1
     while i < ivec_len(types) {
-        let arg: String = "arg" ++ i64_text(i)
+        let arg = "arg" ++ i64_text(i)
         signature = signature ++ " " ++ arg ++ ":" ++ ty_to_kir(st, ivec_get(types, i))
         args = args ++ " (var " ++ arg ++ ")"
         i += 1
     }
     emit_line(st, signature)
-    let mut stmt: String = "RET"
-    if ret == 3 { stmt = "EXPR" }
+    let mut stmt = "RET"
+    if ret == TY_VOID { stmt = "EXPR" }
     emit_line(st, stmt ++ " (call " ++ target ++ args ++ ")")
     emit_line(st, "ENDFN")
 }
 
 fn emit_dyn_box(st: CompilerState, owner: i64, wrapper: String) {
     if !contains_number(st.dyn_boxes, owner) {
-        let _seen: i64 = ivec_push(st.dyn_boxes, owner)
-        let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ wrapper ++ " inner:" ++ ty_to_kir(st, owner))
+        let _seen = ivec_push(st.dyn_boxes, owner)
+        let _decl = svec_push(st.closure_structs, "STRUCT " ++ wrapper ++ " inner:" ++ ty_to_kir(st, owner))
     }
 }
 
 fn emit_dyn_vtables(st: CompilerState) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.dyn_vtables) {
-        let entry: i64 = ivec_get(st.dyn_vtables, i)
-        let dyn_ty: i64 = ivec_get(entry, 0)
-        let owner: i64 = ivec_get(entry, 1)
-        let trait_ty: i64 = type_component(st, dyn_ty, 0)
-        let contract: String = dyn_contract_name(st, dyn_ty)
-        let wrapper: String = dyn_wrapped_owner(st, owner)
-        let boxed: bool = !is_struct_type(st, owner)
+        let entry = ivec_get(st.dyn_vtables, i)
+        let dyn_ty = ivec_get(entry, 0)
+        let owner = ivec_get(entry, 1)
+        let trait_ty = type_component(st, dyn_ty, 0)
+        let contract = dyn_contract_name(st, dyn_ty)
+        let wrapper = dyn_wrapped_owner(st, owner)
+        let boxed = !is_struct_type(st, owner)
         if boxed { emit_dyn_box(st, owner, wrapper) }
-        let names: i64 = member_names(st, trait_ty)
-        let mut table: String = "VTABLE $vtable." ++ contract ++ "." ++ wrapper ++ " " ++ contract ++ " " ++ wrapper ++ " ["
-        let mut j: i64 = 0
+        let names = member_names(st, trait_ty)
+        let mut table = "VTABLE $vtable." ++ contract ++ "." ++ wrapper ++ " " ++ contract ++ " " ++ wrapper ++ " ["
+        let mut j = 0
         while j < svec_len(names) {
-            let method: String = svec_get(names, j)
-            let target: String = trait_impl_method_name(st, trait_ty, owner, method)
-            let signature: i64 = ivec_get(member_types(st, trait_ty), j)
+            let method = svec_get(names, j)
+            let target = trait_impl_method_name(st, trait_ty, owner, method)
+            let signature = ivec_get(member_types(st, trait_ty), j)
             if boxed && !mutable_dyn_method(signature) {
-                let forwarder: String = "$dyn.call." ++ contract ++ "." ++ wrapper ++ "." ++ method
+                let forwarder = "$dyn.call." ++ contract ++ "." ++ wrapper ++ "." ++ method
                 emit_dyn_forwarder(st, wrapper, target, forwarder)
                 table = table ++ " " ++ forwarder
             } else {
@@ -572,30 +574,30 @@ struct DynMutableReceiver {
 fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragment: String) -> String {
     if str_eq(fragment, receiver.value) { return receiver.snapshot }
     if !str_starts_with(fragment, "(") { return fragment }
-    let parts: i64 = kir_fragment_parts(fragment)
-    let head: String = svec_get(parts, 0)
+    let parts = kir_fragment_parts(fragment)
+    let head = svec_get(parts, 0)
     if str_eq(head, "field") && str_eq(svec_get(parts, 1), receiver.value) && !receiver.boxed {
         return fragment
     }
     if str_eq(head, "set") && str_eq(svec_get(parts, 1), receiver.value) && !receiver.boxed {
-        let temporary: String = new_temporary(st)
-        let copy: String = "(var " ++ temporary ++ ")"
-        let rhs: String = rewrite_dyn_receiver(st, receiver, svec_get(parts, 2))
-        let names: i64 = member_names(st, receiver.owner)
-        let statements: i64 = buf_new()
+        let temporary = new_temporary(st)
+        let copy = "(var " ++ temporary ++ ")"
+        let rhs = rewrite_dyn_receiver(st, receiver, svec_get(parts, 2))
+        let names = member_names(st, receiver.owner)
+        let statements = buf_new()
         buf_push_str(statements, " (let " ++ temporary ++ " " ++ ty_to_kir(st, receiver.owner) ++ " " ++ rhs ++ ")")
-        let mut i: i64 = 0
+        let mut i = 0
         while i < svec_len(names) {
-            let field: String = svec_get(names, i)
+            let field = svec_get(names, i)
             buf_push_str(statements, " (set " ++ generator_field(receiver.value, field, i) ++
                 " " ++ generator_field(copy, field, i) ++ ")")
             i += 1
         }
         return kir_block(buf_as_str(statements), "")
     }
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_str(out, "(" ++ head)
-    let mut i: i64 = 1
+    let mut i = 1
     while i < svec_len(parts) {
         buf_push_str(out, " " ++ rewrite_dyn_receiver(st, receiver, svec_get(parts, i)))
         i += 1
@@ -605,27 +607,27 @@ fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragmen
 }
 
 fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, ret: i64, body: String) {
-    let binding: String = var_kir_name(st, 0)
-    let value: String = "(var " ++ binding ++ ")"
-    let boxed: bool = !is_struct_type(st, owner)
-    let wrapper: String = dyn_wrapped_owner(st, owner)
-    let mut snapshot: String = generator_field(value, "inner", 0)
+    let binding = var_kir_name(st, 0)
+    let value = "(var " ++ binding ++ ")"
+    let boxed = !is_struct_type(st, owner)
+    let wrapper = dyn_wrapped_owner(st, owner)
+    let mut snapshot = generator_field(value, "inner", 0)
     if boxed {
         emit_dyn_box(st, owner, wrapper)
     } else {
-        let names: i64 = member_names(st, owner)
+        let names = member_names(st, owner)
         snapshot = "(struct " ++ wrapper
-        let mut i: i64 = 0
+        let mut i = 0
         while i < svec_len(names) {
-            let field: String = svec_get(names, i)
+            let field = svec_get(names, i)
             snapshot = snapshot ++ " " ++ field ++ "=" ++ generator_field(value, field, i)
             i += 1
         }
         snapshot = snapshot ++ ")"
     }
     let receiver: DynMutableReceiver = DynMutableReceiver { value: value, snapshot: snapshot, owner: owner, boxed: boxed }
-    let mut signature: String = "FN " ++ name ++ ".$dyn_mut " ++ ty_to_kir(st, ret) ++ " " ++ binding ++ ":ref:struct:" ++ wrapper
-    let mut i: i64 = 1
+    let mut signature = "FN " ++ name ++ ".$dyn_mut " ++ ty_to_kir(st, ret) ++ " " ++ binding ++ ":ref:struct:" ++ wrapper
+    let mut i = 1
     while i < ivec_len(types) {
         signature = signature ++ " " ++ var_kir_name(st, i) ++ ":" ++ ty_to_kir(st, ivec_get(types, i))
         i += 1

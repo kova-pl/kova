@@ -4,6 +4,7 @@ import runtime_abi
 import state
 import aggregates
 import lexer
+import kinds
 
 fn bmeta_hex_digit(value: i64) -> i64 {
     if value < 10 {
@@ -13,18 +14,18 @@ fn bmeta_hex_digit(value: i64) -> i64 {
 }
 
 fn bmeta_quote(value: String) -> String {
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_byte(out, 34)
-    let mut i: i64 = 0
+    let mut i = 0
     while i < str_len(value) {
-        let byte: i64 = str_at(value, i)
-        if byte < 32 {
+        let byte = str_at(value, i)
+        if byte < BYTE_SPACE {
             buf_push_str(out, "\\u00")
             buf_push_byte(out, bmeta_hex_digit(byte / 16))
             buf_push_byte(out, bmeta_hex_digit(byte % 16))
         } else {
-            if byte == 34 || byte == 92 {
-                buf_push_byte(out, 92)
+            if byte == BYTE_DQUOTE || byte == BYTE_BACKSLASH {
+                buf_push_byte(out, BYTE_BACKSLASH)
             }
             buf_push_byte(out, byte)
         }
@@ -42,8 +43,8 @@ fn bmeta_bool(value: bool) -> String {
 }
 
 fn bmeta_join(items: i64, separator: String) -> String {
-    let out: i64 = buf_new()
-    let mut i: i64 = 0
+    let out = buf_new()
+    let mut i = 0
     while i < svec_len(items) {
         if i > 0 {
             buf_push_str(out, separator)
@@ -56,7 +57,7 @@ fn bmeta_join(items: i64, separator: String) -> String {
 
 // Export objects begin with their name, so their JSON order is name order.
 fn bmeta_insert(items: i64, value: String) {
-    let mut i: i64 = svec_push(items, value)
+    let mut i = svec_push(items, value)
     while i > 0 && name_before(value, svec_get(items, i - 1)) {
         svec_set(items, i, svec_get(items, i - 1))
         i -= 1
@@ -65,57 +66,57 @@ fn bmeta_insert(items: i64, value: String) {
 }
 
 fn bmeta_type(st: CompilerState, ty: i64) -> String {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 22 {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_TUPLE {
         return "(" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "," ++ bmeta_type(st, type_component(st, ty, 1)) ++ ")"
     }
-    if kind >= 1 && kind <= 3 {
-        let mut name: String = aggregate_base_name(st, ty)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+        let mut name = aggregate_base_name(st, ty)
         if str_eq(name, "") { name = aggregate_name(st, ty) }
-        let args: i64 = aggregate_arguments(st, ty)
+        let args = aggregate_arguments(st, ty)
         if ivec_len(args) > 0 {
-            let items: i64 = svec_new()
-            let mut i: i64 = 0
+            let items = svec_new()
+            let mut i = 0
             while i < ivec_len(args) {
-                let _arg: i64 = svec_push(items, bmeta_type(st, ivec_get(args, i)))
+                let _arg = svec_push(items, bmeta_type(st, ivec_get(args, i)))
                 i += 1
             }
             return name ++ "[" ++ bmeta_join(items, ",") ++ "]"
         }
         return name
     }
-    if kind == 18 {
-        let mut prefix: String = "[]"
+    if kind == AGG_SLICE {
+        let mut prefix = "[]"
         if slice_is_mutable(st, ty) { prefix = "[]mut " }
         return prefix ++ bmeta_type(st, type_component(st, ty, 0))
     }
-    if kind == 4 {
+    if kind == AGG_OPTION {
         return "Option[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "]"
     }
-    if kind == 5 {
+    if kind == AGG_RESULT {
         return "Result[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "," ++ bmeta_type(st, type_component(st, ty, 1)) ++ "]"
     }
-    if kind == 6 {
-        let members: i64 = member_types(st, ty)
-        let items: i64 = svec_new()
-        let mut i: i64 = 0
+    if kind == AGG_ERROR_UNION {
+        let members = member_types(st, ty)
+        let items = svec_new()
+        let mut i = 0
         while i < ivec_len(members) {
             bmeta_insert(items, bmeta_type(st, ivec_get(members, i)))
             i += 1
         }
         return bmeta_join(items, "|")
     }
-    if kind == 7 {
+    if kind == AGG_TRAIT {
         return aggregate_name(st, ty)
     }
-    if kind == 8 {
-        let trait_ty: i64 = type_component(st, ty, 0)
-        let prefix: String = "dyn " ++ aggregate_name(st, trait_ty)
-        let names: i64 = trait_assoc_names(st, trait_ty)
-        let bindings: i64 = svec_new()
-        let mut slot: i64 = 0
+    if kind == AGG_DYN {
+        let trait_ty = type_component(st, ty, 0)
+        let prefix = "dyn " ++ aggregate_name(st, trait_ty)
+        let names = trait_assoc_names(st, trait_ty)
+        let bindings = svec_new()
+        let mut slot = 0
         while slot < svec_len(names) {
-            let binding: i64 = dyn_binding(st, ty, slot)
+            let binding = dyn_binding(st, ty, slot)
             if binding >= 0 {
                 bmeta_insert(bindings, svec_get(names, slot) ++ "=" ++ bmeta_type(st, binding))
             }
@@ -124,53 +125,53 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         if svec_len(bindings) == 0 { return prefix }
         return prefix ++ "[" ++ bmeta_join(bindings, ",") ++ "]"
     }
-    if kind == 9 {
+    if kind == AGG_REF {
         return "ref " ++ bmeta_type(st, type_component(st, ty, 0))
     }
-    if kind == 11 {
+    if kind == AGG_KEY {
         return "Key[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "]"
     }
-    if kind == 12 {
-        let mask: i64 = function_effects(st, ty)
-        let out: i64 = buf_new()
+    if kind == AGG_FN {
+        let mask = function_effects(st, ty)
+        let out = buf_new()
         if has_decl_flag(mask, 4) { buf_push_str(out, "@pure ") }
         if has_decl_flag(mask, 2) { buf_push_str(out, "@no_alloc ") }
         if has_decl_flag(mask, 1) { buf_push_str(out, "@no_suspend ") }
         if c_function_pointer(st, ty) { buf_push_str(out, "extern \"c\" ") }
         buf_push_str(out, "fn(")
-        let types: i64 = member_types(st, ty)
-        let mut i: i64 = 2
+        let types = member_types(st, ty)
+        let mut i = 2
         while i < ivec_len(types) {
-            if i > 2 { buf_push_byte(out, 44) }
+            if i > 2 { buf_push_byte(out, BYTE_COMMA) }
             buf_push_str(out, bmeta_type(st, ivec_get(types, i)))
             i += 1
         }
         buf_push_str(out, ")->" ++ bmeta_type(st, ivec_get(types, 0)))
         return buf_as_str(out)
     }
-    if kind == 13 {
-        let slot: i64 = type_component(st, ty, 1)
+    if kind == AGG_TRAIT_PROJECTION {
+        let slot = type_component(st, ty, 1)
         if slot < 0 { return "Self" }
         return "Self." ++ svec_get(trait_assoc_names(st, type_component(st, ty, 0)), slot)
     }
-    if kind == 14 {
+    if kind == AGG_GENERIC_VAR {
         return "$" ++ i64_text(type_component(st, ty, 1))
     }
-    if kind == 19 {
-        let scalar: i64 = type_component(st, ty, 0)
-        let bits: i64 = type_component(st, ty, 1)
-        if scalar == 2 {
+    if kind == AGG_CONST_ARG {
+        let scalar = type_component(st, ty, 0)
+        let bits = type_component(st, ty, 1)
+        if scalar == TY_BOOL {
             if bits == 0 { return "false" }
             return "true"
         }
-        if scalar == 16 { return source_char(bits) }
+        if scalar == TY_CHAR { return source_char(bits) }
         return unsigned_text(bits as u64)
     }
-    if kind == 20 {
+    if kind == AGG_ARRAY {
         return "[" ++ i64_text(type_component(st, ty, 1)) ++ "]" ++ bmeta_type(st, type_component(st, ty, 0))
     }
-    if kind == 21 {
-        let mut prefix: String = "*"
+    if kind == AGG_RAW_POINTER {
+        let mut prefix = "*"
         if raw_pointer_mutable(st, ty) { prefix = "*mut " }
         return prefix ++ bmeta_type(st, type_component(st, ty, 0))
     }
@@ -180,15 +181,15 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
 // An unbound type parameter has no concrete type ID. Keep its type
 // expression as a token sequence, with whitespace only between identifiers.
 fn bmeta_type_tokens(st: CompilerState, start: i64, end: i64) -> String {
-    let out: i64 = buf_new()
-    let mut i: i64 = start
-    let mut previous: i64 = 0
+    let out = buf_new()
+    let mut i = start
+    let mut previous = 0
     while i < end {
-        let kind: i64 = ivec_get(st.tok_kinds, i)
-        if previous == 1 && kind == 1 {
-            buf_push_byte(out, 32)
+        let kind = ivec_get(st.tok_kinds, i)
+        if previous == TOK_IDENT && kind == TOK_IDENT {
+            buf_push_byte(out, BYTE_SPACE)
         }
-        if kind == 5 {
+        if kind == TOK_CHAR {
             buf_push_str(out, source_char(const_decimal_bits(token_text(st, i))))
         } else {
             buf_push_str(out, token_text(st, i))
@@ -210,61 +211,61 @@ fn bmeta_type_or_tokens(st: CompilerState, ty: i64, start: i64, end: i64) -> Str
 }
 
 fn bmeta_type_parameters(st: CompilerState, parameters: i64) -> String {
-    let items: i64 = svec_new()
-    let mut i: i64 = 0
+    let items = svec_new()
+    let mut i = 0
     while i < ivec_len(parameters) {
-        let start: i64 = ivec_get(parameters, i)
-        let mut end: i64 = start + 1
-        let mut depth: i64 = 0
-        let mut scanning: bool = true
+        let start = ivec_get(parameters, i)
+        let mut end = start + 1
+        let mut depth = 0
+        let mut scanning = true
         while scanning {
-            let kind: i64 = ivec_get(st.tok_kinds, end)
-            if kind == 0 || (depth == 0 && (kind == 44 || kind == 93)) {
+            let kind = ivec_get(st.tok_kinds, end)
+            if kind == TOK_EOF || (depth == 0 && (kind == TOK_COMMA || kind == TOK_RBRACKET)) {
                 scanning = false
             } else {
-                if kind == 91 {
+                if kind == TOK_LBRACKET {
                     depth += 1
-                } else if kind == 93 {
+                } else if kind == TOK_RBRACKET {
                     depth -= 1
                 }
                 end += 1
             }
         }
-        let mut declaration: String = bmeta_type_tokens(st, start, end)
+        let mut declaration = bmeta_type_tokens(st, start, end)
         if const_parameter_type(st, start) >= 0 { declaration = "const " ++ declaration }
-        let _param: i64 = svec_push(items, bmeta_quote(declaration))
+        let _param = svec_push(items, bmeta_quote(declaration))
         i += 1
     }
     return "[" ++ bmeta_join(items, ",") ++ "]"
 }
 
 fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> String {
-    let pos: i64 = ivec_get(entry, 0)
-    let flags: i64 = ivec_get(entry, 7)
-    let name: String = token_text(st, pos)
-    let unique: bool = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(st, lookup_aggregate(st, name)))
+    let pos = ivec_get(entry, 0)
+    let flags = ivec_get(entry, 7)
+    let name = token_text(st, pos)
+    let unique = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(st, lookup_aggregate(st, name)))
     return ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
         ",\"unique\":" ++ bmeta_bool(unique) ++
         ",\"view\":" ++ bmeta_bool(has_decl_flag(flags, 8))
 }
 
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
-    let flags: i64 = ivec_get(entry, 7)
-    let names: i64 = ivec_get(entry, 2)
-    let types: i64 = ivec_get(entry, 3)
-    let field_flags: i64 = ivec_get(entry, 8)
-    let spans: i64 = ivec_get(entry, 9)
-    let fields: i64 = svec_new()
-    let field_types: i64 = svec_new()
-    let mut has_private: bool = false
-    let mut i: i64 = 0
+    let flags = ivec_get(entry, 7)
+    let names = ivec_get(entry, 2)
+    let types = ivec_get(entry, 3)
+    let field_flags = ivec_get(entry, 8)
+    let spans = ivec_get(entry, 9)
+    let fields = svec_new()
+    let field_types = svec_new()
+    let mut has_private = false
+    let mut i = 0
     while i < svec_len(names) {
-        let field_type: String = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
-        let _type: i64 = svec_push(field_types, field_type)
-        let public: bool = has_decl_flag(ivec_get(field_flags, i), 16)
+        let field_type = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let _type = svec_push(field_types, field_type)
+        let public = has_decl_flag(ivec_get(field_flags, i), 16)
         if public {
-            let record: String = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++ ",\"type\":" ++ field_type ++ "}"
-            let _field: i64 = svec_push(fields, record)
+            let record = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++ ",\"type\":" ++ field_type ++ "}"
+            let _field = svec_push(fields, record)
         } else {
             has_private = true
         }
@@ -283,23 +284,23 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
-    let names: i64 = ivec_get(entry, 2)
-    let types: i64 = ivec_get(entry, 3)
-    let variants: i64 = svec_new()
-    let payloads: i64 = svec_new()
-    let mut i: i64 = 0
+    let names = ivec_get(entry, 2)
+    let types = ivec_get(entry, 3)
+    let variants = svec_new()
+    let payloads = svec_new()
+    let mut i = 0
     while i < svec_len(names) {
-        let variant: String = bmeta_quote(svec_get(names, i))
-        let _variant: i64 = svec_push(variants, variant)
-        let payload: i64 = svec_new()
-        let payload_types: i64 = ivec_get(types, i)
-        let spans: i64 = ivec_get(ivec_get(entry, 9), i)
-        let mut j: i64 = 0
+        let variant = bmeta_quote(svec_get(names, i))
+        let _variant = svec_push(variants, variant)
+        let payload = svec_new()
+        let payload_types = ivec_get(types, i)
+        let spans = ivec_get(ivec_get(entry, 9), i)
+        let mut j = 0
         while j < ivec_len(payload_types) {
-            let _type: i64 = svec_push(payload, bmeta_type_or_tokens(st, ivec_get(payload_types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
+            let _type = svec_push(payload, bmeta_type_or_tokens(st, ivec_get(payload_types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
             j += 1
         }
-        let _payload: i64 = svec_push(payloads, variant ++ ":[" ++ bmeta_join(payload, ",") ++ "]")
+        let _payload = svec_push(payloads, variant ++ ":[" ++ bmeta_join(payload, ",") ++ "]")
         i += 1
     }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
@@ -311,24 +312,24 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
 }
 
 fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, parameters: i64, pos: i64) -> String {
-    let types: i64 = ivec_get(signature, 0)
-    let params: i64 = svec_new()
-    let mutability: i64 = svec_new()
-    let moves: i64 = svec_new()
-    let mut i: i64 = 0
+    let types = ivec_get(signature, 0)
+    let params = svec_new()
+    let mutability = svec_new()
+    let moves = svec_new()
+    let mut i = 0
     while i < ivec_len(types) {
-        let start: i64 = ivec_get(ivec_get(signature, 4), i)
-        let end: i64 = ivec_get(ivec_get(signature, 8), i)
-        let mut spelling: String = bmeta_type_or_tokens(st, ivec_get(types, i), start, end)
+        let start = ivec_get(ivec_get(signature, 4), i)
+        let end = ivec_get(ivec_get(signature, 8), i)
+        let mut spelling = bmeta_type_or_tokens(st, ivec_get(types, i), start, end)
         if i == 0 && ivec_get(signature, 3) != 0 && aggregate_kind(st, ivec_get(signature, 10)) == 8 && start < 0 {
             spelling = bmeta_quote("Self")
         }
-        let _type: i64 = svec_push(params, spelling)
-        let _mut: i64 = svec_push(mutability, bmeta_bool(ivec_get(ivec_get(signature, 2), i) != 0))
-        let _move: i64 = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
+        let _type = svec_push(params, spelling)
+        let _mut = svec_push(mutability, bmeta_bool(ivec_get(ivec_get(signature, 2), i) != 0))
+        let _move = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
         i += 1
     }
-    let ret: String = bmeta_type_or_tokens(st, ivec_get(signature, 6), ivec_get(signature, 5), ivec_get(signature, 9))
+    let ret = bmeta_type_or_tokens(st, ivec_get(signature, 6), ivec_get(signature, 5), ivec_get(signature, 9))
     let mut abi: String = ""
     if is_extern_c(flags) { abi = ",\"extern_abi\":\"c\"" }
     return "{\"name\":" ++ bmeta_quote(name) ++
@@ -347,19 +348,19 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
 }
 
 fn bmeta_trait(st: CompilerState, entry: i64) -> String {
-    let pos: i64 = ivec_get(entry, 0)
-    let name: String = token_text(st, pos)
-    let trait_ty: i64 = lookup_trait(st, name)
-    let names: i64 = ivec_get(entry, 2)
-    let signatures: i64 = ivec_get(entry, 3)
-    let methods: i64 = svec_new()
-    let associated: i64 = svec_new()
-    let assoc_names: i64 = trait_assoc_names(st, trait_ty)
-    let bounds: i64 = trait_assoc_bounds(st, trait_ty)
-    let mut i: i64 = 0
+    let pos = ivec_get(entry, 0)
+    let name = token_text(st, pos)
+    let trait_ty = lookup_trait(st, name)
+    let names = ivec_get(entry, 2)
+    let signatures = ivec_get(entry, 3)
+    let methods = svec_new()
+    let associated = svec_new()
+    let assoc_names = trait_assoc_names(st, trait_ty)
+    let bounds = trait_assoc_bounds(st, trait_ty)
+    let mut i = 0
     while i < svec_len(assoc_names) {
-        let bound: i64 = ivec_get(bounds, i)
-        let mut record: String = "{\"name\":" ++ bmeta_quote(svec_get(assoc_names, i))
+        let bound = ivec_get(bounds, i)
+        let mut record = "{\"name\":" ++ bmeta_quote(svec_get(assoc_names, i))
         if bound >= 0 {
             record = record ++ ",\"bound\":" ++ bmeta_quote(aggregate_name(st, bound))
         }
@@ -368,14 +369,14 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     }
     i = 0
     while i < svec_len(names) {
-        let flags: i64 = trait_method_flags(st, trait_ty, i)
-        let signature: i64 = ivec_get(signatures, i)
-        let method: String = bmeta_signature(st, svec_get(names, i), signature, flags, ivec_get(signature, 13), -1)
+        let flags = trait_method_flags(st, trait_ty, i)
+        let signature = ivec_get(signatures, i)
+        let method = bmeta_signature(st, svec_get(names, i), signature, flags, ivec_get(signature, 13), -1)
         bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) ++ ",\"slot\":" ++ i64_text(dyn_metadata_slot(st, trait_ty, i)) ++ "}")
         i += 1
     }
-    let supers: i64 = trait_supertraits(st, trait_ty)
-    let bounds_text: i64 = svec_new()
+    let supers = trait_supertraits(st, trait_ty)
+    let bounds_text = svec_new()
     i = 0
     while i < ivec_len(supers) {
         bmeta_insert(bounds_text, bmeta_quote(aggregate_name(st, ivec_get(supers, i))))
@@ -393,9 +394,9 @@ fn bmeta_is_export(st: CompilerState, owner: i64, pos: i64, flags: i64) -> bool 
 }
 
 fn bmeta_collect_alias(st: CompilerState, owner: i64, alias: i64, aliases: i64) {
-    let pos: i64 = ivec_get(alias, 0)
+    let pos = ivec_get(alias, 0)
     if bmeta_is_export(st, owner, pos, ivec_get(alias, 3)) {
-        let target: String = bmeta_type_or_tokens(st, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
+        let target = bmeta_type_or_tokens(st, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
         bmeta_insert(aliases, "{\"name\":" ++ bmeta_quote(token_text(st, pos)) ++
             ",\"type_params\":" ++ bmeta_type_parameters(st, ivec_get(alias, 1)) ++
             ",\"target\":" ++ target ++ "}")
@@ -403,7 +404,7 @@ fn bmeta_collect_alias(st: CompilerState, owner: i64, alias: i64, aliases: i64) 
 }
 
 fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.type_aliases) {
         bmeta_collect_alias(st, owner, ivec_get(st.type_aliases, i), aliases)
         i += 1
@@ -414,10 +415,10 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
-    let kind: i64 = ivec_get(entry, 1)
-    if kind == 3 {
+    let kind = ivec_get(entry, 1)
+    if kind == AGG_ENUM {
         bmeta_insert(enums, bmeta_enum(st, entry, parameters))
-    } else if kind == 7 {
+    } else if kind == AGG_TRAIT {
         bmeta_insert(traits, bmeta_trait(st, entry))
     } else {
         bmeta_insert(structs, bmeta_struct(st, entry, parameters))
@@ -428,10 +429,10 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
     if !bmeta_is_export(st, owner, pos, flags) {
         return
     }
-    let mut exports: i64 = functions
-    let mut name: String = token_text(st, pos)
-    let mut parameters: i64 = 0
-    let method_owner: i64 = ivec_get(signature, 10)
+    let mut exports = functions
+    let mut name = token_text(st, pos)
+    let mut parameters = 0
+    let method_owner = ivec_get(signature, 10)
     if template != 0 {
         parameters = ivec_get(template, 1)
     }
@@ -439,8 +440,8 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         name = bmeta_type(st, method_owner) ++ "." ++ name
         exports = methods
     } else if method_owner == -2 {
-        let target: i64 = ivec_get(template, 4)
-        let saved: i64 = cur_pos(st)
+        let target = ivec_get(template, 4)
+        let saved = cur_pos(st)
         set_pos(st, target + 1)
         skip_type_arguments(st)
         name = bmeta_type_tokens(st, target, cur_pos(st)) ++ "." ++ name
@@ -451,10 +452,10 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
 }
 
 fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.declarations) {
-        let declaration: i64 = ivec_get(st.declarations, i)
-        let id: i64 = ivec_get(declaration, 0)
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
             bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id), ivec_get(declaration, 1), ivec_get(st.fn_flags, id), 0)
         }
@@ -462,17 +463,17 @@ fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, method
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
-        let template: i64 = ivec_get(st.fn_templates, i)
+        let template = ivec_get(st.fn_templates, i)
         bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3), ivec_get(template, 6), template)
         i += 1
     }
 }
 
 fn bmeta_private_fn_id(st: CompilerState, name: String, owner: i64) -> i64 {
-    let id: i64 = lookup_fn(st, name)
+    let id = lookup_fn(st, name)
     if id < 0 { return -1 }
-    let pos: i64 = ivec_get(st.fn_positions, id)
-    let flags: i64 = ivec_get(st.fn_flags, id)
+    let pos = ivec_get(st.fn_positions, id)
+    let flags = ivec_get(st.fn_flags, id)
     if pos < 0 || has_decl_flag(flags, 16) || !same_package(st, owner, token_package(st, pos)) {
         return -1
     }
@@ -480,10 +481,10 @@ fn bmeta_private_fn_id(st: CompilerState, name: String, owner: i64) -> i64 {
 }
 
 fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.comptime_constants) {
-        let entry: i64 = ivec_get(st.comptime_constants, i)
-        let pos: i64 = ivec_get(entry, 0)
+        let entry = ivec_get(st.comptime_constants, i)
+        let pos = ivec_get(entry, 0)
         if str_eq(token_text(st, pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
             same_package(st, owner, token_package(st, pos)) {
             return i
@@ -494,37 +495,38 @@ fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64
 }
 
 fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
-    let start: i64 = ivec_get(signature, 7)
+    let start = ivec_get(signature, 7)
     if start < 0 { return start }
-    let saved: i64 = cur_pos(st)
+    let saved = cur_pos(st)
     set_pos(st, start)
-    let _body: bool = skip_braced_body(st)
-    let end: i64 = cur_pos(st)
+    let _body = skip_braced_body(st)
+    let end = cur_pos(st)
     set_pos(st, saved)
     return end
 }
 
 fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
     private_fns: i64, private_consts: i64) {
-    let mut i: i64 = start
+    let mut i = start
     while i < end {
-        if ivec_get(st.tok_kinds, i) == 1 && (i == 0 || ivec_get(st.tok_kinds, i - 1) != 46) {
-            let name: String = token_text(st, i)
-            let fn_id: i64 = bmeta_private_fn_id(st, name, owner)
+        if ivec_get(st.tok_kinds, i) == TOK_IDENT &&
+            (i == 0 || ivec_get(st.tok_kinds, i - 1) != TOK_DOT) {
+            let name = token_text(st, i)
+            let fn_id = bmeta_private_fn_id(st, name, owner)
             if fn_id >= 0 {
                 if has_decl_flag(ivec_get(st.fn_flags, fn_id), 1024) {
                     if !contains_number(private_fns, fn_id) {
-                        let _id: i64 = ivec_push(private_fns, fn_id)
+                        let _id = ivec_push(private_fns, fn_id)
                     }
-                } else if i + 1 < end && ivec_get(st.tok_kinds, i + 1) == 40 {
+                } else if i + 1 < end && ivec_get(st.tok_kinds, i + 1) == TOK_LPAREN {
                     if error_count(st) == 0 {
                         report_error_at(st, i, "E0811", "comptime cannot call non-comptime private function `" ++ name ++ "`")
                     }
                 }
             }
-            let const_id: i64 = bmeta_private_const_entry(st, name, owner)
+            let const_id = bmeta_private_const_entry(st, name, owner)
             if const_id >= 0 && !contains_number(private_consts, const_id) {
-                let _id: i64 = ivec_push(private_consts, const_id)
+                let _id = ivec_push(private_consts, const_id)
             }
         }
         i += 1
@@ -532,15 +534,15 @@ fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
 }
 
 fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64, private_consts: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.declarations) {
-        let declaration: i64 = ivec_get(st.declarations, i)
-        let id: i64 = ivec_get(declaration, 0)
-        let pos: i64 = ivec_get(st.fn_positions, id)
-        let flags: i64 = ivec_get(st.fn_flags, id)
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let pos = ivec_get(st.fn_positions, id)
+        let flags = ivec_get(st.fn_flags, id)
         if ivec_get(declaration, 4) == 0 && has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
-            let signature: i64 = ivec_get(declaration, 1)
-            let end: i64 = bmeta_fn_body_end(st, signature)
+            let signature = ivec_get(declaration, 1)
+            let end = bmeta_fn_body_end(st, signature)
             if end >= 0 {
                 bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
             }
@@ -549,29 +551,29 @@ fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
-        let template: i64 = ivec_get(st.fn_templates, i)
-        let flags: i64 = ivec_get(template, 6)
-        let pos: i64 = ivec_get(template, 0)
+        let template = ivec_get(st.fn_templates, i)
+        let flags = ivec_get(template, 6)
+        let pos = ivec_get(template, 0)
         if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
-            let signature: i64 = ivec_get(template, 3)
-            let end: i64 = bmeta_fn_body_end(st, signature)
+            let signature = ivec_get(template, 3)
+            let end = bmeta_fn_body_end(st, signature)
             if end >= 0 {
                 bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
             }
         }
         i += 1
     }
-    let mut scanned_fns: i64 = 0
-    let mut scanned_consts: i64 = 0
-    let mut progress: bool = true
+    let mut scanned_fns = 0
+    let mut scanned_consts = 0
+    let mut progress = true
     while progress {
         progress = false
         while scanned_fns < ivec_len(private_fns) {
-            let id: i64 = ivec_get(private_fns, scanned_fns)
+            let id = ivec_get(private_fns, scanned_fns)
             scanned_fns += 1
-            let signature: i64 = ivec_get(st.comptime_signatures, id)
+            let signature = ivec_get(st.comptime_signatures, id)
             if signature != 0 {
-                let end: i64 = bmeta_fn_body_end(st, signature)
+                let end = bmeta_fn_body_end(st, signature)
                 if end >= 0 {
                     bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
                 }
@@ -579,7 +581,7 @@ fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64
             progress = true
         }
         while scanned_consts < ivec_len(private_consts) {
-            let entry: i64 = ivec_get(st.comptime_constants, ivec_get(private_consts, scanned_consts))
+            let entry = ivec_get(st.comptime_constants, ivec_get(private_consts, scanned_consts))
             scanned_consts += 1
             bmeta_trace_range(st, ivec_get(entry, 1), ivec_get(entry, 2), owner, private_fns, private_consts)
             progress = true
@@ -588,30 +590,30 @@ fn bmeta_collect_private_closure(st: CompilerState, owner: i64, private_fns: i64
 }
 
 fn bmeta_validate_private_comptime_calls(st: CompilerState) {
-    let private_fns: i64 = ivec_new()
-    let private_consts: i64 = ivec_new()
+    let private_fns = ivec_new()
+    let private_consts = ivec_new()
     bmeta_collect_private_closure(st, 0, private_fns, private_consts)
 }
 
 fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
-    let signature: i64 = ivec_get(st.comptime_signatures, id)
+    let signature = ivec_get(st.comptime_signatures, id)
     if signature == 0 { return "" }
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_str(out, "comptime fn " ++ svec_get(st.fn_names, id) ++ "(")
-    let types: i64 = ivec_get(signature, 0)
-    let positions: i64 = ivec_get(signature, 1)
-    let mutability: i64 = ivec_get(signature, 2)
-    let type_starts: i64 = ivec_get(signature, 4)
-    let type_ends: i64 = ivec_get(signature, 8)
-    let moves: i64 = ivec_get(signature, 11)
-    let mut i: i64 = 0
+    let types = ivec_get(signature, 0)
+    let positions = ivec_get(signature, 1)
+    let mutability = ivec_get(signature, 2)
+    let type_starts = ivec_get(signature, 4)
+    let type_ends = ivec_get(signature, 8)
+    let moves = ivec_get(signature, 11)
+    let mut i = 0
     while i < ivec_len(types) {
         if i > 0 { buf_push_str(out, ", ") }
         if ivec_get(moves, i) != 0 { buf_push_str(out, "move ") }
         if ivec_get(mutability, i) != 0 { buf_push_str(out, "mut ") }
         buf_push_str(out, token_text(st, ivec_get(positions, i)) ++ ": ")
-        let start: i64 = ivec_get(type_starts, i)
-        let end: i64 = ivec_get(type_ends, i)
+        let start = ivec_get(type_starts, i)
+        let end = ivec_get(type_ends, i)
         if start >= 0 && end >= start {
             buf_push_str(out, source_tokens(st, start, end))
         } else {
@@ -620,10 +622,10 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
         i += 1
     }
     buf_push_str(out, ") -> ")
-    let ret: i64 = ivec_get(signature, 6)
-    let ret_start: i64 = ivec_get(signature, 5)
-    let ret_end: i64 = ivec_get(signature, 9)
-    if ret == 3 {
+    let ret = ivec_get(signature, 6)
+    let ret_start = ivec_get(signature, 5)
+    let ret_end = ivec_get(signature, 9)
+    if ret == TY_VOID {
         buf_push_str(out, "void")
     } else if ret_start >= 0 && ret_end >= ret_start {
         buf_push_str(out, source_tokens(st, ret_start, ret_end))
@@ -631,17 +633,17 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
         buf_push_str(out, bmeta_type(st, ret))
     }
     buf_push_str(out, " ")
-    let start: i64 = ivec_get(signature, 7)
-    let end: i64 = bmeta_fn_body_end(st, signature)
+    let start = ivec_get(signature, 7)
+    let end = bmeta_fn_body_end(st, signature)
     buf_push_str(out, source_tokens(st, start, end))
     buf_push_str(out, "\n")
     return buf_as_str(out)
 }
 
 fn bmeta_private_const_source(st: CompilerState, entry: i64) -> String {
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_str(out, "const " ++ token_text(st, ivec_get(entry, 0)))
-    let ty: i64 = ivec_get(entry, 3)
+    let ty = ivec_get(entry, 3)
     if ty >= 0 {
         buf_push_str(out, ": " ++ bmeta_type(st, ty))
     }
@@ -650,22 +652,22 @@ fn bmeta_private_const_source(st: CompilerState, entry: i64) -> String {
 }
 
 fn bmeta_collect_private_entries(st: CompilerState, owner: i64, fn_entries: i64, const_entries: i64) {
-    let private_fns: i64 = ivec_new()
-    let private_constants: i64 = ivec_new()
+    let private_fns = ivec_new()
+    let private_constants = ivec_new()
     bmeta_collect_private_closure(st, owner, private_fns, private_constants)
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(private_fns) {
-        let id: i64 = ivec_get(private_fns, i)
-        let name: String = svec_get(st.fn_names, id)
-        let source: String = bmeta_private_fn_source(st, id)
+        let id = ivec_get(private_fns, i)
+        let name = svec_get(st.fn_names, id)
+        let source = bmeta_private_fn_source(st, id)
         bmeta_insert(fn_entries, "{\"name\":" ++ bmeta_quote(name) ++ ",\"source\":" ++ bmeta_quote(source) ++ "}")
         i += 1
     }
     i = 0
     while i < ivec_len(private_constants) {
-        let entry: i64 = ivec_get(st.comptime_constants, ivec_get(private_constants, i))
-        let name: String = token_text(st, ivec_get(entry, 0))
-        let source: String = bmeta_private_const_source(st, entry)
+        let entry = ivec_get(st.comptime_constants, ivec_get(private_constants, i))
+        let name = token_text(st, ivec_get(entry, 0))
+        let source = bmeta_private_const_source(st, entry)
         bmeta_insert(const_entries, "{\"name\":" ++ bmeta_quote(name) ++ ",\"source\":" ++ bmeta_quote(source) ++ "}")
         i += 1
     }
@@ -674,10 +676,10 @@ fn bmeta_collect_private_entries(st: CompilerState, owner: i64, fn_entries: i64,
 // Only the lowest byte changes during the FNV-1a XOR. Work a bit at a
 // time so this stays in the common Stage-0 and Stage-1 integer subset.
 fn bmeta_xor_byte(left: i64, right: i64) -> i64 {
-    let mut a: i64 = left
-    let mut b: i64 = right
-    let mut value: i64 = 0
-    let mut place: i64 = 1
+    let mut a = left
+    let mut b = right
+    let mut value = 0
+    let mut place = 1
     while place < 256 {
         value += ((a + b) % 2) * place
         a = a / 2
@@ -688,25 +690,25 @@ fn bmeta_xor_byte(left: i64, right: i64) -> i64 {
 }
 
 fn bmeta_fingerprint(body: String) -> String {
-    let mut hash: i64 = -3750763034362895579
-    let mut i: i64 = 0
+    let mut hash = -3750763034362895579
+    let mut i = 0
     while i < str_len(body) {
-        let low: i64 = (hash % 256 + 256) % 256
-        let delta: i64 = bmeta_xor_byte(low, str_at(body, i)) - low
+        let low = (hash % 256 + 256) % 256
+        let delta = bmeta_xor_byte(low, str_at(body, i)) - low
         hash = hash.wrapping_add(delta).wrapping_mul(1099511628211)
         i += 1
     }
-    let digits: i64 = ivec_new()
+    let digits = ivec_new()
     i = 0
     while i < 16 {
-        let digit: i64 = (hash % 16 + 16) % 16
-        let _digit: i64 = ivec_push(digits, bmeta_hex_digit(digit))
+        let digit = (hash % 16 + 16) % 16
+        let _digit = ivec_push(digits, bmeta_hex_digit(digit))
         // Subtracting the nonnegative remainder gives a signed multiple
         // of 16 in range, including on the negative half of the word.
         hash = (hash - digit) / 16
         i += 1
     }
-    let out: i64 = buf_new()
+    let out = buf_new()
     while i > 0 {
         i -= 1
         buf_push_byte(out, ivec_get(digits, i))
@@ -715,9 +717,9 @@ fn bmeta_fingerprint(body: String) -> String {
 }
 
 fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
-    let kind: i64 = aggregate_kind(st, ty)
-    if (kind >= 1 && kind <= 3) || kind == 7 {
-        let owner: String = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+    let kind = aggregate_kind(st, ty)
+    if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
+        let owner = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
         return qualified_name(owner, bmeta_type(st, ty))
     }
     return bmeta_type(st, ty)
@@ -725,16 +727,16 @@ fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
 
 fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
     if ivec_get(entry, 8) == 0 && same_package(st, owner, token_package(st, ivec_get(entry, 0))) {
-        let trait_name: String = bmeta_qualified_type(st, ivec_get(entry, 1))
-        let receiver: String = bmeta_qualified_type(st, ivec_get(entry, 2))
-        let head: String = "impl " ++ trait_name ++ " for " ++ receiver
+        let trait_name = bmeta_qualified_type(st, ivec_get(entry, 1))
+        let receiver = bmeta_qualified_type(st, ivec_get(entry, 2))
+        let head = "impl " ++ trait_name ++ " for " ++ receiver
         bmeta_insert(impls, "{\"name\":" ++ bmeta_quote(head) ++ ",\"trait\":" ++ bmeta_quote(trait_name) ++
             ",\"type\":" ++ bmeta_quote(receiver) ++ "}")
     }
 }
 
 fn bmeta_collect_impls(st: CompilerState, owner: i64, impls: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.trait_implementations) {
         bmeta_collect_impl(st, owner, ivec_get(st.trait_implementations, i), impls)
         i += 1
@@ -742,9 +744,9 @@ fn bmeta_collect_impls(st: CompilerState, owner: i64, impls: i64) {
 }
 
 fn bmeta_collect_key(st: CompilerState, owner: i64, entry: i64, keys: i64) {
-    let pos: i64 = ivec_get(entry, 0)
+    let pos = ivec_get(entry, 0)
     if bmeta_is_export(st, owner, pos, ivec_get(entry, 1)) {
-        let ty: i64 = ivec_get(entry, 2)
+        let ty = ivec_get(entry, 2)
         bmeta_insert(keys, "{\"name\":" ++ bmeta_quote(token_text(st, pos)) ++
             ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
             ",\"id\":" ++ i64_text(context_key_id(st, ty)) ++
@@ -753,7 +755,7 @@ fn bmeta_collect_key(st: CompilerState, owner: i64, entry: i64, keys: i64) {
 }
 
 fn bmeta_collect_keys(st: CompilerState, owner: i64, keys: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.context_keys) {
         bmeta_collect_key(st, owner, ivec_get(st.context_keys, i), keys)
         i += 1
@@ -763,37 +765,37 @@ fn bmeta_collect_keys(st: CompilerState, owner: i64, keys: i64) {
 // A folded composite constant is exported as the source literal that rebuilds
 // it. Downstream packages fold the same initializer with their own comptime VM.
 fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth: i64) -> String {
-    if depth >= 64 { return "" }
+    if depth >= MAX_COMPTIME_SOURCE_DEPTH { return "" }
     if value.result != 0 {
         if value.result == 3 { return "None" }
-        let kind: i64 = aggregate_kind(st, ty)
-        let mut payload_ty: i64 = value.payload
+        let kind = aggregate_kind(st, ty)
+        let mut payload_ty = value.payload
         if payload_ty < 0 {
-            if kind == 5 && value.result == 2 {
+            if kind == AGG_RESULT && value.result == 2 {
                 payload_ty = type_component(st, ty, 1)
             } else {
                 payload_ty = type_component(st, ty, 0)
             }
         }
-        let payload: String = comptime_source_value(st, payload_ty,
+        let payload = comptime_source_value(st, payload_ty,
             comptime_plain(value.ty, value.bits, value.text, value.node), depth + 1)
         if str_eq(payload, "") { return "" }
-        if kind == 5 {
+        if kind == AGG_RESULT {
             if value.result == 2 { return "Err(" ++ payload ++ ")" }
             return "Ok(" ++ payload ++ ")"
         }
         return "Some(" ++ payload ++ ")"
     }
     if value.node >= 0 {
-        let kind: i64 = comptime_node_kind(st, value.node)
+        let kind = comptime_node_kind(st, value.node)
         if kind == COMPTIME_NODE_STRUCT {
-            let names: i64 = member_names(st, ty)
-            let types: i64 = member_types(st, ty)
-            let out: i64 = buf_new()
+            let names = member_names(st, ty)
+            let types = member_types(st, ty)
+            let out = buf_new()
             buf_push_str(out, aggregate_name(st, ty) ++ " {")
-            let mut i: i64 = 0
+            let mut i = 0
             while i < svec_len(names) {
-                let field: String = comptime_source_value(st, ivec_get(types, i),
+                let field = comptime_source_value(st, ivec_get(types, i),
                     comptime_elem_get(st, value.node, i), depth + 1)
                 if str_eq(field, "") { return "" }
                 buf_push_str(out, " " ++ svec_get(names, i) ++ ": " ++ field ++ ",")
@@ -803,19 +805,19 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
             return buf_as_str(out)
         }
         if kind == COMPTIME_NODE_ENUM {
-            let names: i64 = member_names(st, ty)
-            let tag: i64 = value.bits
+            let names = member_names(st, ty)
+            let tag = value.bits
             if tag < 0 || tag >= svec_len(names) { return "" }
-            let out: i64 = buf_new()
+            let out = buf_new()
             buf_push_str(out, aggregate_name(st, ty) ++ "." ++ svec_get(names, tag))
-            let payload_types: i64 = ivec_get(member_types(st, ty), tag)
+            let payload_types = ivec_get(member_types(st, ty), tag)
             if comptime_node_len(st, value.node) > 0 {
                 buf_push_str(out, "(")
-                let mut i: i64 = 0
+                let mut i = 0
                 while i < comptime_node_len(st, value.node) {
-                    let mut expected: i64 = -1
+                    let mut expected = -1
                     if i < ivec_len(payload_types) { expected = ivec_get(payload_types, i) }
-                    let item: String = comptime_source_value(st, expected,
+                    let item = comptime_source_value(st, expected,
                         comptime_elem_get(st, value.node, i), depth + 1)
                     if str_eq(item, "") { return "" }
                     if i > 0 { buf_push_str(out, ", ") }
@@ -827,12 +829,12 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
             return buf_as_str(out)
         }
         if kind == COMPTIME_NODE_ARRAY {
-            let element: i64 = type_component(st, ty, 0)
-            let out: i64 = buf_new()
+            let element = type_component(st, ty, 0)
+            let out = buf_new()
             buf_push_str(out, "[")
-            let mut i: i64 = 0
+            let mut i = 0
             while i < comptime_node_len(st, value.node) {
-                let item: String = comptime_source_value(st, element,
+                let item = comptime_source_value(st, element,
                     comptime_elem_get(st, value.node, i), depth + 1)
                 if str_eq(item, "") { return "" }
                 if i > 0 { buf_push_str(out, ", ") }
@@ -844,19 +846,19 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
         }
     }
     // Payload-less variants carry only their tag, so they have no arena node.
-    if aggregate_kind(st, ty) == 3 {
-        let names: i64 = member_names(st, ty)
+    if aggregate_kind(st, ty) == AGG_ENUM {
+        let names = member_names(st, ty)
         if value.bits >= 0 && value.bits < svec_len(names) {
             return aggregate_name(st, ty) ++ "." ++ svec_get(names, value.bits)
         }
     }
-    let ty2: i64 = ty
-    if ty2 == 1 { return kir_quote(value.text) }
-    if ty2 == 2 {
+    let ty2 = ty
+    if ty2 == TY_STRING { return kir_quote(value.text) }
+    if ty2 == TY_BOOL {
         if value.bits == 0 { return "false" }
         return "true"
     }
-    if ty2 == 16 { return source_char(value.bits) }
+    if ty2 == TY_CHAR { return source_char(value.bits) }
     if is_integer_type(ty2) {
         if is_unsigned_type(ty2) { return unsigned_text(value.bits as u64) }
         return i64_text(value.bits)
@@ -867,23 +869,23 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
 // A folded constant is only importable when every type in its shape is also
 // exported; otherwise downstream seeding would reference a private type.
 fn bmeta_type_exported(st: CompilerState, owner: i64, ty: i64, depth: i64) -> bool {
-    if depth >= 16 || ty < 0 { return false }
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind >= 1 && kind <= 3 {
-        let entry: i64 = aggregate_entry(st, ty)
+    if depth >= MAX_METADATA_TYPE_DEPTH || ty < 0 { return false }
+    let kind = aggregate_kind(st, ty)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+        let entry = aggregate_entry(st, ty)
         if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) { return false }
-        let args: i64 = aggregate_arguments(st, ty)
-        let mut i: i64 = 0
+        let args = aggregate_arguments(st, ty)
+        let mut i = 0
         while i < ivec_len(args) {
             if !bmeta_type_exported(st, owner, ivec_get(args, i), depth + 1) { return false }
             i += 1
         }
         return true
     }
-    if kind == 4 || kind == 18 || kind == 20 || kind == 21 {
+    if kind == AGG_OPTION || kind == AGG_SLICE || kind == AGG_ARRAY || kind == AGG_RAW_POINTER {
         return bmeta_type_exported(st, owner, type_component(st, ty, 0), depth + 1)
     }
-    if kind == 5 {
+    if kind == AGG_RESULT {
         return bmeta_type_exported(st, owner, type_component(st, ty, 0), depth + 1) &&
             bmeta_type_exported(st, owner, type_component(st, ty, 1), depth + 1)
     }
@@ -891,14 +893,16 @@ fn bmeta_type_exported(st: CompilerState, owner: i64, ty: i64, depth: i64) -> bo
 }
 
 fn bmeta_const_record(st: CompilerState, owner: i64, entry: i64) -> String {
-    let ty: i64 = ivec_get(entry, 3)
-    let kind: i64 = aggregate_kind(st, ty)
-    let mut composite: bool = ty == 5 || kind == 4 || kind == 5
-    if kind == 1 || kind == 2 || kind == 3 || kind == 20 { composite = true }
+    let ty = ivec_get(entry, 3)
+    let kind = aggregate_kind(st, ty)
+    let mut composite = ty == TY_OPTION_I64 || kind == AGG_OPTION || kind == AGG_RESULT
+    if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_ENUM || kind == AGG_ARRAY {
+        composite = true
+    }
     if !composite { return "" }
     if !bmeta_type_exported(st, owner, ty, 0) { return "" }
     let value: ComptimeValue = comptime_load(ivec_get(entry, 5))
-    let source: String = comptime_source_value(st, ty, value, 0)
+    let source = comptime_source_value(st, ty, value, 0)
     if str_eq(source, "") { return "" }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
         ",\"type\":" ++ bmeta_quote(bmeta_type(st, ty)) ++
@@ -907,13 +911,13 @@ fn bmeta_const_record(st: CompilerState, owner: i64, entry: i64) -> String {
 
 fn bmeta_collect_const(st: CompilerState, owner: i64, entry: i64, consts: i64) {
     if ivec_get(entry, 4) == 2 && bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 6)) {
-        let record: String = bmeta_const_record(st, owner, entry)
+        let record = bmeta_const_record(st, owner, entry)
         if !str_eq(record, "") { bmeta_insert(consts, record) }
     }
 }
 
 fn bmeta_collect_consts(st: CompilerState, owner: i64, consts: i64) {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.comptime_constants) {
         bmeta_collect_const(st, owner, ivec_get(st.comptime_constants, i), consts)
         i += 1
@@ -931,14 +935,14 @@ fn bmeta_consts_extension(consts: i64) -> String {
 // reflected declaration invalidates the metadata fingerprint even when the
 // declaration itself is private.
 fn bmeta_reflection_annotations(st: CompilerState, subject: i64) -> String {
-    let records: i64 = annotations_at(st, subject)
+    let records = annotations_at(st, subject)
     if ivec_len(records) == 0 { return "[]" }
-    let items: i64 = svec_new()
-    let mut i: i64 = 0
+    let items = svec_new()
+    let mut i = 0
     while i < ivec_len(records) {
-        let entry: i64 = ivec_get(records, i)
-        let args: String = source_tokens(st, ivec_get(entry, 1), ivec_get(entry, 2))
-        let _item: i64 = svec_push(items, "{\"name\":" ++ bmeta_quote(annotation_name(entry)) ++
+        let entry = ivec_get(records, i)
+        let args = source_tokens(st, ivec_get(entry, 1), ivec_get(entry, 2))
+        let _item = svec_push(items, "{\"name\":" ++ bmeta_quote(annotation_name(entry)) ++
             ",\"args\":" ++ bmeta_quote(args) ++ "}")
         i += 1
     }
@@ -946,27 +950,27 @@ fn bmeta_reflection_annotations(st: CompilerState, subject: i64) -> String {
 }
 
 fn bmeta_reflection_members(st: CompilerState, ty: i64) -> String {
-    let entry: i64 = aggregate_entry(st, ty)
-    let kind: i64 = aggregate_kind(st, ty)
-    let names: i64 = ivec_get(entry, 2)
-    let types: i64 = ivec_get(entry, 3)
-    let flags: i64 = ivec_get(entry, 8)
-    let members: i64 = ivec_get(entry, 12)
-    let fields: i64 = svec_new()
-    let mut i: i64 = 0
+    let entry = aggregate_entry(st, ty)
+    let kind = aggregate_kind(st, ty)
+    let names = ivec_get(entry, 2)
+    let types = ivec_get(entry, 3)
+    let flags = ivec_get(entry, 8)
+    let members = ivec_get(entry, 12)
+    let fields = svec_new()
+    let mut i = 0
     while i < svec_len(names) {
-        let info: i64 = ivec_get(members, i)
-        let subject: i64 = ivec_get(info, 0)
-        let public: bool = has_decl_flag(ivec_get(flags, i), 16)
-        let out: i64 = buf_new()
+        let info = ivec_get(members, i)
+        let subject = ivec_get(info, 0)
+        let public = has_decl_flag(ivec_get(flags, i), 16)
+        let out = buf_new()
         buf_push_str(out, "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++
             ",\"index\":" ++ i64_text(i))
-        if kind == 3 {
-            let payloads: i64 = svec_new()
-            let payload_types: i64 = ivec_get(types, i)
-            let mut j: i64 = 0
+        if kind == AGG_ENUM {
+            let payloads = svec_new()
+            let payload_types = ivec_get(types, i)
+            let mut j = 0
             while j < ivec_len(payload_types) {
-                let _payload: i64 = svec_push(payloads, bmeta_quote(bmeta_type(st, ivec_get(payload_types, j))))
+                let _payload = svec_push(payloads, bmeta_quote(bmeta_type(st, ivec_get(payload_types, j))))
                 j += 1
             }
             buf_push_str(out, ",\"payloads\":[" ++ bmeta_join(payloads, ",") ++ "]")
@@ -975,19 +979,19 @@ fn bmeta_reflection_members(st: CompilerState, ty: i64) -> String {
                 ",\"public\":" ++ bmeta_bool(public))
         }
         buf_push_str(out, ",\"annotations\":" ++ bmeta_reflection_annotations(st, subject) ++ "}")
-        let _field: i64 = svec_push(fields, buf_as_str(out))
+        let _field = svec_push(fields, buf_as_str(out))
         i += 1
     }
     return "[" ++ bmeta_join(fields, ",") ++ "]"
 }
 
 fn bmeta_reflection_record(st: CompilerState, ty: i64) -> String {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind < 1 || kind > 3 { return "" }
-    let entry: i64 = aggregate_entry(st, ty)
-    let mut label: String = "struct"
-    if kind == 3 { label = "enum" }
-    let subject: i64 = ivec_get(entry, 0) - 1
+    let kind = aggregate_kind(st, ty)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    let entry = aggregate_entry(st, ty)
+    let mut label = "struct"
+    if kind == AGG_ENUM { label = "enum" }
+    let subject = ivec_get(entry, 0) - 1
     return "{\"type\":" ++ bmeta_quote(aggregate_name(st, ty)) ++
         ",\"kind\":" ++ bmeta_quote(label) ++
         ",\"annotations\":" ++ bmeta_reflection_annotations(st, subject) ++
@@ -995,14 +999,14 @@ fn bmeta_reflection_record(st: CompilerState, ty: i64) -> String {
 }
 
 fn bmeta_reflection_extension(st: CompilerState) -> String {
-    let records: i64 = svec_new()
-    let limit: i64 = first_aggregate_type() + ivec_len(aggregate_table(st))
-    let mut i: i64 = 0
+    let records = svec_new()
+    let limit = first_aggregate_type() + ivec_len(aggregate_table(st))
+    let mut i = 0
     while i < ivec_len(st.array_writers) {
-        let ty: i64 = ivec_get(st.array_writers, i)
+        let ty = ivec_get(st.array_writers, i)
         if ty >= first_aggregate_type() {
             if ty < limit {
-                let record: String = bmeta_reflection_record(st, ty)
+                let record = bmeta_reflection_record(st, ty)
                 if !str_eq(record, "") { bmeta_insert(records, record) }
             }
         }
@@ -1047,7 +1051,7 @@ fn bmeta_envelope(body: String, width: i64) -> String {
     } else {
         text = bmeta_fingerprint(body)
     }
-    let fingerprint: String = bmeta_quote(text)
+    let fingerprint = bmeta_quote(text)
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }
 
@@ -1055,17 +1059,18 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, extensions: i64,
                        aliases: i64, structs: i64, enums: i64, traits: i64,
                        functions: i64, methods: i64, keys: i64, consts: i64, impls: i64,
                        private_fns: i64, private_consts: i64) {
-    let mut ty: i64 = first_aggregate_type()
+    let mut ty = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
-        let kind: i64 = aggregate_kind(st, ty)
-        if ((kind >= 1 && kind <= 3) || kind == 7) && aggregate_arguments(st, ty) == 0 {
+        let kind = aggregate_kind(st, ty)
+        if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
+            aggregate_arguments(st, ty) == 0 {
             bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, enums, traits)
         }
         ty += 1
     }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.aggregate_templates) {
-        let template: i64 = ivec_get(st.aggregate_templates, i)
+        let template = ivec_get(st.aggregate_templates, i)
         bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, enums, traits)
         i += 1
     }
@@ -1078,26 +1083,26 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, extensions: i64,
 }
 
 fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64) -> String {
-    let aliases: i64 = svec_new()
-    let structs: i64 = svec_new()
-    let enums: i64 = svec_new()
-    let traits: i64 = svec_new()
-    let functions: i64 = svec_new()
-    let methods: i64 = svec_new()
-    let keys: i64 = svec_new()
-    let consts: i64 = svec_new()
-    let impls: i64 = svec_new()
-    let private_fns: i64 = svec_new()
-    let private_consts: i64 = svec_new()
+    let aliases = svec_new()
+    let structs = svec_new()
+    let enums = svec_new()
+    let traits = svec_new()
+    let functions = svec_new()
+    let methods = svec_new()
+    let keys = svec_new()
+    let consts = svec_new()
+    let impls = svec_new()
+    let private_fns = svec_new()
+    let private_consts = svec_new()
     canonical_bmeta_all(st, owner, extensions, aliases, structs, enums, traits, functions,
                         methods, keys, consts, impls, private_fns, private_consts)
     let mut extra: String = ""
     if extensions != 0 {
         extra = bmeta_reflection_extension(st) ++ bmeta_target_extension(st, owner)
     }
-    let body: String = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, enums,
+    let body = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, enums,
         traits, methods, functions, impls, keys, consts, private_fns, private_consts, extra)
-    let mut width: i64 = 0
+    let mut width = 0
     if extensions == 0 { width = 1 }
     return bmeta_envelope(body, width)
 }
@@ -1113,7 +1118,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
 // depends only on its own declarations.
 fn canonical_bmeta_for(st: CompilerState, owner: String) -> String {
     if svec_len(st.module_packages) == 0 { return "" }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < svec_len(st.module_packages) {
         if str_eq(svec_get(st.module_packages, i), owner) {
             return canonical_bmeta_with(st, i, 0)
@@ -1124,10 +1129,10 @@ fn canonical_bmeta_for(st: CompilerState, owner: String) -> String {
 }
 
 fn bmeta_cache_quoted(list: i64) -> String {
-    let quoted: i64 = svec_new()
-    let mut i: i64 = 0
+    let quoted = svec_new()
+    let mut i = 0
     while i < svec_len(list) {
-        let _item: i64 = svec_push(quoted, bmeta_quote(svec_get(list, i)))
+        let _item = svec_push(quoted, bmeta_quote(svec_get(list, i)))
         i += 1
     }
     return "[" ++ bmeta_join(quoted, ",") ++ "]"
@@ -1140,63 +1145,64 @@ fn bmeta_cache_quoted(list: i64) -> String {
 // that JSON here copied every package summary three more times, which cost
 // well over a second on 500-package repositories.
 fn bmeta_cache_manifest(st: CompilerState) -> i64 {
-    let names: i64 = svec_new()
-    let module_bucket: i64 = ivec_new()
-    let bucket_owner_module: i64 = ivec_new()
-    let aliases: i64 = ivec_new()
-    let structs: i64 = ivec_new()
-    let enums: i64 = ivec_new()
-    let traits: i64 = ivec_new()
-    let methods: i64 = ivec_new()
-    let functions: i64 = ivec_new()
-    let impls: i64 = ivec_new()
-    let keys: i64 = ivec_new()
-    let consts: i64 = ivec_new()
-    let private_fns: i64 = ivec_new()
-    let private_consts: i64 = ivec_new()
-    let files: i64 = ivec_new()
-    let fn_names: i64 = ivec_new()
-    let has_comptime: i64 = ivec_new()
-    let mut i: i64 = 0
+    let names = svec_new()
+    let module_bucket = ivec_new()
+    let bucket_owner_module = ivec_new()
+    let aliases = ivec_new()
+    let structs = ivec_new()
+    let enums = ivec_new()
+    let traits = ivec_new()
+    let methods = ivec_new()
+    let functions = ivec_new()
+    let impls = ivec_new()
+    let keys = ivec_new()
+    let consts = ivec_new()
+    let private_fns = ivec_new()
+    let private_consts = ivec_new()
+    let files = ivec_new()
+    let fn_names = ivec_new()
+    let has_comptime = ivec_new()
+    let mut i = 0
     while i < svec_len(st.module_packages) {
-        let name: String = svec_get(st.module_packages, i)
-        let mut bucket: i64 = find_member_name(names, name)
+        let name = svec_get(st.module_packages, i)
+        let mut bucket = find_member_name(names, name)
         if bucket < 0 {
-            let _name: i64 = svec_push(names, name)
-            let _a: i64 = ivec_push(aliases, svec_new())
-            let _s: i64 = ivec_push(structs, svec_new())
-            let _e: i64 = ivec_push(enums, svec_new())
-            let _t: i64 = ivec_push(traits, svec_new())
-            let _m: i64 = ivec_push(methods, svec_new())
-            let _f: i64 = ivec_push(functions, svec_new())
-            let _im: i64 = ivec_push(impls, svec_new())
-            let _k: i64 = ivec_push(keys, svec_new())
-            let _c: i64 = ivec_push(consts, svec_new())
-            let _pf: i64 = ivec_push(private_fns, svec_new())
-            let _pc: i64 = ivec_push(private_consts, svec_new())
-            let _fi: i64 = ivec_push(files, svec_new())
-            let _fn: i64 = ivec_push(fn_names, svec_new())
-            let _hc: i64 = ivec_push(has_comptime, 0)
+            let _name = svec_push(names, name)
+            let _a = ivec_push(aliases, svec_new())
+            let _s = ivec_push(structs, svec_new())
+            let _e = ivec_push(enums, svec_new())
+            let _t = ivec_push(traits, svec_new())
+            let _m = ivec_push(methods, svec_new())
+            let _f = ivec_push(functions, svec_new())
+            let _im = ivec_push(impls, svec_new())
+            let _k = ivec_push(keys, svec_new())
+            let _c = ivec_push(consts, svec_new())
+            let _pf = ivec_push(private_fns, svec_new())
+            let _pc = ivec_push(private_consts, svec_new())
+            let _fi = ivec_push(files, svec_new())
+            let _fn = ivec_push(fn_names, svec_new())
+            let _hc = ivec_push(has_comptime, 0)
             bucket = svec_len(names) - 1
-            let _owner_module: i64 = ivec_push(bucket_owner_module, i)
+            let _owner_module = ivec_push(bucket_owner_module, i)
         }
-        let _b: i64 = ivec_push(module_bucket, bucket)
-        let file: String = svec_get(st.tok_files, ivec_get(st.module_starts, i))
-        let bucket_files: i64 = ivec_get(files, bucket)
+        let _b = ivec_push(module_bucket, bucket)
+        let file = svec_get(st.tok_files, ivec_get(st.module_starts, i))
+        let bucket_files = ivec_get(files, bucket)
         if find_member_name(bucket_files, file) < 0 {
-            let _file: i64 = svec_push(bucket_files, file)
+            let _file = svec_push(bucket_files, file)
         }
         i += 1
     }
 
-    let mut ty: i64 = first_aggregate_type()
+    let mut ty = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
-        let kind: i64 = aggregate_kind(st, ty)
-        if ((kind >= 1 && kind <= 3) || kind == 7) && aggregate_arguments(st, ty) == 0 {
-            let entry: i64 = aggregate_entry(st, ty)
-            let owner: i64 = token_package(st, ivec_get(entry, 0))
+        let kind = aggregate_kind(st, ty)
+        if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
+            aggregate_arguments(st, ty) == 0 {
+            let entry = aggregate_entry(st, ty)
+            let owner = token_package(st, ivec_get(entry, 0))
             if owner >= 0 {
-                let bucket: i64 = ivec_get(module_bucket, owner)
+                let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket),
                                    ivec_get(enums, bucket), ivec_get(traits, bucket))
             }
@@ -1205,11 +1211,11 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
     }
     i = 0
     while i < ivec_len(st.aggregate_templates) {
-        let template: i64 = ivec_get(st.aggregate_templates, i)
-        let entry: i64 = ivec_get(template, 5)
-        let owner: i64 = token_package(st, ivec_get(entry, 0))
+        let template = ivec_get(st.aggregate_templates, i)
+        let entry = ivec_get(template, 5)
+        let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket),
                                ivec_get(enums, bucket), ivec_get(traits, bucket))
         }
@@ -1218,10 +1224,10 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
 
     i = 0
     while i < ivec_len(st.type_aliases) {
-        let alias: i64 = ivec_get(st.type_aliases, i)
-        let owner: i64 = token_package(st, ivec_get(alias, 0))
+        let alias = ivec_get(st.type_aliases, i)
+        let owner = token_package(st, ivec_get(alias, 0))
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_alias(st, owner, alias, ivec_get(aliases, bucket))
         }
         i += 1
@@ -1229,14 +1235,14 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
 
     i = 0
     while i < ivec_len(st.declarations) {
-        let declaration: i64 = ivec_get(st.declarations, i)
-        let id: i64 = ivec_get(declaration, 0)
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            let pos: i64 = ivec_get(st.fn_positions, id)
-            let flags: i64 = ivec_get(st.fn_flags, id)
-            let owner: i64 = token_package(st, pos)
+            let pos = ivec_get(st.fn_positions, id)
+            let flags = ivec_get(st.fn_flags, id)
+            let owner = token_package(st, pos)
             if owner >= 0 {
-                let bucket: i64 = ivec_get(module_bucket, owner)
+                let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_function(st, owner, ivec_get(functions, bucket),
                                        ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0)
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
@@ -1248,12 +1254,12 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
-        let template: i64 = ivec_get(st.fn_templates, i)
-        let pos: i64 = ivec_get(template, 0)
-        let flags: i64 = ivec_get(template, 6)
-        let owner: i64 = token_package(st, pos)
+        let template = ivec_get(st.fn_templates, i)
+        let pos = ivec_get(template, 0)
+        let flags = ivec_get(template, 6)
+        let owner = token_package(st, pos)
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
                                    pos, ivec_get(template, 3), flags, template)
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
@@ -1265,30 +1271,30 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
 
     i = 0
     while i < ivec_len(st.trait_implementations) {
-        let entry: i64 = ivec_get(st.trait_implementations, i)
-        let owner: i64 = token_package(st, ivec_get(entry, 0))
+        let entry = ivec_get(st.trait_implementations, i)
+        let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_impl(st, owner, entry, ivec_get(impls, bucket))
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.context_keys) {
-        let entry: i64 = ivec_get(st.context_keys, i)
-        let owner: i64 = token_package(st, ivec_get(entry, 0))
+        let entry = ivec_get(st.context_keys, i)
+        let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_key(st, owner, entry, ivec_get(keys, bucket))
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.comptime_constants) {
-        let entry: i64 = ivec_get(st.comptime_constants, i)
-        let owner: i64 = token_package(st, ivec_get(entry, 0))
+        let entry = ivec_get(st.comptime_constants, i)
+        let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
-            let bucket: i64 = ivec_get(module_bucket, owner)
+            let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_const(st, owner, entry, ivec_get(consts, bucket))
         }
         i += 1
@@ -1296,47 +1302,47 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
 
     i = 0
     while i < svec_len(st.fn_names) {
-        let pos: i64 = ivec_get(st.fn_positions, i)
+        let pos = ivec_get(st.fn_positions, i)
         if pos >= 0 {
-            let owner: i64 = token_package(st, pos)
+            let owner = token_package(st, pos)
             if owner >= 0 {
-                let bucket: i64 = ivec_get(module_bucket, owner)
-                let name: String = svec_get(st.fn_names, i)
-                let bucket_names: i64 = ivec_get(fn_names, bucket)
+                let bucket = ivec_get(module_bucket, owner)
+                let name = svec_get(st.fn_names, i)
+                let bucket_names = ivec_get(fn_names, bucket)
                 if !str_starts_with(name, "$closure.") && find_member_name(bucket_names, name) < 0 {
-                    let _name: i64 = svec_push(bucket_names, name)
+                    let _name = svec_push(bucket_names, name)
                 }
             }
         }
         i += 1
     }
 
-    let main_id: i64 = lookup_fn(st, "main")
-    let mut main_bucket: i64 = -1
+    let main_id = lookup_fn(st, "main")
+    let mut main_bucket = -1
     if main_id >= 0 {
-        let pos: i64 = ivec_get(st.fn_positions, main_id)
+        let pos = ivec_get(st.fn_positions, main_id)
         if pos >= 0 {
-            let owner: i64 = token_package(st, pos)
+            let owner = token_package(st, pos)
             if owner >= 0 { main_bucket = ivec_get(module_bucket, owner) }
         }
     }
 
     i = 0
     while i < svec_len(names) {
-        let name: String = svec_get(names, i)
-        let bucket_private_fns: i64 = ivec_get(private_fns, i)
-        let bucket_private_consts: i64 = ivec_get(private_consts, i)
+        let name = svec_get(names, i)
+        let bucket_private_fns = ivec_get(private_fns, i)
+        let bucket_private_consts = ivec_get(private_consts, i)
         if ivec_get(has_comptime, i) != 0 {
             bmeta_collect_private_entries(st, ivec_get(bucket_owner_module, i),
                 bucket_private_fns, bucket_private_consts)
         }
-        let body: String = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i),
+        let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i),
             ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
             ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i), bucket_private_fns,
             bucket_private_consts, "")
-        let mut is_main: i64 = 0
+        let mut is_main = 0
         if main_bucket == i { is_main = 1 }
-        let stored: i64 = unsafe {
+        let stored = unsafe {
             keel_host_frontend_store_package(name, bmeta_cache_quoted(ivec_get(files, i)),
                 bmeta_cache_quoted(ivec_get(fn_names, i)), is_main, body)
         }
@@ -1349,51 +1355,51 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
 // Metadata uses a JSON envelope. Decode its structure before selecting
 // fields so nested signatures and unfamiliar extension records are safe.
 fn bmeta_json_value(meta: CompilerState, depth: i64) -> i64 {
-    let pos: i64 = cur_pos(meta)
-    let kind: i64 = peek_kind(meta)
-    if depth >= 128 || kind == 0 {
+    let pos = cur_pos(meta)
+    let kind = peek_kind(meta)
+    if depth >= MAX_JSON_DEPTH || kind == TOK_EOF {
         return 0
     }
     advance(meta)
-    let children: i64 = ivec_new()
-    if kind == 123 || kind == 91 {
-        let mut close: i64 = 93
-        if kind == 123 { close = 125 }
+    let children = ivec_new()
+    if kind == TOK_LBRACE || kind == TOK_LBRACKET {
+        let mut close = TOK_RBRACKET
+        if kind == TOK_LBRACE { close = TOK_RBRACE }
         if !consume_kind(meta, close) {
             while true {
-                if kind == 123 {
-                    let key: i64 = cur_pos(meta)
-                    if !consume_kind(meta, 3) || !consume_kind(meta, 58) {
+                if kind == TOK_LBRACE {
+                    let key = cur_pos(meta)
+                    if !consume_kind(meta, TOK_STR) || !consume_kind(meta, TOK_COLON) {
                         return 0
                     }
-                    let _key: i64 = ivec_push(children, key)
+                    let _key = ivec_push(children, key)
                 }
-                let value: i64 = bmeta_json_value(meta, depth + 1)
+                let value = bmeta_json_value(meta, depth + 1)
                 if value == 0 { return 0 }
-                let _value: i64 = ivec_push(children, value)
+                let _value = ivec_push(children, value)
                 if consume_kind(meta, close) { break }
-                if !consume_kind(meta, 44) { return 0 }
+                if !consume_kind(meta, TOK_COMMA) { return 0 }
             }
         }
-    } else if kind == 45 {
-        if !consume_kind(meta, 2) && !consume_kind(meta, 4) { return 0 }
-    } else if kind == 1 {
-        let word: String = token_text(meta, pos)
+    } else if kind == TOK_MINUS {
+        if !consume_kind(meta, TOK_INT) && !consume_kind(meta, TOK_FLOAT) { return 0 }
+    } else if kind == TOK_IDENT {
+        let word = token_text(meta, pos)
         if !str_eq(word, "true") && !str_eq(word, "false") && !str_eq(word, "null") { return 0 }
-    } else if kind != 3 && kind != 2 && kind != 4 {
+    } else if kind != TOK_STR && kind != TOK_INT && kind != TOK_FLOAT {
         return 0
     }
-    let value: i64 = ivec_new()
-    let _kind: i64 = ivec_push(value, kind)
-    let _pos: i64 = ivec_push(value, pos)
-    let _children: i64 = ivec_push(value, children)
+    let value = ivec_new()
+    let _kind = ivec_push(value, kind)
+    let _pos = ivec_push(value, pos)
+    let _children = ivec_push(value, children)
     return value
 }
 
 fn bmeta_field(meta: CompilerState, node: i64, name: String) -> i64 {
-    if ivec_get(node, 0) != 123 { return 0 }
-    let children: i64 = ivec_get(node, 2)
-    let mut i: i64 = 0
+    if ivec_get(node, 0) != TOK_LBRACE { return 0 }
+    let children = ivec_get(node, 2)
+    let mut i = 0
     while i < ivec_len(children) {
         if str_eq(token_text(meta, ivec_get(children, i)), name) {
             return ivec_get(children, i + 1)
@@ -1404,34 +1410,34 @@ fn bmeta_field(meta: CompilerState, node: i64, name: String) -> i64 {
 }
 
 fn bmeta_array(node: i64) -> i64 {
-    if ivec_get(node, 0) == 91 {
+    if ivec_get(node, 0) == TOK_LBRACKET {
         return ivec_get(node, 2)
     }
     return 0
 }
 
 fn bmeta_string(meta: CompilerState, node: i64) -> String {
-    if ivec_get(node, 0) == 3 {
+    if ivec_get(node, 0) == TOK_STR {
         return token_text(meta, ivec_get(node, 1))
     }
     return ""
 }
 
 fn bmeta_flag(meta: CompilerState, node: i64) -> bool {
-    return ivec_get(node, 0) == 1 && str_eq(token_text(meta, ivec_get(node, 1)), "true")
+    return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(meta, ivec_get(node, 1)), "true")
 }
 
 fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
-    if ivec_get(node, 0) != 2 && ivec_get(node, 0) != 3 { return -1 }
-    let text: String = token_text(meta, ivec_get(node, 1))
-    let mut number: i64 = 0
-    let mut i: i64 = 0
+    if ivec_get(node, 0) != TOK_INT && ivec_get(node, 0) != TOK_STR { return -1 }
+    let text = token_text(meta, ivec_get(node, 1))
+    let mut number = 0
+    let mut i = 0
     while i < str_len(text) {
-        let byte: i64 = str_at(text, i)
-        if !is_digit(byte) || number > 922337203685477579 {
+        let byte = str_at(text, i)
+        if !is_digit(byte) || number > MAX_I64_DECIMAL_PREFIX {
             return -1
         }
-        number = number * 10 + byte - 48
+        number = number * 10 + byte - BYTE_0
         i += 1
     }
     if i == 0 { return -1 }
@@ -1439,14 +1445,14 @@ fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
 }
 
 fn bmeta_identifier(text: String, qualified: bool) -> bool {
-    let mut at_start: bool = true
-    let mut i: i64 = 0
+    let mut at_start = true
+    let mut i = 0
     while i < str_len(text) {
-        let byte: i64 = str_at(text, i)
+        let byte = str_at(text, i)
         if at_start {
             if !is_alpha(byte) { return false }
             at_start = false
-        } else if qualified && byte == 46 {
+        } else if qualified && byte == BYTE_DOT {
             at_start = true
         } else if !is_alnum(byte) {
             return false
@@ -1460,26 +1466,29 @@ fn bmeta_source_type(text: String) -> String {
     if str_starts_with(text, "new ") {
         return "ref " ++ bmeta_source_type(str_slice(text, 4, str_len(text)))
     }
-    if str_starts_with(text, "heap[") && str_at(text, str_len(text) - 1) == 93 {
+    if str_starts_with(text, "heap[") && str_at(text, str_len(text) - 1) == BYTE_RBRACKET {
         return "ref " ++ bmeta_source_type(str_slice(text, 5, str_len(text) - 1))
     }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < str_len(text) {
-        let byte: i64 = str_at(text, i)
-        if byte == 39 {
+        let byte = str_at(text, i)
+        if byte == BYTE_QUOTE {
             i += 1
-            if str_at(text, i) == 92 {
+            if str_at(text, i) == BYTE_BACKSLASH {
                 if char_escape(str_at(text, i + 1)) < 0 { return "" }
                 i += 2
             } else {
-                let width: i64 = utf8_char_width(str_at(text, i))
+                let width = utf8_char_width(str_at(text, i))
                 if width == 0 || utf8_char_value(text, str_len(text), i, width) < 0 { return "" }
                 i += width
             }
-            if str_at(text, i) != 39 { return "" }
-        } else if !is_alnum(byte) && byte != 32 && byte != 33 && byte != 40 && byte != 41 && byte != 42 &&
-            byte != 43 && byte != 44 && byte != 45 && byte != 46 && byte != 58 &&
-            byte != 61 && byte != 62 && byte != 64 && byte != 91 && byte != 93 && byte != 124 {
+            if str_at(text, i) != BYTE_QUOTE { return "" }
+        } else if !is_alnum(byte) && byte != BYTE_SPACE && byte != BYTE_BANG &&
+            byte != TOK_LPAREN && byte != TOK_RPAREN && byte != BYTE_STAR &&
+            byte != BYTE_PLUS && byte != BYTE_COMMA && byte != BYTE_MINUS &&
+            byte != BYTE_DOT && byte != TOK_COLON && byte != BYTE_EQ &&
+            byte != BYTE_GT && byte != TOK_AT && byte != TOK_LBRACKET &&
+            byte != TOK_RBRACKET && byte != TOK_PIPE {
             return ""
         }
         i += 1
@@ -1488,9 +1497,9 @@ fn bmeta_source_type(text: String) -> String {
 }
 
 fn bmeta_read_effects(meta: CompilerState, node: i64) -> i64 {
-    let mask: i64 = bmeta_number(meta, bmeta_field(meta, node, "effect_mask"))
+    let mask = bmeta_number(meta, bmeta_field(meta, node, "effect_mask"))
     if mask >= 0 && mask <= 7 { return mask }
-    let mut legacy: i64 = 0
+    let mut legacy = 0
     if bmeta_flag(meta, bmeta_field(meta, node, "pure")) { legacy += 4 }
     if bmeta_flag(meta, bmeta_field(meta, node, "no_alloc")) { legacy += 2 }
     if bmeta_flag(meta, bmeta_field(meta, node, "no_suspend")) { legacy += 1 }
@@ -1504,29 +1513,29 @@ fn bmeta_write_annotations(out: i64, effects: i64) {
 }
 
 fn bmeta_read_type_parameters(meta: CompilerState, out: i64, node: i64) {
-    let parameters: i64 = bmeta_array(bmeta_field(meta, node, "type_params"))
-    let mut i: i64 = 0
-    let mut written: i64 = 0
+    let parameters = bmeta_array(bmeta_field(meta, node, "type_params"))
+    let mut i = 0
+    let mut written = 0
     while i < ivec_len(parameters) {
-        let parameter: i64 = ivec_get(parameters, i)
-        let mut name: String = bmeta_source_type(bmeta_decoded(meta, parameter))
+        let parameter = ivec_get(parameters, i)
+        let mut name = bmeta_source_type(bmeta_decoded(meta, parameter))
         if str_eq(name, "") {
             name = bmeta_string(meta, bmeta_field(meta, parameter, "name"))
             if !bmeta_identifier(name, false) { name = "" }
         }
         if !str_eq(name, "") {
-            if written == 0 { buf_push_byte(out, 91) } else { buf_push_byte(out, 44) }
+            if written == 0 { buf_push_byte(out, BYTE_LBRACKET) } else { buf_push_byte(out, BYTE_COMMA) }
             buf_push_str(out, name)
             written += 1
         }
         i += 1
     }
-    if written > 0 { buf_push_byte(out, 93) }
+    if written > 0 { buf_push_byte(out, BYTE_RBRACKET) }
 }
 
 fn bmeta_read_alias(meta: CompilerState, out: i64, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
-    let target: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "target")))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let target = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "target")))
     if !bmeta_identifier(name, false) || str_eq(target, "") { return }
     buf_push_str(out, "pub type " ++ name)
     bmeta_read_type_parameters(meta, out, node)
@@ -1534,39 +1543,39 @@ fn bmeta_read_alias(meta: CompilerState, out: i64, node: i64) {
 }
 
 fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
     bmeta_read_layout(meta, out, node, true)
     bmeta_read_new_policies(meta, out, node)
-    let schema: i64 = bmeta_field(meta, node, "annotation_schema")
+    let schema = bmeta_field(meta, node, "annotation_schema")
     if schema != 0 { bmeta_read_schema(meta, out, schema) }
     buf_push_str(out, "pub struct " ++ name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
-    let layout: i64 = bmeta_field(meta, node, "layout")
-    let mut fields: i64 = bmeta_array(layout)
+    let layout = bmeta_field(meta, node, "layout")
+    let mut fields = bmeta_array(layout)
     if schema != 0 {
         fields = bmeta_array(bmeta_field(meta, schema, "fields"))
     } else if layout == 0 {
         fields = bmeta_array(bmeta_field(meta, node, "pub_fields"))
     }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(fields) {
-        let field: i64 = ivec_get(fields, i)
-        let field_name: String = bmeta_string(meta, bmeta_field(meta, field, "name"))
-        let ty: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, field, "type")))
+        let field = ivec_get(fields, i)
+        let field_name = bmeta_string(meta, bmeta_field(meta, field, "name"))
+        let ty = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, field, "type")))
         if !str_eq(ty, "") {
-            let align: i64 = bmeta_number(meta, bmeta_field(meta, field, "align"))
+            let align = bmeta_number(meta, bmeta_field(meta, field, "align"))
             if align >= 0 { buf_push_str(out, "@align(" ++ i64_text(align) ++ ") ") }
             if bmeta_identifier(field_name, false) {
-                let visibility: i64 = bmeta_field(meta, field, "public")
+                let visibility = bmeta_field(meta, field, "public")
                 if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
                 buf_push_str(out, field_name ++ ": " ++ ty)
-                let value: i64 = bmeta_field(meta, field, "default")
+                let value = bmeta_field(meta, field, "default")
                 if schema != 0 && value != 0 {
-                    let default_value: String = bmeta_decoded(meta, value)
+                    let default_value = bmeta_decoded(meta, value)
                     buf_push_str(out, " = " ++ default_value)
                 }
                 buf_push_str(out, ", ")
@@ -1583,7 +1592,7 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
 }
 
 fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     bmeta_read_layout(meta, out, node, false)
@@ -1591,22 +1600,22 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
     buf_push_str(out, "pub enum " ++ name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
-    let variants: i64 = bmeta_array(bmeta_field(meta, node, "variants"))
-    let payloads: i64 = bmeta_field(meta, node, "variant_payloads")
-    let mut i: i64 = 0
+    let variants = bmeta_array(bmeta_field(meta, node, "variants"))
+    let payloads = bmeta_field(meta, node, "variant_payloads")
+    let mut i = 0
     while i < ivec_len(variants) {
-        let variant: String = bmeta_string(meta, ivec_get(variants, i))
+        let variant = bmeta_string(meta, ivec_get(variants, i))
         if bmeta_identifier(variant, false) {
             buf_push_str(out, variant)
-            let payload: i64 = bmeta_array(bmeta_field(meta, payloads, variant))
-            let mut j: i64 = 0
+            let payload = bmeta_array(bmeta_field(meta, payloads, variant))
+            let mut j = 0
             while j < ivec_len(payload) {
-                let ty: String = bmeta_source_type(bmeta_decoded(meta, ivec_get(payload, j)))
-                if j == 0 { buf_push_byte(out, 40) } else { buf_push_byte(out, 44) }
+                let ty = bmeta_source_type(bmeta_decoded(meta, ivec_get(payload, j)))
+                if j == 0 { buf_push_byte(out, BYTE_LPAREN) } else { buf_push_byte(out, BYTE_COMMA) }
                 buf_push_str(out, ty)
                 j += 1
             }
-            if j > 0 { buf_push_byte(out, 41) }
+            if j > 0 { buf_push_byte(out, BYTE_RPAREN) }
             buf_push_str(out, ", ")
         }
         i += 1
@@ -1616,21 +1625,21 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
 
 fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, member: bool, trait_member: bool) {
     if !bmeta_identifier(name, false) { return }
-    let params: i64 = bmeta_array(bmeta_field(meta, node, "params"))
-    let mutability: i64 = bmeta_array(bmeta_field(meta, node, "param_mut"))
-    let moves: i64 = bmeta_array(bmeta_field(meta, node, "param_move"))
-    let mut ret: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "ret")))
+    let params = bmeta_array(bmeta_field(meta, node, "params"))
+    let mutability = bmeta_array(bmeta_field(meta, node, "param_mut"))
+    let moves = bmeta_array(bmeta_field(meta, node, "param_move"))
+    let mut ret = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "ret")))
     if str_eq(ret, "") { ret = "void" }
-    let parameters: i64 = bmeta_array(bmeta_field(meta, node, "type_params"))
+    let parameters = bmeta_array(bmeta_field(meta, node, "type_params"))
     if ivec_len(parameters) > 0 && !trait_member {
         // Generic bodies are supplied by source packages.
         return
     }
     bmeta_write_annotations(out, bmeta_read_effects(meta, node))
     bmeta_read_new_policies(meta, out, node)
-    let comptime_fn: bool = bmeta_flag(meta, bmeta_field(meta, node, "comptime"))
-    let body: String = bmeta_decoded(meta, bmeta_field(meta, node, "comptime_body"))
-    let source_body: bool = !trait_member && comptime_fn && bmeta_valid_comptime_body(body)
+    let comptime_fn = bmeta_flag(meta, bmeta_field(meta, node, "comptime"))
+    let body = bmeta_decoded(meta, bmeta_field(meta, node, "comptime_body"))
+    let source_body = !trait_member && comptime_fn && bmeta_valid_comptime_body(body)
     if !trait_member {
         buf_push_str(out, "pub ")
         if !source_body {
@@ -1645,10 +1654,10 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
     buf_push_str(out, "fn " ++ name)
     if trait_member { bmeta_read_type_parameters(meta, out, node) }
     buf_push_byte(out, 40)
-    let param_names: i64 = bmeta_array(bmeta_field(meta, node, "param_names"))
-    let receiver_field: i64 = bmeta_field(meta, node, "receiver")
-    let receiver: bool = member && (bmeta_flag(meta, receiver_field) || (receiver_field == 0 && trait_member))
-    let mut i: i64 = 0
+    let param_names = bmeta_array(bmeta_field(meta, node, "param_names"))
+    let receiver_field = bmeta_field(meta, node, "receiver")
+    let receiver = member && (bmeta_flag(meta, receiver_field) || (receiver_field == 0 && trait_member))
+    let mut i = 0
     if receiver {
         if bmeta_flag(meta, ivec_get(moves, 0)) { buf_push_str(out, "move ") }
         if bmeta_flag(meta, ivec_get(mutability, 0)) { buf_push_str(out, "mut ") }
@@ -1661,8 +1670,8 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
         if i > 0 || receiver { buf_push_str(out, ", ") }
         if bmeta_flag(meta, ivec_get(moves, i)) { buf_push_str(out, "move ") }
         if bmeta_flag(meta, ivec_get(mutability, i)) { buf_push_str(out, "mut ") }
-        let ty: String = bmeta_source_type(bmeta_decoded(meta, ivec_get(params, i)))
-        let mut param: String = bmeta_string(meta, ivec_get(param_names, i))
+        let ty = bmeta_source_type(bmeta_decoded(meta, ivec_get(params, i)))
+        let mut param = bmeta_string(meta, ivec_get(param_names, i))
         if !bmeta_identifier(param, false) { param = "p" ++ i64_text(i) }
         buf_push_str(out, param ++ ": " ++ ty)
         i += 1
@@ -1672,12 +1681,12 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
 }
 
 fn bmeta_read_method(meta: CompilerState, out: i64, node: i64) {
-    let qualified: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
-    let mut separator: i64 = str_len(qualified) - 1
-    while separator >= 0 && str_at(qualified, separator) != 46 { separator -= 1 }
+    let qualified = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let mut separator = str_len(qualified) - 1
+    while separator >= 0 && str_at(qualified, separator) != BYTE_DOT { separator -= 1 }
     if separator < 1 || ivec_len(bmeta_array(bmeta_field(meta, node, "type_params"))) != 0 { return }
-    let owner: String = bmeta_source_type(str_slice(qualified, 0, separator))
-    let method: String = str_slice(qualified, separator + 1, str_len(qualified))
+    let owner = bmeta_source_type(str_slice(qualified, 0, separator))
+    let method = str_slice(qualified, separator + 1, str_len(qualified))
     if str_eq(owner, "") || !bmeta_identifier(method, false) { return }
     buf_push_str(out, "impl " ++ owner ++ " { ")
     bmeta_read_signature(meta, out, node, method, true, false)
@@ -1685,13 +1694,13 @@ fn bmeta_read_method(meta: CompilerState, out: i64, node: i64) {
 }
 
 fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     buf_push_str(out, "pub trait " ++ name)
-    let supers: i64 = bmeta_array(bmeta_field(meta, node, "supertraits"))
-    let mut bound: i64 = 0
+    let supers = bmeta_array(bmeta_field(meta, node, "supertraits"))
+    let mut bound = 0
     while bound < ivec_len(supers) {
-        let name: String = bmeta_string(meta, ivec_get(supers, bound))
+        let name = bmeta_string(meta, ivec_get(supers, bound))
         if bmeta_identifier(name, false) {
             if bound == 0 { buf_push_str(out, ": ") } else { buf_push_str(out, " + ") }
             buf_push_str(out, name)
@@ -1699,12 +1708,12 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         bound += 1
     }
     buf_push_str(out, " {\n")
-    let associated: i64 = bmeta_array(bmeta_field(meta, node, "associated_types"))
-    let mut i: i64 = 0
+    let associated = bmeta_array(bmeta_field(meta, node, "associated_types"))
+    let mut i = 0
     while i < ivec_len(associated) {
-        let entry: i64 = ivec_get(associated, i)
-        let associated_name: String = bmeta_string(meta, bmeta_field(meta, entry, "name"))
-        let bound: String = bmeta_string(meta, bmeta_field(meta, entry, "bound"))
+        let entry = ivec_get(associated, i)
+        let associated_name = bmeta_string(meta, bmeta_field(meta, entry, "name"))
+        let bound = bmeta_string(meta, bmeta_field(meta, entry, "bound"))
         if bmeta_identifier(associated_name, false) {
             buf_push_str(out, "type " ++ associated_name)
             if bmeta_identifier(bound, false) { buf_push_str(out, ": " ++ bound) }
@@ -1712,16 +1721,16 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         }
         i += 1
     }
-    let methods: i64 = bmeta_array(bmeta_field(meta, node, "methods"))
-    let ordered: i64 = ivec_new()
+    let methods = bmeta_array(bmeta_field(meta, node, "methods"))
+    let ordered = ivec_new()
     i = 0
     while i < ivec_len(methods) {
-        let method: i64 = ivec_get(methods, i)
-        let slot: i64 = bmeta_number(meta, bmeta_field(meta, method, "slot"))
-        let mut index: i64 = ivec_push(ordered, method)
+        let method = ivec_get(methods, i)
+        let slot = bmeta_number(meta, bmeta_field(meta, method, "slot"))
+        let mut index = ivec_push(ordered, method)
         while slot >= 0 && index > 0 {
-            let prior: i64 = ivec_get(ordered, index - 1)
-            let prior_slot: i64 = bmeta_number(meta, bmeta_field(meta, prior, "slot"))
+            let prior = ivec_get(ordered, index - 1)
+            let prior_slot = bmeta_number(meta, bmeta_field(meta, prior, "slot"))
             if prior_slot >= 0 && prior_slot <= slot { break }
             ivec_set(ordered, index, prior)
             index -= 1
@@ -1731,7 +1740,7 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
     }
     i = 0
     while i < ivec_len(ordered) {
-        let method: i64 = ivec_get(ordered, i)
+        let method = ivec_get(ordered, i)
         bmeta_read_signature(meta, out, method, bmeta_string(meta, bmeta_field(meta, method, "name")), true, true)
         i += 1
     }
@@ -1739,36 +1748,36 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
 }
 
 fn bmeta_read_key(st: CompilerState, meta: CompilerState, out: i64, owner: String, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
-    let mut payload: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "payload")))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let mut payload = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "payload")))
     if str_eq(payload, "") {
         payload = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "payload_type")))
     }
     if !bmeta_identifier(name, false) || str_eq(payload, "") { return }
-    let mut id: i64 = bmeta_number(meta, bmeta_field(meta, node, "id"))
+    let mut id = bmeta_number(meta, bmeta_field(meta, node, "id"))
     if id <= 0 { id = bmeta_number(meta, bmeta_field(meta, node, "nominal_id")) }
     if id > 0 {
-        let entry: i64 = ivec_new()
-        let _name: i64 = ivec_push(entry, svec_new())
-        let _qualified: i64 = svec_push(ivec_get(entry, 0), qualified_name(owner, name))
-        let _id: i64 = ivec_push(entry, id)
-        let _entry: i64 = ivec_push(st.imported_keys, entry)
+        let entry = ivec_new()
+        let _name = ivec_push(entry, svec_new())
+        let _qualified = svec_push(ivec_get(entry, 0), qualified_name(owner, name))
+        let _id = ivec_push(entry, id)
+        let _entry = ivec_push(st.imported_keys, entry)
     }
     buf_push_str(out, "pub const " ++ name ++ ": Key[" ++ payload ++ "] = Key[" ++ payload ++ "] {}\n")
 }
 
 fn bmeta_read_const(meta: CompilerState, out: i64, node: i64) {
-    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
-    let ty: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "type")))
-    let value: String = bmeta_decoded(meta, bmeta_field(meta, node, "value"))
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let ty = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "type")))
+    let value = bmeta_decoded(meta, bmeta_field(meta, node, "value"))
     if !bmeta_identifier(name, false) || str_eq(ty, "") || str_eq(value, "") { return }
     buf_push_str(out, "pub const " ++ name ++ ": " ++ ty ++ " = " ++ value ++ "\n")
 }
 
 fn imported_context_id(st: CompilerState, name: String) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.imported_keys) {
-        let entry: i64 = ivec_get(st.imported_keys, i)
+        let entry = ivec_get(st.imported_keys, i)
         if str_eq(svec_get(ivec_get(entry, 0), 0), name) {
             return ivec_get(entry, 1)
         }
@@ -1778,9 +1787,9 @@ fn imported_context_id(st: CompilerState, name: String) -> i64 {
 }
 
 fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(st.imported_impls) {
-        let entry: i64 = ivec_get(st.imported_impls, i)
+        let entry = ivec_get(st.imported_impls, i)
         if str_eq(svec_get(entry, 0), trait_name) && metadata_patterns_overlap(st, svec_get(entry, 1), receiver) {
             return entry
         }
@@ -1790,14 +1799,14 @@ fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64
 }
 
 fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: String, file: String) {
-    let mut trait_name: String = bmeta_string(meta, bmeta_field(meta, node, "trait"))
-    let mut receiver: String = bmeta_string(meta, bmeta_field(meta, node, "type"))
+    let mut trait_name = bmeta_string(meta, bmeta_field(meta, node, "trait"))
+    let mut receiver = bmeta_string(meta, bmeta_field(meta, node, "type"))
     if str_eq(receiver, "") { receiver = bmeta_string(meta, bmeta_field(meta, node, "receiver")) }
     if str_eq(trait_name, "") || str_eq(receiver, "") {
-        let mut head: String = bmeta_string(meta, node)
+        let mut head = bmeta_string(meta, node)
         if str_eq(head, "") { head = bmeta_string(meta, bmeta_field(meta, node, "name")) }
         if !str_starts_with(head, "impl ") { return }
-        let mut separator: i64 = 5
+        let mut separator = 5
         while separator + 5 < str_len(head) && !str_eq(str_slice(head, separator, separator + 5), " for ") {
             separator += 1
         }
@@ -1805,24 +1814,24 @@ fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: Str
         receiver = str_slice(head, separator + 5, str_len(head))
     }
     if str_eq(trait_name, "") || str_eq(receiver, "") { return }
-    let previous: i64 = imported_impl(st, trait_name, receiver)
+    let previous = imported_impl(st, trait_name, receiver)
     if previous != 0 {
         if !str_eq(svec_get(previous, 2), owner) || !str_eq(svec_get(previous, 1), receiver) {
             report_error(st, "E0721", file, 1, 1, "overlapping imported implementation of `" ++ trait_name ++ "` for `" ++ receiver ++ "`")
         }
         return
     }
-    let entry: i64 = svec_new()
-    let _trait: i64 = svec_push(entry, trait_name)
-    let _receiver: i64 = svec_push(entry, receiver)
-    let _owner: i64 = svec_push(entry, owner)
-    let _entry: i64 = ivec_push(st.imported_impls, entry)
+    let entry = svec_new()
+    let _trait = svec_push(entry, trait_name)
+    let _receiver = svec_push(entry, receiver)
+    let _owner = svec_push(entry, owner)
+    let _entry = ivec_push(st.imported_impls, entry)
 }
 
 fn bmeta_source_has_word(source: CompilerState, word: String) -> bool {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < ivec_len(source.tok_kinds) {
-        if ivec_get(source.tok_kinds, i) == 1 && str_eq(token_text(source, i), word) {
+        if ivec_get(source.tok_kinds, i) == TOK_IDENT && str_eq(token_text(source, i), word) {
             return true
         }
         i += 1
@@ -1840,9 +1849,9 @@ fn bmeta_valid_private_source(text: String, declaration: String) -> bool {
 
 fn bmeta_read_private_source(st: CompilerState, meta: CompilerState, out: i64, node: i64,
     declaration: String, file: String) {
-    let source: String = bmeta_decoded(meta, bmeta_field(meta, node, "source"))
+    let source = bmeta_decoded(meta, bmeta_field(meta, node, "source"))
     if !bmeta_valid_private_source(source, declaration) {
-        let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+        let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
         report_error(st, "E0891", file, 1, 1, "invalid private comptime metadata for `" ++ name ++ "`")
         return
     }
@@ -1854,8 +1863,8 @@ fn bmeta_read_private_source(st: CompilerState, meta: CompilerState, out: i64, n
 
 fn bmeta_read_private_list(st: CompilerState, meta: CompilerState, out: i64, summary: i64,
     field: String, declaration: String, file: String) {
-    let records: i64 = bmeta_array(bmeta_field(meta, summary, field))
-    let mut i: i64 = 0
+    let records = bmeta_array(bmeta_field(meta, summary, field))
+    let mut i = 0
     while i < ivec_len(records) {
         bmeta_read_private_source(st, meta, out, ivec_get(records, i), declaration, file)
         i += 1
@@ -1865,44 +1874,45 @@ fn bmeta_read_private_list(st: CompilerState, meta: CompilerState, out: i64, sum
 fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_name: String) -> String {
     let meta: CompilerState = st_new(false)
     lex_source(meta, data, file)
-    let document: i64 = bmeta_json_value(meta, 0)
-    if ivec_get(document, 0) != 123 || peek_kind(meta) != 0 || error_count(meta) != 0 { return "" }
-    let version: i64 = bmeta_field(meta, document, "version")
+    let document = bmeta_json_value(meta, 0)
+    if ivec_get(document, 0) != TOK_LBRACE || peek_kind(meta) != TOK_EOF ||
+        error_count(meta) != 0 { return "" }
+    let version = bmeta_field(meta, document, "version")
     if version != 0 && bmeta_number(meta, version) != 1 {
         report_error(st, "E0890", file, 1, 1, "unsupported package metadata version")
         return ""
     }
-    let mut summary: i64 = bmeta_field(meta, document, "summary")
+    let mut summary = bmeta_field(meta, document, "summary")
     if !bmeta_check_requirements(st, meta, document, file) { return "" }
     if summary == 0 {
         summary = document
     } else if !bmeta_check_requirements(st, meta, summary, file) {
         return ""
     }
-    let mut owner: String = bmeta_string(meta, bmeta_field(meta, summary, "package"))
+    let mut owner = bmeta_string(meta, bmeta_field(meta, summary, "package"))
     if str_eq(owner, "") { owner = logical_name }
     if !bmeta_identifier(owner, true) { return "" }
-    let out: i64 = buf_new()
+    let out = buf_new()
     buf_push_str(out, "package " ++ owner ++ "\n")
-    let categories: i64 = svec_new()
-    let _aliases: i64 = svec_push(categories, "aliases")
-    let _structs: i64 = svec_push(categories, "structs")
-    let _enums: i64 = svec_push(categories, "enums")
-    let _traits: i64 = svec_push(categories, "traits")
-    let _fns: i64 = svec_push(categories, "fns")
-    let _keys: i64 = svec_push(categories, "keys")
-    let _impls: i64 = svec_push(categories, "impls")
-    let _trait_impls: i64 = svec_push(categories, "trait_impls")
-    let _methods: i64 = svec_push(categories, "methods")
-    let _consts: i64 = svec_push(categories, "consts")
-    let mut category: i64 = 0
+    let categories = svec_new()
+    let _aliases = svec_push(categories, "aliases")
+    let _structs = svec_push(categories, "structs")
+    let _enums = svec_push(categories, "enums")
+    let _traits = svec_push(categories, "traits")
+    let _fns = svec_push(categories, "fns")
+    let _keys = svec_push(categories, "keys")
+    let _impls = svec_push(categories, "impls")
+    let _trait_impls = svec_push(categories, "trait_impls")
+    let _methods = svec_push(categories, "methods")
+    let _consts = svec_push(categories, "consts")
+    let mut category = 0
     while category < svec_len(categories) {
-        let records: i64 = bmeta_array(bmeta_field(meta, summary, svec_get(categories, category)))
-        let mut i: i64 = 0
+        let records = bmeta_array(bmeta_field(meta, summary, svec_get(categories, category)))
+        let mut i = 0
         while i < ivec_len(records) {
-            let node: i64 = ivec_get(records, i)
+            let node = ivec_get(records, i)
             if !bmeta_compatible_record(meta, node, category) {
-                let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+                let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                 report_error(st, "E0891", file, 1, 1, "incompatible metadata layout or signature for `" ++ name ++ "`")
                 return ""
             }
@@ -1935,26 +1945,26 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
 }
 
 fn bmeta_policy(st: CompilerState, subject: i64) -> String {
-    let out: i64 = buf_new()
-    let use_record: i64 = annotation_named(st, subject, "must_use")
+    let out = buf_new()
+    let use_record = annotation_named(st, subject, "must_use")
     if use_record != 0 {
-        let reason: String = template_text(token_text(st, ivec_get(use_record, 1)))
+        let reason = template_text(token_text(st, ivec_get(use_record, 1)))
         buf_push_str(out, ",\"must_use\":" ++ bmeta_quote(reason))
     }
-    let deprecated: i64 = annotation_named(st, subject, "deprecated")
+    let deprecated = annotation_named(st, subject, "deprecated")
     if deprecated != 0 {
-        let names: i64 = svec_new()
-        let _note: i64 = svec_push(names, "note")
-        let _replacement: i64 = svec_push(names, "replace_with")
-        let _since: i64 = svec_push(names, "since")
-        let args: i64 = svec_new()
-        let mut i: i64 = 0
+        let names = svec_new()
+        let _note = svec_push(names, "note")
+        let _replacement = svec_push(names, "replace_with")
+        let _since = svec_push(names, "since")
+        let args = svec_new()
+        let mut i = 0
         while i < svec_len(names) {
-            let key: String = svec_get(names, i)
-            let pos: i64 = annotation_arg(st, deprecated, key)
+            let key = svec_get(names, i)
+            let pos = annotation_arg(st, deprecated, key)
             if pos >= 0 {
-                let value: String = template_text(token_text(st, pos))
-                let _arg: i64 = svec_push(args, bmeta_quote(key) ++ ":" ++ bmeta_quote(value))
+                let value = template_text(token_text(st, pos))
+                let _arg = svec_push(args, bmeta_quote(key) ++ ":" ++ bmeta_quote(value))
             }
             i += 1
         }
@@ -1964,15 +1974,16 @@ fn bmeta_policy(st: CompilerState, subject: i64) -> String {
 }
 
 fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
-    let subject: i64 = ivec_get(entry, 0) - 1
-    let repr: i64 = annotation_named(st, subject, "repr")
-    let alignment: i64 = annotation_named(st, subject, "align")
-    if alignment != 0 || (repr != 0 && (ivec_get(entry, 1) == 3 || !has_decl_flag(ivec_get(entry, 7), 1))) {
+    let subject = ivec_get(entry, 0) - 1
+    let repr = annotation_named(st, subject, "repr")
+    let alignment = annotation_named(st, subject, "align")
+    if alignment != 0 ||
+        (repr != 0 && (ivec_get(entry, 1) == AGG_ENUM || !has_decl_flag(ivec_get(entry, 7), 1))) {
         return true
     }
     if ivec_get(entry, 1) != 3 {
-        let fields: i64 = ivec_get(entry, 12)
-        let mut i: i64 = 0
+        let fields = ivec_get(entry, 12)
+        let mut i = 0
         while i < ivec_len(fields) {
             if annotation_named(st, ivec_get(ivec_get(fields, i), 0), "align") != 0 { return true }
             i += 1
@@ -1982,13 +1993,13 @@ fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
 }
 
 fn bmeta_layout_annotations(st: CompilerState, entry: i64) -> String {
-    let subject: i64 = ivec_get(entry, 0) - 1
-    let out: i64 = buf_new()
-    let repr: i64 = annotation_named(st, subject, "repr")
-    if repr != 0 && (ivec_get(entry, 1) == 3 || !has_decl_flag(ivec_get(entry, 7), 1)) {
+    let subject = ivec_get(entry, 0) - 1
+    let out = buf_new()
+    let repr = annotation_named(st, subject, "repr")
+    if repr != 0 && (ivec_get(entry, 1) == AGG_ENUM || !has_decl_flag(ivec_get(entry, 7), 1)) {
         buf_push_str(out, ",\"repr\":" ++ bmeta_quote(annotation_mode(st, repr)))
     }
-    let align: i64 = annotation_named(st, subject, "align")
+    let align = annotation_named(st, subject, "align")
     if align != 0 {
         buf_push_str(out, ",\"align\":" ++ i64_text(annotation_small_integer(st, ivec_get(align, 1))))
     }
@@ -1996,73 +2007,73 @@ fn bmeta_layout_annotations(st: CompilerState, entry: i64) -> String {
 }
 
 fn bmeta_schema_extensions(st: CompilerState, entry: i64, parameters: i64) -> String {
-    let subject: i64 = ivec_get(entry, 0) - 1
-    let schema: i64 = annotation_named(st, subject, "annotation")
-    let layout: bool = bmeta_has_target_layout(st, entry)
+    let subject = ivec_get(entry, 0) - 1
+    let schema = annotation_named(st, subject, "annotation")
+    let layout = bmeta_has_target_layout(st, entry)
     if schema == 0 && !layout { return "" }
 
-    let names: i64 = ivec_get(entry, 2)
-    let fields: i64 = ivec_get(entry, 12)
-    let types: i64 = ivec_get(entry, 3)
-    let flags: i64 = ivec_get(entry, 8)
-    let spans: i64 = ivec_get(entry, 9)
-    let output: i64 = svec_new()
-    let mut i: i64 = 0
+    let names = ivec_get(entry, 2)
+    let fields = ivec_get(entry, 12)
+    let types = ivec_get(entry, 3)
+    let flags = ivec_get(entry, 8)
+    let spans = ivec_get(entry, 9)
+    let output = svec_new()
+    let mut i = 0
     while i < svec_len(names) {
-        let public: bool = has_decl_flag(ivec_get(flags, i), 16)
-        let mut name: String = svec_get(names, i)
+        let public = has_decl_flag(ivec_get(flags, i), 16)
+        let mut name = svec_get(names, i)
         if !public && schema == 0 { name = "" }
-        let info: i64 = ivec_get(fields, i)
-        let ty: String = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
-        let extra: i64 = buf_new()
-        let alignment: i64 = annotation_named(st, ivec_get(info, 0), "align")
+        let info = ivec_get(fields, i)
+        let ty = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let extra = buf_new()
+        let alignment = annotation_named(st, ivec_get(info, 0), "align")
         if alignment != 0 {
             buf_push_str(extra, ",\"align\":" ++ i64_text(annotation_small_integer(st, ivec_get(alignment, 1))))
         }
         if info != 0 && ivec_get(info, 1) >= 0 && schema != 0 {
-            let value: String = source_tokens(st, ivec_get(info, 1), ivec_get(info, 2))
+            let value = source_tokens(st, ivec_get(info, 1), ivec_get(info, 2))
             buf_push_str(extra, ",\"default\":" ++ bmeta_quote(value))
         }
-        let _field: i64 = svec_push(output, "{\"name\":" ++ bmeta_quote(name) ++ ",\"type\":" ++ ty ++
+        let _field = svec_push(output, "{\"name\":" ++ bmeta_quote(name) ++ ",\"type\":" ++ ty ++
             ",\"public\":" ++ bmeta_bool(public) ++ buf_as_str(extra) ++ "}")
         i += 1
     }
-    let contents: String = "[" ++ bmeta_join(output, ",") ++ "]"
+    let contents = "[" ++ bmeta_join(output, ",") ++ "]"
     if schema == 0 {
         return ",\"layout\":" ++ contents
     }
 
-    let targets: i64 = svec_new()
-    let mask: String = schema_targets(st, schema)
-    let mut first: i64 = 1
+    let targets = svec_new()
+    let mask = schema_targets(st, schema)
+    let mut first = 1
     i = first
     while i < str_len(mask) {
-        if str_at(mask, i) == 124 {
+        if str_at(mask, i) == BYTE_PIPE {
             bmeta_insert(targets, bmeta_quote(str_slice(mask, first, i)))
             first = i + 1
         }
         i += 1
     }
-    let repeat: i64 = annotation_arg(st, schema, "repeatable")
-    let repeatable: bool = repeat >= 0 && str_eq(token_text(st, repeat), "true")
+    let repeat = annotation_arg(st, schema, "repeatable")
+    let repeatable = repeat >= 0 && str_eq(token_text(st, repeat), "true")
     return ",\"annotation_schema\":{\"fields\":" ++ contents ++ ",\"repeatable\":" ++ bmeta_bool(repeatable) ++
         ",\"targets\":[" ++ bmeta_join(targets, ",") ++ "]}"
 }
 
 fn bmeta_comptime_signature(st: CompilerState, signature: i64, flags: i64) -> String {
     if !has_decl_flag(flags, 1024) { return "" }
-    let first: i64 = ivec_get(signature, 7)
+    let first = ivec_get(signature, 7)
     if first < 0 { return ",\"comptime\":true" }
-    let saved: i64 = cur_pos(st)
+    let saved = cur_pos(st)
     set_pos(st, first)
-    let _body: bool = skip_braced_body(st)
-    let body: String = source_tokens(st, first, cur_pos(st))
+    let _body = skip_braced_body(st)
+    let body = source_tokens(st, first, cur_pos(st))
     set_pos(st, saved)
-    let positions: i64 = ivec_get(signature, 1)
-    let names: i64 = svec_new()
-    let mut i: i64 = 0
+    let positions = ivec_get(signature, 1)
+    let names = svec_new()
+    let mut i = 0
     while i < ivec_len(positions) {
-        let _name: i64 = svec_push(names, bmeta_quote(token_text(st, ivec_get(positions, i))))
+        let _name = svec_push(names, bmeta_quote(token_text(st, ivec_get(positions, i))))
         i += 1
     }
     return ",\"comptime\":true,\"comptime_body\":" ++ bmeta_quote(body) ++
@@ -2070,11 +2081,12 @@ fn bmeta_comptime_signature(st: CompilerState, signature: i64, flags: i64) -> St
 }
 
 fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
-    let mut ty: i64 = first_aggregate_type()
+    let mut ty = first_aggregate_type()
     while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
-        let entry: i64 = aggregate_entry(st, ty)
-        let kind: i64 = aggregate_kind(st, ty)
-        if kind >= 1 && kind <= 3 && bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) &&
+        let entry = aggregate_entry(st, ty)
+        let kind = aggregate_kind(st, ty)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+            bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) &&
             bmeta_has_target_layout(st, entry) {
             configure_annotation_target(st)
             return ",\"required_features\":[\"target_layout\"],\"target_layout\":{" ++
@@ -2090,39 +2102,39 @@ fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
 // The JSON lexer preserves escape spellings for legacy metadata. Decode the
 // new string-valued records when reconstructing source annotations and bodies.
 fn bmeta_decoded(meta: CompilerState, node: i64) -> String {
-    let text: String = bmeta_string(meta, node)
-    let out: i64 = buf_new()
-    let mut i: i64 = 0
+    let text = bmeta_string(meta, node)
+    let out = buf_new()
+    let mut i = 0
     while i < str_len(text) {
-        let byte: i64 = str_at(text, i)
-        if byte == 92 && i + 1 < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == BYTE_BACKSLASH && i + 1 < str_len(text) {
             i += 1
-            let next: i64 = str_at(text, i)
-            if next == 117 && i + 4 < str_len(text) {
-                let mut code: i64 = 0
-                let mut j: i64 = 1
+            let next = str_at(text, i)
+            if next == BYTE_LOWER_U && i + 4 < str_len(text) {
+                let mut code = 0
+                let mut j = 1
                 while j <= 4 {
-                    let digit: i64 = digit_value(str_at(text, i + j))
+                    let digit = digit_value(str_at(text, i + j))
                     if digit < 0 { return "" }
                     code = code * 16 + digit
                     j += 1
                 }
                 if code == 0 { return "" }
-                let encoded: String = source_char(code)
-                if code < 32 {
+                let encoded = source_char(code)
+                if code < BYTE_SPACE {
                     buf_push_byte(out, code)
-                } else if code == 39 || code == 92 {
+                } else if code == BYTE_QUOTE || code == BYTE_BACKSLASH {
                     buf_push_byte(out, code)
                 } else {
                     buf_push_str(out, str_slice(encoded, 1, str_len(encoded) - 1))
                 }
                 i += 4
-            } else if next == 98 {
-                buf_push_byte(out, 8)
-            } else if next == 102 {
-                buf_push_byte(out, 12)
+            } else if next == BYTE_LOWER_B {
+                buf_push_byte(out, BYTE_BS)
+            } else if next == BYTE_LOWER_F {
+                buf_push_byte(out, BYTE_FF)
             } else {
-                let escaped: i64 = char_escape(next)
+                let escaped = char_escape(next)
                 if escaped < 0 { buf_push_byte(out, next) } else { buf_push_byte(out, escaped) }
             }
         } else {
@@ -2134,23 +2146,23 @@ fn bmeta_decoded(meta: CompilerState, node: i64) -> String {
 }
 
 fn bmeta_read_new_policies(meta: CompilerState, out: i64, node: i64) {
-    let unused: i64 = bmeta_field(meta, node, "must_use")
-    if ivec_get(unused, 0) == 3 {
+    let unused = bmeta_field(meta, node, "must_use")
+    if ivec_get(unused, 0) == TOK_STR {
         buf_push_str(out, "@must_use(" ++ kir_quote(bmeta_decoded(meta, unused)) ++ ") ")
     }
-    let deprecated: i64 = bmeta_field(meta, node, "deprecated")
-    if ivec_get(deprecated, 0) == 123 {
-        let names: i64 = svec_new()
-        let _note: i64 = svec_push(names, "note")
-        let _replacement: i64 = svec_push(names, "replace_with")
-        let _since: i64 = svec_push(names, "since")
-        let args: i64 = svec_new()
-        let mut i: i64 = 0
+    let deprecated = bmeta_field(meta, node, "deprecated")
+    if ivec_get(deprecated, 0) == TOK_LBRACE {
+        let names = svec_new()
+        let _note = svec_push(names, "note")
+        let _replacement = svec_push(names, "replace_with")
+        let _since = svec_push(names, "since")
+        let args = svec_new()
+        let mut i = 0
         while i < svec_len(names) {
-            let key: String = svec_get(names, i)
-            let value: i64 = bmeta_field(meta, deprecated, key)
-            if ivec_get(value, 0) == 3 {
-                let _arg: i64 = svec_push(args, key ++ ": " ++ kir_quote(bmeta_decoded(meta, value)))
+            let key = svec_get(names, i)
+            let value = bmeta_field(meta, deprecated, key)
+            if ivec_get(value, 0) == TOK_STR {
+                let _arg = svec_push(args, key ++ ": " ++ kir_quote(bmeta_decoded(meta, value)))
             }
             i += 1
         }
@@ -2159,30 +2171,30 @@ fn bmeta_read_new_policies(meta: CompilerState, out: i64, node: i64) {
 }
 
 fn bmeta_read_layout(meta: CompilerState, out: i64, node: i64, is_struct: bool) {
-    let mode: String = bmeta_string(meta, bmeta_field(meta, node, "repr"))
+    let mode = bmeta_string(meta, bmeta_field(meta, node, "repr"))
     if bmeta_identifier(mode, false) {
         buf_push_str(out, "@repr(." ++ mode ++ ") ")
     } else if is_struct && bmeta_flag(meta, bmeta_field(meta, node, "repr_c")) {
         buf_push_str(out, "@repr(c) ")
     }
-    let alignment: i64 = bmeta_number(meta, bmeta_field(meta, node, "align"))
+    let alignment = bmeta_number(meta, bmeta_field(meta, node, "align"))
     if alignment >= 0 {
         buf_push_str(out, "@align(" ++ i64_text(alignment) ++ ") ")
     }
 }
 
 fn bmeta_read_schema(meta: CompilerState, out: i64, schema: i64) {
-    let items: i64 = bmeta_array(bmeta_field(meta, schema, "targets"))
-    let targets: i64 = svec_new()
-    let mut i: i64 = 0
+    let items = bmeta_array(bmeta_field(meta, schema, "targets"))
+    let targets = svec_new()
+    let mut i = 0
     while i < ivec_len(items) {
-        let name: String = bmeta_string(meta, ivec_get(items, i))
+        let name = bmeta_string(meta, ivec_get(items, i))
         if bmeta_identifier(name, false) {
-            let _target: i64 = svec_push(targets, "." ++ name)
+            let _target = svec_push(targets, "." ++ name)
         }
         i += 1
     }
-    let repeatable: bool = bmeta_flag(meta, bmeta_field(meta, schema, "repeatable"))
+    let repeatable = bmeta_flag(meta, bmeta_field(meta, schema, "repeatable"))
     buf_push_str(out, "@annotation(targets: [" ++ bmeta_join(targets, ", ") ++ "], repeatable: " ++ bmeta_bool(repeatable) ++ ") ")
 }
 
@@ -2201,14 +2213,14 @@ fn bmeta_known_extension(feature: String) -> bool {
 
 fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: i64, file: String) -> bool {
     if requirements == 0 { return true }
-    if ivec_get(requirements, 0) != 91 {
+    if ivec_get(requirements, 0) != TOK_LBRACKET {
         report_error(st, "E0890", file, 1, 1, "invalid required metadata extensions list")
         return false
     }
-    let items: i64 = bmeta_array(requirements)
-    let mut i: i64 = 0
+    let items = bmeta_array(requirements)
+    let mut i = 0
     while i < ivec_len(items) {
-        let feature: String = bmeta_string(meta, ivec_get(items, i))
+        let feature = bmeta_string(meta, ivec_get(items, i))
         if !bmeta_known_extension(feature) {
             report_error(st, "E0890", file, 1, 1, "unsupported required metadata extension `" ++ feature ++ "`")
             return false
@@ -2221,13 +2233,13 @@ fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: 
 fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64, file: String) -> bool {
     if !bmeta_check_extensions(st, meta, bmeta_field(meta, record, "required_features"), file) { return false }
     if !bmeta_check_extensions(st, meta, bmeta_field(meta, record, "required_extensions"), file) { return false }
-    let layout: i64 = bmeta_field(meta, record, "target_layout")
+    let layout = bmeta_field(meta, record, "target_layout")
     if layout == 0 { return true }
     configure_annotation_target(st)
-    let os: i64 = bmeta_field(meta, layout, "target_os")
-    let arch: i64 = bmeta_field(meta, layout, "target_arch")
-    let width: i64 = bmeta_field(meta, layout, "pointer_width")
-    if ivec_get(layout, 0) != 123 ||
+    let os = bmeta_field(meta, layout, "target_os")
+    let arch = bmeta_field(meta, layout, "target_arch")
+    let width = bmeta_field(meta, layout, "pointer_width")
+    if ivec_get(layout, 0) != TOK_LBRACE ||
         (os != 0 && !str_eq(bmeta_string(meta, os), svec_get(st.target_config, 0))) ||
         (arch != 0 && !str_eq(bmeta_string(meta, arch), svec_get(st.target_config, 1))) ||
         (width != 0 && !str_eq(i64_text(bmeta_number(meta, width)), svec_get(st.target_config, 2))) {
@@ -2238,25 +2250,25 @@ fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64,
 }
 
 fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
-    let fingerprint: String = bmeta_string(meta, bmeta_field(meta, node, "layout_fingerprint"))
+    let fingerprint = bmeta_string(meta, bmeta_field(meta, node, "layout_fingerprint"))
     if str_eq(fingerprint, "") { return true }
-    let mut layout: i64 = bmeta_field(meta, node, "layout")
-    let schema: i64 = bmeta_field(meta, node, "annotation_schema")
+    let mut layout = bmeta_field(meta, node, "layout")
+    let schema = bmeta_field(meta, node, "annotation_schema")
     if layout == 0 && schema != 0 { layout = bmeta_field(meta, schema, "fields") }
     if layout == 0 {
         if bmeta_flag(meta, bmeta_field(meta, node, "has_private_fields")) { return true }
         layout = bmeta_field(meta, node, "pub_fields")
     }
     if layout == 0 { return true }
-    if ivec_get(layout, 0) != 91 { return false }
-    let fields: i64 = bmeta_array(layout)
-    let types: i64 = svec_new()
-    let mut i: i64 = 0
+    if ivec_get(layout, 0) != TOK_LBRACKET { return false }
+    let fields = bmeta_array(layout)
+    let types = svec_new()
+    let mut i = 0
     while i < ivec_len(fields) {
-        let field: i64 = ivec_get(fields, i)
-        let ty: String = bmeta_decoded(meta, bmeta_field(meta, field, "type"))
+        let field = ivec_get(fields, i)
+        let ty = bmeta_decoded(meta, bmeta_field(meta, field, "type"))
         if str_eq(bmeta_source_type(ty), "") { return false }
-        let _ty: i64 = svec_push(types, bmeta_quote(ty))
+        let _ty = svec_push(types, bmeta_quote(ty))
         i += 1
     }
     return str_eq(fingerprint, bmeta_fingerprint("[" ++ bmeta_join(types, ",") ++ "]"))
@@ -2265,31 +2277,33 @@ fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
 fn bmeta_parameter_flags(meta: CompilerState, flags_node: i64, count: i64) -> bool {
     if flags_node == 0 { return true }
     if ivec_get(flags_node, 0) != 91 { return false }
-    let flags: i64 = bmeta_array(flags_node)
+    let flags = bmeta_array(flags_node)
     if ivec_len(flags) != count { return false }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < count {
-        let flag: i64 = ivec_get(flags, i)
-        let text: String = token_text(meta, ivec_get(flag, 1))
-        if ivec_get(flag, 0) != 1 || (!str_eq(text, "true") && !str_eq(text, "false")) { return false }
+        let flag = ivec_get(flags, i)
+        let text = token_text(meta, ivec_get(flag, 1))
+        if ivec_get(flag, 0) != TOK_IDENT || (!str_eq(text, "true") && !str_eq(text, "false")) {
+            return false
+        }
         i += 1
     }
     return true
 }
 
 fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
-    let params_node: i64 = bmeta_field(meta, node, "params")
-    let params: i64 = bmeta_array(params_node)
+    let params_node = bmeta_field(meta, node, "params")
+    let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
-    let count: i64 = ivec_len(params)
-    let effects: i64 = bmeta_field(meta, node, "effect_mask")
+    let count = ivec_len(params)
+    let effects = bmeta_field(meta, node, "effect_mask")
     if effects != 0 {
-        let mask: i64 = bmeta_number(meta, effects)
+        let mask = bmeta_number(meta, effects)
         if mask < 0 || mask > 7 { return false }
     }
-    let ret: i64 = bmeta_field(meta, node, "ret")
+    let ret = bmeta_field(meta, node, "ret")
     if ret != 0 && str_eq(bmeta_source_type(bmeta_decoded(meta, ret)), "") { return false }
-    let mut i: i64 = 0
+    let mut i = 0
     while i < count {
         if str_eq(bmeta_source_type(bmeta_decoded(meta, ivec_get(params, i))), "") { return false }
         i += 1
@@ -2299,22 +2313,22 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
 }
 
 fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
-    let methods: i64 = bmeta_array(bmeta_field(meta, node, "methods"))
-    let slots: i64 = ivec_new()
-    let names: i64 = svec_new()
-    let mut i: i64 = 0
+    let methods = bmeta_array(bmeta_field(meta, node, "methods"))
+    let slots = ivec_new()
+    let names = svec_new()
+    let mut i = 0
     while i < ivec_len(methods) {
-        let method: i64 = ivec_get(methods, i)
-        let name: String = bmeta_string(meta, bmeta_field(meta, method, "name"))
+        let method = ivec_get(methods, i)
+        let name = bmeta_string(meta, bmeta_field(meta, method, "name"))
         if !bmeta_identifier(name, false) || find_member_name(names, name) >= 0 || !bmeta_validate_signature(meta, method) {
             return false
         }
-        let _name: i64 = svec_push(names, name)
-        let slot_node: i64 = bmeta_field(meta, method, "slot")
-        let slot: i64 = bmeta_number(meta, slot_node)
+        let _name = svec_push(names, name)
+        let slot_node = bmeta_field(meta, method, "slot")
+        let slot = bmeta_number(meta, slot_node)
         if slot >= 0 {
             if contains_number(slots, slot) { return false }
-            let _slot: i64 = ivec_push(slots, slot)
+            let _slot = ivec_push(slots, slot)
         } else if slot_node != 0 &&
             (ivec_get(slot_node, 0) != 45 || !str_eq(token_text(meta, ivec_get(slot_node, 1) + 1), "1")) {
             return false

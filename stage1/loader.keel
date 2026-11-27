@@ -5,6 +5,7 @@ import state
 import lexer
 import bmeta
 import annotations
+import kinds
 
 extern "c" fn keel_host_frontend_bmeta(path: String) -> String
 extern "c" fn keel_host_frontend_patch_file() -> String
@@ -14,14 +15,14 @@ extern "c" fn keel_host_frontend_patch_package() -> String
 // their declaration offsets in DFS post-order, with one EOF per module.
 
 fn source_has_extension(path: String, extension: String) -> bool {
-    let path_len: i64 = str_len(path)
-    let extension_len: i64 = str_len(extension)
+    let path_len = str_len(path)
+    let extension_len = str_len(extension)
     if path_len < extension_len { return false }
     return str_eq(str_slice(path, path_len - extension_len, path_len), extension)
 }
 
 fn find_loaded_path(paths: i64, path: String) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i < svec_len(paths) {
         if str_eq(svec_get(paths, i), path) {
             return i
@@ -32,7 +33,7 @@ fn find_loaded_path(paths: i64, path: String) -> i64 {
 }
 
 fn find_indexed_loaded_path(index: i64, paths: i64, path: String) -> i64 {
-    let mut i: i64 = ivec_get(index, 2)
+    let mut i = ivec_get(index, 2)
     while i < svec_len(paths) {
         sym_index_insert(index, svec_get(paths, i), i)
         i += 1
@@ -41,42 +42,51 @@ fn find_indexed_loaded_path(index: i64, paths: i64, path: String) -> i64 {
     return sym_index_find(index, path)
 }
 
-fn resolve_std_import(st: CompilerState, dir: String, relative: String, leaf: String, extension: String) -> String {
-    let suffix: String = relative ++ "/" ++ leaf ++ extension
-    let installed: String = unsafe { keel_backend_installed_root() }
+// Standard packages are normally nested (`std/http/http.keel`), but a package
+// may also expose a flat submodule (`std/http/sse.keel`). Resolve one suffix
+// through installed, ancestor, local, and source roots in priority order.
+fn resolve_std_path(st: CompilerState, dir: String, suffix: String) -> String {
+    let installed = unsafe { keel_backend_installed_root() }
     if !str_eq(installed, "") {
-        let candidate: String = overlay_candidate(st, path_join(installed, suffix))
+        let candidate = overlay_candidate(st, path_join(installed, suffix))
         if !str_eq(candidate, "") { return candidate }
     }
-    let mut ancestor: String = dir
+    let mut ancestor = dir
     while true {
-        let candidate: String = overlay_candidate(st, path_join(ancestor, suffix))
+        let candidate = overlay_candidate(st, path_join(ancestor, suffix))
         if !str_eq(candidate, "") {
             return candidate
         }
-        let parent: String = path_dirname(ancestor)
+        let parent = path_dirname(ancestor)
         if str_eq(parent, ancestor) {
             break
         }
         ancestor = parent
     }
-    let local: String = overlay_candidate(st, suffix)
+    let local = overlay_candidate(st, suffix)
     if !str_eq(local, "") {
         return local
     }
-    let source_root: String = unsafe { keel_backend_source_root() }
+    let source_root = unsafe { keel_backend_source_root() }
     return overlay_candidate(st, path_join(source_root, suffix))
 }
 
+fn resolve_std_import(st: CompilerState, dir: String, relative: String, leaf: String, extension: String) -> String {
+    let nested = relative ++ "/" ++ leaf ++ extension
+    let resolved = resolve_std_path(st, dir, nested)
+    if !str_eq(resolved, "") { return resolved }
+    return resolve_std_path(st, dir, relative ++ extension)
+}
+
 fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
-    let local: String = overlay_candidate(st, path)
+    let local = overlay_candidate(st, path)
     if !str_eq(local, "") { return local }
-    let virtual_path: String = unsafe { keel_host_source_path(project, path) }
+    let virtual_path = unsafe { keel_host_source_path(project, path) }
     return str_slice(virtual_path, 0, str_len(virtual_path))
 }
 
 fn overlay_candidate(st: CompilerState, path: String) -> String {
-    let overlay_handle: i64 = read_state_cell(st.overlay_handle)
+    let overlay_handle = read_state_cell(st.overlay_handle)
     if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, path) } != 0 {
         return path
     }
@@ -84,17 +94,17 @@ fn overlay_candidate(st: CompilerState, path: String) -> String {
 }
 
 fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
-    let flat: String = relative ++ extension
-    let nested: String = relative ++ "/" ++ leaf ++ extension
-    let mut candidate: String = source_candidate(st, project, path_join(dir, flat))
+    let flat = relative ++ extension
+    let nested = relative ++ "/" ++ leaf ++ extension
+    let mut candidate = source_candidate(st, project, path_join(dir, flat))
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, flat)) }
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, leaf ++ extension)) }
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(dir, nested)) }
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, nested)) }
     if project != 0 && str_eq(candidate, "") {
-        let project_root: String = unsafe { keel_host_project_root(project) }
+        let project_root = unsafe { keel_host_project_root(project) }
         if !str_eq(project_root, "") {
-            let package_source: String = path_join(project_root, "src")
+            let package_source = path_join(project_root, "src")
             candidate = source_candidate(st, project, path_join(package_source, flat))
             if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(package_source, nested)) }
             if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(path_join(project_root, ".keel-cache"), flat)) }
@@ -108,54 +118,54 @@ fn has_virtual_import(name: String) -> bool {
 }
 
 fn skip_semis(st: CompilerState) {
-    while consume_kind(st, 59) {}
+    while consume_kind(st, TOK_SEMI) {}
 }
 
 fn snapshot_source(st: CompilerState, file: String, source: String, package_name: String) -> i64 {
     if read_state_cell(st.structured_output) == 0 && read_state_cell(st.syntax_dump) == 0 { return 0 }
-    let record: i64 = ivec_new()
-    let details: i64 = svec_new()
-    let lines: i64 = ivec_new()
-    let _text: i64 = svec_push(details, source)
-    let _package: i64 = svec_push(details, package_name)
-    let _details: i64 = ivec_push(record, details)
-    let _imports: i64 = ivec_push(record, svec_new())
-    let _lines: i64 = ivec_push(record, lines)
-    let _import_positions: i64 = ivec_push(record, ivec_new())
-    let _import_resolved: i64 = ivec_push(record, svec_new())
-    let _import_aliases: i64 = ivec_push(record, svec_new())
-    let _first: i64 = ivec_push(lines, 0)
-    let mut i: i64 = 0
+    let record = ivec_new()
+    let details = svec_new()
+    let lines = ivec_new()
+    let _text = svec_push(details, source)
+    let _package = svec_push(details, package_name)
+    let _details = ivec_push(record, details)
+    let _imports = ivec_push(record, svec_new())
+    let _lines = ivec_push(record, lines)
+    let _import_positions = ivec_push(record, ivec_new())
+    let _import_resolved = ivec_push(record, svec_new())
+    let _import_aliases = ivec_push(record, svec_new())
+    let _first = ivec_push(lines, 0)
+    let mut i = 0
     while i < str_len(source) {
-        let byte: i64 = str_at(source, i)
+        let byte = str_at(source, i)
         i += 1
         if is_newline(byte) {
-            if byte == 13 && str_at(source, i) == 10 { i += 1 }
-            let _line: i64 = ivec_push(lines, i)
+            if byte == BYTE_CR && str_at(source, i) == BYTE_LF { i += 1 }
+            let _line = ivec_push(lines, i)
         }
     }
-    let _file: i64 = svec_push(st.snapshot_files, file)
-    let _record: i64 = ivec_push(st.snapshot_file_records, record)
+    let _file = svec_push(st.snapshot_files, file)
+    let _record = ivec_push(st.snapshot_file_records, record)
     return record
 }
 
 // Paths and completion marks are indexed together. A path without a
 // completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
-    let paths: i64 = ivec_get(loader, 0)
-    let loaded: i64 = ivec_get(loader, 1)
-    let starts: i64 = ivec_get(loader, 2)
-    let project: i64 = ivec_get(loader, 3)
-    let path_index: i64 = ivec_get(loader, 4)
-    let id: i64 = svec_push(paths, file)
-    let _mark: i64 = ivec_push(loaded, 0)
+    let paths = ivec_get(loader, 0)
+    let loaded = ivec_get(loader, 1)
+    let starts = ivec_get(loader, 2)
+    let project = ivec_get(loader, 3)
+    let path_index = ivec_get(loader, 4)
+    let id = svec_push(paths, file)
+    let _mark = ivec_push(loaded, 0)
 
-    let start: i64 = ivec_len(st.tok_kinds)
-    let mut display: String = path_relative(root, file)
-    let mut source: String = ""
-    let mut from_overlay: i64 = 0
-    let mut from_metadata: i64 = 0
-    let overlay_handle: i64 = read_state_cell(st.overlay_handle)
+    let start = ivec_len(st.tok_kinds)
+    let mut display = path_relative(root, file)
+    let mut source = ""
+    let mut from_overlay = 0
+    let mut from_metadata = 0
+    let overlay_handle = read_state_cell(st.overlay_handle)
     if unsafe { keel_host_frontend_mode() } == 2 {
         source = unsafe { keel_host_frontend_bmeta(file) }
         if !str_eq(source, "") {
@@ -177,7 +187,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         display = display ++ ".bmeta"
     }
     if from_metadata != 0 || source_has_extension(file, ".bmeta") {
-        let before: i64 = error_count(st)
+        let before = error_count(st)
         source = bmeta_module_source(st, source, display, logical_name)
         if str_eq(source, "") {
             if error_count(st) == before {
@@ -186,18 +196,18 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             return false
         }
     }
-    let snapshot: i64 = snapshot_source(st, display, source, logical_name)
+    let snapshot = snapshot_source(st, display, source, logical_name)
     lex_source(st, source, display)
     if error_count(st) != 0 {
         return false
     }
     set_pos(st, start)
     skip_semis(st)
-    let mut package_name: String = logical_name
-    let mut attributes: i64 = -1
-    if peek_kind(st) == 64 && package_prefix(st) {
+    let mut package_name = logical_name
+    let mut attributes = -1
+    if peek_kind(st) == TOK_AT && package_prefix(st) {
         write_state_cell(st.annotation_name_pass, 1)
-        let flags: i64 = parse_annotation_prefix(st, "package")
+        let flags = parse_annotation_prefix(st, "package")
         write_state_cell(st.annotation_name_pass, 0)
         if flags < 0 { return false }
         if cfg_inactive(flags) {
@@ -208,74 +218,74 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     }
     if consume_kw(st, "package") {
         package_name = peek_text(st)
-        if !expect_kind(st, 1, "a package name") {
+        if !expect_kind(st, TOK_IDENT, "a package name") {
             return false
         }
-        while consume_kind(st, 46) {
+        while consume_kind(st, TOK_DOT) {
             package_name = package_name ++ "." ++ peek_text(st)
-            if !expect_kind(st, 1, "an identifier in the package path") {
+            if !expect_kind(st, TOK_IDENT, "an identifier in the package path") {
                 return false
             }
         }
         skip_semis(st)
     }
-    let _module: i64 = ivec_push(st.module_starts, start)
-    let _package: i64 = svec_push(st.module_packages, package_name)
-    let _attributes: i64 = ivec_push(st.module_package_attributes, attributes)
+    let _module = ivec_push(st.module_starts, start)
+    let _package = svec_push(st.module_packages, package_name)
+    let _attributes = ivec_push(st.module_package_attributes, attributes)
     if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
 
-    let dir: String = path_dirname(file)
+    let dir = path_dirname(file)
     while at_kw(st, "import") {
-        let import_pos: i64 = cur_pos(st)
+        let import_pos = cur_pos(st)
         advance(st)
-        let first: String = peek_text(st)
-        if !expect_kind(st, 1, "a module name after import") {
+        let first = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a module name after import") {
             return false
         }
-        let mut name: String = first
-        let mut relative: String = first
-        let mut leaf: String = first
-        while consume_kind(st, 46) {
-            if consume_kind(st, 123) {
-                while peek_kind(st) != 125 {
-                    if !expect_kind(st, 1, "an imported item") {
+        let mut name = first
+        let mut relative = first
+        let mut leaf = first
+        while consume_kind(st, TOK_DOT) {
+            if consume_kind(st, TOK_LBRACE) {
+                while peek_kind(st) != TOK_RBRACE {
+                    if !expect_kind(st, TOK_IDENT, "an imported item") {
                         return false
                     }
-                    if !consume_kind(st, 44) {
+                    if !consume_kind(st, TOK_COMMA) {
                         break
                     }
                 }
-                if !expect_kind(st, 125, "`}` after imported items") {
+                if !expect_kind(st, TOK_RBRACE, "`}` after imported items") {
                     return false
                 }
                 break
             }
             leaf = peek_text(st)
-            if !expect_kind(st, 1, "an identifier in the import path") {
+            if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
                 return false
             }
             name = name ++ "." ++ leaf
             relative = relative ++ "/" ++ leaf
         }
-        let mut alias: String = ""
+        let mut alias = ""
         if consume_kw(st, "as") {
-            if !expect_kind(st, 1, "an import alias") {
+            if !expect_kind(st, TOK_IDENT, "an import alias") {
                 return false
             }
             alias = token_text(st, cur_pos(st) - 1)
         }
-        let import_end: i64 = cur_pos(st)
+        let import_end = cur_pos(st)
         skip_semis(st)
         if snapshot != 0 {
-            let _import: i64 = svec_push(ivec_get(snapshot, 1), name)
-            let _start: i64 = ivec_push(ivec_get(snapshot, 3), import_pos)
-            let _end: i64 = ivec_push(ivec_get(snapshot, 3), import_end)
-            let _alias: i64 = svec_push(ivec_get(snapshot, 5), alias)
-            let _resolved: i64 = svec_push(ivec_get(snapshot, 4), "")
+            let _import = svec_push(ivec_get(snapshot, 1), name)
+            let _start = ivec_push(ivec_get(snapshot, 3), import_pos)
+            let _end = ivec_push(ivec_get(snapshot, 3), import_end)
+            let _alias = svec_push(ivec_get(snapshot, 5), alias)
+            let _resolved = svec_push(ivec_get(snapshot, 4), "")
         }
-        let next: i64 = cur_pos(st)
+        let next = cur_pos(st)
 
-        let mut resolved: String = ""
+        let mut resolved = ""
         if str_eq(first, "std") {
             resolved = resolve_std_import(st, dir, relative, leaf, ".keel")
             if str_eq(resolved, "") {
@@ -296,7 +306,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
                 return false
             }
         } else {
-            let previous: i64 = find_indexed_loaded_path(path_index, paths, resolved)
+            let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
                 if !load_module(st, loader, root, resolved, name) {
                     return false
@@ -312,7 +322,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         }
     }
 
-    let _start: i64 = ivec_push(starts, cur_pos(st))
+    let _start = ivec_push(starts, cur_pos(st))
     ivec_set(loaded, id, 1)
     return true
 }
@@ -323,8 +333,8 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 // instead of the whole repository.
 fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String,
                      logical_name: String) -> bool {
-    let changed: String = unsafe { keel_host_frontend_patch_file() }
-    let changed_package: String = unsafe { keel_host_frontend_patch_package() }
+    let changed = unsafe { keel_host_frontend_patch_file() }
+    let changed_package = unsafe { keel_host_frontend_patch_package() }
     if str_eq(changed, "") || str_eq(changed_package, "") {
         return load_module(st, loader, root, entry, logical_name)
     }
@@ -332,7 +342,7 @@ fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String
 }
 
 fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
-    let mut file: String = canonical_file(entry)
+    let mut file = canonical_file(entry)
     if str_eq(file, "") && read_state_cell(st.overlay_handle) != 0 &&
         unsafe { keel_host_overlay_has(read_state_cell(st.overlay_handle), entry) } != 0 {
         file = entry
@@ -342,16 +352,16 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
         return false
     }
 
-    let loader: i64 = ivec_new()
-    let _paths: i64 = ivec_push(loader, svec_new())
-    let _loaded: i64 = ivec_push(loader, ivec_new())
-    let _starts: i64 = ivec_push(loader, starts)
-    let _project: i64 = ivec_push(loader, project)
-    let _path_index: i64 = ivec_push(loader, sym_index_new())
-    let root: String = path_dirname(file)
-    let leaf: String = path_relative(root, file)
-    let mut logical_name: String = leaf
-    let end: i64 = str_len(leaf) - 5
+    let loader = ivec_new()
+    let _paths = ivec_push(loader, svec_new())
+    let _loaded = ivec_push(loader, ivec_new())
+    let _starts = ivec_push(loader, starts)
+    let _project = ivec_push(loader, project)
+    let _path_index = ivec_push(loader, sym_index_new())
+    let root = path_dirname(file)
+    let leaf = path_relative(root, file)
+    let mut logical_name = leaf
+    let end = str_len(leaf) - SOURCE_EXTENSION_LEN
     if end > 0 && str_eq(str_slice(leaf, end, str_len(leaf)), ".keel") {
         logical_name = str_slice(leaf, 0, end)
     }
@@ -366,9 +376,9 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
         !load_module(st, loader, root, file, logical_name) {
         return false
     }
-    let derive: i64 = json_derive_token(st)
+    let derive = json_derive_token(st)
     if derive < 0 { return true }
-    let json: String = resolve_std_import(st, root, "std/json", "json", ".keel")
+    let json = resolve_std_import(st, root, "std/json", "json", ".keel")
     if str_eq(json, "") {
         report_error_at(st, derive, "E0151", "Json derive requires the bundled std.json module")
         return false
@@ -378,14 +388,14 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
 }
 
 fn json_derive_token(st: CompilerState) -> i64 {
-    let mut i: i64 = 0
+    let mut i = 0
     while i + 2 < ivec_len(st.tok_kinds) {
-        if ivec_get(st.tok_kinds, i) == 64 && str_eq(token_text(st, i + 1), "derive") &&
-            ivec_get(st.tok_kinds, i + 2) == 40 {
-            let mut arg: i64 = i + 3
-            while ivec_get(st.tok_kinds, arg) == 1 {
+        if ivec_get(st.tok_kinds, i) == TOK_AT && str_eq(token_text(st, i + 1), "derive") &&
+            ivec_get(st.tok_kinds, i + 2) == TOK_LPAREN {
+            let mut arg = i + 3
+            while ivec_get(st.tok_kinds, arg) == TOK_IDENT {
                 if str_eq(token_text(st, arg), "Json") { return i }
-                if ivec_get(st.tok_kinds, arg + 1) != 44 { break }
+                if ivec_get(st.tok_kinds, arg + 1) != TOK_COMMA { break }
                 arg += 2
             }
         }
