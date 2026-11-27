@@ -114,6 +114,66 @@ void json_string(std::ostream& out, std::string_view value) {
     out << '"';
 }
 
+#if defined(KEEL_HAVE_GTK4)
+struct KeelGtkMount {
+    GtkWidget parent_instance;
+    gboolean repaint_boundary;
+    GskRenderNode* render_node;
+};
+
+struct KeelGtkMountClass {
+    GtkWidgetClass parent_class;
+};
+
+G_DEFINE_TYPE(KeelGtkMount, keel_gtk_mount, GTK_TYPE_WIDGET)
+
+void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
+    auto& mount = *reinterpret_cast<KeelGtkMount*>(widget);
+    GtkWidget* child = gtk_widget_get_first_child(widget);
+    if (!child) return;
+    if (!mount.repaint_boundary) {
+        gtk_widget_snapshot_child(widget, child, snapshot);
+        return;
+    }
+
+    // GTK invalidates this snapshot when the child changes, including edits
+    // and focus changes originating in GTK. The mount's own transform and
+    // opacity are applied outside the retained subtree.
+    GtkSnapshot* contents = gtk_snapshot_new();
+    gtk_widget_snapshot_child(widget, child, contents);
+    g_clear_pointer(&mount.render_node, gsk_render_node_unref);
+    mount.render_node = gtk_snapshot_free_to_node(contents);
+    if (mount.render_node) gtk_snapshot_append_node(snapshot, mount.render_node);
+}
+
+void keel_gtk_mount_dispose(GObject* object) {
+    auto& mount = *reinterpret_cast<KeelGtkMount*>(object);
+    g_clear_pointer(&mount.render_node, gsk_render_node_unref);
+    if (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(object))) {
+        gtk_widget_unparent(child);
+    }
+    G_OBJECT_CLASS(keel_gtk_mount_parent_class)->dispose(object);
+}
+
+void keel_gtk_mount_class_init(KeelGtkMountClass* klass) {
+    G_OBJECT_CLASS(klass)->dispose = keel_gtk_mount_dispose;
+    auto* widget_class = GTK_WIDGET_CLASS(klass);
+    widget_class->snapshot = keel_gtk_mount_snapshot;
+    gtk_widget_class_set_layout_manager_type(widget_class, GTK_TYPE_BIN_LAYOUT);
+    gtk_widget_class_set_css_name(widget_class, "keel-mount");
+    gtk_widget_class_set_accessible_role(widget_class, GTK_ACCESSIBLE_ROLE_PRESENTATION);
+}
+
+void keel_gtk_mount_init(KeelGtkMount*) {}
+
+void write_css_rgba(std::ostream& css, uint32_t bits) {
+    const auto rgba = ui::rgba8_from_rrggbbaa(bits);
+    css << "rgba(" << static_cast<unsigned>(rgba.r) << ','
+        << static_cast<unsigned>(rgba.g) << ',' << static_cast<unsigned>(rgba.b) << ','
+        << static_cast<double>(rgba.a) / 255.0 << ')';
+}
+#endif
+
 } // namespace
 
 AccessibleRole accessible_role_for(Role role) noexcept {
@@ -555,6 +615,11 @@ struct Gtk4NativeHost::Impl {
         }
         auto& state = require(op.node_id);
         state.node.bounds = bounds.rect;
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized && state.node.border_width != bounds.border_width) {
+            paint_dirty.insert(op.node_id);
+        }
+#endif
         state.node.border_width = bounds.border_width;
         ++state.node.paint_revision;
         update_text_shape(state);
@@ -602,6 +667,12 @@ struct Gtk4NativeHost::Impl {
         }
         if (op.payload.repaint_layer != 0) enable_repaint_layer(op.node_id);
         else disable_repaint_layer(op.node_id);
+#if defined(KEEL_HAVE_GTK4)
+        const auto found = native_nodes.find(op.node_id);
+        if (found != native_nodes.end()) {
+            native_set_repaint_layer(*found->second.mount, op.payload.repaint_layer != 0);
+        }
+#endif
         ++stats.repaint_layers;
     }
 
@@ -688,8 +759,9 @@ struct Gtk4NativeHost::Impl {
     struct NativeNode {
         GtkWidget* widget = nullptr;
         GtkWidget* surface = nullptr;
-        GskRenderNode* render_node = nullptr;
-        uint64_t synced_render_id = 0;
+        KeelGtkMount* mount = nullptr;
+        GtkCssProvider* paint_provider = nullptr;
+        std::string paint_class;
         std::string applied_css;
     };
 
@@ -729,12 +801,6 @@ struct Gtk4NativeHost::Impl {
         if (!std::isfinite(value)) return 0;
         const auto rounded = std::lround(std::max(0.0f, value));
         return static_cast<int>(std::min<long>(rounded, INT_MAX));
-    }
-
-    static GdkRGBA gdk_color(uint32_t bits) noexcept {
-        const auto rgba = ui::rgba8_from_rrggbbaa(bits);
-        constexpr float byte = 1.0f / 255.0f;
-        return {rgba.r * byte, rgba.g * byte, rgba.b * byte, rgba.a * byte};
     }
 
     static void draw_canvas(GtkDrawingArea*, cairo_t*, int, int, gpointer) {}
@@ -801,7 +867,10 @@ struct Gtk4NativeHost::Impl {
             break;
         }
         if (!native.widget) throw std::runtime_error("failed to create GTK4 widget");
-        g_object_ref_sink(native.widget);
+        native.mount = static_cast<KeelGtkMount*>(g_object_new(keel_gtk_mount_get_type(), nullptr));
+        g_object_ref_sink(native.mount);
+        native.mount->repaint_boundary = node.repaint_boundary;
+        gtk_widget_set_parent(native.widget, GTK_WIDGET(native.mount));
         g_object_set(G_OBJECT(native.widget), "accessible-role",
                      static_cast<int>(native_role(node.role)), nullptr);
         gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
@@ -813,13 +882,13 @@ struct Gtk4NativeHost::Impl {
     void native_destroy_node(NodeId id) {
         const auto found = native_nodes.find(id);
         if (found == native_nodes.end()) return;
-        if (found->second.render_node) gsk_render_node_unref(found->second.render_node);
-        if (found->second.widget) {
-            if (auto* parent = gtk_widget_get_parent(found->second.widget)) {
-                gtk_fixed_remove(GTK_FIXED(parent), found->second.widget);
-            }
-            g_object_unref(found->second.widget);
+        auto& native = found->second;
+        native_remove_paint_provider(native);
+        GtkWidget* mount = GTK_WIDGET(native.mount);
+        if (auto* parent = gtk_widget_get_parent(mount)) {
+            gtk_fixed_remove(GTK_FIXED(parent), mount);
         }
+        g_object_unref(mount);
         native_nodes.erase(found);
     }
 
@@ -870,19 +939,78 @@ struct Gtk4NativeHost::Impl {
                 static_cast<uint32_t>(std::max(0, lines))};
     }
 
-    GskRenderNode* native_build_render_node(NodeId boundary) const {
-        const auto& node = require(boundary).node;
-        GtkSnapshot* snapshot = gtk_snapshot_new();
-        const graphene_rect_t bounds{
-            {0.0f, 0.0f}, {std::max(1.0f, node.bounds.w), std::max(1.0f, node.bounds.h)}};
-        auto color = gdk_color(node.paint.bg);
-        if (color.alpha == 0) color.alpha = 0.001f;
-        gtk_snapshot_append_color(snapshot, &color, &bounds);
-        return gtk_snapshot_free_to_node(snapshot);
+    static void native_set_repaint_layer(KeelGtkMount& mount, bool enabled) {
+        if (mount.repaint_boundary == enabled) return;
+        mount.repaint_boundary = enabled;
+        if (!enabled) g_clear_pointer(&mount.render_node, gsk_render_node_unref);
+        gtk_widget_queue_draw(GTK_WIDGET(&mount));
+    }
+
+    static void native_remove_paint_provider(NativeNode& native) {
+        if (!native.paint_provider) return;
+        gtk_style_context_remove_provider_for_display(
+            gtk_widget_get_display(native.widget), GTK_STYLE_PROVIDER(native.paint_provider));
+        g_clear_object(&native.paint_provider);
+    }
+
+    void native_apply_paint(NativeNode& native, const HostNode& node) {
+        const auto& paint = node.paint;
+        if (paint.bg == 0 && paint.color == 0 && node.border_width == 0 &&
+            paint.radius == 0 && paint.shadow == 0) {
+            native_remove_paint_provider(native);
+            return;
+        }
+        if (native.paint_class.empty()) {
+            native.paint_class = "keel-paint-" +
+                std::to_string(reinterpret_cast<std::uintptr_t>(native.widget));
+            gtk_widget_add_css_class(native.widget, native.paint_class.c_str());
+        }
+        std::ostringstream css;
+        css.imbue(std::locale::classic());
+        css << '.' << native.paint_class << " {";
+        if (paint.bg != 0) {
+            css << "background-image:none;background-color:";
+            write_css_rgba(css, paint.bg);
+            css << ';';
+        }
+        if (paint.color != 0) {
+            css << "color:";
+            write_css_rgba(css, paint.color);
+            css << ';';
+        }
+        if (node.border_width > 0) {
+            css << "border:" << node.border_width << "px solid ";
+            write_css_rgba(css, paint.border_color);
+            css << ';';
+        }
+        if (paint.bg != 0 || node.border_width > 0 || paint.radius > 0) {
+            css << "border-radius:" << paint.radius << "px;";
+        }
+        // ShadowToken uses the same offsets, radii, and opacity as AppKit.
+        constexpr std::string_view shadows[] = {
+            "", "0 1px 2px rgba(0,0,0,0.16)", "0 3px 5px rgba(0,0,0,0.22)",
+            "0 6px 10px rgba(0,0,0,0.28)",
+        };
+        if (paint.shadow > 0 && paint.shadow < std::size(shadows)) {
+            css << "box-shadow:" << shadows[paint.shadow] << ';';
+        }
+        css << '}';
+        const std::string rules = css.str();
+        GtkCssProvider* provider = gtk_css_provider_new();
+#if GTK_CHECK_VERSION(4, 12, 0)
+        gtk_css_provider_load_from_string(provider, rules.c_str());
+#else
+        gtk_css_provider_load_from_data(provider, rules.c_str(), rules.size());
+#endif
+        native_remove_paint_provider(native);
+        native.paint_provider = provider;
+        gtk_style_context_add_provider_for_display(
+            gtk_widget_get_display(native.widget), GTK_STYLE_PROVIDER(provider),
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
     }
 
     void native_apply_presented_composite(NodeId id, const Composite& composite) {
-        GtkWidget* widget = native_nodes.at(id).widget;
+        GtkWidget* widget = GTK_WIDGET(native_nodes.at(id).mount);
         gtk_widget_set_opacity(widget, std::clamp(static_cast<double>(composite.opacity), 0.0, 1.0));
 
         auto* parent = GTK_FIXED(gtk_widget_get_parent(widget));
@@ -909,8 +1037,8 @@ struct Gtk4NativeHost::Impl {
         auto& state = require(id);
         const auto found = native_nodes.find(id);
         if (found == native_nodes.end()) return;
-        GtkWidget* widget = found->second.widget;
-        if (!widget) return;
+        auto& native = found->second;
+        GtkWidget* widget = native.widget;
 
         if (text_dirty.contains(id)) {
             if (state.node.primitive == PrimitiveKind::Text) {
@@ -921,9 +1049,10 @@ struct Gtk4NativeHost::Impl {
         }
         if (bounds_dirty.contains(id)) {
             const auto& bounds = state.node.bounds;
-            gtk_widget_set_size_request(widget, pixel_extent(bounds.w), pixel_extent(bounds.h));
+            gtk_widget_set_size_request(
+                GTK_WIDGET(native.mount), pixel_extent(bounds.w), pixel_extent(bounds.h));
         }
-        if (paint_dirty.contains(id)) gtk_widget_queue_draw(widget);
+        if (paint_dirty.contains(id)) native_apply_paint(native, state.node);
 
         if (text_dirty.contains(id) || bounds_dirty.contains(id)) {
             if (state.node.primitive == PrimitiveKind::Text ||
@@ -951,32 +1080,13 @@ struct Gtk4NativeHost::Impl {
         }
     }
 
-    void native_sync_layers() {
-        for (auto& [boundary, native] : native_nodes) {
-            if (!layers.contains(boundary)) {
-                if (native.render_node) {
-                    gsk_render_node_unref(native.render_node);
-                    native.render_node = nullptr;
-                    native.synced_render_id = 0;
-                }
-                continue;
-            }
-            const auto& layer = layers.at(boundary);
-            if (!native.render_node || native.synced_render_id != layer.render_node_id) {
-                if (native.render_node) gsk_render_node_unref(native.render_node);
-                native.render_node = native_build_render_node(boundary);
-                native.synced_render_id = layer.render_node_id;
-            }
-        }
-    }
-
     void native_sync_structure() {
         std::unordered_map<GtkWidget*, GtkWidget*> previous_siblings;
         const auto sync = [&](const auto& self, NodeId id, GtkWidget* surface) -> void {
             native_create_node(id);
             const auto& native = native_nodes.at(id);
             auto*& previous = previous_siblings[surface];
-            GtkWidget* widget = native.widget;
+            GtkWidget* widget = GTK_WIDGET(native.mount);
             if (!gtk_widget_get_parent(widget)) {
                 const auto& bounds = require(id).node.bounds;
                 gtk_fixed_put(GTK_FIXED(surface), widget, bounds.x, bounds.y);
@@ -1008,7 +1118,6 @@ struct Gtk4NativeHost::Impl {
         updates.insert(paint_dirty.begin(), paint_dirty.end());
         updates.insert(composite_dirty.begin(), composite_dirty.end());
         for (const NodeId id : updates) native_sync_node(id);
-        native_sync_layers();
         native_clear_dirty();
     }
 
@@ -1273,7 +1382,7 @@ _GtkWidget* Gtk4NativeHost::native_widget(NodeId id) const noexcept {
 
 _GskRenderNode* Gtk4NativeHost::native_render_node(NodeId boundary) const noexcept {
     const auto found = impl_->native_nodes.find(boundary);
-    return found == impl_->native_nodes.end() ? nullptr : found->second.render_node;
+    return found == impl_->native_nodes.end() ? nullptr : found->second.mount->render_node;
 }
 
 unsigned Gtk4NativeHost::native_accessible_role(NodeId id) const noexcept {

@@ -175,6 +175,7 @@ public:
     [[nodiscard]] _GtkWidget* native_window() const noexcept;
     [[nodiscard]] _GtkWidget* native_root() const noexcept;
     [[nodiscard]] _GtkWidget* native_widget(NodeId id) const noexcept;
+    // Borrowed snapshot of a repaint boundary, available after GTK renders it.
     [[nodiscard]] _GskRenderNode* native_render_node(NodeId boundary) const noexcept;
     [[nodiscard]] unsigned native_accessible_role(NodeId id) const noexcept;
     [[nodiscard]] TextMeasurement native_text_measurement(NodeId id) const;
