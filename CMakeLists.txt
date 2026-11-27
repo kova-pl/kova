@@ -589,6 +589,11 @@ if(KEEL_ENABLE_UI_SIM)
     add_executable(keel_ui_sim src/ui/sim_main.cpp)
     target_link_libraries(keel_ui_sim PRIVATE keel_ui)
     keel_enable_warnings(keel_ui_sim)
+
+    add_executable(keel_ui_sim_pipeline_tests tests/test_ui_sim_pipeline.cpp)
+    target_link_libraries(keel_ui_sim_pipeline_tests PRIVATE keel_ui)
+    keel_enable_warnings(keel_ui_sim_pipeline_tests)
+    add_test(NAME keel_ui_sim_pipeline_tests COMMAND keel_ui_sim_pipeline_tests)
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
