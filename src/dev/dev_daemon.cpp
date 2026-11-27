@@ -16,6 +16,7 @@
 
 #include "keel/dev/dev_daemon.hpp"
 #include "keel/common/sha256.hpp"
+#include "keel/sema/json.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -423,7 +424,7 @@ namespace {
 
 using namespace view_backend;
 using Clock = std::chrono::steady_clock;
-using ArtifactIds = std::map<fs::path, uint64_t>;
+using ArtifactIds = std::map<fs::path, std::set<uint64_t>>;
 
 constexpr std::string_view child_marker = "<!--keel-dev-child:";
 
@@ -503,13 +504,37 @@ void add_candidate(Candidates& candidates, DevViewInput input, std::string origi
 
 void read_artifact(Candidates& candidates, ArtifactIds& artifacts, const WorkspaceEdit& edit) {
     try {
-        if (!edit.contents) {
-            artifacts.erase(edit.path);
-            return;
+        std::set<uint64_t> ids;
+        if (edit.contents) {
+            const auto add_record = [&](std::string_view record, const sema::Json& document) {
+                if (document.at("schema").text() == "keel.ui_state_schemas.v1") return;
+                auto unit = parse_view_hir_json(record);
+                if (!ids.insert(unit.view_id).second)
+                    throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(unit.view_id));
+                add_candidate(candidates, {std::move(unit), edit.target}, edit.path.string());
+            };
+            std::string_view remaining = *edit.contents;
+            bool first_record = true;
+            while (!remaining.empty()) {
+                const auto newline = remaining.find('\n');
+                const auto record = remaining.substr(0, newline);
+                remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
+                if (record.find_first_not_of(" \t\r") == record.npos) continue;
+                sema::Json document;
+                try {
+                    document = sema::JsonReader(record).read();
+                } catch (const std::runtime_error&) {
+                    if (!first_record || remaining.empty()) throw;
+                    // A standalone ViewHIR artifact may be formatted across multiple lines.
+                    add_record(*edit.contents, sema::JsonReader(*edit.contents).read());
+                    break;
+                }
+                add_record(record, document);
+                first_record = false;
+            }
         }
-        auto unit = parse_view_hir_json(*edit.contents);
-        artifacts.insert_or_assign(edit.path, unit.view_id);
-        add_candidate(candidates, {std::move(unit), edit.target}, edit.path.string());
+        if (ids.empty()) artifacts.erase(edit.path);
+        else artifacts.insert_or_assign(edit.path, std::move(ids));
     } catch (const std::runtime_error& e) {
         throw std::runtime_error(edit.path.string() + ": " + e.what());
     }
@@ -517,11 +542,13 @@ void read_artifact(Candidates& candidates, ArtifactIds& artifacts, const Workspa
 
 void validate_artifacts(const ArtifactIds& artifacts) {
     std::map<uint64_t, fs::path> paths;
-    for (const auto& [path, id] : artifacts) {
-        auto [previous, inserted] = paths.try_emplace(id, path);
-        if (!inserted)
-            throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(id) + " in " +
-                                     previous->second.string() + " and " + path.string());
+    for (const auto& [path, ids] : artifacts) {
+        for (const auto id : ids) {
+            auto [previous, inserted] = paths.try_emplace(id, path);
+            if (!inserted)
+                throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(id) + " in " +
+                                         previous->second.string() + " and " + path.string());
+        }
     }
 }
 
@@ -651,10 +678,11 @@ DevRefreshResult DevPatchEngine::refresh() {
                 if (!artifacts) artifacts = state.artifacts;
                 read_artifact(candidates, *artifacts, edit);
                 const auto old = state.artifacts.find(edit.path);
-                const auto observed = artifacts->find(edit.path);
-                if (old != state.artifacts.end() &&
-                    (observed == artifacts->end() || observed->second != old->second))
-                    route(DevRefreshPath::PathA_LogicHotSwap, edit.target);
+                if (old != state.artifacts.end()) {
+                    const auto next = artifacts->find(edit.path);
+                    if (next == artifacts->end() || next->second != old->second)
+                        route(DevRefreshPath::PathA_LogicHotSwap, edit.target);
+                }
                 break;
             }
             case WorkspaceEditKind::View:
