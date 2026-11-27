@@ -74,8 +74,24 @@ void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_
 keel_spawn_err_t keel_task_mgr_spawn(keel_task_mgr_t* mgr, keel_coro_fn_t fn, void* arg) {
     if (!mgr || mgr->shutting_down) return KEEL_SPAWN_SHUTTING_DOWN;
     if (mgr->active_tasks >= mgr->max_tasks) return KEEL_SPAWN_OVERLOADED;
-    keel_exec_rec_t* rec = keel_exec_create(fn, arg, NULL);
-    if (!rec) return KEEL_SPAWN_OVERLOADED;
+    if (!mgr->active_tasks && keel_stack_slab_size()) {
+        mgr->stack_pool = malloc(sizeof(*mgr->stack_pool));
+        if (!mgr->stack_pool) return KEEL_SPAWN_OVERLOADED;
+        if (!keel_stack_pool_init(mgr->stack_pool, 0, 0)) {
+            free(mgr->stack_pool);
+            mgr->stack_pool = NULL;
+            return KEEL_SPAWN_OVERLOADED;
+        }
+    }
+    keel_exec_rec_t* rec = keel_exec_create(fn, arg, mgr->stack_pool);
+    if (!rec) {
+        if (!mgr->active_tasks && mgr->stack_pool) {
+            keel_stack_pool_destroy(mgr->stack_pool);
+            free(mgr->stack_pool);
+            mgr->stack_pool = NULL;
+        }
+        return KEEL_SPAWN_OVERLOADED;
+    }
 
     legacy_drain_t* drain = find_drain(mgr);
     if (drain) {
@@ -122,6 +138,11 @@ void keel_task_mgr_run_all(keel_task_mgr_t* mgr) {
         }
     }
     keel_os_mutex_unlock(&drain.gate);
+    if (mgr->stack_pool) {
+        keel_stack_pool_destroy(mgr->stack_pool);
+        free(mgr->stack_pool);
+        mgr->stack_pool = NULL;
+    }
     current_drain = drain.parent;
     keel_stack_leave_thread(converted);
     keel_os_cond_destroy(&drain.changed);

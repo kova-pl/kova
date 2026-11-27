@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_io.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cfenv>
@@ -151,6 +152,52 @@ void test_stack_pool() {
     keel_stack_pool_destroy(&pool);
     require(!pool.head && pool.stats.live_stacks == 0 && pool.stats.cached_stacks == 0,
             "stack pool did not release its mappings");
+}
+
+void test_slab_stack_scale() {
+    require(!keel_coro_set_slab_stack_size(4096), "invalid slab slot size was accepted");
+#if defined(_WIN32)
+    require(!keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE),
+            "Windows reported slab support for guarded fibers");
+#else
+    require(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE),
+            "could not enable 32 KiB stacks");
+    keel_stack_pool_t pool;
+    require(keel_stack_pool_init(&pool, 0, 0), "could not create slab stack pool");
+    require(keel_coro_set_slab_stack_size(0), "could not restore stack configuration");
+    std::vector<keel_stack_t*> stacks(100'000);
+    std::vector<uintptr_t> addresses;
+    addresses.reserve(stacks.size());
+    for (auto*& stack : stacks) {
+        stack = keel_stack_acquire(&pool);
+        require(stack, "slab pool could not allocate 100,000 slots");
+        auto low = reinterpret_cast<uintptr_t>(keel_stack_usable_low(stack));
+        auto top = reinterpret_cast<uintptr_t>(keel_stack_usable_top(stack));
+        require(top - low == KEEL_CORO_SLAB_DEFAULT_STACK_SIZE, "unexpected slab slot size");
+        addresses.push_back(low);
+    }
+    std::sort(addresses.begin(), addresses.end());
+    require(std::adjacent_find(addresses.begin(), addresses.end(), [](auto a, auto b) {
+        return b - a < KEEL_CORO_SLAB_DEFAULT_STACK_SIZE;
+    }) == addresses.end(), "slab slots overlap");
+    const auto live = keel_stack_pool_slab_stats(&pool);
+    require(live.active_stacks == stacks.size() && live.slab_count < 800 &&
+                live.slab_count * 128 >= stacks.size() && live.vma_count == live.slab_count,
+            "100,000 slots exceeded the slab mapping budget");
+    require(keel_stack_pool_reclaim_all(&pool) == 0, "reclaimed a slab with live stacks");
+    for (auto* stack : stacks) keel_stack_release(&pool, stack);
+    require(keel_stack_pool_reclaim_all(&pool) == live.slab_count * 128,
+            "could not reclaim all idle slabs");
+    const auto idle = keel_stack_pool_slab_stats(&pool);
+    require(idle.active_stacks == 0 && idle.idle_slabs == live.slab_count &&
+                idle.reclaimed_slabs == live.slab_count && keel_stack_pool_reclaim_all(&pool) == 0,
+            "idle slab telemetry counted a leak or duplicate reclaim");
+    auto* reused = keel_stack_acquire(&pool);
+    require(reused && keel_stack_pool_slab_stats(&pool).slab_count == live.slab_count,
+            "discarded slab slots were unavailable for reuse");
+    keel_stack_release(&pool, reused);
+    keel_stack_pool_destroy(&pool);
+#endif
 }
 
 void check_drained(keel_task_stats_t stats, uint64_t expected) {
@@ -1529,6 +1576,7 @@ void test_channel_freeze() {
 
 int main() {
     test_stack_pool();
+    test_slab_stack_scale();
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();

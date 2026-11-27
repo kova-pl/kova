@@ -222,7 +222,8 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
 #if KEEL_CORO_FREEZE_SUPPORTED
     const char* env_freeze = getenv("KEEL_CORO_FREEZE");
-    sched->freeze_enabled = env_freeze && *env_freeze && strcmp(env_freeze, "0") != 0;
+    sched->freeze_enabled = !sched->stacks.slab && env_freeze && *env_freeze &&
+                            strcmp(env_freeze, "0") != 0;
 #endif
     return true;
 
@@ -732,6 +733,10 @@ keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched) {
     return sched ? keel_stack_pool_stats(&sched->ready.stacks) : (keel_stack_stats_t){0};
 }
 
+keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched) {
+    return keel_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
+}
+
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
     return sched ? sched->ready.num_workers : 0;
 }
@@ -739,7 +744,7 @@ size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
 void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled) {
     if (!sched) return;
 #if KEEL_CORO_FREEZE_SUPPORTED
-    sched->ready.freeze_enabled = enabled;
+    sched->ready.freeze_enabled = enabled && !sched->ready.stacks.slab;
 #else
     (void)enabled;
     sched->ready.freeze_enabled = false;
@@ -848,10 +853,18 @@ keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched) {
     return sched ? keel_stack_pool_stats(&sched->ready.stacks) : (keel_stack_stats_t){0};
 }
 
+keel_coro_slab_stats_t keel_local_sched_slab_stats(keel_local_sched_t* sched) {
+    return keel_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
+}
+
+size_t keel_local_sched_reclaim_idle_stacks(keel_local_sched_t* sched) {
+    return sched ? keel_stack_pool_reclaim_all(&sched->ready.stacks) : 0;
+}
+
 void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled) {
     if (!sched) return;
 #if KEEL_CORO_FREEZE_SUPPORTED
-    sched->ready.freeze_enabled = enabled;
+    sched->ready.freeze_enabled = enabled && !sched->ready.stacks.slab;
 #else
     (void)enabled;
     sched->ready.freeze_enabled = false;

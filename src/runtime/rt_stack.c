@@ -31,12 +31,204 @@
 
 _Static_assert(sizeof(void*) == 8, "the coroutine stack ABI requires a 64-bit target");
 
+typedef struct keel_stack_slab keel_stack_slab_t;
+
 struct keel_stack {
     keel_stack_t* next;
     void* base;
     size_t bytes;
     size_t guard;
+    keel_stack_slab_t* slab;
+    bool used;
 };
+
+static _Atomic size_t slab_size_override;
+
+bool keel_coro_set_slab_stack_size(size_t bytes) {
+    if (bytes && bytes != KEEL_CORO_SLAB_SMALL_STACK_SIZE &&
+        bytes != KEEL_CORO_SLAB_DEFAULT_STACK_SIZE) return false;
+#if defined(_WIN32)
+    if (bytes) return false; /* CreateFiberEx owns its stack allocation. */
+#endif
+    atomic_store_explicit(&slab_size_override, bytes, memory_order_relaxed);
+    return true;
+}
+
+size_t keel_stack_slab_size(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    size_t bytes = atomic_load_explicit(&slab_size_override, memory_order_relaxed);
+    if (bytes) return bytes;
+    const char* enabled = getenv("KEEL_CORO_SLAB_STACKS");
+    return enabled && strcmp(enabled, "1") == 0 ? KEEL_CORO_SLAB_DEFAULT_STACK_SIZE : 0;
+#endif
+}
+
+#if !defined(_WIN32)
+enum { SLAB_SHARDS = 8 };
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_stack_slab_t* all;
+    keel_stack_slab_t* available;
+    size_t count;
+    size_t live;
+    size_t idle;
+    uint64_t reused;
+    uint64_t reclaimed;
+} keel_slab_shard_t;
+
+struct keel_coro_slab_pool {
+    size_t stack_size;
+    size_t slot_count;
+    atomic_uint next_shard;
+    keel_slab_shard_t shards[SLAB_SHARDS];
+};
+
+struct keel_stack_slab {
+    keel_slab_shard_t* shard;
+    keel_stack_slab_t* next;
+    keel_stack_slab_t* next_available;
+    keel_stack_t* free_slots;
+    void* base;
+    size_t live;
+    bool reclaimed;
+    keel_stack_t slots[];
+};
+
+static keel_coro_slab_pool_t* slab_pool_create(size_t stack_size) {
+    keel_coro_slab_pool_t* pool = calloc(1, sizeof(*pool));
+    if (!pool) return NULL;
+    pool->stack_size = stack_size;
+    pool->slot_count = KEEL_CORO_SLAB_SIZE / stack_size;
+    atomic_init(&pool->next_shard, 0);
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) {
+        if (keel_os_mutex_init(&pool->shards[i].gate)) continue;
+        while (i) keel_os_mutex_destroy(&pool->shards[--i].gate);
+        free(pool);
+        return NULL;
+    }
+    return pool;
+}
+
+static bool slab_grow(keel_coro_slab_pool_t* pool, keel_slab_shard_t* shard) {
+    keel_stack_slab_t* slab = calloc(1, sizeof(*slab) + pool->slot_count * sizeof(keel_stack_t));
+    if (!slab) return false;
+    void* base = mmap(NULL, KEEL_CORO_SLAB_SIZE, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        free(slab);
+        return false;
+    }
+    slab->base = base;
+    slab->shard = shard;
+    for (size_t i = pool->slot_count; i-- > 0;) {
+        keel_stack_t* slot = &slab->slots[i];
+        slot->base = (char*)base + i * pool->stack_size;
+        slot->bytes = pool->stack_size;
+        slot->slab = slab;
+        slot->next = slab->free_slots;
+        slab->free_slots = slot;
+    }
+    slab->next = shard->all;
+    slab->next_available = shard->available;
+    shard->all = shard->available = slab;
+    ++shard->count;
+    ++shard->idle;
+    return true;
+}
+
+static keel_stack_t* slab_acquire(keel_coro_slab_pool_t* pool) {
+    unsigned index = atomic_fetch_add_explicit(&pool->next_shard, 1, memory_order_relaxed);
+    keel_slab_shard_t* shard = &pool->shards[index % SLAB_SHARDS];
+    keel_os_mutex_lock(&shard->gate);
+    keel_stack_t* slot = NULL;
+    if (shard->available || slab_grow(pool, shard)) {
+        keel_stack_slab_t* slab = shard->available;
+        slot = slab->free_slots;
+        slab->free_slots = slot->next;
+        if (!slab->free_slots) shard->available = slab->next_available;
+        if (slab->live++ == 0) --shard->idle;
+        ++shard->live;
+        shard->reused += slot->used;
+        slot->used = true;
+        slab->reclaimed = false;
+    }
+    keel_os_mutex_unlock(&shard->gate);
+    return slot;
+}
+
+static void slab_release(keel_stack_t* slot) {
+    keel_stack_slab_t* slab = slot->slab;
+    keel_slab_shard_t* shard = slab->shard;
+    keel_os_mutex_lock(&shard->gate);
+    if (!slab->free_slots) {
+        slab->next_available = shard->available;
+        shard->available = slab;
+    }
+    slot->next = slab->free_slots;
+    slab->free_slots = slot;
+    if (--slab->live == 0) ++shard->idle;
+    --shard->live;
+    keel_os_mutex_unlock(&shard->gate);
+}
+
+static void slab_pool_destroy(keel_coro_slab_pool_t* pool) {
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) {
+        keel_slab_shard_t* shard = &pool->shards[i];
+        if (shard->live) abort();
+        while (shard->all) {
+            keel_stack_slab_t* slab = shard->all;
+            shard->all = slab->next;
+            if (munmap(slab->base, KEEL_CORO_SLAB_SIZE)) abort();
+            free(slab);
+        }
+        keel_os_mutex_destroy(&shard->gate);
+    }
+    free(pool);
+}
+
+static bool slab_discard(void* base) {
+#ifdef MADV_FREE
+    if (madvise(base, KEEL_CORO_SLAB_SIZE, MADV_FREE) == 0) return true;
+#endif
+    return madvise(base, KEEL_CORO_SLAB_SIZE, MADV_DONTNEED) == 0;
+}
+
+static size_t slab_pool_reclaim(keel_coro_slab_pool_t* pool) {
+    size_t count = 0;
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) {
+        keel_slab_shard_t* shard = &pool->shards[i];
+        keel_os_mutex_lock(&shard->gate);
+        for (keel_stack_slab_t* slab = shard->available; slab; slab = slab->next_available) {
+            if (!slab->live && !slab->reclaimed && slab_discard(slab->base)) {
+                slab->reclaimed = true;
+                ++shard->reclaimed;
+                ++count;
+            }
+        }
+        keel_os_mutex_unlock(&shard->gate);
+    }
+    return count;
+}
+
+static keel_coro_slab_stats_t slab_pool_stats(keel_coro_slab_pool_t* pool, uint64_t* reused) {
+    keel_coro_slab_stats_t stats = {.stack_size = pool->stack_size};
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) keel_os_mutex_lock(&pool->shards[i].gate);
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) {
+        const keel_slab_shard_t* shard = &pool->shards[i];
+        stats.slab_count += shard->count;
+        stats.active_stacks += shard->live;
+        stats.idle_slabs += shard->idle;
+        stats.reclaimed_slabs += shard->reclaimed;
+        *reused += shard->reused;
+    }
+    for (size_t i = SLAB_SHARDS; i-- > 0;) keel_os_mutex_unlock(&pool->shards[i].gate);
+    stats.vma_count = stats.slab_count;
+    return stats;
+}
+#endif
 
 #if defined(_WIN32)
 static void CALLBACK fiber_entry(void* arg) {
@@ -220,6 +412,9 @@ size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
 
 size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
     if (!pool) return 0;
+#if !defined(_WIN32)
+    if (pool->slab) return slab_pool_reclaim(pool->slab) * pool->slab->slot_count;
+#endif
     keel_os_mutex_lock(&pool->gate);
     size_t reclaimed = 0;
     for (keel_stack_t* stack = pool->head; stack; stack = stack->next) {
@@ -273,10 +468,24 @@ bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t recla
     memset(pool, 0, sizeof(*pool));
     pool->capacity = capacity;
     pool->reclaim_watermark = reclaim_watermark;
-    return keel_os_mutex_init(&pool->gate);
+    if (!keel_os_mutex_init(&pool->gate)) return false;
+#if !defined(_WIN32)
+    size_t bytes = keel_stack_slab_size();
+    if (bytes && !(pool->slab = slab_pool_create(bytes))) {
+        keel_os_mutex_destroy(&pool->gate);
+        return false;
+    }
+#endif
+    return true;
 }
 
 void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
+#if !defined(_WIN32)
+    if (pool->slab) {
+        slab_pool_destroy(pool->slab);
+        pool->slab = NULL;
+    }
+#endif
     if (pool->stats.live_stacks != 0) abort();
     while (pool->head) {
         keel_stack_t* stack = pool->head;
@@ -289,14 +498,39 @@ void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
 }
 
 keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
+#if !defined(_WIN32)
+    if (pool->slab) {
+        uint64_t reused = 0;
+        keel_coro_slab_stats_t slab = slab_pool_stats(pool->slab, &reused);
+        return (keel_stack_stats_t){
+            .total_allocated = slab.slab_count,
+            .pool_reused = reused,
+            .live_stacks = slab.active_stacks,
+            .cached_stacks = slab.slab_count * pool->slab->slot_count - slab.active_stacks,
+        };
+    }
+#endif
     keel_os_mutex_lock(&pool->gate);
     keel_stack_stats_t stats = pool->stats;
     keel_os_mutex_unlock(&pool->gate);
     return stats;
 }
 
+keel_coro_slab_stats_t keel_stack_pool_slab_stats(keel_stack_pool_t* pool) {
+#if !defined(_WIN32)
+    uint64_t reused = 0;
+    if (pool && pool->slab) return slab_pool_stats(pool->slab, &reused);
+#else
+    (void)pool;
+#endif
+    return (keel_coro_slab_stats_t){0};
+}
+
 keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
     if (!pool) return stack_create();
+#if !defined(_WIN32)
+    if (pool->slab) return slab_acquire(pool->slab);
+#endif
     keel_os_mutex_lock(&pool->gate);
     keel_stack_t* stack = pool->head;
     if (stack) {
@@ -321,6 +555,12 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
 }
 
 void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
+#if !defined(_WIN32)
+    if (stack->slab) {
+        slab_release(stack);
+        return;
+    }
+#endif
     if (pool) {
         keel_os_mutex_lock(&pool->gate);
         --pool->stats.live_stacks;

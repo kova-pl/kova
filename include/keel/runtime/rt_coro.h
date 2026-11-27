@@ -11,6 +11,24 @@ extern "C" {
 
 #define KEEL_CORO_STACK_SIZE (512ULL * 1024ULL)
 #define KEEL_CORO_GUARD_SIZE 4096ULL
+#define KEEL_CORO_SLAB_SIZE (4ULL * 1024ULL * 1024ULL)
+#define KEEL_CORO_SLAB_SMALL_STACK_SIZE (16ULL * 1024ULL)
+#define KEEL_CORO_SLAB_DEFAULT_STACK_SIZE (32ULL * 1024ULL)
+
+/* Select 16 KiB or 32 KiB for newly created schedulers and legacy task
+ * batches. Zero restores the environment default (KEEL_CORO_SLAB_STACKS=1
+ * selects 32 KiB). Returns false for unsupported sizes or backends. */
+bool keel_coro_set_slab_stack_size(size_t bytes);
+
+typedef struct keel_coro_slab_pool keel_coro_slab_pool_t;
+typedef struct {
+    size_t stack_size;
+    size_t slab_count;
+    size_t vma_count;       /* Slab mappings owned by this pool. The OS may merge adjacent VMAs. */
+    size_t active_stacks;
+    size_t idle_slabs;
+    uint64_t reclaimed_slabs;
+} keel_coro_slab_stats_t;
 
 typedef enum {
     KEEL_CONC_LOCAL = 0,
@@ -80,6 +98,7 @@ typedef struct {
     size_t q_head;
     size_t q_tail;
     size_t q_count;
+    struct keel_stack_pool* stack_pool;
 } keel_task_mgr_t;
 
 void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_tasks);
@@ -188,6 +207,7 @@ bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns);
 void keel_ws_sched_destroy(keel_ws_sched_t* sched);
 keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched);
 keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
+keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
 /* Tier 3 opt-in: a worker lazily reserves one fixed-VA execution stack and
@@ -208,6 +228,8 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* sched, uint64_t deadline_ns)
 void keel_local_sched_destroy(keel_local_sched_t* sched);
 keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched);
 keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched);
+keel_coro_slab_stats_t keel_local_sched_slab_stats(keel_local_sched_t* sched);
+size_t keel_local_sched_reclaim_idle_stacks(keel_local_sched_t* sched);
 void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled);
 
 keel_os_sched_t* keel_os_sched_create(size_t max_tasks);
