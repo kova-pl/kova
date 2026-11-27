@@ -283,6 +283,108 @@ class RuntimeArchiveTest(unittest.TestCase):
                 RUN.wasm_runtime_archive(keelc)
 
 
+class FairnessTest(unittest.TestCase):
+    def test_node_environment_strips_coverage_and_compile_cache(self):
+        with mock.patch.dict(
+            RUN.os.environ,
+            {
+                "NODE_V8_COVERAGE": "/tmp/coverage",
+                "NODE_COMPILE_CACHE": "/tmp/compile-cache",
+                "B11_ENV_SENTINEL": "kept",
+            },
+        ):
+            environment = RUN.node_environment()
+        self.assertNotIn("NODE_V8_COVERAGE", environment)
+        self.assertNotIn("NODE_COMPILE_CACHE", environment)
+        self.assertEqual(environment["B11_ENV_SENTINEL"], "kept")
+
+    def test_cold_wall_timer_stops_before_json_parsing(self):
+        events = []
+        output = json.dumps(
+            {
+                "read_ms": 1.0,
+                "compile_ms": 2.0,
+                "instantiate_ms": 3.0,
+                "total_ms": 6.0,
+                "imports": [],
+            }
+        )
+        parsed = {
+            "read_ms": 1.0,
+            "compile_ms": 2.0,
+            "instantiate_ms": 3.0,
+            "total_ms": 6.0,
+            "imports": [],
+        }
+
+        def capture(*args, **kwargs):
+            events.append("capture")
+            return output
+
+        def parse(*args, **kwargs):
+            events.append("parse")
+            return parsed
+
+        def clock():
+            events.append("clock")
+            return 10.0 if events.count("clock") == 1 else 10.1
+
+        with (
+            mock.patch.object(RUN, "run_capture", side_effect=capture),
+            mock.patch.object(RUN, "parse_json_output", side_effect=parse),
+            mock.patch.object(RUN.time, "perf_counter", side_effect=clock),
+        ):
+            sample = RUN.cold_host_sample(Path("module.wasm"), False)
+
+        self.assertEqual(events, ["clock", "capture", "clock", "parse"])
+        self.assertAlmostEqual(sample["subprocess_wall_ms"], 100.0)
+
+    def test_native_js_checksums_match_pre_fairness_values(self):
+        expected = {
+            RUN.B_SMOKE_ITERATIONS: "-828574509080201277",
+            RUN.B_FULL_ITERATIONS: "-6577638704715604351",
+        }
+        for iterations, checksum in expected.items():
+            with self.subTest(iterations=iterations):
+                result = RUN.run_json(
+                    [
+                        "node",
+                        str(RUN.HOST),
+                        "--mode",
+                        "native-run",
+                        "--module",
+                        str(RUN.JS_COMPUTE),
+                        "--workload",
+                        "b",
+                        "--iterations",
+                        str(iterations),
+                        "--rounds",
+                        "1",
+                        "--warmup",
+                        "0",
+                    ],
+                    env=RUN.node_environment(),
+                    timeout=60,
+                )
+                self.assertEqual(result["samples"][0]["value"], checksum)
+
+    def test_wasmtime_requires_matching_single_checksum(self):
+        toolchains = {"wasmtime": {"available": True, "path": "/usr/bin/wasmtime"}}
+        artifacts = {
+            "keel-o3": {"compute": Path("keel.wasm")},
+            "rust-o3": {"compute": Path("rust.wasm")},
+        }
+        with mock.patch.object(RUN, "run_capture", return_value="-7\n"):
+            result = RUN.wasmtime_checks(toolchains, artifacts, 100, "-7")
+        self.assertEqual([check["status"] for check in result["checks"]], ["ok", "ok"])
+
+        for output in ("-8\n", "checksum: -7\n", ""):
+            with self.subTest(output=output):
+                with mock.patch.object(RUN, "run_capture", return_value=output):
+                    with self.assertRaises(ValueError):
+                        RUN.wasmtime_checks(toolchains, artifacts, 100, "-7")
+
+
 class ParityTest(unittest.TestCase):
     def test_exact_checksum_and_tolerant_math(self):
         b_rows = [

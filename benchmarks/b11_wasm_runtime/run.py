@@ -83,14 +83,24 @@ def run_capture(
     return proc.stdout
 
 
-def run_json(args: list[str], *, cwd: Path | None = None, timeout: int = 300) -> dict:
-    output = run_capture(args, cwd=cwd, timeout=timeout).strip()
+def parse_json_output(output: str, args: list[str]) -> dict:
+    output = output.strip()
     try:
         value = json.loads(output)
     except json.JSONDecodeError as error:
         raise ValueError(f"invalid JSON from {' '.join(args)}: {output[-2000:]}") from error
     require(isinstance(value, dict), f"expected a JSON object from {' '.join(args)}")
     return value
+
+
+def run_json(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 300,
+) -> dict:
+    return parse_json_output(run_capture(args, cwd=cwd, env=env, timeout=timeout), args)
 
 
 def sha256_file(path: Path) -> str:
@@ -150,6 +160,13 @@ def build_environment(work: Path) -> dict[str, str]:
     }
 
 
+def node_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for name in ("NODE_V8_COVERAGE", "NODE_COMPILE_CACHE"):
+        environment.pop(name, None)
+    return environment
+
+
 def cpu_name() -> str:
     if platform.system() == "Darwin":
         try:
@@ -204,8 +221,13 @@ def optional_tool(name: str) -> dict:
 
 
 def toolchain_provenance(keelc: Path) -> dict:
-    node_version = run_capture(["node", "--version"], timeout=30).strip()
-    v8_version = run_capture(["node", "-p", "process.versions.v8"], timeout=30).strip()
+    node_env = node_environment()
+    node_version = run_capture(["node", "--version"], env=node_env, timeout=30).strip()
+    v8_version = run_capture(
+        ["node", "-p", "process.versions.v8"],
+        env=node_env,
+        timeout=30,
+    ).strip()
     rustc_version = run_capture(["rustc", "--version"], timeout=30).strip()
     try:
         keelc_version = run_capture([str(keelc), "--version"], timeout=30).strip()
@@ -307,8 +329,9 @@ def cold_host_sample(path: Path, minimal: bool) -> dict:
     if minimal:
         args.extend(["--probe-export", "run"])
     started = time.perf_counter()
-    result = run_json(args, timeout=180)
+    output = run_capture(args, env=node_environment(), timeout=180)
     wall_ms = (time.perf_counter() - started) * 1000.0
+    result = parse_json_output(output, args)
     require(result.get("imports") == [], f"{path.name} unexpectedly imports host functions")
     if minimal:
         require(result.get("probe") == "42", f"{path.name} minimal kernel did not return 42")
@@ -370,6 +393,7 @@ def execution_samples(
     if profile == "js-v8":
         return run_json(
             ["node", str(HOST), "--mode", "native-run", "--module", str(JS_COMPUTE), *common],
+            env=node_environment(),
             timeout=300,
         )
     export = "compute" if workload == "b" else "math_kernel"
@@ -385,6 +409,7 @@ def execution_samples(
             export,
             *common,
         ],
+        env=node_environment(),
         timeout=300,
     )
 
@@ -490,6 +515,7 @@ def wasmtime_checks(
     toolchains: dict,
     artifacts: dict[str, dict[str, Path]],
     iterations: int,
+    expected_checksum: str,
 ) -> dict:
     wasmtime = toolchains["wasmtime"]
     if not wasmtime.get("available"):
@@ -509,16 +535,26 @@ def wasmtime_checks(
                 ],
                 timeout=180,
             )
-            matches = re.findall(r"[-+]?\d+", output)
-            checks.append(
-                {
-                    "profile": profile,
-                    "status": "ok",
-                    "checksum": matches[-1] if matches else None,
-                }
-            )
         except ValueError as error:
             checks.append({"profile": profile, "status": "skipped", "reason": str(error)[-1000:]})
+            continue
+        match = re.fullmatch(r"\s*([-+]?\d+)\s*", output)
+        require(
+            match is not None,
+            f"wasmtime {profile} did not print a single signed integer",
+        )
+        checksum = match.group(1)
+        require(
+            int(checksum) == int(expected_checksum),
+            f"wasmtime {profile} checksum {checksum} does not match {expected_checksum}",
+        )
+        checks.append(
+            {
+                "profile": profile,
+                "status": "ok",
+                "checksum": checksum,
+            }
+        )
     return {"status": "available", "checks": checks}
 
 
@@ -526,10 +562,11 @@ def optional_engines(
     toolchains: dict,
     artifacts: dict[str, dict[str, Path]],
     iterations: int,
+    expected_checksum: str,
 ) -> dict:
     tinygo = toolchains["tinygo"]
     return {
-        "wasmtime": wasmtime_checks(toolchains, artifacts, iterations),
+        "wasmtime": wasmtime_checks(toolchains, artifacts, iterations, expected_checksum),
         "tinygo": {
             "status": "detected" if tinygo.get("available") else "skipped",
             "reason": tinygo.get("reason", "optional TinyGo comparison not selected"),
@@ -792,7 +829,12 @@ def execution_report(
         b_rows = measure_execution("b", b_iterations, rounds, warmup, artifacts)
         c_rows = measure_execution("c", c_iterations, rounds, warmup, artifacts)
         verification = verify_parity(b_rows, c_rows)
-        optional = optional_engines(toolchains, artifacts, b_iterations)
+        optional = optional_engines(
+            toolchains,
+            artifacts,
+            b_iterations,
+            verification["workload_b"]["checksum"],
+        )
     return {
         "schema_version": "1.0",
         "suite": "b11_wasm_runtime",

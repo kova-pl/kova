@@ -60,6 +60,10 @@ the CLI is available.
   are removed on exit. No WASM or object files are written into the repo.
 - Native JS has no WebAssembly artifact step, so it participates in execution
   workloads B and C but not the A compile/instantiate comparison.
+- Node benchmark subprocesses run without inherited V8 coverage or compile-cache
+  artifacts, and warmup arguments are prepared before timed execution.
+- Optional Wasmtime checks are recorded as `ok` only when they print a single
+  signed checksum matching the verified V8 Workload B result.
 - Reports are staged and published under an advisory lock, then replaced
   atomically. The suite intentionally does not commit smoke or loaded
   `results.json` / `results.md`; canonical results are generated unloaded by the
