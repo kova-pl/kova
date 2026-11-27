@@ -1,0 +1,189 @@
+//! UTF-8 byte scanning and scalar decoding.
+
+package std.text
+
+import std.internal.rt
+
+extern "c" fn strstr(address: i64, needle: String) -> i64
+extern "c" fn calloc(count: i64, size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+pub fn byte_len(s: String) -> i64 {
+    return unsafe { keel_str_byte_len(s) }
+}
+
+fn text_address(s: String, size: i64) -> i64 {
+    return unsafe { strchr(s, 0) } - size
+}
+
+fn slice_from(base: i64, start: i64, end: i64) -> String {
+    if start >= end {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = start
+    while index < end {
+        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](base, index) as i64) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+// A byte slice may cut through a UTF-8 sequence.
+pub fn byte_slice(s: String, start: i64, end: i64) -> String {
+    let size = byte_len(s)
+    if start < 0 || end > size || start >= end {
+        return ""
+    }
+    return slice_from(text_address(s, size), start, end)
+}
+
+pub fn starts_with(s: String, prefix: String) -> bool {
+    return find_byte_offset(s, prefix, 0) == Some(0)
+}
+
+pub fn ends_with(s: String, suffix: String) -> bool {
+    let size = byte_len(s)
+    let start = size - byte_len(suffix)
+    if start < 0 {
+        return false
+    }
+    return find_byte_offset(s, suffix, start) == Some(start)
+}
+
+// Search at or after a byte offset, including the end for an empty needle.
+pub fn find_byte_offset(s: String, needle: String, start: i64) -> Option[i64] {
+    let size = byte_len(s)
+    if start < 0 || start > size {
+        return None
+    }
+    let address = text_address(s, size)
+    let found = unsafe { strstr(address + start, needle) }
+    return if found == 0 { None } else { Some(found - address) }
+}
+
+pub fn contains(s: String, needle: String) -> bool {
+    return match find_byte_offset(s, needle, 0) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Scratch words have one owner. No reference escapes the operation that
+// allocated them. The bootstrap runtime provides aligned, relaxed word access.
+struct TextWords {
+    address: i64,
+}
+
+impl TextWords {
+    fn create(count: i64) -> TextWords {
+        let address = unsafe { calloc(count, 8) }
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        return TextWords { address: address }
+    }
+
+    fn load(self, index: i64) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.address + index * 8, 0) }
+    }
+
+    fn store(self, index: i64, value: i64) -> void {
+        unsafe { keel_atomic_i64_store(self.address + index * 8, value, 0) }
+    }
+
+    fn close(self) -> void {
+        unsafe { free(self.address) }
+    }
+}
+
+// Cache the String payload address once, then read bytes without re-scanning
+// for the terminator on every access.
+struct TextBytes {
+    address: i64,
+    size: i64,
+}
+
+impl TextBytes {
+    fn open(s: String) -> TextBytes {
+        let size = byte_len(s)
+        return TextBytes { address: text_address(s, size), size: size }
+    }
+
+    fn byte(self, index: i64) -> i64 {
+        if index >= self.size {
+            return -1
+        }
+        return unsafe { ptr_load[u8](self.address, index) } as i64
+    }
+
+    fn close(self) -> void {
+    }
+}
+
+struct Scalar {
+    code: i64,
+    width: i64,
+}
+
+fn decode_scalar(bytes: TextBytes, pos: i64) -> Scalar {
+    let first = bytes.byte(pos)
+    if first >= 0 && first < 128 {
+        return Scalar { code: first, width: 1 }
+    }
+    let invalid = Scalar { code: -1, width: 1 }
+    if first < 194 || first > 244 {
+        return invalid
+    }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let mut code = first & (127 >> width)
+    let mut i = 1
+    while i < width {
+        let next_byte = bytes.byte(pos + i)
+        if next_byte < 128 || next_byte > 191 {
+            return invalid
+        }
+        code = code * 64 + next_byte - 128
+        i += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+        return invalid
+    }
+    return Scalar { code: code, width: width }
+}
+
+fn count_scalars(bytes: TextBytes) -> i64 {
+    let mut pos = 0
+    let mut count = 0
+    while pos < bytes.size {
+        let scalar = decode_scalar(bytes, pos)
+        if scalar.code < 0 {
+            return -1
+        }
+        pos += scalar.width
+        count += 1
+    }
+    return count
+}
+
+pub fn is_valid_utf8(s: String) -> bool {
+    return char_count(s) >= 0
+}
+
+// Returns -1 for ill-formed UTF-8.
+pub fn char_count(s: String) -> i64 {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    return count_scalars(bytes)
+}
+
+fn ascii_space(code: i64) -> bool {
+    return code == 32 || (code >= 9 && code <= 13)
+}
+
+fn unicode_space(code: i64) -> bool {
+    return ascii_space(code) || code == 133 || code == 160 || code == 5760 ||
+        (code >= 8192 && code <= 8202) || code == 8232 || code == 8233 ||
+        code == 8239 || code == 8287 || code == 12288
+}

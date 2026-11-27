@@ -1,0 +1,490 @@
+//! TCP sockets, HTTP helpers, framed streams, and connection pooling.
+
+package std.net
+
+import std.bytes.{Bytes}
+import std.fmt.{StringWriter, FormatWriter}
+import std.sync.{CoMutex}
+import std.text.{byte_len, byte_slice, find_byte_offset}
+
+// Deliberately not `@unique`: `std.http` stores a listener inside its server
+// value and hands streams to keep-alive connections and the fd-based
+// `ConnPool`, all of which copy the handle. Linearising it would require
+// threading `move` through those shared owners. Callers still own the
+// `close`/`defer close()` obligation.
+pub struct TcpStream {
+    pub fd: i64,
+}
+
+impl TcpStream {
+    pub fn connect(host: String, port: i64) -> Result[TcpStream, NetErr] {
+        let fd = unsafe { keel_tcp_connect_addr(host, port) }
+        if fd < 0 { return Err(NetErr.ConnectFailed) }
+        return Ok(TcpStream { fd: fd })
+    }
+
+    // Returns the number of bytes written. A large buffer can be sent partially.
+    pub fn send_bytes(self, data: Bytes) -> Result[i64, NetErr] {
+        let count = unsafe { keel_net_send_buffer(self.fd, data.runtime_handle()) }
+        if count < 0 { return Err(NetErr.IoFailed) }
+        return Ok(count)
+    }
+
+    // Reads one available chunk. An empty buffer marks EOF for a positive limit.
+    pub fn recv_bytes(self, max_bytes: i64) -> Result[Bytes, NetErr] {
+        if max_bytes < 0 || max_bytes > net_frame_limit() { return Err(NetErr.IoFailed) }
+        let data = Bytes.with_capacity(max_bytes) catch |_| { return Err(NetErr.IoFailed) }
+        if unsafe { keel_net_recv_buffer(self.fd, data.runtime_handle()) } < 0 {
+            data.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        return Ok(data)
+    }
+
+    pub fn send(self, data: String) -> Result[i64, NetErr] {
+        let n = unsafe { keel_tcp_send_str(self.fd, data) }
+        if n < 0 {
+            return Err(NetErr.IoFailed)
+        }
+        return Ok(n)
+    }
+
+    pub fn recv_bounded(self, max_bytes: i64) -> String {
+        return unsafe { keel_tcp_recv_str(self.fd, max_bytes) }
+    }
+
+    pub fn recv_http(self, max_bytes: i64) -> String {
+        return unsafe { keel_tcp_recv_http(self.fd, max_bytes) }
+    }
+
+    pub fn close(mut self) -> void {
+        if self.fd >= 0 {
+            unsafe { keel_tcp_close(self.fd) }
+            self.fd = -1
+        }
+    }
+}
+
+// See `TcpStream`: shared by the HTTP server value, so ownership stays
+// copy-based instead of linear.
+pub struct TcpListener {
+    pub fd: i64,
+    pub port: i64,
+}
+
+impl TcpListener {
+    pub fn bind(host: String, port: i64) -> Result[TcpListener, NetErr] {
+        let fd = unsafe { keel_tcp_listen_addr(host, port) }
+        if fd < 0 { return Err(NetErr.BindFailed) }
+        let actual_port = unsafe { keel_net_local_port(fd) }
+        if actual_port <= 0 {
+            unsafe { keel_tcp_close(fd) }
+            return Err(NetErr.BindFailed)
+        }
+        return Ok(TcpListener { fd: fd, port: actual_port })
+    }
+
+    pub fn accept(self) -> Result[TcpStream, NetErr] {
+        let cfd = unsafe { keel_tcp_accept(self.fd) }
+        if cfd < 0 {
+            return Err(NetErr.AcceptFailed)
+        }
+        return Ok(TcpStream { fd: cfd })
+    }
+
+    pub fn close(mut self) -> void {
+        if self.fd >= 0 {
+            unsafe { keel_tcp_close(self.fd) }
+            self.fd = -1
+        }
+    }
+}
+
+pub fn tcp_listen_loopback() -> Result[TcpListener, NetErr] {
+    let fd = unsafe { keel_tcp_listen_loopback(0) }
+    if fd < 0 {
+        return Err(NetErr.BindFailed)
+    }
+    let port = unsafe { keel_tcp_local_port(fd) }
+    return Ok(TcpListener { fd: fd, port: port })
+}
+
+pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
+    let fd = unsafe { keel_tcp_connect_loopback(port) }
+    if fd < 0 {
+        return Err(NetErr.ConnectFailed)
+    }
+    return Ok(TcpStream { fd: fd })
+}
+pub fn http_format_get(path: String, host: String) -> String {
+    let h = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(h) } }
+    unsafe {
+        keel_buf_push_str(h, "GET ")
+        keel_buf_push_str(h, path)
+        keel_buf_push_str(h, " HTTP/1.1\r\nHost: ")
+        keel_buf_push_str(h, host)
+        keel_buf_push_str(h, "\r\nConnection: close\r\n\r\n")
+    }
+    return unsafe { keel_buf_as_str(h) } ++ ""
+}
+
+// Parses status code from `"HTTP/1.1 200 OK..."` in pure Keel
+pub fn http_parse_status(resp: String) -> Result[i64, NetErr] {
+    let n = unsafe { keel_str_byte_len(resp) }
+    if n < 12 {
+        return Err(NetErr.BadHttp)
+    }
+    let d0 = unsafe { keel_str_byte_at(resp, 9) } - 48
+    let d1 = unsafe { keel_str_byte_at(resp, 10) } - 48
+    let d2 = unsafe { keel_str_byte_at(resp, 11) } - 48
+    if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
+        return Err(NetErr.BadHttp)
+    }
+    return Ok(d0 * 100 + d1 * 10 + d2)
+}
+// Byte-counted socket I/O keeps framing independent of the legacy
+// NUL-terminated recv_bounded API.
+extern "c" fn strrchr(text: String, byte: i32) -> i64
+extern "c" fn memchr(address: i64, byte: i32, count: i64) -> i64
+extern "c" fn memmove(destination: i64, source: i64, count: i64) -> i64
+
+fn net_frame_limit() -> i64 { return 16777216 }
+fn net_chunk_size() -> i64 { return 4096 }
+
+fn net_text_address(text: String, size: i64) -> i64 {
+    return unsafe { strrchr(text, 0) } - size
+}
+
+fn net_send_all(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
+    if unsafe { keel_tcp_send_bytes(fd, address, size) } != size {
+        return Err(NetErr.IoFailed)
+    }
+    return Ok(void)
+}
+
+fn net_recv_into(fd: i64, address: i64, size: i64, peek: i32) -> Result[i64, NetErr] {
+    let count = unsafe { keel_tcp_recv_bytes(fd, address, size, peek) }
+    if count <= 0 || count > size { return Err(NetErr.IoFailed) }
+    return Ok(count)
+}
+
+fn net_recv_exact(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
+    let mut received = 0
+    while received < size {
+        let count = try net_recv_into(fd, address + received, size - received, 0)
+        received += count
+    }
+    return Ok(void)
+}
+
+struct NetScratch {
+    handle: i64,
+    address: i64,
+    text: String,
+}
+
+impl NetScratch {
+    fn create() -> Result[NetScratch, NetErr] {
+        let handle = unsafe { keel_buf_new() }
+        if handle == 0 { return Err(NetErr.IoFailed) }
+        let padding = "                                                                "
+        let mut filled = 0
+        while filled < net_chunk_size() {
+            unsafe { keel_buf_push_str(handle, padding) }
+            filled += 64
+        }
+        let text = unsafe { keel_buf_as_str(handle) }
+        // The buffer owns one extra byte for the terminator. Its address
+        // remains fixed until close because no builder operation grows it.
+        return Ok(NetScratch { handle: handle, address: net_text_address(text, filled), text: text })
+    }
+
+    fn close(self) -> void {
+        unsafe { keel_buf_free(self.handle) }
+    }
+
+    fn terminate(self, count: i64) -> void {
+        let _copy = unsafe { memmove(self.address + count, net_text_address("", 0), 1) }
+    }
+
+    fn append_to(self, mut output: StringWriter, size: i64) -> Result[void, NetErr] {
+        if unsafe { memchr(self.address, 0, size) } != 0 { return Err(NetErr.BadFrame) }
+        self.terminate(size)
+        output.write_str(self.text) catch |_| { return Err(NetErr.IoFailed) }
+        return Ok(void)
+    }
+
+    fn length_word(self) -> i64 {
+        // Remember embedded zero bytes before exposing the four octets to
+        // the bootstrap's NUL-terminated byte accessor.
+        let mut zero_mask = 0
+        let marker = net_text_address("?", 1)
+        let mut i = 0
+        while i < 4 {
+            if unsafe { memchr(self.address + i, 0, 1) } != 0 {
+                let _copy = unsafe { memmove(self.address + i, marker, 1) }
+                zero_mask |= 1 << i
+            }
+            i += 1
+        }
+        self.terminate(4)
+        let mut value = 0
+        i = 0
+        while i < 4 {
+            let digit = if (zero_mask & (1 << i)) != 0 { 0 } else { unsafe { keel_str_byte_at(self.text, i) } }
+            value = value * 256 + digit
+            i += 1
+        }
+        return value
+    }
+}
+
+// A frame is a four-byte unsigned big-endian length followed by String
+// bytes. Each stream must have at most one reader and one writer. A framing
+// or I/O failure may leave a partial message; discard that connection.
+pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) -> Result[void, NetErr] {
+    let size = byte_len(payload)
+    if max_frame_bytes < 0 || size > max_frame_bytes || size > net_frame_limit() {
+        return Err(NetErr.FrameTooLarge)
+    }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let prefix = unsafe { keel_buf_new() }
+    if prefix == 0 { return Err(NetErr.IoFailed) }
+    defer { unsafe { keel_buf_free(prefix) } }
+    let address = net_text_address(unsafe { keel_buf_as_str(prefix) }, 0)
+    unsafe {
+        keel_buf_push_byte(prefix, (size >> 24) & 255)
+        keel_buf_push_byte(prefix, (size >> 16) & 255)
+        keel_buf_push_byte(prefix, (size >> 8) & 255)
+        keel_buf_push_byte(prefix, size & 255)
+    }
+    try net_send_all(stream.fd, address, 4)
+    if size > 0 {
+        try net_send_all(stream.fd, net_text_address(payload, size), size)
+    }
+    return Ok(void)
+}
+
+pub fn tcp_recv_frame(stream: TcpStream, max_frame_bytes: i64) -> Result[String, NetErr] {
+    if max_frame_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let scratch = try NetScratch.create()
+    defer scratch.close()
+    try net_recv_exact(stream.fd, scratch.address, 4)
+    let length = scratch.length_word()
+    if length > max_frame_bytes || length > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+    if length == 0 { return Ok("") }
+    let mut output = StringWriter.create()
+    defer output.close()
+    let mut remaining = length
+    while remaining > 0 {
+        let chunk = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
+        let received = try net_recv_into(stream.fd, scratch.address, chunk, 0)
+        try scratch.append_to(output, received)
+        remaining -= received
+    }
+    return Ok(output.finish())
+}
+
+pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Result[void, NetErr] {
+    let size = byte_len(line)
+    if max_line_bytes < 0 || size > max_line_bytes || size > net_frame_limit() {
+        return Err(NetErr.FrameTooLarge)
+    }
+    if find_byte_offset(line, "\n", 0) != None || find_byte_offset(line, "\r", 0) != None {
+        return Err(NetErr.BadFrame)
+    }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    if size > 0 {
+        try net_send_all(stream.fd, net_text_address(line, size), size)
+    }
+    return net_send_all(stream.fd, net_text_address("\n", 1), 1)
+}
+
+// Read a single LF or CRLF line, leaving bytes from the next line queued.
+pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, NetErr] {
+    if max_line_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let bound = if max_line_bytes < net_frame_limit() { max_line_bytes } else { net_frame_limit() }
+    let scratch = try NetScratch.create()
+    defer scratch.close()
+    let mut text = StringWriter.create()
+    defer text.close()
+    let mut size = 0
+    while true {
+        let remaining = bound + 2 - size
+        let peek_size = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
+        let peeked = try net_recv_into(stream.fd, scratch.address, peek_size, 1)
+        let delimiter = unsafe { memchr(scratch.address, 10, peeked) }
+        let payload = if delimiter != 0 { delimiter - scratch.address } else { peeked }
+        if size + payload > bound + 1 { return Err(NetErr.FrameTooLarge) }
+        let take = if delimiter != 0 { payload + 1 } else { payload }
+        try net_recv_exact(stream.fd, scratch.address, take)
+        if payload > 0 {
+            try scratch.append_to(text, payload)
+            size += payload
+        }
+        if delimiter != 0 {
+            let line = text.finish()
+            let end = if size > 0 && byte_slice(line, size - 1, size) == "\r" { size - 1 } else { size }
+            if end > bound { return Err(NetErr.FrameTooLarge) }
+            return Ok(if end == size { line } else { byte_slice(line, 0, end) })
+        }
+    }
+    return Err(NetErr.IoFailed)
+}
+
+struct ConnPoolSlot {
+    fd: i64,
+    next: []mut ConnPoolSlot,
+}
+
+struct ConnPoolState {
+    idle: []mut ConnPoolSlot,
+    unused: []mut ConnPoolSlot,
+    idle_count: i64,
+    evicted_count: i64,
+    closed: bool,
+}
+
+// Dedicate each pool to one peer and protocol. Acquiring transfers the
+// stream to the caller. Releasing transfers it back; copied handles must
+// be discarded. Pool operations are serialized. Close after users quiesce.
+pub struct ConnPool {
+    max_idle: i64,
+    gate: CoMutex,
+    state: []mut ConnPoolState,
+}
+
+impl ConnPool {
+    pub fn create(max_idle: i64) -> ConnPool {
+        let state: []mut ConnPoolState = [ConnPoolState {
+            idle: [], unused: [], idle_count: 0, evicted_count: 0, closed: false,
+        }]
+        return ConnPool {
+            max_idle: if max_idle < 0 { 0 } else { max_idle },
+            gate: CoMutex.create(),
+            state: state,
+        }
+    }
+
+    pub fn acquire(self) -> Option[TcpStream] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed { return None }
+        let first = self.state[0].idle
+        if first.len == 0 { return None }
+        let fd = first[0].fd
+        self.state[0].idle = first[0].next
+        self.recycle(first)
+        return Some(TcpStream { fd: fd })
+    }
+
+    pub fn release(self, mut stream: TcpStream) -> void {
+        if stream.fd < 0 { return }
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed {
+            stream.close()
+            return
+        }
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            if cursor[0].fd == stream.fd { return }
+            cursor = cursor[0].next
+        }
+        if self.state[0].idle_count >= self.max_idle {
+            self.evict(stream)
+            return
+        }
+        let mut slot = self.state[0].unused
+        if slot.len == 0 {
+            slot = [ConnPoolSlot { fd: stream.fd, next: [] }]
+        } else {
+            self.state[0].unused = slot[0].next
+            slot[0].fd = stream.fd
+        }
+        slot[0].next = self.state[0].idle
+        self.state[0].idle = slot
+        self.state[0].idle_count += 1
+    }
+
+    pub fn release_poisoned(self, mut stream: TcpStream) -> void {
+        if stream.fd < 0 { return }
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed {
+            stream.close()
+            return
+        }
+        let mut previous: []mut ConnPoolSlot = []
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            if cursor[0].fd == stream.fd {
+                if previous.len == 0 {
+                    self.state[0].idle = cursor[0].next
+                } else {
+                    previous[0].next = cursor[0].next
+                }
+                self.recycle(cursor)
+                break
+            }
+            previous = cursor
+            cursor = cursor[0].next
+        }
+        self.evict(stream)
+    }
+
+    fn recycle(self, slot: []mut ConnPoolSlot) -> void {
+        slot[0].fd = -1
+        slot[0].next = self.state[0].unused
+        self.state[0].unused = slot
+        self.state[0].idle_count -= 1
+    }
+
+    fn evict(self, mut stream: TcpStream) -> void {
+        stream.close()
+        if self.state[0].evicted_count < 9223372036854775807 {
+            self.state[0].evicted_count += 1
+        }
+    }
+
+    pub fn idle_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed { return 0 }
+        return self.state[0].idle_count
+    }
+
+    // Counts poisoned streams and streams dropped because the idle pool was full.
+    pub fn evicted_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed { return self.state[0].evicted_count }
+        return self.state[0].evicted_count
+    }
+
+    pub fn close(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed { return }
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            let mut stream = TcpStream { fd: cursor[0].fd }
+            stream.close()
+            cursor = cursor[0].next
+        }
+        self.state[0].closed = true
+        self.state[0].idle = []
+        self.state[0].unused = []
+        self.state[0].idle_count = 0
+    }
+
+    // Releases the pool mutex. Call only after close() and after every task
+    // that used the pool has joined; no pool operation may follow.
+    pub fn teardown(self) -> void {
+        self.close()
+        self.gate.destroy()
+    }
+}

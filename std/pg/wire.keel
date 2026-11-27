@@ -1,0 +1,296 @@
+//! PostgreSQL v3 framing, buffered backend messages, and startup handshakes.
+
+package std.pg
+
+import types
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.encoding.{ByteString}
+import std.net.{TcpStream, NetErr}
+import std.tls.{TlsStream}
+
+fn max_frame() -> i64 { return 16777216 }
+
+fn pg_bytes(capacity: i64) -> Result[ByteBuffer, PgError] {
+    let bytes = Bytes.with_capacity(capacity) catch |_| { return Err(pg_memory()) }
+    return Ok(bytes)
+}
+
+fn pg_put(out: ByteBuffer, byte: u8) -> Result[void, PgError] {
+    if out.len() == max_frame() { return Err(pg_limit()) }
+    out.push_byte(byte) catch |_| { return Err(pg_memory()) }
+    return Ok(void)
+}
+
+fn pg_uint(out: ByteBuffer, word: u32, width: i64) -> Result[void, PgError] {
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        try pg_put(out, (word >> ((i * 8) as u32)) as u8)
+    }
+    return Ok(void)
+}
+
+fn pg_append(out: ByteBuffer, text: String) -> Result[void, PgError] {
+    if ByteString.from_str(text).len() > max_frame() - out.len() { return Err(pg_limit()) }
+    out.append_str(text) catch |_| { return Err(pg_memory()) }
+    return Ok(void)
+}
+
+fn pg_cstring(out: ByteBuffer, text: String) -> Result[void, PgError] {
+    try pg_append(out, text)
+    return pg_put(out, 0)
+}
+
+fn pg_start(out: ByteBuffer, tag: u8) -> Result[i64, PgError] {
+    try pg_put(out, tag)
+    let offset = out.len()
+    try pg_uint(out, 0, 4)
+    return Ok(offset)
+}
+
+fn pg_finish(out: ByteBuffer, offset: i64) -> Result[void, PgError] {
+    let length = (out.len() - offset) as u32
+    let mut i = 0
+    while i < 4 {
+        out.set(offset + i, (length >> ((3 - i) * 8) as u32) as u8) catch |_| {
+            return Err(pg_protocol("invalid outgoing message length"))
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn pg_uint_at(input: ByteBuffer, offset: i64, width: i64) -> Result[u32, PgError] {
+    if offset < 0 || width > input.len() - offset { return Err(pg_protocol("truncated integer")) }
+    let mut word: u32 = 0
+    let mut i = 0
+    while i < width {
+        let byte = input.at(offset + i) orelse { return Err(pg_protocol("truncated integer")) }
+        word = (word << 8) | (byte as u32)
+        i += 1
+    }
+    return Ok(word)
+}
+
+fn pg_text(input: ByteBuffer, start: i64, end: i64) -> Result[String, PgError] {
+    if start < 0 || end < start || end > input.len() { return Err(pg_protocol("invalid text field length")) }
+    let bytes = input.slice(start, end) catch |_| { return Err(pg_memory()) }
+    defer bytes.destroy()
+    let text = bytes.to_str() catch |_| { return Err(pg_protocol("invalid PostgreSQL text")) }
+    return Ok(text)
+}
+
+struct PgText {
+    text: String,
+    next: i64,
+}
+
+fn pg_read_cstring(input: ByteBuffer, start: i64) -> Result[PgText, PgError] {
+    let mut i = start
+    while i < input.len() {
+        if input.at(i) == Some(0 as u8) {
+            return Ok(PgText { text: try pg_text(input, start, i), next: i + 1 })
+        }
+        i += 1
+    }
+    return Err(pg_protocol("unterminated PostgreSQL string"))
+}
+
+fn pg_one_cstring(input: ByteBuffer) -> Result[String, PgError] {
+    let field = try pg_read_cstring(input, 0)
+    if field.next != input.len() { return Err(pg_protocol("trailing bytes after PostgreSQL string")) }
+    return Ok(field.text)
+}
+
+enum PgWire {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+}
+
+impl PgWire {
+    fn send(self, bytes: ByteBuffer) -> Result[i64, PgError] {
+        return match self {
+            PgWire.Tcp(tcp) => {
+                let count = tcp.send_bytes(bytes) catch |error| {
+                    return Err(pg_error(PgErrorKind.Network(error), "TCP write failed"))
+                }
+                Ok(count)
+            },
+            PgWire.Tls(tls) => {
+                let count = tls.send_bytes(bytes) catch |error| {
+                    return Err(pg_error(PgErrorKind.Tls(error), "TLS write failed"))
+                }
+                Ok(count)
+            },
+        }
+    }
+
+    fn write_all(self, bytes: ByteBuffer) -> Result[void, PgError] {
+        let mut written = try self.send(bytes)
+        if written <= 0 || written > bytes.len() {
+            return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
+        }
+        while written < bytes.len() {
+            let tail = bytes.slice(written, bytes.len()) catch |_| { return Err(pg_memory()) }
+            let outcome = self.send(tail)
+            tail.destroy()
+            let count = try outcome
+            if count <= 0 || count > bytes.len() - written {
+                return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
+            }
+            written += count
+        }
+        return Ok(void)
+    }
+
+    fn recv(self, limit: i64) -> Result[ByteBuffer, PgError] {
+        let bytes = match self {
+            PgWire.Tcp(tcp) => tcp.recv_bytes(limit) catch |error| {
+                return Err(pg_error(PgErrorKind.Network(error), "TCP read failed"))
+            },
+            PgWire.Tls(tls) => tls.recv_bytes(limit) catch |error| {
+                return Err(pg_error(PgErrorKind.Tls(error), "TLS read failed"))
+            },
+        }
+        if bytes.is_empty() {
+            bytes.destroy()
+            return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "unexpected PostgreSQL EOF"))
+        }
+        return Ok(bytes)
+    }
+
+    fn close(self) -> void {
+        match self {
+            PgWire.Tcp(stream) => {
+                let mut tcp = stream
+                tcp.close()
+            },
+            PgWire.Tls(tls) => { tls.close() catch |_| {} },
+        }
+    }
+}
+
+// Managed cells preserve mutation across concrete calls on the bootstrap ABI.
+trait PgSlot {
+    type Item
+    fn replace(mut self, value: Item) -> void
+}
+
+struct PgCell[T] {
+    value: T,
+}
+
+impl[T] PgSlot for PgCell[T] {
+    type Item = T
+    fn replace(mut self, value: T) -> void { self.value = value }
+}
+
+fn pg_store[T](mut cell: ref PgCell[T], value: T) -> void {
+    let slot: Option[dyn PgSlot[Item = T]] = Some(cell)
+    let mut target = slot orelse { return }
+    target.replace(value)
+}
+
+struct PgReadState {
+    chunk: Option[ByteBuffer],
+    offset: i64,
+}
+
+struct PgReader {
+    state: ref PgCell[PgReadState],
+}
+
+struct PgMessage {
+    tag: u8,
+    body: ByteBuffer,
+}
+
+impl PgReader {
+    fn create() -> PgReader {
+        let initial = PgReadState { chunk: None, offset: 0 }
+        return PgReader { state: new PgCell[PgReadState] { value: initial } }
+    }
+
+    fn clear(self) -> void {
+        if let Some(chunk) = self.state.value.chunk { chunk.destroy() }
+        pg_store[PgReadState](self.state, PgReadState { chunk: None, offset: 0 })
+    }
+
+    fn fill(self, wire: PgWire) -> Result[ByteBuffer, PgError] {
+        let state = self.state.value
+        if let Some(chunk) = state.chunk {
+            if state.offset < chunk.len() { return Ok(chunk) }
+        }
+        self.clear()
+        let chunk = try wire.recv(8192)
+        pg_store[PgReadState](self.state, PgReadState { chunk: Some(chunk), offset: 0 })
+        return Ok(chunk)
+    }
+
+    fn copy_into(self, wire: PgWire, output: ByteBuffer, size: i64) -> Result[void, PgError] {
+        let mut left = size
+        while left > 0 {
+            let data = try self.fill(wire)
+            let start = self.state.value.offset
+            let available = data.len() - start
+            let count = if available < left { available } else { left }
+            let part = data.slice(start, start + count) catch |_| { return Err(pg_memory()) }
+            let appended = output.append_bytes(part)
+            part.destroy()
+            appended catch |_| { return Err(pg_memory()) }
+            pg_store[PgReadState](self.state, PgReadState { chunk: Some(data), offset: start + count })
+            left -= count
+        }
+        return Ok(void)
+    }
+
+    fn message(self, wire: PgWire) -> Result[PgMessage, PgError] {
+        let header = try pg_bytes(5)
+        defer header.destroy()
+        try self.copy_into(wire, header, 5)
+        let tag = header.at(0) orelse { return Err(pg_protocol("missing backend message tag")) }
+        let length = (try pg_uint_at(header, 1, 4)) as i64
+        if length < 4 { return Err(pg_protocol("invalid backend message length")) }
+        if length > max_frame() { return Err(pg_limit()) }
+        let body = try pg_bytes(length - 4)
+        self.copy_into(wire, body, length - 4) catch |error| {
+            body.destroy()
+            return Err(error)
+        }
+        return Ok(PgMessage { tag: tag, body: body })
+    }
+}
+
+fn pg_fields(input: ByteBuffer) -> Result[PgError, PgError] {
+    let mut sqlstate = ""
+    let mut message: Option[String] = None
+    let mut pos = 0
+    while pos < input.len() {
+        let tag = input.at(pos) orelse { return Err(pg_protocol("missing diagnostic field")) }
+        pos += 1
+        if tag == 0 {
+            if pos != input.len() || ByteString.from_str(sqlstate).len() != 5 {
+                return Err(pg_protocol("malformed PostgreSQL diagnostic"))
+            }
+            let detail = message orelse { return Err(pg_protocol("missing diagnostic message")) }
+            return Ok(PgError { kind: PgErrorKind.Server, sqlstate: sqlstate, message: detail })
+        }
+        let field = try pg_read_cstring(input, pos)
+        if tag == 67 { sqlstate = field.text }
+        if tag == 77 { message = Some(field.text) }
+        pos = field.next
+    }
+    return Err(pg_protocol("unterminated PostgreSQL diagnostic"))
+}
+
+fn pg_ready(body: ByteBuffer) -> Result[PgTxStatus, PgError] {
+    if body.len() != 1 { return Err(pg_protocol("malformed ReadyForQuery")) }
+    let status = body.at(0) orelse { return Err(pg_protocol("missing transaction status")) }
+    return match status {
+        73 => Ok(PgTxStatus.Idle),
+        84 => Ok(PgTxStatus.InTransaction),
+        69 => Ok(PgTxStatus.FailedTransaction),
+        _ => Err(pg_protocol("unknown transaction status")),
+    }
+}

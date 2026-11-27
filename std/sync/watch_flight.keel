@@ -1,0 +1,333 @@
+//! Latest-value watches and single-flight request coalescing.
+
+package std.sync
+
+import locks
+
+import std.collections.{HashMap, Vec}
+
+pub struct WatchUpdate[T] {
+    pub value: T,
+    pub version: i64,
+}
+
+// Latest-value broadcaster. Values and the monotonic version share one lock,
+// so a returned update is always internally consistent.
+pub struct Watch[T] {
+    gate: CoMutex,
+    value_cell: Vec[T],
+    version_cell: Vec[i64],
+}
+
+impl[T] Watch[T] {
+    pub fn create(initial: T) -> Watch[T] {
+        return Watch[T] {
+            gate: CoMutex.create(),
+            value_cell: sync_cell_create[T](initial),
+            version_cell: sync_i64_cell_create(0),
+        }
+    }
+
+    pub fn send(self, value: T) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        sync_cell_set[T](self.value_cell, value)
+        let next = sync_cell_get[i64](self.version_cell) + 1
+        sync_cell_set[i64](self.version_cell, next)
+        return next
+    }
+
+    pub fn borrow(self) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[T](self.value_cell)
+    }
+
+    pub fn version(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.version_cell)
+    }
+
+    pub fn has_changed(self, seen_version: i64) -> bool {
+        return self.version() != seen_version
+    }
+
+    pub fn recv_if_changed(self, seen_version: i64) -> Option[WatchUpdate[T]] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let current = sync_cell_get[i64](self.version_cell)
+        if current == seen_version {
+            return None
+        }
+        return Some(WatchUpdate[T] {
+            value: sync_cell_get[T](self.value_cell),
+            version: current,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let value_cell = self.value_cell
+        let version_cell = self.version_cell
+        gate.destroy()
+        value_cell.destroy()
+        version_cell.destroy()
+    }
+}
+
+pub struct FlightResult[V] {
+    pub value: V,
+    pub shared: bool,
+}
+
+// Entry layout: signal, value index, waiter count, in-flight flag, done, failed.
+// The signal is a zero-permit Semaphore because semaphore acquisition is
+// uncancellable; followers must always observe completion (or failure).
+fn flight_signal_word() -> i64 { return 0 }
+fn flight_value_word() -> i64 { return 1 }
+fn flight_waiters_word() -> i64 { return 2 }
+fn flight_active_word() -> i64 { return 3 }
+fn flight_done_word() -> i64 { return 4 }
+fn flight_failed_word() -> i64 { return 5 }
+fn flight_words_per_entry() -> i64 { return 6 }
+
+// Concurrent callers with the same key share one execution. Completed
+// entries are retained until their waiters have read the result, then reused.
+pub struct SingleFlight[V] {
+    gate: CoMutex,
+    entries: Vec[i64],
+    free: Vec[i64],
+    values: Vec[V],
+    value_free: Vec[i64],
+    calls: HashMap[String, i64],
+}
+
+impl[V] SingleFlight[V] {
+    pub fn create() -> SingleFlight[V] {
+        return SingleFlight[V] {
+            gate: CoMutex.create(),
+            entries: Vec[i64].create(),
+            free: Vec[i64].create(),
+            values: Vec[V].create(),
+            value_free: Vec[i64].create(),
+            calls: HashMap[String, i64].create(),
+        }
+    }
+
+    fn entry_index(self, base: i64, offset: i64) -> i64 {
+        return base * flight_words_per_entry() + offset
+    }
+
+    fn entry_word(self, slot: i64, offset: i64) -> i64 {
+        return self.entries.index_get(self.entry_index(slot, offset))
+    }
+
+    fn set_entry_word(self, slot: i64, offset: i64, value: i64) -> void {
+        let _ = self.entries.set(self.entry_index(slot, offset), value)
+    }
+
+    fn alloc_entry(self) -> i64 {
+        let slot = self.free.pop() orelse {
+            let base = self.entries.len() / flight_words_per_entry()
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            return base
+        }
+        return slot
+    }
+
+    fn start_entry(self, slot: i64) -> i64 {
+        let signal = Semaphore.create(0)
+        self.set_entry_word(slot, flight_signal_word(), signal.handle)
+        self.set_entry_word(slot, flight_value_word(), -1)
+        self.set_entry_word(slot, flight_waiters_word(), 0)
+        self.set_entry_word(slot, flight_active_word(), 1)
+        self.set_entry_word(slot, flight_done_word(), 0)
+        self.set_entry_word(slot, flight_failed_word(), 0)
+        return signal.handle
+    }
+
+    fn release_entry(self, slot: i64) -> void {
+        let signal = self.entry_word(slot, flight_signal_word())
+        if signal != 0 {
+            Semaphore { handle: signal, owned: true }.destroy()
+        }
+        let value_index = self.entry_word(slot, flight_value_word())
+        if value_index >= 0 {
+            self.value_free.push(value_index)
+        }
+        self.set_entry_word(slot, flight_signal_word(), 0)
+        self.set_entry_word(slot, flight_value_word(), -1)
+        self.set_entry_word(slot, flight_waiters_word(), 0)
+        self.set_entry_word(slot, flight_active_word(), 0)
+        self.set_entry_word(slot, flight_done_word(), 0)
+        self.set_entry_word(slot, flight_failed_word(), 0)
+        self.free.push(slot)
+    }
+
+    fn signal_waiters(self, slot: i64, count: i64) -> void {
+        let handle = self.entry_word(slot, flight_signal_word())
+        if handle == 0 {
+            return
+        }
+        let signal = Semaphore { handle: handle, owned: false }
+        let mut released = 0
+        while released < count {
+            signal.release()
+            released += 1
+        }
+    }
+
+    fn store_value(self, slot: i64, value: V) -> void {
+        let mut index = 0
+        match self.value_free.pop() {
+            Some(reused) => {
+                index = reused
+                let _ = self.values.set(index, value)
+            },
+            None => {
+                index = self.values.len()
+                self.values.push(value)
+            },
+        }
+        self.set_entry_word(slot, flight_value_word(), index)
+    }
+
+    fn load_value(self, slot: i64) -> V {
+        return self.values.index_get(self.entry_word(slot, flight_value_word()))
+    }
+
+    pub fn do_call(self, key: String, work: fn() -> V) -> FlightResult[V] {
+        let mut slot = 0
+        let mut leader = false
+
+        self.gate.lock()
+        if let Some(existing) = self.calls.get(key) {
+            slot = existing
+            let waiters = self.entry_word(slot, flight_waiters_word()) + 1
+            self.set_entry_word(slot, flight_waiters_word(), waiters)
+        } else {
+            slot = self.alloc_entry()
+            let _ = self.start_entry(slot)
+            let _ = self.calls.insert(key, slot)
+            leader = true
+        }
+        self.gate.unlock()
+
+        if leader {
+            let mut finished = false
+            defer {
+                if !finished {
+                    self.gate.lock()
+                    self.set_entry_word(slot, flight_failed_word(), 1)
+                    self.set_entry_word(slot, flight_done_word(), 1)
+                    self.set_entry_word(slot, flight_active_word(), 0)
+                    let _ = self.calls.remove(key)
+                    let waiters = self.entry_word(slot, flight_waiters_word())
+                    if waiters == 0 {
+                        self.release_entry(slot)
+                    } else {
+                        self.signal_waiters(slot, waiters)
+                    }
+                    self.gate.unlock()
+                }
+            }
+            let value = work()
+            self.gate.lock()
+            self.store_value(slot, value)
+            self.set_entry_word(slot, flight_done_word(), 1)
+            self.set_entry_word(slot, flight_active_word(), 0)
+            let _ = self.calls.remove(key)
+            let waiters = self.entry_word(slot, flight_waiters_word())
+            if waiters == 0 {
+                self.release_entry(slot)
+            } else {
+                self.signal_waiters(slot, waiters)
+            }
+            self.gate.unlock()
+            finished = true
+            return FlightResult[V] { value: value, shared: false }
+        }
+
+        let signal_handle = self.entry_word(slot, flight_signal_word())
+        Semaphore { handle: signal_handle, owned: false }.acquire()
+        self.gate.lock()
+        let failed = self.entry_word(slot, flight_failed_word()) != 0
+        let value_index = self.entry_word(slot, flight_value_word())
+        let waiters = self.entry_word(slot, flight_waiters_word()) - 1
+        self.set_entry_word(slot, flight_waiters_word(), waiters)
+        let done = self.entry_word(slot, flight_done_word()) != 0
+        let active = self.entry_word(slot, flight_active_word()) != 0
+        if waiters == 0 && done && !active {
+            self.release_entry(slot)
+        }
+        self.gate.unlock()
+        if failed || value_index < 0 {
+            return self.do_call(key, work)
+        }
+        return FlightResult[V] { value: self.values.index_get(value_index), shared: true }
+    }
+
+    pub fn in_flight_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let total = self.entries.len() / flight_words_per_entry()
+        let mut index = 0
+        let mut count = 0
+        while index < total {
+            if self.entry_word(index, flight_active_word()) != 0 {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let total = self.entries.len() / flight_words_per_entry()
+        let mut index = 0
+        let mut count = 0
+        while index < total {
+            count += self.entry_word(index, flight_waiters_word())
+            index += 1
+        }
+        return count
+    }
+
+    pub fn destroy(self) -> void {
+        let entries = self.entries
+        let free = self.free
+        let values = self.values
+        let value_free = self.value_free
+        let calls = self.calls
+        let total = entries.len() / flight_words_per_entry()
+        let mut index = 0
+        while index < total {
+            let base = index * flight_words_per_entry()
+            let completion = entries.index_get(base + flight_signal_word())
+            let value_index = entries.index_get(base + flight_value_word())
+            if completion != 0 {
+                Semaphore { handle: completion, owned: true }.destroy()
+            }
+            if value_index >= 0 {
+                value_free.push(value_index)
+            }
+            index += 1
+        }
+        let gate = self.gate
+        gate.destroy()
+        entries.destroy()
+        free.destroy()
+        values.destroy()
+        value_free.destroy()
+        calls.destroy()
+    }
+}

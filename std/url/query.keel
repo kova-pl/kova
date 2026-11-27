@@ -1,0 +1,366 @@
+//! Query parameters, IP literals, and RFC 3986 dot-segment removal.
+
+package std.url
+
+import encoding
+
+import std.collections.{Vec}
+
+fn url_valid_ipv4_range(base: i64, size: i64, start: i64, end: i64) -> bool {
+    let mut index = start
+    let mut part = 0
+    let mut value = 0
+    let mut digits = 0
+    while index <= end {
+        let ch = if index < end { url_load(base, size, index) } else { 46 }
+        if ch == 46 || index == end {
+            if digits == 0 || digits > 3 || value > 255 {
+                return false
+            }
+            if digits > 1 && url_load(base, size, index - digits) == 48 {
+                return false
+            }
+            part += 1
+            value = 0
+            digits = 0
+        } else if url_is_digit(ch) {
+            value = value * 10 + ch - 48
+            digits += 1
+        } else {
+            return false
+        }
+        index += 1
+    }
+    return part == 4
+}
+
+fn url_valid_ipv6_literal(text: String) -> bool {
+    let base = url_base(text)
+    let size = url_size(text)
+    if size < 2 {
+        return false
+    }
+    let mut index = 0
+    let mut groups = 0
+    let mut compressed = false
+    if url_load(base, size, 0) == 58 {
+        if url_load(base, size, 1) != 58 {
+            return false
+        }
+        compressed = true
+        index = 2
+        if index == size {
+            return true
+        }
+    }
+    while index < size {
+        let start = index
+        let mut dotted = false
+        while index < size && url_load(base, size, index) != 58 {
+            if url_load(base, size, index) == 46 {
+                dotted = true
+            }
+            index += 1
+        }
+        let length = index - start
+        if length == 0 {
+            return false
+        }
+        if dotted {
+            if index < size || !url_valid_ipv4_range(base, size, start, index) {
+                return false
+            }
+            groups += 2
+        } else {
+            if length > 4 {
+                return false
+            }
+            let mut cursor = start
+            while cursor < index {
+                if !url_is_hex(url_load(base, size, cursor)) {
+                    return false
+                }
+                cursor += 1
+            }
+            groups += 1
+        }
+        if index == size {
+            break
+        }
+        index += 1
+        if index < size && url_load(base, size, index) == 58 {
+            if compressed {
+                return false
+            }
+            compressed = true
+            index += 1
+            if index == size {
+                return true
+            }
+        } else if index == size {
+            return false
+        }
+    }
+    if compressed {
+        return groups <= 7
+    }
+    return groups == 8
+}
+
+fn url_valid_ipvfuture_tail(ch: i64) -> bool {
+    return url_is_alpha(ch) || url_is_digit(ch) || ch == 45 || ch == 46 || ch == 95 ||
+        ch == 126 || ch == 33 || ch == 36 || ch == 38 || ch == 39 || ch == 40 ||
+        ch == 41 || ch == 42 || ch == 43 || ch == 44 || ch == 59 || ch == 61 || ch == 58
+}
+
+fn url_valid_ipvfuture_literal(text: String) -> bool {
+    let base = url_base(text)
+    let size = url_size(text)
+    if size < 4 {
+        return false
+    }
+    let first = url_load(base, size, 0)
+    if first != 118 && first != 86 {
+        return false
+    }
+    let mut index = 1
+    let hex_start = index
+    while index < size && url_is_hex(url_load(base, size, index)) {
+        index += 1
+    }
+    if index == hex_start || index >= size || url_load(base, size, index) != 46 {
+        return false
+    }
+    index += 1
+    if index >= size {
+        return false
+    }
+    while index < size {
+        if !url_valid_ipvfuture_tail(url_load(base, size, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+fn url_prefix_at(base: i64, size: i64, index: i64, literal: String) -> bool {
+    let length = url_size(literal)
+    if index < 0 || index + length > size {
+        return false
+    }
+    let literal_base = url_base(literal)
+    let mut offset = 0
+    while offset < length {
+        if url_load(base, size, index + offset) != url_load(literal_base, length, offset) {
+            return false
+        }
+        offset += 1
+    }
+    return true
+}
+
+fn url_pop_last_segment(output: Vec[i64]) -> void {
+    while output.len() > 0 {
+        let byte = output.pop() orelse { return }
+        if byte == 47 {
+            return
+        }
+    }
+}
+
+// RFC 3986 section 5.2.4 over index ranges. Every input byte is visited at
+// most once and popped output bytes never return.
+fn url_remove_dot_segments(path: String) -> String {
+    let base = url_base(path)
+    let size = url_size(path)
+    let output = Vec[i64].create()
+    defer output.destroy()
+    let mut index = 0
+    while index < size {
+        if url_prefix_at(base, size, index, "../") {
+            index += 3
+        } else if url_prefix_at(base, size, index, "./") {
+            index += 2
+        } else if url_prefix_at(base, size, index, "/./") {
+            index += 2
+        } else if url_prefix_at(base, size, index, "/.") && index + 2 == size {
+            output.push(47)
+            index = size
+        } else if url_prefix_at(base, size, index, "/../") {
+            index += 3
+            url_pop_last_segment(output)
+        } else if url_prefix_at(base, size, index, "/..") && index + 3 == size {
+            url_pop_last_segment(output)
+            output.push(47)
+            index = size
+        } else if (index + 1 == size && url_load(base, size, index) == 46) ||
+            (index + 2 == size && url_load(base, size, index) == 46 &&
+                url_load(base, size, index + 1) == 46) {
+            index = size
+        } else {
+            let start = if url_load(base, size, index) == 47 { index + 1 } else { index }
+            let mut end = start
+            while end < size && url_load(base, size, end) != 47 {
+                end += 1
+            }
+            let mut cursor = index
+            while cursor < end {
+                output.push(url_load(base, size, cursor))
+                cursor += 1
+            }
+            index = end
+        }
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut cursor = 0
+    while cursor < output.len() {
+        unsafe { keel_buf_push_byte(buffer, output.get(cursor) orelse 0) }
+        cursor += 1
+    }
+    return url_snapshot(buffer)
+}
+struct QParam {
+    key: String,
+    value: String,
+}
+
+pub struct QueryParams {
+    entries: Vec[QParam],
+}
+
+impl QueryParams {
+    pub fn create() -> QueryParams {
+        return QueryParams { entries: Vec[QParam].create() }
+    }
+
+    pub fn parse(raw: String) -> Result[QueryParams, UrlErr] {
+        let params = QueryParams.create()
+        let base = url_base(raw)
+        let size = url_size(raw)
+        let mut start = 0
+        while start <= size {
+            let mut end = url_find_char_known(base, size, 38, start, size)
+            if end < 0 {
+                end = size
+            }
+            if end > start {
+                let equals = url_find_char_known(base, size, 61, start, end)
+                let key_end = if equals >= 0 { equals } else { end }
+                let key = query_unescape(url_slice(raw, start, key_end)) catch |error| {
+                    params.destroy()
+                    return Err(error)
+                }
+                let value = if equals >= 0 {
+                    query_unescape(url_slice(raw, equals + 1, end)) catch |error| {
+                        params.destroy()
+                        return Err(error)
+                    }
+                } else {
+                    ""
+                }
+                params.entries.push(QParam { key: key, value: value })
+            }
+            if end == size {
+                break
+            }
+            start = end + 1
+        }
+        return Ok(params)
+    }
+
+    pub fn get(self, key: String) -> Option[String] {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { return None }
+            if entry.key == key {
+                return Some(entry.value)
+            }
+            index += 1
+        }
+        return None
+    }
+
+    pub fn get_all(self, key: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                values.push(entry.value)
+            }
+            index += 1
+        }
+        return values
+    }
+
+    pub fn has(self, key: String) -> bool {
+        return match self.get(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn set(self, key: String, value: String) -> void {
+        let mut found = false
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                if !found {
+                    let _ = self.entries.set(index, QParam { key: entry.key, value: value })
+                    found = true
+                    index += 1
+                } else {
+                    let _ = self.entries.remove(index)
+                }
+            } else {
+                index += 1
+            }
+        }
+        if !found {
+            self.entries.push(QParam { key: key, value: value })
+        }
+    }
+
+    pub fn append(self, key: String, value: String) -> void {
+        self.entries.push(QParam { key: key, value: value })
+    }
+
+    pub fn remove(self, key: String) -> void {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                let _ = self.entries.remove(index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    pub fn encode(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if index > 0 {
+                unsafe { keel_buf_push_byte(buffer, 38) }
+            }
+            unsafe { keel_buf_push_str(buffer, query_escape(entry.key)) }
+            unsafe { keel_buf_push_byte(buffer, 61) }
+            unsafe { keel_buf_push_str(buffer, query_escape(entry.value)) }
+            index += 1
+        }
+        return url_snapshot(buffer)
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}

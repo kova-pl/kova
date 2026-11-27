@@ -1,0 +1,257 @@
+//! Channels, typed channels, one-shot channels, and shared wait status.
+
+package std.sync
+
+import std.collections.{Vec}
+
+extern "c" fn keel_vthread_chan_create(capacity: i64) -> i64
+extern "c" fn keel_vthread_chan_close(channel: i64) -> void
+extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_vthread_slot_create() -> i64
+extern "c" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "c" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "c" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "c" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_sync_chan_destroy(channel: i64) -> void
+// Kind arguments match KEEL_SYNC_SHARE_* in rt_keel_abi.h.
+extern "c" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
+extern "c" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
+
+pub enum SyncErr {
+    Closed,
+    TimedOut,
+    Canceled,
+    Empty,
+    Other,
+}
+
+fn wait_error(status: i64) -> SyncErr {
+    // KEEL_SYNC_WAIT_* in rt_sync.h.
+    return match status {
+        2 => SyncErr.Canceled,
+        3 => SyncErr.TimedOut,
+        4 => SyncErr.Closed,
+        _ => SyncErr.Other,
+    }
+}
+
+fn wait_result(status: i64) -> Result[void, SyncErr] {
+    if status == 1 {
+        return Ok(void)
+    }
+    return Err(wait_error(status))
+}
+
+fn share_for_task(handle: i64, kind: i64) -> i64 {
+    let token = unsafe { keel_sync_export_handle(handle, kind) }
+    assert_eq(if token != 0 { 1 } else { 0 }, 1)
+    return token
+}
+
+// All task arguments below are borrowed tokens. The creator must destroy
+pub struct Channel {
+    handle: i64,
+    owned: bool,
+}
+
+impl Channel {
+    pub fn create(capacity: i64) -> Channel {
+        let handle = unsafe { keel_vthread_chan_create(capacity) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Channel { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 1)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Channel] {
+        let handle = unsafe { keel_sync_import_handle(token, 1) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Channel { handle: handle, owned: false })
+    }
+
+    pub fn send(self, value: i64) -> Result[void, SyncErr] {
+        return wait_result(unsafe { keel_sync_chan_send(self.handle, value) })
+    }
+
+    pub fn recv(self) -> Result[i64, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
+        if status == 1 {
+            return Ok(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return Err(wait_error(status))
+    }
+
+    pub fn try_recv(self) -> Option[i64] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
+            return Some(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return None
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_vthread_chan_close(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_chan_destroy(self.handle) }
+    }
+}
+
+// Backing declaration for Channel[T]. The plain Channel and Channel[i64]
+// share the scalar API above, including its task argument methods.
+pub struct ChannelOf[T] {
+    raw: Channel,
+}
+
+impl [T] ChannelOf[T] {
+    pub fn create(capacity: i64) -> ChannelOf[T] {
+        return ChannelOf[T] { raw: Channel.create(capacity) }
+    }
+
+    pub fn send(self, value: T) -> Result[void, SyncErr] {
+        let slot = __keel_channel_pack[T](value)
+        let status = unsafe { keel_sync_chan_send(self.raw.handle, slot) }
+        if status != 1 {
+            __keel_channel_discard[T](slot)
+        }
+        return wait_result(status)
+    }
+
+    pub fn recv(self) -> Result[T, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_recv(self.raw.handle, slot) }
+        if status == 1 {
+            return Ok(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+        }
+        return Err(wait_error(status))
+    }
+
+    pub fn try_recv(self) -> Option[T] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+            return Some(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+        }
+        return None
+    }
+
+    pub fn close(self) -> void {
+        self.raw.close()
+    }
+
+    pub fn destroy(self) -> void {
+        if sizeof[T]() > 8 {
+            self.raw.close()
+            let slot = unsafe { keel_vthread_slot_create() }
+            defer { unsafe { keel_vthread_slot_destroy(slot) } }
+            while unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+                __keel_channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
+            }
+        }
+        self.raw.destroy()
+    }
+}
+
+// A one-slot channel that admits exactly one successful send. The gate also
+// protects teardown, so a sender never publishes into a channel that a
+// receiver has already closed or destroyed.
+pub struct Oneshot[T] {
+    gate: CoMutex,
+    state: Vec[i64],
+    channel: ChannelOf[T],
+}
+
+fn oneshot_sent_word() -> i64 { return 0 }
+fn oneshot_closed_word() -> i64 { return 1 }
+
+impl[T] Oneshot[T] {
+    pub fn create() -> Oneshot[T] {
+        let state = Vec[i64].with_capacity(2)
+        state.push(0)
+        state.push(0)
+        return Oneshot[T] {
+            gate: CoMutex.create(),
+            state: state,
+            channel: ChannelOf[T].create(1),
+        }
+    }
+
+    pub fn send(self, value: T) -> Result[void, SyncErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state.index_get(oneshot_sent_word()) != 0 ||
+            self.state.index_get(oneshot_closed_word()) != 0 {
+            return Err(SyncErr.Closed)
+        }
+        let _ = self.state.set(oneshot_sent_word(), 1)
+        let status = self.channel.send(value)
+        if match status { Ok(_) => false, Err(_) => true } {
+            let _ = self.state.set(oneshot_sent_word(), 0)
+        }
+        return status
+    }
+
+    pub fn recv(self) -> Result[T, SyncErr] {
+        self.gate.lock()
+        if self.state.index_get(oneshot_closed_word()) != 0 {
+            self.gate.unlock()
+            return Err(SyncErr.Closed)
+        }
+        self.gate.unlock()
+        let result = self.channel.recv()
+        if match result { Ok(_) => true, Err(_) => false } {
+            self.gate.lock()
+            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.channel.close()
+            self.gate.unlock()
+        }
+        return result
+    }
+
+    pub fn try_recv(self) -> Option[T] {
+        self.gate.lock()
+        if self.state.index_get(oneshot_closed_word()) != 0 {
+            self.gate.unlock()
+            return None
+        }
+        self.gate.unlock()
+        let value = self.channel.try_recv()
+        if match value { Some(_) => true, None => false } {
+            self.gate.lock()
+            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.channel.close()
+            self.gate.unlock()
+        }
+        return value
+    }
+
+    pub fn close(self) -> void {
+        self.gate.lock()
+        let _ = self.state.set(oneshot_closed_word(), 1)
+        self.channel.close()
+        self.gate.unlock()
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let state = self.state
+        let channel = self.channel
+        gate.lock()
+        let _ = state.set(oneshot_closed_word(), 1)
+        channel.close()
+        channel.destroy()
+        gate.unlock()
+        gate.destroy()
+        state.destroy()
+    }
+}

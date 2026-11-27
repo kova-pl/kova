@@ -1,0 +1,319 @@
+//! Cooperative mutexes, semaphores, completions, once, and wait groups.
+
+package std.sync
+
+import channel
+
+import std.collections.{Vec}
+
+extern "c" fn keel_sync_mutex_create() -> i64
+extern "c" fn keel_sync_mutex_lock(mutex: i64) -> i64
+extern "c" fn keel_sync_mutex_unlock(mutex: i64) -> void
+extern "c" fn keel_sync_mutex_destroy(mutex: i64) -> void
+
+extern "c" fn keel_sync_sem_create(permits: i64) -> i64
+extern "c" fn keel_sync_sem_acquire(semaphore: i64) -> i64
+extern "c" fn keel_sync_sem_release(semaphore: i64) -> void
+extern "c" fn keel_sync_sem_destroy(semaphore: i64) -> void
+
+extern "c" fn keel_sync_completion_create() -> i64
+extern "c" fn keel_sync_completion_complete(completion: i64) -> void
+extern "c" fn keel_sync_completion_wait(completion: i64) -> i64
+extern "c" fn keel_sync_completion_destroy(completion: i64) -> void
+pub struct CoMutex {
+    handle: i64,
+    owned: bool,
+}
+
+impl CoMutex {
+    pub fn create() -> CoMutex {
+        let handle = unsafe { keel_sync_mutex_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return CoMutex { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 2)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[CoMutex] {
+        let handle = unsafe { keel_sync_import_handle(token, 2) }
+        if handle == 0 {
+            return None
+        }
+        return Some(CoMutex { handle: handle, owned: false })
+    }
+
+    // Lock acquisition is uncancellable. Pair it with unlock.
+    pub fn lock(self) -> void {
+        assert_eq(unsafe { keel_sync_mutex_lock(self.handle) }, 1)
+    }
+
+    pub fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_mutex_destroy(self.handle) }
+    }
+}
+
+pub struct Semaphore {
+    handle: i64,
+    owned: bool,
+}
+
+impl Semaphore {
+    pub fn create(permits: i64) -> Semaphore {
+        let handle = unsafe { keel_sync_sem_create(permits) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Semaphore { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 3)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Semaphore] {
+        let handle = unsafe { keel_sync_import_handle(token, 3) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Semaphore { handle: handle, owned: false })
+    }
+
+    // Acquire waits until a permit is available, even during cancellation.
+    pub fn acquire(self) -> void {
+        assert_eq(unsafe { keel_sync_sem_acquire(self.handle) }, 1)
+    }
+
+    pub fn release(self) -> void {
+        unsafe { keel_sync_sem_release(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_sem_destroy(self.handle) }
+    }
+}
+
+pub struct Completion {
+    handle: i64,
+    owned: bool,
+}
+
+impl Completion {
+    pub fn create() -> Completion {
+        let handle = unsafe { keel_sync_completion_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Completion { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 4)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Completion] {
+        let handle = unsafe { keel_sync_import_handle(token, 4) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Completion { handle: handle, owned: false })
+    }
+
+    pub fn complete(self) -> void {
+        unsafe { keel_sync_completion_complete(self.handle) }
+    }
+
+    pub fn wait(self) -> Result[void, SyncErr] {
+        return wait_result(unsafe { keel_sync_completion_wait(self.handle) })
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_completion_destroy(self.handle) }
+    }
+}
+
+fn sync_cell_create[T](value: T) -> Vec[T] {
+    let cell = Vec[T].with_capacity(1)
+    cell.push(value)
+    return cell
+}
+
+fn sync_cell_get[T](cell: Vec[T]) -> T {
+    return cell.index_get(0)
+}
+
+fn sync_cell_set[T](cell: Vec[T], value: T) -> void {
+    let _ = cell.set(0, value)
+}
+
+fn sync_i64_cell_create(value: i64) -> Vec[i64] {
+    return sync_cell_create[i64](value)
+}
+
+// The data lives in a one-element typed buffer behind a CoMutex. Copies of
+// this value share the storage; callers must not destroy it while in use.
+pub struct Mutex[T] {
+    gate: CoMutex,
+    cell: Vec[T],
+}
+
+impl[T] Mutex[T] {
+    pub fn create(initial: T) -> Mutex[T] {
+        return Mutex[T] {
+            gate: CoMutex.create(),
+            cell: sync_cell_create[T](initial),
+        }
+    }
+
+    pub fn get(self) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[T](self.cell)
+    }
+
+    pub fn set(self, value: T) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        sync_cell_set[T](self.cell, value)
+    }
+
+    pub fn replace(self, value: T) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let previous = sync_cell_get[T](self.cell)
+        sync_cell_set[T](self.cell, value)
+        return previous
+    }
+
+    pub fn with_lock[R](self, f: fn(T) -> R) -> R {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return f(sync_cell_get[T](self.cell))
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let next = f(sync_cell_get[T](self.cell))
+        sync_cell_set[T](self.cell, next)
+        return next
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let cell = self.cell
+        gate.destroy()
+        cell.destroy()
+    }
+}
+
+// `call_once` keeps the gate held while running f so every other caller
+// observes a fully initialized side effect.
+pub struct Once {
+    gate: CoMutex,
+    done: Vec[i64],
+}
+
+impl Once {
+    pub fn create() -> Once {
+        return Once { gate: CoMutex.create(), done: sync_i64_cell_create(0) }
+    }
+
+    pub fn call_once(self, f: fn() -> void) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if sync_cell_get[i64](self.done) != 0 {
+            return false
+        }
+        f()
+        sync_cell_set[i64](self.done, 1)
+        return true
+    }
+
+    pub fn is_done(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.done) != 0
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let done = self.done
+        gate.destroy()
+        done.destroy()
+    }
+}
+
+// Add before spawning workers and wait after joining them. A WaitGroup is
+// single-use: once it reaches zero, later positive adds are not observable.
+pub struct WaitGroup {
+    gate: CoMutex,
+    count_cell: Vec[i64],
+    finished: Completion,
+}
+
+impl WaitGroup {
+    pub fn create() -> WaitGroup {
+        return WaitGroup {
+            gate: CoMutex.create(),
+            count_cell: sync_i64_cell_create(0),
+            finished: Completion.create(),
+        }
+    }
+
+    fn add_checked(self, delta: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let current = sync_cell_get[i64](self.count_cell)
+        let next = current.checked_add(delta) orelse { return false }
+        if next < 0 {
+            return false
+        }
+        if next == 0 {
+            sync_cell_set[i64](self.count_cell, 0)
+            if current > 0 {
+                self.finished.complete()
+            }
+            return true
+        }
+        sync_cell_set[i64](self.count_cell, next)
+        return true
+    }
+
+    pub fn add(self, delta: i64) -> void {
+        assert_eq(if self.add_checked(delta) { 1 } else { 0 }, 1)
+    }
+
+    pub fn done(self) -> void {
+        self.add(-1)
+    }
+
+    pub fn wait(self) -> Result[void, SyncErr] {
+        self.gate.lock()
+        let remaining = sync_cell_get[i64](self.count_cell)
+        self.gate.unlock()
+        if remaining == 0 {
+            return Ok(void)
+        }
+        return self.finished.wait()
+    }
+
+    pub fn count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.count_cell)
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let count_cell = self.count_cell
+        let finished = self.finished
+        gate.destroy()
+        count_cell.destroy()
+        finished.destroy()
+    }
+}

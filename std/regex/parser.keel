@@ -1,0 +1,156 @@
+//! Regex errors, pattern tokens, scalar decoding, and class matching.
+
+package std.regex
+
+import std.collections.{Vec}
+
+pub enum RegexErr {
+    EmptyPattern,
+    UnclosedGroup,
+    UnmatchedParen,
+    UnclosedClass,
+    InvalidEscape,
+    InvalidQuantifier,
+    InvalidRange,
+    PatternTooComplex,
+}
+
+fn op_literal() -> i64 { return 1 }
+fn op_any() -> i64 { return 2 }
+fn op_class() -> i64 { return 3 }
+fn op_not_class() -> i64 { return 4 }
+fn op_range() -> i64 { return 5 }
+fn op_begin() -> i64 { return 6 }
+fn op_end() -> i64 { return 7 }
+fn op_jump() -> i64 { return 8 }
+fn op_split() -> i64 { return 9 }
+fn op_match() -> i64 { return 10 }
+
+fn sym_digit() -> i64 { return -2 }
+fn sym_word() -> i64 { return -3 }
+fn sym_space() -> i64 { return -4 }
+fn sym_not_digit() -> i64 { return -5 }
+fn sym_not_word() -> i64 { return -6 }
+fn sym_not_space() -> i64 { return -7 }
+
+fn max_pattern_bytes() -> i64 { return 4096 }
+fn max_repeat_count() -> i64 { return 1000 }
+fn max_instructions() -> i64 { return 16384 }
+fn max_group_depth() -> i64 { return 64 }
+
+fn text_size(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn text_base(text: String) -> i64 {
+    return string_base(text)
+}
+
+fn text_byte(base: i64, size: i64, index: i64) -> i64 {
+    if index < 0 || index >= size {
+        return -1
+    }
+    return unsafe { ptr_load[u8](base, index) } as i64
+}
+
+struct RxScalar {
+    code: i64,
+    width: i64,
+}
+
+fn rx_decode_scalar(base: i64, size: i64, pos: i64) -> RxScalar {
+    let first = text_byte(base, size, pos)
+    if first >= 0 && first < 128 {
+        return RxScalar { code: first, width: 1 }
+    }
+    if first < 194 || first > 244 || pos + 1 >= size {
+        return RxScalar { code: first, width: 1 }
+    }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    if pos + width > size {
+        return RxScalar { code: first, width: 1 }
+    }
+    let mut code = first & (127 >> width)
+    let mut offset = 1
+    while offset < width {
+        let next = text_byte(base, size, pos + offset)
+        if next < 128 || next > 191 {
+            return RxScalar { code: first, width: 1 }
+        }
+        code = code * 64 + next - 128
+        offset += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+        return RxScalar { code: first, width: 1 }
+    }
+    return RxScalar { code: code, width: width }
+}
+
+fn rx_is_digit(code: i64) -> bool {
+    return code >= 48 && code <= 57
+}
+
+fn is_word(code: i64) -> bool {
+    return rx_is_digit(code) || (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) || code == 95
+}
+
+fn is_space(code: i64) -> bool {
+    return code == 32 || (code >= 9 && code <= 13)
+}
+
+fn matches_symbol(operand: i64, code: i64) -> bool {
+    if operand == sym_digit() {
+        return rx_is_digit(code)
+    }
+    if operand == sym_word() {
+        return is_word(code)
+    }
+    if operand == sym_space() {
+        return is_space(code)
+    }
+    if operand == sym_not_digit() {
+        return !rx_is_digit(code)
+    }
+    if operand == sym_not_word() {
+        return !is_word(code)
+    }
+    if operand == sym_not_space() {
+        return !is_space(code)
+    }
+    return code == operand
+}
+
+fn rx_matches_operand(operand: i64, code: i64) -> bool {
+    if operand < 0 {
+        return matches_symbol(operand, code)
+    }
+    return code == operand
+}
+
+fn rx_matches_state(program: Vec[i64], state: i64, code: i64) -> bool {
+    let op = program.get(state * 3) orelse { return false }
+    let operand = program.get(state * 3 + 1) orelse { return false }
+    if op == op_literal() {
+        return rx_matches_operand(operand, code)
+    }
+    if op == op_any() {
+        return code != 10
+    }
+    let mut index = operand
+    while index < state {
+        let low = program.get(index * 3 + 1) orelse { break }
+        let high = program.get(index * 3 + 2) orelse { break }
+        let accepts = if low < 0 {
+            matches_symbol(low, code)
+        } else {
+            code >= low && code <= high
+        }
+        if accepts {
+            return op == op_class()
+        }
+        index += 1
+    }
+    return op == op_not_class()
+}

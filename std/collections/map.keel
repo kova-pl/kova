@@ -1,0 +1,345 @@
+//! Hash maps and sets.
+
+package std.collections
+
+struct MapEntry[K, V] {
+    hash: i64,
+    key: K,
+    value: V,
+}
+
+pub struct MapEntryView[K, V] {
+    pub key: K,
+    pub value: V,
+}
+
+struct MapHeader {
+    entries: i64,
+    slots: i64,
+    capacity: i64,
+    length: i64,
+    used: i64,
+}
+
+fn map_empty_slot() -> i64 { return -1 }
+fn map_tombstone_slot() -> i64 { return -2 }
+
+fn map_load_header(header: i64) -> MapHeader {
+    return unsafe { ptr_load[MapHeader](keel_typed_buf_data(header), 0) }
+}
+
+fn map_store_header(header: i64, state: MapHeader) -> void {
+    unsafe { ptr_store[MapHeader](keel_typed_buf_data(header), 0, state) }
+}
+
+fn map_entry_at[K, V](entries: i64, index: i64) -> MapEntry[K, V] {
+    return unsafe { ptr_load[MapEntry[K, V]](keel_typed_buf_data(entries), index) }
+}
+
+fn map_store_entry[K, V](entries: i64, index: i64, entry: MapEntry[K, V]) -> void {
+    unsafe { ptr_store[MapEntry[K, V]](keel_typed_buf_data(entries), index, entry) }
+}
+
+fn map_read_slot(slots: i64, index: i64) -> i64 {
+    return unsafe { ptr_load[i64](keel_typed_buf_data(slots), index) }
+}
+
+fn map_write_slot(slots: i64, index: i64, value: i64) -> void {
+    unsafe { ptr_store[i64](keel_typed_buf_data(slots), index, value) }
+}
+
+fn map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
+    let mut index = 0
+    while index < capacity {
+        map_write_slot(slots, index, value)
+        index += 1
+    }
+    unsafe { keel_typed_buf_set_len(slots, capacity) }
+}
+
+// Copies alias the same map. Serialize use and destroy once. Key and value
+// lifetimes follow ordinary Keel value copies. Entries stay dense while an
+// open-addressed slot table stores their indices for O(1) lookup.
+pub struct HashMap[K, V] {
+    header: i64,
+}
+
+impl[K: HashKey, V] HashMap[K, V] {
+    pub fn new() -> HashMap[K, V] {
+        return HashMap[K, V].create()
+    }
+
+    pub fn create() -> HashMap[K, V] {
+        return HashMap[K, V].with_capacity(0)
+    }
+
+    pub fn with_capacity(capacity: i64) -> HashMap[K, V] {
+        assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
+        let mut buckets = 8
+        while buckets < capacity {
+            buckets = buckets.checked_mul(2) orelse {
+                assert_eq(0, 1)
+                capacity
+            }
+        }
+        let entries = typed_buffer_create(
+            contiguous_stride[MapEntry[K, V]](), contiguous_align[MapEntry[K, V]](), 0)
+        let slots = typed_buffer_create(sizeof[i64](), alignof[i64](), buckets)
+        map_fill_slots(slots, buckets, map_empty_slot())
+        let header = typed_buffer_create(sizeof[MapHeader](), alignof[MapHeader](), 1)
+        unsafe { keel_typed_buf_set_len(header, 1) }
+        map_store_header(header, MapHeader {
+            entries: entries, slots: slots, capacity: buckets, length: 0, used: 0,
+        })
+        return HashMap[K, V] { header: header }
+    }
+
+    pub fn len(self) -> i64 { return map_load_header(self.header).length }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    pub fn is_arena_backed(self) -> bool {
+        return unsafe { keel_typed_buf_is_arena_backed(self.header) } == 1
+    }
+
+    fn probe(self, state: MapHeader, key: K, hash: i64) -> i64 {
+        let mask = state.capacity - 1
+        let mut index = hash & mask
+        let mut deleted = -1
+        // The load threshold guarantees at least one empty bucket.
+        while true {
+            let slot = map_read_slot(state.slots, index)
+            if slot == map_empty_slot() {
+                return if deleted >= 0 { deleted } else { index }
+            }
+            if slot == map_tombstone_slot() {
+                if deleted < 0 { deleted = index }
+            } else {
+                let entry = map_entry_at[K, V](state.entries, slot)
+                if entry.hash == hash && entry.key.equal(key) { return index }
+            }
+            index = (index + 1) & mask
+        }
+        return index
+    }
+
+    fn rehash(self, mut state: MapHeader, capacity: i64) -> MapHeader {
+        typed_buffer_reserve(state.slots, capacity)
+        map_fill_slots(state.slots, capacity, map_empty_slot())
+        let mask = capacity - 1
+        let mut index = 0
+        while index < state.length {
+            let entry = map_entry_at[K, V](state.entries, index)
+            let mut dest = entry.hash & mask
+            while map_read_slot(state.slots, dest) != map_empty_slot() {
+                dest = (dest + 1) & mask
+            }
+            map_write_slot(state.slots, dest, index)
+            index += 1
+        }
+        state.capacity = capacity
+        state.used = state.length
+        return state
+    }
+
+    pub fn insert(self, key: K, value: V) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let mut state = map_load_header(self.header)
+        let mut bucket = self.probe(state, key, hash)
+        let mut dense = map_read_slot(state.slots, bucket)
+        if dense >= 0 {
+            let old = map_entry_at[K, V](state.entries, dense)
+            map_store_entry[K, V](state.entries, dense, MapEntry[K, V] {
+                hash: hash, key: old.key, value: value,
+            })
+            return Some(old.value)
+        }
+        if state.used >= state.capacity - state.capacity / 4 {
+            let next_cap = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
+            state = self.rehash(state, next_cap)
+            bucket = self.probe(state, key, hash)
+            dense = map_read_slot(state.slots, bucket)
+        }
+
+        let next = unsafe { keel_typed_buf_len(state.entries) }
+        typed_buffer_reserve(state.entries, next + 1)
+        map_store_entry[K, V](state.entries, next, MapEntry[K, V] {
+            hash: hash, key: key, value: value,
+        })
+        unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
+        let was_empty = dense == map_empty_slot()
+        map_write_slot(state.slots, bucket, next)
+        if was_empty { state.used += 1 }
+        state.length += 1
+        map_store_header(self.header, state)
+        return None
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let state = map_load_header(self.header)
+        let bucket = self.probe(state, key, hash)
+        let dense = map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let entry = map_entry_at[K, V](state.entries, dense)
+        return Some(entry.value)
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        return match self.get(key) { Some(_) => true, None => false }
+    }
+
+    pub fn remove(self, key: K) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let mut state = map_load_header(self.header)
+        let bucket = self.probe(state, key, hash)
+        let dense = map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let entry = map_entry_at[K, V](state.entries, dense)
+        let last = unsafe { keel_typed_buf_len(state.entries) } - 1
+        if dense != last {
+            let moved = map_entry_at[K, V](state.entries, last)
+            map_store_entry[K, V](state.entries, dense, moved)
+            let mask = state.capacity - 1
+            let mut moved_bucket = moved.hash & mask
+            while map_read_slot(state.slots, moved_bucket) != last {
+                moved_bucket = (moved_bucket + 1) & mask
+            }
+            map_write_slot(state.slots, moved_bucket, dense)
+        }
+        unsafe { keel_typed_buf_set_len(state.entries, last) }
+        map_write_slot(state.slots, bucket, map_tombstone_slot())
+        state.length -= 1
+        if state.length == 0 {
+            map_fill_slots(state.slots, state.capacity, map_empty_slot())
+            state.used = 0
+        }
+        map_store_header(self.header, state)
+        return Some(entry.value)
+    }
+
+    pub fn clear(self) -> void {
+        let mut state = map_load_header(self.header)
+        unsafe { keel_typed_buf_clear(state.entries) }
+        map_fill_slots(state.slots, state.capacity, map_empty_slot())
+        state.length = 0
+        state.used = 0
+        map_store_header(self.header, state)
+    }
+
+    pub fn keys(self) -> Vec[K] {
+        let state = map_load_header(self.header)
+        let output = Vec[K].with_capacity(state.length)
+        let mut index = 0
+        while index < state.length {
+            output.push(map_entry_at[K, V](state.entries, index).key)
+            index += 1
+        }
+        return output
+    }
+
+    pub fn values(self) -> Vec[V] {
+        let state = map_load_header(self.header)
+        let output = Vec[V].with_capacity(state.length)
+        let mut index = 0
+        while index < state.length {
+            output.push(map_entry_at[K, V](state.entries, index).value)
+            index += 1
+        }
+        return output
+    }
+
+    pub fn get_or_insert(self, key: K, fallback: V) -> V {
+        if let Some(value) = self.get(key) {
+            return value
+        }
+        let _ = self.insert(key, fallback)
+        return self.get(key) orelse fallback
+    }
+
+    pub fn index_get(self, key: K) -> V {
+        let value = self.get(key) orelse {
+            assert_msg(false, "HashMap key not found")
+            return map_entry_at[K, V](map_load_header(self.header).entries, 0).value
+        }
+        return value
+    }
+
+    pub fn index_set(mut self, key: K, value: V) -> void {
+        let _ = self.insert(key, value)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn iter_get(self, index: i64) -> MapEntryView[K, V] {
+        if index < 0 || index >= self.len() {
+            assert_msg(false, "HashMap index out of bounds")
+        }
+        let entry = map_entry_at[K, V](map_load_header(self.header).entries, index)
+        return MapEntryView[K, V] { key: entry.key, value: entry.value }
+    }
+
+    pub fn destroy(self) -> void {
+        let state = map_load_header(self.header)
+        unsafe {
+            keel_typed_buf_destroy(state.entries)
+            keel_typed_buf_destroy(state.slots)
+            keel_typed_buf_destroy(self.header)
+        }
+    }
+}
+
+// A set preserves HashMap insertion behavior and supports native for-loops.
+pub struct HashSet[T] {
+    map: HashMap[T, bool],
+}
+
+impl[T: HashKey] HashSet[T] {
+    pub fn create() -> HashSet[T] {
+        return HashSet[T] { map: HashMap[T, bool].create() }
+    }
+
+    pub fn with_capacity(capacity: i64) -> HashSet[T] {
+        return HashSet[T] { map: HashMap[T, bool].with_capacity(capacity) }
+    }
+
+    pub fn len(self) -> i64 { return self.map.len() }
+    pub fn is_empty(self) -> bool { return self.map.is_empty() }
+    pub fn is_arena_backed(self) -> bool { return self.map.is_arena_backed() }
+
+    // Returns true when the value was newly inserted.
+    pub fn insert(self, value: T) -> bool {
+        return match self.map.insert(value, true) {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub fn contains(self, value: T) -> bool {
+        return self.map.contains(value)
+    }
+
+    pub fn remove(self, value: T) -> bool {
+        return match self.map.remove(value) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn clear(self) -> void {
+        self.map.clear()
+    }
+
+    pub fn iter_len(self) -> i64 { return self.map.iter_len() }
+
+    pub fn iter_get(self, index: i64) -> T {
+        if index < 0 || index >= self.map.len() {
+            assert_msg(false, "HashSet index out of bounds")
+        }
+        let state = map_load_header(self.map.header)
+        return map_entry_at[T, bool](state.entries, index).key
+    }
+
+    pub fn destroy(self) -> void {
+        self.map.destroy()
+    }
+}

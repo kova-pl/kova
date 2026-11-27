@@ -1,0 +1,151 @@
+//! Generational slot maps.
+
+package std.collections
+
+pub struct SlotKey {
+    pub index: i64,
+    pub generation: u64,
+}
+
+impl SlotKey {
+    pub fn eq(self, other: SlotKey) -> bool {
+        return self.index == other.index && self.generation == other.generation
+    }
+
+    pub fn is_null(self) -> bool {
+        return self.index < 0
+    }
+}
+
+// A generational arena. Removed or cleared keys stay stale even after their
+// slots are reused because every reuse carries a new generation.
+pub struct SlotMap[T] {
+    values: Vec[T],
+    generations: Vec[i64],
+    occupied: Vec[i64],
+    free: Vec[i64],
+    state: i64,
+}
+
+impl[T] SlotMap[T] {
+    pub fn create() -> SlotMap[T] {
+        return SlotMap[T].with_capacity(0)
+    }
+
+    pub fn with_capacity(cap: i64) -> SlotMap[T] {
+        return SlotMap[T] {
+            values: Vec[T].with_capacity(cap),
+            generations: Vec[i64].with_capacity(cap),
+            occupied: Vec[i64].with_capacity(cap),
+            free: Vec[i64].with_capacity(cap),
+            state: allocate_words(1),
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return load_word(self.state, 0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.values.capacity()
+    }
+
+    fn valid(self, key: SlotKey) -> bool {
+        if key.index < 0 || key.index >= self.values.len() {
+            return false
+        }
+        if self.occupied.index_get(key.index) == 0 {
+            return false
+        }
+        return (self.generations.index_get(key.index) as u64) == key.generation
+    }
+
+    fn bump(self, index: i64) -> void {
+        let current = self.generations.index_get(index) as u64
+        let next = current.wrapping_add(2)
+        let _ = self.generations.set(index, next as i64)
+    }
+
+    pub fn insert(self, value: T) -> SlotKey {
+        let mut index = self.values.len()
+        match self.free.pop() {
+            Some(reused) => {
+                index = reused
+                let _ = self.values.set(index, value)
+                let _ = self.occupied.set(index, 1)
+            },
+            None => {
+                self.values.push(value)
+                self.generations.push(1)
+                self.occupied.push(1)
+            },
+        }
+        store_word(self.state, 0, self.len() + 1)
+        return SlotKey {
+            index: index,
+            generation: self.generations.index_get(index) as u64,
+        }
+    }
+
+    pub fn contains_key(self, key: SlotKey) -> bool {
+        return self.valid(key)
+    }
+
+    pub fn get(self, key: SlotKey) -> Option[T] {
+        if !self.valid(key) {
+            return None
+        }
+        return Some(self.values.index_get(key.index))
+    }
+
+    pub fn set(self, key: SlotKey, value: T) -> bool {
+        if !self.valid(key) {
+            return false
+        }
+        return self.values.set(key.index, value)
+    }
+
+    pub fn remove(self, key: SlotKey) -> Option[T] {
+        if !self.valid(key) {
+            return None
+        }
+        let value = self.values.index_get(key.index)
+        let _ = self.occupied.set(key.index, 0)
+        self.bump(key.index)
+        self.free.push(key.index)
+        store_word(self.state, 0, self.len() - 1)
+        return Some(value)
+    }
+
+    pub fn clear(self) -> void {
+        let count = self.values.len()
+        self.free.clear()
+        let mut index = 0
+        while index < count {
+            if self.occupied.index_get(index) != 0 {
+                self.bump(index)
+            }
+            let _ = self.occupied.set(index, 0)
+            self.free.push(index)
+            index += 1
+        }
+        store_word(self.state, 0, 0)
+    }
+
+    pub fn destroy(self) -> void {
+        let values = self.values
+        let generations = self.generations
+        let occupied = self.occupied
+        let free = self.free
+        let state = self.state
+        values.destroy()
+        generations.destroy()
+        occupied.destroy()
+        free.destroy()
+        unsafe { keel_collection_words_destroy(state) }
+    }
+}
