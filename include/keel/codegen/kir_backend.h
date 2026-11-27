@@ -74,6 +74,9 @@ int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level,
                                        const char* target_triple, int64_t wasm_debug);
 int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc);
 
+// The JSON result is valid until the next decode call on the same thread.
+const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
+
 int64_t keel_host_dispatch_tool(int argc, char** argv);
 int64_t keel_host_dispatch_current_tool(int64_t argc);
 int64_t keel_host_check_uses_tool(int64_t argc);

@@ -306,8 +306,13 @@ target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
-add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp src/codegen/llvm_stackless.cpp)
+add_library(keel_codegen STATIC
+    src/codegen/llvm_backend.cpp
+    src/codegen/llvm_stackless.cpp
+    src/codegen/debug_decode.cpp
+)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
+target_link_libraries(keel_codegen PRIVATE keel_rt)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
@@ -374,7 +379,7 @@ if(_keel_lld_is_shared)
 else()
     set(_keel_llvm_components
         core ${LLVM_TARGETS_TO_BUILD} support target targetparser mc object bitwriter
-        lto demangle option debuginfodwarf binaryformat remarks passes
+        lto demangle option debuginfodwarf binaryformat remarks passes symbolize
     )
     if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
         list(APPEND _keel_llvm_components dtlto)

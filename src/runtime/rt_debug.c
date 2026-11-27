@@ -45,6 +45,7 @@ extern char** environ;
 #include <mach-o/loader.h>
 #elif defined(__linux__)
 #include <link.h>
+#include <limits.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 extern const unsigned char __ehdr_start[];
@@ -236,6 +237,16 @@ bool keel_debug_register_image(const char* name, uint64_t base_addr, uint64_t si
     return publish_image(name, base_addr, size, 0, build_id, 0) != 0;
 }
 
+#if !defined(KEEL_WASM_MINIMAL) && (defined(__APPLE__) || defined(__linux__))
+static const char* discovery_image_name(const char* path) {
+    /* Keep a usable symbol-store name even if a long worktree path does
+     * not fit in the frozen record. */
+    if (strlen(path) < KEEL_DEBUG_IMAGE_NAME_SIZE) return path;
+    const char* basename = strrchr(path, '/');
+    return basename && basename[1] ? basename + 1 : path;
+}
+#endif
+
 #if defined(__APPLE__)
 static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
     static const char digits[] = "0123456789abcdef";
@@ -280,7 +291,11 @@ static void scan_macho_image(const struct mach_header* header, const char* path,
     const uintptr_t runtime_base = (uintptr_t)header;
     const uint64_t slide = text_vmaddr < runtime_base ? runtime_base - text_vmaddr : 0;
     const uint64_t size = high > text_vmaddr ? high - text_vmaddr : 0;
-    (void)publish_image(path && *path ? path : "<image>", runtime_base, size, slide, build_id, flags);
+    const char* name = path && *path ? path : "<image>";
+#if !defined(KEEL_WASM_MINIMAL)
+    name = discovery_image_name(name);
+#endif
+    (void)publish_image(name, runtime_base, size, slide, build_id, flags);
 }
 
 static void discover_images(void) {
@@ -330,7 +345,8 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
                 const uint8_t* desc = name + name_size;
                 if (name + name_size + desc_size > end) break;
                 if (header_note->n_type == 3 /* NT_GNU_BUILD_ID */ && header_note->n_namesz == 4 &&
-                    memcmp(name, "GNU", 3) == 0 && header_note->n_descsz <= 32) {
+                    memcmp(name, "GNU", 3) == 0 &&
+                    header_note->n_descsz <= (sizeof(build_id) - 1) / 2) {
                     hex_bytes(build_id, sizeof(build_id), desc, header_note->n_descsz);
                 }
                 note = desc + desc_size;
@@ -338,14 +354,22 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
         }
     }
     if (low == UINT64_MAX || high <= low) return 0;
+#if !defined(KEEL_WASM_MINIMAL)
+    char path[PATH_MAX] = {0};
+#else
     char path[KEEL_DEBUG_IMAGE_NAME_SIZE] = {0};
+#endif
     const char* name = info->dlpi_name;
     if (!name || !*name) {
         const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
         if (length > 0) path[length] = '\0';
         name = path;
     }
-    (void)publish_image(name && *name ? name : "<main>", low, high - low, info->dlpi_addr, build_id,
+    name = name && *name ? name : "<main>";
+#if !defined(KEEL_WASM_MINIMAL)
+    name = discovery_image_name(name);
+#endif
+    (void)publish_image(name, low, high - low, info->dlpi_addr, build_id,
                         info->dlpi_name && *info->dlpi_name ? 0 : KEEL_DEBUG_IMAGE_MAIN);
     ++linux_discovered;
     return 0;
