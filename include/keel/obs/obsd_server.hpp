@@ -12,6 +12,9 @@ struct ObsdConfig {
     std::size_t max_instances = 64;
     std::size_t max_tokens = 16384;
     std::chrono::milliseconds uds_timeout{100};
+    // Optional audit write implementation. It receives the opened log fd and
+    // returns the number of bytes written, or -1 on failure.
+    std::function<std::ptrdiff_t(int, std::string_view)> audit_write;
 };
 
 class ObsdServer {

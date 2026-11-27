@@ -521,7 +521,9 @@ public:
             default:
                 check(false, "unexpected opcode");
         }
-        return encode_frame({frame->opcode, 0, frame->request_id + wrong_request_id, status,
+        const auto flags = frame->opcode == Opcode::open_lease
+            ? (opens == 1 ? KEEL_OBS_WIRE_LEASE_FRESH : KEEL_OBS_WIRE_LEASE_REPLAYED) : 0;
+        return encode_frame({frame->opcode, flags, frame->request_id + wrong_request_id, status,
                              Bytes(payload).first(size)}, reply);
     }
 private:
@@ -766,11 +768,18 @@ void test_expired_lease_reply() {
           inspect(replay, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>() <= 2000,
           "idempotent replay ignored the returned deadline");
     peer.expire_on_reply = true;
-    check(client.open_lease({10, instructions}, 20'000, key).status == Status::expired && peer.closes == 1,
-          "expired lease reply did not trigger a close");
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::expired && peer.closes == 0,
+          "expired replay closed the remote lease");
     const auto calls = peer.calls;
     check(client.causal_slice(lease_id, tag, 2048).status == Status::expired && peer.calls == calls,
           "expired lease reply left the lease usable");
+
+    const auto fresh_audit = temp.path / "fresh.jsonl";
+    Peer fresh_peer(fresh_audit);
+    fresh_peer.expire_on_reply = true;
+    Client fresh(fresh_peer, fixture_credentials(), fresh_audit);
+    check(fresh.open_lease({10, instructions}, 20'000, key).status == Status::expired && fresh_peer.closes == 1,
+          "expired fresh admission did not trigger a close");
 }
 
 void test_stub_ring_fallback() {

@@ -1,4 +1,5 @@
 #include "keel/obs/obsd_server.hpp"
+#include "keel/sema/json.hpp"
 
 #include <iostream>
 
@@ -9,6 +10,9 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -16,6 +20,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,6 +31,8 @@ extern char** environ;
 namespace {
 
 using namespace keel::obs;
+using keel::sema::Json;
+using keel::sema::JsonReader;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
@@ -233,56 +242,326 @@ struct Daemon {
     }
 };
 
+constexpr std::uint64_t alpha_poll_id = 900;
+constexpr std::uint64_t beta_poll_id = 901;
+constexpr std::uint64_t alpha_close_id = 902;
+constexpr std::uint64_t beta_close_id = 903;
+
+Frame exchange_request(Transport& transport, Opcode opcode, std::uint64_t id,
+                       std::span<const std::byte> payload, std::span<std::byte> response) {
+    std::array<std::byte, header_size + sizeof(keel_obs_poll_req_t)> request;
+    const auto length = encode_frame({opcode, 0, id, Status::ok, payload}, request);
+    CHECK(length);
+    const auto count = transport.exchange(std::span(request).first(*length), response);
+    CHECK(count);
+    const auto frame = decode_frame(response.first(*count));
+    CHECK(frame && frame->opcode == opcode && !frame->flags && frame->request_id == id &&
+          frame->status == Status::ok);
+    return *frame;
+}
+
 void verify_ring(MtlsClientTransport& transport, const Credentials& auth, std::uint64_t lease,
-                 std::uint64_t expected_entity) {
+                 std::uint64_t request_id, std::uint64_t expected_entity) {
     keel_obs_poll_req_t payload{};
     std::memcpy(payload.auth.build_id, auth.build_id.data(), auth.build_id.size());
     std::memcpy(payload.auth.token, auth.token.data(), auth.token.size());
     payload.lease_id = lease;
     payload.limit = KEEL_OBS_PAGE_MAX;
-    constexpr auto request_id = 900;
-    std::array<std::byte, header_size + sizeof(payload)> request;
-    const auto length = encode_frame({Opcode::poll_ring, 0, request_id, Status::ok,
-                                      std::as_bytes(std::span(&payload, 1))}, request);
-    CHECK(length);
 
     std::array<std::byte, max_frame> response;
-    const auto count = transport.exchange(std::span(request).first(*length), response);
-    CHECK(count);
-    const auto frame = decode_frame(std::span(response).first(*count));
-    CHECK(frame && frame->opcode == Opcode::poll_ring && !frame->flags &&
-          frame->request_id == request_id && frame->status == Status::ok);
+    const auto frame = exchange_request(transport, Opcode::poll_ring, request_id,
+                                        std::as_bytes(std::span(&payload, 1)), response);
     keel_obs_page_t page{};
-    CHECK(frame->payload.size() == offsetof(keel_obs_page_t, records) + sizeof(page.records[0]));
-    std::memcpy(&page, frame->payload.data(), frame->payload.size());
+    CHECK(frame.payload.size() == offsetof(keel_obs_page_t, records) + sizeof(page.records[0]));
+    std::memcpy(&page, frame.payload.data(), frame.payload.size());
     CHECK(page.count == 1 && page.dropped == 0 && page.records[0].entity_id == expected_entity);
 }
 
-void check_audit(const fs::path& file) {
-    std::ifstream log(file);
-    CHECK(log);
-    std::string line;
-    bool pending = false;
-    bool admitted = false;
-    bool closed = false;
-    bool polled = false;
-    while (std::getline(log, line)) {
-        CHECK(line.starts_with("{\"timestamp_ns\":") && line.ends_with('}'));
-        CHECK(line.contains("\"peer_cn\":\"keel-agent\"") && line.contains("\"request_id\":"));
-        if (line.contains("\"instance_id\":\"alpha.sock\"") && line.contains("\"opcode\":\"OpenLease\"")) {
-            pending |= line.contains("\"status\":\"pending\"");
-            admitted |= line.contains("\"status\":\"ok\"");
+void verify_close(MtlsClientTransport& transport, const Credentials& auth, std::uint64_t lease,
+                  std::uint64_t request_id) {
+    keel_obs_close_req_t payload{};
+    std::memcpy(payload.auth.build_id, auth.build_id.data(), auth.build_id.size());
+    std::memcpy(payload.auth.token, auth.token.data(), auth.token.size());
+    payload.lease_id = lease;
+    std::array<std::byte, header_size> response;
+    CHECK(exchange_request(transport, Opcode::close_lease, request_id,
+                           std::as_bytes(std::span(&payload, 1)), response).payload.empty());
+}
+
+bool check_audit(std::istream& log) {
+    std::map<std::uint64_t, std::set<std::string>> pending;
+    std::set<std::string> admitted;
+    std::set<std::pair<std::string, std::uint64_t>> closed;
+    std::set<std::pair<std::string, std::uint64_t>> polled;
+    try {
+        for (std::string line; std::getline(log, line);) {
+            if (log.eof()) return false;
+            const auto record = JsonReader(line).read();
+            const auto id = record.at("request_id").number<std::uint64_t>();
+            const auto opcode = record.at("opcode").text();
+            const auto status = record.at("status").text();
+            const auto instance = record.at("instance_id").text();
+            if (!id || !record.at("timestamp_ns").number<std::uint64_t>() ||
+                record.at("peer_cn").text() != "keel-agent" || opcode.empty() || status.empty() ||
+                !std::holds_alternative<std::string>(record.at("instance_id").value)) return false;
+
+            if (opcode == "OpenLease") {
+                if (status == "pending") {
+                    pending[*id].insert(instance);
+                } else {
+                    const auto paired = pending[*id].erase(instance);
+                    if (status == "ok") {
+                        if (!paired) return false;
+                        admitted.insert(instance);
+                    }
+                }
+            }
+            if (opcode == "CloseLease" && status == "ok") closed.emplace(instance, *id);
+            if (opcode == "PollRing" && status == "ok") polled.emplace(instance, *id);
         }
-        polled |= line.contains("\"instance_id\":\"beta.sock\"") &&
-                  line.contains("\"opcode\":\"PollRing\"") && line.contains("\"request_id\":900") &&
-                  line.contains("\"status\":\"ok\"");
-        closed |= line.contains("\"instance_id\":\"alpha.sock\"") &&
-                  line.contains("\"opcode\":\"CloseLease\"") && line.contains("\"status\":\"ok\"");
+    } catch (const std::runtime_error&) {
+        return false;
     }
-    CHECK(pending && admitted && closed && polled);
+
+    return log.eof() && admitted.contains("alpha.sock") && admitted.contains("beta.sock") &&
+           closed == decltype(closed){{"alpha.sock", alpha_close_id}, {"beta.sock", beta_close_id}} &&
+           polled.contains({"alpha.sock", alpha_poll_id}) && polled.contains({"beta.sock", beta_poll_id});
+}
+
+void verify_audit_pairing() {
+    const auto record = [](std::string_view instance, std::string_view opcode, std::uint64_t id,
+                           std::string_view status) {
+        return "{\"timestamp_ns\":1,\"peer_cn\":\"keel-agent\",\"instance_id\":\"" + std::string(instance) +
+               "\",\"opcode\":\"" + std::string(opcode) + "\",\"request_id\":" + std::to_string(id) +
+               ",\"status\":\"" + std::string(status) + "\"}\n";
+    };
+    const auto audit = record("alpha.sock", "OpenLease", 1, "pending") +
+                       record("beta.sock", "OpenLease", 2, "pending") +
+                       record("beta.sock", "OpenLease", 2, "ok") +
+                       record("alpha.sock", "PollRing", alpha_poll_id, "ok") +
+                       record("beta.sock", "PollRing", beta_poll_id, "ok") +
+                       record("alpha.sock", "CloseLease", alpha_close_id, "ok") +
+                       record("beta.sock", "CloseLease", beta_close_id, "ok");
+    std::istringstream matching(audit + record("alpha.sock", "OpenLease", 1, "ok"));
+    std::istringstream mismatched(audit + record("alpha.sock", "OpenLease", 3, "ok"));
+    CHECK(check_audit(matching));
+    CHECK(!check_audit(mismatched));
+}
+
+void verify_retry_after_audit_failure(ObsdConfig config, const Certs& certs,
+                                      const Target& target) {
+    config.audit_log = certs.dir / "retry.jsonl";
+    unsigned results = 0;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"opcode\":\"OpenLease\"") && line.contains("\"status\":\"ok\"") &&
+            ++results == 2) return -1;
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    Client client(tls, target.credentials, certs.dir / "retry-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{3}};
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.open_lease(plan, 4000, key).status == Status::denied);
+    CHECK(target.emit(17) == KEEL_OBS_EMIT_RECORDED);
+    const auto retry = client.open_lease(plan, 4000, key);
+    CHECK(retry.status == Status::ok && retry.lease_id == lease.lease_id);
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+}
+
+void verify_expired_translated_replay(ObsdConfig config, const Certs& certs, const Target& target) {
+    config.audit_log = certs.dir / "translated-replay.jsonl";
+    unsigned results = 0;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"opcode\":\"OpenLease\"") && line.contains("\"status\":\"ok\"") &&
+            ++results == 2) {
+            // Leave real time on the target lease, but less than this round trip.
+            std::this_thread::sleep_for(2700ms);
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock", 6s);
+    Client client(tls, target.credentials, certs.dir / "translated-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{4}};
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.open_lease(plan, 4000, key).status == Status::expired);
+    CHECK(target.emit(17) == KEEL_OBS_EMIT_RECORDED);
+
+    std::ifstream log(config.audit_log);
+    CHECK(log);
+    for (std::string line; std::getline(log, line);) {
+        CHECK(!line.contains("\"opcode\":\"CloseLease\""));
+    }
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+}
+
+struct TestSocket {
+    int fd;
+    ~TestSocket() { if (fd >= 0) ::close(fd); }
+};
+
+sockaddr_un socket_address(const fs::path& path) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    CHECK(path.native().size() < sizeof(address.sun_path));
+    std::memcpy(address.sun_path, path.c_str(), path.native().size() + 1);
+#ifdef __APPLE__
+    address.sun_len = sizeof(address);
+#endif
+    return address;
+}
+
+void verify_pinned_socket_directory(ObsdConfig config, const Certs& certs) {
+    const auto parent = certs.dir / "ancestor";
+    config.uds_dir = parent / "uds";
+    CHECK(fs::create_directories(config.uds_dir));
+    CHECK(::chmod(parent.c_str(), 0777) == 0);
+    bool rejected_ancestor = false;
+    try {
+        const ObsdServer unsafe(config);
+    } catch (const std::runtime_error& error) {
+        rejected_ancestor = std::string_view(error.what()).contains("trusted UDS ancestors");
+    }
+    CHECK(rejected_ancestor);
+
+    CHECK(::chmod(parent.c_str(), 01777) == 0);
+    const Target original(config.uds_dir / "alpha.sock", 0x33, true);
+    const auto replacement = parent / "replacement";
+    CHECK(fs::create_directory(replacement));
+    const auto replacement_path = replacement / "alpha.sock";
+    const TestSocket impostor{::socket(AF_UNIX, SOCK_STREAM, 0)};
+    CHECK(impostor.fd >= 0);
+    const auto address = socket_address(replacement_path);
+    CHECK(::bind(impostor.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    CHECK(::chmod(replacement_path.c_str(), 0600) == 0);
+    CHECK(::listen(impostor.fd, 1) == 0);
+
+    config.audit_log = certs.dir / "directory-swap.jsonl";
+    std::atomic<bool> swapped = false;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"status\":\"pending\"")) {
+            std::error_code error;
+            fs::rename(config.uds_dir, parent / "original", error);
+            if (error) return -1;
+            fs::rename(replacement, config.uds_dir, error);
+            if (error) return -1;
+            swapped = true;
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    Client client(tls, original.credentials, certs.dir / "directory-swap-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{1}};
+    CHECK(client.open_lease(plan, 4000, key).status == Status::unavailable);
+    CHECK(swapped);
+    CHECK(original.emit(17) == KEEL_OBS_EMIT_INACTIVE);
+
+    pollfd descriptor{impostor.fd, POLLIN, 0};
+    const auto ready = ::poll(&descriptor, 1, 0);
+    CHECK(ready >= 0);
+    if (ready > 0) {
+        const TestSocket peer{::accept(impostor.fd, nullptr, nullptr)};
+        CHECK(peer.fd >= 0);
+        std::byte received;
+        CHECK(::recv(peer.fd, &received, sizeof(received), MSG_DONTWAIT) == 0);
+    }
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream input(path);
+    CHECK(input);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::size_t count_json_records(const std::string& text) {
+    CHECK(text.ends_with('\n'));
+    std::istringstream log(text);
+    std::size_t count = 0;
+    for (std::string line; std::getline(log, line);) {
+        CHECK(std::holds_alternative<Json::Object>(JsonReader(line).read().value));
+        ++count;
+    }
+    return count;
+}
+
+void verify_audit_append_recovery(ObsdConfig config, const Certs& certs, const Target& target) {
+    config.audit_log = certs.dir / "recovery.jsonl";
+    const std::string complete = "{\"status\":\"existing\"}\n";
+    write_file(config.audit_log, complete + "{\"status\":\"" + std::string(5000, 'x'));
+    std::atomic<bool> short_write = false;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"status\":\"pending\"") && short_write.exchange(false)) {
+            const auto half = line.size() / 2;
+            const auto written = ::write(fd, line.data(), half);
+            CHECK(written == static_cast<std::ptrdiff_t>(half));
+            return written;
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    CHECK(cluster_overview(tls, 8192).status == Status::ok);
+    const auto repaired = read_file(config.audit_log);
+    CHECK(repaired.starts_with(complete) && count_json_records(repaired) == 2);
+
+    Client client(tls, target.credentials, certs.dir / "recovery-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{5}};
+    short_write = true;
+    CHECK(client.open_lease(plan, 4000, key).status == Status::denied);
+    CHECK(!short_write && target.emit(17) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(read_file(config.audit_log) == repaired);
+
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+    CHECK(count_json_records(read_file(config.audit_log)) == 5);
+}
+
+void verify_utf8_instance_names(ObsdConfig config, const Certs& certs) {
+    config.uds_dir = certs.dir / "utf8";
+    config.audit_log = certs.dir / "utf8.jsonl";
+    CHECK(fs::create_directory(config.uds_dir));
+    const std::string valid_name = "\xc3\x83.sock";
+    const std::string invalid_name = "\xc3.sock";
+    const Target valid(config.uds_dir / valid_name, 0x44, true);
+
+    const auto invalid_path = config.uds_dir / invalid_name;
+    const auto address = socket_address(invalid_path);
+    const TestSocket invalid{::socket(AF_UNIX, SOCK_STREAM, 0)};
+    CHECK(invalid.fd >= 0);
+    if (::bind(invalid.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+        CHECK(::chmod(invalid_path.c_str(), 0600) == 0);
+        CHECK(::listen(invalid.fd, 1) == 0);
+    } else {
+        // Filesystems such as APFS reject malformed UTF-8 at bind time.
+        CHECK(errno == EILSEQ);
+    }
+
+    const Daemon daemon(config);
+    MtlsClientTransport valid_tls(daemon.endpoint, certs.credentials("trusted"), valid_name);
+    const auto catalog = cluster_overview(valid_tls, 8192);
+    CHECK(catalog.status == Status::ok);
+    const auto json = JsonReader(catalog.json).read();
+    const auto& instances = json.at("data").at("instances").items();
+    CHECK(instances.size() == 1 && instances.front().at("instance_id").text() == valid_name);
+    CHECK(instances.front().at("status").text() == "ok");
+    Client client(valid_tls, valid.credentials, certs.dir / "utf8-client.jsonl");
+    CHECK(client.overview(3000).status == Status::ok);
+
+    for (const std::string_view invalid_id : {invalid_name.c_str(), "\xc0\xaf.sock",
+                                             "\xed\xa0\x80.sock", "\xf4\x90\x80\x80.sock"}) {
+        MtlsClientTransport invalid_tls(daemon.endpoint, certs.credentials("trusted"), std::string(invalid_id));
+        Client bad(invalid_tls, valid.credentials, certs.dir / "utf8-client.jsonl");
+        CHECK(bad.overview(3000).status == Status::bad_request);
+    }
 }
 
 void run_suite() {
+    verify_audit_pairing();
     const TempDir temp;
     const Certs certs(temp.path);
     const auto uds_dir = temp.path / "uds";
@@ -347,14 +626,14 @@ void run_suite() {
     CHECK(drill.status == Status::ok && drill.tokens_used <= 1500 && drill.json.contains("\"entity_id\":17"));
     const auto slice = first.causal_slice(first_lease.lease_id, 42, 1500);
     CHECK(slice.status == Status::ok && slice.tokens_used <= 1500 && slice.json.contains("task_handoff"));
-    verify_ring(alpha_tls, alpha.credentials, first_lease.lease_id, 17);
-    verify_ring(beta_tls, beta.credentials, second_lease.lease_id, 99);
-    CHECK(first.close_lease(first_lease.lease_id).status == Status::ok);
+    verify_ring(alpha_tls, alpha.credentials, first_lease.lease_id, alpha_poll_id, 17);
+    verify_ring(beta_tls, beta.credentials, second_lease.lease_id, beta_poll_id, 99);
+    verify_close(alpha_tls, alpha.credentials, first_lease.lease_id, alpha_close_id);
     CHECK(alpha.emit(18) == KEEL_OBS_EMIT_INACTIVE && beta.emit(100) == KEEL_OBS_EMIT_RECORDED);
     const auto ring_slice = second.causal_slice(second_lease.lease_id, 42, 2000);
     CHECK(ring_slice.status == Status::partial && ring_slice.tokens_used <= 2000 &&
           ring_slice.json.contains("scheduler_snapshot"));
-    CHECK(second.close_lease(second_lease.lease_id).status == Status::ok);
+    verify_close(beta_tls, beta.credentials, second_lease.lease_id, beta_close_id);
 
     MtlsClientTransport untrusted(daemon.endpoint, certs.credentials("untrusted"));
     MtlsClientTransport no_cert(daemon.endpoint, {{}, {}, certs.file("trusted-ca.pem")});
@@ -365,7 +644,14 @@ void run_suite() {
     // A valid exchange after the failures synchronizes with the serial listener.
     CHECK(cluster_overview(alpha_tls, 8192).status == Status::ok);
     CHECK(daemon.rejected == 3);
-    check_audit(config.audit_log);
+    std::ifstream audit(config.audit_log);
+    CHECK(check_audit(audit));
+
+    verify_retry_after_audit_failure(config, certs, alpha);
+    verify_expired_translated_replay(config, certs, alpha);
+    verify_pinned_socket_directory(config, certs);
+    verify_audit_append_recovery(config, certs, alpha);
+    verify_utf8_instance_names(config, certs);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));
