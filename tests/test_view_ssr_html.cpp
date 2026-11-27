@@ -240,7 +240,7 @@ void test_static_css_and_ssg() {
     check(html.find("</img>") == html.npos && html.find("</input>") == html.npos);
     for (const auto declaration : {"background-color:#112233ff", "color:#010203ff", "flex-direction:column",
                                    "flex-direction:row", "gap:12px", "padding:16px", "margin:0",
-                                   "flex-grow:1", "border-radius:5px", "border-width:1px", "border-style:solid",
+                                   "flex:1", "border-radius:5px", "border-width:1px", "border-style:solid",
                                    "border-color:#405060ff", "opacity:0.5", "box-shadow:0 2px 8px #0003",
                                    "align-items:center", "justify-content:space-between", "width:200px",
                                    "height:42px", "overflow:auto", "contain:size layout}",
@@ -455,9 +455,14 @@ void test_css_string_safety() {
     auto html = render(compiled, {.state = bytes(invalid)});
     check(occurrences(html, "</style>") == 1 && html.find("<script>") == html.npos);
     check(html.find("style=\"\"") != html.npos);
-    const auto safe = german_string("translate(12px, 3px)");
+    for (const auto attack : {"expression(alert(1))"sv, "url(//example.test)"sv,
+                              "translate(expression(alert(1)))"sv}) {
+        const auto unsafe = german_string(attack);
+        check(render(compiled, {.state = bytes(unsafe)}).find("style=\"\"") != html.npos);
+    }
+    const auto safe = german_string("translate(12px, 3px) rotateX(30deg)");
     html = render(compiled, {.state = bytes(safe)});
-    check(html.find("style=\"transform:translate(12px, 3px);\"") != html.npos);
+    check(html.find("style=\"transform:translate(12px, 3px) rotateX(30deg);\"") != html.npos);
     hir.templates[0].nodes[0].props = {prop(Transform, literal("translate(0);</style><script>"))};
     rejects([&] { (void)compile_view_hir_to_ssr(hir, {.inline_critical_css = true}); });
 }

@@ -295,7 +295,7 @@ constexpr CssProperty css_property(PropertyId id) {
         case Padding: return {"padding", Pixels};
         case Margin: return {"margin", Pixels};
         case Gap: return {"gap", Pixels};
-        case Flex: return {"flex-grow", Scalar};
+        case Flex: return {"flex", Scalar};
         case Direction: return {"flex-direction", Keyword, directions};
         case Align: return {"align-items", Keyword, alignments};
         case Justify: return {"justify-content", Keyword, justifications};
@@ -306,13 +306,34 @@ constexpr CssProperty css_property(PropertyId id) {
     }
 }
 
-// Transform is the only CSS property backed by a string in ViewHIR. Its value
-// cannot introduce a declaration or an HTML delimiter.
+// Only transform functions with flat arguments can reach the stylesheet.
 bool safe_transform(std::string_view value) noexcept {
-    return !value.empty() && std::ranges::all_of(value, [](unsigned char ch) {
-        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-               (ch >= '0' && ch <= '9') || std::string_view(" +-,.()%").find(ch) != std::string_view::npos;
-    });
+    constexpr std::array functions{"matrix"sv, "matrix3d"sv, "perspective"sv, "rotate"sv, "rotate3d"sv,
+                                   "rotatex"sv, "rotatey"sv, "rotatez"sv, "scale"sv, "scale3d"sv,
+                                   "scalex"sv, "scaley"sv, "scalez"sv, "skew"sv, "skewx"sv, "skewy"sv,
+                                   "translate"sv, "translate3d"sv, "translatex"sv, "translatey"sv, "translatez"sv};
+    const auto first = value.find_first_not_of(' ');
+    if (first == value.npos) return false;
+    value = value.substr(first, value.find_last_not_of(' ') - first + 1);
+    if (value.size() == 4 && ascii_prefix(value, "none")) return true;
+    while (!value.empty()) {
+        const auto left = value.find('(');
+        if (left == value.npos) return false;
+        const auto name = value.substr(0, left);
+        if (std::ranges::none_of(functions, [name](std::string_view known) {
+                return name.size() == known.size() && ascii_prefix(name, known);
+            })) return false;
+        const auto right = value.find(')', left + 1);
+        if (right == value.npos || right == left + 1) return false;
+        const auto args = value.substr(left + 1, right - left - 1);
+        if (!std::ranges::all_of(args, [](unsigned char ch) {
+                return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                       (ch >= '0' && ch <= '9') || " +-,.%"sv.find(ch) != std::string_view::npos;
+            })) return false;
+        value.remove_prefix(right + 1);
+        while (value.starts_with(' ')) value.remove_prefix(1);
+    }
+    return true;
 }
 
 template<class Write>
