@@ -63,6 +63,26 @@ static int64_t after(int64_t ns) {
     return static_cast<int64_t>(keel_monotonic_now_ns()) + ns;
 }
 
+static void test_shutdown_deadline_order() {
+    keel_shutdown_t early, late;
+    keel_shutdown_init(&early);
+    keel_shutdown_init(&late);
+    keel_shutdown_trigger(&early);
+    check(keel_shutdown_is_triggered(&early, 0), "early shutdown is observable");
+
+    const auto deadline = after(1);
+    while (after(0) < deadline) std::this_thread::yield();
+    check(!keel_shutdown_is_triggered(&late, 0), "late shutdown is open after the deadline");
+    keel_shutdown_trigger(&late);
+
+    keel_cancel_state_t cancel;
+    keel_cancel_init(&cancel, nullptr, deadline);
+    check(keel_shutdown_wait(&early, &cancel, after(second)) == KEEL_WAIT_OK,
+          "early shutdown survives delayed registration past the effective deadline");
+    check(keel_shutdown_wait(&late, &cancel, after(second)) == KEEL_SYNC_WAIT_TIMED_OUT,
+          "late shutdown misses the effective deadline");
+}
+
 static void announce_park(void* arg, keel_switch_stage_t stage) {
     if (stage == KEEL_SWITCH_BEFORE_PARK) keel_completion_signal(static_cast<keel_completion_t*>(arg));
 }
@@ -2456,6 +2476,7 @@ int main() {
     test_shared_lock_auto_poisoning();
 #endif
     test_cancel_subscriptions();
+    test_shutdown_deadline_order();
     test_sticky_cancel_and_shields();
     test_cancel_subscription_outlives_task();
     test_task_cancel_after_triggering_current_token();

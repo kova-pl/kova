@@ -395,6 +395,9 @@ struct keel_carrier_wait_queue {
 bool keel_wait_op_init(keel_wait_op_t* op);
 void keel_wait_op_destroy(keel_wait_op_t* op);
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns);
+/* On an unnotified return, let the resource settle expiry before the op does. */
+keel_wait_outcome_t keel_wait_op_park_with_expiry(keel_wait_op_t* op, uint64_t deadline_ns,
+                                                 void (*expire)(void*), void* arg);
 keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op);
 /* Called with op->gate held. On success the caller owns the returned
  * notification and must wake and release it after dropping its locks. */

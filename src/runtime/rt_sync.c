@@ -308,6 +308,7 @@ struct sync_waiter {
     keel_carrier_wait_node_t embedded;
     sync_source_t* source;
     const void* owner;
+    const keel_shutdown_t* shutdown;
     sync_apply_fn apply;
     void* data;
     size_t arm;
@@ -432,7 +433,13 @@ static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
     w->node->owner_ctx = w;
 }
 
-static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retired) {
+/* Shutdown publication, polling and expiry share the source gate. The
+ * recorded time orders the transition even if registration or wake is late. */
+static bool shutdown_ready_locked(const keel_shutdown_t* shutdown, uint64_t deadline) {
+    return shutdown->completion.completed && (!deadline || shutdown->triggered_at_ns < deadline);
+}
+
+static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool expired, bool* retired) {
     keel_wait_op_t* op = waiter->node->op;
     keel_carrier_waker_t notification = {0};
     static const sync_limits_t no_limits;
@@ -440,9 +447,17 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     const sync_limits_t* limits = request ? &request->limits : &no_limits;
     size_t arm = KEEL_WAIT_NO_ARM;
     keel_wait_outcome_t outcome = sync_interrupted(limits, &arm);
+    if (expired && outcome == KEEL_WAIT_PENDING) outcome = KEEL_WAIT_TIMED_OUT;
     keel_wait_gate_lock(&op->gate);
     if (op->outcome == KEEL_WAIT_PENDING) {
-        if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
+        if (waiter->shutdown) {
+            if (outcome != KEEL_WAIT_CANCELED && shutdown_ready_locked(waiter->shutdown, limits->deadline)) {
+                outcome = KEEL_WAIT_COMPLETED;
+                arm = waiter->arm;
+            }
+        } else if (outcome == KEEL_WAIT_PENDING) {
+            outcome = sync_try_apply(waiter, &arm);
+        }
         if (outcome != KEEL_WAIT_PENDING) {
             notification = keel_wait_op_claim_locked(op, outcome, arm, 0);
         }
@@ -476,7 +491,7 @@ static void sync_pump_unlock(sync_source_t* source, const void* owner) {
             sync_waiter_t* waiter = node->owner_ctx;
             if (waiter->owner == owner) {
                 bool retired;
-                keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+                keel_carrier_waker_t notification = sync_claim_ready(waiter, false, &retired);
                 if (retired) sync_retire(waiter);
                 if (notification.target) notifications[count++] = notification;
             }
@@ -500,7 +515,7 @@ static void sync_register(sync_waiter_t* waiter) {
 static keel_carrier_waker_t sync_register_ready_locked(sync_waiter_t* waiter,
                                                         keel_carrier_wait_queue_t* queue) {
     bool retired;
-    keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+    keel_carrier_waker_t notification = sync_claim_ready(waiter, false, &retired);
     if (retired) sync_retire(waiter);
     else keel_carrier_wait_queue_push(queue, waiter->node);
     return notification;
@@ -520,6 +535,25 @@ typedef struct {
     channel_transfer_t transfer;
     bool has_transfer;
 } sync_frame_t;
+
+static void sync_shutdown_expire(void* arg) {
+    sync_waiter_t* waiter = arg;
+    keel_os_mutex_lock(&waiter->source->gate);
+    bool retired;
+    keel_carrier_waker_t notification = sync_claim_ready(waiter, true, &retired);
+    if (retired && waiter->node->queue) sync_retire(waiter);
+    keel_os_mutex_unlock(&waiter->source->gate);
+    sync_notify(notification);
+}
+
+static keel_wait_outcome_t sync_park(sync_waiter_t* waiter, sync_request_t* request) {
+    if (request->limits.uninterruptible) return keel_wait_op_park_uninterruptible(request->op);
+    if (waiter->shutdown) {
+        return keel_wait_op_park_with_expiry(request->op, request->limits.deadline,
+                                             sync_shutdown_expire, waiter);
+    }
+    return keel_wait_op_park(request->op, request->limits.deadline);
+}
 
 static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_t limits,
                                              void (*register_waiter)(sync_waiter_t*),
@@ -543,9 +577,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(waiter);
-        keel_wait_outcome_t outcome = limits.uninterruptible
-            ? keel_wait_op_park_uninterruptible(request.op)
-            : keel_wait_op_park(request.op, limits.deadline);
+        keel_wait_outcome_t outcome = sync_park(waiter, &request);
         sync_unregister(waiter);
         sync_unsubscribe(&registration);
         keel_wait_op_destroy(request.op);
@@ -583,9 +615,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &frame->request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(&frame->waiter);
-        keel_wait_outcome_t outcome = limits.uninterruptible
-            ? keel_wait_op_park_uninterruptible(frame->request.op)
-            : keel_wait_op_park(frame->request.op, limits.deadline);
+        keel_wait_outcome_t outcome = sync_park(&frame->waiter, &frame->request);
         sync_unregister(&frame->waiter);
         sync_unsubscribe(&registration);
         if (outcome == KEEL_WAIT_COMPLETED && frame->has_transfer &&
@@ -773,7 +803,7 @@ static void chan_pump_unlock(keel_mpmc_chan_t* ch) {
                 ((channel_transfer_t*)recv->data)->wait_order <= UINT64_MAX / 2);
             sync_waiter_t* waiter = receive ? recv : send;
             bool retired;
-            keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+            keel_carrier_waker_t notification = sync_claim_ready(waiter, false, &retired);
             if (retired) sync_retire(waiter);
             else blocked |= receive ? 1u : 2u;
             if (notification.target) {
@@ -1447,15 +1477,48 @@ keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_
 
 void keel_shutdown_init(keel_shutdown_t* shutdown) {
     keel_completion_init(&shutdown->completion);
+    shutdown->triggered_at_ns = 0;
 }
 
+keel_shutdown_t* keel_shutdown_create(void) {
+    keel_shutdown_t* shutdown = malloc(sizeof(*shutdown));
+    if (shutdown) keel_shutdown_init(shutdown);
+    return shutdown;
+}
+
+void keel_shutdown_destroy(keel_shutdown_t* shutdown) { free(shutdown); }
+
 void keel_shutdown_trigger(keel_shutdown_t* shutdown) {
-    keel_completion_signal(&shutdown->completion);
+    keel_completion_t* completion = &shutdown->completion;
+    sync_source_t* source = source_for(completion);
+    keel_os_mutex_lock(&source->gate);
+    if (completion->completed) {
+        keel_os_mutex_unlock(&source->gate);
+        return;
+    }
+    shutdown->triggered_at_ns = keel_monotonic_now_ns();
+    completion->completed = true;
+    sync_publish_unlock(source, completion, &completion->waiters);
+}
+
+bool keel_shutdown_is_triggered(const keel_shutdown_t* shutdown, int64_t deadline_ns) {
+    uint64_t deadline = deadline_ns > 0 ? sync_limits(keel_task_ambient_cancel(), deadline_ns).deadline : 0;
+    sync_source_t* source = source_for(&shutdown->completion);
+    keel_os_mutex_lock(&source->gate);
+    bool ready = shutdown_ready_locked(shutdown, deadline);
+    keel_os_mutex_unlock(&source->gate);
+    return ready;
 }
 
 keel_wait_status_t keel_shutdown_wait(keel_shutdown_t* shutdown, keel_cancel_state_t* cancel,
                                      int64_t deadline_ns) {
-    return keel_completion_wait(&shutdown->completion, cancel, deadline_ns);
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
+    sync_waiter_t waiter = {
+        .source = source_for(&shutdown->completion), .owner = &shutdown->completion,
+        .shutdown = shutdown, .arm = KEEL_WAIT_NO_ARM,
+    };
+    waiter.node = &waiter.embedded;
+    return sync_wait_blocking(&waiter, sync_limits(cancel, deadline_ns), sync_register, false, NULL);
 }
 
 typedef struct {

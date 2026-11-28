@@ -752,7 +752,8 @@ void keel_wait_op_destroy(keel_wait_op_t* op) {
 }
 
 static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns,
-                                        bool interruptible) {
+                                        bool interruptible,
+                                        void (*expire)(void*), void* arg) {
     bool pending;
     if (keel_wait_gate_trylock(&op->gate)) {
         pending = op->outcome == KEEL_WAIT_PENDING;
@@ -765,6 +766,7 @@ static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns
     bool notified = pending && (interruptible
         ? keel_coro_park_interruptible(op->waker, deadline_ns)
         : keel_coro_park_with_waker(op->waker, deadline_ns));
+    if (pending && !notified && expire && !keel_task_is_canceled()) expire(arg);
     keel_wait_gate_lock(&op->gate);
     if (pending && op->outcome == KEEL_WAIT_PENDING && !notified) {
         op->outcome = interruptible && keel_task_is_canceled() ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
@@ -775,11 +777,16 @@ static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns
 }
 
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
-    return wait_op_park(op, deadline_ns, true);
+    return wait_op_park(op, deadline_ns, true, NULL, NULL);
+}
+
+keel_wait_outcome_t keel_wait_op_park_with_expiry(keel_wait_op_t* op, uint64_t deadline_ns,
+                                                 void (*expire)(void*), void* arg) {
+    return wait_op_park(op, deadline_ns, true, expire, arg);
 }
 
 keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op) {
-    return wait_op_park(op, 0, false);
+    return wait_op_park(op, 0, false, NULL, NULL);
 }
 
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
