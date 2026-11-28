@@ -427,6 +427,63 @@ void test_recycled_stack_fp_state() {
     require(std::fesetround(original) == 0, "could not restore test FP state");
 }
 
+void test_recycled_fiber_lifetime() {
+    if (!keel_stack_can_cache_locally(nullptr)) return;
+    auto* local = keel_local_sched_create(0);
+    require(local != nullptr, "could not create fiber recycling scheduler");
+    struct Lease {
+        uintptr_t record = 0;
+        keel_stack_t* stack = nullptr;
+        keel_carrier_waker_t stale{};
+        bool retain_waker = false;
+    };
+    auto task = [](void* arg) {
+        auto& lease = *static_cast<Lease*>(arg);
+        require(!keel_task_is_canceled(), "a recycled record inherited cancellation");
+        auto* rec = keel_task_current_exec();
+        lease.record = reinterpret_cast<uintptr_t>(rec);
+        lease.stack = keel_exec_stack(rec);
+        if (lease.retain_waker) {
+            lease.stale = keel_coro_arm_waker();
+            require(lease.stale.target != nullptr, "could not arm retained waker");
+            keel_coro_disarm_waker(lease.stale);
+        }
+        keel_task_cancel_current();
+    };
+    auto run = [&](Lease& lease) {
+        require(keel_local_sched_spawn(local, task, &lease) == KEEL_SPAWN_OK &&
+                    keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 2 * second_ns),
+                "fiber recycling task did not drain");
+    };
+    Lease first{}, second{.retain_waker = true}, third{};
+    run(first);
+    run(second);
+    require(first.record == second.record && first.stack == second.stack,
+            "the same carrier did not reuse the record and its guarded stack");
+    run(third);
+    require(second.record != third.record && keel_carrier_waker_phase(second.stale) == KEEL_CARRIER_DONE,
+            "a retained waker outlived its fiber record");
+    keel_waker_wake(second.stale);
+
+    constexpr size_t burst = 10'000;
+    std::atomic<size_t> visits{0};
+    auto visit = [](void* arg) { static_cast<std::atomic<size_t>*>(arg)->fetch_add(1); };
+    for (size_t i = 0; i < burst; ++i) {
+        require(keel_local_sched_spawn(local, visit, &visits) == KEEL_SPAWN_OK, "fiber burst admission failed");
+    }
+    require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10 * second_ns) && visits == burst,
+            "fiber burst did not complete exactly once");
+    const auto idle = keel_local_sched_stack_stats(local);
+    require(idle.live_stacks == 0 && idle.cached_stacks <= 64 + KEEL_EXEC_CACHE_CAPACITY,
+            "fiber burst retained more than the cache bounds");
+    require(keel_local_sched_reclaim_idle_stacks(local) == idle.cached_stacks,
+            "idle reclaim missed a carrier stack");
+    run(third);
+    keel_local_sched_destroy(local);
+    keel_waker_wake(second.stale);
+    keel_waker_release(second.stale);
+}
+
 void acquire(std::binary_semaphore& semaphore, const char* message) {
     require(semaphore.try_acquire_for(10s), message);
 }
@@ -799,7 +856,7 @@ void test_work_stealing_and_stack_churn() {
     }
 
     auto stack_stats = keel_ws_sched_stack_stats(ws);
-    require(stack_stats.pool_reused > 0 && stack_stats.live_stacks == 0 && stack_stats.cached_stacks <= 64,
+    require(stack_stats.pool_reused > 0 && stack_stats.live_stacks == 0 && stack_stats.cached_stacks <= 64 + 4 * KEEL_EXEC_CACHE_CAPACITY,
             "stack pool reuse or live count was incorrect after task drain");
     check_drained(keel_ws_sched_stats(ws), 5 + batches * batch_size);
 
@@ -2204,6 +2261,7 @@ int main() {
     test_scheduler_deadlines();
     test_deadline_not_starved_by_yield();
     test_recycled_stack_fp_state();
+    test_recycled_fiber_lifetime();
     test_park_stress();
     test_work_stealing_and_stack_churn();
     test_isolate_migrates_after_park();
