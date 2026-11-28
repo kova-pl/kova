@@ -301,15 +301,10 @@ fn build_add_package_inputs(inputs: i64, directories: i64, path: String) -> bool
     return true
 }
 
-// Query the same compiler and project context used to build the artifact.
-// A compiler without dependency snapshots or with virtual inputs gets no
-// action-cache hit. Its normal build still runs and reports diagnostics.
-fn build_compile_inputs(step: BuildStep) -> i64 {
+fn build_compile_check_args(step: BuildStep) -> i64 {
     let args = svec_new()
     let _program = svec_push(args, svec_get(step.args, 0))
     let _check = svec_push(args, "check")
-    let _syntax = svec_push(args, "--syntax-only")
-    let _snapshot = svec_push(args, "--emit-sema-json")
     let mut i = 2
     while i < svec_len(step.args) {
         let arg = svec_get(step.args, i)
@@ -317,56 +312,126 @@ fn build_compile_inputs(step: BuildStep) -> i64 {
         let _arg = svec_push(args, arg)
         i += 1
     }
+    return args
+}
+
+fn build_analysis_source_key(step: BuildStep, scratch: String, virtual_files: i64) -> String {
+    let temp = build_cache_temp(build_path(scratch, "action-sources"), 384)
+    if !str_eq(temp.error, "") { return "" }
+    let closed = unsafe { keel_host_close(temp.file) } == 0
+    let args = build_compile_check_args(step)
+    let _emit = svec_push(args, "--emit-analysis=" ++ temp.path)
+    let process = if closed { build_spawn(args, step.env, step.cwd, -1, -1, -1) } else { -1 }
+    let source = if process >= 0 && build_wait(process) == 0 { build_read_text_file(temp.path, 134217728) } else { "" }
+    let _removed = unsafe { keel_host_unlink(temp.path) }
+    let doc = build_parse_data(source, "compiler source analysis", true)
+    let d = doc.data
+    let sources = build_field(d, doc.root, "sources")
+    if !str_eq(doc.error, "") || !build_one_of(build_field_text(d, doc.root, "schema"), "keel.analysis.v1|kovar.analysis.v1") ||
+        build_kind(d, sources) != BUILD_DATA_ARRAY { return "" }
+    let rows = build_children(d, sources)
+    if ivec_len(rows) == 0 { return "" }
+    let covered = svec_new()
+    let out = buf_new()
+    let mut i = 0
+    while i < ivec_len(rows) {
+        let row = ivec_get(rows, i)
+        let path = build_field_text(d, row, "path")
+        let digest = build_field_text(d, row, "content_sha256")
+        if str_eq(path, "") || !build_hex_digest(digest, 64) { return "" }
+        let _file = svec_push(covered, path)
+        build_option_frame(out, path)
+        build_option_frame(out, digest)
+        i += 1
+    }
+    i = 0
+    while virtual_files != 0 && i < svec_len(virtual_files) {
+        if build_string_index(covered, svec_get(virtual_files, i)) < 0 { return "" }
+        i += 1
+    }
+    return build_blake3_text(buf_as_str(out))
+}
+
+fn build_add_resolved_source(inputs: i64, path: String) -> bool {
+    if build_string_index(inputs, path) >= 0 { return true }
+    build_add_compile_input(inputs, path)
+    if build_ends(path, ".bmeta") {
+        let asset = str_slice(path, 0, str_len(path) - 6) ++ ".comptime"
+        let kind = build_file_stat(asset).kind
+        if kind == 1 { build_add_compile_input(inputs, asset) }
+        else if kind != 0 { return false }
+    }
+    return true
+}
+
+struct BuildCompileInputs { files: i64, virtual_key: String }
+
+// Syntax snapshots identify disk inputs cheaply. If the compiler supplied
+// sources through an overlay, hash the content it actually analyzed.
+fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs {
+    let invalid = BuildCompileInputs { files: 0, virtual_key: "" }
+    let args = build_compile_check_args(step)
+    let _syntax = svec_push(args, "--syntax-only")
+    let _snapshot = svec_push(args, "--emit-sema-json")
     let data = build_tool_output(args, step.env, step.cwd, 67108864)
-    if data == 0 { return 0 }
+    if data == 0 { return invalid }
     let source = build_byte_text(data, 0, build_bytes_len(data))
     build_bytes_drop(data)
     let snapshot = build_parse_data(source, "compiler source snapshot", true)
-    if !str_eq(snapshot.error, "") { return 0 }
+    if !str_eq(snapshot.error, "") { return invalid }
     let d = snapshot.data
     let files = build_field(d, snapshot.root, "files")
     let diagnostics = build_field(d, snapshot.root, "diagnostics")
     if build_kind(d, files) != BUILD_DATA_ARRAY || build_kind(d, diagnostics) != BUILD_DATA_ARRAY ||
-        ivec_len(build_children(d, diagnostics)) != 0 { return 0 }
+        ivec_len(build_children(d, diagnostics)) != 0 { return invalid }
     let entries = build_children(d, files)
-    if ivec_len(entries) == 0 { return 0 }
+    if ivec_len(entries) == 0 { return invalid }
 
     let inputs = svec_new()
     let directories = svec_new()
-    let main = build_normal_path(build_path(step.cwd, step.compile_source))
-    if !build_add_package_inputs(inputs, directories, main) { return 0 }
-    i = 0
+    let virtual_files = svec_new()
+    let main = build_normal_path(unsafe { keel_path_realpath(build_path(step.cwd, step.compile_source)) })
+    if str_eq(main, "") || !build_add_package_inputs(inputs, directories, main) { return invalid }
+    let mut i = 0
     while i < ivec_len(entries) {
         let file = ivec_get(entries, i)
         let display = build_field_text(d, file, "path")
-        if str_eq(display, "") { return 0 }
+        if str_eq(display, "") { return invalid }
         let path = build_normal_path(build_path(build_parent(main), display))
-        if build_file_stat(path).kind != 1 || !build_add_package_inputs(inputs, directories, path) { return 0 }
-        build_add_compile_input(inputs, path)
+        let kind = build_file_stat(path).kind
+        if !build_add_package_inputs(inputs, directories, path) { return invalid }
+        if kind == 0 {
+            let _virtual = svec_push(virtual_files, display)
+        } else if kind != 1 || !build_add_resolved_source(inputs, path) { return invalid }
         let imports = build_field(d, file, "import_decls")
-        if build_kind(d, imports) != BUILD_DATA_ARRAY { return 0 }
+        if build_kind(d, imports) != BUILD_DATA_ARRAY { return invalid }
         let children = build_children(d, imports)
         let mut j = 0
         while j < ivec_len(children) {
             let edge = ivec_get(children, j)
             let resolved = build_field_text(d, edge, "resolved_path")
             if str_eq(resolved, "") {
-                if !build_one_of(build_field_text(d, edge, "path"), "std.io|std.build|std.meta") { return 0 }
+                if !build_one_of(build_field_text(d, edge, "path"), "std.io|std.build|std.meta") { return invalid }
             } else {
                 let input = build_normal_path(resolved)
-                if !build_absolute(input) || build_file_stat(input).kind != 1 ||
-                    !build_add_package_inputs(inputs, directories, input) { return 0 }
-                build_add_compile_input(inputs, input)
+                if !build_absolute(input) { return invalid }
+                let resolved_kind = build_file_stat(input).kind
+                if resolved_kind == 0 {
+                    let _virtual = svec_push(virtual_files, path_relative(build_parent(main), input))
+                } else if resolved_kind != 1 || !build_add_package_inputs(inputs, directories, input) ||
+                    !build_add_resolved_source(inputs, input) { return invalid }
             }
             j += 1
         }
         i += 1
     }
-    if build_string_index(inputs, main) < 0 { return 0 }
-    return inputs
+    if build_string_index(inputs, main) < 0 { return invalid }
+    let virtual_key = if svec_len(virtual_files) > 0 { build_analysis_source_key(step, scratch, virtual_files) } else { "" }
+    if svec_len(virtual_files) > 0 && str_eq(virtual_key, "") { return invalid }
+    return BuildCompileInputs { files: inputs, virtual_key: virtual_key }
 }
 
-fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: String, options_key: String, deps: i64, resolved: i64) -> BuildWorkspaceHash {
+fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: String, options_key: String, deps: i64, resolved: BuildCompileInputs) -> BuildWorkspaceHash {
     let out = buf_new()
     buf_push_str(out, "kovar.action.v2")
     build_option_frame(out, toolchain)
@@ -388,9 +453,10 @@ fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: St
         build_add_compile_input(inputs, path)
         i += 1
     }
+    build_option_frame(out, resolved.virtual_key)
     i = 0
-    while resolved != 0 && i < svec_len(resolved) {
-        build_add_compile_input(inputs, svec_get(resolved, i))
+    while resolved.files != 0 && i < svec_len(resolved.files) {
+        build_add_compile_input(inputs, svec_get(resolved.files, i))
         i += 1
     }
     i = 0
@@ -525,7 +591,7 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
         let children = ivec_new()
         let ids = ivec_new()
         let keys = svec_new()
-        let input_sets = ivec_new()
+        let input_sets = Vec[BuildCompileInputs].new()
         while cursor < ivec_len(plan.order) && ivec_len(children) < options.jobs && str_eq(error, "") {
             let id = ivec_get(plan.order, cursor)
             if ivec_get(plan.levels, id) != level { break }
@@ -533,14 +599,15 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             let step = build_dag_step(graph, id)
             let wants_cache = !step.side_effect && svec_len(step.outputs) != 0
             let needs_resolution = wants_cache && !str_eq(step.compile_source, "")
-            let resolved = if needs_resolution { build_compile_inputs(step) } else { 0 }
+            let resolved = if needs_resolution { build_compile_inputs(step, workspace.zones.scratch) }
+                else { BuildCompileInputs { files: 0, virtual_key: "" } }
             let key = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
             if !str_eq(key.error, "") && !needs_resolution { error = key.error; break }
             if str_eq(step.kind, "aggregate") {
                 svec_set(deps, id, key.digest)
                 continue
             }
-            let cacheable = wants_cache && str_eq(key.error, "") && (!needs_resolution || resolved != 0)
+            let cacheable = wants_cache && str_eq(key.error, "") && (!needs_resolution || resolved.files != 0)
             let restored = if cacheable { build_restore_action(step, workspace, key.digest) } else { "" }
             if !str_eq(restored, "") {
                 hits += 1
@@ -556,7 +623,7 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             let _pid = ivec_push(children, process)
             let _id = ivec_push(ids, id)
             let _key = svec_push(keys, if cacheable { key.digest } else { "" })
-            let _inputs = ivec_push(input_sets, resolved)
+            input_sets.push(resolved)
         }
         i = 0
         while i < ivec_len(children) {
@@ -567,11 +634,13 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
                 if str_eq(error, "") { error = "build step " ++ step.name ++ " exited with status " ++ i64_text(exit_code) }
             } else {
                 let key = svec_get(keys, i)
-                let resolved = ivec_get(input_sets, i)
+                let resolved = input_sets.get(i) orelse BuildCompileInputs { files: 0, virtual_key: "" }
                 let mut cacheable = !str_eq(key, "")
-                if cacheable && resolved != 0 {
+                if cacheable && resolved.files != 0 {
+                    let virtual_matches = str_eq(resolved.virtual_key, "") ||
+                        str_eq(build_analysis_source_key(step, workspace.zones.scratch, 0), resolved.virtual_key)
                     let current = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
-                    cacheable = str_eq(current.error, "") && str_eq(current.digest, key)
+                    cacheable = virtual_matches && str_eq(current.error, "") && str_eq(current.digest, key)
                 }
                 let saved = build_save_action(step, workspace.zones, key, cacheable)
                 if str_eq(error, "") { error = saved.error }
@@ -579,6 +648,7 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             }
             i += 1
         }
+        input_sets.destroy()
     }
     let _saved = build_save_workspace_index(workspace)
     return BuildRun { hits: hits, misses: misses, error: error }
@@ -870,10 +940,12 @@ fn build_plan_script(root: String, compiler: String, options: BuildOptions, host
 }
 
 pub fn build_plan_project(root: String, compiler: String, options: BuildOptions, host: String, command: String) -> BuildProjectPlan {
-    if build_file_stat(build_project_file(root, "script")).kind != 0 {
-        return build_plan_script(root, compiler, options, host)
+    let canonical = build_normal_path(unsafe { keel_path_realpath(root) })
+    let workspace = if str_eq(canonical, "") { root } else { canonical }
+    if build_file_stat(build_project_file(workspace, "script")).kind != 0 {
+        return build_plan_script(workspace, compiler, options, host)
     }
-    return build_plan_default(root, compiler, options, command)
+    return build_plan_default(workspace, compiler, options, command)
 }
 
 pub fn build_execute_project(plan: BuildProjectPlan, zones: BuildCacheZones, toolchain: String, options: BuildOptions) -> BuildRun {
