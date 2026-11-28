@@ -237,6 +237,16 @@ class Unicode16Acceptance(unittest.TestCase):
                     expected,
                 )
 
+    def test_v_mode_binary_property_set_is_complete(self) -> None:
+        for property_name in self.fixture["required_binary_properties"]:
+            with self.subTest(property=property_name):
+                self.assertIn(property_name, self.tables.binary_properties)
+                self.assertTrue(self.tables.is_binary_property(property_name))
+                self.assertEqual(
+                    self.tables.canonical_property(property_name),
+                    property_name,
+                )
+
     def test_property_match_fixtures(self) -> None:
         for entry in self.fixture["matches"]:
             with self.subTest(

@@ -17335,6 +17335,122 @@ static const kovar_unicode16_span kovar_unicode16_binary_005[] = {
     {8294u, 8297u},
 };
 static const kovar_unicode16_span kovar_unicode16_binary_006[] = {
+    {40u, 41u},
+    {60u, 60u},
+    {62u, 62u},
+    {91u, 91u},
+    {93u, 93u},
+    {123u, 123u},
+    {125u, 125u},
+    {171u, 171u},
+    {187u, 187u},
+    {3898u, 3901u},
+    {5787u, 5788u},
+    {8249u, 8250u},
+    {8261u, 8262u},
+    {8317u, 8318u},
+    {8333u, 8334u},
+    {8512u, 8512u},
+    {8705u, 8708u},
+    {8712u, 8717u},
+    {8721u, 8721u},
+    {8725u, 8726u},
+    {8730u, 8733u},
+    {8735u, 8738u},
+    {8740u, 8740u},
+    {8742u, 8742u},
+    {8747u, 8755u},
+    {8761u, 8761u},
+    {8763u, 8780u},
+    {8786u, 8789u},
+    {8799u, 8800u},
+    {8802u, 8802u},
+    {8804u, 8811u},
+    {8813u, 8844u},
+    {8847u, 8850u},
+    {8856u, 8856u},
+    {8866u, 8867u},
+    {8870u, 8888u},
+    {8894u, 8895u},
+    {8905u, 8909u},
+    {8912u, 8913u},
+    {8918u, 8941u},
+    {8944u, 8959u},
+    {8968u, 8971u},
+    {8992u, 8993u},
+    {9001u, 9002u},
+    {10088u, 10101u},
+    {10176u, 10176u},
+    {10179u, 10182u},
+    {10184u, 10185u},
+    {10187u, 10189u},
+    {10195u, 10198u},
+    {10204u, 10206u},
+    {10210u, 10223u},
+    {10627u, 10648u},
+    {10651u, 10656u},
+    {10658u, 10671u},
+    {10680u, 10680u},
+    {10688u, 10693u},
+    {10697u, 10697u},
+    {10702u, 10706u},
+    {10708u, 10709u},
+    {10712u, 10716u},
+    {10721u, 10721u},
+    {10723u, 10725u},
+    {10728u, 10729u},
+    {10740u, 10745u},
+    {10748u, 10749u},
+    {10762u, 10780u},
+    {10782u, 10785u},
+    {10788u, 10788u},
+    {10790u, 10790u},
+    {10793u, 10793u},
+    {10795u, 10798u},
+    {10804u, 10805u},
+    {10812u, 10814u},
+    {10839u, 10840u},
+    {10852u, 10853u},
+    {10858u, 10861u},
+    {10863u, 10864u},
+    {10867u, 10868u},
+    {10873u, 10915u},
+    {10918u, 10925u},
+    {10927u, 10966u},
+    {10972u, 10972u},
+    {10974u, 10974u},
+    {10978u, 10982u},
+    {10988u, 10990u},
+    {10995u, 10995u},
+    {10999u, 11003u},
+    {11005u, 11005u},
+    {11262u, 11262u},
+    {11778u, 11781u},
+    {11785u, 11786u},
+    {11788u, 11789u},
+    {11804u, 11805u},
+    {11808u, 11817u},
+    {11861u, 11868u},
+    {12296u, 12305u},
+    {12308u, 12315u},
+    {65113u, 65118u},
+    {65124u, 65125u},
+    {65288u, 65289u},
+    {65308u, 65308u},
+    {65310u, 65310u},
+    {65339u, 65339u},
+    {65341u, 65341u},
+    {65371u, 65371u},
+    {65373u, 65373u},
+    {65375u, 65376u},
+    {65378u, 65379u},
+    {120539u, 120539u},
+    {120597u, 120597u},
+    {120655u, 120655u},
+    {120713u, 120713u},
+    {120771u, 120771u},
+};
+static const kovar_unicode16_span kovar_unicode16_binary_007[] = {
     {39u, 39u},
     {46u, 46u},
     {58u, 58u},
@@ -17788,7 +17904,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_006[] = {
     {917536u, 917631u},
     {917760u, 917999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_007[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_008[] = {
     {65u, 90u},
     {97u, 122u},
     {170u, 170u},
@@ -17949,7 +18065,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_007[] = {
     {127312u, 127337u},
     {127344u, 127369u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_008[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_009[] = {
     {65u, 90u},
     {181u, 181u},
     {192u, 214u},
@@ -18577,7 +18693,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_008[] = {
     {93760u, 93791u},
     {125184u, 125217u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_009[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_010[] = {
     {65u, 90u},
     {97u, 122u},
     {181u, 181u},
@@ -18710,7 +18826,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_009[] = {
     {93760u, 93823u},
     {125184u, 125251u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_010[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_011[] = {
     {65u, 90u},
     {192u, 214u},
     {216u, 222u},
@@ -19326,7 +19442,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_010[] = {
     {93760u, 93791u},
     {125184u, 125217u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_011[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_012[] = {
     {65u, 90u},
     {160u, 160u},
     {168u, 168u},
@@ -20172,7 +20288,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_011[] = {
     {194560u, 195101u},
     {917504u, 921599u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_012[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_013[] = {
     {97u, 122u},
     {181u, 181u},
     {223u, 246u},
@@ -20803,7 +20919,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_012[] = {
     {93792u, 93823u},
     {125218u, 125251u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_013[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_014[] = {
     {97u, 122u},
     {181u, 181u},
     {223u, 246u},
@@ -21435,7 +21551,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_013[] = {
     {93792u, 93823u},
     {125218u, 125251u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_014[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_015[] = {
     {45u, 45u},
     {1418u, 1418u},
     {1470u, 1470u},
@@ -21461,7 +21577,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_014[] = {
     {68974u, 68974u},
     {69293u, 69293u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_015[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_016[] = {
     {173u, 173u},
     {847u, 847u},
     {1564u, 1564u},
@@ -21480,7 +21596,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_015[] = {
     {119155u, 119162u},
     {917504u, 921599u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_016[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_017[] = {
     {329u, 329u},
     {1651u, 1651u},
     {3959u, 3959u},
@@ -21490,7 +21606,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_016[] = {
     {9001u, 9002u},
     {917505u, 917505u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_017[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_018[] = {
     {94u, 94u},
     {96u, 96u},
     {168u, 168u},
@@ -21706,7 +21822,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_017[] = {
     {125252u, 125254u},
     {125256u, 125258u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_018[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_019[] = {
     {35u, 35u},
     {42u, 42u},
     {48u, 57u},
@@ -21858,7 +21974,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_018[] = {
     {129759u, 129769u},
     {129776u, 129784u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_019[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_020[] = {
     {35u, 35u},
     {42u, 42u},
     {48u, 57u},
@@ -21870,10 +21986,10 @@ static const kovar_unicode16_span kovar_unicode16_binary_019[] = {
     {129456u, 129459u},
     {917536u, 917631u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_020[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_021[] = {
     {127995u, 127999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_021[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_022[] = {
     {9757u, 9757u},
     {9977u, 9977u},
     {9994u, 9997u},
@@ -21915,7 +22031,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_021[] = {
     {129731u, 129733u},
     {129776u, 129784u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_022[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_023[] = {
     {8986u, 8987u},
     {9193u, 9196u},
     {9200u, 9200u},
@@ -21997,7 +22113,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_022[] = {
     {129759u, 129769u},
     {129776u, 129784u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_023[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_024[] = {
     {836u, 836u},
     {2392u, 2399u},
     {2524u, 2525u},
@@ -22035,7 +22151,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_023[] = {
     {119134u, 119140u},
     {119227u, 119232u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_024[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_025[] = {
     {192u, 197u},
     {199u, 207u},
     {209u, 214u},
@@ -22263,7 +22379,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_024[] = {
     {119134u, 119140u},
     {119227u, 119232u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_025[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_026[] = {
     {168u, 168u},
     {175u, 175u},
     {180u, 180u},
@@ -22387,7 +22503,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_025[] = {
     {127488u, 127489u},
     {127552u, 127560u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_026[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_027[] = {
     {168u, 168u},
     {175u, 175u},
     {180u, 180u},
@@ -22688,7 +22804,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_026[] = {
     {127507u, 127507u},
     {127552u, 127560u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_027[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_028[] = {
     {169u, 169u},
     {174u, 174u},
     {8252u, 8252u},
@@ -22768,7 +22884,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_027[] = {
     {129351u, 129791u},
     {130048u, 131069u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_028[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_029[] = {
     {183u, 183u},
     {720u, 721u},
     {1600u, 1600u},
@@ -22811,7 +22927,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_028[] = {
     {124399u, 124399u},
     {125252u, 125254u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_029[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_030[] = {
     {832u, 833u},
     {835u, 836u},
     {884u, 884u},
@@ -22886,7 +23002,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_029[] = {
     {119227u, 119232u},
     {194560u, 195101u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_030[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_031[] = {
     {32u, 126u},
     {160u, 172u},
     {174u, 767u},
@@ -23782,7 +23898,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_030[] = {
     {196608u, 201546u},
     {201552u, 205743u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_031[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_032[] = {
     {768u, 879u},
     {1155u, 1161u},
     {1425u, 1469u},
@@ -24159,7 +24275,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_031[] = {
     {917536u, 917631u},
     {917760u, 917999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_032[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_033[] = {
     {2381u, 2381u},
     {2509u, 2509u},
     {2637u, 2637u},
@@ -24219,7 +24335,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_032[] = {
     {73537u, 73538u},
     {90415u, 90415u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_033[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_034[] = {
     {48u, 57u},
     {65u, 70u},
     {97u, 102u},
@@ -24227,7 +24343,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_033[] = {
     {65313u, 65318u},
     {65345u, 65350u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_034[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_035[] = {
     {45u, 45u},
     {173u, 173u},
     {1418u, 1418u},
@@ -24239,18 +24355,18 @@ static const kovar_unicode16_span kovar_unicode16_binary_034[] = {
     {65293u, 65293u},
     {65381u, 65381u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_035[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_036[] = {
     {12272u, 12273u},
     {12276u, 12285u},
     {12783u, 12783u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_036[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_037[] = {
     {12274u, 12275u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_037[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_038[] = {
     {12286u, 12287u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_038[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_039[] = {
     {178u, 179u},
     {185u, 185u},
     {8304u, 8304u},
@@ -24270,7 +24386,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_038[] = {
     {120745u, 120745u},
     {120771u, 120771u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_039[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_040[] = {
     {8706u, 8706u},
     {8711u, 8711u},
     {8734u, 8734u},
@@ -24285,7 +24401,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_039[] = {
     {120745u, 120745u},
     {120771u, 120771u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_040[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_041[] = {
     {48u, 57u},
     {65u, 90u},
     {95u, 95u},
@@ -25080,7 +25196,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_040[] = {
     {201552u, 205743u},
     {917760u, 917999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_041[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_042[] = {
     {65u, 90u},
     {97u, 122u},
     {170u, 170u},
@@ -25759,7 +25875,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_041[] = {
     {196608u, 201546u},
     {201552u, 205743u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_042[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_043[] = {
     {12294u, 12295u},
     {12321u, 12329u},
     {12344u, 12346u},
@@ -25782,10 +25898,10 @@ static const kovar_unicode16_span kovar_unicode16_binary_042[] = {
     {196608u, 201546u},
     {201552u, 205743u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_043[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_044[] = {
     {8204u, 8205u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_044[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_045[] = {
     {3648u, 3652u},
     {3776u, 3780u},
     {6581u, 6583u},
@@ -25794,7 +25910,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_044[] = {
     {43705u, 43705u},
     {43707u, 43708u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_045[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_046[] = {
     {97u, 122u},
     {170u, 170u},
     {181u, 181u},
@@ -26471,7 +26587,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_045[] = {
     {122928u, 122989u},
     {125218u, 125251u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_046[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_047[] = {
     {43u, 43u},
     {60u, 62u},
     {94u, 94u},
@@ -26612,7 +26728,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_046[] = {
     {126635u, 126651u},
     {126704u, 126705u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_047[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_048[] = {
     {1620u, 1621u},
     {1624u, 1624u},
     {1756u, 1756u},
@@ -26623,7 +26739,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_047[] = {
     {2259u, 2259u},
     {2291u, 2291u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_048[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_049[] = {
     {64976u, 65007u},
     {65534u, 65535u},
     {131070u, 131071u},
@@ -26643,7 +26759,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_048[] = {
     {1048574u, 1048575u},
     {1114110u, 1114111u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_049[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_050[] = {
     {837u, 837u},
     {867u, 879u},
     {1456u, 1469u},
@@ -26895,7 +27011,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_049[] = {
     {127312u, 127337u},
     {127344u, 127369u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_050[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_051[] = {
     {847u, 847u},
     {4447u, 4448u},
     {6068u, 6069u},
@@ -26908,7 +27024,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_050[] = {
     {917632u, 917759u},
     {918000u, 921599u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_051[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_052[] = {
     {2494u, 2494u},
     {2519u, 2519u},
     {2878u, 2878u},
@@ -26959,7 +27075,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_051[] = {
     {119149u, 119154u},
     {917536u, 917631u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_052[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_053[] = {
     {183u, 183u},
     {903u, 903u},
     {4969u, 4977u},
@@ -26968,13 +27084,13 @@ static const kovar_unicode16_span kovar_unicode16_binary_052[] = {
     {12539u, 12539u},
     {65381u, 65381u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_053[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_054[] = {
     {6277u, 6278u},
     {8472u, 8472u},
     {8494u, 8494u},
     {12443u, 12444u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_054[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_055[] = {
     {170u, 170u},
     {186u, 186u},
     {688u, 696u},
@@ -27004,7 +27120,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_054[] = {
     {67506u, 67514u},
     {122928u, 122989u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_055[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_056[] = {
     {94u, 94u},
     {976u, 978u},
     {981u, 981u},
@@ -27140,14 +27256,14 @@ static const kovar_unicode16_span kovar_unicode16_binary_055[] = {
     {126629u, 126633u},
     {126635u, 126651u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_056[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_057[] = {
     {8544u, 8559u},
     {9398u, 9423u},
     {127280u, 127305u},
     {127312u, 127337u},
     {127344u, 127369u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_057[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_058[] = {
     {33u, 47u},
     {58u, 64u},
     {91u, 94u},
@@ -27177,14 +27293,14 @@ static const kovar_unicode16_span kovar_unicode16_binary_057[] = {
     {64830u, 64831u},
     {65093u, 65094u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_058[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_059[] = {
     {9u, 13u},
     {32u, 32u},
     {133u, 133u},
     {8206u, 8207u},
     {8232u, 8233u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_059[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_060[] = {
     {1536u, 1541u},
     {1757u, 1757u},
     {1807u, 1807u},
@@ -27193,7 +27309,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_059[] = {
     {69821u, 69821u},
     {69837u, 69837u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_060[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_061[] = {
     {34u, 34u},
     {39u, 39u},
     {171u, 171u},
@@ -27208,15 +27324,15 @@ static const kovar_unicode16_span kovar_unicode16_binary_060[] = {
     {65287u, 65287u},
     {65378u, 65379u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_061[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_062[] = {
     {11904u, 11929u},
     {11931u, 12019u},
     {12032u, 12245u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_062[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_063[] = {
     {127462u, 127487u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_063[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_064[] = {
     {33u, 33u},
     {46u, 46u},
     {63u, 63u},
@@ -27306,7 +27422,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_063[] = {
     {113823u, 113823u},
     {121480u, 121480u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_064[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_065[] = {
     {105u, 106u},
     {303u, 303u},
     {585u, 585u},
@@ -27342,7 +27458,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_064[] = {
     {122956u, 122957u},
     {122984u, 122984u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_065[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_066[] = {
     {33u, 33u},
     {44u, 44u},
     {46u, 46u},
@@ -27460,7 +27576,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_065[] = {
     {113823u, 113823u},
     {121479u, 121482u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_066[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_067[] = {
     {13312u, 19903u},
     {19968u, 40959u},
     {64014u, 64015u},
@@ -27479,7 +27595,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_066[] = {
     {196608u, 201546u},
     {201552u, 205743u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_067[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_068[] = {
     {65u, 90u},
     {192u, 214u},
     {216u, 222u},
@@ -28137,13 +28253,13 @@ static const kovar_unicode16_span kovar_unicode16_binary_067[] = {
     {127312u, 127337u},
     {127344u, 127369u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_068[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_069[] = {
     {6155u, 6157u},
     {6159u, 6159u},
     {65024u, 65039u},
     {917760u, 917999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_069[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_070[] = {
     {9u, 13u},
     {32u, 32u},
     {133u, 133u},
@@ -28155,7 +28271,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_069[] = {
     {8287u, 8287u},
     {12288u, 12288u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_070[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_071[] = {
     {48u, 57u},
     {65u, 90u},
     {95u, 95u},
@@ -28957,7 +29073,7 @@ static const kovar_unicode16_span kovar_unicode16_binary_070[] = {
     {201552u, 205743u},
     {917760u, 917999u},
 };
-static const kovar_unicode16_span kovar_unicode16_binary_071[] = {
+static const kovar_unicode16_span kovar_unicode16_binary_072[] = {
     {65u, 90u},
     {97u, 122u},
     {170u, 170u},
@@ -29651,72 +29767,73 @@ static const kovar_unicode16_binary_table kovar_unicode16_binary_properties[] = 
     {"Any", kovar_unicode16_binary_003, 1},
     {"Assigned", kovar_unicode16_binary_004, 731},
     {"Bidi_Control", kovar_unicode16_binary_005, 4},
-    {"Case_Ignorable", kovar_unicode16_binary_006, 452},
-    {"Cased", kovar_unicode16_binary_007, 159},
-    {"Changes_When_Casefolded", kovar_unicode16_binary_008, 626},
-    {"Changes_When_Casemapped", kovar_unicode16_binary_009, 131},
-    {"Changes_When_Lowercased", kovar_unicode16_binary_010, 614},
-    {"Changes_When_NFKC_Casefolded", kovar_unicode16_binary_011, 844},
-    {"Changes_When_Titlecased", kovar_unicode16_binary_012, 629},
-    {"Changes_When_Uppercased", kovar_unicode16_binary_013, 630},
-    {"Dash", kovar_unicode16_binary_014, 24},
-    {"Default_Ignorable_Code_Point", kovar_unicode16_binary_015, 17},
-    {"Deprecated", kovar_unicode16_binary_016, 8},
-    {"Diacritic", kovar_unicode16_binary_017, 214},
-    {"Emoji", kovar_unicode16_binary_018, 150},
-    {"Emoji_Component", kovar_unicode16_binary_019, 10},
-    {"Emoji_Modifier", kovar_unicode16_binary_020, 1},
-    {"Emoji_Modifier_Base", kovar_unicode16_binary_021, 40},
-    {"Emoji_Presentation", kovar_unicode16_binary_022, 80},
-    {"Expands_On_NFC", kovar_unicode16_binary_023, 36},
-    {"Expands_On_NFD", kovar_unicode16_binary_024, 226},
-    {"Expands_On_NFKC", kovar_unicode16_binary_025, 122},
-    {"Expands_On_NFKD", kovar_unicode16_binary_026, 299},
-    {"Extended_Pictographic", kovar_unicode16_binary_027, 78},
-    {"Extender", kovar_unicode16_binary_028, 41},
-    {"Full_Composition_Exclusion", kovar_unicode16_binary_029, 73},
-    {"Grapheme_Base", kovar_unicode16_binary_030, 894},
-    {"Grapheme_Extend", kovar_unicode16_binary_031, 375},
-    {"Grapheme_Link", kovar_unicode16_binary_032, 58},
-    {"Hex_Digit", kovar_unicode16_binary_033, 6},
-    {"Hyphen", kovar_unicode16_binary_034, 10},
-    {"IDS_Binary_Operator", kovar_unicode16_binary_035, 3},
-    {"IDS_Trinary_Operator", kovar_unicode16_binary_036, 1},
-    {"IDS_Unary_Operator", kovar_unicode16_binary_037, 1},
-    {"ID_Compat_Math_Continue", kovar_unicode16_binary_038, 18},
-    {"ID_Compat_Math_Start", kovar_unicode16_binary_039, 13},
-    {"ID_Continue", kovar_unicode16_binary_040, 793},
-    {"ID_Start", kovar_unicode16_binary_041, 677},
-    {"Ideographic", kovar_unicode16_binary_042, 21},
-    {"Join_Control", kovar_unicode16_binary_043, 1},
-    {"Logical_Order_Exception", kovar_unicode16_binary_044, 7},
-    {"Lowercase", kovar_unicode16_binary_045, 675},
-    {"Math", kovar_unicode16_binary_046, 139},
-    {"Modifier_Combining_Mark", kovar_unicode16_binary_047, 9},
-    {"Noncharacter_Code_Point", kovar_unicode16_binary_048, 18},
-    {"Other_Alphabetic", kovar_unicode16_binary_049, 250},
-    {"Other_Default_Ignorable_Code_Point", kovar_unicode16_binary_050, 11},
-    {"Other_Grapheme_Extend", kovar_unicode16_binary_051, 49},
-    {"Other_ID_Continue", kovar_unicode16_binary_052, 7},
-    {"Other_ID_Start", kovar_unicode16_binary_053, 4},
-    {"Other_Lowercase", kovar_unicode16_binary_054, 28},
-    {"Other_Math", kovar_unicode16_binary_055, 134},
-    {"Other_Uppercase", kovar_unicode16_binary_056, 5},
-    {"Pattern_Syntax", kovar_unicode16_binary_057, 28},
-    {"Pattern_White_Space", kovar_unicode16_binary_058, 5},
-    {"Prepended_Concatenation_Mark", kovar_unicode16_binary_059, 7},
-    {"Quotation_Mark", kovar_unicode16_binary_060, 13},
-    {"Radical", kovar_unicode16_binary_061, 3},
-    {"Regional_Indicator", kovar_unicode16_binary_062, 1},
-    {"Sentence_Terminal", kovar_unicode16_binary_063, 88},
-    {"Soft_Dotted", kovar_unicode16_binary_064, 34},
-    {"Terminal_Punctuation", kovar_unicode16_binary_065, 116},
-    {"Unified_Ideograph", kovar_unicode16_binary_066, 17},
-    {"Uppercase", kovar_unicode16_binary_067, 656},
-    {"Variation_Selector", kovar_unicode16_binary_068, 4},
-    {"White_Space", kovar_unicode16_binary_069, 10},
-    {"XID_Continue", kovar_unicode16_binary_070, 800},
-    {"XID_Start", kovar_unicode16_binary_071, 684},
+    {"Bidi_Mirrored", kovar_unicode16_binary_006, 114},
+    {"Case_Ignorable", kovar_unicode16_binary_007, 452},
+    {"Cased", kovar_unicode16_binary_008, 159},
+    {"Changes_When_Casefolded", kovar_unicode16_binary_009, 626},
+    {"Changes_When_Casemapped", kovar_unicode16_binary_010, 131},
+    {"Changes_When_Lowercased", kovar_unicode16_binary_011, 614},
+    {"Changes_When_NFKC_Casefolded", kovar_unicode16_binary_012, 844},
+    {"Changes_When_Titlecased", kovar_unicode16_binary_013, 629},
+    {"Changes_When_Uppercased", kovar_unicode16_binary_014, 630},
+    {"Dash", kovar_unicode16_binary_015, 24},
+    {"Default_Ignorable_Code_Point", kovar_unicode16_binary_016, 17},
+    {"Deprecated", kovar_unicode16_binary_017, 8},
+    {"Diacritic", kovar_unicode16_binary_018, 214},
+    {"Emoji", kovar_unicode16_binary_019, 150},
+    {"Emoji_Component", kovar_unicode16_binary_020, 10},
+    {"Emoji_Modifier", kovar_unicode16_binary_021, 1},
+    {"Emoji_Modifier_Base", kovar_unicode16_binary_022, 40},
+    {"Emoji_Presentation", kovar_unicode16_binary_023, 80},
+    {"Expands_On_NFC", kovar_unicode16_binary_024, 36},
+    {"Expands_On_NFD", kovar_unicode16_binary_025, 226},
+    {"Expands_On_NFKC", kovar_unicode16_binary_026, 122},
+    {"Expands_On_NFKD", kovar_unicode16_binary_027, 299},
+    {"Extended_Pictographic", kovar_unicode16_binary_028, 78},
+    {"Extender", kovar_unicode16_binary_029, 41},
+    {"Full_Composition_Exclusion", kovar_unicode16_binary_030, 73},
+    {"Grapheme_Base", kovar_unicode16_binary_031, 894},
+    {"Grapheme_Extend", kovar_unicode16_binary_032, 375},
+    {"Grapheme_Link", kovar_unicode16_binary_033, 58},
+    {"Hex_Digit", kovar_unicode16_binary_034, 6},
+    {"Hyphen", kovar_unicode16_binary_035, 10},
+    {"IDS_Binary_Operator", kovar_unicode16_binary_036, 3},
+    {"IDS_Trinary_Operator", kovar_unicode16_binary_037, 1},
+    {"IDS_Unary_Operator", kovar_unicode16_binary_038, 1},
+    {"ID_Compat_Math_Continue", kovar_unicode16_binary_039, 18},
+    {"ID_Compat_Math_Start", kovar_unicode16_binary_040, 13},
+    {"ID_Continue", kovar_unicode16_binary_041, 793},
+    {"ID_Start", kovar_unicode16_binary_042, 677},
+    {"Ideographic", kovar_unicode16_binary_043, 21},
+    {"Join_Control", kovar_unicode16_binary_044, 1},
+    {"Logical_Order_Exception", kovar_unicode16_binary_045, 7},
+    {"Lowercase", kovar_unicode16_binary_046, 675},
+    {"Math", kovar_unicode16_binary_047, 139},
+    {"Modifier_Combining_Mark", kovar_unicode16_binary_048, 9},
+    {"Noncharacter_Code_Point", kovar_unicode16_binary_049, 18},
+    {"Other_Alphabetic", kovar_unicode16_binary_050, 250},
+    {"Other_Default_Ignorable_Code_Point", kovar_unicode16_binary_051, 11},
+    {"Other_Grapheme_Extend", kovar_unicode16_binary_052, 49},
+    {"Other_ID_Continue", kovar_unicode16_binary_053, 7},
+    {"Other_ID_Start", kovar_unicode16_binary_054, 4},
+    {"Other_Lowercase", kovar_unicode16_binary_055, 28},
+    {"Other_Math", kovar_unicode16_binary_056, 134},
+    {"Other_Uppercase", kovar_unicode16_binary_057, 5},
+    {"Pattern_Syntax", kovar_unicode16_binary_058, 28},
+    {"Pattern_White_Space", kovar_unicode16_binary_059, 5},
+    {"Prepended_Concatenation_Mark", kovar_unicode16_binary_060, 7},
+    {"Quotation_Mark", kovar_unicode16_binary_061, 13},
+    {"Radical", kovar_unicode16_binary_062, 3},
+    {"Regional_Indicator", kovar_unicode16_binary_063, 1},
+    {"Sentence_Terminal", kovar_unicode16_binary_064, 88},
+    {"Soft_Dotted", kovar_unicode16_binary_065, 34},
+    {"Terminal_Punctuation", kovar_unicode16_binary_066, 116},
+    {"Unified_Ideograph", kovar_unicode16_binary_067, 17},
+    {"Uppercase", kovar_unicode16_binary_068, 656},
+    {"Variation_Selector", kovar_unicode16_binary_069, 4},
+    {"White_Space", kovar_unicode16_binary_070, 10},
+    {"XID_Continue", kovar_unicode16_binary_071, 800},
+    {"XID_Start", kovar_unicode16_binary_072, 684},
 };
 static const size_t kovar_unicode16_binary_property_count = sizeof(kovar_unicode16_binary_properties) / sizeof(kovar_unicode16_binary_properties[0]);
 
