@@ -214,12 +214,16 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_block_expr(st)
     }
     if at_kw(st, "unsafe") {
+        let first = cur_pos(st)
         if ui_in_view(st) { ui_subset_error(st, cur_pos(st), "an unsafe block") }
         advance(st)
         let depth: i64 = read_state_cell(st.unsafe_depth)
         write_state_cell(st.unsafe_depth, depth + 1)
         let value: String = parse_block_expr(st)
         write_state_cell(st.unsafe_depth, depth)
+        if read_state_cell(st.analysis_site_index) != 0 {
+            record_analysis_site(st, ANALYSIS_UNSAFE, first, cur_pos(st) - 1, -1, 0, "")
+        }
         return value
     }
     if k == 124 || k == 16 {
@@ -1796,7 +1800,11 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     set_last_ty(st, ivec_get(types, 0))
     check_arena_collection(st, pos, get_last_ty(st))
-    return "(INVOKE" ++ arguments ++ ")"
+    let call = "(INVOKE" ++ arguments ++ ")"
+    if read_state_cell(st.analysis_site_index) != 0 {
+        record_analysis_site(st, ANALYSIS_INDIRECT, pos, cur_pos(st) - 1, -1, effects, call)
+    }
+    return call
 }
 
 fn callable_type(st: CompilerState, ty: i64) -> bool {
@@ -2112,7 +2120,11 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let arguments: String = parse_arguments(st, pos, name, params, 0, args)
     set_last_ty(st, ivec_get(sig_types, 0))
     check_arena_collection(st, pos, get_last_ty(st))
-    return "(call " ++ name ++ arguments ++ ")"
+    let call = "(call " ++ name ++ arguments ++ ")"
+    if read_state_cell(st.analysis_site_index) != 0 {
+        record_analysis_site(st, ANALYSIS_CLOSURE, pos, cur_pos(st) - 1, type_component(st, ty, 1), effects, call)
+    }
+    return call
 }
 
 fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i64, explicit: i64,
@@ -2839,7 +2851,11 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     set_last_ty(st, ret)
     check_arena_collection(st, pos, ret)
     let slot: i64 = dyn_contract_slot(st, dyn_ty, index)
-    return "(dyn_call " ++ dyn_contract_name(st, dyn_ty) ++ " " ++ i64_text(slot) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
+    let call = "(dyn_call " ++ dyn_contract_name(st, dyn_ty) ++ " " ++ i64_text(slot) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
+    if read_state_cell(st.analysis_site_index) != 0 {
+        record_analysis_site(st, ANALYSIS_DYN, pos, cur_pos(st) - 1, dyn_ty, guarantees, call)
+    }
+    return call
 }
 
 fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
@@ -3118,6 +3134,9 @@ fn mutable_parameter_output(index: i64) -> String {
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
     check_arena_collection(st, pos, get_last_ty(st))
     let call = "(call " ++ target ++ args ++ ")"
+    if read_state_cell(st.analysis_site_index) != 0 && id >= 0 {
+        record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call)
+    }
     if read_state_cell(st.ui_source_index) != 0 && id >= 0 && ui_in_view(st) {
         let scope = read_state_cell(st.suspend_scope)
         let owner = if scope <= -2 { closure_function_name(-2 - scope) }
@@ -4896,9 +4915,13 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         return ""
     }
     if consume_kw(st, "while") {
+        let first = cur_pos(st) - 1
         if ui_in_view(st) { ui_subset_error(st, cur_pos(st) - 1, "a while loop") }
         if consume_kw(st, "let") {
             parse_while_let(st)
+            if read_state_cell(st.analysis_site_index) != 0 {
+                record_analysis_site(st, ANALYSIS_WHILE, first, cur_pos(st) - 1, -1, 0, "")
+            }
             set_block_exit(st, false)
             return ""
         }
@@ -4923,6 +4946,9 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let depth: i64 = read_state_cell(st.loop_depth)
         write_state_cell(st.loop_depth, depth + 1)
         let _body: String = parse_block(st, false)
+        if read_state_cell(st.analysis_site_index) != 0 {
+            record_analysis_site(st, ANALYSIS_WHILE, first, cur_pos(st) - 1, -1, 0, "")
+        }
         flow_leave_loop(st, loop)
         write_state_cell(st.loop_depth, depth)
         emit_control(st, "ENDWHILE", "))")

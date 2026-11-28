@@ -49,6 +49,7 @@ extern "C" uint64_t keel_monotonic_now_ns(void);
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -5063,6 +5064,21 @@ extern "C" const char* keel_host_frontend_digest(const char* text) {
     thread_local std::string result;
     result = build::blake3_hex(text ? std::string_view(text) : std::string_view{});
     return result.c_str();
+}
+
+extern "C" const char* keel_host_content_sha256(const char* text) {
+    thread_local std::string result;
+    result = sema::content_hash(text);
+    return result.c_str();
+}
+
+extern "C" int64_t keel_host_write_analysis(const char* path, const char* text) {
+    return write_atomic(path, text) ? 0 : 1;
+}
+
+extern "C" uint64_t keel_host_float_bits(double value, int64_t width) {
+    if (width == 4) return std::bit_cast<uint32_t>(static_cast<float>(value));
+    return std::bit_cast<uint64_t>(value);
 }
 
 extern "C" void keel_host_frontend_disable_patch() {

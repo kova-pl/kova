@@ -1,0 +1,562 @@
+import hashlib
+import json
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+COMPILER = Path(sys.argv[1]).resolve()
+FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
+
+
+def run(*args, expected=0, cwd=None):
+    process = subprocess.run([COMPILER, *args], capture_output=True, text=True, cwd=cwd)
+    assert process.returncode == expected, (args, process.stdout, process.stderr)
+    return process.stdout
+
+
+def export(source, output, *flags):
+    run("check", f"--emit-analysis={output}", *flags, source)
+    return json.loads(output.read_bytes())
+
+
+def by_name(records):
+    return {record["qualified_name"]: record for record in records}
+
+
+def terms(body):
+    if isinstance(body, list):
+        yield body
+        for operand in body:
+            yield from terms(operand)
+
+
+def check_schema(temp):
+    source = temp / "sample.keel"
+    source.write_text("""package demo.analysis
+
+@annotation(targets: [.fn, .struct, .enum])
+struct inspect {
+    label: String = "",
+}
+
+@inspect(label: "entry")
+struct Record {
+    pub header: Header,
+    count: i64 = 20 + 22,
+    flag: bool = true,
+    maybe: Option[i64] = Some(7),
+    modes: [2]i32 = [1, -2],
+    tag: Mode = .Known,
+    text: String = "雪\\n",
+}
+
+struct Header { kind: Mode, serial: i32 = -13 }
+@repr(.u8)
+enum Mode { Known, Unknown(i64) }
+struct Scratch { id: i32 }
+struct Irrelevant { token: i64 }
+
+extern "c" fn abs(value: i32) -> i32
+
+@inspect(label: "walk")
+fn walk(record: Record) -> i64 {
+    let scratch = Scratch { id: 2 }
+    let mut n = 0
+    while n < record.count {
+        n += unsafe { abs(scratch.id) } as i64
+    }
+    return n
+}
+
+fn skip() -> String {
+    return "while unsafe extern"
+}
+
+fn main() {
+    let record = Record { header: Header { kind: .Known } }
+    print_i64(walk(record))
+}
+""", encoding="utf-8")
+    unfiltered = temp / "full.json"
+    filtered = temp / "filtered.json"
+    report = export(source, unfiltered)
+    assert report["schema"] == "keel.analysis.v1"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", report["compiler_version"])
+    assert str(report["pointer_bytes"]) in ("4", "8")
+    assert report["target_triple"]
+    assert report["sources"] == [{
+        "id": 0,
+        "path": source.name,
+        "package": "demo.analysis",
+        "content_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }]
+
+    small = export(source, filtered, "--analysis-filter=demo.analysis.inspect")
+    assert filtered.stat().st_size < unfiltered.stat().st_size
+    assert {entry["name"] for entry in small["functions"]} == {"walk"}, small["functions"]
+    assert set(by_name(small["structs"])) == {
+        "demo.analysis.Record", "demo.analysis.Header", "demo.analysis.Scratch",
+    }
+    assert export(source, temp / "bare-filter.json", "--analysis-filter=inspect") == small
+    group = export(source, temp / "package.json", "--analysis-filter=demo")
+    assert group == report
+    missing = export(source, temp / "missing.json", "--analysis-filter=demo.an")
+    assert not missing["structs"] and not missing["enums"] and not missing["functions"]
+
+    mode, = small["enums"]
+    assert mode["qualified_name"] == "demo.analysis.Mode"
+    assert [(case["name"], case["tag"], case["payload_types"]) for case in mode["variants"]] == [
+        ("Known", 0, []), ("Unknown", 1, ["i64"]),
+    ]
+    records = by_name(small["structs"])
+    record = records["demo.analysis.Record"]
+    assert record["annotations"][0]["arguments"] == [{"name": "label", "source": '"entry"'}]
+    assert re.fullmatch(r"[0-9a-f]{64}", record["layout_fingerprint"])
+    fields = {field["name"]: field for field in record["fields"]}
+    assert fields["header"]["pub"] and not fields["header"]["has_default"]
+    assert fields["header"]["type_ref"] == records["demo.analysis.Header"]["type_ref"]
+    assert fields["count"]["default_bytes_hex"] == "2a00000000000000"
+    assert fields["flag"]["default_bytes_hex"] == "01"
+    assert fields["maybe"]["default_bytes_hex"] == "01000000000000000700000000000000"
+    assert fields["modes"]["default_bytes_hex"] == "01000000feffffff"
+    assert fields["text"]["default_encoding"] == "utf8"
+    assert fields["text"]["default_bytes_hex"] == "e99baa0a"
+    assert all(field["default_eval_error"] is None for field in fields.values())
+
+    walk, = small["functions"]
+    assert walk["return_type"] == "i64"
+    assert [(param["name"], param["type"]) for param in walk["params"]] == [("record", "Record")]
+    assert walk["effects"]["has_while"] and walk["effects"]["has_unsafe"] and walk["effects"]["has_extern_c"]
+    assert not walk["effects"]["may_suspend"]
+    raw = source.read_bytes()
+    for key, start, end in [
+        ("while_spans", b"while n", b"}"),
+        ("unsafe_spans", b"unsafe {", b"}"),
+        ("extern_spans", b"abs(", b")"),
+    ]:
+        site, = walk["effects"][key]
+        spelling = raw[site["offset"]:site["end_offset"]]
+        assert spelling.startswith(start) and spelling.endswith(end), (key, spelling)
+        assert raw.splitlines()[site["line"] - 1][site["col"] - 1:].startswith(start)
+
+    call, = walk["calls"]
+    assert (call["callee"], call["resolved_pkg"], call["may_suspend"]) == ("demo.analysis.abs", "demo.analysis", False)
+    assert call["term"] in list(terms(walk["kir_body"]))
+    assert any(node[:2] == ["struct", "Scratch"] for node in terms(walk["kir_body"]))
+    assert not by_name(report["functions"])["demo.analysis.skip"]["effects"]["has_while"]
+
+    # Both build entry points produce the same typed document as check.
+    binary = temp / ("program.exe" if sys.platform == "win32" else "program")
+    for prefix in (["build"], []):
+        out = temp / "build.json"
+        run(*prefix, source, f"--emit-analysis={out}", "--analysis-filter=inspect", "-o", binary, "--opt=0", cwd=temp)
+        assert binary.is_file()
+        assert out.read_bytes() == filtered.read_bytes()
+
+    run("check", "--analysis-filter=inspect", source, expected=2)
+    bad = temp / "syntax.json"
+    run("check", f"--emit-analysis={bad}", "--syntax-only", source, expected=2)
+    assert not bad.exists()
+
+
+def check_target(temp):
+    source = temp / "target.keel"
+    source.write_text("""package demo.layout
+@repr(.c)
+struct Pointer {
+    mark: u8,
+    address: * const u8,
+    count: usize = 5,
+}
+@repr(.packed)
+@align(8)
+struct Packed {
+    one: u8,
+    two: i32,
+    @align(4)
+    three: i16,
+}
+fn main() {}
+""")
+    wasm32 = export(source, temp / "wasm32.json", "--target=wasm32-unknown-unknown")
+    assert wasm32["pointer_bytes"] == 4 and wasm32["target_triple"] == "wasm32-unknown-unknown"
+    wasm64 = export(source, temp / "wasm64.json", "--target=wasm64-unknown-unknown")
+    assert wasm64["pointer_bytes"] == 8
+    for doc, width in ((wasm32, 4), (wasm64, 8)):
+        table = by_name(doc["structs"])
+        pointer = table["demo.layout.Pointer"]
+        assert (pointer["size_bytes"], pointer["align_bytes"]) == (width * 3, width)
+        assert [field["offset_bytes"] for field in pointer["fields"]] == [0, width, width * 2]
+        assert pointer["fields"][2]["default_bytes_hex"] == "05" + "00" * (width - 1)
+        packed = table["demo.layout.Packed"]
+        assert (packed["size_bytes"], packed["align_bytes"], packed["align"]) == (16, 8, 8)
+        assert [(field["offset_bytes"], field["align_bytes"]) for field in packed["fields"]] == [
+            (0, 1), (1, 1), (8, 4),
+        ]
+    assert by_name(wasm32["structs"])["demo.layout.Pointer"]["layout_fingerprint"] != (
+        by_name(wasm64["structs"])["demo.layout.Pointer"]["layout_fingerprint"]
+    )
+    run("run", FIXTURES / "meta_target_layout.keel")
+
+
+def check_effects(temp):
+    source = temp / "effects.keel"
+    source.write_text("""package demo.effects
+extern "c" fn keel_coro_yield()
+
+fn suspend_here() {
+    unsafe { keel_coro_yield() }
+}
+
+fn call_twice() {
+    suspend_here()
+    suspend_here()
+}
+
+fn invoke(callback: fn()) {
+    callback()
+}
+
+fn open[T](item: T) {
+    let mut n = 0
+    while n < 1 { n += 1 }
+}
+""")
+    report = export(source, temp / "effects.json")
+    functions = by_name(report["functions"])
+    twice = functions["demo.effects.call_twice"]
+    assert twice["effects"]["may_suspend"]
+    assert all(site["callee"] == "demo.effects.suspend_here" and site["may_suspend"] for site in twice["calls"])
+    first, second = twice["calls"]
+    assert first["term"] == second["term"] and first["span"]["offset"] < second["span"]["offset"]
+    dynamic, = functions["demo.effects.invoke"]["calls"]
+    assert dynamic["dispatch"] == "indirect" and dynamic["callee"] is None and dynamic["may_suspend"]
+    generic = functions["demo.effects.open"]
+    assert generic["is_generic"] and generic["kir_body"] is None
+    loop, = generic["effects"]["while_spans"]
+    assert source.read_bytes()[loop["offset"]:loop["end_offset"]] == b"while n < 1 { n += 1 }"
+
+
+def check_state_layout(temp):
+    for name in ("ui_state_snap_gen1", "ui_state_snap_nested"):
+        fixture = FIXTURES / f"{name}.keel"
+        legacy = temp / "state.jsonl"
+        out = temp / "state-analysis.json"
+        run("check", fixture, f"--emit-view-hir={legacy}", f"--emit-analysis={out}", "--analysis-filter=state")
+        report = json.loads(out.read_text())
+        records = by_name(report["structs"])
+        previous = json.loads(legacy.read_text().splitlines()[0])
+        if name.endswith("_nested"):
+            assert (compact(replay_state_schemas(report)) + "\n").encode() == legacy.read_bytes()
+        for schema in previous["ui_state_schemas"]:
+            record = records[schema["declaring_type"]]
+            assert (record["size_bytes"], record["align_bytes"]) == (schema["width"], schema["align"])
+            for field, old in zip(record["fields"], schema["fields"], strict=True):
+                assert (field["name"], field["offset_bytes"], field["size_bytes"], field["align_bytes"]) == (
+                    old["field_name"], old["offset"], old["width"], old["align"]
+                )
+                assert field["has_default"] == old["has_default"]
+                if old["codec_id"] == 10:
+                    # The storage layout includes the payload reserve, while the
+                    # snapshot codec copies only the enum's discriminant.
+                    assert field["default_bytes_hex"].startswith(bytes(old["default_value"]).hex())
+                elif isinstance(old["default_value"], list):
+                    assert field["default_bytes_hex"] == bytes(old["default_value"]).hex(), field
+                elif isinstance(old["default_value"], dict):
+                    assert field["default_value"][0] == "struct"
+                    assert field["default_value"][3] == ["bool", "1"]
+
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def fingerprint(text):
+    value = 14695981039346656037
+    for byte in text.encode():
+        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return value
+
+
+def replay_state_schemas(report):
+    records = by_name(report["structs"])
+    enums = {enum["type_ref"] for enum in report["enums"]}
+    structs = {record["type_ref"]: record for record in records.values()}
+    codecs = {"bool": 1, "i32": 2, "i64": 3, "u32": 4, "u64": 5, "f32": 6, "f64": 7, "String": 8}
+
+    def codec(field):
+        if field["type_ref"] in enums:
+            return 10
+        if field["type"] == "SignalHandle":
+            return 9
+        return codecs.get(field["type"])
+
+    def nested_default(record, term):
+        assert term[:2] == ["struct", record["link_name"]]
+        fields = {key.removesuffix("="): val for key, val in zip(term[2::2], term[3::2], strict=True)}
+        result = {}
+        for field in record["fields"]:
+            val = fields[field["name"]]
+            field_codec = codec(field)
+            if field_codec is None:
+                result[field["name"]] = nested_default(structs[field["type_ref"]], val)
+                continue
+            if field_codec == 8:
+                encoded = json.loads(val[1]).encode()
+            elif field_codec in (6, 7):
+                value = float.fromhex(val[-1]) if "0x" in val[-1] else float(val[-1])
+                encoded = struct.pack("<f" if field_codec == 6 else "<d", value)
+            else:
+                width = 4 if field_codec == 10 else field["size_bytes"]
+                encoded = int(val[-1]).to_bytes(width, "little", signed=field_codec in (2, 3))
+            result[field["name"]] = list(encoded)
+        return result
+
+    def schema_for(record):
+        identity = record["qualified_name"]
+        layout = "keel.state_layout.v1:" + compact(identity)
+        fields = []
+        for field in record["fields"]:
+            field_codec = codec(field)
+            descriptor = {
+                "declaring_type": identity, "field_name": field["name"], "codec_id": field_codec,
+                "offset": field["offset_bytes"], "width": field["size_bytes"], "align": field["align_bytes"],
+            }
+            associated = None if field_codec is not None else structs[field["type_ref"]]
+            if associated:
+                descriptor["nested_type"] = associated["qualified_name"]
+                child = schema_for(associated)
+                layout += compact({**descriptor, "nested_fingerprint": child["state_layout_fingerprint"]})
+            else:
+                layout += compact(descriptor)
+            value = None
+            if field["has_default"]:
+                if associated:
+                    value = nested_default(associated, field["default_value"])
+                else:
+                    native = bytes.fromhex(field["default_bytes_hex"])
+                    value = list(native[:4] if field_codec == 10 else native)
+            fields.append({**descriptor, "is_signal": field_codec == 9, "required": True,
+                           "has_default": field["has_default"], "default_value": value})
+        return {
+            "declaring_type": identity, "state_layout_fingerprint": fingerprint(layout),
+            "width": record["size_bytes"], "align": record["align_bytes"], "fields": fields,
+        }
+
+    abi = 65536 + report["pointer_bytes"]
+    schemas = [schema_for(r) for _, r in sorted(records.items())
+               if any(a["name"] == "state" for a in r["annotations"])]
+    hashes = ",".join(str(schema["state_layout_fingerprint"]) for schema in schemas)
+    return {
+        "schema": "keel.ui_state_schemas.v1", "target_abi_id": abi,
+        "state_layout_fingerprint": fingerprint(f"keel.state_catalog.v1:{abi}:{hashes}"),
+        "ui_state_schemas": schemas,
+    }
+
+
+class BasicViewLowering:
+    """Test consumer for the operations and primitives in the basic fixture."""
+
+    primitives = {"Column": 0, "Text": 1, "Scroll": 3, "Canvas": 6, "Overlay": 7}
+    properties = (
+        "transform opacity scroll_x scroll_y bg color border_color shadow radius text width height "
+        "min_width min_height max_width max_height padding margin gap flex direction align justify "
+        "font font_size border_width when_branch items dynamic_children window_drag backdrop"
+    ).split()
+
+    def __init__(self, report):
+        self.abi = 65536 + report["pointer_bytes"]
+        self.functions = {f["link_name"]: f for f in report["functions"] + report["symbols"]}
+        self.templates = []
+        self.styles = []
+        self.slot = 0
+
+    def returned(self, link, args):
+        header, *statements = self.functions[link]["kir_body"]
+        env = {param.split(":", 1)[0]: arg for param, arg in zip(header[3:], args)}
+        if statements[0][0] == "EXPR":
+            statements = statements[0][1][3][1:]
+        for statement in statements:
+            if statement[0].lower() == "let":
+                _, name, _, value = statement
+                env[name] = self.value(value, env, link)
+            elif statement[0].lower() in ("ret", "tail"):
+                return self.value(statement[1], env, link)
+        raise AssertionError(f"Missing return in {link}")
+
+    def value(self, term, env, link):
+        op, *args = term
+        if op == "bool":
+            return int(args[0])
+        if op == "str":
+            return json.loads(args[0])
+        if op == "scalar":
+            ty, value = args
+            if ty.startswith("f"):
+                return float.fromhex(value) if "0x" in value else float(value)
+            return int(value)
+        if op == "enum":
+            return tuple(args)
+        if op == "var":
+            return env[args[0]]
+        if op == "field":
+            return self.value(args[0], env, link)[args[1]]
+        if op == "ifexpr":
+            return self.value(args[2] if self.value(args[1], env, link) else args[3], env, link)
+        if op in ("struct", "struct_spread"):
+            fields = self.value(args[1], env, link).copy() if op == "struct_spread" else {}
+            start = 2 if op == "struct_spread" else 1
+            for name, member in zip(args[start::2], args[start + 1::2], strict=True):
+                fields[name.removesuffix("=")] = self.value(member, env, link)
+            return fields
+        if op == "wrap":
+            return None if args[0] == "none" else self.value(args[-1], env, link)
+        if op == "new":
+            return self.value(args[0], env, link)
+        if op == "SLICE_LITERAL":
+            return [self.value(value, env, link) for value in args[1:]]
+        if op == "CLOSURE":
+            return lambda: self.returned(args[1], [self.value(expr, env, link) for expr in args[2:]])
+        if op == "call":
+            target, *operands = args
+            values = [self.value(value, env, link) for value in operands]
+            name = self.functions[target]["name"]
+            if name in (*self.primitives, "When"):
+                site, = [site for site in self.functions[link]["calls"] if site["term"] == term]
+                span = {key: site["span"][key] for key in ("file", "line", "col", "end_line", "end_col")}
+                return name, values[0], span
+            if name in ("const", "peek_once"):
+                return values[0]
+            return self.returned(target, values)
+        raise AssertionError(f"Unexpected operation {op}")
+
+    @staticmethod
+    def literal(codec, bits=0, text=""):
+        return {"codec_id": codec, "bits": bits, "text": text}
+
+    def prop(self, name, value):
+        ident = self.properties.index(name)
+        tier = 0 if ident <= 3 else 1 if ident <= 8 or ident == 30 else 2
+        if ident == 9:
+            literal = self.literal(8, text=value)
+        elif ident in (4, 5, 6):
+            literal = self.literal(4, {"Transparent": 0, "FgPrimary": 0x172033FF}[value[1]])
+        elif ident in (7, 20, 21, 22, 23, 30):
+            literal = self.literal(10, int(value[2]))
+        elif ident == 29:
+            literal = self.literal(1, value)
+        else:
+            if ident in (16, 17):
+                value = value["top"]
+            literal = self.literal(6, struct.unpack("<I", struct.pack("<f", value))[0])
+        return {"property_id": ident, "dirty_tier": tier, "value": literal}
+
+    def next_slot(self):
+        self.slot += 1
+        return self.slot
+
+    def template(self, node):
+        index = len(self.templates)
+        nodes = []
+        self.templates.append({"template_id": index, "nodes": nodes})
+        self.node(node, nodes, (False, False))
+        return index
+
+    def node(self, call, nodes, parent):
+        name, props, span = call
+        index = len(nodes)
+        nodes.append(None)
+        slot = self.next_slot()
+        primitive = self.primitives[name]
+
+        style = props["style"].copy()
+        if name == "Column" and props["gap"] >= 0:
+            style["gap"] = props["gap"]
+        style_constant = {"props": [self.prop(prop, style[prop]) for prop in self.properties if prop in style]}
+        if style_constant not in self.styles:
+            self.styles.append(style_constant)
+        width = style["width"] >= 0 or parent[0]
+        height = style["height"] >= 0 or (parent[1] and style["flex"] > 0)
+        rigid = primitive in (3, 7) or (width and height) or style["sized_by_parent"]
+        repaint = primitive == 3 or style["repaint_boundary"]
+        offers = (style["align"][1] == "Stretch" and width, primitive != 3 and height)
+
+        writes = [self.prop(key, props[key]) for key in ("color", "text", "font", "scroll_x", "scroll_y")
+                  if props.get(key) is not None]
+        bags = []
+        if props.get("macos"):
+            bags.append({"platform_mask": 1, "props": [self.prop("backdrop", props["macos"]["backdrop"])]})
+        if props.get("desktop"):
+            bags.append({"platform_mask": 23, "props": [self.prop("window_drag", props["desktop"]["window_drag"])]})
+        children = []
+        for child in props.get("children", []):
+            if child[0] == "When":
+                branch = child[1]
+                yes = self.template(branch["then_view"]())
+                no = self.template(branch["else_view"]())
+                expr = {"op": 0, "value": self.literal(1, branch["cond"]), "import_idx": 0}
+                children.append(self.child(1, yes, no, self.next_slot(), [expr]))
+            else:
+                child_index = self.node(child, nodes, offers)
+                children.append(self.child(0, child_index, 4294967295, 0, []))
+        nodes[index] = {
+            "structural_slot_id": slot, "primitive": primitive,
+            "dirty_tier": 3 if any(child["kind"] for child in children) else 2,
+            "boundary_flags": int(bool(rigid)) + 2 * int(bool(repaint)),
+            "style_idx": self.styles.index(style_constant), "props": writes,
+            "rx_bindings": [], "event_bindings": [], "platform_bags": bags,
+            "children": children, "source_span": span,
+        }
+        return index
+
+    @staticmethod
+    def child(kind, index, alternative, slot, expression):
+        return {"kind": kind, "index": index, "else_template": alternative, "structural_slot_id": slot,
+                "expression": expression}
+
+    def lower(self, entry):
+        self.template(self.returned(entry["link_name"], []))
+        return {
+            "schema": "keel.view_hir.v1",
+            "view_id": fingerprint(entry["qualified_name"]),
+            "module": entry["package"], "fn_name": entry["name"], "target_abi_id": self.abi,
+            "state_layout_fingerprint": fingerprint(f"{self.abi}:"),
+            "field_imports": [], "callback_imports": [], "child_imports": [],
+            "style_constants": self.styles, "templates": self.templates,
+        }
+
+
+def check_view_inputs(temp):
+    fixture = FIXTURES / "ui_view_basic.keel"
+    legacy = temp / "view.jsonl"
+    out = temp / "view-analysis.json"
+    run("check", fixture, f"--emit-view-hir={legacy}", f"--emit-analysis={out}", "--analysis-filter=ui.view")
+    report = json.loads(out.read_bytes())
+    assert [record["name"] for record in report["functions"]] == ["panel"]
+    panel, = report["functions"]
+    symbols = {symbol["link_name"]: symbol for symbol in report["symbols"]}
+    sites = [*panel["calls"], *(call for symbol in symbols.values() for call in symbol["calls"])]
+    spans = {tuple(site["span"][k] for k in ("line", "col", "end_line", "end_col")) for site in sites}
+    assert (compact(BasicViewLowering(report).lower(panel)) + "\n").encode() == legacy.read_bytes()
+    gold = json.loads(legacy.read_bytes())
+    for template in gold["templates"]:
+        for node in template["nodes"]:
+            location = node["source_span"]
+            assert tuple(location[k] for k in ("line", "col", "end_line", "end_col")) in spans
+    assert any(symbol.get("synthetic") and symbol.get("kir_body") for symbol in symbols.values())
+    assert any(symbol["package"] == "std.ui" and symbol["name"] == "Column" for symbol in symbols.values())
+    assert "ColumnProps" in {record["link_name"] for record in report["structs"]}
+
+
+with TemporaryDirectory(prefix="keel-analysis-") as temporary:
+    temp = Path(temporary)
+    check_schema(temp)
+    check_target(temp)
+    check_effects(temp)
+    check_state_layout(temp)
+    check_view_inputs(temp)

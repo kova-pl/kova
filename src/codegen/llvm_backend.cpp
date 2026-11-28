@@ -331,9 +331,11 @@ public:
         if (type->isVoidTy()) return "0 1";
         std::string result = std::to_string(layout.getTypeAllocSize(type).getFixedValue()) +
             " " + std::to_string(layout.getABITypeAlign(type).value());
-        if (const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind)) {
+        if (auto* structure = llvm::dyn_cast<llvm::StructType>(type)) {
+            const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind);
             const auto paths = field_paths_.find(type);
-            for (unsigned i = 0; i < record->fields.size(); ++i) {
+            const auto count = record ? record->fields.size() : structure->getNumElements();
+            for (unsigned i = 0; i < count; ++i) {
                 uint64_t offset = 0;
                 llvm::Type* member = type;
                 const auto descend = [&](unsigned index) {
@@ -343,9 +345,8 @@ public:
                 };
                 if (paths == field_paths_.end()) descend(i);
                 else for (const auto index : paths->second[i]) descend(index);
-                const auto& field = record->fields[i];
-                const auto alignment = std::max<uint64_t>(field.alignment,
-                    record->packed ? 1 : layout.getABITypeAlign(member).value());
+                const auto alignment = std::max<uint64_t>(record ? record->fields[i].alignment : 0,
+                    record && record->packed ? 1 : layout.getABITypeAlign(member).value());
                 result += " " + std::to_string(offset) +
                     " " + std::to_string(layout.getTypeAllocSize(member).getFixedValue()) +
                     " " + std::to_string(alignment);
