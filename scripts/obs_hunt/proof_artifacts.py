@@ -918,7 +918,8 @@ def _canonical_conjuncts(
     def split(item: list[Any]) -> tuple[str, ...]:
         if item[0] == "and":
             return split(item[1]) + split(item[2])
-        return (canonical_json(item),)
+        sorts = {name: symbols[name] for name in _expression_variables(item)}
+        return (canonical_json([item, sorts]),)
 
     return split(canonical)
 
@@ -1018,7 +1019,7 @@ def validate_proved_dependencies(
     validate_vc_v1(vc)
     normalized = _normalize_dependencies(dependencies)
     symbols = vc["symbols"]
-    established = {canonical_json(["bool", True])}
+    established = set(_canonical_conjuncts(["bool", True], symbols, "true"))
     for item in vc["premises"]:
         if item["basis"] in {"semantics", "path", "contract"}:
             established.update(

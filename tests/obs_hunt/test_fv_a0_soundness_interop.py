@@ -477,6 +477,33 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
                 artifact = build_artifact(consumer_vc, [dependency])
                 self.assertEqual(artifact["vc"], consumer_vc)
 
+    def test_artifact_requires_matching_sorts_for_assumption_variables(self):
+        goal = ["v", "b"]
+        guards = [
+            {
+                "id": x + y,
+                "basis": "path",
+                "ref": "guard:" + x + y,
+                "expr": ["or", goal, ["not", ["eq", ["v", x], ["v", y]]]],
+            }
+            for x, y in (("x", "y"), ("y", "z"), ("x", "z"))
+        ]
+        child = program_vc("child", guards, goal)
+        child["symbols"] = dict.fromkeys(("b", "x", "y", "z"), "Bool")
+        dependency = {"id": "child", "artifact": build_artifact(child)}
+        parent = program_vc("parent", guards + [
+            {"id": "lemma", "ref": "child", "basis": "proved", "expr": goal}
+        ], goal)
+        parent["symbols"] = {**child["symbols"], "unused": "Int"}
+        build_artifact(parent, [dependency])
+
+        # Three distinct values are possible for Int but impossible for Bool.
+        parent["symbols"].update(dict.fromkeys(("x", "y", "z"), "Int"))
+        with self.assertRaisesRegex(
+            proof_artifacts.ContractValidationError, "unestablished 'path' assumption"
+        ):
+            build_artifact(parent, [dependency])
+
     def test_artifact_requires_transitive_proved_premise(self):
         inner_vc = program_vc("artifact:proof:inner", [])
         inner_vc["goal"] = copy.deepcopy(ASSUMPTION)
