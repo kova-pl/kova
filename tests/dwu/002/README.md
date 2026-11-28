@@ -17,6 +17,7 @@ The suite verifies:
 - single-read lookup verification and rejection of missing table-artifact pins;
 - Git attributes that keep vendored inputs verbatim and golden artifacts LF-only;
 - read-only artifact modes and absence of staging files;
+- interrupted publication that leaves the prior artifact read-only and intact;
 - byte-for-byte equality with `golden/unicode16_tables.h`,
   `golden/unicode16_tables.json`, and `golden/unicode16_manifest.json`;
 - property, value-alias, range, general-category-group, and
