@@ -1,0 +1,360 @@
+package std_unit_alloc
+
+import std.alloc.{
+    AllocErr,
+    Allocator,
+    FaultInjectAllocator,
+    FixedBufferAllocator,
+    Layout,
+    SystemAllocator,
+}
+
+const MAX_SIZE: i64 = 9223372036854775807
+const MAX_ALIGNMENT: i64 = 4611686018427387904
+
+fn expect_error(result: Result[i64, AllocErr], expected: AllocErr) -> void {
+    match result {
+        Ok(_) => assert(false),
+        Err(error) => assert(error == expected),
+    }
+}
+
+test "Layout preserves inputs and rounds to a power-of-two alignment" {
+    let layout = Layout.of(17, 16)
+    assert_eq(layout.size, 17)
+    assert_eq(layout.align, 16)
+    assert(layout.is_valid())
+    assert_eq(layout.aligned_size(), 32)
+    assert_eq(Layout.of(16, 16).aligned_size(), 16)
+    assert_eq(Layout.of(17, 1).aligned_size(), 17)
+    assert_eq(Layout.of(0, MAX_ALIGNMENT).aligned_size(), 0)
+    assert_eq(Layout.of(1, MAX_ALIGNMENT).aligned_size(), MAX_ALIGNMENT)
+}
+
+test "Layout rejects negative sizes and invalid alignment even for zero bytes" {
+    let invalid = [
+        Layout.of(-1, 1),
+        Layout.of(0, 0),
+        Layout.of(0, -8),
+        Layout.of(8, 3),
+        Layout.of(16, 24),
+    ]
+    for layout in invalid {
+        assert(!layout.is_valid())
+        assert_eq(layout.aligned_size(), -1)
+    }
+}
+
+test "Layout checks rounding at the signed size limit" {
+    assert_eq(Layout.of(MAX_SIZE, 1).aligned_size(), MAX_SIZE)
+    assert_eq(Layout.of(MAX_SIZE - 7, 8).aligned_size(), MAX_SIZE - 7)
+    let overflow = Layout.of(MAX_SIZE - 6, 8)
+    assert(!overflow.is_valid())
+    assert_eq(overflow.aligned_size(), -1)
+}
+
+test "SystemAllocator keeps aligned blocks independently writable and accounted" {
+    let mut system = SystemAllocator.create()
+    let small = Layout.of(17, 16)
+    let large = Layout.of(33, 4096)
+    assert_eq(system.live_bytes(), 0)
+    let first = system.alloc(small) catch |_| 0
+    assert(first != 0)
+    assert_eq(first % small.align, 0)
+    assert_eq(system.live_bytes(), small.size)
+    let second = system.alloc(large) catch |_| 0
+    assert(second != 0)
+    assert_eq(second % large.align, 0)
+    assert(first != second)
+    let both_live = system.live_bytes()
+    assert(both_live >= small.size + large.size)
+
+    unsafe {
+        ptr_store[u8](first, 0, 11 as u8)
+        ptr_store[u8](first, small.size - 1, 22 as u8)
+        ptr_store[u8](second, 0, 33 as u8)
+        ptr_store[u8](second, large.size - 1, 44 as u8)
+    }
+    assert_eq(unsafe { ptr_load[u8](first, 0) } as i64, 11)
+    assert_eq(unsafe { ptr_load[u8](first, small.size - 1) } as i64, 22)
+    assert_eq(unsafe { ptr_load[u8](second, 0) } as i64, 33)
+    assert_eq(unsafe { ptr_load[u8](second, large.size - 1) } as i64, 44)
+
+    system.free(second, large)
+    assert_eq(system.live_bytes(), small.size)
+    assert_eq(unsafe { ptr_load[u8](first, small.size - 1) } as i64, 22)
+    system.free(first, small)
+    assert_eq(system.live_bytes(), 0)
+}
+
+test "SystemAllocator alloc-copy-free growth preserves the prefix" {
+    let mut system = SystemAllocator.create()
+    let small = Layout.of(3, 1)
+    let larger = Layout.of(7, 8)
+    let original = system.alloc(small) catch |_| 0
+    assert(original != 0)
+    let mut index = 0
+    while index < small.size {
+        unsafe { ptr_store[u8](original, index, (index + 41) as u8) }
+        index += 1
+    }
+
+    let grown = system.alloc(larger) catch |_| 0
+    assert(grown != 0)
+    assert_eq(grown % larger.align, 0)
+    index = 0
+    while index < small.size {
+        let byte = unsafe { ptr_load[u8](original, index) }
+        unsafe { ptr_store[u8](grown, index, byte) }
+        index += 1
+    }
+    system.free(original, small)
+    assert_eq(system.live_bytes(), larger.size)
+    index = 0
+    while index < small.size {
+        assert_eq(unsafe { ptr_load[u8](grown, index) } as i64, index + 41)
+        index += 1
+    }
+    unsafe { ptr_store[u8](grown, larger.size - 1, 99 as u8) }
+    assert_eq(unsafe { ptr_load[u8](grown, larger.size - 1) } as i64, 99)
+    system.free(grown, larger)
+    assert_eq(system.live_bytes(), 0)
+}
+
+test "SystemAllocator zero-size and null-free leave live blocks unchanged" {
+    let mut system = SystemAllocator.create()
+    let bytes = Layout.of(8, 8)
+    let live = system.alloc(bytes) catch |_| 0
+    assert(live != 0)
+    let empty = Layout.of(0, MAX_ALIGNMENT)
+    let ptr = system.alloc(empty) catch |_| -1
+    assert_eq(ptr, 0)
+    assert_eq(system.alloc(Layout.of(0, 1)) catch |_| -1, 0)
+    system.free(ptr, empty)
+    system.free(0, bytes)
+    assert_eq(system.live_bytes(), bytes.size)
+    system.free(live, bytes)
+    assert_eq(system.live_bytes(), 0)
+}
+
+test "SystemAllocator distinguishes layout rounding and padding overflow" {
+    let mut system = SystemAllocator.create()
+    expect_error(system.alloc(Layout.of(-1, 8)), AllocErr.InvalidLayout)
+    expect_error(system.alloc(Layout.of(0, 3)), AllocErr.InvalidLayout)
+    expect_error(system.alloc(Layout.of(MAX_SIZE, 8)), AllocErr.InvalidLayout)
+
+    // This rounds successfully but adding the over-aligned allocation header overflows.
+    let layout = Layout.of(MAX_SIZE - 63, 64)
+    assert(layout.is_valid())
+    expect_error(system.alloc(layout), AllocErr.InvalidLayout)
+    assert_eq(system.live_bytes(), 0)
+}
+
+test "SystemAllocator reports host OOM without changing its live-byte count" {
+    let mut system = SystemAllocator.create()
+    let small = Layout.of(4, 4)
+    let live = system.alloc(small) catch |_| 0
+    assert(live != 0)
+
+    // Four exbibytes exceeds the supported hosts' user virtual address space.
+    expect_error(system.alloc(Layout.of(MAX_ALIGNMENT, 8)), AllocErr.OutOfMemory)
+    expect_error(system.alloc(Layout.of(MAX_ALIGNMENT, 64)), AllocErr.OutOfMemory)
+    assert_eq(system.live_bytes(), small.size)
+    system.free(live, small)
+    assert_eq(system.live_bytes(), 0)
+}
+
+test "FixedBufferAllocator clamps the adopted buffer capacity" {
+    let storage: [512]u8 = [19 as u8; 512]
+    let mut empty = FixedBufferAllocator.over(storage, -1)
+    assert_eq(empty.capacity(), 0)
+    assert_eq(empty.remaining(), 0)
+    assert_eq(empty.alloc(Layout.of(0, 8)) catch |_| -1, 0)
+    expect_error(empty.alloc(Layout.of(1, 1)), AllocErr.OutOfMemory)
+    let mut short = FixedBufferAllocator.over(storage, 7)
+    assert_eq(short.capacity(), 7)
+    assert_eq(short.remaining(), 7)
+    assert_eq(short.used(), 0)
+    assert_eq(short.alloc(Layout.of(7, 1)) catch |_| -1, 0)
+    assert_eq(short.read_u8(6) as i64, 19)
+    assert_eq(short.read_u8(7) as i64, 0)
+    let capped = FixedBufferAllocator.over(storage, MAX_SIZE)
+    assert_eq(capped.capacity(), 512)
+    assert_eq(capped.remaining(), 512)
+    assert_eq(FixedBufferAllocator.create().capacity(), 512)
+}
+
+@no_alloc fn exercise_bump() -> void {
+    let mut bump = FixedBufferAllocator.create()
+    let first_layout = Layout.of(3, 1)
+    let first = bump.alloc(first_layout) catch |_| -1
+    let second = bump.alloc(Layout.of(5, 16)) catch |_| -1
+    assert_eq(first, 0)
+    assert_eq(second, 16)
+    assert_eq(bump.used(), 21)
+    assert_eq(bump.remaining(), 491)
+
+    bump.write_u8(first, 31 as u8)
+    bump.write_u8(second + 4, 62 as u8)
+    bump.write_u8(-1, 7 as u8)
+    bump.write_u8(21, 7 as u8)
+    assert_eq(bump.read_u8(first) as i64, 31)
+    assert_eq(bump.read_u8(second + 4) as i64, 62)
+    assert_eq(bump.read_u8(-1) as i64, 0)
+    assert_eq(bump.read_u8(21) as i64, 0)
+
+    bump.free(first, first_layout)
+    let next = bump.alloc(Layout.of(1, 1)) catch |_| -1
+    assert_eq(next, 21)
+    assert_eq(bump.read_u8(first) as i64, 31)
+    assert_eq(bump.read_u8(next) as i64, 0)
+
+    bump.reset()
+    assert_eq(bump.used(), 0)
+    assert_eq(bump.remaining(), 512)
+    assert_eq(bump.read_u8(first) as i64, 0)
+    assert_eq(bump.alloc(Layout.of(512, 16)) catch |_| -1, 0)
+    assert_eq(bump.used(), 512)
+    assert_eq(bump.remaining(), 0)
+}
+
+test "FixedBufferAllocator is a no-alloc arena with aligned offsets and bulk reset" {
+    exercise_bump()
+}
+
+test "FixedBufferAllocator zero-size requests still align the cursor" {
+    let mut bump = FixedBufferAllocator.over([0 as u8; 512], 8)
+    assert_eq(bump.alloc(Layout.of(3, 1)) catch |_| -1, 0)
+    assert_eq(bump.alloc(Layout.of(0, 4)) catch |_| -1, 4)
+    assert_eq(bump.used(), 4)
+    assert_eq(bump.alloc(Layout.of(4, 4)) catch |_| -1, 4)
+    assert_eq(bump.alloc(Layout.of(0, 8)) catch |_| -1, 8)
+    expect_error(bump.alloc(Layout.of(0, 16)), AllocErr.OutOfMemory)
+    assert_eq(bump.used(), 8)
+    assert_eq(bump.remaining(), 0)
+}
+
+test "FixedBufferAllocator failures preserve cursor and live bytes" {
+    let mut bump = FixedBufferAllocator.over([0 as u8; 512], 8)
+    assert_eq(bump.alloc(Layout.of(1, 1)) catch |_| -1, 0)
+    bump.write_u8(0, 42 as u8)
+    expect_error(bump.alloc(Layout.of(1, 3)), AllocErr.InvalidLayout)
+    expect_error(bump.alloc(Layout.of(MAX_SIZE, 2)), AllocErr.InvalidLayout)
+    expect_error(bump.alloc(Layout.of(MAX_SIZE, 1)), AllocErr.OutOfMemory)
+    expect_error(bump.alloc(Layout.of(8, 8)), AllocErr.OutOfMemory)
+    assert_eq(bump.used(), 1)
+    assert_eq(bump.remaining(), 7)
+    assert_eq(bump.read_u8(0) as i64, 42)
+    assert_eq(bump.alloc(Layout.of(7, 1)) catch |_| -1, 1)
+    expect_error(bump.alloc(Layout.of(1, 1)), AllocErr.OutOfMemory)
+}
+
+test "FaultInjectAllocator fails immediately at a zero threshold" {
+    let mut fault = FaultInjectAllocator.failing_at(0)
+    assert_eq(fault.attempts(), 0)
+    assert_eq(fault.successes(), 0)
+    assert_eq(fault.injected(), 0)
+    expect_error(fault.alloc(Layout.of(1, 1)), AllocErr.OutOfMemory)
+    expect_error(fault.alloc(Layout.of(0, 8)), AllocErr.OutOfMemory)
+    assert_eq(fault.attempts(), 2)
+    assert_eq(fault.successes(), 0)
+    assert_eq(fault.injected(), 2)
+    assert_eq(fault.live_bytes(), 0)
+}
+
+test "FaultInjectAllocator only counts successful delegated calls toward its threshold" {
+    let mut fault = FaultInjectAllocator.failing_at(2)
+    let empty = Layout.of(0, 64)
+    let bytes = Layout.of(9, 8)
+    expect_error(fault.alloc(Layout.of(-1, 8)), AllocErr.InvalidLayout)
+    assert_eq(fault.attempts(), 1)
+    assert_eq(fault.successes(), 0)
+    assert_eq(fault.injected(), 0)
+    assert_eq(fault.alloc(empty) catch |_| -1, 0)
+    fault.free(0, empty)
+    let ptr = fault.alloc(bytes) catch |_| 0
+    assert(ptr != 0)
+    assert_eq(fault.successes(), 2)
+    assert_eq(fault.live_bytes(), bytes.size)
+
+    unsafe { ptr_store[u8](ptr, 0, 57 as u8) }
+    expect_error(fault.alloc(Layout.of(18, 8)), AllocErr.OutOfMemory)
+    assert_eq(unsafe { ptr_load[u8](ptr, 0) } as i64, 57)
+    assert_eq(fault.live_bytes(), bytes.size)
+    fault.free(ptr, bytes)
+    expect_error(fault.alloc(bytes), AllocErr.OutOfMemory)
+    assert_eq(fault.attempts(), 5)
+    assert_eq(fault.successes(), 2)
+    assert_eq(fault.injected(), 2)
+    assert_eq(fault.live_bytes(), 0)
+}
+
+test "FaultInjectAllocator with a negative threshold wraps a live system allocator" {
+    let mut system = SystemAllocator.create()
+    let first_layout = Layout.of(8, 8)
+    let first = system.alloc(first_layout) catch |_| 0
+    assert(first != 0)
+    let mut fault = FaultInjectAllocator.over(system, -1)
+    assert_eq(fault.live_bytes(), first_layout.size)
+    let second_layout = Layout.of(5, 64)
+    let second = fault.alloc(second_layout) catch |_| 0
+    assert(second != 0)
+    assert_eq(second % second_layout.align, 0)
+    assert_eq(fault.attempts(), 1)
+    assert_eq(fault.successes(), 1)
+    assert_eq(fault.injected(), 0)
+    fault.free(second, second_layout)
+    assert_eq(fault.live_bytes(), first_layout.size)
+    fault.free(first, first_layout)
+    assert_eq(fault.live_bytes(), 0)
+}
+
+test "Caller can fall back to SystemAllocator after fixed-buffer exhaustion" {
+    let mut primary = FixedBufferAllocator.over([0 as u8; 512], 4)
+    let mut fallback = SystemAllocator.create()
+    let small = Layout.of(4, 1)
+    assert_eq(primary.alloc(small) catch |_| -1, 0)
+    primary.write_u8(0, 77 as u8)
+    let layout = Layout.of(8, 8)
+    let ptr = match primary.alloc(layout) {
+        Ok(_) => {
+            assert(false)
+            0
+        },
+        Err(error) => {
+            assert(error == AllocErr.OutOfMemory)
+            fallback.alloc(layout) catch |_| 0
+        },
+    }
+    assert(ptr != 0)
+    assert_eq(ptr % layout.align, 0)
+    assert_eq(primary.used(), 4)
+    assert_eq(primary.read_u8(0) as i64, 77)
+    assert_eq(fallback.live_bytes(), layout.size)
+    fallback.free(ptr, layout)
+    assert_eq(fallback.live_bytes(), 0)
+    primary.reset()
+    assert_eq(primary.alloc(small) catch |_| -1, 0)
+}
+
+struct DeniedAllocator {}
+
+impl Allocator for DeniedAllocator {
+    fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr] {
+        return Err(AllocErr.BudgetExceeded)
+    }
+
+    fn free(mut self, ptr: i64, layout: Layout) -> void {}
+}
+
+fn alloc_and_release[A: Allocator](mut allocator: A, layout: Layout) -> Result[i64, AllocErr] {
+    let address = allocator.alloc(layout) catch |error| { return Err(error) }
+    allocator.free(address, layout)
+    return Ok(address)
+}
+
+test "Allocator trait dispatch preserves zero offsets and budget errors" {
+    let layout = Layout.of(8, 8)
+    assert_eq(alloc_and_release(FixedBufferAllocator.create(), layout) catch |_| -1, 0)
+    expect_error(alloc_and_release(DeniedAllocator {}, layout), AllocErr.BudgetExceeded)
+}
