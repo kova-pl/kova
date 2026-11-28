@@ -1,0 +1,289 @@
+//! Bounded canonical NFC normalization (UAX #15).
+
+package std.unicode.text
+
+import std.collections.{Vec}
+
+import errors
+import tables
+import utf8
+
+pub struct NfcLimits {
+    pub max_input_bytes: i64,
+    pub max_output_scalars: i64,
+    pub max_combining_run: i64,
+}
+
+pub fn default_nfc_limits() -> NfcLimits {
+    return NfcLimits {
+        max_input_bytes: 1048576,
+        max_output_scalars: 1048576,
+        max_combining_run: 256,
+    }
+}
+
+pub fn stream_safe_nfc_limits(max_input_bytes: i64, max_output_scalars: i64) -> NfcLimits {
+    return NfcLimits {
+        max_input_bytes: max_input_bytes,
+        max_output_scalars: max_output_scalars,
+        max_combining_run: 30,
+    }
+}
+
+fn unicode_text_combining_class(code: i64) -> i64 {
+    let mut low = 0
+    let mut high = CCC_RANGE_STARTS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if code < CCC_RANGE_STARTS[middle] {
+            high = middle
+        } else if code > CCC_RANGE_ENDS[middle] {
+            low = middle + 1
+        } else {
+            return CCC_RANGE_VALUES[middle]
+        }
+    }
+    return 0
+}
+
+fn unicode_text_decomposition_index(code: i64) -> i64 {
+    let mut low = 0
+    let mut high = DECOMPOSITION_KEYS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let candidate = DECOMPOSITION_KEYS[middle]
+        if code < candidate {
+            high = middle
+        } else if code > candidate {
+            low = middle + 1
+        } else {
+            return middle
+        }
+    }
+    return -1
+}
+
+fn unicode_text_composition_result(first: i64, second: i64) -> i64 {
+    let packed = first * 2097152 + second
+    let mut low = 0
+    let mut high = COMPOSITION_KEYS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if packed < COMPOSITION_KEYS[middle] {
+            high = middle
+        } else if packed > COMPOSITION_KEYS[middle] {
+            low = middle + 1
+        } else {
+            return COMPOSITION_VALUES[middle]
+        }
+    }
+    return -1
+}
+
+fn unicode_text_compose_hangul(first: i64, second: i64) -> i64 {
+    let leading_index = first - 4352
+    if leading_index >= 0 && leading_index < 19 {
+        let vowel_index = second - 4449
+        if vowel_index >= 0 && vowel_index < 21 {
+            return 44032 + (leading_index * 21 + vowel_index) * 28
+        }
+    }
+    let syllable_index = first - 44032
+    if syllable_index >= 0 && syllable_index < 11172 && syllable_index % 28 == 0 {
+        let trailing_index = second - 4519
+        if trailing_index > 0 && trailing_index < 28 {
+            return first + trailing_index
+        }
+    }
+    return -1
+}
+
+fn unicode_text_compose_pair(first: i64, second: i64) -> i64 {
+    let hangul = unicode_text_compose_hangul(first, second)
+    if hangul >= 0 {
+        return hangul
+    }
+    return unicode_text_composition_result(first, second)
+}
+
+fn unicode_text_push_bounded(
+    output: Vec[i64],
+    code: i64,
+    maximum: i64,
+) -> Result[void, UnicodeTextError] {
+    if output.len() >= maximum {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
+    output.push(code)
+    return Ok(void)
+}
+
+fn unicode_text_hangul_decomposition(code: i64, output: Vec[i64], maximum: i64) -> Result[void, UnicodeTextError] {
+    let syllable_index = code - 44032
+    let leading = 4352 + syllable_index / 588
+    let vowel = 4449 + (syllable_index % 588) / 28
+    let trailing_index = syllable_index % 28
+    try unicode_text_push_bounded(output, leading, maximum)
+    try unicode_text_push_bounded(output, vowel, maximum)
+    if trailing_index != 0 {
+        try unicode_text_push_bounded(output, 4519 + trailing_index, maximum)
+    }
+    return Ok(void)
+}
+
+fn unicode_text_append_decomposed(
+    code: i64,
+    output: Vec[i64],
+    maximum: i64,
+) -> Result[void, UnicodeTextError] {
+    if code >= 44032 && code < 55204 {
+        return unicode_text_hangul_decomposition(code, output, maximum)
+    }
+    let index = unicode_text_decomposition_index(code)
+    if index < 0 {
+        return unicode_text_push_bounded(output, code, maximum)
+    }
+    let start = DECOMPOSITION_OFFSETS[index]
+    let end = DECOMPOSITION_OFFSETS[index + 1]
+    let mut cursor = start
+    while cursor < end {
+        try unicode_text_append_decomposed(DECOMPOSITION_DATA[cursor], output, maximum)
+        cursor += 1
+    }
+    return Ok(void)
+}
+
+fn unicode_text_canonical_order(output: Vec[i64], max_combining_run: i64) -> Result[void, UnicodeTextError] {
+    let count = output.len()
+    let mut run = 0
+    let mut index = 0
+    while index < count {
+        let value = output.get(index) orelse 0
+        if unicode_text_combining_class(value) == 0 {
+            run = 0
+        } else {
+            run += 1
+            if run > max_combining_run {
+                return Err(UnicodeTextError.LimitExceeded)
+            }
+        }
+        index += 1
+    }
+
+    index = 1
+    while index < count {
+        let value = output.get(index) orelse 0
+        let value_class = unicode_text_combining_class(value)
+        if value_class != 0 {
+            let mut cursor = index
+            while cursor > 0 {
+                let previous = output.get(cursor - 1) orelse 0
+                let previous_class = unicode_text_combining_class(previous)
+                if previous_class == 0 || previous_class <= value_class {
+                    break
+                }
+                output.set(cursor, previous)
+                output.set(cursor - 1, value)
+                cursor -= 1
+            }
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn unicode_text_compose_into(
+    ordered: Vec[i64],
+    output: Vec[i64],
+    maximum: i64,
+) -> Result[void, UnicodeTextError] {
+    let count = ordered.len()
+    if count == 0 {
+        return Ok(void)
+    }
+    let first = ordered.get(0) orelse 0
+    try unicode_text_push_bounded(output, first, maximum)
+    let mut starter_position = 0
+    let mut starter = first
+    let mut last_class = unicode_text_combining_class(first)
+    let mut index = 1
+    while index < count {
+        let code = ordered.get(index) orelse 0
+        let code_class = unicode_text_combining_class(code)
+        if last_class < code_class || last_class == 0 {
+            let composite = unicode_text_compose_pair(starter, code)
+            if composite >= 0 {
+                output.set(starter_position, composite)
+                starter = composite
+                index += 1
+                continue
+            }
+        }
+        if code_class == 0 {
+            starter_position = output.len()
+            starter = code
+        }
+        try unicode_text_push_bounded(output, code, maximum)
+        last_class = code_class
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn unicode_text_encode_scalars(values: Vec[i64]) -> Result[String, UnicodeTextError] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < values.len() {
+        let code = values.get(index) orelse 0
+        if !push_scalar_utf8(buffer, code) {
+            return Err(UnicodeTextError.InvalidUtf8)
+        }
+        index += 1
+    }
+    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
+
+pub fn nfc(text: String, limits: NfcLimits) -> Result[String, UnicodeTextError] {
+    if limits.max_input_bytes < 0 || limits.max_output_scalars < 0 || limits.max_combining_run < 0 {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
+    let view = utf8_view(text)
+    if view.size > limits.max_input_bytes {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
+
+    let decomposed = Vec[i64].with_capacity(view.size)
+    defer decomposed.destroy()
+    let mut position = 0
+    while position < view.size {
+        let scalar = view.scalar_at(position)
+        if scalar.code < 0 {
+            return Err(UnicodeTextError.InvalidUtf8)
+        }
+        try unicode_text_append_decomposed(scalar.code, decomposed, limits.max_output_scalars)
+        position += scalar.width
+    }
+    try unicode_text_canonical_order(decomposed, limits.max_combining_run)
+
+    let composed = Vec[i64].with_capacity(decomposed.len())
+    defer composed.destroy()
+    try unicode_text_compose_into(decomposed, composed, limits.max_output_scalars)
+    return unicode_text_encode_scalars(composed)
+}
+
+pub fn nfc_bounded(
+    text: String,
+    max_input_bytes: i64,
+    max_output_scalars: i64,
+    max_combining_run: i64,
+) -> Result[String, UnicodeTextError] {
+    return nfc(
+        text,
+        NfcLimits {
+            max_input_bytes: max_input_bytes,
+            max_output_scalars: max_output_scalars,
+            max_combining_run: max_combining_run,
+        },
+    )
+}
