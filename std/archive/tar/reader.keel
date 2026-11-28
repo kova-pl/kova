@@ -1,0 +1,205 @@
+//! Sequential tar reader with USTAR and PAX extension support.
+
+package std.archive.tar
+
+import std.bytes.{ByteBuffer}
+
+pub struct TarReader {
+    archive: ByteBuffer,
+    offset: i64,
+    global_pax: PaxValues,
+    local_pax: PaxValues,
+    finished: bool,
+}
+
+impl TarReader {
+    // The reader borrows the archive. Destroy the archive only after the
+    // reader and every returned entry are finished.
+    pub fn create(archive: ByteBuffer) -> TarReader {
+        return TarReader {
+            archive: archive,
+            offset: 0,
+            global_pax: pax_values(),
+            local_pax: pax_values(),
+            finished: false,
+        }
+    }
+
+    pub fn position(self) -> i64 {
+        return self.offset
+    }
+
+    pub fn remaining(self) -> i64 {
+        return self.archive.len() - self.offset
+    }
+
+    fn read_block(self) -> Result[ByteBuffer, TarErr] {
+        if self.archive.len() - self.offset < TAR_BLOCK_BYTES {
+            return Err(TarErr.TruncatedHeader)
+        }
+        let block = self.archive.slice(self.offset, self.offset + TAR_BLOCK_BYTES) catch |_| {
+            return Err(TarErr.OutOfMemory)
+        }
+        return Ok(block)
+    }
+
+    fn slice_payload(self, size: i64) -> Result[ByteBuffer, TarErr] {
+        if size < 0 || size > self.archive.len() - self.offset {
+            return Err(TarErr.TruncatedData)
+        }
+        let payload = self.archive.slice(self.offset, self.offset + size) catch |_| {
+            return Err(TarErr.OutOfMemory)
+        }
+        return Ok(payload)
+    }
+
+    fn zero_range(self, start: i64, end: i64) -> bool {
+        let mut index = start
+        while index < end {
+            let octet = match self.archive.at(index) {
+                Some(value) => value as i64,
+                None => 1,
+            }
+            if octet != 0 {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    fn consume_padding(mut self, size: i64) -> Result[void, TarErr] {
+        let padding = try tar_padding(size)
+        if padding > self.archive.len() - self.offset {
+            return Err(TarErr.TruncatedData)
+        }
+        if !self.zero_range(self.offset, self.offset + padding) {
+            return Err(TarErr.InvalidPadding)
+        }
+        self.offset += padding
+        return Ok(void)
+    }
+
+    fn finish_archive(mut self) -> Result[Option[TarEntry], TarErr] {
+        if pax_has_values(self.local_pax) {
+            return Err(TarErr.InvalidPax)
+        }
+        if self.archive.len() - self.offset < TAR_END_BYTES {
+            return Err(TarErr.TruncatedHeader)
+        }
+        if !self.zero_range(self.offset, self.offset + TAR_BLOCK_BYTES) {
+            return Err(TarErr.InvalidHeader)
+        }
+        if !self.zero_range(self.offset + TAR_BLOCK_BYTES, self.offset + TAR_END_BYTES) {
+            return Err(TarErr.InvalidHeader)
+        }
+        if !self.zero_range(self.offset + TAR_END_BYTES, self.archive.len()) {
+            return Err(TarErr.TrailingData)
+        }
+        self.offset = self.archive.len()
+        self.finished = true
+        return Ok(None)
+    }
+
+    fn read_pax(mut self, header: TarHeader) -> Result[void, TarErr] {
+        if header.size > self.archive.len() - self.offset {
+            return Err(TarErr.TruncatedData)
+        }
+        let payload = try self.slice_payload(header.size)
+        let parsed = pax_parse(payload) catch |error| {
+            payload.destroy()
+            return Err(error)
+        }
+        payload.destroy()
+        self.offset += header.size
+        try self.consume_padding(header.size)
+        if header.kind == TarType.PaxGlobal {
+            self.global_pax = pax_overlay(self.global_pax, parsed)
+        } else {
+            self.local_pax = pax_overlay(self.local_pax, parsed)
+        }
+        return Ok(void)
+    }
+
+    fn effective_header(self, header: TarHeader) -> TarHeader {
+        let values = pax_overlay(self.global_pax, self.local_pax)
+        let path = if values.has_path { values.path } else { header.path }
+        let link = if values.has_link_path { values.link_path } else { header.link_path }
+        let size = if values.has_size { values.size } else { header.size }
+        return TarHeader {
+            path: path,
+            link_path: link,
+            kind: header.kind,
+            size: size,
+            mode: header.mode,
+            uid: header.uid,
+            gid: header.gid,
+            mtime: if values.has_mtime { values.mtime } else { header.mtime },
+        }
+    }
+
+    fn next_entry(mut self) -> Result[Option[TarEntry], TarErr] {
+        if self.finished {
+            return Ok(None)
+        }
+        while true {
+            let block = try self.read_block()
+            if self.zero_range(self.offset, self.offset + TAR_BLOCK_BYTES) {
+                block.destroy()
+                return self.finish_archive()
+            }
+            let raw = tar_decode_header(block) catch |error| {
+                block.destroy()
+                return Err(error)
+            }
+            block.destroy()
+            self.offset += TAR_BLOCK_BYTES
+            if raw.kind == TarType.PaxExtended || raw.kind == TarType.PaxGlobal {
+                try self.read_pax(raw)
+                continue
+            }
+
+            let header = self.effective_header(raw)
+            if header.size < 0 {
+                return Err(TarErr.InvalidSize)
+            }
+            if (header.kind == TarType.Directory || header.kind == TarType.Symlink ||
+                header.kind == TarType.HardLink) && header.size != 0 {
+                    return Err(TarErr.InvalidSize)
+                }
+            if header.size > self.archive.len() - self.offset {
+                return Err(TarErr.TruncatedData)
+            }
+            let data = try self.slice_payload(header.size)
+            self.offset += header.size
+            self.consume_padding(header.size) catch |error| {
+                data.destroy()
+                return Err(error)
+            }
+            let mtime_nsec = if self.local_pax.has_mtime {
+                self.local_pax.mtime_nsec
+            } else if self.global_pax.has_mtime {
+                self.global_pax.mtime_nsec
+            } else {
+                0
+            }
+            self.local_pax = pax_values()
+            return Ok(Some(TarEntry {
+                path: header.path,
+                link_path: header.link_path,
+                kind: header.kind,
+                size: header.size,
+                mode: header.mode,
+                uid: header.uid,
+                gid: header.gid,
+                mtime: header.mtime,
+                mtime_nsec: mtime_nsec,
+                data: data,
+            }))
+        }
+    }
+
+    pub fn next(mut self) -> Result[Option[TarEntry], TarErr] {
+        return self.next_entry()
+    }
+}
