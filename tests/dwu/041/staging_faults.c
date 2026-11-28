@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,30 @@
     ((__typeof__(&name))dlsym(RTLD_NEXT, #name))(__VA_ARGS__)
 #endif
 
+__attribute__((constructor))
+static void configure_sigchld(void)
+{
+    const char *mode = getenv("DWU041_SIGCHLD");
+    if (!mode || strcmp(mode, "default") == 0)
+        return;
+
+    struct sigaction action = {0};
+    sigemptyset(&action.sa_mask);
+    if (strcmp(mode, "ignore") == 0) {
+        action.sa_handler = SIG_IGN;
+    } else if (strcmp(mode, "no-cld-wait") == 0) {
+        action.sa_handler = SIG_DFL;
+        action.sa_flags = SA_NOCLDWAIT;
+    } else {
+        fprintf(stderr, "unknown DWU041_SIGCHLD mode: %s\n", mode);
+        abort();
+    }
+    if (sigaction(SIGCHLD, &action, NULL) != 0) {
+        perror("configure SIGCHLD");
+        abort();
+    }
+}
+
 INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
 {
     if (getenv("DWU041_STAGE_ENOSPC")) {
@@ -43,6 +68,13 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
                 proc_prefix, sizeof(proc_prefix) - 1) == 0 &&
         getenv("DWU041_NO_PROC")) {
         errno = ENOENT;
+        return -1;
+    }
+    if (address->sa_family == AF_UNIX &&
+        length == offsetof(struct sockaddr_un, sun_path) + sizeof("s") &&
+        memcmp(((const struct sockaddr_un *)address)->sun_path, "s", sizeof("s")) == 0 &&
+        getenv("DWU041_RELATIVE_EACCES")) {
+        errno = EACCES;
         return -1;
     }
 #endif

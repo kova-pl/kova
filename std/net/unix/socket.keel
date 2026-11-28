@@ -16,7 +16,8 @@ import addr
 
 const AF_UNIX_DOMAIN: i32 = 1
 const SOCK_STREAM_KIND: i32 = 1
-const SOCK_CLOEXEC_FLAG: i32 = 524288
+const O_CLOEXEC_FLAG: i32 = 524288
+const SOCK_CLOEXEC_FLAG: i32 = O_CLOEXEC_FLAG
 const SOCK_NONBLOCK_FLAG: i32 = 2048
 @cfg(target_os: "macos")
 const AT_FDCWD: i32 = -2
@@ -52,6 +53,8 @@ const F_SETFD: i32 = 2
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 4
+const EINTR: i64 = 4
+const ECHILD: i64 = 10
 const EEXIST: i64 = 17
 const S_IFMT_MASK: u32 = 61440
 const S_IFSOCK_MODE: u32 = 49152
@@ -89,9 +92,15 @@ extern "c" fn fork() -> i32
 extern "c" fn fchdir(directory: i32) -> i32
 extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
 extern "c" fn _exit(status: i32) -> void
+extern "c" fn read(fd: i32, buffer: i64, length: usize) -> i64
+extern "c" fn write(fd: i32, buffer: i64, length: usize) -> i64
 
 @cfg(target_os: "macos")
+extern "c" fn pipe(descriptors: i64) -> i32
+@cfg(target_os: "macos")
 extern "c" fn __error() -> i64
+@cfg(target_os: "linux")
+extern "c" fn pipe2(descriptors: i64, flags: i32) -> i32
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> i64
 @cfg(target_os: "linux")
@@ -770,40 +779,109 @@ fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     return Ok(void)
 }
 
+@cfg(target_os: "macos")
+fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
+    if unsafe { pipe(descriptors) } != 0 {
+        return Err(unix_last_error())
+    }
+    let reader = unsafe { ptr_load[i32](descriptors, 0) }
+    let writer = unsafe { ptr_load[i32](descriptors, 1) }
+    if unsafe { fcntl(
+        reader,
+        F_SETFD,
+        FD_CLOEXEC,
+    ) != 0 || fcntl(writer, F_SETFD, FD_CLOEXEC) != 0 } {
+        let error = unix_last_error()
+        unix_close_fd(reader)
+        unix_close_fd(writer)
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
+    if unsafe { pipe2(descriptors, O_CLOEXEC_FLAG) } != 0 {
+        return Err(unix_last_error())
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "windows")
+fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+
+@cfg(target_os: "wasip2")
+fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+
+@cfg(target_os: "unknown")
+fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+
 fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError] {
     let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
     defer { unsafe { free(address.address) } }
-    let status = unsafe { malloc(4) }
-    if status == 0 {
+    let buffer = unsafe { malloc(8) }
+    if buffer == 0 {
         return Err(UnixError.OutOfMemory)
     }
-    defer { unsafe { free(status) } }
+    defer { unsafe { free(buffer) } }
+    try unix_bind_pipe(buffer)
+    let reader = unsafe { ptr_load[i32](buffer, 0) }
+    let writer = unsafe { ptr_load[i32](buffer, 1) }
+    defer { unix_close_fd(reader) }
 
     // The child shares the socket with the parent and changes only its own cwd.
-    // Use async-signal-safe calls until _exit. A bind errno fits in the exit byte.
+    // Use async-signal-safe calls until _exit and report errno independently of reaping.
     let child = unsafe { fork() }
     if child < 0 {
-        return Err(unix_last_error())
+        let error = unix_last_error()
+        unix_close_fd(writer)
+        return Err(error)
     }
     if child == 0 {
         unsafe {
+            let _closed = close(reader)
+            let mut errno: i32 = 0
             if fchdir(directory) != 0 || bind(fd, address.address, address.length as u32) != 0 {
-                _exit(unix_os_errno() as i32)
+                errno = unix_os_errno() as i32
             }
-            _exit(0)
+            ptr_store[i32](buffer, 0, errno)
+            // A blocking four-byte pipe write fits within PIPE_BUF.
+            let mut sent = write(writer, buffer, 4 as usize)
+            while sent < 0 && unix_os_errno() == EINTR {
+                sent = write(writer, buffer, 4 as usize)
+            }
+            _exit(if sent == 4 { 0 } else { 1 })
         }
     }
-    while unsafe { waitpid(child, status, 0) } < 0 {
-        let error = unix_last_error()
-        if error != UnixError.Interrupted {
-            return Err(error)
+    unix_close_fd(writer)
+    let mut received = unsafe { read(reader, buffer, 4 as usize) }
+    while received < 0 && unix_os_errno() == EINTR {
+        received = unsafe { read(reader, buffer, 4 as usize) }
+    }
+    let read_errno = if received < 0 { unix_os_errno() } else { 0 }
+
+    while unsafe { waitpid(child, 0, 0) } < 0 {
+        let errno = unix_os_errno()
+        if errno == ECHILD {
+            break
+        }
+        if errno != EINTR {
+            return Err(unix_os_error(errno))
         }
     }
-    let result = unsafe { ptr_load[i32](status, 0) }
-    if result & 127 != 0 {
+    if received < 0 {
+        return Err(unix_os_error(read_errno))
+    }
+    if received != 4 {
         return Err(UnixError.IoFailed)
     }
-    let errno = (result >> 8) & 255
+    let errno = unsafe { ptr_load[i32](buffer, 0) }
     if errno != 0 {
         return Err(unix_os_error(errno as i64))
     }

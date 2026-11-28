@@ -55,16 +55,22 @@ for name in addr_test socket_test error_test; do
     case $(uname -s) in
         Darwin)
             "${CC:-cc}" -dynamiclib tests/dwu/041/staging_faults.c -o "$work/faults.dylib"
-            DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
-                DYLD_INSERT_LIBRARIES="$work/faults.dylib" "$work/$name"
+            preload="DYLD_INSERT_LIBRARIES=$work/faults.dylib"
             ;;
         Linux)
             "${CC:-cc}" -shared -fPIC tests/dwu/041/staging_faults.c -ldl -o "$work/faults.so"
-            DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
-                LD_PRELOAD="$work/faults.so" "$work/$name"
+            preload="LD_PRELOAD=$work/faults.so"
             ;;
-        *) DWU041_TMPDIR="$socket_work" "$work/$name" ;;
+        *)
+            DWU041_TMPDIR="$socket_work" "$work/$name"
+            continue
+            ;;
     esac
+    for sigchld in default ignore no-cld-wait; do
+        printf 'DWU 041 Unix errors (SIGCHLD %s)\n' "$sigchld"
+        env "$preload" DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
+            DWU041_SIGCHLD="$sigchld" "$work/$name"
+    done
 done
 
 printf 'DWU 041 Unix sockets PASS\n'
