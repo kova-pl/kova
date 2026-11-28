@@ -286,13 +286,12 @@ fn llvm_kir_instruction(function: LlvmKirFunction, body: LlvmBody, inst: KirInst
     if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE {
         let callee = llvm_kir_lookup(function.module, inst.symbol)
         let name = llvm_kir_symbol(callee)
+        if op == KIR_OP_FN_ADDR { return llvm_global(name) }
         let signature = llvm_kir_signature(types, callee)
-        // KIR callable values use the semantic signature. Store an entry
-        // that still applies the C ABI after the pointer flows through SSA.
+        // Closures use the Keel calling convention, including those wrapping C externs.
         let symbol = if callee.kind == KIR_DECL_EXTERN && callee.signature.abi.convention == KIR_ABI_C {
             llvm_foreign_entry(body.out, name, llvm_foreign_signature(types, signature))
         } else { name }
-        if op == KIR_OP_FN_ADDR { return llvm_global(symbol) }
         let entry = if args.len() == 0 { llvm_closure_entry(body.out, symbol, signature) }
             else { llvm_global(symbol) }
         return llvm_closure(body, entry, if args.len() == 0 { "null" } else { args.index_get(0).value })
@@ -300,15 +299,23 @@ fn llvm_kir_instruction(function: LlvmKirFunction, body: LlvmBody, inst: KirInst
     if op == KIR_OP_INVOKE {
         let callee = args.index_get(0)
         let passed = Vec[LlvmValue].new()
+        let params = Vec[LlvmType].new()
         let mut i = 1
         while i < args.len() {
-            passed.push(args.index_get(i))
+            let argument = args.index_get(i)
+            passed.push(argument)
+            params.push(argument.ty)
             i += 1
         }
         if kir_type_kind(types.kir, kir_op_type(inst, 0)) == KIR_T_CLOSURE {
             return llvm_closure_call(body, callee.value, result.ir, passed)
         }
-        return llvm_call(body, callee.value, LlvmSignature { result: result, parameters: Vec[LlvmType].new() }, passed)
+        // Thin KIR function pointers carry the C ABI even after flowing through SSA.
+        let signature = LlvmSignature { result: result, parameters: params }
+        if body.out.target.abi == LLVM_ABI_SEED {
+            llvm_seed_signature(body.out, "indirect C call", signature, true)
+        }
+        return llvm_foreign_invoke(body, callee.value, llvm_foreign_signature(types, signature), passed)
     }
     if op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE && inst.symbol.namespace == 0 {
         let element = if op == KIR_OP_ATOMIC_FENCE { result }
