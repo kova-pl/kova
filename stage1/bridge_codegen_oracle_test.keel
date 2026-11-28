@@ -1,0 +1,194 @@
+package keelc_stage1
+
+import bridge_link
+import kir_text
+
+fn oracle_int(ty: TypeId, value: u64) -> KirOperand {
+    return kir_literal(ty, KirConstant { kind: KIR_CONST_INT, lo: value })
+}
+
+fn oracle_enum(mod: KirModule, name: String, int: TypeId) -> TypeId {
+    let symbol = SymbolId { package_name: mod.package_name, path: name, namespace: KIR_SYMBOL_TYPE }
+    let mut ty = kir_type(KIR_T_ENUM)
+    ty.symbol = symbol
+    let fields = Vec[KirField].new()
+    fields.push(KirField { name: "", ty: int })
+    ty.variants.push(KirVariant { name: "Problem", fields: fields })
+    let id = kir_intern_type(mod.types, ty)
+    let decl = KirDecl { ..kir_decl(symbol, name, KIR_DECL_TYPE), ty: id }
+    assert_eq(kir_add_decl(mod, decl), true)
+    return id
+}
+
+fn oracle_block(cfg: KirCfg) -> KirBlockId {
+    return kir_add_block(cfg, KirScopeId { slot: 0 }, KirCleanupId {}, KirSpan {})
+}
+
+fn oracle_value(cfg: KirCfg, block: KirBlockId, op: i64, ty: TypeId, tag: i64, value: KirOperand) -> KirOperand {
+    let inst = KirInstruction { ..kir_instruction(op), index: tag, field: 0 }
+    inst.operands.push(value)
+    return kir_emit_value(cfg, block, inst, KirValue { ty: ty })
+}
+
+fn oracle_join(cfg: KirCfg, block: KirBlockId, join: KirBlockId, value: KirOperand) {
+    let edge = kir_edge(join)
+    edge.arguments.push(value)
+    assert_eq(kir_terminate(cfg, block, kir_jump_term(edge, KirSpan {})), true)
+}
+
+fn oracle_switch(value: KirOperand, otherwise: KirBlockId) -> KirTerminator {
+    let term = KirTerminator { ..kir_term(KIR_TERM_SWITCH, KirSpan {}), value: value }
+    term.first.push(kir_edge(otherwise))
+    return term
+}
+
+fn oracle_case(term: KirTerminator, key: u64, target: KirBlockId) {
+    term.cases.push(KirSwitchCase { key: KirConstant { kind: KIR_CONST_INT, lo: key }, edge: kir_edge(target) })
+}
+
+fn oracle_error(cfg: KirCfg, block: KirBlockId, member: TypeId, union_ty: TypeId, int: TypeId,
+    index: i64, code: u64) -> KirOperand {
+    let problem = oracle_value(cfg, block, KIR_OP_ENUM, member, 0, oracle_int(int, code))
+    return oracle_value(cfg, block, KIR_OP_ERROR_WIDEN, union_ty, index, problem)
+}
+
+fn oracle_return(cfg: KirCfg, block: KirBlockId, value: KirOperand) {
+    assert_eq(kir_terminate(cfg, block, kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, value, KirSpan {})), true)
+}
+
+fn oracle_member_code(cfg: KirCfg, block: KirBlockId, otherwise: KirBlockId, member: KirOperand, int: TypeId) {
+    let matched = oracle_block(cfg)
+    let arm = oracle_switch(oracle_value(cfg, block, KIR_OP_TAG, int, 0, member), otherwise)
+    oracle_case(arm, 0, matched)
+    assert_eq(kir_terminate(cfg, block, arm), true)
+    oracle_return(cfg, matched, oracle_value(cfg, matched, KIR_OP_PAYLOAD, int, 0, member))
+}
+
+fn oracle_catch(program: KirProgram, int: TypeId) -> KirDecl {
+    let mod = program.module
+    // Reverse the member order from the legacy representation to exercise
+    // the projection's tag translation.
+    let query = oracle_enum(mod, "QueryErr", int)
+    let cache = oracle_enum(mod, "CacheErr", int)
+    let union = kir_type(KIR_T_ERROR_UNION)
+    union.args.push(query)
+    union.args.push(cache)
+    let union_ty = kir_intern_type(mod.types, union)
+    let result = kir_type(KIR_T_RESULT)
+    result.args.push(int)
+    result.args.push(union_ty)
+    let result_ty = kir_intern_type(mod.types, result)
+    let mut decl = bridge_codegen_decl(mod, "catch_path", KIR_DECL_FUNCTION, int)
+    decl.signature.abi.convention = KIR_ABI_KOVAR
+    decl.signature.params.push(int)
+    assert_eq(kir_add_decl(mod, decl), true)
+
+    let cfg = kir_cfg()
+    let mode = kir_operand(kir_add_parameter(cfg, cfg.entry, KirValue { ty: int }), int)
+    let pass = oracle_block(cfg)
+    let miss = oracle_block(cfg)
+    let fail = oracle_block(cfg)
+    let join = oracle_block(cfg)
+    let paths = oracle_switch(mode, fail)
+    oracle_case(paths, 0, pass)
+    oracle_case(paths, 1, miss)
+    assert_eq(kir_terminate(cfg, cfg.entry, paths), true)
+
+    let success = oracle_value(cfg, pass, KIR_OP_WRAP, result_ty, 0, oracle_int(int, 65))
+    oracle_join(cfg, pass, join, success)
+    let missed = oracle_error(cfg, miss, cache, union_ty, int, 1, 66)
+    oracle_join(cfg, miss, join, oracle_value(cfg, miss, KIR_OP_WRAP, result_ty, 1, missed))
+    let failed = oracle_error(cfg, fail, query, union_ty, int, 0, 67)
+    oracle_join(cfg, fail, join, oracle_value(cfg, fail, KIR_OP_WRAP, result_ty, 1, failed))
+
+    let input = kir_operand(kir_add_parameter(cfg, join, KirValue { ty: result_ty }), result_ty)
+    let ok = oracle_block(cfg)
+    let err = oracle_block(cfg)
+    let impossible = oracle_block(cfg)
+    let match_result = oracle_switch(oracle_value(cfg, join, KIR_OP_TAG, int, 0, input), impossible)
+    oracle_case(match_result, 0, ok)
+    oracle_case(match_result, 1, err)
+    assert_eq(kir_terminate(cfg, join, match_result), true)
+    oracle_return(cfg, ok, oracle_value(cfg, ok, KIR_OP_PAYLOAD, int, 0, input))
+
+    let payload = oracle_value(cfg, err, KIR_OP_PAYLOAD, union_ty, 1, input)
+    let handle = oracle_block(cfg)
+    let propagate = oracle_block(cfg)
+    let match_error = oracle_switch(oracle_value(cfg, err, KIR_OP_TAG, int, 0, payload), impossible)
+    oracle_case(match_error, 0, propagate)
+    oracle_case(match_error, 1, handle)
+    assert_eq(kir_terminate(cfg, err, match_error), true)
+    let cached = oracle_value(cfg, handle, KIR_OP_PAYLOAD, cache, 1, payload)
+    oracle_member_code(cfg, handle, impossible, cached, int)
+    let remaining = oracle_value(cfg, propagate, KIR_OP_PAYLOAD, query, 0, payload)
+    oracle_member_code(cfg, propagate, impossible, remaining, int)
+    oracle_return(cfg, impossible, oracle_int(int, 63))
+    assert_eq(kir_add_body(program, KirBody { symbol: decl.symbol, cfg: cfg }), true)
+    return decl
+}
+
+fn oracle_program(target: KirTarget) -> KirProgram {
+    let mod = kir_module("bridge_oracle", target)
+    let program = kir_program(mod)
+    let int = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 })
+    let c_int = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 32 })
+    let putchar = bridge_codegen_decl(mod, "putchar", KIR_DECL_EXTERN, c_int)
+    putchar.signature.params.push(c_int)
+    let main = bridge_codegen_decl(mod, "main", KIR_DECL_FUNCTION, c_int)
+    assert_eq(kir_add_decl(mod, putchar), true)
+    assert_eq(kir_add_decl(mod, main), true)
+    let probe = oracle_catch(program, int)
+    let cfg = kir_cfg()
+    let mut mode: u64 = 0
+    while mode < 3 {
+        let call = bridge_codegen_call(probe)
+        call.operands.push(oracle_int(int, mode))
+        let code = kir_emit_value(cfg, cfg.entry, call, KirValue { ty: int })
+        let letter = oracle_value(cfg, cfg.entry, KIR_OP_CAST, c_int, 0, code)
+        let print = bridge_codegen_call(putchar)
+        print.operands.push(letter)
+        let _printed = kir_emit_value(cfg, cfg.entry, print, KirValue { ty: c_int })
+        mode += 1
+    }
+    oracle_return(cfg, cfg.entry, oracle_int(c_int, 0))
+    assert_eq(kir_add_body(program, KirBody { symbol: main.symbol, cfg: cfg }), true)
+    return program
+}
+
+fn main() -> i64 {
+    let target = bridge_codegen_target()
+    let program = oracle_program(target)
+    let check = kir_verify_program(program)
+    let verified = check.verified orelse {
+        unsafe { keel_eprintln(check.diagnostics.index_get(0).code) }
+        return 1
+    }
+    let projection = kir_project_text(verified)
+    if projection.diagnostics.len() != 0 || unsafe { keel_write_file("oracle.kir", projection.text) } != 0 { return 1 }
+    let error = bridge_compile_verified(verified, "typed.o")
+    if !str_eq(error, "") { unsafe { keel_eprintln(error) }; return 1 }
+    let objects = svec_new()
+    let _object = svec_push(objects, "typed.o")
+    let link = bridge_link_objects(target, "typed" ++ unsafe { keel_host_executable_suffix() },
+        objects, "", 0, false, false)
+    if !str_eq(link, "") { unsafe { keel_eprintln(link) }; return 1 }
+    let units = kir_partition_cgus(verified, 2) catch |error| {
+        unsafe { keel_eprintln(error) }
+        return 1
+    }
+    assert_eq(units.len(), 2)
+    let shards = svec_new()
+    let mut i = 0
+    while i < units.len() {
+        let object = "typed-" ++ i64_text(i) ++ ".o"
+        let ir = emit_llvm_cgu(verified, units.index_get(i), llvm_emit_options())
+        let failure = bridge_compile_ir(ir, target.triple, object)
+        if !str_eq(failure, "") { unsafe { keel_eprintln(failure) }; return 1 }
+        let _shard = svec_push(shards, object)
+        i += 1
+    }
+    let failure = bridge_link_objects(target, "sharded" ++ unsafe { keel_host_executable_suffix() },
+        shards, "", 0, false, false)
+    if !str_eq(failure, "") { unsafe { keel_eprintln(failure) }; return 1 }
+    return 0
+}

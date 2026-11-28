@@ -607,6 +607,7 @@ endfunction()
 # Private source bootstrap seed
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
+list(FILTER _keel_stage1_sources EXCLUDE REGEX "_test\\.keel$")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
@@ -825,6 +826,10 @@ foreach(component IN ITEMS kir emit_llvm)
     add_test(NAME keelc_stage1_${component}_tests
         COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/stage1/${component}_test.keel")
 endforeach()
+add_test(NAME keelc_bridge_codegen_oracle
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_codegen.py"
+            "${_keel_public_exe}" "$<TARGET_FILE:keelc-seed-boot>" "${_keel_backend_rsp}")
+set_tests_properties(keelc_bridge_codegen_oracle PROPERTIES TIMEOUT 120)
 add_test(NAME keelc_bridge_catch_match_link
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_catch_link.py"
             "${_keel_public_exe}")
