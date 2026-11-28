@@ -264,13 +264,7 @@ def _validate_origin(origin: Any, path: str) -> Mapping[str, Any]:
 
 
 def _validate_profile(profile: Any, path: str) -> None:
-    if isinstance(profile, str):
-        _require_nonempty_string(profile, path)
-        return
-    if isinstance(profile, Mapping) and profile:
-        _ensure_json_value(profile, path)
-        return
-    _fail(path, "expected a non-empty profile name or object")
+    _require_nonempty_string(profile, path)
 
 
 def _parse_decimal(value: Any, path: str) -> int:

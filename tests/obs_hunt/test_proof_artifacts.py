@@ -35,12 +35,7 @@ def program_vc() -> dict:
         "version": 1,
         "id": "vc:slice:guarded",
         "scope": "program",
-        "profile": {
-            "name": "keel-qf-lia-slice",
-            "endpoint": "half-open",
-            "width": 64,
-            "signed": True,
-        },
+        "profile": "QF_LIA",
         "origin": {
             "build_id": "build:alpha",
             "input_digest": "sha256:input-alpha",
@@ -386,7 +381,7 @@ class CacheIdentityTests(unittest.TestCase):
         )
 
         profile = copy.deepcopy(vc)
-        profile["profile"]["width"] = 32
+        profile["profile"] = "QF_LIA_WRAPPING"
         self.assertNotEqual(
             original,
             artifacts.compute_cache_key(profile, **identity_kwargs()),
@@ -520,7 +515,7 @@ class ProofCacheTests(unittest.TestCase):
         self.assertIsNone(self.cache.get(semantic))
 
         profile = copy.deepcopy(vc)
-        profile["profile"]["width"] = 32
+        profile["profile"] = "QF_LIA_WRAPPING"
         self.assertIsNone(self.cache.get(profile))
 
         other_prelude = artifacts.ProofCache(
