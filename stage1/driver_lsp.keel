@@ -126,8 +126,11 @@ fn lsp_frame(input: i64) -> String {
 }
 
 fn lsp_send(output: i64, payload: String) -> bool {
-    let frame = "Content-Length: " ++ i64_text(str_len(payload)) ++ "\r\n\r\n" ++ payload
-    return driver_write_all(output, frame)
+    return driver_write_all(output, lsp_packet(payload))
+}
+
+fn lsp_packet(payload: String) -> String {
+    return "Content-Length: " ++ i64_text(str_len(payload)) ++ "\r\n\r\n" ++ payload
 }
 
 fn lsp_response(output: i64, id: String, value: String) -> bool {
@@ -432,19 +435,6 @@ fn lsp_symbol_kind(kind: String) -> i64 {
     return 13
 }
 
-fn lsp_token_at(tokens: DriverSourceTokens, offset: i64) -> i64 {
-    let mut lo = 0
-    let mut hi = ivec_len(tokens.starts)
-    while hi - lo > 1 {
-        let mid = (hi + lo) / 2
-        if ivec_get(tokens.starts, mid) <= offset { lo = mid }
-        else { hi = mid }
-    }
-    if offset < ivec_get(tokens.starts, lo) || offset > ivec_get(tokens.ends, lo) { return -1 }
-    if !driver_alpha(str_at(driver_token(tokens, lo), 0)) { return -1 }
-    return lo
-}
-
 fn lsp_append_symbols(module: DriverDocModule, symbols: i64, uri: String, query: String, out: i64, public_only: bool) {
     let mut i = 0
     while i < ivec_len(symbols) {
@@ -481,123 +471,55 @@ fn lsp_completion(module: DriverDocModule, symbols: i64, prefix: String, seen: i
     }
 }
 
-fn lsp_find_symbol(tokens: DriverSourceTokens, symbols: i64, word: String, cursor: i64) -> i64 {
-    let mut i = 0
-    let mut best = 0
-    let mut found_at = -1
-    while i < ivec_len(symbols) {
-        let item = ivec_get(symbols, i)
-        i += 1
-        let pos = ivec_get(item, 0)
-        let kind = driver_doc_symbol(item, 0)
-        let at = ivec_get(tokens.starts, pos)
-        if str_eq(driver_token(tokens, pos), word) && at > found_at && (!str_eq(kind, "variable") || at <= cursor) {
-            best = item
-            found_at = at
-        }
-        let nested = lsp_find_symbol(tokens, ivec_get(item, 3), word, cursor)
-        if nested != 0 {
-            let inside = ivec_get(tokens.starts, ivec_get(nested, 0))
-            if inside > found_at { best = nested; found_at = inside }
-        }
-    }
-    return best
-}
-
-fn lsp_reference_query(tokens: DriverSourceTokens, uri: String, word: String, definition: i64, include_declaration: bool) -> String {
-    let results = svec_new()
-    let mut i = 0
-    while i < ivec_len(tokens.starts) {
-        if str_eq(driver_token(tokens, i), word) && (include_declaration || definition != i) {
-            let range = lsp_range(tokens, ivec_get(tokens.starts, i), ivec_get(tokens.ends, i))
-            let _item = svec_push(results, lsp_locations_item(uri, range))
-        }
-        i += 1
-    }
-    return "[" ++ driver_join(results, ",") ++ "]"
-}
-
-fn lsp_location_from_snapshot(entry: String, file: String, offset: i64, length: i64) -> String {
-    let path = lint_report_path(entry, file)
-    let text = unsafe { keel_read_file(path) }
-    if offset < 0 || length < 0 || offset > str_len(text) || length > str_len(text) - offset { return "" }
-    return lsp_locations_item(lsp_uri(path), lsp_range(driver_tokens(text), offset, offset + length))
-}
-
-fn lsp_disk_navigation(method: String, path: String, offset: i64, include_declaration: bool) -> String {
-    let snapshot = driver_snapshot(path)
-    if snapshot.status != 0 || !json_valid(snapshot.out) { return "" }
-    let symbols = driver_json_array(driver_json_raw(snapshot.out, "symbols"))
-    let references = driver_json_array(driver_json_raw(snapshot.out, "references"))
-    let mut file = ""
-    let mut target = -1
-    let mut label = ""
-    let mut i = 0
-    while i < svec_len(references) {
-        let ref_item = svec_get(references, i)
-        i += 1
-        if !str_eq(lint_report_path(path, driver_json_string(ref_item, "file")), path) { continue }
-        let first = driver_json_int(ref_item, "offset", -1)
-        if first < 0 || offset < first || offset >= first + driver_json_int(ref_item, "length", 0) { continue }
-        target = driver_json_int(ref_item, "target_offset", -1)
-        file = driver_json_string(ref_item, "target_file")
-        label = driver_json_string(ref_item, "target_name")
-        break
-    }
-    let mut declaration = ""
-    i = 0
-    while i < svec_len(symbols) {
-        let item = svec_get(symbols, i)
-        i += 1
-        let source = driver_json_string(item, "file")
-        let first = driver_json_int(item, "offset", -1)
-        if target >= 0 {
-            if target != first || !str_eq(file, source) { continue }
-        } else {
-            if !str_eq(lint_report_path(path, source), path) || first < 0 || offset < first ||
-                offset >= first + driver_json_int(item, "length", 0) { continue }
-            file = source
-            target = first
-        }
-        label = driver_json_string(item, "name")
-        declaration = item
-        break
-    }
-    if target < 0 { return "" }
-    if str_eq(method, "textDocument/hover") {
-        let signature = driver_json_string(declaration, "signature")
-        let detail = if str_eq(signature, "") { label ++ ": " ++ driver_json_string(declaration, "type") } else { signature }
-        let markdown = "```kova\n" ++ detail ++ "\n```\n" ++ driver_json_string(declaration, "doc")
-        return "{\"contents\":{\"kind\":\"markdown\",\"value\":" ++ driver_quote(markdown) ++ "}}"
-    }
-    let location = lsp_location_from_snapshot(path, file, target, str_len(label))
-    if str_eq(method, "textDocument/definition") { return location }
-    let rows = svec_new()
-    if include_declaration && !str_eq(location, "") { let _target = svec_push(rows, location) }
-    i = 0
-    while i < svec_len(references) {
-        let item = svec_get(references, i)
-        i += 1
-        if driver_json_int(item, "target_offset", -1) != target || !str_eq(driver_json_string(item, "target_file"), file) { continue }
-        let row = lsp_location_from_snapshot(path, driver_json_string(item, "file"),
-            driver_json_int(item, "offset", -1), driver_json_int(item, "length", 0))
-        if !str_eq(row, "") && cb_find(rows, row) < 0 { let _row = svec_push(rows, row) }
-    }
-    return "[" ++ driver_join(rows, ",") ++ "]"
-}
-
-fn lsp_clean_disk(server: DriverLsp) -> bool {
+fn lsp_bridge_request(server: DriverLsp, method: String, params: String, id: String) -> bool {
+    // The companion server keeps the compiler's symbol identities and the
+    // editor's text in the same snapshot. Replay full text after applying any
+    // incremental edits in this server.
+    let input = buf_new()
+    let workspace = svec_get(server.root, 0)
+    let root = if str_eq(workspace, "") { lint_root(lsp_path(driver_json_string(params, "textDocument.uri"))) }
+        else { workspace }
+    let root_uri = driver_quote(lsp_uri(root))
+    buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":" ++ root_uri ++ "}}"))
     let mut slot = 0
     while slot < ivec_len(server.documents) {
-        let address = ivec_get(server.documents, slot)
-        if address != 0 {
-            let uri = driver_buffer_text(address, ivec_get(server.documents, slot + 2))
-            let path = lsp_path(uri)
-            if driver_file_kind(path) != 1 || !str_eq(lsp_text(server, uri, path), unsafe { keel_read_file(path) }) { return false }
+        let stored = ivec_get(server.documents, slot)
+        if stored != 0 {
+            let uri = driver_buffer_text(stored, ivec_get(server.documents, slot + 2))
+            let text = driver_buffer_text(ivec_get(server.documents, slot + 1), ivec_get(server.documents, slot + 3))
+            buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" ++
+                driver_quote(uri) ++ ",\"version\":" ++ i64_text(ivec_get(server.documents, slot + 4)) ++
+                ",\"text\":" ++ driver_quote(text) ++ "}}}"))
         }
         slot += 5
     }
-    return true
+    buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":" ++ driver_quote(method) ++ ",\"params\":" ++ params ++ "}"))
+    buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"))
+    buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
+    let args = svec_new()
+    let _command = svec_push(args, "lsp")
+    let report = driver_capture(driver_legacy_compiler(), args, "", buf_as_str(input))
+    let mut at = 0
+    let size = str_len(report.out)
+    let header = "Content-Length:"
+    while at + str_len(header) <= size && str_eq(str_slice(report.out, at, at + str_len(header)), header) {
+        let end = driver_find(report.out, "\r\n\r\n", at)
+        if end < 0 { break }
+        let first = end + 4
+        let length = driver_decimal(driver_trim(str_slice(report.out, at + str_len(header), end)), DRIVER_LSP_MAX_MESSAGE)
+        if length <= 0 || length > size - first { break }
+        at = first + length
+        let response = str_slice(report.out, first, at)
+        if driver_json_int(response, "id", -1) != 1 { continue }
+        let result = driver_json_raw(response, "result")
+        if !str_eq(result, "") { return lsp_response(server.output, id, result) }
+        let error = driver_json_raw(response, "error")
+        if !str_eq(error, "") {
+            return lsp_send(server.output, "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"error\":" ++ error ++ "}")
+        }
+        break
+    }
+    return lsp_error(server.output, id, -32603, "Bridge language server did not return a response")
 }
 
 fn lsp_request(server: DriverLsp, method: String, params: String, id: String) -> bool {
@@ -619,12 +541,14 @@ fn lsp_request(server: DriverLsp, method: String, params: String, id: String) ->
         }
         return lsp_response(server.output, id, "[" ++ driver_join(rows, ",") ++ "]")
     }
-    if !driver_word_in(" textDocument/hover textDocument/definition textDocument/references textDocument/completion textDocument/formatting textDocument/documentSymbol ", method) {
+    let semantic = driver_word_in(" textDocument/hover textDocument/definition textDocument/references textDocument/prepareRename textDocument/rename textDocument/signatureHelp textDocument/codeAction textDocument/semanticTokens/full textDocument/inlayHint ", method)
+    if !semantic && !driver_word_in(" textDocument/completion textDocument/formatting textDocument/documentSymbol ", method) {
         return lsp_error(server.output, id, -32601, "Method not found")
     }
     let uri = driver_json_string(params, "textDocument.uri")
     let path = lsp_path(uri)
     if !driver_source(path) { return lsp_error(server.output, id, -32602, "Expected a Kovar file URI") }
+    if semantic { return lsp_bridge_request(server, method, params, id) }
     let module = driver_doc_module(path, lsp_text(server, uri, path))
     let tokens = module.tokens
     if str_eq(method, "textDocument/formatting") {
@@ -637,36 +561,13 @@ fn lsp_request(server: DriverLsp, method: String, params: String, id: String) ->
     }
     let offset = lsp_offset(tokens, driver_json_int(params, "position.line", -1),
         driver_json_int(params, "position.character", -1))
-    let token = lsp_token_at(tokens, offset)
-    let word = driver_token(tokens, token)
-    if str_eq(method, "textDocument/completion") {
-        let rows = svec_new()
-        let mut start = offset
-        let source_size = str_len(tokens.source)
-        while start > 0 && driver_alnum(driver_byte(tokens.source, source_size, start - 1)) { start -= 1 }
-        let prefix = if start < 0 { "" } else { str_slice(tokens.source, start, offset) }
-        lsp_completion(module, module.symbols, prefix, svec_new(), rows)
-        return lsp_response(server.output, id, "[" ++ driver_join(rows, ",") ++ "]")
-    }
-    if token >= 0 && lsp_clean_disk(server) {
-        let semantic = lsp_disk_navigation(method, path, offset, driver_json_bool(params, "context.includeDeclaration"))
-        if !str_eq(semantic, "") { return lsp_response(server.output, id, semantic) }
-    }
-    let declaration = if token < 0 { 0 } else { lsp_find_symbol(tokens, module.symbols, word, offset) }
-    if str_eq(method, "textDocument/references") {
-        let at = if declaration == 0 { -1 } else { ivec_get(declaration, 0) }
-        let references = if token < 0 { "[]" } else { lsp_reference_query(tokens, uri, word, at,
-            driver_json_bool(params, "context.includeDeclaration")) }
-        return lsp_response(server.output, id, references)
-    }
-    if declaration == 0 { return lsp_response(server.output, id, "null") }
-    let at = ivec_get(declaration, 0)
-    let range = lsp_range(tokens, ivec_get(tokens.starts, at), ivec_get(tokens.ends, at))
-    if str_eq(method, "textDocument/definition") {
-        return lsp_response(server.output, id, lsp_locations_item(uri, range))
-    }
-    let content = "```kova\n" ++ driver_doc_symbol(declaration, 1) ++ "\n```\n" ++ driver_doc_symbol(declaration, 2)
-    return lsp_response(server.output, id, "{\"contents\":{\"kind\":\"markdown\",\"value\":" ++ driver_quote(content) ++ "}}")
+    let rows = svec_new()
+    let mut start = offset
+    let source_size = str_len(tokens.source)
+    while start > 0 && driver_alnum(driver_byte(tokens.source, source_size, start - 1)) { start -= 1 }
+    let prefix = if start < 0 { "" } else { str_slice(tokens.source, start, offset) }
+    lsp_completion(module, module.symbols, prefix, svec_new(), rows)
+    return lsp_response(server.output, id, "[" ++ driver_join(rows, ",") ++ "]")
 }
 
 fn lsp_dispatch(server: DriverLsp, message: String) -> i64 {
@@ -691,6 +592,11 @@ fn lsp_dispatch(server: DriverLsp, message: String) -> i64 {
             "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}}," ++
             "\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true," ++
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"documentFormattingProvider\":true," ++
+            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true}," ++
+            "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},\"inlayHintProvider\":true," ++
+            "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\"," ++
+            "\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"decorator\"]," ++
+            "\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"deprecated\"]},\"full\":true}," ++
             "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true}," ++
             "\"serverInfo\":{\"name\":\"kovar\",\"version\":\"0.3.0\"}}")
     } else if phase == 0 && request { sent = lsp_error(server.output, id, -32002, "Server not initialized") }
