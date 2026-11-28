@@ -6,7 +6,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
 import std.sync.{ChannelOf, Completion, Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
 
 fn require(label: String, passed: bool) -> void {
@@ -444,6 +444,72 @@ fn test_overlapping_blocking_receives() -> void {
     }
 }
 
+fn test_sticky_receive_cancellation() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        cancel_current()
+        match receiver.recv() {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("sticky cancellation interrupts recv", false) },
+        }
+        match receiver.recv_timeout(1000) {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("sticky cancellation interrupts recv_timeout", false) },
+        }
+        require("receive preserves sticky cancellation", is_canceled())
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("sticky cancellation task spawn", false) },
+    }
+    let _ = scope.join()
+    require("canceled task can destroy its receiver", channel.subscriber_count() == 0)
+}
+
+fn test_parked_receive_cancellation(timed: bool) -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        let result = if timed { receiver.recv_timeout(4000) } else { receiver.recv() }
+        match result {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("scope cancellation interrupts parked receive", false) },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("parked cancellation receiver spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("receive registered before cancellation", receiver.is_waiting())
+    // The same worker runs this task after the receiver has parked.
+    match scope.spawn(move || { scope.cancel() }) {
+        Ok(_) => {},
+        Err(_) => { require("parked cancellation task spawn", false) },
+    }
+    require("parked receive scope was canceled", scope.join() == -1)
+    require("canceled receive clears its registration", !receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("subscription accepts another receive after cancellation", false) },
+    }
+}
+
 fn test_owner_destroy_before_receiver() -> void {
     let channel = Broadcast[i64].create(2)
     let receiver = channel.subscribe()
@@ -719,6 +785,9 @@ fn main() -> i64 {
     test_receiver_destroy_wakes_wait()
     test_receiver_destroy_with_queued_recv()
     test_overlapping_blocking_receives()
+    test_parked_receive_cancellation(false)
+    test_parked_receive_cancellation(true)
+    test_sticky_receive_cancellation()
     test_owner_destroy_before_receiver()
     test_close_wakes_after_drain()
     test_concurrent_senders_and_receivers()

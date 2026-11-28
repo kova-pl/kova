@@ -5,9 +5,19 @@ package std.sync.broadcast
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{CoMutex, Completion, SyncErr}
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 
 @no_suspend extern "c" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+
+// Mirrors keel_cancel_shield_state_t in the native runtime.
+@repr(.c)
+struct CancelShieldState {
+    deadline_ns: u64,
+    depth: u32,
+}
+
+@no_suspend extern "c" fn keel_task_shield_state() -> CancelShieldState
+@no_suspend extern "c" fn keel_task_restore_shield(state: CancelShieldState) -> void
 
 pub enum BroadcastErr {
     Closed,
@@ -90,8 +100,17 @@ impl[T] Broadcast[T] {
         return self.ring.capacity()
     }
 
-    pub fn len(self) -> i64 {
+    fn lock_gate(self) -> void {
+        // Bookkeeping must finish even when cancellation or a shield deadline
+        // interrupts a receive. Mask both only for the mutex acquisition.
+        let previous = unsafe { keel_task_shield_state() }
+        unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
+        defer { unsafe { keel_task_restore_shield(previous) } }
         self.gate.lock()
+    }
+
+    pub fn len(self) -> i64 {
+        self.lock_gate()
         defer self.gate.unlock()
         let head = self.state.index_get(state_head_word())
         let width = self.capacity()
@@ -99,13 +118,13 @@ impl[T] Broadcast[T] {
     }
 
     pub fn is_closed(self) -> bool {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         return self.state.index_get(state_closed_word()) != 0
     }
 
     pub fn subscriber_count(self) -> i64 {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         let mut count = 0
         let mut index = 0
@@ -119,7 +138,7 @@ impl[T] Broadcast[T] {
     }
 
     pub fn waiting_count(self) -> i64 {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         let mut count = 0
         let mut index = 0
@@ -152,7 +171,7 @@ impl[T] Broadcast[T] {
     }
 
     pub fn send(self, value: T) -> Result[void, BroadcastErr] {
-        self.gate.lock()
+        self.lock_gate()
         if self.state.index_get(state_closed_word()) != 0 {
             self.gate.unlock()
             return Err(BroadcastErr.Closed)
@@ -176,13 +195,13 @@ impl[T] Broadcast[T] {
     }
 
     pub fn close(self) -> void {
-        self.gate.lock()
+        self.lock_gate()
         self.close_locked()
         self.gate.unlock()
     }
 
     pub fn subscribe(self) -> Receiver[T] {
-        self.gate.lock()
+        self.lock_gate()
         self.retain()
         let generation = self.state.index_get(state_generation_word()) + 1
         let _ = self.state.set(state_generation_word(), generation)
@@ -251,7 +270,7 @@ impl[T] Broadcast[T] {
     }
 
     pub fn destroy(self) -> void {
-        self.gate.lock()
+        self.lock_gate()
         self.close_locked()
         self.gate.unlock()
         self.release()
@@ -313,7 +332,7 @@ impl[T] Receiver[T] {
         let broadcast = self.broadcast
         broadcast.retain()
         defer broadcast.release()
-        broadcast.gate.lock()
+        broadcast.lock_gate()
         defer broadcast.gate.unlock()
         return self.take_locked()
     }
@@ -331,10 +350,13 @@ impl[T] Receiver[T] {
         broadcast.retain()
         defer broadcast.release()
         let deadline_ns = if timed { Receiver[T].timeout_deadline(timeout_ms) } else { 0 }
-        broadcast.gate.lock()
+        broadcast.lock_gate()
+        defer broadcast.gate.unlock()
+        if is_canceled() {
+            return Err(BroadcastErr.Canceled)
+        }
         let current = self.slot()
         if current.active == 1 && current.generation == self.generation && current.waiting != 0 {
-            broadcast.gate.unlock()
             return Err(BroadcastErr.Busy)
         }
 
@@ -343,14 +365,10 @@ impl[T] Receiver[T] {
             match self.take_locked() {
                 Err(BroadcastErr.Empty) => {
                     if let Some(error) = failure {
-                        broadcast.gate.unlock()
                         return Err(error)
                     }
                 },
-                result => {
-                    broadcast.gate.unlock()
-                    return result
-                },
+                result => { return result },
             }
 
             let mut slot = self.slot()
@@ -360,29 +378,33 @@ impl[T] Receiver[T] {
             broadcast.gate.unlock()
 
             let waited = if timed { wake.wait_until(deadline_ns) } else { wake.wait() }
-            failure = match waited {
-                Ok(_) => None,
-                Err(error) => Some(broadcast_wait_error(error)),
-            }
-
-            broadcast.gate.lock()
+            broadcast.lock_gate()
             slot = self.slot()
             if slot.active == -1 {
                 self.retire_locked(slot)
-                broadcast.gate.unlock()
+                // The operation reference keeps storage live through unlock.
                 broadcast.release()
-                return Err(BroadcastErr.Closed)
+            } else {
+                wake.destroy()
+                slot.waiting = 0
+                slot.wake = Completion.create()
+                self.store_slot(slot)
             }
-            wake.destroy()
-            slot.waiting = 0
-            slot.wake = Completion.create()
-            self.store_slot(slot)
+            failure = match waited {
+                Ok(_) => None,
+                Err(SyncErr.Canceled) => { return Err(BroadcastErr.Canceled) },
+                Err(error) => Some(broadcast_wait_error(error)),
+            }
+            if is_canceled() {
+                return Err(BroadcastErr.Canceled)
+            }
         }
         return Err(BroadcastErr.Other)
     }
 
     // One blocking receive may be registered per subscription. Overlapping
     // calls to recv or recv_timeout return Busy while that wait is active.
+    // A canceled task returns Canceled after clearing any wait it registered.
     pub fn recv(self) -> Result[T, BroadcastErr] {
         return self.recv_with_timeout(0, false)
     }
@@ -394,14 +416,14 @@ impl[T] Receiver[T] {
     }
 
     pub fn is_waiting(self) -> bool {
-        self.broadcast.gate.lock()
+        self.broadcast.lock_gate()
         defer self.broadcast.gate.unlock()
         let slot = self.slot()
         return slot.active == 1 && slot.waiting != 0
     }
 
     pub fn is_closed(self) -> bool {
-        self.broadcast.gate.lock()
+        self.broadcast.lock_gate()
         defer self.broadcast.gate.unlock()
         return self.slot().active != 1
     }
@@ -415,7 +437,7 @@ impl[T] Receiver[T] {
     }
 
     pub fn close(self) -> void {
-        self.broadcast.gate.lock()
+        self.broadcast.lock_gate()
         let mut slot = self.slot()
         if slot.active == 1 {
             slot.active = 0
@@ -431,7 +453,7 @@ impl[T] Receiver[T] {
     // returning from its completion wait.
     pub fn destroy(self) -> void {
         let broadcast = self.broadcast
-        broadcast.gate.lock()
+        broadcast.lock_gate()
         let mut slot = self.slot()
         let mut release = false
         if slot.active != -1 {
