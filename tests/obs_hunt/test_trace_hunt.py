@@ -194,6 +194,18 @@ class InvariantCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "assume"):
             premise = dict(compiler["premises"][0], expr=candidate["goal"])
             establishment_vc(candidate, dict(compiler, premises=[premise]))
+        with self.assertRaisesRegex(ValueError, "assume"):
+            premise = dict(compiler["premises"][0], expr=[
+                "and", ["bool", True], candidate["goal"],
+            ])
+            establishment_vc(candidate, dict(compiler, premises=[premise]))
+        with self.assertRaisesRegex(ValueError, "assume"):
+            candidate_with_goal_premise = dict(candidate, premises=[
+                dict(candidate["premises"][0], expr=["or", candidate["goal"], ["bool", False]]),
+            ])
+            establishment_vc(candidate_with_goal_premise, compiler)
+        with self.assertRaisesRegex(ValueError, "symbol sorts"):
+            establishment_vc(candidate, dict(compiler, symbols={}))
 
 
 def event(event_id, task, seq, kind, obj=None, peer=None):

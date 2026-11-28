@@ -91,6 +91,14 @@ def _variables(expr):
     return set().union(*(_variables(arg) for arg in expr[1:] if isinstance(arg, list)))
 
 
+def _contains_expression(expr, needle):
+    if expr == needle:
+        return True
+    if isinstance(expr, list):
+        return any(_contains_expression(item, needle) for item in expr if isinstance(item, list))
+    return False
+
+
 def establishment_vc(candidate, compiler_vc):
     """Use an independently produced program VC's context to test a conjecture.
 
@@ -102,13 +110,28 @@ def establishment_vc(candidate, compiler_vc):
             or candidate["origin"].get("basis") != "observation"
             or compiler_vc["version"] != 1 or compiler_vc["scope"] != "program"
             or compiler_vc["bound"] is not None
-            or compiler_vc["origin"]["build_id"] != candidate["origin"]["build_id"]):
+            or compiler_vc["origin"]["build_id"] != candidate["origin"]["build_id"]
+            or compiler_vc["profile"] != candidate["profile"]
+            or type(candidate["origin"].get("complete")) is not bool
+            or not isinstance(candidate["bound"], dict) or not candidate["bound"]):
         raise ValueError("expected an observation and an independent program context for its build")
-    if any(compiler_vc["symbols"].get(name) != candidate["symbols"][name]
-           for name in _variables(candidate["goal"])):
+    variables = _variables(candidate["goal"])
+    if any(name not in candidate["symbols"]
+           or compiler_vc["symbols"].get(name) != candidate["symbols"][name]
+           for name in variables):
         raise ValueError("the program context does not establish the candidate's symbol sorts")
+    for premise in candidate["premises"]:
+        if (premise["basis"] != "observation"
+                or _contains_expression(premise["expr"], candidate["goal"])):
+            raise ValueError("candidate establishment cannot assume the observation")
+    premise_ids = set()
     for premise in compiler_vc["premises"]:
-        if premise["basis"] == "observation" or premise["expr"] == candidate["goal"]:
+        if premise["id"] in premise_ids:
+            raise ValueError("duplicate program premise ID")
+        premise_ids.add(premise["id"])
+        if premise["basis"] not in {"semantics", "path", "contract", "proved"}:
+            raise ValueError("candidate establishment cannot assume the observation")
+        if _contains_expression(premise["expr"], candidate["goal"]):
             raise ValueError("candidate establishment cannot assume the observation")
     vc = deepcopy(compiler_vc)
     vc["goal"] = deepcopy(candidate["goal"])
