@@ -3,6 +3,7 @@
 #include "keel/common/source.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <filesystem>
 #include <fstream>

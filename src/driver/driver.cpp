@@ -5,13 +5,12 @@
 #include "keel/driver/ai_context.hpp"
 #include "keel/codegen/debug_decode.hpp"
 #include "check_tool.hpp"
-#include "c_interop.hpp"
+#include "c_bindgen.hpp"
 #include "doc_tool.hpp"
 #include "fmt_tool.hpp"
 #include "lint_tool.hpp"
 #include "lsp.hpp"
 #include "native_build.hpp"
-#include "semantic_tooling.hpp"
 #include "tool_dispatch.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
@@ -30,14 +29,21 @@
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_size.hpp"
 #include "keel/build/wasm_split.hpp"
+#include "keel/driver/project_import_context.hpp"
+#include "keel/driver/stage1_bridge.hpp"
+
+#if !KEEL_HOST_ONLY
+#include "c_interop.hpp"
+#include "semantic_tooling.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
-#include "keel/driver/stage1_bridge.hpp"
 #include "keel/frontend/formatter.hpp"
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
+#endif
+
 #include "keel/sema/json.hpp"
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_test.h"
@@ -160,6 +166,7 @@ bool has_cli_option(int argc, char** argv, std::string_view option) {
     return false;
 }
 
+#if !KEEL_HOST_ONLY
 bool has_probe_option(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -168,6 +175,7 @@ bool has_probe_option(int argc, char** argv) {
     }
     return false;
 }
+#endif
 
 bool check_uses_host_tool(int argc, char** argv) {
     bool watch_or_all = false;
@@ -207,6 +215,7 @@ std::string dispatch_executable_path(int argc, char** argv) {
     return actual;
 }
 
+#if !KEEL_HOST_ONLY
 // A dereference is an access to a one-field record at offset zero. Apply that
 // view only at the access itself so nullable pointers keep their own layout
 // in aggregates such as Option[*T].
@@ -341,6 +350,7 @@ sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const Semant
     inputs.emplace("options", sema::content_hash(config));
     return inputs;
 }
+#endif
 
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
@@ -389,11 +399,14 @@ void print_usage(std::ostream& out) {
 namespace fs = std::filesystem;
 
 struct WasmSplitBuild;
-int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
+#if !KEEL_HOST_ONLY
+int execute_impl(const Options& options, const SourceOverlay* overlay,
                  build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
                  const ProjectImportContext& project = {}, std::string_view stage1_kir = {},
                  const WasmSplitBuild* split = nullptr, const NativeProject* native = nullptr,
                  build::StepId selected = build::kInvalidStep, bool finish_script = false);
+#endif
+
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
 int run_dev_cli(int argc, char** argv);
@@ -411,8 +424,10 @@ std::string wasm_stage1_compiler();
 int run_bench(const Options& opts, const std::string& compiler);
 int run_profile(const Options& opts, const std::string& compiler);
 int run_test_json(int argc, char** argv);
-int run_test_program(const Options& opts, const std::string& executable);
 bool set_process_env(const char* key, const char* value);
+#if !KEEL_HOST_ONLY
+int run_test_program(const Options& opts, const std::string& executable);
+#endif
 
 void print_bench_usage(std::ostream& out) {
     out << "Usage: keelc bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N]"
@@ -551,10 +566,10 @@ int fetch_cli(int argc, char** argv) {
     return 1;
 }
 
-ModuleLoader::Overlay dependency_overlay(const fs::path& project,
+SourceOverlay dependency_overlay(const fs::path& project,
                                           const std::vector<build::DependencySource>& dependencies,
                                           NativeProject* native) {
-    ModuleLoader::Overlay overlay;
+    SourceOverlay overlay;
     std::map<fs::path, fs::path> mapped;
     const auto mount = [&](const fs::path& root, const fs::path& relative, const fs::path& source,
                            const std::string& forwarding_import = {}) {
@@ -600,7 +615,7 @@ ModuleLoader::Overlay dependency_overlay(const fs::path& project,
     return overlay;
 }
 
-ModuleLoader::Overlay load_project_overlay(const fs::path& root, build::Manifest& manifest,
+SourceOverlay load_project_overlay(const fs::path& root, build::Manifest& manifest,
                                            NativeProject* native = nullptr) {
     std::vector<build::DependencySource> dependencies;
     std::string error;
@@ -628,6 +643,15 @@ public:
 
     fs::path path;
 };
+
+std::string format_generated_source(const std::string& path, std::string source) {
+#if KEEL_HOST_ONLY
+    auto formatted = format_with_stage1(path, source);
+    return formatted.ok ? std::move(formatted.output) : std::move(source);
+#else
+    return Formatter::insert_return_arrows(SourceFile(path, std::move(source)));
+#endif
+}
 
 void init_project(const Options& options) {
     const auto root = options.input_path.empty() ? fs::current_path() : fs::absolute(options.input_path);
@@ -659,7 +683,7 @@ void init_project(const Options& options) {
         contents << input.rdbuf();
         input.close();
         write_interop_output((staging / source).string(),
-            Formatter::insert_return_arrows(SourceFile(source, contents.str())));
+            format_generated_source(source, contents.str()));
         fs::create_directory(staging / "tests");
         write_interop_output((staging / "tests/main_test.keel").string(),
             "test \"arithmetic\" {\n    assert_eq(2 + 2, 4)\n}\n");
@@ -733,8 +757,8 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
             return {};
         }
         fs::create_directories(root / ".keel-cache");
-        write_interop_output((root / ".keel-cache/build_cfg.keel").string(), Formatter::insert_return_arrows(
-            SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
+        write_interop_output((root / ".keel-cache/build_cfg.keel").string(), format_generated_source(
+            "build_cfg.keel", build_options.emit_build_cfg_keel()));
         write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
         if (evaluation.entry_step != build::kInvalidStep) {
             const auto& artifact = script.dag.steps()[evaluation.entry_step];
@@ -749,8 +773,8 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
         }
     } else {
         if (options.eject_build) {
-            write_interop_output((root / "build.keel").string(), Formatter::insert_return_arrows(
-                SourceFile("build.keel", build::eject_build_keel(native.manifest, layout))));
+            write_interop_output((root / "build.keel").string(), format_generated_source(
+                "build.keel", build::eject_build_keel(native.manifest, layout)));
             return {};
         }
         entry.input.source = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
@@ -759,6 +783,7 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
     return entry;
 }
 
+#if !KEEL_HOST_ONLY
 int execute_project(Options options, const fs::path& root, build::WasmChunkMode wasm_chunks) {
     NativeProject native;
     auto& mod = native.manifest;
@@ -828,6 +853,57 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     }
     return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, entry.input.step, true);
 }
+#endif
+
+std::optional<int> execute_local_tool(const Options& opts) {
+    if (opts.command == Options::Command::Lsp) {
+#if defined(_WIN32)
+        const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
+        const auto output_mode = _setmode(_fileno(stdout), _O_BINARY);
+#endif
+#if KEEL_HOST_ONLY
+        const auto result = LanguageServer(std::cin, std::cout).run();
+#else
+        SemanticQueryOptions query;
+        query.config = semantic_config();
+        query.target_triple = opts.target_triple;
+        const auto result = LanguageServer(std::cin, std::cout, std::move(query)).run();
+#endif
+#if defined(_WIN32)
+        if (input_mode != -1) _setmode(_fileno(stdin), input_mode);
+        if (output_mode != -1) _setmode(_fileno(stdout), output_mode);
+#endif
+        return result;
+    }
+    const bool has_output = opts.output_specified || opts.output_path != "a.out";
+    if (opts.command == Options::Command::Bindgen) {
+        try {
+            std::ifstream input(opts.input_path, std::ios::binary);
+            if (!input) throw std::runtime_error("cannot open C header `" + opts.input_path + "`");
+            std::ostringstream source;
+            source << input.rdbuf();
+            if (input.bad()) throw std::runtime_error("cannot read C header `" + opts.input_path + "`");
+            const SourceFile header(opts.input_path, source.str());
+            const auto bindings = CBindings(header).emit();
+            if (has_output) write_interop_output(opts.output_path, bindings);
+            else std::cout << bindings;
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (opts.command == Options::Command::Init) {
+        try {
+            init_project(opts);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    return std::nullopt;
+}
 
 }  // namespace
 
@@ -835,6 +911,7 @@ bool check_uses_host_tool_cli(int argc, char** argv) {
     return check_uses_host_tool(argc, argv);
 }
 
+#if !KEEL_HOST_ONLY
 const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
     if (!semantics || diagnostics.has_errors()) return nullptr;
     std::call_once(bmeta_once_, [&] {
@@ -845,7 +922,7 @@ const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
 
 SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
     const std::string& entry, SemanticQueryOptions options, std::stop_token subscriber,
-    const ModuleLoader::Overlay* overlay) {
+    const SourceOverlay* overlay) {
     if (subscriber.stop_requested()) return {};
     const auto revision = engine_.reserve_revision();
     auto pending = std::make_shared<SemanticAnalysis>();
@@ -890,6 +967,7 @@ SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
     engine_.publish(snapshot, analysis);
     return {std::move(snapshot), analysis};
 }
+#endif
 
 int run_cli(int argc, char** argv) {
     if (argc < 2) {
@@ -909,6 +987,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "obs") return run_obs_cli(argc, argv);
     if (sub == "dev") return run_dev_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
+#if !KEEL_HOST_ONLY
     if ((sub == "run" || sub == "test") && has_probe_option(argc, argv)) {
         const auto companion = wasm_stage1_compiler();
         if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
@@ -918,6 +997,7 @@ int run_cli(int argc, char** argv) {
         std::vector<const char*> arguments(argv + 1, argv + argc);
         return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
     }
+#endif
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
@@ -925,12 +1005,16 @@ int run_cli(int argc, char** argv) {
         std::string_view(argv[2] ? argv[2] : "") == "ai-context") {
         return run_inspect_ai_context_cli(argc, argv);
     }
+#if KEEL_HOST_ONLY
+    if (sub == "lint") return run_lint_cli(argc, argv);
+#else
     if (sub == "lint") {
         const auto executable = dispatch_executable_path(argc, argv);
         std::error_code error;
         if (!executable.empty() && std::filesystem::is_regular_file(executable, error))
             return run_lint_cli(argc, argv);
     }
+#endif
     if (sub == "test") {
         bool doc_test = false;
         for (int i = 2; i < argc; ++i) {
@@ -944,8 +1028,13 @@ int run_cli(int argc, char** argv) {
     }
     if (sub == "check" && has_cli_option(argc, argv, "--ci-governance"))
         return run_ci_governance_cli(argc, argv, has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : wasm_stage1_compiler());
+#if KEEL_HOST_ONLY
+    if (sub == "check") return run_check_cli(argc, argv,
+        has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : std::string{});
+#else
     if (sub == "check" && check_uses_host_tool(argc, argv))
         return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
+#endif
     if (sub == "check") opts.command = Options::Command::Check;
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
@@ -972,7 +1061,9 @@ int run_cli(int argc, char** argv) {
     if (opts.command == Options::Command::Bench) return bench_cli(std::move(opts), argc, argv);
     if (opts.command == Options::Command::Debug) return debug_cli(std::move(opts), argc, argv);
 
+#if !KEEL_HOST_ONLY
     auto wasm_chunks = build::WasmChunkMode::Single;
+#endif
     int start_i = 2;
     if (argc >= 3 && std::string_view(argv[2]).size() > 0 && argv[2][0] != '-') {
         opts.input_path = argv[2];
@@ -1077,6 +1168,7 @@ int run_cli(int argc, char** argv) {
             opts.apply_plan = true;
         } else if (arg == "--dry-run") {
             opts.dry_run = true;
+#if !KEEL_HOST_ONLY
         } else if (arg.starts_with("--wasm-chunks=")) {
             const auto mode = arg.substr(14);
             if (mode == "layered") wasm_chunks = build::WasmChunkMode::Layered;
@@ -1085,6 +1177,7 @@ int run_cli(int argc, char** argv) {
                 std::cerr << "invalid --wasm-chunks (expected single|layered)\n";
                 return 2;
             }
+#endif
         } else if (arg.starts_with("--link-lib=")) {
             opts.extra_libs.push_back(std::string(arg.substr(11)));
         } else if (arg.starts_with("-D") && arg.size() > 2) {
@@ -1110,6 +1203,21 @@ int run_cli(int argc, char** argv) {
             return 2;
         }
     }
+#if KEEL_HOST_ONLY
+    if (const auto status = execute_local_tool(opts)) return *status;
+    if (opts.command == Options::Command::Inspect) {
+        const auto snapshot = raw_stage1_snapshot(opts.input_path, nullptr, true);
+        if (snapshot.empty()) {
+            std::cerr << "error: " << stage1_analysis_error() << '\n';
+            return 1;
+        }
+        std::cout << snapshot << '\n';
+        const auto parsed = parse_stage1_snapshot(snapshot);
+        return !parsed || detail::snapshot_has_errors(*parsed) ? 1 : 0;
+    }
+    std::cerr << "error: compiler commands require the Stage-1 frontend\n";
+    return 2;
+#else
     if (!opts.wasm_split_plan.empty()) {
         const auto companion = wasm_stage1_compiler();
         if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
@@ -1120,10 +1228,12 @@ int run_cli(int argc, char** argv) {
         return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
     }
     return execute_impl(opts, nullptr, wasm_chunks);
+#endif
 }
 
 namespace {
 
+#if !KEEL_HOST_ONLY
 bool is_wasm_target(const build::TargetTriple& target) {
     return target.arch == "wasm32" || target.arch == "wasm64";
 }
@@ -1132,6 +1242,7 @@ struct WasmPackageInput {
     build::WasmPackage package;
     FileAst metadata_ast;
 };
+#endif
 
 constexpr std::string_view wasm_core_package = "std.internal.rt";
 
@@ -1139,6 +1250,7 @@ fs::path wasm_core_source() {
     return fs::path(keel_backend_source_root()) / "std/internal/rt/rt.keel";
 }
 
+#if !KEEL_HOST_ONLY
 std::string wasm_import_package(const SourceImports& source, const ImportDecl& import,
                                 const std::map<fs::path, std::string>& owners,
                                 const std::map<std::string, WasmPackageInput>& packages) {
@@ -1167,6 +1279,7 @@ std::string wasm_import_package(const SourceImports& source, const ImportDecl& i
     if (!found.empty()) return found;
     throw std::runtime_error("no chunk owner for import `" + name + "`");
 }
+#endif
 
 std::string read_wasm_input(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -1272,10 +1385,12 @@ bool wasm_gc_method(std::string_view name) {
     return name.starts_with("LocalGcMgr__") || name.starts_with("$method.LocalGcMgr.");
 }
 
+#if !KEEL_HOST_ONLY
 struct WasmProgramPlan {
     build::WasmChunkPlan chunks;
     std::map<std::string, build::WasmMonoHome> specializations;
 };
+#endif
 
 fs::path wasm_project_root(std::string_view input, const ProjectImportContext& project) {
     return fs::weakly_canonical(project.root.empty() ? fs::absolute(input).parent_path() : fs::path(project.root));
@@ -1296,7 +1411,7 @@ struct WasmSplitBuild {
 };
 
 std::optional<WasmSplitBuild> prepare_wasm_split(const fs::path& path, const fs::path& root,
-                                                  bool apply, bool dry_run, ModuleLoader::Overlay& overlay,
+                                                  bool apply, bool dry_run, SourceOverlay& overlay,
                                                   build::WasmSplitSourceVerifier verify_sources) {
     try {
         WasmSplitBuild split{.root = root, .plan = build::WasmSplitPlan::parse(read_wasm_input(path)),
@@ -1446,6 +1561,7 @@ void measure_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChu
     if (loader && host) symbols.layered_loader_gzip_bytes = *loader + *host;
 }
 
+#if !KEEL_HOST_ONLY
 void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& program,
                             const sema::SemaResult& sema, const std::map<fs::path, std::string>& source_owners) {
     auto& plan = program_plan.chunks;
@@ -1702,6 +1818,7 @@ WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaR
     }
     return result;
 }
+#endif
 
 void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destination,
                       const fs::path& project_root,
@@ -1743,11 +1860,16 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
     }
 }
 
+#if !KEEL_HOST_ONLY
 bool needs_stage1_wasm_frontend(std::string_view name) {
     return name == "std.alloc" || name == "std.iter" || name == "std.text" || name == "std.compress";
 }
+#endif
 
 std::string wasm_stage1_compiler() {
+#if KEEL_HOST_ONLY
+    if (has_stage1_analyzer()) return current_executable_path(nullptr);
+#endif
     auto path = fs::path(codegen::LlvmBackend::executable_directory()) / "keelc";
 #if defined(_WIN32)
     path += ".exe";
@@ -1764,7 +1886,7 @@ bool wasm_stage1_package_function(std::string_view name) {
     return suffix == std::string_view::npos || name.substr(suffix) == "$place" || name.substr(suffix) == "$mut";
 }
 
-bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan& plan,
+bool link_wasm_base_chunk(const WasmBaseInputs& base, [[maybe_unused]] const build::WasmChunkPlan& plan,
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error) {
     const auto& name = chunk.package.name;
@@ -1792,6 +1914,7 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
     } else {
         const auto entry = wasm_standard_source(name);
         codegen::LlvmBackend backend;
+#if !KEEL_HOST_ONLY
         if (!needs_stage1_wasm_frontend(name)) {
             SemanticQueryOptions query;
             query.config = semantic_config();
@@ -1840,6 +1963,8 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
             if (!backend.compile_object(module, object, error, options)) return false;
             objects.push_back(object);
         }
+
+#endif
 
         const auto compiler = wasm_stage1_compiler();
         const auto source = entry.string();
@@ -2149,6 +2274,7 @@ void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& pr
         return true;
     }, !opts.wasm_static_manifest.empty());
 }
+#if !KEEL_HOST_ONLY
 void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& program,
                        const sema::SemaResult& sema, const fs::path& destination, const fs::path& root,
                        const WasmBaseInputs& base, const Options& opts) {
@@ -2184,10 +2310,10 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
     }
     build_wasm_program(plan, program, symbols, destination, root, base, opts);
 }
-
+#endif
 
 // The Stage-1 snapshot describes the same inputs as KIR, including the resolved import paths.
-int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overlay,
+int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
                         const ProjectImportContext& project, std::string_view kir,
                         const WasmSplitBuild* split = nullptr) {
     if (kir.empty()) {
@@ -2225,7 +2351,7 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
             std::ranges::replace_if(name, [](unsigned char c) {
                 return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
             }, '_');
-        const auto virtual_file = overlay ? overlay->find(path.string()) : ModuleLoader::Overlay::const_iterator{};
+        const auto virtual_file = overlay ? overlay->find(path.string()) : SourceOverlay::const_iterator{};
         auto source = overlay && virtual_file != overlay->end() ? virtual_file->second : read_wasm_input(path);
         owners.emplace(path, name);
         if (build::is_wasm_standard_package(name)) {
@@ -2349,13 +2475,17 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     return split ? finish_wasm_split(plan, destination, *split) : 0;
 }
 
-std::string observation_snapshot(const std::string& input, const ModuleLoader::Overlay* overlay) {
+std::string observation_snapshot(const std::string& input, const SourceOverlay* overlay) {
     auto snapshot = raw_stage1_snapshot(input, overlay);
     if (!snapshot.empty()) return snapshot;
+#if KEEL_HOST_ONLY
+    throw std::runtime_error(std::string(stage1_analysis_error()));
+#else
     const auto report = detail::run_process(wasm_stage1_compiler(), {"check", fs::absolute(input).string(), "--emit-sema-json"});
     if (report.status != 0 || report.out.empty())
         throw std::runtime_error("could not collect Stage-1 semantic evidence\n" + report.err);
     return report.out;
+#endif
 }
 
 std::string build_opt_name(int level) {
@@ -2365,7 +2495,7 @@ std::string build_opt_name(int level) {
 }
 
 int finish_observed_build(const Options& opts, const std::string& output, const ProjectImportContext& project,
-                           const ModuleLoader::Overlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
+                           const SourceOverlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
                            const codegen::KirSourceLocationTable* locations = nullptr) {
     const auto snapshot = observation_snapshot(opts.input_path, overlay);
     const auto sema = sema::JsonReader(snapshot).read();
@@ -2539,7 +2669,8 @@ void print_probe_status(std::string_view status, std::string_view data) {
               << data << "}\n";
 }
 
-int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
+#if !KEEL_HOST_ONLY
+int execute_impl(const Options& opts, const SourceOverlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
                  const NativeProject* native, build::StepId selected, bool finish_script) {
@@ -2577,48 +2708,13 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         std::cerr << "--wasm-static-manifest requires layered WASM and --wasm-base-url requires a manifest\n";
         return 2;
     }
-    if (opts.command == Options::Command::Lsp) {
-#if defined(_WIN32)
-        const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
-        const auto output_mode = _setmode(_fileno(stdout), _O_BINARY);
-#endif
-        SemanticQueryOptions query;
-        query.config = semantic_config();
-        query.target_triple = opts.target_triple;
-        const auto result = LanguageServer(std::cin, std::cout, std::move(query)).run();
-#if defined(_WIN32)
-        if (input_mode != -1) _setmode(_fileno(stdin), input_mode);
-        if (output_mode != -1) _setmode(_fileno(stdout), output_mode);
-#endif
-        return result;
-    }
+    if (const auto status = execute_local_tool(opts)) return *status;
     const bool has_output = opts.output_specified || opts.output_path != "a.out";
-    if (opts.command == Options::Command::Bindgen) {
-        try {
-            std::ifstream input(opts.input_path, std::ios::binary);
-            if (!input) throw std::runtime_error("cannot open C header `" + opts.input_path + "`");
-            std::ostringstream source;
-            source << input.rdbuf();
-            if (input.bad()) throw std::runtime_error("cannot read C header `" + opts.input_path + "`");
-            const SourceFile header(opts.input_path, source.str());
-            const auto bindings = CBindings(header).emit();
-            if (has_output) write_interop_output(opts.output_path, bindings);
-            else std::cout << bindings;
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
     if (opts.command == Options::Command::EmitHeader && (!has_output || opts.input_path.empty())) {
         print_usage(std::cerr);
         return 2;
     }
     try {
-        if (opts.command == Options::Command::Init) {
-            init_project(opts);
-            return 0;
-        }
         const bool project_command = layered || opts.command == Options::Command::Build ||
             opts.command == Options::Command::Run || opts.command == Options::Command::Test;
         if (project_command && !overlay) {
@@ -3017,12 +3113,15 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     }
     return 0;
 }
+#endif
 
 }  // namespace
 
+#if !KEEL_HOST_ONLY
 int execute(const Options& opts) {
     return execute_impl(opts, nullptr);
 }
+#endif
 
 namespace {
 
@@ -3031,7 +3130,7 @@ struct HostProject {
     std::string root;
     std::string cwd;
     std::string output;
-    ModuleLoader::Overlay overlay;
+    SourceOverlay overlay;
     NativeProject native;
     std::vector<std::string> loaded_paths;
     std::string native_link_args;
@@ -3238,6 +3337,7 @@ void record_test_image(const std::string& executable) {
     }
 }
 
+#if !KEEL_HOST_ONLY
 int run_test_program(const Options& opts, const std::string& executable) {
     try {
         ScopedEnvironment env;
@@ -3251,6 +3351,7 @@ int run_test_program(const Options& opts, const std::string& executable) {
         return 1;
     }
 }
+#endif
 
 using BenchCounter = std::variant<uint64_t, int64_t>;
 using BenchCounters = std::map<std::string, BenchCounter, std::less<>>;
@@ -5022,10 +5123,12 @@ void prepare_stage1_cli() {
 
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
-    const std::string_view command = argv[1];
     try {
+#if !KEEL_HOST_ONLY
+        const std::string_view command = argv[1];
         if (command == "check" && !has_cli_option(argc, argv, "--ci-governance"))
             return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
+#endif
         return run_cli(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
@@ -5489,8 +5592,27 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
         options.output_specified = true;
     }
     const auto& project = host_project(handle);
+#if KEEL_HOST_ONLY
+    if (options.target_triple != wasm32_target_triple) {
+        std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
+        return 2;
+    }
+    if (!options.wasm_base_url.empty() && options.wasm_static_manifest.empty()) {
+        std::cerr << "--wasm-base-url requires a manifest\n";
+        return 2;
+    }
+    try {
+        if (!stage1_kir || !*stage1_kir) throw std::runtime_error("missing Stage-1 KIR for layered WASM");
+        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, stage1_kir,
+                                  project.wasm_split ? &*project.wasm_split : nullptr);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+#else
     return execute_impl(options, &project.overlay, build::WasmChunkMode::Layered,
                         {project.root, project.x_dependency}, stage1_kir, project.wasm_split ? &*project.wasm_split : nullptr);
+#endif
 }
 
 extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
