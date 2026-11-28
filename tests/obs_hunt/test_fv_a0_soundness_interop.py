@@ -561,12 +561,13 @@ class FrozenFormatInteropTests(unittest.TestCase):
             proof_artifacts.validate_result_evidence(result, vc)
             capture = result["evidence"]["capture_feasibility"]
             full_vc = capture["vc"]
+            self.assertEqual(capture["vc_id"], full_vc["id"])
             self.assertNotEqual(full_vc["id"], vc["id"])
             self.assertEqual(full_vc["origin"]["focus_event_ids"], [])
             self.assertEqual(full_vc["goal"], ["bool", True])
             full_result = {
                 **result,
-                "vc_id": full_vc["id"],
+                "vc_id": capture["vc_id"],
                 "status": "infeasible",
                 "evidence": capture,
             }
@@ -576,12 +577,29 @@ class FrozenFormatInteropTests(unittest.TestCase):
         outer = json.loads(json.dumps(reports[0]))
         vc, result = outer["vc"], outer["result"]
         capture = result["evidence"]["capture_feasibility"]
+        replacement = copy.deepcopy(capture["vc"])
+        for premise in replacement["premises"]:
+            premise["expr"] = ["bool", True]
+        replacement["id"] = proof_artifacts.predictive_vc_id("schedule", replacement)
+        with tempfile.TemporaryDirectory() as tempdir:
+            replacement_result = vc_backends.check_vc(replacement, tempdir, z3_path=Z3_PATH)
+        self.assertEqual(replacement_result["status"], "no_witness_within_bound")
+        self.assertEqual(replacement_result["evidence"]["feasibility"]["status"], "sat")
+        with self.assertRaisesRegex(
+            proof_artifacts.ContractValidationError, r"ResultV1\.vc_id: does not match VCV1\.id"
+        ):
+            proof_artifacts.validate_result_evidence(
+                {**result, "evidence": {"capture_feasibility": {**capture, "vc": replacement}}},
+                vc,
+            )
+
         other, *_ = hunt_concurrency(dict(trace(*records), build_id="other-build"))
         other_input, *_ = hunt_concurrency(trace(*records), input_digest="0" * 64)
         other_bound, *_ = hunt_concurrency(trace(*records), max_events=65)
         wrong_core = {**capture["unsat_core"], "premise_ids": ["not-a-premise"]}
         for invalid in (
             {},
+            {"capture_feasibility": {key: value for key, value in capture.items() if key != "vc_id"}},
             {"capture_feasibility": other["result"]["evidence"]["capture_feasibility"]},
             {"capture_feasibility": other_input["result"]["evidence"]["capture_feasibility"]},
             {"capture_feasibility": other_bound["result"]["evidence"]["capture_feasibility"]},

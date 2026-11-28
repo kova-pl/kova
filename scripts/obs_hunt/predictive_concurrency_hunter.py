@@ -629,7 +629,7 @@ def _report(schedule, check, bound, *, solve=True):
                 # A contradictory full trace cannot provide a sound starting
                 # point for a partially active schedule.
                 full = schedule.vc(Check("schedule", ()), bound)
-                capture = {"vc": full}
+                capture = {"vc": full, "vc_id": full["id"]}
                 evidence["capture_feasibility"] = capture
                 feasibility = _feasible(full, capture)
                 if feasibility == "sat":

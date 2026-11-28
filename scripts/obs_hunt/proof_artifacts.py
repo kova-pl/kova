@@ -1653,7 +1653,7 @@ def validate_capture_infeasibility(vc: Mapping[str, Any], capture: Any) -> None:
             _fail(f"{path}.vc.{field}", "does not match the predictive obligation")
 
     full_result = {
-        "version": 1, "vc_id": full["id"], "scope": "trace", "status": "infeasible",
+        "version": 1, "vc_id": capture.get("vc_id"), "scope": "trace", "status": "infeasible",
         "reason": "infeasible_capture_premises", "evidence": capture,
     }
     validate_result_evidence(full_result, full)
