@@ -1,0 +1,490 @@
+"""Content-addressed artifact cache with atomic commit semantics."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+from ..index_format import normalize_sha256
+from ..index_format.errors import IndexFormatError
+from .canonical import sha256_bytes
+from .errors import (
+    ArtifactDigestMismatchError,
+    CacheCorruptError,
+    CacheError,
+    CacheMissingError,
+    ValidationError,
+)
+
+
+CACHE_LAYOUT = "sha256"
+_OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_CHUNK_SIZE = 1024 * 1024
+
+
+def _normalize_digest(
+    digest: str,
+    *,
+    path: str = "digest",
+) -> tuple[str, str]:
+    try:
+        normalized = normalize_sha256(digest, path=path)
+    except IndexFormatError as error:
+        raise ValidationError(
+            error.message,
+            path=error.path,
+            code=error.code,
+        ) from error
+    return normalized, normalized.split(":", 1)[1]
+
+
+def _hash_path(path: Path) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+    return hasher.hexdigest(), size
+
+
+def _fsync_directory(path: Path) -> None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+@dataclass(frozen=True, slots=True)
+class CacheEntry:
+    """One verified content-addressed cache object."""
+
+    digest: str
+    path: Path
+    size: int
+
+    @property
+    def hexdigest(self) -> str:
+        return self.digest.split(":", 1)[1]
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "digest": self.digest,
+            "path": str(self.path),
+            "size": self.size,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CacheScan:
+    """The result of scanning the content-addressed object directory."""
+
+    entries: tuple[CacheEntry, ...]
+    corrupt: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.corrupt
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "corrupt": [
+                {"digest": digest, "actual": actual}
+                for digest, actual in self.corrupt
+            ],
+            "entries": [entry.to_mapping() for entry in self.entries],
+            "ok": self.ok,
+        }
+
+
+class AtomicCacheWriter:
+    """Stage bytes under the cache root and publish only after digest verification."""
+
+    def __init__(
+        self,
+        cache: "ContentAddressedCache",
+        expected_digest: str | None,
+    ) -> None:
+        self.cache = cache
+        cache.ensure()
+        if expected_digest is None:
+            self.expected_digest: str | None = None
+        else:
+            self.expected_digest, _ = _normalize_digest(
+                expected_digest,
+                path="expected_digest",
+            )
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".fetch-",
+            suffix=".part",
+            dir=cache.staging_dir,
+        )
+        self._temporary = Path(temporary)
+        self._handle = os.fdopen(descriptor, "wb")
+        self._hasher = hashlib.sha256()
+        self._size = 0
+        self._committed = False
+        self._closed = False
+
+    @property
+    def temporary_path(self) -> Path:
+        return self._temporary
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @property
+    def digest(self) -> str:
+        return "sha256:" + self._hasher.hexdigest()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise CacheError(
+                "cache staging writer is already closed",
+                code="cache_writer_closed",
+            )
+        if self._committed:
+            raise CacheError(
+                "cache staging writer is already committed",
+                code="cache_writer_closed",
+            )
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        self._ensure_open()
+        raw = bytes(data)
+        written = self._handle.write(raw)
+        self._hasher.update(raw)
+        self._size += written
+        return written
+
+    def writelines(self, values: Iterable[bytes | bytearray | memoryview]) -> None:
+        for value in values:
+            self.write(value)
+
+    def commit(self) -> CacheEntry:
+        if self._committed:
+            assert self.expected_digest is not None
+            return self.cache.verify(self.expected_digest)
+        if self._closed:
+            raise CacheError(
+                "cache staging writer is already closed",
+                code="cache_writer_closed",
+            )
+        self._handle.flush()
+        os.fsync(self._handle.fileno())
+        self._handle.close()
+        self._closed = True
+
+        actual = "sha256:" + self._hasher.hexdigest()
+        expected = self.expected_digest or actual
+        if actual != expected:
+            try:
+                self._temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise ArtifactDigestMismatchError(
+                f"staged artifact digest {actual} does not match {expected}",
+                path="expected_digest",
+                code="artifact_digest_mismatch",
+            )
+        target = self.cache.object_path(actual)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file():
+            try:
+                existing = self.cache.verify(actual)
+            except CacheCorruptError:
+                existing = None
+            if existing is not None:
+                try:
+                    self._temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                self._committed = True
+                return existing
+        try:
+            os.replace(self._temporary, target)
+            _fsync_directory(target.parent)
+        except OSError as error:
+            try:
+                self._temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise CacheError(
+                f"unable to commit cache object: {error}",
+                path=str(target),
+                code="cache_write_error",
+            ) from error
+        self._committed = True
+        return CacheEntry(
+            digest=actual,
+            path=target,
+            size=self._size,
+        )
+
+    def abort(self) -> None:
+        if not self._closed:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._closed = True
+        if not self._committed:
+            try:
+                self._temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self) -> "AtomicCacheWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if exc_type is not None:
+            self.abort()
+            return False
+        try:
+            self.commit()
+        except BaseException:
+            self.abort()
+            raise
+        return False
+
+
+class ContentAddressedCache:
+    """A ``sha256/<hex>`` object store rooted at a caller-selected directory."""
+
+    def __init__(self, root: str | os.PathLike[str]) -> None:
+        self.root = Path(root)
+
+    @property
+    def objects_dir(self) -> Path:
+        return self.root / CACHE_LAYOUT
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.root / ".staging"
+
+    def ensure(self) -> "ContentAddressedCache":
+        self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        return self
+
+    def object_path(self, digest: str) -> Path:
+        _, hexdigest = _normalize_digest(digest)
+        return self.objects_dir / hexdigest
+
+    path_for = object_path
+
+    def __contains__(self, digest: object) -> bool:
+        if not isinstance(digest, str):
+            return False
+        try:
+            return self.object_path(digest).is_file()
+        except ValidationError:
+            return False
+
+    def has(self, digest: str) -> bool:
+        return digest in self
+
+    def verify(self, digest: str) -> CacheEntry:
+        normalized, _ = _normalize_digest(digest)
+        path = self.object_path(normalized)
+        if not path.is_file():
+            raise CacheMissingError(
+                f"artifact {normalized} is missing from the cache",
+                path=str(path),
+                code="cache_missing",
+            )
+        actual_hex, size = _hash_path(path)
+        actual = "sha256:" + actual_hex
+        if actual != normalized:
+            raise CacheCorruptError(
+                f"artifact {normalized} is corrupt; actual digest is {actual}",
+                path=str(path),
+                code="cache_corrupt",
+            )
+        return CacheEntry(digest=normalized, path=path, size=size)
+
+    def read(self, digest: str) -> bytes:
+        normalized, _ = _normalize_digest(digest)
+        path = self.object_path(normalized)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as error:
+            raise CacheMissingError(
+                f"artifact {normalized} is missing from the cache",
+                path=str(path),
+                code="cache_missing",
+            ) from error
+        actual = sha256_bytes(data)
+        if actual != normalized:
+            raise CacheCorruptError(
+                f"artifact {normalized} is corrupt; actual digest is {actual}",
+                path=str(path),
+                code="cache_corrupt",
+            )
+        return data
+
+    def atomic_writer(self, expected_digest: str | None = None) -> AtomicCacheWriter:
+        return AtomicCacheWriter(self, expected_digest)
+
+    stage = atomic_writer
+    stage_fetch = atomic_writer
+
+    def store_bytes(
+        self,
+        data: bytes | bytearray | memoryview,
+        expected_digest: str | None = None,
+    ) -> CacheEntry:
+        raw = bytes(data)
+        actual = sha256_bytes(raw)
+        expected = actual if expected_digest is None else _normalize_digest(
+            expected_digest,
+            path="expected_digest",
+        )[0]
+        if actual != expected:
+            raise ArtifactDigestMismatchError(
+                f"artifact digest {actual} does not match {expected}",
+                path="expected_digest",
+                code="artifact_digest_mismatch",
+            )
+        with self.atomic_writer(expected) as writer:
+            writer.write(raw)
+        return self.verify(expected)
+
+    put = store_bytes
+    put_bytes = store_bytes
+
+    def store_file(
+        self,
+        path: str | os.PathLike[str],
+        expected_digest: str | None = None,
+    ) -> CacheEntry:
+        source = Path(path)
+        actual_hex, _ = _hash_path(source)
+        actual = "sha256:" + actual_hex
+        expected = actual if expected_digest is None else _normalize_digest(
+            expected_digest,
+            path="expected_digest",
+        )[0]
+        if actual != expected:
+            raise ArtifactDigestMismatchError(
+                f"artifact digest {actual} does not match {expected}",
+                path="expected_digest",
+                code="artifact_digest_mismatch",
+            )
+        with self.atomic_writer(expected) as writer, source.open("rb") as handle:
+            while True:
+                chunk = handle.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                writer.write(chunk)
+        return self.verify(expected)
+
+    import_file = store_file
+    store_path = store_file
+
+    def require(self, digest: str) -> Path:
+        return self.verify(digest).path
+
+    def verify_artifacts(
+        self,
+        digests: Iterable[str],
+    ) -> tuple[CacheEntry, ...]:
+        return tuple(self.verify(digest) for digest in sorted(set(digests)))
+
+    def iter_entries(self) -> Iterator[CacheEntry]:
+        if not self.objects_dir.is_dir():
+            return
+        for path in sorted(self.objects_dir.iterdir(), key=lambda item: item.name):
+            if path.is_file() and _OBJECT_NAME_RE.fullmatch(path.name):
+                digest = "sha256:" + path.name
+                yield CacheEntry(
+                    digest=digest,
+                    path=path,
+                    size=path.stat().st_size,
+                )
+
+    def list_entries(self, *, verify: bool = False) -> tuple[CacheEntry, ...]:
+        entries = tuple(self.iter_entries())
+        if verify:
+            return tuple(self.verify(entry.digest) for entry in entries)
+        return entries
+
+    def verify_all(self) -> tuple[CacheEntry, ...]:
+        return tuple(
+            self.verify(entry.digest)
+            for entry in self.iter_entries()
+        )
+
+    def scan(self) -> CacheScan:
+        entries: list[CacheEntry] = []
+        corrupt: list[tuple[str, str]] = []
+        for entry in self.iter_entries():
+            try:
+                entries.append(self.verify(entry.digest))
+            except CacheCorruptError as error:
+                actual = error.message.rsplit("actual digest is ", 1)[-1]
+                corrupt.append((entry.digest, actual))
+        return CacheScan(
+            entries=tuple(entries),
+            corrupt=tuple(corrupt),
+        )
+
+    def staging_files(self) -> tuple[Path, ...]:
+        if not self.staging_dir.is_dir():
+            return ()
+        return tuple(
+            sorted(
+                (
+                    path
+                    for path in self.staging_dir.iterdir()
+                    if path.is_file() and path.name.startswith(".fetch-")
+                ),
+                key=lambda item: item.name,
+            )
+        )
+
+    def clear_staging(self) -> int:
+        removed = 0
+        for path in self.staging_files():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            removed += 1
+        return removed
+
+
+RegistryCache = ContentAddressedCache
+ArtifactCache = ContentAddressedCache
+Cache = ContentAddressedCache
+CacheWriter = AtomicCacheWriter
+
+
+__all__ = [
+    "ArtifactCache",
+    "AtomicCacheWriter",
+    "CACHE_LAYOUT",
+    "Cache",
+    "CacheEntry",
+    "CacheScan",
+    "CacheWriter",
+    "ContentAddressedCache",
+    "RegistryCache",
+]
