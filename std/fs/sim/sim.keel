@@ -268,11 +268,22 @@ fn sim_operation_code(operation: SimOp) -> i64 {
     }
 }
 
+fn sim_reserve_log_record(fs: SimFs) -> bool {
+    // Match Vec.push's initial capacity. Growth uses the vector's owning arena.
+    let needed = if fs.log.capacity() == 0 { 8 } else { fs.log.len() + 1 }
+    return fs.log.try_reserve(needed)
+}
+
 fn sim_begin(fs: SimFs, operation: SimOp, path: String) -> Result[i64, FsError] {
     let mut clock = sim_clock(fs)
     if clock.crashed {
         return Err(FsError.Closed)
     }
+    // Make room for the outcome before a fault or commit can change state.
+    if (operation == SimOp.Flush || operation == SimOp.SyncFile ||
+        operation == SimOp.SyncDir) && !sim_reserve_log_record(fs) {
+            return Err(FsError.LimitExceeded)
+        }
     clock.step += 1
     let step = clock.step
     let mut selected: Option[SimFault] = None
@@ -2442,10 +2453,6 @@ impl Fs for SimFs {
     }
 
     pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
-        // Reserve the outcome record before either a fault or a commit can log it.
-        if !self.log.try_reserve(self.log.len() + 1) {
-            return Err(FsError.LimitExceeded)
-        }
         let step = try sim_begin(self, SimOp.SyncDir, "")
         with (mem: self.memory_scope) {
             return sim_finish_void(
