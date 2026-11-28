@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import multiprocessing
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from tools.registry.lock_trust import (
     LockTrustError,
     sha256_bytes,
 )
+from tools.registry.lock_trust import cache as cache_module
 from tools.registry.lock_trust.cache import _publication_lock
 
 
@@ -229,6 +231,38 @@ class CacheTests(unittest.TestCase):
                     child.kill()
                 child.join()
             child.close()
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX publication locks")
+    def test_tracking_memory_error_closes_publication_descriptor(self) -> None:
+        data = b"artifact retried after tracking failure"
+        digest = sha256_bytes(data)
+
+        class FailingDescriptorSet(set[int]):
+            def add(self, fd: int) -> None:
+                self.fd = fd
+                if insert_before_failure:
+                    super().add(fd)
+                raise MemoryError("descriptor tracking failed")
+
+        for insert_before_failure in (False, True):
+            with self.subTest(insert_before_failure=insert_before_failure):
+                tracked = FailingDescriptorSet()
+                with patch.object(cache_module, "_publication_fds", tracked):
+                    with self.assertRaisesRegex(MemoryError, "descriptor tracking failed"):
+                        self.cache.store_bytes(data)
+
+                try:
+                    os.fstat(tracked.fd)
+                except OSError as error:
+                    self.assertEqual(error.errno, errno.EBADF)
+                else:
+                    os.close(tracked.fd)
+                    self.fail("publication descriptor was left open")
+                self.assertFalse(tracked)
+                self.assertFalse(self.cache.has(digest))
+                self.assertEqual(self.cache.staging_files(), ())
+
+        self.assertEqual(self.cache.store_bytes(data).digest, digest)
 
     def test_failed_publication_cannot_remove_another_process_repair(self) -> None:
         data = b"correct bytes"
