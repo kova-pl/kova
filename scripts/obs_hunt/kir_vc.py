@@ -3,9 +3,20 @@
 The producer exports KIR atoms and function/call spans. For inline operations,
 we recover the exact spelling inside the compiler's function span and require
 an unambiguous match against source bytes authenticated by the report.
+
+Contract comments immediately above a function use ``// @requires``,
+``// @ensures`` and ``// @invariant`` followed by a Boolean expression.
+Expressions can read bindings, compare scalars and use ``live(x)``,
+``is_some(x)`` or ``is_ok(x)``. Ensures sees the return value as ``result``
+and bindings after cleanup. An invariant applies to a single scalar loop.
+
+Ownership models local responsibility for `@unique` values and handles with
+a compiler-visible Boolean `live` field. Cleanup covers lexical KIR DEFER on
+normal and error exits. Other aliasing and cleanup mechanisms require evidence.
 """
 
-from dataclasses import dataclass
+import ast
+from dataclasses import dataclass, replace
 from functools import reduce
 from hashlib import sha256
 import json
@@ -112,6 +123,7 @@ class Value:
     expr: list | None = None
     cases: dict | None = None
     missing_variant_field: str | None = None
+    resource: "Resource | None" = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +131,13 @@ class Variant:
     predicate: list
     spelling: str
     payload: Value | None = None
+
+
+@dataclass(frozen=True)
+class Resource:
+    identity: str
+    live: list
+    unique: bool
 
 
 @dataclass
@@ -174,6 +193,90 @@ def _flat_if(rest):
     raise MissingFact("kir.if.ENDIF")
 
 
+def _terms(node, path=()):
+    if isinstance(node, list):
+        yield node, path
+        for i, child in enumerate(node):
+            yield from _terms(child, (*path, i))
+
+
+_ANNOTATION = re.compile(rb"\s*//\s*@(requires|ensures|invariant)\s+(\S.*?)\s*$")
+_CONTRACT_KEYWORD = re.compile(rb"\s*//\s*@(requires|ensures|invariant)\b")
+_CONTRACT_COMPARE = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=",
+                     ast.Gt: ">", ast.GtE: ">="}
+
+
+def _contracts(source, function, kind):
+    span = function.get("span")
+    if span is None:
+        return []
+    lines = source[:span["offset"]].split(b"\n")
+    rows = []
+    # Read only the contiguous annotation block immediately above the signature.
+    for index in range(len(lines) - 2, -1, -1):
+        match = _ANNOTATION.fullmatch(lines[index])
+        if match is None:
+            if _CONTRACT_KEYWORD.match(lines[index]):
+                raise MissingFact("source.contract.expression", f"contract.{kind}")
+            break
+        if match[1].decode() == kind:
+            rows.append((f"{span['file']}:{index + 1}", match[2].decode()))
+    return list(reversed(rows))
+
+
+def _contract_value(expr, env):
+    match expr:
+        case ast.Name(id=name) if name in env:
+            return env[name]
+        case ast.Constant(value=value) if type(value) is bool:
+            return Value("bool", boolean(value))
+        case ast.Constant(value=value) if type(value) is int:
+            return Value("i64", integer(value))
+        case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=value)) if type(value) is int:
+            return Value("i64", integer(-value))
+        case ast.UnaryOp(op=ast.Not(), operand=operand):
+            return Value("bool", ["not", _contract_bool(_contract_value(operand, env))])
+        case ast.BoolOp(op=op, values=terms):
+            terms = [_contract_bool(_contract_value(term, env)) for term in terms]
+            operator = "and" if isinstance(op, ast.And) else "or"
+            return Value("bool", reduce(lambda a, b: [operator, a, b], terms))
+        case ast.Compare(left=lhs, ops=[op], comparators=[rhs]) if type(op) in _CONTRACT_COMPARE:
+            left, right = (_contract_value(term, env) for term in (lhs, rhs))
+            operator, reverse = _COMPARE[_CONTRACT_COMPARE[type(op)]]
+            a, b = (right, left) if reverse else (left, right)
+            ints = all(re.fullmatch(_INTEGER, val.type_ref or "") for val in (a, b))
+            if a.expr is None or b.expr is None or not (ints or a.type_ref == b.type_ref == "bool" and operator == "eq"):
+                raise MissingFact("source.contract.comparison_type")
+            out = [operator, a.expr, b.expr]
+            return Value("bool", ["not", out] if isinstance(op, ast.NotEq) else out)
+        case ast.Call(func=ast.Name(id="live"), args=[ast.Name(id=name)], keywords=[]):
+            if name not in env or env[name].resource is None:
+                raise MissingFact("kir.ownership.live_binding")
+            return Value("bool", env[name].resource.live)
+        case ast.Call(func=ast.Name(id="is_ok" | "is_some" as test), args=[arg], keywords=[]):
+            value = _contract_value(arg, env)
+            key = test.removeprefix("is_")
+            if value.cases is None or key not in value.cases:
+                raise MissingFact("kir.contract.variant.discriminant")
+            return Value("bool", value.cases[key].predicate)
+        case _:
+            raise MissingFact("source.contract.expression")
+
+
+def _contract_bool(value):
+    if value.type_ref != "bool" or value.expr is None:
+        raise MissingFact("source.contract.boolean_expression")
+    return value.expr
+
+
+def _contract_expr(text, env):
+    try:
+        parsed = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise MissingFact("source.contract.expression") from exc
+    return _contract_bool(_contract_value(parsed.body, env))
+
+
 _COMPARE = {
     "<": ("lt", False), "<=": ("le", False), ">": ("lt", True), ">=": ("le", True),
     "==": ("eq", False), "!=": ("eq", False), "&&": ("and", False), "||": ("or", False),
@@ -225,6 +328,7 @@ class _Function:
         self.output = output
         self.symbols = {}
         self.semantics = []
+        self.preconditions = []
 
     def symbol(self, name, sort):
         if name in self.symbols:
@@ -262,7 +366,34 @@ class _Function:
             })
         if (type_ref or "").startswith("(errunion:"):
             return self.union_value(name, type_ref)
+        profile = self.resource_profile(type_ref)
+        if profile == "unique":
+            # Ownership of a unique by-value parameter requires an explicit
+            # move receiver/parameter (or the compiler's consuming destroy).
+            if self.is_owned_parameter(name):
+                return Value(type_ref, resource=Resource(f"param:{name}", boolean(True), True))
+        if profile == "live_field":
+            return Value(type_ref, resource=Resource(f"param:{name}", self.symbol(f"{name}_live", "Bool"), False))
         return Value(type_ref)
+
+    def resource_profile(self, type_ref):
+        for struct in self.report.get("structs", []):
+            if struct.get("type_ref") != type_ref:
+                continue
+            if any(a.get("name") == "unique" for a in struct.get("annotations", [])):
+                return "unique"
+            if [(f.get("name"), f.get("type_ref")) for f in struct.get("fields", [])] == [("live", "bool")]:
+                close = f"$method.{struct['link_name']}.close"
+                if any(f.get("link_name") == close for f in self.report["functions"]):
+                    return "live_field"
+        return None
+
+    def is_owned_parameter(self, name):
+        span = self.function.get("span")
+        if span is None:
+            raise MissingFact("analysis.functions.span", "ownership.parameter")
+        header = _mask_source(self.source[span["offset"]:span["end_offset"]]).split(b"{", 1)[0]
+        return re.search(rb"\bmove\s+" + re.escape(name.encode()) + rb"\b", header) is not None
 
     def union_value(self, name, type_ref):
         members = type_ref.removeprefix("(errunion:").removesuffix(")").split(",")
@@ -309,13 +440,27 @@ class _Function:
             raise MissingFact("kir.operation.span")
         return _span(self.source, self.file, first + hits[0].start(), first + hits[0].end())
 
-    def emit(self, kind, path, branches, goal, span, *, semantics=()):
+    def source_for_term(self, term, path):
+        body = self.function.get("kir_body")
+        occurrences = [at for node, at in _terms(body) if node == term]
+        calls = [c["span"] for c in self.function.get("calls", [])
+                 if c.get("term") == term and c.get("dispatch") == "direct" and c.get("span")]
+        if len(calls) != len(occurrences) or path not in occurrences:
+            raise MissingFact("analysis.functions.calls.term/span")
+        span = sorted(calls, key=lambda item: item["offset"])[occurrences.index(path)]
+        if span["source_id"] != self.file["id"]:
+            raise MissingFact("analysis.functions.calls.span.source_id")
+        return span
+
+    def emit(self, kind, path, branches, goal, span, *, semantics=(), contracts=(), contract_ref=None):
         origin = self.origin(path, span)
+        if contract_ref is not None:
+            origin["contract_ref"] = contract_ref
         vc_id = f"{self.operation_id(path)}:{kind}"
         if branches:
             path_id = _digest(json.dumps(branches, sort_keys=True).encode())[:16]
             vc_id += f":{path_id}"
-        premises = [*self.semantics, *semantics, *branches]
+        premises = [*self.semantics, *semantics, *self.preconditions, *branches, *contracts]
         self.output.vcs.append({
             "version": 1, "id": vc_id, "scope": "program", "profile": "QF_LIA",
             "origin": origin, "symbols": dict(self.symbols),
@@ -335,9 +480,15 @@ class _Function:
         })
 
     def bounds(self, term, env, branches, path):
-        op, base_term, *indices = term
+        op = term[0]
         kind = _BOUNDS[op]
         try:
+            fields = ("base", "index") if op == "SLICE_BYTE" else ("base", "lo", "hi")
+            if len(term) <= len(fields):
+                raise MissingFact(f"kir.{op}.{fields[len(term) - 1]}")
+            if len(term) != len(fields) + 1:
+                raise MissingFact(f"kir.{op}.arity")
+            _, base_term, *indices = term
             base = self.value(base_term, env, branches, (*path, 1))
             if not (base.type_ref or "").startswith(("slice:", "slice_mut:")) or base.expr is None:
                 raise MissingFact("kir.slice.length_and_endpoint_convention")
@@ -357,12 +508,12 @@ class _Function:
             return Value(base.type_ref, ["sub", hi.expr, lo.expr])
         except MissingFact as failure:
             self.unsupported(failure, path, kind)
-            return Value(None)
+            raise _UnmodeledPath from failure
 
     def intop(self, term, env, branches, path):
         kind = "arithmetic.operation"
         try:
-            if len(term) != 4 or term[1] not in _INTOPS:
+            if len(term) != 4 or not isinstance(term[1], str) or term[1] not in _INTOPS:
                 raise MissingFact("kir.intop.overflow_mode_and_operator")
             _, spelling, lhs, rhs = term
             mode, op = _INTOPS[spelling]
@@ -403,7 +554,7 @@ class _Function:
             return Value(left.type_ref, exact)
         except MissingFact as failure:
             self.unsupported(failure, path, kind)
-            return Value(None)
+            raise _UnmodeledPath from failure
 
     def match_variant(self, target, pattern, kind):
         parts = pattern.split(":") if isinstance(pattern, str) else []
@@ -514,14 +665,18 @@ class _Function:
                 if not (base.type_ref or "").startswith(("slice:", "slice_mut:")) or base.expr is None:
                     raise MissingFact("kir.slice.length")
                 return Value("i64", base.expr)
-            case [op, _, *_] if op in _BOUNDS:
+            case [str(op), *_] if op in _BOUNDS:
                 return self.bounds(term, env, branches, path)
+            case ["SLICE_SUB", *_]:
+                raise MissingFact("kir.slice.endpoint_convention", "slice.bounds")
             case ["intop", *_]:
                 return self.intop(term, env, branches, path)
             case ["wrap", "none", ty]:
                 return self.wrap("none", ty, None)
             case ["wrap", constructor, ty, payload]:
                 return self.wrap(constructor, ty, self.value(payload, env, branches, (*path, 3)))
+            case ["wrap", *_]:
+                raise MissingFact("kir.wrap.discriminant_and_payload", "variant.constructor")
             case ["PTR_LOAD", str(ty), address, offset]:
                 return self.ptr_load(ty, address, offset, env, branches, path)
             case ["match_expr", "bool", subject, ["arm", pattern, ["bool", "0" | "1" as bit]], ["default", ["bool", fallback]]] if fallback in ("0", "1") and fallback != bit:
@@ -567,6 +722,8 @@ class _Function:
                     _int_limits(left.type_ref, self.report.get("pointer_bytes"))
                 elif operator in ("and", "or"):
                     self.as_bool(right)
+                elif left.type_ref != "bool":
+                    _int_limits(left.type_ref, self.report.get("pointer_bytes"))
                 a, b = (right.expr, left.expr) if reverse else (left.expr, right.expr)
                 expr = [operator, a, b]
                 return Value("bool", ["not", expr] if op == "!=" else expr)
@@ -589,7 +746,126 @@ class _Function:
             raise MissingFact("kir.local.type_ref")
         return value
 
-    def try_value(self, term, env, branches, path):
+    def resource_creation(self, name, fields, env, branches, path):
+        type_ref = f"struct:{name}"
+        profile = self.resource_profile(type_ref)
+        if profile is None:
+            raise MissingFact("analysis.structs.annotations.unique_or_live_field", "ownership.create")
+        values = {}
+        for i in range(0, len(fields), 2):
+            values[fields[i].removesuffix("=")] = self.value(fields[i + 1], env, branches, (*path, i + 3))
+        if profile == "unique":
+            live = boolean(True)
+        elif "live" in values:
+            live = self.as_bool(values["live"])
+        else:
+            raise MissingFact("kir.struct.live.initializer", "ownership.create")
+        return Value(type_ref, resource=Resource(self.operation_id(path), live, profile == "unique"))
+
+    def bind_local(self, name, ty, term, env, branches, path):
+        if name in env:
+            raise MissingFact("kir.local.shadowing_identity")
+        match term:
+            case ["struct", nominal, *fields] if len(fields) % 2 == 0:
+                value = self.resource_creation(nominal, fields, env, branches, path)
+            case _:
+                value = self.local(name, ty, term, env, branches, path)
+        if value.type_ref != _type_ref(ty):
+            raise MissingFact("kir.local.type_ref")
+        if value.resource is not None and term[:1] == ["var"]:
+            if not value.resource.unique:
+                raise MissingFact("kir.ownership.alias_identity", "ownership.alias")
+            old = term[1]
+            binding = rb"\b" + re.escape(name.encode()) + rb"\s*(?::[^=\n]+)?=\s*"
+            spell = rb"\bmove\s+" + _atom_pattern(term)
+            try:
+                span = self.find_span(binding + spell)
+            except MissingFact as failure:
+                raise MissingFact("source.move.binding_span", "ownership.move") from failure
+            # The binding prefix disambiguates the spelling. Report the move itself.
+            start = span["offset"]
+            match = re.search(spell, _mask_source(self.source[start:span["end_offset"]]))
+            span = _span(self.source, self.file, start + match.start(), span["end_offset"])
+            self.emit("ownership.move", path, branches, value.resource.live, span)
+            env = {**env, old: self.mark_closed(value)}
+        return {**env, name: value}
+
+    @staticmethod
+    def mark_closed(value):
+        return replace(value, resource=replace(value.resource, live=boolean(False)))
+
+    def call(self, term, env, branches, path, *, deferred=False):
+        _, link, *args = term
+        declaring_link = link.removesuffix(".$place")
+        method = link.startswith("$method.")
+        callee = next((f for f in self.report["functions"] if f["link_name"] == declaring_link), None)
+        if callee is None or callee.get("file") != self.file["path"]:
+            field = "kir.cleanup.callback.body" if deferred or "keel_cleanup_" in link else "analysis.functions.calls.callee"
+            raise MissingFact(field, "ownership.cleanup" if field.startswith("kir.cleanup") else "contract.call")
+        source = self.source_for_term(term, path)
+        params = callee.get("params", [])
+        values = [self.value(arg, env, branches, (*path, i)) for i, arg in enumerate(args, 2)]
+        if [value.type_ref for value in values] != [param.get("type_ref") for param in params]:
+            raise MissingFact("analysis.functions.calls.argument_type_refs", "contract.call")
+        if callee.get("effects", {}).get("may_suspend") is not False:
+            raise MissingFact("kir.cleanup.cancellation_edges", "ownership.cleanup")
+        bindings = {param["name"]: value for param, value in zip(params, values)}
+        close = method and callee["name"] in ("close", "destroy") and len(args) == 1 and args[0][:1] == ["var"]
+        kind = "ownership.cleanup.close" if deferred else "ownership.close"
+        if close:
+            receiver = args[0][1]
+            # Analysis starts the method call's span at its name.
+            before = self.source[self.function["span"]["offset"]:source["offset"]]
+            prefix = re.search(rb"\b" + re.escape(receiver.encode()) + rb"\s*\.\s*$", _mask_source(before))
+            if prefix is None:
+                raise MissingFact("analysis.functions.calls.span.receiver", kind)
+            source = _span(self.source, self.file, source["offset"] - len(prefix[0]), source["end_offset"])
+        for i, (ref, contract) in enumerate(_contracts(self.source, callee, "requires")):
+            self.emit(f"contract.call.requires.{i}", path, branches,
+                      _contract_expr(contract, bindings), source, contract_ref=ref)
+        if close:
+            value, = values
+            if value.resource is None:
+                raise MissingFact("analysis.structs.annotations.unique_or_live_field", kind)
+            if value.resource.unique:
+                span = callee.get("span")
+                if span is None:
+                    raise MissingFact("analysis.functions.span", kind)
+                signature = self.source[span["offset"]:span["end_offset"]].split(b"{", 1)[0]
+                if callee["name"] == "close":
+                    if not re.search(rb"\bmove\s+self\b", _mask_source(signature)):
+                        raise MissingFact("kir.ownership.receiver_mode.move_self", kind)
+                    body = callee.get("kir_body")
+                    destroy = declaring_link.removesuffix(".close") + ".destroy"
+                    if not body or body[1:] != [["EXPR", ["call", destroy, ["var", "self"]]]]:
+                        raise MissingFact("kir.ownership.close.destroy_transition", kind)
+            else:
+                symbol = next((s for s in self.report.get("symbols", []) if s.get("link_name") == link), {})
+                body = symbol.get("kir_body")
+                expected = [["EXPR", ["with_expr", "void", "none", ["block",
+                             ["set", ["field", ["var", "self"], "live", "0"], ["bool", "0"]]]]]]
+                if not link.endswith(".$place") or not body or body[1:] != expected:
+                    raise MissingFact("kir.ownership.close.place_transition", kind)
+            self.emit(kind, path, branches, value.resource.live, source)
+            return {**env, receiver: self.mark_closed(value)}
+        if deferred or any(v.resource is not None or (v.type_ref or "").startswith("struct:") for v in values):
+            raise MissingFact("kir.ownership.call.alias_and_effects",
+                              "ownership.cleanup" if deferred else "ownership.call")
+        if callee.get("kir_body") != [["FN", declaring_link, "void", *[
+            f"{param['name']}:{param['type_ref']}" for param in params
+        ]]]:
+            raise MissingFact("kir.call.effect_summary", "contract.call")
+        return env
+
+    def run_defers(self, env, branches, defers):
+        for term, path, receiver, identity in reversed(defers):
+            resource = env[receiver].resource
+            if resource is None or resource.identity != identity:
+                raise MissingFact("kir.cleanup.capture_identity", "ownership.cleanup")
+            env = self.call(term, env, branches, path, deferred=True)
+        return env
+
+    def try_value(self, term, env, branches, path, defers):
         kind = "variant.propagation"
         try:
             target = self.value(term, env, branches, (*path, 1))
@@ -605,7 +881,8 @@ class _Function:
             span = self.find_span(rb"(?:\btry\s+" + operand + rb"|" + operand + rb"\s*\?)")
             failed = self.branch(branches, path, good.predicate, False)
             self.emit(kind, path, failed, bad.predicate, span)
-            self.on_return(self.wrap(failure, target.type_ref, bad.payload), env, failed, path, span)
+            exited = self.run_defers(env, failed, defers)
+            self.on_return(self.wrap(failure, target.type_ref, bad.payload), exited, failed, path, span)
             succeeded = self.branch(branches, path, good.predicate, True)
             self.emit("variant.try_payload", path, succeeded, good.predicate, span)
             return good.payload, succeeded
@@ -614,18 +891,88 @@ class _Function:
             raise _UnmodeledPath from failure
 
     def on_return(self, value, env, branches, path, span=None):
-        pass
+        resources = [v.resource for v in env.values() if v.resource is not None]
+        contracts = _contracts(self.source, self.function, "ensures")
+        if not resources and not contracts:
+            return
+        if span is None:
+            span = self.find_span(rb"\breturn\b")
+        if value.resource is not None:
+            raise MissingFact("kir.ownership.return.transfer", "ownership.exit_cleanup")
+        if resources:
+            closed = [["not", resource.live] for resource in resources]
+            self.emit("ownership.exit_cleanup", path, branches,
+                      reduce(lambda a, b: ["and", a, b], closed), span)
+        for i, (ref, contract) in enumerate(contracts):
+            self.emit(f"contract.return.ensures.{i}", path, branches,
+                      _contract_expr(contract, {**env, "result": value}), span, contract_ref=ref)
 
-    def walk(self, statements, env, branches, prefix, start=0):
+    def loop(self, cond, body, env, branches, path):
+        annotations = _contracts(self.source, self.function, "invariant")
+        if not annotations:
+            raise MissingFact("source.contract.invariant", "contract.loop")
+        spans = self.function.get("effects", {}).get("while_spans", [])
+        if len(spans) != 1 or spans[0]["source_id"] != self.file["id"]:
+            raise MissingFact("analysis.functions.effects.while_spans", "contract.loop")
+        source, = spans
+        assigned = set()
+        for stmt in body:
+            match stmt:
+                case ["SET", ["var", name], _] if name in env:
+                    if env[name].type_ref == "bool" or re.fullmatch(_INTEGER, env[name].type_ref or ""):
+                        assigned.add(name)
+                    else:
+                        raise MissingFact("kir.loop.assignment.scalar_type", "contract.loop.preservation")
+                case _:
+                    raise MissingFact("kir.loop.body.effects", "contract.loop.preservation")
+        arbitrary = dict(env)
+        identity = self.operation_id(path)
+        for name in sorted(assigned):
+            arbitrary[name] = self.input_value(f"{name}@{identity}", env[name].type_ref)
+
+        for i, (ref, annotation) in enumerate(annotations):
+            self.emit(f"contract.loop.initiation.{i}", path, branches,
+                      _contract_expr(annotation, env), source, contract_ref=ref)
+        guard = self.as_bool(self.value(cond, arbitrary, branches, (*path, 1)))
+        body_path = self.branch(branches, (*path, 1), guard, True)
+        hypotheses = [_premise("contract", ref, _contract_expr(annotation, arbitrary))
+                      for ref, annotation in annotations]
+        for outgoing, effects in self.walk(body, arbitrary, body_path, path[:-1], path[-1] + 1):
+            for i, (ref, annotation) in enumerate(annotations):
+                self.emit(f"contract.loop.preservation.{i}", path, effects,
+                          _contract_expr(annotation, outgoing), source,
+                          contracts=hypotheses, contract_ref=ref)
+        return arbitrary, self.branch(branches, (*path, 1), guard, False)
+
+    def walk(self, statements, env, branches, prefix, start=0, *, defers=(), base=0):
+        try:
+            yield from self._walk(statements, env, branches, prefix, start, defers, base)
+        except _UnmodeledPath:
+            pass
+        except MissingFact as failure:
+            if not failure.obligation and failure.field.startswith("kir.slice."):
+                bounds = [(term[0], path) for term, path in _terms(statements)
+                          if term and isinstance(term[0], str) and term[0] in _BOUNDS]
+                if bounds:
+                    for op, (offset, *site) in bounds:
+                        self.unsupported(failure, (*prefix, start + offset, *site), _BOUNDS[op])
+                    return
+            self.unsupported(failure, (*prefix, start), "function.control_flow")
+
+    def _walk(self, statements, env, branches, prefix, start, defers, base):
         if not statements:
-            yield env, branches
+            yield self.run_defers(env, branches, defers[base:]), branches
             return
         statement, *rest = statements
         path = (*prefix, start)
+        next_start = start + 1
         match statement:
             case ["RET" | "ret", term]:
                 value = self.value(term, env, branches, (*path, 1))
-                self.on_return(value, env, branches, path)
+                self.on_return(value, self.run_defers(env, branches, defers), branches, path)
+                return
+            case ["RET" | "ret"]:
+                self.on_return(Value("void"), self.run_defers(env, branches, defers), branches, path)
                 return
             case ["IF", cond]:
                 yes, no, no_offset, rest_offset = _flat_if(rest)
@@ -633,36 +980,78 @@ class _Function:
                 predicate = self.as_bool(self.value(cond, env, branches, condition))
                 for take, block, offset in ((True, yes, 0), (False, no, no_offset)):
                     refined = self.branch(branches, condition, predicate, take)
-                    for _, outgoing in self.walk(block, env, refined, prefix, start + 1 + offset):
-                        yield from self.walk(rest[rest_offset:], env, outgoing, prefix, start + 1 + rest_offset)
+                    for state, outgoing in self.walk(block, env, refined, prefix, start + 1 + offset,
+                                                     defers=defers, base=len(defers)):
+                        yield from self.walk(rest[rest_offset:], state, outgoing, prefix, start + 1 + rest_offset,
+                                             defers=defers, base=base)
                 return
             case ["EXPR", ["ifexpr", "void", cond, ["block", *yes], ["block", *no]]]:
                 expr = self.as_bool(self.value(cond, env, branches, (*path, 1, 2)))
                 for take, block, index in ((True, yes, 3), (False, no, 4)):
                     refined = self.branch(branches, (*path, 1, 2), expr, take)
-                    for _, outgoing in self.walk(block, env, refined, (*path, 1, index), 1):
-                        yield from self.walk(rest, env, outgoing, prefix, start + 1)
+                    for state, outgoing in self.walk(block, env, refined, (*path, 1, index), 1,
+                                                     defers=defers, base=len(defers)):
+                        yield from self.walk(rest, state, outgoing, prefix, next_start,
+                                             defers=defers, base=base)
+                return
+            case ["EXPR" | "expr", ["with_expr", "void", "none", ["block", *block]]]:
+                for state, outgoing in self.walk(block, env, branches, (*path, 1, 3), 1,
+                                                 defers=defers, base=len(defers)):
+                    yield from self.walk(rest, state, outgoing, prefix, next_start,
+                                         defers=defers, base=base)
                 return
             case ["LET", name, type_ref, ["try", operand]]:
-                value, branches = self.try_value(operand, env, branches, (*path, 3))
+                value, branches = self.try_value(operand, env, branches, (*path, 3), defers)
                 if value.type_ref != _type_ref(type_ref):
                     raise MissingFact("kir.try.payload_type_ref", "variant.try_payload")
                 env = {**env, name: value}
-            case ["LET", name, type_ref, term]:
-                env = {**env, name: self.local(name, type_ref, term, env, branches, (*path, 3))}
-            case ["EXPR", term]:
+            case ["LET" | "let", name, type_ref, term]:
+                env = self.bind_local(name, type_ref, term, env, branches, (*path, 3))
+            case ["EXPR" | "expr", ["call", *_] as term]:
+                env = self.call(term, env, branches, (*path, 1))
+            case ["SET" | "set", ["var", name], term] if name in env and env[name].expr is not None:
+                env = {**env, name: self.local(name, env[name].type_ref, term, env, branches, (*path, 2))}
+            case ["SET" | "set", ["field", ["var", name], "live", "0"], ["bool", "0"]] if name in env and env[name].resource is not None and not env[name].resource.unique:
+                env = {**env, name: self.mark_closed(env[name])}
+            case ["DEFER"]:
+                match rest:
+                    case [["EXPR", ["call", _, ["var", receiver]] as term], ["ENDDEFER"], *tail]:
+                        if receiver not in env or env[receiver].resource is None:
+                            raise MissingFact("kir.defer.capture_resource_identity", "ownership.cleanup")
+                        defers = (*defers, (term, (*prefix, start + 1, 1), receiver, env[receiver].resource.identity))
+                        rest = tail
+                        next_start += 2
+                    case _:
+                        raise MissingFact("kir.defer.close_body/ENDDEFER", "ownership.cleanup")
+            case ["WHILE", condition]:
+                try:
+                    end = rest.index(["ENDWHILE"])
+                except ValueError as failure:
+                    raise MissingFact("kir.while.ENDWHILE", "contract.loop") from failure
+                env, branches = self.loop(condition, rest[:end], env, branches, path)
+                rest = rest[end + 1:]
+                next_start += end + 1
+            case ["EXPR" | "expr", term]:
                 self.value(term, env, branches, (*path, 1))
             case _:
                 raise MissingFact("kir.statement.control_flow")
-        yield from self.walk(rest, env, branches, prefix, start + 1)
+        yield from self.walk(rest, env, branches, prefix, next_start, defers=defers, base=base)
 
     def lower(self):
         body = self.function.get("kir_body")
         if not body or body[0][:1] != ["FN"]:
             raise MissingFact("analysis.functions.kir_body")
         env = {p["name"]: self.input_value(p["name"], p.get("type_ref")) for p in self.function["params"]}
-        for _ in self.walk(body[1:], env, [], (), 1):
-            pass
+        for ref, annotation in _contracts(self.source, self.function, "requires"):
+            self.preconditions.append(_premise("contract", ref, _contract_expr(annotation, env)))
+        for outgoing, branches in self.walk(body[1:], env, [], (), 1):
+            if any(v.resource is not None for v in outgoing.values()) or _contracts(self.source, self.function, "ensures"):
+                span = self.function.get("span")
+                if not span or self.source[span["end_offset"] - 1:span["end_offset"]] != b"}":
+                    raise MissingFact("analysis.functions.span.implicit_return", "ownership.exit_cleanup")
+                end = span["end_offset"]
+                self.on_return(Value("void"), outgoing, branches, (len(body),),
+                               _span(self.source, self.file, end - 1, end))
 
 
 def lower_analysis(report, source):
@@ -691,7 +1080,7 @@ def lower_analysis(report, source):
 
 _WHY3_OPS = {
     "and": "/\\", "or": "\\/", "implies": "->", "eq": "=", "lt": "<", "le": "<=",
-    "add": "+", "sub": "-", "mul_const": "*",
+    "add": "+", "sub": "-",
 }
 
 
@@ -700,13 +1089,20 @@ def _why3(expr, names):
         case ["v", name]:
             return names[name]
         case ["int", number]:
-            return f"({number})" if number.startswith("-") else number
+            return f"(0 - {number[1:]})" if number.startswith("-") else number
         case ["bool", value]:
             return "true" if value else "false"
         case ["not", operand]:
             return f"(not {_why3(operand, names)})"
         case ["ite", test, yes, no]:
             return f"(if {_why3(test, names)} then {_why3(yes, names)} else {_why3(no, names)})"
+        case ["mul_const", (str() | int() | ["int", _]) as a, list() as b]:
+            coefficient = a[1] if isinstance(a, list) else str(a)
+            return f"({_why3(integer(int(coefficient)), names)} * {_why3(b, names)})"
+        case ["mul_const", list() as a, b]:
+            return _why3(["mul_const", b, a], names)
+        case ["in_bounds" | "in_slice" as predicate, *args]:
+            return f"(Rfc12Bounds.{predicate} {' '.join(_why3(arg, names) for arg in args)})"
         case [op, left, right] if op in _WHY3_OPS:
             return f"({_why3(left, names)} {_WHY3_OPS[op]} {_why3(right, names)})"
         case _:
@@ -729,7 +1125,7 @@ def _why3_goal(expr, names):
 
 def render_mlw(vcs):
     """Co-emit Why3 goals from the same expanded typed premises and goals."""
-    lines = ["theory Rfc12Program", "  use int.Int", "  use keel_prelude.Rfc12Bounds"]
+    lines = ["module Rfc12Program", "  use int.Int", "  use bool.Bool", "  use keel_prelude.Rfc12Bounds"]
     for index, vc in enumerate(vcs):
         names = {name: f"v{i}" for i, name in enumerate(vc["symbols"])}
         bindings = ", ".join(f"{names[name]}: {sort.lower()}" for name, sort in vc["symbols"].items())

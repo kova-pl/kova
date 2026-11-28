@@ -93,9 +93,12 @@ class KirVCTest(unittest.TestCase):
         cls.live_output = lower_analysis(cls.live, SOURCE)
         cls.captured_output = lower_analysis(cls.captured, SOURCE)
 
+    def vcs(self, output, function, kind):
+        return [vc for vc in output.vcs
+                if f".{function}:" in vc["id"] and kind in vc["id"].split(":")]
+
     def vc(self, output, function, kind):
-        matches = [vc for vc in output.vcs
-                   if f".{function}:" in vc["id"] and f":{kind}" in vc["id"]]
+        matches = self.vcs(output, function, kind)
         self.assertEqual(len(matches), 1, [vc["id"] for vc in matches])
         return matches[0]
 
@@ -107,7 +110,11 @@ class KirVCTest(unittest.TestCase):
     def test_live_compiler_build_matches_checked_capture(self):
         compare_analysis(self.live, self.captured)
         self.assertEqual(self.live_output, self.captured_output)
-        self.assertEqual(self.live_output.diagnostics, [])
+        issue, = self.live_output.diagnostics
+        self.assertIn(".alias_unmodeled:", issue["vc_id"])
+        self.assertEqual(issue["status"], "unsupported")
+        self.assertEqual(issue["evidence"]["obligation"], "ownership.alias")
+        self.assertEqual(issue["evidence"]["missing_field"], "kir.ownership.alias_identity")
         with TemporaryDirectory() as directory:
             temp = Path(directory)
             analysis = temp / "analysis.json"
@@ -252,6 +259,89 @@ class KirVCTest(unittest.TestCase):
             self.assertEqual(issue["evidence"]["missing_field"], missing)
             self.assertFalse(any(f".{function}:" in vc["id"] for vc in output.vcs))
 
+    def test_move_close_and_double_close(self):
+        source = SOURCE.read_bytes()
+        for output in (self.live_output, self.captured_output):
+            for kind, spelling in [("ownership.move", b"move handle"),
+                                   ("ownership.close", b"next.close()")]:
+                vc = self.vc(output, "move_close", kind)
+                span = vc["origin"]["source"]
+                self.assertEqual(source[span["offset"]:span["end_offset"]], spelling)
+                self.verdict(vc, "proved")
+            self.verdict(self.vc(output, "move_close", "ownership.exit_cleanup"), "proved")
+            for kind in ("ownership.close", "contract.call.requires.0"):
+                first, second = self.vcs(output, "close_twice", kind)
+                self.assertLess(first["origin"]["source"]["offset"], second["origin"]["source"]["offset"])
+                self.verdict(first, "proved")
+                self.verdict(second, "countermodel")
+
+    def test_cleanup_on_direct_and_error_returns(self):
+        source = SOURCE.read_bytes()
+        for output in (self.live_output, self.captured_output):
+            for function, flag, early_site, other_site in [
+                ("cleanup_early", "early", b"return", b"}"),
+                ("cleanup_weak", "early", b"return", b"}"),
+                ("cleanup_error", "value_ok", b"value?", b"return"),
+            ]:
+                early, other = self.vcs(output, function, "ownership.exit_cleanup")
+                early_flag = var(flag) if flag == "early" else ["not", var(flag)]
+                status = "countermodel" if function == "cleanup_weak" else "proved"
+                model = self.verdict(early, status, early_flag)
+                if model:
+                    self.assertIs(model["early"], True)
+                self.verdict(other, "proved", ["not", early_flag])
+                for vc, spelling in [(early, early_site), (other, other_site)]:
+                    span = vc["origin"]["source"]
+                    self.assertEqual(source[span["offset"]:span["end_offset"]], spelling)
+            cleanup = self.vcs(output, "cleanup_error", "ownership.cleanup.close")
+            self.assertEqual(len(cleanup), 2)
+            for vc in cleanup:
+                self.verdict(vc, "proved")
+            failure, success = self.vcs(output, "cleanup_error", "contract.return.ensures.0")
+            self.verdict(failure, "proved", ["not", var("value_ok")])
+            self.verdict(success, "proved", var("value_ok"))
+
+    def test_requires_ensures_and_invariant_edges(self):
+        for output in (self.live_output, self.captured_output):
+            kind = "contract.call.requires.0"
+            self.verdict(self.vc(output, "call_guarded", kind), "proved")
+            model = self.verdict(self.vc(output, "call_weak", kind), "countermodel")
+            self.assertIs(model["ready"], False)
+            kind = "contract.return.ensures.0"
+            good = self.vc(output, "postcondition", kind)
+            self.assertEqual({p["basis"] for p in good["premises"]}, {"contract"})
+            self.verdict(good, "proved")
+            model = self.verdict(self.vc(output, "postcondition_weak", kind), "countermodel")
+            self.assertIs(model["ready"], True)
+            for function, status in [("loop_guarded", "proved"), ("loop_weak", "countermodel")]:
+                init = self.vc(output, function, "contract.loop.initiation.0")
+                self.verdict(init, "proved")
+                edge = self.vc(output, function, "contract.loop.preservation.0")
+                model = self.verdict(edge, status)
+                if model:
+                    self.assertIs(model["again"], True)
+                    self.assertIs(model["valid@rfc12.contracts.loop_weak:2"], True)
+
+    def test_missing_ownership_and_defer_evidence(self):
+        changed = copy.deepcopy(self.captured)
+        owned = next(s for s in changed["structs"] if s["link_name"] == "OwnedTicket")
+        owned.pop("annotations")
+        output = lower_analysis(changed, SOURCE)
+        issue, = [d for d in output.diagnostics if ".move_close:" in d["vc_id"]]
+        self.assertEqual(issue["status"], "unsupported")
+        self.assertEqual(issue["evidence"]["missing_field"], "analysis.structs.annotations.unique_or_live_field")
+        self.assertFalse(self.vcs(output, "move_close", "ownership.move"))
+
+        changed = copy.deepcopy(self.captured)
+        function = next(f for f in changed["functions"] if f["name"] == "cleanup_early")
+        function["kir_body"].remove(["ENDDEFER"])
+        output = lower_analysis(changed, SOURCE)
+        issue, = [d for d in output.diagnostics if ".cleanup_early:" in d["vc_id"]]
+        self.assertEqual(issue["status"], "unsupported")
+        self.assertEqual(issue["evidence"]["obligation"], "ownership.cleanup")
+        self.assertEqual(issue["evidence"]["missing_field"], "kir.defer.close_body/ENDDEFER")
+        self.assertFalse(self.vcs(output, "cleanup_early", "ownership.exit_cleanup"))
+
     def test_version_digest_and_missing_endpoint(self):
         changed = copy.deepcopy(self.captured)
         changed["schema"] = "keel.analysis.v2"
@@ -270,3 +360,14 @@ class KirVCTest(unittest.TestCase):
         self.assertEqual(len(matching), 1)
         self.assertEqual(matching[0]["status"], "unsupported")
         self.assertEqual(matching[0]["evidence"]["missing_field"], "kir.slice.length")
+        self.assertEqual(matching[0]["evidence"]["obligation"], "index.bounds")
+
+        changed = copy.deepcopy(self.captured)
+        function = next(f for f in changed["functions"] if f["name"] == "slice_guarded")
+        length = function["kir_body"][1][1][3][1][1]
+        self.assertEqual(length[1][0], "SLICE_RANGE")
+        length[1].pop()
+        output = lower_analysis(changed, SOURCE)
+        issue, = [d for d in output.diagnostics if ".slice_guarded:" in d["vc_id"]]
+        self.assertEqual(issue["evidence"]["missing_field"], "kir.SLICE_RANGE.hi")
+        self.assertEqual(issue["evidence"]["obligation"], "slice.bounds")
