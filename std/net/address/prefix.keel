@@ -1,0 +1,242 @@
+//! CIDR prefixes with canonical masking and containment for Kovar.
+
+package std.net.address
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice}
+
+import ip
+import ipv4
+import ipv6
+
+@pure @no_alloc @no_suspend extern "c" fn keel_str_byte_at(text: String, index: i64) -> i64
+
+pub struct IpPrefix {
+    pub addr: IpAddr,
+    pub prefix_len: i64,
+}
+
+fn prefix_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn prefix_find_byte(text: String, byte: i64, start: i64) -> i64 {
+    let mut index = start
+    while index < text.len {
+        if prefix_byte(text, index) == byte {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn prefix_family_bits(addr: IpAddr) -> i64 {
+    return match addr {
+        IpAddr.V4(_) => 32,
+        IpAddr.V6(_) => 128,
+    }
+}
+
+@pure @no_alloc
+fn prefix_v4_mask(prefix_len: i64) -> u32 {
+    if prefix_len <= 0 {
+        return 0
+    }
+    if prefix_len >= 32 {
+        return 4294967295
+    }
+    return (4294967295 as u32) << ((32 - prefix_len) as u32)
+}
+
+@pure @no_alloc
+fn prefix_v6_mask(prefix_len: i64) -> [8]u16 {
+    let mut mask: [8]u16 = [0 as u16; 8]
+    let mut remaining = prefix_len
+    let mut index = 0
+    while index < 8 {
+        if remaining >= 16 {
+            mask[index] = 65535
+            remaining -= 16
+        } else if remaining > 0 {
+            mask[index] = (65535 << (16 - remaining)) as u16
+            remaining = 0
+        }
+        index += 1
+    }
+    return mask
+}
+
+@pure @no_alloc
+fn prefix_canonical_v4(addr: Ipv4Addr, prefix_len: i64) -> Ipv4Addr {
+    return Ipv4Addr.from_u32(addr.to_u32() & prefix_v4_mask(prefix_len))
+}
+
+@pure @no_alloc
+fn prefix_canonical_v6(addr: Ipv6Addr, prefix_len: i64) -> Ipv6Addr {
+    let mask = prefix_v6_mask(prefix_len)
+    let mut segments = addr.segments
+    let mut index = 0
+    while index < 8 {
+        segments[index] = segments[index] & mask[index]
+        index += 1
+    }
+    return Ipv6Addr.from_segments(segments)
+}
+
+@pure @no_alloc
+fn prefix_canonical_addr(addr: IpAddr, prefix_len: i64) -> IpAddr {
+    return match addr {
+        IpAddr.V4(address) => IpAddr.V4(prefix_canonical_v4(address, prefix_len)),
+        IpAddr.V6(address) => IpAddr.V6(prefix_canonical_v6(address, prefix_len)),
+    }
+}
+
+fn prefix_parse_len(text: String, start: i64, end: i64) -> Result[i64, AddrErr] {
+    if start < 0 || start >= end || end > text.len {
+        return Err(AddrErr.InvalidPrefix)
+    }
+    let first = prefix_byte(text, start)
+    if first == 48 && end - start > 1 {
+        return Err(AddrErr.InvalidPrefix)
+    }
+    let mut value = 0
+    let mut digits = 0
+    let mut index = start
+    while index < end {
+        let ch = prefix_byte(text, index)
+        if ch < 48 || ch > 57 {
+            return Err(AddrErr.InvalidPrefix)
+        }
+        value = value * 10 + ch - 48
+        digits += 1
+        if digits > 3 {
+            return Err(AddrErr.InvalidPrefix)
+        }
+        index += 1
+    }
+    if value > 128 {
+        return Err(AddrErr.InvalidPrefix)
+    }
+    return Ok(value)
+}
+
+impl IpPrefix {
+    @pure @no_alloc
+    pub fn new(addr: IpAddr, prefix_len: i64) -> Result[IpPrefix, AddrErr] {
+        if prefix_len < 0 || prefix_len > prefix_family_bits(addr) {
+            return Err(AddrErr.InvalidPrefix)
+        }
+        match addr {
+            IpAddr.V4(_) => {},
+            IpAddr.V6(address) => {
+                if address.has_zone() {
+                    return Err(AddrErr.InvalidPrefix)
+                }
+            },
+        }
+        return Ok(IpPrefix {
+            addr: prefix_canonical_addr(addr, prefix_len),
+            prefix_len: prefix_len,
+        })
+    }
+
+    pub fn parse(text: String) -> Result[IpPrefix, AddrErr] {
+        if text.len == 0 {
+            return Err(AddrErr.Empty)
+        }
+        let slash = prefix_find_byte(text, 47, 0)
+        if slash <= 0 || slash + 1 >= text.len {
+            return Err(AddrErr.InvalidPrefix)
+        }
+        if prefix_find_byte(text, 47, slash + 1) >= 0 {
+            return Err(AddrErr.InvalidPrefix)
+        }
+        let addr = try IpAddr.parse(byte_slice(text, 0, slash))
+        let prefix_len = try prefix_parse_len(text, slash + 1, text.len)
+        return IpPrefix.new(addr, prefix_len)
+    }
+
+    @pure @no_alloc
+    pub fn canonical(self) -> IpPrefix {
+        return IpPrefix {
+            addr: prefix_canonical_addr(self.addr, self.prefix_len),
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    @pure @no_alloc
+    pub fn network(self) -> IpAddr {
+        return prefix_canonical_addr(self.addr, self.prefix_len)
+    }
+
+    @pure @no_alloc
+    pub fn mask(self) -> IpAddr {
+        return match self.addr {
+            IpAddr.V4(_) => IpAddr.V4(Ipv4Addr.from_u32(prefix_v4_mask(self.prefix_len))),
+            IpAddr.V6(_) => IpAddr.V6(Ipv6Addr.from_segments(prefix_v6_mask(self.prefix_len))),
+        }
+    }
+
+    @pure @no_alloc
+    pub fn host_bits(self) -> i64 {
+        return prefix_family_bits(self.addr) - self.prefix_len
+    }
+
+    @pure @no_alloc
+    pub fn is_host(self) -> bool {
+        return self.prefix_len == prefix_family_bits(self.addr)
+    }
+
+    @pure @no_alloc
+    pub fn contains_v4(self, candidate: Ipv4Addr) -> bool {
+        let network = match self.addr {
+            IpAddr.V4(address) => address,
+            IpAddr.V6(_) => { return false },
+        }
+        let mask = prefix_v4_mask(self.prefix_len)
+        return (candidate.to_u32() & mask) == (network.to_u32() & mask)
+    }
+
+    @pure @no_alloc
+    pub fn contains_v6(self, candidate: Ipv6Addr) -> bool {
+        let network = match self.addr {
+            IpAddr.V4(_) => { return false },
+            IpAddr.V6(address) => address,
+        }
+        let mask = prefix_v6_mask(self.prefix_len)
+        let mut index = 0
+        while index < 8 {
+            if (candidate.segments[index] & mask[index]) !=
+                (network.segments[index] & mask[index]) {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    @pure @no_alloc
+    pub fn contains(self, candidate: IpAddr) -> bool {
+        return match candidate {
+            IpAddr.V4(address) => self.contains_v4(address),
+            IpAddr.V6(address) => self.contains_v6(address),
+        }
+    }
+
+    @pure
+    pub fn to_string(self) -> String {
+        return self.network().to_string() ++ "/" ++ fmt_i64(self.prefix_len)
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    @pure @no_alloc
+    pub fn eq(self, other: IpPrefix) -> bool {
+        return self.prefix_len == other.prefix_len && self.addr.eq(other.addr)
+    }
+}
