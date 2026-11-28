@@ -239,10 +239,26 @@ def validate_source(source: Source, *, path: str = "source") -> Source:
             path + ".url",
             "invalid_source",
         )
-    parsed = urlsplit(url)
+    if "\\" in url:
+        raise _fail(
+            "source URL must not contain backslashes",
+            path + ".url",
+            "invalid_source",
+        )
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise _fail(
+            f"source URL is malformed: {error}",
+            path + ".url",
+            "invalid_source",
+        ) from error
     if (
         parsed.scheme != "https"
         or not parsed.netloc
+        or not hostname
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -254,14 +270,6 @@ def validate_source(source: Source, *, path: str = "source") -> Source:
             path + ".url",
             "invalid_source",
         )
-    try:
-        parsed.port
-    except ValueError as error:
-        raise _fail(
-            f"source URL has an invalid port: {error}",
-            path + ".url",
-            "invalid_source",
-        ) from error
 
     digest = normalize_sha256(source.artifact_digest, path=path + ".artifact_digest")
     key_id = _string(source.signature_key_id, path + ".signature_key_id", "invalid_signature_key_id")

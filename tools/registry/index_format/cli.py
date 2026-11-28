@@ -82,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(output)
         return 0
     except (IndexFormatError, OSError) as error:
-        print(f"{parser.prog}: {error}", file=sys.stderr)
+        code = error.code if isinstance(error, IndexFormatError) else "io_error"
+        print(f"{parser.prog}: {code}: {error}", file=sys.stderr)
         return 1
 
 
