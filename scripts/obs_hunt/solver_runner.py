@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 try:
     from .vc_backends import (
+        INPUT_ERROR_KINDS,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -25,9 +26,16 @@ try:
         loads_json_strict,
         make_result,
         validation_error_result,
+        write_result_artifacts,
+    )
+    from .proof_artifacts import (
+        ContractValidationError,
+        validate_result_evidence,
+        validate_result_v1,
     )
 except ImportError:  # pragma: no cover - direct script execution
     from vc_backends import (  # type: ignore
+        INPUT_ERROR_KINDS,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -35,6 +43,12 @@ except ImportError:  # pragma: no cover - direct script execution
         loads_json_strict,
         make_result,
         validation_error_result,
+        write_result_artifacts,
+    )
+    from proof_artifacts import (  # type: ignore
+        ContractValidationError,
+        validate_result_evidence,
+        validate_result_v1,
     )
 
 
@@ -473,41 +487,49 @@ def _apply_cvc5_differential(
     return result
 
 
-def _refresh_final_artifacts(
+def _validated_result_or_error(
     result: Mapping[str, Any],
-    out_root: Path,
-) -> None:
+    item: VCInput,
+) -> dict[str, Any]:
     evidence = result.get("evidence")
-    if not isinstance(evidence, Mapping):
-        return
-
-    result_rel = evidence.get("result")
-    if isinstance(result_rel, str):
-        result_path = out_root / result_rel
-        result_path.write_text(
-            json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
+    try:
+        validate_result_v1(result)
+        is_input_error = (
+            result.get("status") == "error"
+            and isinstance(evidence, Mapping)
+            and evidence.get("kind") in INPUT_ERROR_KINDS
         )
-
-    manifest_rel = evidence.get("manifest")
-    if isinstance(manifest_rel, str):
-        manifest_path = out_root / manifest_rel
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        manifest["status"] = result.get("status")
-        manifest["reason"] = result.get("reason")
-        manifest["source"] = evidence.get("source")
-        manifest["why3"] = evidence.get("why3", manifest.get("why3"))
-        if "differential" in evidence:
-            manifest["differential"] = evidence["differential"]
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
+        if (
+            item.error is None
+            and not is_input_error
+            and isinstance(item.raw, Mapping)
+        ):
+            validate_result_evidence(result, item.raw)
+    except (ContractValidationError, TypeError) as exc:
+        scope = result.get("scope")
+        if scope not in ("program", "trace"):
+            scope = "program"
+        vc_id = result.get("vc_id")
+        if not isinstance(vc_id, str) or not vc_id:
+            vc_id = item.fallback_id
+        replacement_evidence = {
+            "kind": "internal",
+            "source": item.source,
+            "errors": [{"path": "ResultV1", "message": str(exc)}],
+        }
+        if isinstance(evidence, Mapping):
+            for field in ("result", "manifest", "vc"):
+                path = evidence.get(field)
+                if isinstance(path, str):
+                    replacement_evidence[field] = path
+        return make_result(
+            vc_id,
+            scope,
+            "error",
+            f"result contract validation failed: {exc}",
+            replacement_evidence,
         )
+    return dict(result)
 
 
 def _result_for_input(
@@ -531,6 +553,7 @@ def _result_for_input(
             timeout=timeout,
             tools=tools,
             fallback_vc_id=item.fallback_id,
+            publish_result=False,
         )
     evidence = result.setdefault("evidence", {})
     evidence["source"] = item.source
@@ -548,8 +571,10 @@ def _result_for_input(
         timeout=timeout,
         requested=requested_differential,
     )
-    _refresh_final_artifacts(final_result, out_root)
-    return final_result
+    validated = _validated_result_or_error(final_result, item)
+    profile = item.raw.get("profile") if isinstance(item.raw, Mapping) else None
+    write_result_artifacts(validated, out_root, profile, tools)
+    return validated
 
 
 def _write_outputs(
@@ -724,6 +749,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if requested_differential is None:
         requested_differential = bool(tools["cvc5"].get("available"))
     try:
+        if len(items) > 1:
+            (out_root / "result.json").unlink(missing_ok=True)
         for item in items:
             results.append(
                 _result_for_input(

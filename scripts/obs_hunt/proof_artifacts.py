@@ -908,12 +908,28 @@ def _expression_variables(expr: Any) -> set[str]:
     return variables
 
 
-def _proof_establishes_premise(
+def _canonical_conjuncts(
+    expr: Any,
+    symbols: Mapping[str, str],
+    path: str,
+) -> tuple[str, ...]:
+    canonical = _canonical_expression(expr, symbols, path)
+
+    def split(item: list[Any]) -> tuple[str, ...]:
+        if item[0] == "and":
+            return split(item[1]) + split(item[2])
+        sorts = {name: symbols[name] for name in _expression_variables(item)}
+        return (canonical_json([item, sorts]),)
+
+    return split(canonical)
+
+
+def _proof_premise_requirements(
     artifact: Mapping[str, Any],
     premise: Mapping[str, Any],
     vc: Mapping[str, Any],
     dependency: Mapping[str, Any],
-) -> None:
+) -> tuple[tuple[str, str], ...]:
     validate_proof_artifact(artifact)
     proof_vc = artifact["vc"]
     result = artifact["result"]
@@ -977,32 +993,21 @@ def _proof_establishes_premise(
                 f"dependency {premise['ref']!r} changes the sort of {name!r}",
             )
 
-    parent_assumptions = {
-        canonical_json(_canonical_expression(item["expr"], parent_symbols, "premise"))
-        for item in vc["premises"]
-        if item["basis"] in {"semantics", "path", "contract"}
-    }
+    requirements: list[tuple[str, str]] = []
     for proof_premise in proof_vc["premises"]:
-        if proof_premise["basis"] in {"semantics", "contract", "proved"}:
-            continue
-        if proof_premise["basis"] != "path":
+        if proof_premise["basis"] == "observation":
             _fail(
                 f"VCV1.premises[{premise['id']}]",
                 f"dependency {premise['ref']!r} uses inapplicable "
                 f"{proof_premise['basis']!r} assumptions",
             )
-        proof_expr = canonical_json(
-            _canonical_expression(
-                proof_premise["expr"],
-                proof_symbols,
-                f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
-            )
+        proof_terms = _canonical_conjuncts(
+            proof_premise["expr"],
+            proof_symbols,
+            f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
         )
-        if proof_expr not in parent_assumptions:
-            _fail(
-                f"VCV1.premises[{premise['id']}]",
-                f"dependency {premise['ref']!r} relies on an inapplicable path assumption",
-            )
+        requirements.extend((proof_premise["basis"], term) for term in proof_terms)
+    return tuple(requirements)
 
 
 def validate_proved_dependencies(
@@ -1013,6 +1018,15 @@ def validate_proved_dependencies(
 
     validate_vc_v1(vc)
     normalized = _normalize_dependencies(dependencies)
+    symbols = vc["symbols"]
+    established = set(_canonical_conjuncts(["bool", True], symbols, "true"))
+    for item in vc["premises"]:
+        if item["basis"] in {"semantics", "path", "contract"}:
+            established.update(
+                _canonical_conjuncts(item["expr"], symbols, "premise")
+            )
+
+    unresolved: dict[str, tuple[Mapping[str, Any], tuple[tuple[str, str], ...]]] = {}
     for premise in vc["premises"]:
         if premise["basis"] != "proved":
             continue
@@ -1040,7 +1054,30 @@ def validate_proved_dependencies(
                 f"VCV1.premises[{premise['id']}]",
                 f"proved premise {dependency_ref!r} does not resolve to a proof artifact",
             )
-        _proof_establishes_premise(artifact, premise, vc, dependency)
+        requirements = _proof_premise_requirements(artifact, premise, vc, dependency)
+        unresolved[premise["id"]] = (premise, requirements)
+
+    # An unresolved proof cannot contribute assumptions to any other proof.
+    while unresolved:
+        pending = len(unresolved)
+        for premise_id, (premise, requirements) in list(unresolved.items()):
+            if all(term in established for _, term in requirements):
+                established.update(
+                    _canonical_conjuncts(
+                        premise["expr"],
+                        symbols,
+                        f"premise[{premise_id}]",
+                    )
+                )
+                del unresolved[premise_id]
+        if len(unresolved) == pending:
+            premise, requirements = next(iter(unresolved.values()))
+            basis = next(basis for basis, term in requirements if term not in established)
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} has an unestablished {basis!r} "
+                "assumption (cyclic or unresolved proved premises)",
+            )
 
 
 def canonical_json(value: Any) -> str:
@@ -1505,7 +1542,8 @@ def _validate_solver_evidence(evidence: Mapping[str, Any]) -> None:
     if solver.get("available") is False:
         _fail("ResultV1.evidence.solver.available", "solver is not available")
     version = solver.get("version")
-    _require_nonempty_string(version, "ResultV1.evidence.solver.version")
+    if not _require_nonempty_string(version, "ResultV1.evidence.solver.version").strip():
+        _fail("ResultV1.evidence.solver.version", "expected a non-blank version")
     if not any(
         isinstance(solver.get(field), str) and solver[field]
         for field in ("binary", "path")
@@ -1586,6 +1624,117 @@ def is_cacheable_result(
     return True
 
 
+def predictive_vc_id(kind: str, vc: Mapping[str, Any]) -> str:
+    """Compute the hunter's content-addressed schedule or candidate ID."""
+    payload = {key: value for key, value in vc.items() if key != "id"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return f"{kind}:{hashlib.sha256(encoded).hexdigest()}"
+
+
+_PREDICTIVE_SMT_OPERATORS = {
+    "and": "and", "or": "or", "implies": "=>", "eq": "=", "lt": "<", "le": "<=",
+    "add": "+", "sub": "-", "not": "not", "ite": "ite",
+}
+
+
+def _predictive_smt_expr(expr: Sequence[Any], names: Mapping[str, str]) -> str:
+    op, *args = expr
+    if op == "v":
+        return names[args[0]]
+    if op == "int":
+        value = int(args[0])
+        return str(value) if value >= 0 else f"(- {-value})"
+    if op == "bool":
+        return "true" if args[0] else "false"
+    if op == "mul_const":
+        operand, coefficient, _ = _mul_const_parts(expr, "VCV1.expression")
+        operand_smt = _predictive_smt_expr(operand, names)
+        coefficient_smt = _predictive_smt_expr(["int", str(coefficient)], names)
+        return f"(* {operand_smt} {coefficient_smt})"
+    operator = _PREDICTIVE_SMT_OPERATORS.get(op)
+    if operator is None:
+        _fail("VCV1.expression", f"unsupported predictive SMT operator {op!r}")
+    return f"({operator} {' '.join(_predictive_smt_expr(arg, names) for arg in args)})"
+
+
+def predictive_smt_query(
+    vc: Mapping[str, Any], *, negate_goal: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """Emit the query stored in predictive hunter evidence."""
+    symbols = vc["symbols"]
+    # Preserve schedule order even when JSON serialization sorts symbol keys.
+    steps = [f"step_{index}" for index in range(len(symbols))]
+    ordered_symbols = steps if set(steps) == symbols.keys() else symbols
+    names = {name: f"s{index}" for index, name in enumerate(ordered_symbols)}
+    lines = ["(set-option :print-success false)", "(set-option :produce-models true)",
+             "(set-option :produce-unsat-cores true)", "(set-logic QF_LIA)"]
+    lines.extend(f"(declare-const {alias} {symbols[name]})" for name, alias in names.items())
+    for index, premise in enumerate(vc["premises"]):
+        assertion = _predictive_smt_expr(premise["expr"], names)
+        lines.append(f"(assert (! {assertion} :named a{index}))")
+    if negate_goal:
+        goal = _predictive_smt_expr(vc["goal"], names)
+        lines.append(f"(assert (! (not {goal}) :named negated_goal))")
+    return "\n".join([*lines, "(check-sat)", ""]), names
+
+
+def validate_capture_infeasibility(vc: Mapping[str, Any], capture: Any) -> None:
+    """Bind infeasible full-schedule evidence to a predictive trace obligation."""
+    path = "ResultV1.evidence.capture_feasibility"
+    capture = _require_object(capture, path)
+    full = _require_object(capture.get("vc"), f"{path}.vc")
+    validate_vc_v1(full)
+    if vc["scope"] != "trace" or full["scope"] != "trace":
+        _fail(path, "capture infeasibility requires trace obligations")
+    if full["id"] != predictive_vc_id("schedule", full) or full["id"] == vc["id"]:
+        _fail(f"{path}.vc.id", "expected the full-capture schedule ID")
+    if full["goal"] != ["bool", True] or full["origin"].get("focus_event_ids") != []:
+        _fail(f"{path}.vc", "expected an unfocused full-capture schedule")
+    origin = vc["origin"]
+    if origin.get("complete") is not True or not origin.get("event_ids"):
+        _fail(path, "expected a complete capture with event IDs")
+    if full["origin"] != {**origin, "focus_event_ids": []}:
+        _fail(f"{path}.vc.origin", "full schedule belongs to a different capture")
+    for field in ("profile", "symbols", "bound"):
+        if canonical_json(full[field]) != canonical_json(vc[field]):
+            _fail(f"{path}.vc.{field}", "does not match the predictive obligation")
+
+    if capture.get("vc_id") != full["id"]:
+        _fail(f"{path}.vc_id", "does not match the full-capture VC ID")
+    _validate_solver_evidence(capture)
+    _require_evidence_status(capture, "feasibility", "unsat")
+    _validate_core_presence(capture, include_goal=False, vc=full)
+
+    query, _ = predictive_smt_query(full)
+    if capture.get("queries") != [query, query + "(get-unsat-core)\n"]:
+        _fail(f"{path}.queries", "does not match the full-capture feasibility and core queries")
+    transcripts = _require_array(capture.get("transcript"), f"{path}.transcript")
+    if len(transcripts) != 2:
+        _fail(f"{path}.transcript", "expected feasibility and core transcripts")
+    outputs = []
+    for index, transcript in enumerate(transcripts):
+        transcript_path = f"{path}.transcript[{index}]"
+        transcript = _require_object(transcript, transcript_path)
+        stdout, stderr = transcript.get("stdout"), transcript.get("stderr")
+        returncode = transcript.get("returncode")
+        if (
+            type(returncode) is not int or returncode != 0
+            or not isinstance(stderr, str) or stderr.strip()
+            or not isinstance(stdout, str)
+        ):
+            _fail(transcript_path, "expected a successful solver run with empty stderr")
+        outputs.append(stdout.strip())
+    if outputs[0] != "unsat":
+        _fail(f"{path}.transcript[0]", "expected an unsat feasibility result")
+    core = re.fullmatch(r"unsat\s+\(([\w\s]*)\)", outputs[1])
+    labels = [
+        "a" + label.removeprefix("rfc12_premise_")
+        for label in capture["unsat_core"]["assertions"]
+    ]
+    if core is None or core[1].split() != labels:
+        _fail(f"{path}.transcript[1]", "does not match the reported infeasibility core")
+
+
 def validate_result_evidence(
     result: Mapping[str, Any],
     vc: Mapping[str, Any],
@@ -1607,6 +1756,8 @@ def validate_result_evidence(
     }
     if result["status"] in conclusive:
         _validate_conclusive_evidence(result, vc)
+    elif result["status"] == "unknown" and result["reason"] == "infeasible_capture_premises":
+        validate_capture_infeasibility(vc, result["evidence"].get("capture_feasibility"))
 
 
 def build_proof_artifact(

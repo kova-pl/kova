@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.obs_hunt import proof_artifacts
 from scripts.obs_hunt.vc_backends import (
     SolverOutputError,
     VCValidationError,
@@ -63,9 +64,19 @@ def established_result(vc_id):
         "status": "proved",
         "reason": "test proof",
         "evidence": {
+            "solver": {
+                "binary": Z3_PATH, "version": "fixture",
+                "options": ["-smt2", "-in"], "timeout_seconds": 10,
+            },
             "feasibility": {"status": "sat"},
             "refutation": {"status": "unsat"},
-            "unsat_core": {"includes_negated_goal": True},
+            "unsat_core": {
+                "assertions": ["rfc12_premise_0", "rfc12_goal_negated"],
+                "premise_ids": ["p0"],
+                "includes_negated_goal": True,
+                "minimal": False,
+                "deletion_checks": [],
+            },
         },
     }
 
@@ -234,11 +245,12 @@ class VCSchemaTests(unittest.TestCase):
     def test_proved_dependency_binds_exact_premise_and_context(self):
         goal = ["lt", ["v", "i"], ["v", "len"]]
         dependency = base_vc(id="proof_bound", goal=goal)
+        result = established_result("proof_bound")
         registry = {
-            "proof_bound": {
-                "vc": dependency,
-                "result": established_result("proof_bound"),
-            }
+            "proof_bound": proof_artifacts.build_proof_artifact(
+                dependency, result, prelude_digest="prelude", emitter_digest="emitter",
+                solver=result["evidence"]["solver"],
+            )
         }
         consumer = base_vc(
             id="dep_consumer_ok",
@@ -252,6 +264,7 @@ class VCSchemaTests(unittest.TestCase):
             ],
             goal=goal,
         )
+        consumer["premises"].append({**dependency["premises"][0], "id": "guard"})
         checked = validate_vc(consumer, proof_registry=registry)
         self.assertEqual(checked.premises[0].ref, "proof_bound")
 
@@ -577,6 +590,7 @@ class Z3BackendTests(unittest.TestCase):
             ],
             goal=["le", ["v", "i"], ["v", "len"]],
         )
+        vc["origin"]["complete"] = True
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "no_witness_within_bound")
         self.assertEqual(result_exit_code(result["status"]), 0)
@@ -597,6 +611,7 @@ class Z3BackendTests(unittest.TestCase):
             ],
             goal=["lt", ["v", "i"], ["int", "0"]],
         )
+        vc["origin"]["complete"] = True
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "witness")
         self.assertEqual(result_exit_code(result["status"]), 1)
@@ -931,13 +946,13 @@ else:
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class SolverRunnerCLITests(unittest.TestCase):
-    def run_cli(self, payload, *extra_args, env_extra=None):
+    def run_cli(self, payload, *extra_args, env_extra=None, out=None):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
         root = Path(tempdir.name)
         vc_path = root / "vc.json"
         vc_path.write_text(json.dumps(payload), encoding="utf-8")
-        out = root / "out"
+        out = out or root / "out"
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["RFC12_Z3"] = Z3_PATH
@@ -1083,6 +1098,18 @@ class SolverRunnerCLITests(unittest.TestCase):
         self.assertEqual(len(persisted), 3)
         record_files = sorted((out / "records").glob("*.result.json"))
         self.assertEqual(len(record_files), 3)
+
+    def test_batch_removes_prior_single_verdict_on_output_reuse(self):
+        completed, out = self.run_cli(base_vc(), "--no-differential")
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertEqual(json.loads((out / "result.json").read_text())["status"], "proved")
+        completed, _ = self.run_cli(
+            [base_vc(id="bad", goal=[]), base_vc(id="good")], "--no-differential", out=out
+        )
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertFalse((out / "result.json").exists())
+        results = json.loads((out / "results.json").read_text())
+        self.assertEqual([r["status"] for r in results], ["error", "proved"])
 
     def test_batch_input_error_precedes_proof(self):
         completed, _ = self.run_cli(
@@ -1268,13 +1295,14 @@ class SolverRunnerCLITests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("backend disagreement", result["reason"])
         artifact_result = json.loads(
-            (out / "differential_case" / "result.json").read_text()
+            (out / result["evidence"]["result"]).read_text()
         )
-        self.assertEqual(artifact_result["status"], "error")
+        self.assertEqual(artifact_result, result)
         artifact_manifest = json.loads(
-            (out / "differential_case" / "manifest.json").read_text()
+            (out / result["evidence"]["manifest"]).read_text()
         )
         self.assertEqual(artifact_manifest["status"], "error")
+        self.assertEqual(artifact_manifest["result"], result["evidence"]["result"])
 
     def test_cvc5_malformed_response_fails_differential(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -1319,9 +1347,9 @@ print("unexpected trailing response data")
         self.assertFalse(differential["available"])
         self.assertEqual(differential["checks"], [])
         artifact_result = json.loads(
-            (out / "differential_unavailable" / "result.json").read_text()
+            (out / result["evidence"]["result"]).read_text()
         )
-        self.assertEqual(artifact_result["status"], "unknown")
+        self.assertEqual(artifact_result, result)
 
 
 if __name__ == "__main__":

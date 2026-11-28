@@ -21,6 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from . import proof_artifacts
+except ImportError:  # pragma: no cover - direct script execution
+    import proof_artifacts
+
 
 VC_VERSION = 1
 RESULT_VERSION = 1
@@ -254,10 +259,6 @@ def _expect_nonempty_string(value: Any, path: str) -> str:
 def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
     origin = _expect_mapping(origin, path)
 
-    for key in ("build_id", "input_digest"):
-        if key in origin and origin[key] is not None:
-            _expect_nonempty_string(origin[key], f"{path}.{key}")
-
     for key in ("operation_ids", "event_ids", "compiler_operation_ids"):
         if key not in origin:
             continue
@@ -266,6 +267,14 @@ def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
             _expect_nonempty_string(value, f"{path}.{key}[{index}]")
 
     return origin
+
+
+def _validate_shared_vc_contract(vc: Mapping[str, Any]) -> None:
+    try:
+        proof_artifacts.validate_vc_v1(vc)
+    except proof_artifacts.ContractValidationError as exc:
+        path, _, message = str(exc).partition(": ")
+        raise VCValidationError(message, path) from exc
 
 
 def _check_bound(bound: Any, scope: str, path: str) -> Any:
@@ -538,55 +547,20 @@ def _check_premises(
     return tuple(checked)
 
 
-def _validate_established_proof_result(
-    result: Any,
-    dependency: ValidatedVC,
-    path: str,
-) -> None:
-    result = _expect_mapping(result, f"{path}.result")
-    version = result.get("version")
-    if type(version) is not int or version != RESULT_VERSION:
-        _fail("proof dependency result must be ResultV1", f"{path}.result")
-    if result.get("vc_id") != dependency.id:
-        _fail(
-            "proof dependency result does not identify the referenced VC",
-            f"{path}.result.vc_id",
-        )
-    if result.get("scope") != PROGRAM_SCOPE:
-        _fail(
-            "proof dependency must be an established program proof",
-            f"{path}.result.scope",
-        )
-    if result.get("status") != "proved":
-        _fail(
-            "proof dependency result is not proved",
-            f"{path}.result.status",
-        )
+def _conjunctive_terms(expr: Expr) -> tuple[Expr, ...]:
+    if expr and expr[0] == "and" and len(expr) == 3:
+        return _conjunctive_terms(expr[1]) + _conjunctive_terms(expr[2])
+    return (expr,)
 
-    evidence = _expect_mapping(
-        result.get("evidence"), f"{path}.result.evidence"
+
+def _dependency_premise_requirements(
+    dependency: ValidatedVC,
+) -> tuple[tuple[int, Premise, Expr], ...]:
+    return tuple(
+        (index, required, term)
+        for index, required in enumerate(dependency.premises)
+        for term in _conjunctive_terms(required.expr)
     )
-    feasibility = evidence.get("feasibility")
-    if not isinstance(feasibility, Mapping) or feasibility.get("status") != "sat":
-        _fail(
-            "proved dependency has no satisfiable-premise evidence",
-            f"{path}.result.evidence.feasibility",
-        )
-    refutation = evidence.get("refutation")
-    if not isinstance(refutation, Mapping) or refutation.get("status") != "unsat":
-        _fail(
-            "proved dependency has no unsatisfiable-refutation evidence",
-            f"{path}.result.evidence.refutation",
-        )
-    unsat_core = evidence.get("unsat_core")
-    if (
-        not isinstance(unsat_core, Mapping)
-        or unsat_core.get("includes_negated_goal") is not True
-    ):
-        _fail(
-            "proved dependency did not bind the negated goal in its unsat core",
-            f"{path}.result.evidence.unsat_core",
-        )
 
 
 def _check_proof_dependency_context(
@@ -674,9 +648,21 @@ def _resolve_proved_dependency(
     _check_proof_dependency_context(
         dependency, checked, premise, f"{path}.dependency"
     )
-    _validate_established_proof_result(
-        result, dependency, f"{path}.dependency"
-    )
+    # A registry may store the artifact itself or wrap it with the VC/result.
+    artifact = entry.get("artifact", entry)
+    try:
+        proof_artifacts.validate_proof_artifact(artifact)
+        if artifact is not entry and (
+            proof_artifacts.canonical_json(raw_dependency)
+            != proof_artifacts.canonical_json(artifact["vc"])
+            or proof_artifacts.canonical_json(result)
+            != proof_artifacts.canonical_json(artifact["result"])
+        ):
+            _fail("proof artifact does not match the registered VC and result", path)
+    except proof_artifacts.ContractValidationError as exc:
+        raise VCValidationError(str(exc), f"{path}.dependency.artifact") from exc
+    if artifact["result"]["status"] != "proved":
+        _fail("proof dependency result is not proved", f"{path}.dependency.result.status")
     return dependency
 
 
@@ -685,25 +671,46 @@ def _validate_proved_premises(
     proof_registry: Mapping[str, Any] | None,
     proof_stack: tuple[str, ...],
 ) -> None:
-    proved_premises = [
-        (index, premise)
-        for index, premise in enumerate(checked.premises)
-        if premise.basis == "proved"
-    ]
-    for index, premise in proved_premises:
+    established: set[Expr] = {("bool", True)}
+    unresolved: dict[int, tuple[Premise, tuple[tuple[int, Premise, Expr], ...]]] = {}
+    for index, premise in enumerate(checked.premises):
+        if premise.basis in {"semantics", "path", "contract"}:
+            established.update(_conjunctive_terms(premise.expr))
+        if premise.basis != "proved":
+            continue
         path = f"$.premises[{index}]"
         if proof_registry is None:
             _fail(
                 f"unresolved 'proved' dependency {premise.ref!r}",
                 f"{path}.ref",
             )
-        _resolve_proved_dependency(
+        dependency = _resolve_proved_dependency(
             checked,
             premise,
             proof_registry=proof_registry,
             proof_stack=proof_stack,
             path=path,
         )
+        unresolved[index] = (premise, _dependency_premise_requirements(dependency))
+
+    # Admit siblings only after all of their assumptions have been established.
+    while unresolved:
+        pending = len(unresolved)
+        for index, (premise, requirements) in list(unresolved.items()):
+            if all(term in established for _, _, term in requirements):
+                established.update(_conjunctive_terms(premise.expr))
+                del unresolved[index]
+        if len(unresolved) == pending:
+            index, (_, requirements) = next(iter(unresolved.items()))
+            required_index, required, _ = next(
+                item for item in requirements if item[2] not in established
+            )
+            _fail(
+                "proof dependency has an unestablished "
+                f"{required.basis!r} premise {required.id!r} "
+                "(cyclic or unresolved proved premises)",
+                f"$.premises[{index}].dependency.vc.premises[{required_index}]",
+            )
 
 
 def validate_vc(
@@ -718,7 +725,7 @@ def validate_vc(
     ``ResultV1(status="error")`` should use :func:`validation_error_result`.
 
     ``proof_registry`` resolves ``basis="proved"`` premise refs to established
-    ``{"vc": VCV1, "result": ResultV1}`` records.  A proof must target the
+    program proof artifacts (optionally wrapped with their VC and result). A proof must target the
     exact premise expression in the same program semantic context, and its
     dependency graph must be acyclic.
     """
@@ -756,6 +763,7 @@ def validate_vc(
         _fail("goal expression must be Bool", "$.goal")
 
     bound = _check_bound(vc["bound"], scope, "$.bound")
+    _validate_shared_vc_contract(vc)
 
     checked = ValidatedVC(
         version=VC_VERSION,
@@ -934,12 +942,10 @@ class SolverRun:
 
 def _as_validated_vc(
     vc: ValidatedVC | Mapping[str, Any],
-    *,
-    proof_registry: Mapping[str, Any] | None = None,
 ) -> ValidatedVC:
     if isinstance(vc, ValidatedVC):
         return vc
-    return validate_vc(vc, proof_registry=proof_registry)
+    return validate_vc(vc)
 
 
 def _validated_vc_as_dict(vc: ValidatedVC) -> dict[str, Any]:
@@ -1610,9 +1616,11 @@ def _probe_tool(name: str, path: str | None, version_flag: str) -> dict[str, Any
         if part.strip()
     )
     info["exit_code"] = completed.returncode
-    if completed.returncode == 0:
+    if completed.returncode == 0 and version_text:
         info["available"] = True
-        info["version"] = version_text.splitlines()[0] if version_text else None
+        info["version"] = version_text.splitlines()[0]
+    elif completed.returncode == 0:
+        info["error"] = "empty version output"
     else:
         info["error"] = version_text or f"exit status {completed.returncode}"
     return info
@@ -1669,7 +1677,8 @@ def _safe_path_component(value: str, fallback: str = "vc") -> str:
 
 
 class _ArtifactStore:
-    def __init__(self, root: Path, vc_id: str) -> None:
+    def __init__(self, root: Path, vc_id: str, *, publish_result: bool) -> None:
+        self.publish_result = publish_result
         root.mkdir(parents=True, exist_ok=True)
         stem = _safe_path_component(vc_id)
         candidate = root / stem
@@ -2349,10 +2358,15 @@ def _base_backend_evidence(
     tools: Mapping[str, Mapping[str, Any]],
     timeout: float,
 ) -> dict[str, Any]:
+    solver = dict(tools["z3"])
+    if solver.get("binary") is None and solver.get("path") is not None:
+        solver["binary"] = solver["path"]
+    solver.setdefault("options", ["-smt2", "-in"])
+    solver.setdefault("timeout_seconds", timeout)
     return {
         "backend": "z3-cli",
         "emitter": "rfc12-smtlib2-qf-lia-v1",
-        "solver": dict(tools["z3"]),
+        "solver": solver,
         "tools": {name: dict(info) for name, info in tools.items()},
         "timeout_seconds": timeout,
         "vc": store.vc_file,
@@ -2397,37 +2411,74 @@ def _finalize_result(
     evidence["transcripts"] = dict(store.transcripts)
     if store.why3 is not None:
         evidence["why3"] = dict(store.why3)
+    verdict_dir = store.vc_dir / "verdict"
+    paths = {
+        "vc": store.vc_file,
+        "manifest": store.relative(verdict_dir / "manifest.json"),
+        "result": store.relative(verdict_dir / "result.json"),
+    }
+    evidence.update(paths)
+    result = make_result(vc.id, vc.scope, status, reason, evidence)
+    raw_vc = _validated_vc_as_dict(vc)
+    try:
+        proof_artifacts.validate_result_evidence(result, raw_vc)
+    except proof_artifacts.ContractValidationError as exc:
+        result = make_result(
+            vc.id, vc.scope, "error", f"result contract validation failed: {exc}",
+            {**paths, "kind": "internal", "errors": [{"path": "ResultV1", "message": str(exc)}]},
+        )
+        proof_artifacts.validate_result_evidence(result, raw_vc)
+    if store.publish_result:
+        write_result_artifacts(result, store.root, vc.profile, tools)
+    return result
+
+
+def write_result_artifacts(
+    result: Mapping[str, Any],
+    root: Path,
+    profile: str | None,
+    tools: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Publish the verdict and its manifest together in a new directory."""
+    evidence = result["evidence"]
+    if "manifest" not in evidence or "result" not in evidence:
+        return
     manifest = {
         "version": 1,
-        "vc_id": vc.id,
-        "scope": vc.scope,
-        "profile": vc.profile,
-        "status": status,
-        "reason": reason,
+        "vc_id": result["vc_id"],
+        "scope": result["scope"],
+        "profile": profile,
+        "status": result["status"],
+        "reason": result["reason"],
         "emitter": "rfc12-smtlib2-qf-lia-v1",
-        "vc": store.vc_file,
-        "queries": dict(store.queries),
-        "transcripts": dict(store.transcripts),
-        "why3": dict(store.why3) if store.why3 is not None else None,
-        "result": store.relative(store.vc_dir / "result.json"),
+        "vc": evidence["vc"],
+        "result": evidence["result"],
+        "queries": evidence.get("queries", {}),
+        "transcripts": evidence.get("transcripts", {}),
+        "why3": evidence.get("why3"),
         "solver": dict(tools["z3"]),
         "tools": {name: dict(info) for name, info in tools.items()},
     }
-    manifest_path = store.vc_dir / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    evidence["manifest"] = store.relative(manifest_path)
+    for field in ("source", "differential"):
+        if field in evidence:
+            manifest[field] = evidence[field]
+    manifest_path = root / evidence["manifest"]
+    result_path = root / evidence["result"]
+    verdict_dir = manifest_path.parent
+    if result_path.parent != verdict_dir:
+        raise ValueError("manifest and result must share a publication directory")
 
-    result_path = store.vc_dir / "result.json"
-    evidence["result"] = store.relative(result_path)
-    result = make_result(vc.id, vc.scope, status, reason, evidence)
-    result_path.write_text(
-        json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    return result
+    with tempfile.TemporaryDirectory(dir=verdict_dir.parent, prefix=".publish-") as stage:
+        staged_verdict = Path(stage) / verdict_dir.name
+        staged_verdict.mkdir()
+        for name, record in ((manifest_path.name, manifest), (result_path.name, result)):
+            (staged_verdict / name).write_text(
+                json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # A published directory is nonempty, so a second rename cannot overwrite it.
+        staged_verdict.rename(verdict_dir)
 
 
 def check_vc(
@@ -2439,6 +2490,7 @@ def check_vc(
     tools: Mapping[str, Mapping[str, Any]] | None = None,
     fallback_vc_id: str | None = None,
     proof_registry: Mapping[str, Any] | None = None,
+    publish_result: bool = True,
 ) -> dict[str, Any]:
     """Type-check and check one VCV1 using the direct Z3 CLI backend.
 
@@ -2446,9 +2498,9 @@ def check_vc(
     full solver transcript is retained below ``out_dir``.
     """
 
-    raw_vc = vc if isinstance(vc, Mapping) else None
+    raw_vc = _validated_vc_as_dict(vc) if isinstance(vc, ValidatedVC) else vc
     try:
-        checked = _as_validated_vc(vc, proof_registry=proof_registry)
+        checked = validate_vc(raw_vc, proof_registry=proof_registry)
     except VCValidationError as exc:
         return validation_error_result(
             raw_vc, exc, fallback_vc_id=fallback_vc_id
@@ -2472,13 +2524,25 @@ def check_vc(
         )
     timeout = float(timeout)
 
+    if checked.scope == TRACE_SCOPE and checked.origin.get("complete") is not True:
+        return make_result(
+            checked.id,
+            checked.scope,
+            "unknown",
+            "missing_trace_evidence",
+            {
+                "kind": "trace_incomplete",
+                "complete": checked.origin.get("complete"),
+            },
+        )
+
     root = (
         Path(out_dir)
         if out_dir is not None
         else Path(tempfile.mkdtemp(prefix="rfc12-vc-"))
     )
     root = root.resolve()
-    store = _ArtifactStore(root, checked.id)
+    store = _ArtifactStore(root, checked.id, publish_result=publish_result)
     store.write_vc(checked)
     store.write_why3_goal(checked)
 
