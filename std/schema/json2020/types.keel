@@ -1,0 +1,208 @@
+//! Shared types for the Kovar JSON Schema 2020-12 engine.
+
+package std.schema.json2020
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+pub const DIALECT_2020_12: String = "https://json-schema.org/draft/2020-12/schema"
+pub const DIALECT_2020_12_TRAILING_HASH: String = "https://json-schema.org/draft/2020-12/schema#"
+
+pub const VOCAB_CORE: String = "https://json-schema.org/draft/2020-12/vocab/core"
+pub const VOCAB_APPLICATOR: String = "https://json-schema.org/draft/2020-12/vocab/applicator"
+pub const VOCAB_VALIDATION: String = "https://json-schema.org/draft/2020-12/vocab/validation"
+pub const VOCAB_UNEVALUATED: String = "https://json-schema.org/draft/2020-12/vocab/unevaluated"
+pub const VOCAB_META_DATA: String = "https://json-schema.org/draft/2020-12/vocab/meta-data"
+pub const VOCAB_CONTENT: String = "https://json-schema.org/draft/2020-12/vocab/content"
+pub const VOCAB_FORMAT_ANNOTATION: String = "https://json-schema.org/draft/2020-12/vocab/format-annotation"
+pub const VOCAB_FORMAT_ASSERTION: String = "https://json-schema.org/draft/2020-12/vocab/format-assertion"
+
+pub const JSON_SCHEMA_MAX_BYTES: i64 = 8388608
+pub const JSON_SCHEMA_MAX_DEPTH: i64 = 64
+pub const JSON_SCHEMA_MAX_REF_DEPTH: i64 = 64
+pub const JSON_SCHEMA_MAX_VALIDATION_STEPS: i64 = 1000000
+pub const JSON_SCHEMA_MAX_ERRORS: i64 = 256
+
+pub enum SchemaError {
+    InvalidJson,
+    InvalidSchema(String),
+    UnsupportedDialect(String),
+    UnknownRequiredVocabulary(String),
+    InvalidId(String),
+    DuplicateId(String),
+    InvalidAnchor(String),
+    UnresolvedRef(String),
+    CycleDetected(String),
+    LimitExceeded,
+    InvalidPattern(String),
+    OutOfMemory,
+}
+
+impl SchemaError {
+    pub fn message(self) -> String {
+        return match self {
+            SchemaError.InvalidJson => "invalid JSON",
+            SchemaError.InvalidSchema(reason) => "invalid schema: " ++ reason,
+            SchemaError.UnsupportedDialect(uri) => "unsupported JSON Schema dialect: " ++ uri,
+            SchemaError.UnknownRequiredVocabulary(uri) => "unknown required vocabulary: " ++ uri,
+            SchemaError.InvalidId(uri) => "invalid schema $id: " ++ uri,
+            SchemaError.DuplicateId(uri) => "duplicate schema resource: " ++ uri,
+            SchemaError.InvalidAnchor(name) => "invalid schema anchor: " ++ name,
+            SchemaError.UnresolvedRef(uri) => "unresolved schema reference: " ++ uri,
+            SchemaError.CycleDetected(detail) => "schema reference cycle: " ++ detail,
+            SchemaError.LimitExceeded => "JSON Schema evaluation limit exceeded",
+            SchemaError.InvalidPattern(pattern) => "invalid regular expression: " ++ pattern,
+            SchemaError.OutOfMemory => "out of memory in JSON Schema engine",
+        }
+    }
+}
+
+pub struct Diagnostic {
+    pub keyword: String,
+    pub instance_path: String,
+    pub schema_path: String,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn render(self) -> String {
+        let instance = if self.instance_path == "" { "" } else { self.instance_path }
+        return self.keyword ++ " at " ++ instance ++ " (" ++ self.schema_path ++ "): " ++ self.message
+    }
+}
+
+pub struct ValidationLimits {
+    pub max_steps: i64,
+    pub max_ref_depth: i64,
+    pub max_errors: i64,
+}
+
+impl ValidationLimits {
+    pub fn defaults() -> ValidationLimits {
+        return ValidationLimits {
+            max_steps: JSON_SCHEMA_MAX_VALIDATION_STEPS,
+            max_ref_depth: JSON_SCHEMA_MAX_REF_DEPTH,
+            max_errors: JSON_SCHEMA_MAX_ERRORS,
+        }
+    }
+}
+
+pub struct ValidationReport {
+    errors: Vec[Diagnostic],
+}
+
+impl ValidationReport {
+    pub fn from_errors(errors: Vec[Diagnostic]) -> ValidationReport {
+        return ValidationReport { errors: errors }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.errors.len() == 0
+    }
+
+    pub fn error_count(self) -> i64 {
+        return self.errors.len()
+    }
+
+    pub fn error_at(self, index: i64) -> Option[Diagnostic] {
+        return self.errors.get(index)
+    }
+
+    pub fn first_error(self) -> Option[Diagnostic] {
+        return self.errors.get(0)
+    }
+
+    pub fn summary(self) -> String {
+        let mut text = ""
+        let mut index = 0
+        while index < self.errors.len() {
+            let error = self.errors.get(index) orelse { break }
+            let line = error.render()
+            text = if index == 0 { line } else { text ++ "\n" ++ line }
+            index += 1
+        }
+        return text
+    }
+
+    pub fn count_summary(self) -> String {
+        if self.is_valid() {
+            return "valid"
+        }
+        return fmt_i64(self.error_count()) ++ " violation(s): " ++ self.summary()
+    }
+
+    pub fn destroy(self) -> void {
+        self.errors.destroy()
+    }
+}
+
+pub type Report = ValidationReport
+pub type JsonSchemaError = SchemaError
+
+struct EvalResult {
+    valid: bool,
+    props: Vec[String],
+    items: Vec[i64],
+}
+
+fn eval_create(valid: bool) -> EvalResult {
+    return EvalResult {
+        valid: valid,
+        props: Vec[String].with_capacity(4),
+        items: Vec[i64].with_capacity(4),
+    }
+}
+
+fn eval_destroy(value: EvalResult) -> void {
+    let props = value.props
+    let items = value.items
+    props.destroy()
+    items.destroy()
+}
+
+fn eval_has_prop(value: EvalResult, name: String) -> bool {
+    let mut index = 0
+    while index < value.props.len() {
+        if (value.props.get(index) orelse "") == name {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn eval_mark_prop(value: EvalResult, name: String) -> void {
+    if !eval_has_prop(value, name) {
+        value.props.push(name)
+    }
+}
+
+fn eval_has_item(value: EvalResult, item: i64) -> bool {
+    let mut index = 0
+    while index < value.items.len() {
+        if (value.items.get(index) orelse - 1) == item {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn eval_mark_item(value: EvalResult, item: i64) -> void {
+    if !eval_has_item(value, item) {
+        value.items.push(item)
+    }
+}
+
+fn eval_merge(target: EvalResult, source: EvalResult) -> void {
+    let mut prop_index = 0
+    while prop_index < source.props.len() {
+        eval_mark_prop(target, source.props.get(prop_index) orelse "")
+        prop_index += 1
+    }
+    let mut item_index = 0
+    while item_index < source.items.len() {
+        eval_mark_item(target, source.items.get(item_index) orelse - 1)
+        item_index += 1
+    }
+}

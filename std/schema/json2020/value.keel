@@ -1,0 +1,420 @@
+//! Bounded JSON arena and JSON Pointer utilities for the schema engine.
+
+package std.schema.json2020
+
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.scan.{byte_at, byte_len, byte_slice, char_count}
+
+const VALUE_NULL: i64 = 0
+const VALUE_BOOL: i64 = 1
+const VALUE_NUMBER: i64 = 2
+const VALUE_STRING: i64 = 3
+const VALUE_ARRAY: i64 = 4
+const VALUE_OBJECT: i64 = 5
+
+struct SchemaJsonNode {
+    kind: i64,
+    flag: bool,
+    number: f64,
+    text: String,
+    keys: Vec[String],
+    children: Vec[i64],
+}
+
+struct JsonDocument {
+    root: i64,
+    nodes: Vec[SchemaJsonNode],
+}
+
+impl JsonDocument {
+    fn node(self, index: i64) -> Option[SchemaJsonNode] {
+        return self.nodes.get(index)
+    }
+
+    fn kind_at(self, index: i64) -> i64 {
+        let node = self.node(index) orelse { return -1 }
+        return node.kind
+    }
+
+    fn is_object(self, index: i64) -> bool {
+        return self.kind_at(index) == VALUE_OBJECT
+    }
+
+    fn is_array(self, index: i64) -> bool {
+        return self.kind_at(index) == VALUE_ARRAY
+    }
+
+    fn is_string(self, index: i64) -> bool {
+        return self.kind_at(index) == VALUE_STRING
+    }
+
+    fn is_number(self, index: i64) -> bool {
+        return self.kind_at(index) == VALUE_NUMBER
+    }
+
+    fn text_at(self, index: i64) -> String {
+        let node = self.node(index) orelse { return "" }
+        return node.text
+    }
+
+    fn number_at(self, index: i64) -> f64 {
+        let node = self.node(index) orelse { return 0.0 }
+        return node.number
+    }
+
+    fn flag_at(self, index: i64) -> bool {
+        let node = self.node(index) orelse { return false }
+        return node.flag
+    }
+
+    fn object_len(self, index: i64) -> i64 {
+        let node = self.node(index) orelse { return 0 }
+        if node.kind != VALUE_OBJECT {
+            return 0
+        }
+        return node.keys.len()
+    }
+
+    fn object_key_at(self, index: i64, item: i64) -> Option[String] {
+        let node = self.node(index) orelse { return None }
+        if node.kind != VALUE_OBJECT {
+            return None
+        }
+        return node.keys.get(item)
+    }
+
+    fn object_value_at(self, index: i64, item: i64) -> Option[i64] {
+        let node = self.node(index) orelse { return None }
+        if node.kind != VALUE_OBJECT {
+            return None
+        }
+        return node.children.get(item)
+    }
+
+    fn object_member(self, index: i64, name: String) -> Option[i64] {
+        let node = self.node(index) orelse { return None }
+        if node.kind != VALUE_OBJECT {
+            return None
+        }
+        let mut item = 0
+        while item < node.keys.len() {
+            if (node.keys.get(item) orelse "") == name {
+                return node.children.get(item)
+            }
+            item += 1
+        }
+        return None
+    }
+
+    fn array_len(self, index: i64) -> i64 {
+        let node = self.node(index) orelse { return 0 }
+        if node.kind != VALUE_ARRAY {
+            return 0
+        }
+        return node.children.len()
+    }
+
+    fn array_at(self, index: i64, item: i64) -> Option[i64] {
+        let node = self.node(index) orelse { return None }
+        if node.kind != VALUE_ARRAY {
+            return None
+        }
+        return node.children.get(item)
+    }
+
+    fn add_string(self, text: String) -> i64 {
+        let index = self.nodes.len()
+        self.nodes.push(SchemaJsonNode {
+            kind: VALUE_STRING,
+            flag: false,
+            number: 0.0,
+            text: text,
+            keys: Vec[String].create(),
+            children: Vec[i64].create(),
+        })
+        return index
+    }
+
+    fn destroy(self) -> void {
+        let mut index = 0
+        while index < self.nodes.len() {
+            let node = self.nodes.get(index) orelse { break }
+            let keys = node.keys
+            let children = node.children
+            keys.destroy()
+            children.destroy()
+            index += 1
+        }
+        self.nodes.destroy()
+    }
+}
+
+fn add_node(nodes: Vec[SchemaJsonNode], kind: i64, flag: bool, number: f64, text: String,
+    keys: Vec[String], children: Vec[i64],
+) -> i64 {
+    let index = nodes.len()
+    nodes.push(SchemaJsonNode {
+        kind: kind,
+        flag: flag,
+        number: number,
+        text: text,
+        keys: keys,
+        children: children,
+    })
+    return index
+}
+
+fn parse_json_value(
+    cursor: JsonCursor,
+    nodes: Vec[SchemaJsonNode],
+    depth: i64,
+) -> Result[i64, JsonDecodeErr] {
+    if depth >= JSON_SCHEMA_MAX_DEPTH {
+        return Err(JsonDecodeErr.MaxDepthExceeded)
+    }
+    cursor.skip_ws()
+    let ch = cursor.peek_byte()
+    if ch == 123 {
+        try cursor.expect_object_start()
+        let keys = Vec[String].create()
+        let children = Vec[i64].create()
+        let mut complete = false
+        defer {
+            if !complete {
+                keys.destroy()
+                children.destroy()
+            }
+        }
+        while true {
+            let key = (try cursor.next_object_field()) orelse { break }
+            let child = try parse_json_value(cursor, nodes, depth + 1)
+            keys.push(key)
+            children.push(child)
+        }
+        let index = add_node(nodes, VALUE_OBJECT, false, 0.0, "", keys, children)
+        complete = true
+        return Ok(index)
+    }
+    if ch == 91 {
+        try cursor.expect_array_start()
+        let children = Vec[i64].create()
+        let mut complete = false
+        defer {
+            if !complete {
+                children.destroy()
+            }
+        }
+        while try cursor.next_array_elem() {
+            children.push(try parse_json_value(cursor, nodes, depth + 1))
+        }
+        let index = add_node(nodes, VALUE_ARRAY, false, 0.0, "",
+            Vec[String].create(), children,
+        )
+        complete = true
+        return Ok(index)
+    }
+    if ch == 34 {
+        let text = try cursor.read_string()
+        return Ok(add_node(nodes, VALUE_STRING, false, 0.0, text,
+            Vec[String].create(), Vec[i64].create(),
+        ))
+    }
+    if ch == 45 || (ch >= 48 && ch <= 57) {
+        let integer = cursor.read_i64()
+        let number = match integer {
+            Ok(value) => value as f64,
+            Err(_) => try cursor.read_f64(),
+        }
+        return Ok(add_node(nodes, VALUE_NUMBER, false, number, "",
+            Vec[String].create(), Vec[i64].create(),
+        ))
+    }
+    if ch == 116 || ch == 102 {
+        let value = try cursor.read_bool()
+        return Ok(add_node(nodes, VALUE_BOOL, value, 0.0, "",
+            Vec[String].create(), Vec[i64].create(),
+        ))
+    }
+    if ch == 110 {
+        try cursor.read_null()
+        return Ok(add_node(nodes, VALUE_NULL, false, 0.0, "",
+            Vec[String].create(), Vec[i64].create(),
+        ))
+    }
+    return Err(JsonDecodeErr.InvalidSyntax)
+}
+
+fn parse_json(text: String) -> Result[JsonDocument, SchemaError] {
+    if byte_len(text) > JSON_SCHEMA_MAX_BYTES {
+        return Err(SchemaError.LimitExceeded)
+    }
+    let cursor = JsonCursor.create(text)
+    let nodes = Vec[SchemaJsonNode].create()
+    let parsed = parse_json_value(cursor, nodes, 0)
+    let root = match parsed {
+        Ok(value) => value,
+        Err(_) => {
+            destroy_nodes(nodes)
+            return Err(SchemaError.InvalidJson)
+        },
+    }
+    let eof = cursor.expect_eof()
+    match eof {
+        Ok(_) => {},
+        Err(_) => {
+            destroy_nodes(nodes)
+            return Err(SchemaError.InvalidJson)
+        },
+    }
+    return Ok(JsonDocument { root: root, nodes: nodes })
+}
+
+fn destroy_nodes(nodes: Vec[SchemaJsonNode]) -> void {
+    let mut index = 0
+    while index < nodes.len() {
+        let node = nodes.get(index) orelse { break }
+        let keys = node.keys
+        let children = node.children
+        keys.destroy()
+        children.destroy()
+        index += 1
+    }
+    nodes.destroy()
+}
+
+fn json_equal(left_doc: JsonDocument, left: i64, right_doc: JsonDocument, right: i64,
+    depth: i64,
+) -> bool {
+    if depth >= JSON_SCHEMA_MAX_DEPTH {
+        return false
+    }
+    let a = left_doc.node(left) orelse { return false }
+    let b = right_doc.node(right) orelse { return false }
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == VALUE_NULL {
+        return true
+    }
+    if a.kind == VALUE_BOOL {
+        return a.flag == b.flag
+    }
+    if a.kind == VALUE_NUMBER {
+        return a.number == b.number
+    }
+    if a.kind == VALUE_STRING {
+        return a.text == b.text
+    }
+    if a.kind == VALUE_ARRAY {
+        if a.children.len() != b.children.len() {
+            return false
+        }
+        let mut index = 0
+        while index < a.children.len() {
+            let left_child = a.children.get(index) orelse { return false }
+            let right_child = b.children.get(index) orelse { return false }
+            if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1) {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+    if a.keys.len() != b.keys.len() {
+        return false
+    }
+    let mut index = 0
+    while index < a.keys.len() {
+        let key = a.keys.get(index) orelse { return false }
+        let left_child = a.children.get(index) orelse { return false }
+        let right_child = right_doc.object_member(right, key) orelse { return false }
+        if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn pointer_escape(token: String) -> String {
+    let size = byte_len(token)
+    let mut output = ""
+    let mut index = 0
+    while index < size {
+        let ch = byte_at(token, index)
+        if ch == 126 {
+            output = output ++ "~0"
+        } else if ch == 47 {
+            output = output ++ "~1"
+        } else {
+            output = output ++ byte_slice(token, index, index + 1)
+        }
+        index += 1
+    }
+    return output
+}
+
+fn pointer_child(base: String, token: String) -> String {
+    if base == "" {
+        return "/" ++ pointer_escape(token)
+    }
+    return base ++ "/" ++ pointer_escape(token)
+}
+
+fn pointer_index(base: String, index: i64) -> String {
+    let token = if index < 0 {
+        "0"
+    } else {
+        let mut value = index
+        if value == 0 {
+            "0"
+        } else {
+            let mut digits = ""
+            while value > 0 {
+                let digit = (value % 10) as i64
+                digits = byte_slice("0123456789", digit, digit + 1) ++ digits
+                value /= 10
+            }
+            digits
+        }
+    }
+    return pointer_child(base, token)
+}
+
+fn pointer_unescape(token: String) -> String {
+    let size = byte_len(token)
+    let mut output = ""
+    let mut index = 0
+    while index < size {
+        let ch = byte_at(token, index)
+        if ch == 126 && index + 1 < size {
+            let next = byte_at(token, index + 1)
+            if next == 48 {
+                output = output ++ "~"
+                index += 2
+                continue
+            }
+            if next == 49 {
+                output = output ++ "/"
+                index += 2
+                continue
+            }
+        }
+        output = output ++ byte_slice(token, index, index + 1)
+        index += 1
+    }
+    return output
+}
+
+fn string_scalar_count(text: String) -> i64 {
+    return char_count(text)
+}
+
+fn is_integral_number(value: f64) -> bool {
+    if (value - value) != 0.0 {
+        return false
+    }
+    let truncated = value as i64
+    return (truncated as f64) == value
+}
