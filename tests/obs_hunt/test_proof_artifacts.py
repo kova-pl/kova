@@ -27,6 +27,7 @@ SOLVER = {
     "binary": "/opt/homebrew/bin/z3",
     "version": "Z3 version 5.4.1 - 64 bit",
     "options": ["-smt2", "-in"],
+    "timeout_seconds": 10.0,
 }
 Z3_BINARY = os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3")
 GOAL_ASSERTION_NAME = "rfc12_goal_negated"
@@ -484,7 +485,6 @@ class CacheIdentityTests(unittest.TestCase):
         moved = copy.deepcopy(vc)
         moved["id"] = "vc:slice:guarded:moved"
         moved["origin"]["build_id"] = "build:moved"
-        moved["origin"]["input_digest"] = "sha256:input-moved"
         moved["origin"]["source"] = {
             "file": "src/moved.keel",
             "span": {"start": 300, "end": 308},
@@ -542,6 +542,7 @@ class CacheIdentityTests(unittest.TestCase):
             {**SOLVER, "binary": "/usr/local/bin/z3"},
             {**SOLVER, "version": "Z3 version 4.13.0"},
             {**SOLVER, "options": ["-smt2", "-in", "-t:5000"]},
+            {**SOLVER, "timeout_seconds": 30.0},
         ]:
             with self.subTest(solver=solver):
                 self.assertNotEqual(
@@ -571,6 +572,13 @@ class CacheIdentityTests(unittest.TestCase):
             artifacts.compute_cache_key(changed_build, **identity_kwargs()),
         )
 
+        changed_input = copy.deepcopy(vc)
+        changed_input["origin"]["input_digest"] = "sha256:capture-other"
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(changed_input, **identity_kwargs()),
+        )
+
         incomplete = copy.deepcopy(vc)
         incomplete["origin"]["complete"] = False
         self.assertNotEqual(
@@ -589,8 +597,13 @@ class CacheIdentityTests(unittest.TestCase):
         vc = program_vc()
         other = copy.deepcopy(vc)
         other["origin"]["build_id"] = "build:beta"
-        other["origin"]["input_digest"] = "sha256:input-beta"
         self.assertEqual(
+            artifacts.compute_cache_key(vc, **identity_kwargs()),
+            artifacts.compute_cache_key(other, **identity_kwargs()),
+        )
+
+        other["origin"]["input_digest"] = "sha256:input-beta"
+        self.assertNotEqual(
             artifacts.compute_cache_key(vc, **identity_kwargs()),
             artifacts.compute_cache_key(other, **identity_kwargs()),
         )
@@ -655,6 +668,12 @@ class ProofCacheTests(unittest.TestCase):
             **identity_kwargs(solver={**SOLVER, "version": "Z3 version 5.5.0"}),
         )
         self.assertIsNone(other_solver.get(vc))
+
+        other_timeout = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(solver={**SOLVER, "timeout_seconds": 20.0}),
+        )
+        self.assertIsNone(other_timeout.get(vc))
 
     def test_never_caches_unknown_unsupported_error_timeout_or_smt_error(self):
         vc = program_vc()

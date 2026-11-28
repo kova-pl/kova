@@ -708,14 +708,22 @@ def validate_result_v1(result: Mapping[str, Any]) -> None:
 def validate_solver_identity(solver: Mapping[str, Any]) -> None:
     path = "solver"
     solver = _require_object(solver, path)
-    if not {"binary", "version", "options"} <= set(solver):
-        _fail(path, "solver identity requires binary, version, and options")
+    if not {"binary", "version", "options", "timeout_seconds"} <= set(solver):
+        _fail(
+            path,
+            "solver identity requires binary, version, options, and timeout_seconds",
+        )
     _require_nonempty_string(solver["binary"], f"{path}.binary")
     _require_nonempty_string(solver["version"], f"{path}.version")
     options = _require_array(solver["options"], f"{path}.options")
     for index, option in enumerate(options):
         if not isinstance(option, str):
             _fail(f"{path}.options[{index}]", "expected a string")
+    timeout = solver["timeout_seconds"]
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        _fail(f"{path}.timeout_seconds", "expected a positive number")
+    if timeout <= 0:
+        _fail(f"{path}.timeout_seconds", "expected a positive number")
     _ensure_json_value(solver, path)
 
 
@@ -980,6 +988,9 @@ def _canonical_vc_identity(vc: Mapping[str, Any]) -> dict[str, Any]:
     identity: dict[str, Any] = {
         "scope": vc["scope"],
         "profile": copy.deepcopy(vc["profile"]),
+        "origin": {
+            "input_digest": vc["origin"]["input_digest"],
+        },
         "symbols": dict(sorted(symbols.items())),
         "premises": premises,
         "goal": _canonical_expression(vc["goal"], symbols, "goal"),
@@ -1680,6 +1691,7 @@ def probe_solver_identity(
         "binary": executable,
         "version": first_line[0].strip(),
         "options": list(options),
+        "timeout_seconds": float(timeout),
     }
 
 

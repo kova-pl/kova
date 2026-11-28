@@ -153,7 +153,11 @@ class Z3CLI:
     def __init__(self, binary: str, *, timeout: float = 10.0) -> None:
         self.binary = binary
         self.timeout = timeout
-        self.identity = probe_solver_identity(binary, options=("-smt2", "-in"))
+        self.identity = probe_solver_identity(
+            binary,
+            options=("-smt2", "-in"),
+            timeout=timeout,
+        )
 
     def run(self, script: str) -> DirectRun:
         started = time.monotonic()
