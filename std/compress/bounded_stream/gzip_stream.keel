@@ -1,0 +1,704 @@
+//! Bounded streaming gzip adapters.
+//!
+//! The adapter uses `std.compress.gzip` for RFC 1952 headers, stored Deflate
+//! framing, CRC32, ISIZE, and concatentated-member decoding. A member scanner
+//! enforces the selected single/concatenated policy and rejects trailing bytes
+//! before the codec allocates expanded output.
+
+package std.compress.bounded_stream.gzip_stream
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.gzip.{GzipError, GzipHeader, GzipLimits, decode, encode_stored,
+    read_header,
+}
+import std.encoding.{ByteString}
+
+pub const MAX_WINDOW_BYTES: i64 = 32768
+
+pub enum BoundedError {
+    InvalidLimit,
+    InvalidArgument,
+    CompressedLimitExceeded,
+    ExpandedLimitExceeded,
+    ExpansionRatioExceeded,
+    WindowLimitExceeded,
+    ChunkLimitExceeded,
+    MemberLimitExceeded,
+    HeaderLimitExceeded,
+    Truncated,
+    TrailingData,
+    MultiMemberUnsupported,
+    MalformedDeflate,
+    UnsupportedDeflate,
+    InvalidHeader,
+    Crc32Mismatch,
+    IsizeMismatch,
+    NotFinished,
+    AlreadyFinished,
+    Closed,
+    Cancelled,
+    AllocationFailed,
+}
+
+pub struct BoundedLimits {
+    pub max_compressed_bytes: i64,
+    pub max_expanded_bytes: i64,
+    pub max_window_bytes: i64,
+    pub max_chunk_bytes: i64,
+    pub max_expansion_ratio: i64,
+    pub max_members: i64,
+    pub max_header_bytes: i64,
+}
+
+impl BoundedLimits {
+    pub fn new() -> BoundedLimits {
+        return BoundedLimits {
+            max_compressed_bytes: 16777216,
+            max_expanded_bytes: 16777216,
+            max_window_bytes: MAX_WINDOW_BYTES,
+            max_chunk_bytes: 1048576,
+            max_expansion_ratio: 1024,
+            max_members: 16,
+            max_header_bytes: 65536,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, BoundedError] {
+        if self.max_compressed_bytes < 0 ||
+        self.max_expanded_bytes < 0 ||
+        self.max_window_bytes < 0 ||
+        self.max_window_bytes > MAX_WINDOW_BYTES ||
+        self.max_chunk_bytes < 0 ||
+        self.max_expansion_ratio < 0 ||
+        self.max_members <= 0 ||
+        self.max_header_bytes < 10 {
+            return Err(BoundedError.InvalidLimit)
+        }
+        return Ok(void)
+    }
+
+    pub fn expansion_allowance(self, compressed_bytes: i64) -> i64 {
+        if compressed_bytes < 0 || self.max_expansion_ratio == 0 {
+            return self.max_expanded_bytes
+        }
+        if compressed_bytes > self.max_expanded_bytes / self.max_expansion_ratio {
+            return self.max_expanded_bytes
+        }
+        let ratio_ceiling = compressed_bytes * self.max_expansion_ratio
+        return if ratio_ceiling < self.max_expanded_bytes {
+            ratio_ceiling
+        } else {
+            self.max_expanded_bytes
+        }
+    }
+}
+
+const GZIP_STATE_OPEN: i64 = 0
+const GZIP_STATE_FINISHED: i64 = 1
+const GZIP_STATE_CLOSED: i64 = 2
+
+pub enum GzipMemberPolicy {
+    SingleMember,
+    Concatenated,
+}
+
+struct GzipScan {
+    members: i64,
+}
+
+fn bounded_gzip_map_error(error: GzipError) -> BoundedError {
+    return match error {
+        GzipError.TruncatedHeader => BoundedError.Truncated,
+        GzipError.HeaderLimitExceeded => BoundedError.HeaderLimitExceeded,
+        GzipError.InvalidLimit => BoundedError.InvalidLimit,
+        GzipError.AllocationFailed => BoundedError.AllocationFailed,
+        GzipError.BadMagic => BoundedError.InvalidHeader,
+        GzipError.UnsupportedMethod => BoundedError.InvalidHeader,
+        GzipError.ReservedFlags => BoundedError.InvalidHeader,
+        GzipError.InvalidHeader => BoundedError.InvalidHeader,
+        GzipError.HeaderCrcMismatch => BoundedError.InvalidHeader,
+        GzipError.UnsupportedDeflate => BoundedError.UnsupportedDeflate,
+        GzipError.TruncatedDeflate => BoundedError.Truncated,
+        GzipError.MalformedDeflate => BoundedError.MalformedDeflate,
+        GzipError.TruncatedTrailer => BoundedError.Truncated,
+        GzipError.Crc32Mismatch => BoundedError.Crc32Mismatch,
+        GzipError.IsizeMismatch => BoundedError.IsizeMismatch,
+        GzipError.QuotaExceeded => BoundedError.ExpandedLimitExceeded,
+    }
+}
+
+fn bounded_gzip_wire_limits(limits: BoundedLimits, max_output: i64) -> GzipLimits {
+    let mut wire = GzipLimits.new()
+    wire.max_header_bytes = limits.max_header_bytes
+    wire.max_extra_bytes = limits.max_header_bytes
+    wire.max_name_bytes = limits.max_header_bytes
+    wire.max_comment_bytes = limits.max_header_bytes
+    wire.max_output_bytes = max_output
+    return wire
+}
+
+fn bounded_gzip_new_buffer() -> Result[ByteBuffer, BoundedError] {
+    let buffer = Bytes.owned_with_capacity(0) catch |_| {
+        return Err(BoundedError.AllocationFailed)
+    }
+    return Ok(buffer)
+}
+
+fn bounded_gzip_append(dst: ByteBuffer, src: ByteString) -> Result[void, BoundedError] {
+    let mut offset = 0
+    while offset < src.len() {
+        let byte = src.at(offset) orelse { return Err(BoundedError.InvalidArgument) }
+        dst.push_byte(byte) catch |_| { return Err(BoundedError.AllocationFailed) }
+        offset += 1
+    }
+    return Ok(void)
+}
+
+fn bounded_gzip_append_range(
+    dst: ByteBuffer,
+    src: ByteBuffer,
+    start: i64,
+    end: i64,
+) -> Result[void, BoundedError] {
+    if start < 0 || end < start || end > src.len() {
+        return Err(BoundedError.InvalidArgument)
+    }
+    let chunk = src.slice(start, end) catch |_| {
+        return Err(BoundedError.InvalidArgument)
+    }
+    defer chunk.destroy()
+    dst.append_bytes(chunk) catch |_| { return Err(BoundedError.AllocationFailed) }
+    return Ok(void)
+}
+
+fn bounded_gzip_byte(input: ByteString, offset: i64) -> u8 {
+    return input.at(offset) orelse 0
+}
+
+fn bounded_gzip_u16_le(input: ByteString, offset: i64) -> Result[i64, BoundedError] {
+    if offset < 0 || offset > input.len() || input.len() - offset < 2 {
+        return Err(BoundedError.Truncated)
+    }
+    let low = bounded_gzip_byte(input, offset) as i64
+    let high = bounded_gzip_byte(input, offset + 1) as i64
+    return Ok(low | (high << 8))
+}
+
+fn bounded_gzip_has_magic(input: ByteString, offset: i64) -> bool {
+    if offset < 0 || offset > input.len() || input.len() - offset < 2 {
+        return false
+    }
+    let first = bounded_gzip_byte(input, offset)
+    let second = bounded_gzip_byte(input, offset + 1)
+    return first == 0x1f && second == 0x8b
+}
+
+fn bounded_gzip_trailing_error(
+    input: ByteString,
+    offset: i64,
+    policy: GzipMemberPolicy,
+) -> BoundedError {
+    if policy == GzipMemberPolicy.SingleMember &&
+    bounded_gzip_has_magic(input, offset) {
+        return BoundedError.MultiMemberUnsupported
+    }
+    return BoundedError.TrailingData
+}
+
+// Locate RFC 1952 members without expanding them. This makes member policy,
+// trailing data, and truncation decisions before `gzip.decode` allocates.
+fn bounded_gzip_scan(
+    input: ByteString,
+    limits: BoundedLimits,
+    policy: GzipMemberPolicy,
+) -> Result[GzipScan, BoundedError] {
+    if input.len() == 0 {
+        return Err(BoundedError.Truncated)
+    }
+    let wire = bounded_gzip_wire_limits(limits, limits.max_expanded_bytes)
+    let mut offset = 0
+    let mut members = 0
+    while offset < input.len() {
+        if members > 0 && policy == GzipMemberPolicy.SingleMember {
+            return Err(bounded_gzip_trailing_error(input, offset, policy))
+        }
+        if members >= limits.max_members {
+            return Err(BoundedError.MemberLimitExceeded)
+        }
+        if members > 0 && !bounded_gzip_has_magic(input, offset) {
+            return Err(BoundedError.TrailingData)
+        }
+        let parsed = read_header(input, offset, wire) catch |error| {
+            return Err(bounded_gzip_map_error(error))
+        }
+        if parsed.next_offset <= offset || parsed.next_offset > input.len() {
+            parsed.destroy()
+            return Err(BoundedError.InvalidHeader)
+        }
+        let mut block = parsed.next_offset
+        parsed.destroy()
+        let mut final = false
+        while !final {
+            if block >= input.len() {
+                return Err(BoundedError.Truncated)
+            }
+            let header = bounded_gzip_byte(input, block)
+            final = (header & 1) != 0
+            let block_type = (header >> 1) & 3
+            if block_type == 3 {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            if block_type != 0 {
+                return Err(BoundedError.UnsupportedDeflate)
+            }
+            if input.len() - block < 5 {
+                return Err(BoundedError.Truncated)
+            }
+            let count = try bounded_gzip_u16_le(input, block + 1)
+            let complement = try bounded_gzip_u16_le(input, block + 3)
+            if count + complement != 65535 {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            block += 5
+            if count > input.len() - block {
+                return Err(BoundedError.Truncated)
+            }
+            block += count
+        }
+        if input.len() - block < 8 {
+            return Err(BoundedError.Truncated)
+        }
+        offset = block + 8
+        members += 1
+    }
+    if members == 0 {
+        return Err(BoundedError.Truncated)
+    }
+    return Ok(GzipScan { members: members })
+}
+
+pub struct GzipWriter {
+    input: ByteBuffer,
+    output: ByteBuffer,
+    limits: BoundedLimits,
+    received: i64,
+    compressed: i64,
+    output_cursor: i64,
+    state: i64,
+    failed: bool,
+    failure: BoundedError,
+    input_released: bool,
+    output_released: bool,
+}
+
+impl GzipWriter {
+    pub fn create(limits: BoundedLimits) -> Result[GzipWriter, BoundedError] {
+        try limits.validate()
+        let input = try bounded_gzip_new_buffer()
+        let output = bounded_gzip_new_buffer() catch |error| {
+            input.destroy()
+            return Err(error)
+        }
+        return Ok(GzipWriter {
+            input: input,
+            output: output,
+            limits: limits,
+            received: 0,
+            compressed: 0,
+            output_cursor: 0,
+            state: GZIP_STATE_OPEN,
+            failed: false,
+            failure: BoundedError.MalformedDeflate,
+            input_released: false,
+            output_released: false,
+        })
+    }
+
+    fn usable_failure(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        if self.state == GZIP_STATE_CLOSED {
+            return Some(BoundedError.Closed)
+        }
+        return None
+    }
+
+    fn release_storage(mut self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+            self.input_released = true
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+            self.output_released = true
+        }
+    }
+
+    fn fail(mut self, error: BoundedError) -> BoundedError {
+        if !self.failed {
+            self.failed = true
+            self.failure = error
+        }
+        self.release_storage()
+        return self.failure
+    }
+
+    pub fn write(mut self, data: ByteString) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == GZIP_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        if data.len() < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.limits.max_chunk_bytes > 0 &&
+        data.len() > self.limits.max_chunk_bytes {
+            return Err(self.fail(BoundedError.ChunkLimitExceeded))
+        }
+        if data.len() > self.limits.max_expanded_bytes - self.received {
+            return Err(self.fail(BoundedError.ExpandedLimitExceeded))
+        }
+        bounded_gzip_append(self.input, data) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.received += data.len()
+        return Ok(void)
+    }
+
+    pub fn write_str(mut self, text: String) -> Result[void, BoundedError] {
+        return self.write(ByteString.from_str(text))
+    }
+
+    pub fn finish(mut self) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == GZIP_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        let input = self.input
+        let encoded = encode_stored(
+            ByteString.from_bytes(input),
+            GzipHeader.new(),
+            bounded_gzip_wire_limits(self.limits, self.limits.max_expanded_bytes),
+        ) catch |error| {
+            return Err(self.fail(bounded_gzip_map_error(error)))
+        }
+        if encoded.len() > self.limits.max_compressed_bytes {
+            encoded.destroy()
+            return Err(self.fail(BoundedError.CompressedLimitExceeded))
+        }
+        input.destroy()
+        self.input_released = true
+        let previous_output = self.output
+        previous_output.destroy()
+        self.output = encoded
+        self.compressed = encoded.len()
+        self.output_cursor = 0
+        self.state = GZIP_STATE_FINISHED
+        return Ok(void)
+    }
+
+    pub fn read(
+        mut self,
+        dst: ByteBuffer,
+        max_bytes: i64,
+    ) -> Result[i64, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if max_bytes < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.state != GZIP_STATE_FINISHED {
+            return Err(BoundedError.NotFinished)
+        }
+        let available = self.output.len() - self.output_cursor
+        let count = if max_bytes < available { max_bytes } else { available }
+        if count == 0 {
+            return Ok(0)
+        }
+        let end = self.output_cursor + count
+        bounded_gzip_append_range(dst, self.output, self.output_cursor, end) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.output_cursor = end
+        return Ok(count)
+    }
+
+    pub fn compressed_bytes(self) -> i64 {
+        return self.compressed
+    }
+
+    pub fn input_bytes(self) -> i64 {
+        return self.received
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.state == GZIP_STATE_FINISHED
+    }
+
+    pub fn is_closed(self) -> bool {
+        return self.state == GZIP_STATE_CLOSED
+    }
+
+    pub fn error(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        return None
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.state == GZIP_STATE_CLOSED {
+            return
+        }
+        if !self.failed {
+            self.failed = true
+            self.failure = BoundedError.Cancelled
+        }
+        self.release_storage()
+    }
+
+    pub fn close(mut self) -> void {
+        if self.state == GZIP_STATE_CLOSED {
+            return
+        }
+        self.release_storage()
+        self.state = GZIP_STATE_CLOSED
+    }
+}
+
+pub struct GzipReader {
+    input: ByteBuffer,
+    output: ByteBuffer,
+    limits: BoundedLimits,
+    policy: GzipMemberPolicy,
+    compressed: i64,
+    expanded: i64,
+    members: i64,
+    output_cursor: i64,
+    state: i64,
+    failed: bool,
+    failure: BoundedError,
+    input_released: bool,
+    output_released: bool,
+}
+
+impl GzipReader {
+    pub fn create(limits: BoundedLimits) -> Result[GzipReader, BoundedError] {
+        return GzipReader.create_with_policy(limits, GzipMemberPolicy.SingleMember)
+    }
+
+    pub fn create_with_policy(
+        limits: BoundedLimits,
+        policy: GzipMemberPolicy,
+    ) -> Result[GzipReader, BoundedError] {
+        try limits.validate()
+        let input = try bounded_gzip_new_buffer()
+        let output = bounded_gzip_new_buffer() catch |error| {
+            input.destroy()
+            return Err(error)
+        }
+        return Ok(GzipReader {
+            input: input,
+            output: output,
+            limits: limits,
+            policy: policy,
+            compressed: 0,
+            expanded: 0,
+            members: 0,
+            output_cursor: 0,
+            state: GZIP_STATE_OPEN,
+            failed: false,
+            failure: BoundedError.MalformedDeflate,
+            input_released: false,
+            output_released: false,
+        })
+    }
+
+    fn usable_failure(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        if self.state == GZIP_STATE_CLOSED {
+            return Some(BoundedError.Closed)
+        }
+        return None
+    }
+
+    fn release_storage(mut self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+            self.input_released = true
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+            self.output_released = true
+        }
+    }
+
+    fn fail(mut self, error: BoundedError) -> BoundedError {
+        if !self.failed {
+            self.failed = true
+            self.failure = error
+        }
+        self.release_storage()
+        return self.failure
+    }
+
+    fn expansion_failure(self) -> BoundedError {
+        let ceiling = self.limits.expansion_allowance(self.compressed)
+        if ceiling < self.limits.max_expanded_bytes {
+            return BoundedError.ExpansionRatioExceeded
+        }
+        return BoundedError.ExpandedLimitExceeded
+    }
+
+    pub fn feed(mut self, chunk: ByteString) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == GZIP_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        if chunk.len() < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.limits.max_chunk_bytes > 0 &&
+        chunk.len() > self.limits.max_chunk_bytes {
+            return Err(self.fail(BoundedError.ChunkLimitExceeded))
+        }
+        if chunk.len() > self.limits.max_compressed_bytes - self.input.len() {
+            return Err(self.fail(BoundedError.CompressedLimitExceeded))
+        }
+        bounded_gzip_append(self.input, chunk) catch |error| {
+            return Err(self.fail(error))
+        }
+        return Ok(void)
+    }
+
+    pub fn finish_input(mut self) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == GZIP_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        self.compressed = self.input.len()
+        if self.compressed == 0 {
+            return Err(self.fail(BoundedError.Truncated))
+        }
+        let source = ByteString.from_bytes(self.input)
+        let ceiling = self.limits.expansion_allowance(self.compressed)
+        let scan = bounded_gzip_scan(source, self.limits, self.policy) catch |error| {
+            return Err(self.fail(error))
+        }
+        let decoded = decode(
+            source,
+            bounded_gzip_wire_limits(self.limits, ceiling),
+        ) catch |error| {
+            if error == GzipError.QuotaExceeded {
+                return Err(self.fail(self.expansion_failure()))
+            }
+            return Err(self.fail(bounded_gzip_map_error(error)))
+        }
+        self.expanded = decoded.len()
+        self.members = scan.members
+        let input = self.input
+        input.destroy()
+        self.input_released = true
+        let previous_output = self.output
+        previous_output.destroy()
+        self.output = decoded
+        self.output_cursor = 0
+        self.state = GZIP_STATE_FINISHED
+        return Ok(void)
+    }
+
+    pub fn read(
+        mut self,
+        dst: ByteBuffer,
+        max_bytes: i64,
+    ) -> Result[i64, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if max_bytes < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.state != GZIP_STATE_FINISHED {
+            return Err(BoundedError.NotFinished)
+        }
+        let available = self.output.len() - self.output_cursor
+        let count = if max_bytes < available { max_bytes } else { available }
+        if count == 0 {
+            return Ok(0)
+        }
+        let end = self.output_cursor + count
+        bounded_gzip_append_range(dst, self.output, self.output_cursor, end) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.output_cursor = end
+        return Ok(count)
+    }
+
+    pub fn compressed_bytes(self) -> i64 {
+        return self.compressed
+    }
+
+    pub fn expanded_bytes(self) -> i64 {
+        return self.expanded
+    }
+
+    pub fn member_count(self) -> i64 {
+        return self.members
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.state == GZIP_STATE_FINISHED
+    }
+
+    pub fn is_closed(self) -> bool {
+        return self.state == GZIP_STATE_CLOSED
+    }
+
+    pub fn error(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        return None
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.state == GZIP_STATE_CLOSED {
+            return
+        }
+        if !self.failed {
+            self.failed = true
+            self.failure = BoundedError.Cancelled
+        }
+        self.release_storage()
+    }
+
+    pub fn close(mut self) -> void {
+        if self.state == GZIP_STATE_CLOSED {
+            return
+        }
+        self.release_storage()
+        self.state = GZIP_STATE_CLOSED
+    }
+}
