@@ -6,7 +6,7 @@ import compiler_cli
 import std.mem.{ArenaMgr}
 import std.json.{JsonCursor}
 
-extern "c" fn keel_host_copy_build_inputs(from: String, to: String, scratch: String) -> i64
+extern "c" fn keel_host_copy_file(from: String, to: String) -> i64
 extern "c" fn kovar_argc() -> i64
 extern "c" fn kovar_argv(index: i64) -> String
 extern "c" fn kovar_rt_set_args(argc: i32, argv: *mut u8)
@@ -387,6 +387,29 @@ fn cli_remove_tree(path: String) {
 fn cli_copy_source(from: String, to: String) -> bool {
     if unsafe { keel_host_mkdir_p(path_dirname(to)) } != 0 { return false }
     return unsafe { keel_write_file(to, keel_read_file(from)) } == 0
+}
+
+fn cli_copy_build_inputs(from: String, to: String, scratch: String) -> bool {
+    let entries = build_read_directory(from)
+    if entries.error != "" { return false }
+    let mut i = 0
+    while i < svec_len(entries.names) {
+        let name = svec_get(entries.names, i)
+        i += 1
+        let source = path_join(from, name)
+        if source == scratch || build_one_of(name, ".git|.kovar-cache|.keel-cache|.kovar-bridge.lock") { continue }
+        let output = path_join(to, name)
+        let source_kind = build_file_stat(source).kind
+        let output_kind = build_file_stat(output).kind
+        if source_kind == 0 { return false }
+        if source_kind == 2 && (output_kind == 0 || output_kind == 2) {
+            if output_kind == 0 && unsafe { keel_host_mkdir_p(output) } != 0 { return false }
+            if !cli_copy_build_inputs(source, output, scratch) { return false }
+        } else if output_kind == 0 && (source_kind == 1 || source_kind == 3) {
+            if unsafe { keel_host_copy_file(source, output) } != 0 { return false }
+        }
+    }
+    return true
 }
 
 fn cli_project_sources(root: String, scratch: String) -> bool {
@@ -879,11 +902,13 @@ fn cli_custom_build(command: String, args: i64, root: String, base: String, root
         }
         // The projection already has translated manifests and sources. Supply
         // the other inputs that the build graph resolves relative to its root.
+        let scratch = build_normal_path(unsafe { keel_path_realpath(base) })
+        if scratch == "" { return driver_cli_error("cannot resolve Bridge build scratch directory", 1) }
         let mut i = 0
         while i < svec_len(roots) {
             let project = svec_get(roots, i)
             i += 1
-            if unsafe { keel_host_copy_build_inputs(project, cli_projection(base, project), base) } != 0 {
+            if !cli_copy_build_inputs(build_normal_path(project), cli_projection(base, project), scratch) {
                 return driver_cli_error("cannot stage Bridge build inputs from " ++ project, 1)
             }
         }

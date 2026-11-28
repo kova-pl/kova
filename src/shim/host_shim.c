@@ -913,6 +913,89 @@ int64_t keel_host_mkdir_p(const char* path) {
     return 0;
 }
 
+int64_t keel_host_copy_file(const char* from, const char* to) {
+    if (!from || !to || !*from || !*to) {
+        set_error_detail("copy", "invalid path");
+        return -1;
+    }
+#if defined(_WIN32)
+    wchar_t* source = widen_utf8(from, "copy");
+    wchar_t* destination = source ? widen_utf8(to, "copy") : NULL;
+    if (!destination) {
+        free(source);
+        return -1;
+    }
+    BOOL copied = CopyFileExW(source, destination, NULL, NULL, NULL,
+                              COPY_FILE_COPY_SYMLINK | COPY_FILE_FAIL_IF_EXISTS);
+    if (copied) {
+        const DWORD attributes = GetFileAttributesW(destination);
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+            !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
+            copied = SetFileAttributesW(destination, writable ? writable : FILE_ATTRIBUTE_NORMAL);
+        }
+    }
+    if (!copied) set_windows_error("copy");
+    free(source);
+    free(destination);
+    return copied ? 0 : -1;
+#else
+    struct stat info;
+    if (lstat(from, &info) != 0) {
+        set_errno_error("copy");
+        return -1;
+    }
+    if (S_ISLNK(info.st_mode)) {
+        char target[PATH_MAX + 1];
+        const ssize_t size = readlink(from, target, sizeof(target));
+        if (size < 0 || (size_t)size >= sizeof(target)) {
+            set_errno_code("copy link", size < 0 ? errno : ENAMETOOLONG);
+            return -1;
+        }
+        target[size] = '\0';
+        if (symlink(target, to) == 0) return 0;
+        set_errno_error("copy link");
+        return -1;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        set_error_detail("copy", "expected a regular file or symbolic link");
+        return -1;
+    }
+    const int64_t input = keel_host_open(from, KEEL_HOST_OPEN_READ, 0);
+    if (input < 0) return -1;
+    const int64_t output = keel_host_open(to, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
+                                             KEEL_HOST_OPEN_EXCLUSIVE, 0600);
+    int failed = output < 0;
+    char buffer[65536];
+    while (!failed) {
+        const int64_t count = keel_host_read(input, buffer, sizeof(buffer));
+        if (count <= 0) {
+            failed = count < 0;
+            break;
+        }
+        for (int64_t offset = 0; offset < count;) {
+            const int64_t written = keel_host_write(output, buffer + offset, (uint64_t)(count - offset));
+            if (written <= 0) {
+                if (written == 0) set_error_detail("copy", "write made no progress");
+                failed = 1;
+                break;
+            }
+            offset += written;
+        }
+    }
+    if (!failed && fchmod((int)output, info.st_mode & 0777) != 0) {
+        set_errno_error("copy permissions");
+        failed = 1;
+    }
+    if (keel_host_close(input) != 0) failed = 1;
+    if (output >= 0) {
+        if (keel_host_close(output) != 0) failed = 1;
+        if (failed) (void)unlink(to);
+    }
+    return failed ? -1 : 0;
+#endif
+}
+
 int64_t keel_host_rename(const char* from, const char* to) {
     if (!from || !to || !*from || !*to) {
         set_error_detail("rename", "invalid path");

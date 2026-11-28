@@ -592,6 +592,15 @@ int main(int argc, char** argv) {
     check(handle >= 0 && keel_host_read(handle, rest, sizeof(rest)) == 0, "read reports EOF");
     check(handle >= 0 && keel_host_close(handle) == 0, "read handle closes");
 
+    check(keel_host_copy_file(renamed, file) == 0, "copy creates the destination");
+    check(keel_host_copy_file(renamed, file) < 0, "copy preserves an existing destination");
+    handle = keel_host_open(file, KEEL_HOST_OPEN_READ, 0);
+    char copied[16] = {0};
+    check(handle >= 0 && read_all(handle, copied, sizeof(copied)) == 5 && strcmp(copied, "hello") == 0,
+          "copy preserves the source bytes");
+    if (handle >= 0) check(keel_host_close(handle) == 0, "close the copied file");
+    check(keel_host_unlink(file) == 0, "remove the copied file");
+
     handle = keel_host_open(append_path, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
                                              KEEL_HOST_OPEN_TRUNCATE,
                             0644);
@@ -757,6 +766,12 @@ int main(int argc, char** argv) {
         check(keel_host_stat(link_path, &link_status) == 0, "stat reads a symbolic link");
         check(link_status.is_symlink == 1 && link_status.is_file == 0,
               "stat does not follow a symbolic link");
+        check(keel_host_copy_file(link_path, file) == 0, "copy accepts a symbolic link");
+        char target[32];
+        const ssize_t target_size = readlink(file, target, sizeof(target));
+        check(target_size == 11 && memcmp(target, "renamed.txt", 11) == 0,
+              "copy preserves the relative link target");
+        check(keel_host_unlink(file) == 0, "remove the copied link");
     }
 #endif
 

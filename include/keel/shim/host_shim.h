@@ -47,6 +47,8 @@ int64_t keel_host_opendir(const char* path);
 int64_t keel_host_readdir_next(int64_t dir, char* name, uint64_t cap, uint64_t* out_len);
 int64_t keel_host_closedir(int64_t dir);
 int64_t keel_host_mkdir_p(const char* path);
+/* Copies one regular file or symbolic link. Fails when the destination exists. */
+int64_t keel_host_copy_file(const char* from, const char* to);
 int64_t keel_host_rename(const char* from, const char* to);
 int64_t keel_host_unlink(const char* path);
 int64_t keel_host_rmdir(const char* path);
