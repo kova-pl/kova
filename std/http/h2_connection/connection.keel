@@ -921,6 +921,37 @@ impl H2Connection {
         return self.max_local_streams
     }
 
+    fn admit_headers(mut self, stream_id: i64, events: Vec[H2Event]) -> Result[void, H2Error] {
+        if let Some(index) = self.find_stream(stream_id) {
+            let stream = self.streams.get(index) orelse { return Ok(void) }
+            if stream.remote_closed() {
+                try self.fail_stream(index, H2_STREAM_CLOSED)
+            }
+            return Ok(void)
+        }
+        if self.draining || !self.peer_parity_valid(stream_id) || stream_id <= self.last_peer_stream_id {
+            return Err(h2_protocol_error(stream_id))
+        }
+        self.last_peer_stream_id = stream_id
+        if self.active_stream_count() >= self.local_stream_limit() {
+            let refused = try connection_u32_value(H2_REFUSED_STREAM)
+            return self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, refused)
+        }
+        let mut stream = H2Stream.create(
+            stream_id,
+            self.peer_settings.initial_window_size,
+            self.local_settings.initial_window_size,
+            16,
+            monotonic_now_ns(),
+        )
+        if !self.streams.try_reserve(self.streams.len() + 1) {
+            stream.destroy()
+            return Err(h2_out_of_memory())
+        }
+        self.streams.push(stream)
+        return connection_push_event(events, H2Event.StreamOpened(stream_id))
+    }
+
     fn process_headers(
         mut self,
         header: H2FrameHeader,
@@ -931,57 +962,9 @@ impl H2Connection {
             return Err(h2_protocol_error(0))
         }
         let fragment = try connection_header_fragment(header, payload)
-        let mut index = self.find_stream(header.stream_id) orelse - 1
-        if index < 0 {
-            if self.draining {
-                fragment.destroy()
-                return Err(h2_protocol_error(header.stream_id))
-            }
-            if !self.peer_parity_valid(header.stream_id) ||
-            header.stream_id <= self.last_peer_stream_id {
-                fragment.destroy()
-                return Err(h2_protocol_error(header.stream_id))
-            }
-            self.last_peer_stream_id = header.stream_id
-            if self.active_stream_count() >= self.local_stream_limit() {
-                let refused = try connection_u32_value(H2_REFUSED_STREAM)
-                self.queue_frame(H2_FRAME_RST_STREAM, 0, header.stream_id, refused) catch |error| {
-                    fragment.destroy()
-                    return Err(error)
-                }
-                self.last_processed_peer_stream_id = header.stream_id
-                fragment.destroy()
-                return Ok(void)
-            }
-            let mut stream = H2Stream.create(
-                header.stream_id,
-                self.peer_settings.initial_window_size,
-                self.local_settings.initial_window_size,
-                16,
-                monotonic_now_ns(),
-            )
-            if !self.streams.try_reserve(self.streams.len() + 1) {
-                stream.destroy()
-                fragment.destroy()
-                return Err(h2_out_of_memory())
-            }
-            index = self.streams.len()
-            self.streams.push(stream)
-            connection_push_event(events, H2Event.StreamOpened(header.stream_id)) catch |error| {
-                fragment.destroy()
-                return Err(error)
-            }
-        } else {
-            let stream = self.streams.get(index) orelse { return Ok(void) }
-            if stream.remote_closed() {
-                fragment.destroy()
-                try self.fail_stream(index, H2_STREAM_CLOSED)
-                return Ok(void)
-            }
-        }
-        if self.continuation_active {
+        self.admit_headers(header.stream_id, events) catch |error| {
             fragment.destroy()
-            return Err(h2_protocol_error(header.stream_id))
+            return Err(error)
         }
         let previous = self.continuation_block
         self.continuation_block = fragment
@@ -1033,24 +1016,23 @@ impl H2Connection {
         self.continuation_stream_id = 0
         self.continuation_end_stream = false
 
+        // HPACK state belongs to the connection, including blocks on refused
+        // or closed streams. A decoder error can leave the block partly applied.
+        defer block.destroy()
+        let fields = try self.codec.decode(block)
         let index = self.find_stream(stream_id) orelse {
-            block.destroy()
-            return Err(h2_protocol_error(stream_id))
+            destroy_decoded_headers(fields)
+            return Ok(void)
         }
         let mut stream = self.streams.get(index) orelse {
-            block.destroy()
-            return Err(h2_protocol_error(stream_id))
+            destroy_decoded_headers(fields)
+            return Ok(void)
+        }
+        if stream.remote_closed() {
+            destroy_decoded_headers(fields)
+            return Ok(void)
         }
         let previously_received = stream.headers_received
-        let fields = self.codec.decode(block) catch |error| {
-            block.destroy()
-            if error.kind == H2Err.HeaderListTooLarge {
-                try self.fail_stream(index, error.code)
-                return Ok(void)
-            }
-            return Err(error)
-        }
-        block.destroy()
         // A client may receive informational responses before the final
         // response. Status-bearing blocks are responses; pseudo-header-free
         // blocks are trailers.

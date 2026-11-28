@@ -27,6 +27,7 @@ import std.http.h2_connection.{
     H2_MAX_WINDOW,
     H2_NO_ERROR,
     H2_PROTOCOL_ERROR,
+    H2_REFUSED_STREAM,
     H2Connection,
     H2ConnectionConfig,
     H2Error,
@@ -40,6 +41,7 @@ import std.http.h2_connection.{
     encode_frame,
     encode_frame_bytes,
     encode_settings,
+    h2_compression_error,
     parse_frame_header,
 }
 import std.http.hpack.{HeaderField, HpackEncoder}
@@ -658,12 +660,17 @@ fn test_continuation_validation() -> void {
 
     let interleaved = frame_text(H2_FRAME_PING, 0, 0, "12345678")
     defer interleaved.destroy()
-    let outcome = server.feed(interleaved) catch |error| {
-        require_eq("continuation interleave protocol error", error.code, H2_PROTOCOL_ERROR)
-        return
+    match server.feed(interleaved) {
+        Err(error) => require_eq(
+            "continuation interleave protocol error",
+            error.code,
+            H2_PROTOCOL_ERROR,
+        ),
+        Ok(outcome) => {
+            destroy_events(outcome)
+            require("continuation interleave rejected", false)
+        },
     }
-    require("continuation interleave rejected", false)
-    destroy_events(outcome)
 
     let goaway = server.take_output() catch |_| {
         require("continuation GOAWAY", false)
@@ -672,6 +679,81 @@ fn test_continuation_validation() -> void {
     defer goaway.destroy()
     require_eq("continuation GOAWAY code", last_goaway_code(goaway), H2_PROTOCOL_ERROR)
     require_eq("fragmented stream id", stream_id, 1)
+}
+
+fn test_discarded_header_blocks() -> Result[void, H2Error] {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_max_concurrent_streams(1)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+    let mut encoder = HpackEncoder.create(4096, false)
+    defer encoder.destroy()
+
+    let first = encoder.encode(request_headers("/first")) catch |_| { return Err(h2_compression_error()) }
+    defer first.destroy()
+    let first_headers = frame_bytes(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, first)
+    defer first_headers.destroy()
+    destroy_events(try server.feed(first_headers))
+
+    let refused_fields = request_headers("/discarded-dynamic-entry")
+    let refused = encoder.encode(refused_fields) catch |_| { return Err(h2_compression_error()) }
+    defer refused.destroy()
+    let fragment = frame_text(H2_FRAME_HEADERS, 0, 3, "")
+    defer fragment.destroy()
+    let continuation = frame_bytes(H2_FRAME_CONTINUATION, H2_FLAG_END_HEADERS, 3, refused)
+    defer continuation.destroy()
+    let fragment_events = try server.feed(fragment)
+    require_eq("refused stream produces no events", fragment_events.len(), 0)
+    destroy_events(fragment_events)
+    let continuation_events = try server.feed(continuation)
+    require_eq("discarded CONTINUATION produces no events", continuation_events.len(), 0)
+    destroy_events(continuation_events)
+    let rst = try server.take_output()
+    defer rst.destroy()
+    let mut reader = Wire { bytes: rst, offset: 0 }
+    let frame = reader.next_frame() orelse {
+        require("refused RST_STREAM", false)
+        return Ok(void)
+    }
+    require_eq("refused RST kind", frame.kind, H2_FRAME_RST_STREAM)
+    require_eq("refused RST code", u32_at(frame.payload, 0), H2_REFUSED_STREAM)
+    frame.destroy()
+
+    try server.reset_stream(1, H2_CANCEL)
+    let next = encoder.encode(refused_fields) catch |_| { return Err(h2_compression_error()) }
+    defer next.destroy()
+    require("next request uses the discarded block's table entry", next.len() < refused.len())
+    let next_headers = frame_bytes(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 5, next)
+    defer next_headers.destroy()
+    let next_events = try server.feed(next_headers)
+    require_eq("dynamic reference after refusal decodes", headers_event_fields(next_events, 5), 4)
+    destroy_events(next_events)
+    return Ok(void)
+}
+
+fn test_header_list_limit_terminates() -> Result[void, H2Error] {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_max_header_list_size(50)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    let _ = try client.open_stream(request_headers("/over-header-list-limit"))
+    let headers = try client.take_output()
+    defer headers.destroy()
+    match server.feed(headers) {
+        Err(error) => require_eq("incomplete HPACK decode error", error.code, H2_ENHANCE_YOUR_CALM),
+        Ok(events) => {
+            destroy_events(events)
+            require("header list limit terminates connection", false)
+        },
+    }
+    require("connection unusable after incomplete HPACK decode", server.failed())
+    let goaway = try server.take_output()
+    defer goaway.destroy()
+    require_eq("header list limit GOAWAY", last_goaway_code(goaway), H2_ENHANCE_YOUR_CALM)
+    return Ok(void)
 }
 
 fn test_valid_continuation() -> void {
@@ -1783,6 +1865,11 @@ fn main() -> void {
     test_request_response_roundtrip()
     test_informational_response()
     test_continuation_validation()
+    test_discarded_header_blocks() catch |_| { require("discarded header block exchange", false) }
+    test_header_list_limit_terminates() catch |_| { require(
+        "oversized header list exchange",
+        false,
+    ) }
     test_valid_continuation()
     test_window_update_limits()
     test_fair_scheduling()
