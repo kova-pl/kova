@@ -523,11 +523,13 @@ void test_bare_help(const fs::path& compiler) {
 
 int main(int argc, char** argv) {
     if (std::getenv("KEEL_TOOL_DISPATCH_ACTIVE")) return run_mock(argc, argv);
-    check(argc == 2 || argc == 3,
-          "tool dispatch test requires the compiler path and optional Stage-0 path");
     self_executable = fs::absolute(argv[0]);
+    if (argc == 3 && std::string_view(argv[1]) == "--stage0") {
+        test_bare_help(fs::absolute(argv[2]));
+        return 0;
+    }
+    check(argc == 2, "tool dispatch test requires a compiler path");
     const auto compiler = fs::absolute(argv[1]);
-    const fs::path stage0_compiler = argc == 3 ? fs::absolute(argv[2]) : fs::path();
 
     test_identifier_validation();
     test_windows_argument_quoting();
@@ -541,6 +543,5 @@ int main(int argc, char** argv) {
     test_unsafe_names_are_rejected(compiler);
     test_unknown_flag_compatibility(compiler);
     test_bare_help(compiler);
-    if (!stage0_compiler.empty()) test_bare_help(stage0_compiler);
     std::cout << "tool dispatch tests passed\n";
 }

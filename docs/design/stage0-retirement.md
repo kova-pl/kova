@@ -519,7 +519,7 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
 | :--- | :--- |
 | `keelc_frontend_tests` | C++ 词法、语法与前端，以及跨编译器对照 |
 | `keelc_pipeline_tests` | C++ 编译器内部管线 |
-| `keelc_tool_dispatch_tests` | Stage-0 与 Stage-1 的工具分派对照 |
+| `keelc_tool_dispatch_stage0_tests` | Stage-0 内建帮助命令的分派 |
 | `keelc_bmeta_stage0_comparison` | Stage-0 与 Stage-1 的元数据字节对照 |
 | `keelc_tooling_ffi_stage0_tests` | C++ CLI 与语义查询会话 |
 | `keelc_cgu_codegen_stage0_tests` | C++ 前端生成的模态和清理路径 LLVM IR |
