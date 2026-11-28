@@ -469,6 +469,9 @@ void test_https(const Certs& certs, const char* host, const std::string& ca, boo
     constexpr auto no_content = "HTTP/1.1 204 No Content\r\n\r\n"sv;
     constexpr auto cached = "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"sv;
     constexpr auto response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"sv;
+    constexpr auto binary = "\xff\0A"sv;
+    constexpr auto binary_response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                                     "Content-Length: 3\r\nConnection: keep-alive\r\n\r\n\xff\0A"sv;
     Peers peers;
     const auto deadline = keel_monotonic_now_ns() + 5 * second;
     auto server = std::async(std::launch::async, [&] {
@@ -482,6 +485,10 @@ void test_https(const Certs& certs, const char* host, const std::string& ca, boo
         wire.expect(chunked);
         wire.expect(fixed);
         wire.send(std::string(head) + std::string(no_content) + std::string(cached) + std::string(response));
+        wire.expect(fixed);
+        const auto sent = keel_http_wire_send_response_bytes(wire.handle, 200, "OK", "application/octet-stream",
+                                                            binary.data(), binary.size(), 1, 0, "", "");
+        require(sent == static_cast<int64_t>(binary_response.size()), "send counted HTTPS response");
         keel_http_wire_timeouts(wire.handle, second, second / 20);
         expect_timeout(wire);
     });
@@ -494,6 +501,15 @@ void test_https(const Certs& certs, const char* host, const std::string& ca, boo
         wire.expect(no_content, 1);
         wire.expect(cached, 1);
         wire.expect(response, 1);
+        wire.send(fixed);
+        std::string raw(binary_response.size(), '\0');
+        size_t offset = 0;
+        while (offset < raw.size()) {
+            const auto n = keel_tls_read(tls, raw.data() + offset, raw.size() - offset, deadline);
+            require(n > 0, "read counted HTTPS response");
+            offset += static_cast<size_t>(n);
+        }
+        require(raw == binary_response, "HTTPS preserves binary body and length");
         server.get();
     } else {
         require(tls == KEEL_TLS_VERIFICATION_FAILED, "verify client trust and hostname");
