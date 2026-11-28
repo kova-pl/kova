@@ -138,7 +138,7 @@ fn build_fetch_pin(state: BuildFetchState, name: String, url: String, minimum: S
     let mut i = 0
     while i < ivec_len(packages) {
         let item = ivec_get(packages, i)
-        if str_eq(build_field_text(doc.data, item, "name"), name) && str_eq(build_field_text(doc.data, item, "url"), url) &&
+        if str_eq(build_field_text(doc.data, item, "name"), name) && (str_eq(url, "") || str_eq(build_field_text(doc.data, item, "url"), url)) &&
             build_version_at_least(build_fetch_version(doc.data, item), minimum) {
             if pin > 0 { return -1 }
             pin = item
@@ -381,6 +381,15 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let mut entry = build_fetch_error("fetch supports path and Git dependencies: " ++ alias)
             if !str_eq(relative, "") { entry = build_local_checkout(state, root, git_root, name, min_version, relative) }
             if !str_eq(git, "") { entry = build_git_checkout(state, root, git_root, d, dep, name, min_version) }
+            if state.tidy && str_eq(relative, "") && str_eq(git, "") {
+                let pin = build_fetch_pin(state, name, build_field_text(d, dep, "url"), min_version)
+                if pin > 0 {
+                    let prior = state.prior.data
+                    entry = BuildFetchEntry { name: name, version: build_fetch_version(prior, pin),
+                        url: build_field_text(prior, pin, "url"), revision: build_field_text(prior, pin, "rev"),
+                        hash: build_field_text(prior, pin, "hash"), root: "", error: "" }
+                }
+            }
             if !str_eq(entry.error, "") { return entry.error }
             let hash = build_integrity_hash(build_field_text(d, dep, "hash"))
             if !str_eq(hash, "") && !str_eq(entry.hash, hash) { return "manifest digest mismatch for " ++ alias }
@@ -547,10 +556,15 @@ fn build_tidy_literal(d: BuildData, node: i64, skip: i64, removed: i64, addition
     return ".{" ++ build_fetch_join(items, if root { ",\n  " } else { ", " }) ++ "}"
 }
 
-fn build_tidy(root: String, check_only: bool) -> BuildTidyResult {
+fn build_tidy(directory: String, check_only: bool) -> BuildTidyResult {
     let added = svec_new()
     let removed = svec_new()
     let unresolved = svec_new()
+    let root = unsafe { keel_path_realpath(directory) }
+    if !build_package_real(root) {
+        return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false,
+            pruned: svec_new(), error: "expected a Kovar package directory: " ++ directory }
+    }
     let doc = build_read_manifest(root, "mod")
     if !str_eq(doc.error, "") { return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false, pruned: svec_new(), error: doc.error } }
     let imports = svec_new()
