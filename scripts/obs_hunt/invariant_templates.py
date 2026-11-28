@@ -49,6 +49,12 @@ class MinedInvariant:
     sample_status: str = "Ok"
     basis: str = field(default="observation", init=False)
     scope: str = field(default="trace", init=False)
+    applies_fn: Optional[Callable[[Dict[str, Any]], bool]] = field(
+        default=None, repr=False, compare=False,
+    )
+    replay_applicability: Optional[str] = None
+    replay_key: Optional[str] = None
+    replay_guard: Optional[list] = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +105,169 @@ def _contains_expression(expr, needle):
     return False
 
 
+def _name_tokens(name):
+    return {token for token in name.lower().replace("-", "_").split("_") if token}
+
+
+def _is_acyclic(edges):
+    nodes = {node for edge in edges for node in edge}
+    incoming = {node: 0 for node in nodes}
+    outgoing = {node: [] for node in nodes}
+    for source, target in edges:
+        outgoing[source].append(target)
+        incoming[target] += 1
+    ready = [node for node in nodes if incoming[node] == 0]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        for target in outgoing[node]:
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                ready.append(target)
+    return visited == len(nodes)
+
+
+def _is_occupancy_name(name):
+    return bool(_name_tokens(name) & {"occupied", "occupancy", "live", "alive", "valid"})
+
+
+def _is_live(value):
+    return value is True or (isinstance(value, int) and value != 0)
+
+
+def _normalize_candidate_scalars(values):
+    """Normalize observable booleans to the Int encoding used by VCV1 goals."""
+    normalized = {}
+    for name, value in values.items():
+        if type(value) is bool:
+            value = int(value)
+        if type(value) is int:
+            normalized[name] = value
+    return normalized
+
+
+_IDEMPOTENCY_TOKENS = {
+    "idempotency", "idempotent", "request", "req", "dedup", "message",
+    "msg", "operation", "op", "correlation", "key", "token",
+}
+
+_REPLAY_MARKER_NAMES = {
+    "replay", "replayed", "is_replay", "is_replayed", "replay_flag",
+    "is_retry", "is_retried", "retry_flag", "duplicate", "is_duplicate",
+}
+
+_REPLAY_FLAG = "__replay"
+
+
+def _replay_condition(field):
+    return ["not", ["eq", _in(field), _integer(0)]]
+
+
+def _normalize_replay_condition(expr):
+    # VCV1 represents a nonzero test as a negated equality.
+    match expr:
+        case ["not", ["eq", ["int", "0"], ["v", str(name)]]] if name.startswith("in."):
+            return _replay_condition(name.removeprefix("in."))
+    return expr
+
+
+def _replay_marker_fields(fields):
+    return [
+        field.name for field in fields
+        if field.role in ("in", "pre_state")
+        and field.dim != SemanticDim.OPAQUE_ID
+        and field.name.lower() in _REPLAY_MARKER_NAMES
+    ]
+
+
+def _replay_key_candidates(fields):
+    opaque_inputs = [
+        field.name for field in fields
+        if field.role in ("in", "pre_state") and field.dim == SemanticDim.OPAQUE_ID
+    ]
+    return sorted(
+        dict.fromkeys(opaque_inputs),
+        key=lambda name: (
+            0 if _name_tokens(name) & _IDEMPOTENCY_TOKENS else 1,
+            opaque_inputs.index(name),
+        ),
+    )
+
+
+def _select_replay_source(fields, samples):
+    ok_samples = [sample for sample in samples if sample.get("status", "Ok") == "Ok"]
+    for marker in _replay_marker_fields(fields):
+        values = [sample["in"][marker] for sample in ok_samples if marker in sample.get("in", {})]
+        if all(type(value) in (bool, int) and value in (0, 1) for value in values) and any(values):
+            return "explicit_marker", marker, marker
+    for key in _replay_key_candidates(fields):
+        if not _name_tokens(key) & _IDEMPOTENCY_TOKENS:
+            continue
+        groups: Dict[Any, List[Dict[str, Any]]] = {}
+        for sample in ok_samples:
+            values = sample.get("in", {})
+            if key in values:
+                groups.setdefault(values[key], []).append(sample)
+        if any(len(group) > 1 for group in groups.values()):
+            return "matched_key", _REPLAY_FLAG, key
+    return None
+
+
+def _annotate_replay_samples(fields, samples):
+    """Carry replay applicability alongside each captured sample."""
+    samples = list(samples)
+    source = _select_replay_source(fields, samples)
+    if source is None:
+        return samples
+    method, _guard_field, replay_key = source
+    flags = []
+    seen = set()
+    for sample in samples:
+        values = sample.get("in", {})
+        if sample.get("status", "Ok") != "Ok":
+            flags.append(0)
+            continue
+        if method == "explicit_marker":
+            flags.append(int(_is_live(values.get(replay_key))))
+            continue
+        if replay_key not in values:
+            flags.append(0)
+            continue
+        try:
+            flags.append(int(values[replay_key] in seen))
+            seen.add(values[replay_key])
+        except TypeError:
+            flags.append(0)
+    annotated = []
+    for sample, flag in zip(samples, flags):
+        values = dict(sample.get("in", {}))
+        values[_REPLAY_FLAG] = flag
+        annotated.append({**sample, "in": values})
+    return annotated
+
+
+def _select_occupancy(generation_names, occupancy_names):
+    for generation in generation_names:
+        prefix = generation.lower().split("_", 1)[0]
+        for name in occupancy_names:
+            if name.lower().split("_", 1)[0] == prefix:
+                return name
+    return occupancy_names[0] if occupancy_names else None
+
+
+def _program_candidate_goal(candidate, compiler_symbols):
+    goal, sorts = candidate["goal"], candidate["symbols"]
+    if candidate["id"].startswith(("candidate:handle_gen_match_", "candidate:handle_gen_mono_")):
+        match goal:
+            case ["or", ["eq", ["v", str(name)], ["int", "0"]], condition]:
+                if (sorts.get(name) == "Int" and compiler_symbols.get(name) == "Bool"
+                        and name not in _variables(condition)):
+                    # The trace encodes false as zero. Bind the guard to the program Bool.
+                    return ["or", ["not", ["v", name]], condition], {**sorts, name: "Bool"}
+    return goal, sorts
+
+
 def establishment_vc(candidate, compiler_vc):
     """Use an independently produced program VC's context to test a conjecture.
 
@@ -115,10 +284,28 @@ def establishment_vc(candidate, compiler_vc):
             or type(candidate["origin"].get("complete")) is not bool
             or not isinstance(candidate["bound"], dict) or not candidate["bound"]):
         raise ValueError("expected an observation and an independent program context for its build")
-    variables = _variables(candidate["goal"])
-    if any(name not in candidate["symbols"]
-           or compiler_vc["symbols"].get(name) != candidate["symbols"][name]
-           for name in variables):
+    replay = candidate["origin"].get("replay")
+    if replay is not None:
+        if not isinstance(replay, dict):
+            raise ValueError("replay candidates require an explicit replay guard")
+        applicability = replay.get("applicability")
+        field = _REPLAY_FLAG if applicability == "matched_key" else replay.get("key")
+        goal = candidate["goal"]
+        if (applicability not in ("matched_key", "explicit_marker")
+                or not isinstance(field, str) or not field
+                or replay.get("guard") != _replay_condition(field)
+                or not isinstance(goal, list) or len(goal) != 3
+                or goal[:2] != ["implies", replay["guard"]]):
+            raise ValueError("replay candidates require the recorded replay guard as antecedent")
+        if not any(premise["basis"] == "path"
+                   and _normalize_replay_condition(premise["expr"]) == replay["guard"]
+                   for premise in compiler_vc["premises"]):
+            raise ValueError("the program context must bind the replay guard to a compiler path condition")
+    elif "idempotent_replay" in candidate["id"]:
+        raise ValueError("replay candidates require an explicit replay guard")
+    program_goal, sorts = _program_candidate_goal(candidate, compiler_vc["symbols"])
+    if any(name not in sorts or compiler_vc["symbols"].get(name) != sorts[name]
+           for name in _variables(program_goal)):
         raise ValueError("the program context does not establish the candidate's symbol sorts")
     for premise in candidate["premises"]:
         if (premise["basis"] != "observation"
@@ -131,10 +318,11 @@ def establishment_vc(candidate, compiler_vc):
         premise_ids.add(premise["id"])
         if premise["basis"] not in {"semantics", "path", "contract", "proved"}:
             raise ValueError("candidate establishment cannot assume the observation")
-        if _contains_expression(premise["expr"], candidate["goal"]):
+        if (_contains_expression(premise["expr"], candidate["goal"])
+                or _contains_expression(premise["expr"], program_goal)):
             raise ValueError("candidate establishment cannot assume the observation")
     vc = deepcopy(compiler_vc)
-    vc["goal"] = deepcopy(candidate["goal"])
+    vc["goal"] = deepcopy(program_goal)
     vc["id"] = f"establish:{_digest(vc)}"
     return vc
 
@@ -144,7 +332,7 @@ def infer_semantic_dim(name: str, explicit: Optional[SemanticDim] = None) -> Sem
     if explicit is not None:
         return explicit
     lower = name.lower()
-    if lower.endswith(("_id", "_uid", "id")):
+    if lower in ("id", "uid") or lower.endswith(("_id", "_uid")):
         return SemanticDim.OPAQUE_ID
     if any(tok in lower for tok in ("cents", "price", "paid", "voucher", "coupon", "fee", "balance", "refund", "total")):
         return SemanticDim.MONEY_AMOUNT
@@ -216,6 +404,8 @@ class DynamicInvariantMiner:
         Each sample has shape: {"in": {...}, "out": {...}, "status": "Ok" | "Err"}.
         Returns pruned, dimensionally valid MinedInvariant list ready for Why3 emission.
         """
+        fields = list(fields)
+        samples = _annotate_replay_samples(fields, samples)
         ok_samples = [s for s in samples if s.get("status", "Ok") == "Ok"]
         if len(ok_samples) < self.min_support:
             return []
@@ -375,7 +565,7 @@ class DynamicInvariantMiner:
         if state_ins and state_outs:
             si, so = state_ins[0], state_outs[0]
             observed_edges = {(s["in"][si], s["out"][so]) for s in ok_samples if si in s["in"] and so in s["out"]}
-            if len(observed_edges) >= 2:
+            if len(observed_edges) >= 2 and _is_acyclic(observed_edges):
                 edges_txt = ", ".join(f"{u}->{v}" for u, v in sorted(observed_edges))
                 why_disj = " \\/ ".join(
                     f"(Int64.to_int {si} = {u} /\\ Int64.to_int result.{so} = {v})"
@@ -395,6 +585,59 @@ class DynamicInvariantMiner:
                     check_fn=lambda inp, out, k_in=si, k_out=so, allowed=observed_edges: (
                         (inp[k_in], out[k_out]) in allowed
                     ),
+                ))
+
+        replay_source = _select_replay_source(fields, ok_samples)
+        if replay_source is not None:
+            replay_applicability, replay_guard_field, replay_key = replay_source
+
+            def replay_applies(sample):
+                return _is_live(sample.get("in", {}).get(replay_guard_field))
+
+            replay_samples = [sample for sample in ok_samples if replay_applies(sample)]
+            guard = _replay_condition(replay_guard_field)
+            guard_keel = f"{replay_guard_field} != 0"
+            guard_why = f"Int64.to_int {replay_guard_field} <> 0"
+
+            in_dims = {
+                f.name: f.dim for f in fields
+                if f.role in ("in", "pre_state") and f.dim != SemanticDim.OPAQUE_ID
+            }
+            convergent_fields = list(dict.fromkeys(
+                f.name for f in fields
+                if f.role in ("out", "post_state")
+                and f.name in in_dims
+                and f.dim == in_dims[f.name]
+                and f.dim != SemanticDim.OPAQUE_ID
+            ))
+            for name in convergent_fields:
+                rows = [
+                    (sample["in"][name], sample["out"][name])
+                    for sample in replay_samples
+                    if name in sample["in"] and name in sample["out"]
+                ]
+                if len(rows) != len(replay_samples) or not all(source == result for source, result in rows):
+                    continue
+
+                def check_replay(inp, out, field=name):
+                    return not replay_applies({"in": inp}) or out[field] == inp[field]
+
+                discovered.append(MinedInvariant(
+                    template_id="T7_IdempotentReplay",
+                    domain="state",
+                    expl_tag=f"idempotent_replay_{name}",
+                    keel_expr=f"{guard_keel} => res.{name} == {name}",
+                    whyml_expr=(
+                        f"{guard_why} -> "
+                        f"Int64.to_int result.{name} = Int64.to_int {name}"
+                    ),
+                    expr=["implies", guard, ["eq", _out(name), _in(name)]],
+                    priority=86,
+                    check_fn=check_replay,
+                    applies_fn=replay_applies,
+                    replay_applicability=replay_applicability,
+                    replay_key=replay_key,
+                    replay_guard=guard,
                 ))
 
         err_samples = [s for s in samples if s.get("status") == "Err"]
@@ -456,31 +699,108 @@ class DynamicInvariantMiner:
 
         hgen_ins = in_by_dim.get(SemanticDim.HANDLE_GEN, [])
         hgen_outs = out_by_dim.get(SemanticDim.HANDLE_GEN, [])
+        occupancy_ins = [
+            f.name for f in fields
+            if f.role in ("in", "pre_state") and _is_occupancy_name(f.name)
+        ]
+        occupancy_outs = [
+            f.name for f in fields
+            if f.role in ("out", "post_state") and _is_occupancy_name(f.name)
+        ]
         if len(hgen_ins) >= 2:
             ha, hb = hgen_ins[0], hgen_ins[1]
-            if all(s["in"][ha] == s["in"][hb] for s in ok_samples):
+            occ = _select_occupancy((ha, hb), occupancy_ins)
+            occ_section = "in"
+            if occ is None:
+                occ = _select_occupancy((ha, hb), occupancy_outs)
+                occ_section = "out"
+            eligible = [
+                sample for sample in ok_samples
+                if ha in sample["in"] and hb in sample["in"]
+                and (occ is None or occ in sample[occ_section])
+            ]
+            live = [
+                sample for sample in eligible
+                if occ is None or _is_live(sample[occ_section][occ])
+            ]
+
+            def handle_gen_match(inp, out, left=ha, right=hb, occupancy=occ, section=occ_section):
+                if occupancy is not None and _is_live((inp if section == "in" else out).get(occupancy)):
+                    return inp[left] == inp[right]
+                return occupancy is not None or inp[left] == inp[right]
+
+            if live and all(sample["in"][ha] == sample["in"][hb] for sample in live):
+                if occ is None:
+                    keel_expr = f"{ha} == {hb}"
+                    whyml_expr = f"Int64.to_int {ha} = Int64.to_int {hb}"
+                    expr = ["eq", _in(ha), _in(hb)]
+                else:
+                    access = _in if occ_section == "in" else _out
+                    prefix = "" if occ_section == "in" else "result."
+                    keel_expr = f"{occ} == 0 || {ha} == {hb}" if occ_section == "in" else f"res.{occ} == 0 || {ha} == {hb}"
+                    whyml_expr = (
+                        f"Int64.to_int {prefix}{occ} = 0 \\/ "
+                        f"Int64.to_int {ha} = Int64.to_int {hb}"
+                    )
+                    expr = ["or", ["eq", access(occ), _integer(0)], ["eq", _in(ha), _in(hb)]]
                 discovered.append(MinedInvariant(
                     template_id="T10_HandleGenMatch",
                     domain="collection",
-                    expl_tag=f"handle_gen_match_{ha}_{hb}",
-                    keel_expr=f"{ha} == {hb}",
-                    whyml_expr=f"Int64.to_int {ha} = Int64.to_int {hb}",
-                    expr=["eq", _in(ha), _in(hb)],
+                    expl_tag=f"handle_gen_match_{ha}_{hb}" + (f"_when_{occ}" if occ else ""),
+                    keel_expr=keel_expr,
+                    whyml_expr=whyml_expr,
+                    expr=expr,
                     priority=89,
-                    check_fn=lambda inp, out, a=ha, b=hb: inp[a] == inp[b],
+                    check_fn=handle_gen_match,
                 ))
         elif hgen_ins and hgen_outs:
             hi, ho = hgen_ins[0], hgen_outs[0]
-            if all(s["out"][ho] >= s["in"][hi] for s in ok_samples):
+            occ = _select_occupancy((ho,), occupancy_outs)
+            occ_section = "out"
+            if occ is None:
+                occ = _select_occupancy((ho,), occupancy_ins)
+                occ_section = "in"
+            eligible = [
+                sample for sample in ok_samples
+                if hi in sample["in"] and ho in sample["out"]
+                and (occ is None or occ in sample[occ_section])
+            ]
+            live = [
+                sample for sample in eligible
+                if occ is None or _is_live(sample[occ_section][occ])
+            ]
+
+            def handle_gen_monotonic(inp, out, source=hi, target=ho, occupancy=occ, section=occ_section):
+                if occupancy is not None and _is_live((inp if section == "in" else out).get(occupancy)):
+                    return out[target] >= inp[source]
+                return occupancy is not None or out[target] >= inp[source]
+
+            if live and all(sample["out"][ho] >= sample["in"][hi] for sample in live):
+                if occ is None:
+                    keel_expr = f"res.{ho} >= {hi}"
+                    whyml_expr = f"Int64.to_int result.{ho} >= Int64.to_int {hi}"
+                    expr = ["le", _in(hi), _out(ho)]
+                else:
+                    access = _in if occ_section == "in" else _out
+                    prefix = "" if occ_section == "in" else "result."
+                    keel_expr = (
+                        f"{occ} == 0 || res.{ho} >= {hi}"
+                        if occ_section == "in" else f"res.{occ} == 0 || res.{ho} >= {hi}"
+                    )
+                    whyml_expr = (
+                        f"Int64.to_int {prefix}{occ} = 0 \\/ "
+                        f"Int64.to_int result.{ho} >= Int64.to_int {hi}"
+                    )
+                    expr = ["or", ["eq", access(occ), _integer(0)], ["le", _in(hi), _out(ho)]]
                 discovered.append(MinedInvariant(
                     template_id="T10_HandleGenMonotonic",
                     domain="collection",
-                    expl_tag=f"handle_gen_mono_{ho}",
-                    keel_expr=f"res.{ho} >= {hi}",
-                    whyml_expr=f"Int64.to_int result.{ho} >= Int64.to_int {hi}",
-                    expr=["le", _in(hi), _out(ho)],
+                    expl_tag=f"handle_gen_mono_{ho}" + (f"_when_{occ}" if occ else ""),
+                    keel_expr=keel_expr,
+                    whyml_expr=whyml_expr,
+                    expr=expr,
                     priority=87,
-                    check_fn=lambda inp, out, ki=hi, ko=ho: out[ko] >= inp[ki],
+                    check_fn=handle_gen_monotonic,
                 ))
 
         # ── Domain D: Version / Epoch Monotonicity (T12) ──────────────────────
@@ -512,45 +832,80 @@ class DynamicInvariantMiner:
 
     def mine_candidates(self, fields, samples, *, build_id, event_ids, complete=True):
         """Emit trace-scoped VCV1 conjectures over the captured scalar samples."""
+        fields = list(fields)
         event_ids = list(event_ids)
         if (not isinstance(build_id, str) or not build_id or type(complete) is not bool
                 or len(event_ids) != len(samples)
                 or any(not isinstance(ref, str) or not ref for ref in event_ids)
                 or len(set(event_ids)) != len(event_ids)):
             raise ValueError("each sample needs a unique event ID and capture provenance")
-        fields = [f for f in fields if f.dim != SemanticDim.OPAQUE_ID]
         samples = [
             {
                 "status": sample.get("status", "Ok"),
                 **{
-                    section: {name: value for name, value in sample.get(section, {}).items()
-                              if type(value) is int}
+                    section: _normalize_candidate_scalars(sample.get(section, {}))
                     for section in ("in", "out")
                 },
             }
             for sample in samples
         ]
+        samples = _annotate_replay_samples(fields, samples)
         digest = _digest([build_id, complete, sorted(zip(event_ids, samples))])
-        conjectures = [(inv.expl_tag, inv.sample_status, inv.expr, inv.basis)
-                       for inv in self.mine_postconditions(fields, samples)]
+        conjectures = [
+            {
+                "tag": inv.expl_tag,
+                "status": inv.sample_status,
+                "goal": inv.expr,
+                "basis": inv.basis,
+                "applies": inv.applies_fn,
+                "replay_applicability": inv.replay_applicability,
+                "replay_key": inv.replay_key,
+                "replay_guard": inv.replay_guard,
+            }
+            for inv in self.mine_postconditions(fields, samples)
+        ]
         envelope = self.mine_input_envelope(fields, samples)
         for name, (low, high) in sorted(envelope.bounds.items()):
-            conjectures.append((
-                f"observed_range_{name}", "Ok",
-                ["and", ["le", _integer(low), _in(name)], ["le", _in(name), _integer(high)]],
-                envelope.basis,
-            ))
+            conjectures.append({
+                "tag": f"observed_range_{name}",
+                "status": "Ok",
+                "goal": ["and", ["le", _integer(low), _in(name)],
+                         ["le", _in(name), _integer(high)]],
+                "basis": envelope.basis,
+                "applies": None,
+                "replay_applicability": None,
+                "replay_key": None,
+                "replay_guard": None,
+            })
         for left, right in sorted(envelope.pairwise_le):
-            conjectures.append((f"observed_le_{left}_{right}", "Ok",
-                                ["le", _in(left), _in(right)], envelope.basis))
+            conjectures.append({
+                "tag": f"observed_le_{left}_{right}",
+                "status": "Ok",
+                "goal": ["le", _in(left), _in(right)],
+                "basis": envelope.basis,
+                "applies": None,
+                "replay_applicability": None,
+                "replay_key": None,
+                "replay_guard": None,
+            })
 
         candidates = {}
-        for tag, status, goal, basis in conjectures:
+        for conjecture in conjectures:
+            tag = conjecture["tag"]
+            status = conjecture["status"]
+            goal = conjecture["goal"]
+            basis = conjecture["basis"]
+            applies = conjecture["applies"]
+            replay_applicability = conjecture["replay_applicability"]
+            replay_key = conjecture["replay_key"]
+            replay_guard = conjecture["replay_guard"]
             names = sorted(_variables(goal))
             rows = []
             refs = []
             for ref, sample in sorted(zip(event_ids, samples)):
                 if sample["status"] != status:
+                    continue
+                if applies is not None and not applies(sample):
                     continue
                 values = [sample[section].get(name) for section, name in
                           (symbol.split(".", 1) for symbol in names)]
@@ -567,13 +922,27 @@ class DynamicInvariantMiner:
                 for index, row in enumerate(rows)
             ])
             vc_id = f"candidate:{tag}:{_digest([digest, status, goal])}"
+            origin = {
+                "build_id": build_id,
+                "input_digest": digest,
+                "event_ids": refs,
+                "complete": complete,
+                "basis": basis,
+                "sample_status": status,
+            }
+            if replay_applicability is not None:
+                origin["replay"] = {
+                    "applicability": replay_applicability,
+                    "key": replay_key,
+                    "guard": deepcopy(replay_guard),
+                    "event_ids": list(refs),
+                }
             candidates[vc_id] = {
                 "version": 1,
                 "id": vc_id,
                 "scope": "trace",
                 "profile": "QF_LIA",
-                "origin": {"build_id": build_id, "input_digest": digest, "event_ids": refs,
-                           "complete": complete, "basis": basis, "sample_status": status},
+                "origin": origin,
                 "symbols": dict.fromkeys([*names, "sample"], "Int"),
                 "premises": [{"id": "captured_samples", "basis": basis,
                               "ref": f"capture:{digest}", "expr": observed}],
