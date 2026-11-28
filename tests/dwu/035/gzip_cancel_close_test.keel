@@ -1,0 +1,86 @@
+//! Gzip cancellation, sticky failures, and allocation release.
+
+package tests.dwu.d035_gzip_cancel
+
+import std.compress.bounded_stream.gzip_stream.{BoundedError, BoundedLimits,
+    GzipReader, GzipWriter,
+}
+import std.encoding.{ByteString}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+test "gzip cancellation is sticky and releases buffers" {
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    let limits = BoundedLimits.new()
+    let mut writer = GzipWriter.create(limits) catch |_| {
+        assert_msg(false, "writer create failed")
+        return
+    }
+    writer.write(ByteString.from_str("cancel me")) catch |_| {}
+    writer.cancel()
+    assert(match writer.error() {
+        Some(BoundedError.Cancelled) => true,
+        _ => false,
+    })
+    assert(match writer.write(ByteString.from_str("x")) {
+        Err(BoundedError.Cancelled) => true,
+        _ => false,
+    })
+    assert(match writer.finish() {
+        Err(BoundedError.Cancelled) => true,
+        _ => false,
+    })
+    writer.close()
+    writer.close()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+}
+
+test "gzip success close and quota error release" {
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    let limits = BoundedLimits.new()
+    let mut writer = GzipWriter.create(limits) catch |_| { return }
+    writer.write(ByteString.from_str("close after finish")) catch |_| {}
+    writer.finish() catch |_| {}
+    assert(writer.is_finished())
+    writer.close()
+    assert(writer.is_closed())
+    writer.close()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+
+    let mut small = BoundedLimits.new()
+    small.max_compressed_bytes = 1
+    let mut reader = GzipReader.create(small) catch |_| { return }
+    assert(match reader.feed(ByteString.from_str("too large")) {
+        Err(BoundedError.CompressedLimitExceeded) => true,
+        _ => false,
+    })
+    assert(match reader.finish_input() {
+        Err(BoundedError.CompressedLimitExceeded) => true,
+        _ => false,
+    })
+    reader.close()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+}
+
+test "gzip plain close releases buffered compressed input" {
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    let limits = BoundedLimits.new()
+    let mut reader = GzipReader.create(limits) catch |_| { return }
+    reader.feed(ByteString.from_str("partial")) catch |_| {}
+    reader.close()
+    assert(reader.is_closed())
+    assert(match reader.feed(ByteString.from_str("x")) {
+        Err(BoundedError.Closed) => true,
+        _ => false,
+    })
+    reader.close()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+}
