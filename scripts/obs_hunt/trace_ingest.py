@@ -105,6 +105,10 @@ def _native_kind(code):
     return f"native:{code}"
 
 
+def _semantic_ring_kind(kind):
+    return 0x100 <= kind < 0x100 + len(_SEMANTIC)
+
+
 def _json_lines(contents):
     """Recover a partial final line while rejecting malformed interior records."""
     lines = contents.splitlines(keepends=True)
@@ -317,13 +321,14 @@ def normalize_flight_recorder(contents):
         for fallback_seq, (_, record) in enumerate(ordered):
             _, _, request, _, site, worker, kind, flags, obj_id, epoch, value = record
             producer_record = (flags & _PRODUCER_RECORD_VERSION_MASK) == _PRODUCER_RECORD_VERSION_1
+            semantic_record = producer_record or _semantic_ring_kind(kind)
             seq = value if producer_record and explicit else fallback_seq
-            domain = _SEMANTIC_DOMAIN.get(kind) if producer_record else None
+            domain = _SEMANTIC_DOMAIN.get(kind) if semantic_record else None
             obj = _qualified(domain, obj_id, epoch) if domain else None
             event = _event(f"{task}/{seq}", task, seq, _native_kind(kind), obj,
                            source=_source(site, worker, order))
             events.append(event)
-            if producer_record and kind in (0x106, 0x107) and obj is not None and request:
+            if semantic_record and kind in (0x106, 0x107) and obj is not None and request:
                 io_matches[(obj, request)][kind - 0x106].append(event)
     for sends, receives in io_matches.values():
         if len(sends) == len(receives) == 1:

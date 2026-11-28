@@ -306,6 +306,16 @@ class TraceIngestTests(unittest.TestCase):
         gaps = {gap["code"] for gap in report["result"]["evidence"]["gaps"]}
         self.assertIn("missing_task_seq", gaps)
 
+    def test_reserved_semantic_poll_ring_decodes_object_and_peer(self):
+        submit = _RING_RECORD.pack(100, 7, 700, 1, 24, 0, 0x106, 0, 619, 1, 0)
+        complete = _RING_RECORD.pack(110, 7, 700, 1, 27, 0, 0x107, 0, 619, 1, 0)
+        trace = normalize_flight_recorder(
+            _manifest(b"track-a-flight") + _poll([submit, complete]))
+        events = trace["events"]
+        self.assertEqual([event["object"] for event in events], ["io:619@1", "io:619@1"])
+        self.assertEqual(events[1]["peer"], events[0]["id"])
+        self.assertTrue(all(event["source"]["order"] == "fifo" for event in events))
+
     def test_structured_logger(self):
         path = FIXTURES / "structured_trace.jsonl"
         trace = load_trace(path, "std.obs.Logger")
