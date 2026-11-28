@@ -203,7 +203,9 @@ std::string push_cache_bundle(const CacheZones& zones, const CacheRef& ref) {
     const RemovePath pending{zones.cold_shared / "pending" / name};
     publish_cache_file(pending.path, "", false);
     temp.commit(bundles / name, true);
+    sync_cache_directory_chain(bundles);
     publish_cache_file(refs / (ref.client + ".json"), "{\"bundle\":\"" + name + "\"}\n", false);
+    sync_cache_directory_chain(refs);
     cache_io_stats().sequential_bytes += transferred;
     return name;
 }

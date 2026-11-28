@@ -42,6 +42,8 @@ private:
 bool install_cache_file(const std::filesystem::path& staged, const std::filesystem::path& destination,
                         bool immutable);
 void sync_cache_file(const std::filesystem::path& path);
+// Flush directory entries from the given directory up through its ancestors.
+void sync_cache_directory_chain(const std::filesystem::path& path);
 void ensure_cache_directory(const std::filesystem::path& path);
 [[nodiscard]] std::string cache_random_suffix();
 void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true,

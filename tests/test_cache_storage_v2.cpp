@@ -475,7 +475,7 @@ void test_pack_and_virtual_tree(const Commands& cmd) {
 
 void test_bundles(const Commands& cmd) {
     const Environment force("KEEL_TEST_FORCE_ENOLCK", "1");
-    const auto archive = cmd.folder / "bundle-archive";
+    const auto archive = cmd.folder / "new-archive-parent" / "nested" / "bundle-archive";
     std::atomic<bool> done = false;
     auto collector = std::async(std::launch::async, [&] {
         while (!done.load()) {

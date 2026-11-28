@@ -62,6 +62,19 @@ namespace {
     throw fs::filesystem_error(operation, path, code);
 }
 
+#ifndef _WIN32
+void sync_and_close(int fd, const fs::path& path) {
+    int result;
+    do { result = ::fsync(fd); } while (result != 0 && errno == EINTR);
+    const auto error = errno;
+    if (::close(fd) != 0 && result == 0) file_error(path, "close cache file or directory");
+    if (result != 0) {
+        errno = error;
+        file_error(path, "flush cache file or directory");
+    }
+}
+#endif
+
 } // namespace
 
 void ensure_cache_directory(const fs::path& path) {
@@ -177,13 +190,22 @@ void sync_cache_file(const fs::path& path) {
 #else
     const auto fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) file_error(path, "open cache file for flush");
-    int result;
-    do { result = ::fsync(fd); } while (result != 0 && errno == EINTR);
-    const auto error = errno;
-    if (::close(fd) != 0 && result == 0) file_error(path, "close cache file");
-    if (result != 0) {
-        errno = error;
-        file_error(path, "flush cache file");
+    sync_and_close(fd, path);
+#endif
+}
+
+void sync_cache_directory_chain(const fs::path& path) {
+#ifdef _WIN32
+    // install_cache_file uses MOVEFILE_WRITE_THROUGH.
+    (void)path;
+#else
+    // An ancestor that already exists may have been created by an overlapping
+    // publisher or an earlier attempt that failed before syncing it.
+    for (auto dir = fs::canonical(path);; dir = dir.parent_path()) {
+        const auto fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) file_error(dir, "open cache directory for flush");
+        sync_and_close(fd, dir);
+        if (dir == dir.root_path()) break;
     }
 #endif
 }
