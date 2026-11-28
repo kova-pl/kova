@@ -1,0 +1,87 @@
+//! Overflow-safe HPACK integer prefix coding.
+
+package std.http.hpack
+
+import std.bytes.{Bytes, BytesErr}
+import std.encoding.{ByteString}
+
+fn integer_push(output: Bytes, byte: i64) -> Result[void, HpackErr] {
+    output.push_byte(byte as u8) catch |_| { return Err(HpackErr.BufferError) }
+    return Ok(void)
+}
+
+fn integer_prefix_check(prefix_bits: i64) -> bool {
+    return prefix_bits >= 1 && prefix_bits <= 8
+}
+
+pub fn decode_integer(input: ByteString, offset: i64, prefix_bits: i64) -> Result[IntegerValue, HpackErr] {
+    if !integer_prefix_check(prefix_bits) {
+        return Err(HpackErr.InvalidPrefix)
+    }
+    if offset < 0 || offset >= input.len() {
+        return Err(HpackErr.Truncated)
+    }
+    let mask = (1 << prefix_bits) - 1
+    let first = (input.at(offset) orelse { return Err(HpackErr.Truncated) }) as i64
+    let mut value = first & mask
+    let mut cursor = offset + 1
+    if value < mask {
+        return Ok(IntegerValue { value: value, next: cursor })
+    }
+
+    let mut shift = 1
+    while true {
+        if cursor >= input.len() {
+            return Err(HpackErr.Truncated)
+        }
+        let byte = (input.at(cursor) orelse { return Err(HpackErr.Truncated) }) as i64
+        cursor += 1
+        let digit = byte & 127
+        if digit != 0 {
+            if shift > (9223372036854775807 - value) / digit {
+                return Err(HpackErr.IntegerOverflow)
+            }
+            value += digit * shift
+        }
+        if (byte & 128) == 0 {
+            return Ok(IntegerValue { value: value, next: cursor })
+        }
+        if shift > 9223372036854775807 / 128 {
+            return Err(HpackErr.IntegerOverflow)
+        }
+        shift *= 128
+    }
+}
+
+pub fn encode_integer(value: i64, prefix_bits: i64, prefix: i64) -> Result[Bytes, HpackErr] {
+    if !integer_prefix_check(prefix_bits) || value < 0 || prefix < 0 || prefix > 255 {
+        return Err(HpackErr.InvalidPrefix)
+    }
+    let mask = (1 << prefix_bits) - 1
+    let output = Bytes.with_capacity(11) catch |_| { return Err(HpackErr.BufferError) }
+    if value < mask {
+        integer_push(output, (prefix & (255 ^ mask)) | value) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        return Ok(output)
+    }
+
+    let mut remaining = value - mask
+    integer_push(output, (prefix & (255 ^ mask)) | mask) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    while remaining >= 128 {
+        integer_push(output, (remaining % 128) + 128) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        remaining /= 128
+    }
+    integer_push(output, remaining) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(output)
+}

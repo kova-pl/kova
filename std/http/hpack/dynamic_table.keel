@@ -1,0 +1,157 @@
+//! RFC 7541 dynamic header table with FIFO eviction.
+
+package std.http.hpack
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+fn table_entry_size(name: String, value: String) -> i64 {
+    let name_len = byte_len(name)
+    let value_len = byte_len(value)
+    if name_len > 9223372036854775807 - 32 || value_len > 9223372036854775807 - 32 - name_len {
+        return 9223372036854775807
+    }
+    return name_len + value_len + 32
+}
+
+pub fn header_field_size(field: HeaderField) -> i64 {
+    return table_entry_size(field.name, field.value)
+}
+
+// Entries are stored oldest-first. Wire indices count newest-first, so the
+// newest dynamic entry is always 62.
+pub struct DynamicTable {
+    max_size: i64,
+    limit: i64,
+    size: i64,
+    entries: Vec[HeaderField],
+}
+
+impl DynamicTable {
+    pub fn create(max_size: i64) -> DynamicTable {
+        assert_msg(max_size >= 0, "HPACK dynamic table size must be non-negative")
+        return DynamicTable {
+            max_size: max_size,
+            limit: max_size,
+            size: 0,
+            entries: Vec[HeaderField].create(),
+        }
+    }
+
+    pub fn max_size(self) -> i64 { return self.max_size }
+    pub fn limit(self) -> i64 { return self.limit }
+    pub fn size(self) -> i64 { return self.size }
+    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn is_empty(self) -> bool { return self.entries.len() == 0 }
+
+    fn evict_oldest(mut self) -> void {
+        let oldest = self.entries.remove(0) orelse { return }
+        self.size -= header_field_size(oldest)
+        if self.size < 0 { self.size = 0 }
+    }
+
+    fn trim(mut self) -> void {
+        while self.size > self.max_size && self.entries.len() > 0 {
+            self.evict_oldest()
+        }
+    }
+
+    // Index is the HPACK wire index: 62 is newest and 61 is static.
+    pub fn header(self, index: i64) -> Option[HeaderField] {
+        if index < 1 {
+            return None
+        }
+        if index <= 61 {
+            return static_field(index)
+        }
+        let depth = index - 62
+        if depth < 0 || depth >= self.entries.len() {
+            return None
+        }
+        return self.entries.get(self.entries.len() - 1 - depth)
+    }
+
+    // Dynamic-only access; indices are 62, 63, ... with 62 newest.
+    pub fn dynamic_entry(self, index: i64) -> Option[HeaderField] {
+        if index < 62 { return None }
+        return self.header(index)
+    }
+
+    pub fn find_exact(self, name: String, value: String) -> Option[i64] {
+        if static_find_exact(name, value) != None {
+            return static_find_exact(name, value)
+        }
+        let mut depth = 0
+        while depth < self.entries.len() {
+            let field = self.entries.get(self.entries.len() - 1 - depth) orelse { return None }
+            if field.name == name && field.value == value {
+                return Some(62 + depth)
+            }
+            depth += 1
+        }
+        return None
+    }
+
+    pub fn find_name(self, name: String) -> Option[i64] {
+        if static_find_name(name) != None {
+            return static_find_name(name)
+        }
+        let mut depth = 0
+        while depth < self.entries.len() {
+            let field = self.entries.get(self.entries.len() - 1 - depth) orelse { return None }
+            if field.name == name {
+                return Some(62 + depth)
+            }
+            depth += 1
+        }
+        return None
+    }
+
+    pub fn add(mut self, field: HeaderField) -> void {
+        let entry_size = header_field_size(field)
+        if entry_size > self.max_size {
+            self.entries.clear()
+            self.size = 0
+            return
+        }
+        while self.size > self.max_size - entry_size && self.entries.len() > 0 {
+            self.evict_oldest()
+        }
+        self.entries.push(field)
+        self.size += entry_size
+    }
+
+    pub fn set_max_size(mut self, max_size: i64) -> Result[void, HpackErr] {
+        if max_size < 0 {
+            return Err(HpackErr.InvalidTableSizeUpdate)
+        }
+        if max_size > self.limit {
+            return Err(HpackErr.TableSizeExceedsLimit)
+        }
+        self.max_size = max_size
+        self.trim()
+        return Ok(void)
+    }
+
+    // Apply a negotiated SETTINGS_HEADER_TABLE_SIZE limit from the peer.
+    pub fn set_limit(mut self, limit: i64) -> Result[void, HpackErr] {
+        if limit < 0 {
+            return Err(HpackErr.TableSizeExceedsLimit)
+        }
+        self.limit = limit
+        if self.max_size > limit {
+            self.max_size = limit
+            self.trim()
+        }
+        return Ok(void)
+    }
+
+    pub fn clear(mut self) -> void {
+        self.entries.clear()
+        self.size = 0
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}
