@@ -3,6 +3,7 @@
 package tests.dwu_066
 
 import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.capability.{
     Dir,
@@ -18,6 +19,7 @@ import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
 import std.os.{env_get, pid}
 import std.path.components.{PathView}
 
+extern "c" fn dwu066_handle_reallocations() -> i64
 extern "c" fn dwu066_reject_next_dir_sync(test_case: i32) -> void
 extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
@@ -458,6 +460,54 @@ fn check_backend_lifetime(root: String) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_handle_reuse(root: String) -> Result[void, FsError] {
+    let fs = try OsFs.rooted(root)
+    defer fs.destroy()
+    let path = PathView.posix("stable.txt")
+    let read = OpenOptions.read_only()
+    let directory = PathView.posix("data")
+    let initial_allocations = unsafe { dwu066_handle_reallocations() }
+    let live = Vec[File].create()
+    defer live.destroy()
+    let mut index = 0
+    while index < 16 {
+        live.push(try fs.open(path, read))
+        index += 1
+    }
+    let stale_file = live.index_get(0)
+    let kept_file = live.index_get(1)
+    let stale_dir = try fs.open_dir(directory)
+    try fs.close_file(stale_file)
+    try fs.close_dir(stale_dir)
+
+    let growth_allocations = unsafe { dwu066_handle_reallocations() }
+    assert_eq(growth_allocations > initial_allocations, true)
+    index = 0
+    while index < 4096 {
+        let file = try fs.open(path, read)
+        let dir = try fs.open_dir(directory)
+        assert_eq(file.token() != stale_file.token(), true)
+        assert_eq(dir.token() != stale_dir.token(), true)
+        expect_error(fs.sync_file(stale_file), FsError.Closed)
+        expect_error(fs.sync_dir(stale_dir), FsError.Closed)
+        expect_error(fs.close_file(File.from_token(dir.token())), FsError.InvalidHandle)
+        expect_error(fs.close_dir(Dir.from_token(file.token())), FsError.InvalidHandle)
+        try fs.close_file(stale_file)
+        try fs.close_dir(stale_dir)
+        let data = try fs.read_at(file, 0, 1)
+        assert_eq(data.len(), 1)
+        data.destroy()
+        try fs.close_file(file)
+        try fs.close_dir(dir)
+        index += 1
+    }
+    assert_eq(unsafe { dwu066_handle_reallocations() }, growth_allocations)
+    let data = try fs.read_at(kept_file, 0, 6)
+    defer data.destroy()
+    assert_eq(data.len(), 6)
+    return Ok(void)
+}
+
 struct ReentrantAllocator {
     quota: QuotaArenaMgr,
     probe: OsFs,
@@ -656,6 +706,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_confinement(fs)
     try check_errors(fs)
     try check_backend_lifetime(root)
+    try check_handle_reuse(root)
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
     try check_zero_size_read(fs)

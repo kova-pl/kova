@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -19,6 +21,17 @@ static bool fail_readdir;
 static bool yielded_entry;
 static bool occupy_rename;
 static bool move_parent;
+
+static int64_t handle_reallocations;
+
+void *dwu066_realloc(void *storage, size_t size) {
+    ++handle_reallocations;
+    return realloc(storage, size);
+}
+
+int64_t dwu066_handle_reallocations(void) {
+    return handle_reallocations;
+}
 
 static int dir_sync_error;
 

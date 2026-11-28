@@ -25,45 +25,63 @@
 // Values shared with entry_kind in os.keel.
 enum { ENTRY_FILE = 1, ENTRY_DIRECTORY, ENTRY_SYMLINK, ENTRY_OTHER };
 
+// Positive tokens pack the backend ID, slot generation, and slot index.
+enum { SLOT_BITS = 16, GENERATION_BITS = 27, SLOT_COUNT = 1U << SLOT_BITS };
+static const uint32_t max_generation = (1U << GENERATION_BITS) - 1;
+static const int64_t max_backend_id = INT64_MAX >> (SLOT_BITS + GENERATION_BITS);
+enum { FILE_HANDLE, DIR_HANDLE, HANDLE_KINDS };
+
+struct handle {
+    int fd;
+    uint32_t generation;
+    uint32_t next_free;
+    bool directory;
+    bool readable;
+    bool writable;
+};
+
 struct backend {
     int64_t id;
     struct backend *next;
+    struct handle *handles;
+    uint32_t len;
+    uint32_t capacity;
+    uint32_t free_head[HANDLE_KINDS];
+    bool exhausted[HANDLE_KINDS];
 };
 
-// Hold the lock throughout an operation. Copies can check liveness without
-// dereferencing freed state, and destruction waits for in-flight operations.
+// The registry lets copies check liveness before touching backend state.
+// The operation may use the record until it releases this lock.
 static pthread_mutex_t backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct backend *backends;
 static int64_t last_id;
 
-int64_t keel_confined_fs_token(void) {
-    return last_id == INT64_MAX ? 0 : ++last_id;
-}
-
 int64_t keel_confined_fs_register(void) {
-    struct backend *entry = malloc(sizeof(*entry));
+    struct backend *entry = calloc(1, sizeof(*entry));
     if (!entry) return 0;
+    for (size_t i = 0; i < HANDLE_KINDS; ++i) entry->free_head[i] = SLOT_COUNT;
 
     pthread_mutex_lock(&backend_lock);
-    int64_t id = keel_confined_fs_token();
-    if (id) {
-        entry->id = id;
-        entry->next = backends;
-        backends = entry;
+    if (last_id == max_backend_id) {
+        pthread_mutex_unlock(&backend_lock);
+        free(entry);
+        return 0;
     }
+    int64_t id = ++last_id;
+    entry->id = id;
+    entry->next = backends;
+    backends = entry;
     pthread_mutex_unlock(&backend_lock);
-
-    if (!id) free(entry);
     return id;
 }
 
-bool keel_confined_fs_enter(int64_t id) {
+int64_t keel_confined_fs_enter(int64_t id) {
     pthread_mutex_lock(&backend_lock);
-    for (const struct backend *entry = backends; entry; entry = entry->next) {
-        if (entry->id == id) return true;
+    for (struct backend *entry = backends; entry; entry = entry->next) {
+        if (entry->id == id) return (intptr_t)entry;
     }
     pthread_mutex_unlock(&backend_lock);
-    return false;
+    return 0;
 }
 
 void keel_confined_fs_leave(void) {
@@ -75,12 +93,93 @@ void keel_confined_fs_retire(int64_t id) {
     while ((*entry)->id != id) entry = &(*entry)->next;
     struct backend *retired = *entry;
     *entry = retired->next;
+    for (uint32_t i = 0; i < retired->len; ++i) {
+        if (retired->handles[i].fd >= 0) close(retired->handles[i].fd);
+    }
+    free(retired->handles);
     free(retired);
 }
 
 static int fail(int error) {
     errno = error;
     return -1;
+}
+
+// Make space before any OS open that can create or truncate a file.
+static bool reserve_handle(struct backend *backend, bool directory) {
+    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
+    if (backend->free_head[kind] != SLOT_COUNT) return true;
+    if (backend->exhausted[kind] || backend->len == SLOT_COUNT) return false;
+    if (backend->len < backend->capacity) return true;
+
+    uint32_t capacity = backend->capacity ? backend->capacity * 2 : 8;
+    struct handle *handles = realloc(backend->handles, capacity * sizeof(*handles));
+    if (!handles) return false;
+    backend->handles = handles;
+    backend->capacity = capacity;
+    return true;
+}
+
+static int64_t install_handle(struct backend *backend, int fd, bool directory,
+                              bool readable, bool writable) {
+    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
+    uint32_t index = backend->free_head[kind];
+    uint32_t generation = 1;
+    if (index == SLOT_COUNT) {
+        index = backend->len++;
+    } else {
+        struct handle *previous = &backend->handles[index];
+        backend->free_head[kind] = previous->next_free;
+        generation = previous->generation + 1;
+    }
+    backend->handles[index] = (struct handle){
+        .fd = fd, .generation = generation, .directory = directory,
+        .readable = readable, .writable = writable,
+    };
+    return (backend->id << (SLOT_BITS + GENERATION_BITS)) | ((int64_t)generation << SLOT_BITS) | index;
+}
+
+static struct handle *find_handle(struct backend *backend, int64_t token, bool directory) {
+    if (token > 0 && (token >> (SLOT_BITS + GENERATION_BITS)) == backend->id) {
+        uint32_t index = (uint32_t)token & (SLOT_COUNT - 1);
+        uint32_t generation = (uint32_t)(token >> SLOT_BITS) & max_generation;
+        if (index < backend->len) {
+            struct handle *handle = &backend->handles[index];
+            if (handle->directory == directory && generation != 0 && generation <= handle->generation) {
+                if (generation == handle->generation && handle->fd >= 0) return handle;
+                errno = EBADF;
+                return NULL;
+            }
+        }
+    }
+    errno = EINVAL;
+    return NULL;
+}
+
+int32_t keel_confined_fs_get_handle(int64_t address, int64_t token, bool directory,
+                                    bool read, bool write) {
+    struct backend *backend = (struct backend *)(intptr_t)address;
+    struct handle *handle = find_handle(backend, token, directory);
+    if (!handle) return -1;
+    if ((read && !handle->readable) || (write && !handle->writable)) return fail(EACCES);
+    return handle->fd;
+}
+
+int32_t keel_confined_fs_close_handle(int64_t address, int64_t token, bool directory) {
+    struct backend *backend = (struct backend *)(intptr_t)address;
+    struct handle *handle = find_handle(backend, token, directory);
+    if (!handle) return errno == EBADF ? 0 : -1;
+    close(handle->fd);
+    handle->fd = -1;
+    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
+    if (handle->generation == max_generation) {
+        // A generation must never wrap, and churn must stop growing the table.
+        backend->exhausted[kind] = true;
+    } else {
+        handle->next_free = backend->free_head[kind];
+        backend->free_head[kind] = (uint32_t)(handle - backend->handles);
+    }
+    return 0;
 }
 
 static int close_failed(int fd, int error) {
@@ -226,8 +325,12 @@ int32_t keel_confined_fs_root(const char *root) {
     return fd;
 }
 
-int32_t keel_confined_fs_open_dir(int32_t root, const char *path) {
-    return resolve(root, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+int64_t keel_confined_fs_open_dir(int64_t address, int32_t root, const char *path) {
+    struct backend *backend = (struct backend *)(intptr_t)address;
+    if (!reserve_handle(backend, true)) return fail(EMFILE);
+    int fd = resolve(root, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    return install_handle(backend, fd, true, false, false);
 }
 
 int64_t keel_confined_fs_read_at(int32_t fd, uint8_t *data, int64_t count, int64_t offset) {
@@ -264,8 +367,10 @@ int32_t keel_confined_fs_metadata(int32_t root, const char *path, uint8_t *size)
     return entry.kind;
 }
 
-int32_t keel_confined_fs_open_file(int32_t root, const char *path, bool read,
-                                  bool write, bool create, bool exclusive, bool truncate) {
+int64_t keel_confined_fs_open_file(int64_t address, int32_t root, const char *path,
+                                  bool read, bool write, bool create, bool exclusive, bool truncate) {
+    struct backend *backend = (struct backend *)(intptr_t)address;
+    if (!reserve_handle(backend, false)) return fail(EMFILE);
     struct entry_info entry;
     if (path_info(root, path, &entry) == 0) {
         if (entry.kind == ENTRY_SYMLINK) return fail(ELOOP);
@@ -291,7 +396,7 @@ int32_t keel_confined_fs_open_file(int32_t root, const char *path, bool read,
     if (fstat(fd, &info) < 0) return close_failed(fd, errno);
     if (!S_ISREG(info.st_mode)) return close_failed(fd, EISDIR);
     if (truncate && ftruncate(fd, 0) < 0) return close_failed(fd, errno);
-    return fd;
+    return install_handle(backend, fd, false, read, write);
 }
 
 // These system calls lack a portable way to pin nested parent ancestry.

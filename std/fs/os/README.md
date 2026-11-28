@@ -28,7 +28,12 @@ destination.
 ## Handles and limits
 
 `File` and `Dir` are opaque tokens issued by one backend. File tokens retain
-the access rights granted at open. `read_at` returns an owned buffer,
+the access rights granted at open. The backend reuses closed handle slots.
+Each slot's generation keeps previously issued tokens closed. Handle storage
+tracks peak use across file and directory handles. The token space allows
+65,536 slots per backend and 1,048,575 backend IDs per process. Exhausted
+IDs or generations produce `FsError.LimitExceeded`.
+`read_at` returns an owned buffer,
 including for empty reads. `read_dir` returns a move-only snapshot or an
 error if the directory exceeds the caller's entry limit or enumeration fails.
 
