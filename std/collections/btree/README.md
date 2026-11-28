@@ -7,13 +7,13 @@ collapse preserve ordered traversal and uniform leaf depth.
 
 ## Import
 
-```keel
+```kova
 import std.collections.btree.{BTreeMap, BTreeSet}
 ```
 
 Keys implement `BTreeKey.compare`:
 
-```keel
+```kova
 pub trait BTreeKey {
     fn compare(self, other: Self) -> i64
 }
@@ -35,17 +35,23 @@ Core operations:
 - `first_key`, `last_key`, `min`, `max`.
 - `first_ge`, `first_gt`, `last_le`, `last_lt`.
 - `range(start, end)` is half-open; `range_inclusive(start, end)` is closed.
-- `entries`, `keys`, `values`, `iter_len`, and `iter_get` visit ascending order.
+- `entries`, `keys`, and `values` return ascending snapshots.
+- `iter_get(index)` selects an entry by its zero-based ascending rank.
 - `validate` checks key ordering, separator bounds, node occupancy, child
-  counts, entry count, and uniform leaf depth.
+  counts, subtree lengths, and uniform leaf depth.
 
-Lookup is O(log n). `entries`, `keys`, and `values` allocate an owned `Vec`
-snapshot; destroy that vector after its last use.
+Lookup and rank selection take O(log n). Destroy snapshot vectors after their
+last use. Each native `for entry in map` loop uses an independent,
+allocation-free cursor and checks the shared version before fetching the next
+entry. Inserting a new key, removing an existing key, or clearing a nonempty
+map invalidates active cursors, including cursors on aliases. Replacing a
+value preserves active cursors. For manual traversal, call `next()` on a
+mutable copy of the map. Use `len()` for the entry count.
 
 ## Ownership
 
-Stored keys and values are ordinary Keel value copies. A map copy shares the
-node arena and state header with every other copy. Mutations through one copy
+Stored keys and values are ordinary Kovar value copies. A map copy shares the
+node and state vectors with every other copy. Mutations through one copy
 are visible through the others, so callers must serialize use.
 
 Call exactly one of these after the last use of every map copy:
@@ -58,11 +64,13 @@ Call exactly one of these after the last use of every map copy:
 `clear` retains recyclable node capacity. `clear_with`, `clear_with_keyed`, and
 `clear_keys_with` add explicit cleanup callbacks before clearing.
 
-Inside `with (mem: arena)`, the map's vectors may be arena-backed. The map,
-its arena-backed keys and values, and every alias of the map must remain inside
-the arena lifetime. Evacuate long-lived data before destroying the arena.
-`is_arena_backed()` reports whether the map's node or free-list storage belongs
-to an arena.
+The map's vectors use its creation allocator for all nodes, including nodes
+added during a split. `is_arena_backed()` reports whether that storage belongs
+to an arena. Keep the map and its aliases within that arena's lifetime.
+Stored keys and values must remain valid for as long as the map uses them.
+For evacuable maps, `arena.evacuate(map)` copies the structure and live entries
+to the destination scope. A split reserves space before changing the tree,
+so a caught allocation trap preserves the map.
 
 ## BTreeSet
 
@@ -81,7 +89,8 @@ order:
 4. `keelc` on `PATH`
 
 Fixtures cover a 6,000-operation differential model, split/merge/rebalance
-invariants, ordered queries and ranges, string keys, set behavior, and explicit
-ownership callbacks. Temporary compiler state is removed on exit.
+invariants, ordered queries and ranges, string keys, set behavior, ownership
+callbacks, allocator scope, evacuation, allocation failure, and iterator
+invalidation. The runner removes temporary compiler state on exit.
 
 See `btree_contract.kova` for the reference-only Kovar surface.
