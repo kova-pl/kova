@@ -3929,6 +3929,9 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
 
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
     let catching: bool = op == 23
+    if catching && at_kw(st, "match") {
+        return parse_catch_match(st, pos, lhs, ty)
+    }
     let base: i64 = var_count(st)
     if catching {
         flow_value_use(st, pos, lhs, ty, 9)
@@ -6121,7 +6124,11 @@ fn pattern_match_branch(arms: i64, index: i64, prefix: String, result_type: Stri
 }
 
 fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: bool) -> String {
-    let mut fallback: String = ""
+    return lower_pattern_match_or(plans, arms, "", result_type, value_mode)
+}
+
+fn lower_pattern_match_or(plans: i64, arms: i64, initial_fallback: String, result_type: String, value_mode: bool) -> String {
+    let mut fallback: String = initial_fallback
     let mut i: i64 = ivec_len(plans)
     while i > 0 {
         i -= 1
@@ -6149,6 +6156,296 @@ fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: b
         }
     }
     return fallback
+}
+
+fn narrow_catch_error_fallback(st: CompilerState, error_ty: i64, rem_err_ty: i64,
+    remaining_members: i64, rem_res_ty: i64, err_subject: String) -> String {
+    let rem_res_kir: String = ty_to_kir(st, rem_res_ty)
+    if error_ty == rem_err_ty {
+        return "(wrap err " ++ rem_res_kir ++ " " ++ err_subject ++ ")"
+    }
+    let rem_err_kir: String = ty_to_kir(st, rem_err_ty)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(match_expr " ++ rem_res_kir ++ " " ++ err_subject)
+    let mut m: i64 = 0
+    while m < ivec_len(remaining_members) {
+        let member: i64 = ivec_get(remaining_members, m)
+        let src_tag: i64 = error_member_index(st, error_ty, member)
+        let m_name: String = aggregate_name(st, member)
+        let v_names: i64 = member_names(st, member)
+        let v_types: i64 = member_types(st, member)
+        let mut v: i64 = 0
+        while v < ivec_len(v_types) {
+            let payloads: i64 = ivec_get(v_types, v)
+            let mut pat: String = "errunion:" ++ i64_text(src_tag) ++ ":" ++ m_name ++ ":" ++ i64_text(v)
+            let enum_buf: i64 = buf_new()
+            buf_push_str(enum_buf, "(enum " ++ m_name ++ " " ++ svec_get(v_names, v) ++ " " ++ i64_text(v))
+            let mut p: i64 = 0
+            while p < ivec_len(payloads) {
+                let binder: String = new_temporary(st)
+                let sep: String = if p == 0 { ":" } else { "," }
+                pat = pat ++ sep ++ binder ++ ":" ++ ty_to_kir(st, ivec_get(payloads, p))
+                buf_push_str(enum_buf, " (var " ++ binder ++ ")")
+                p += 1
+            }
+            buf_push_str(enum_buf, ")")
+            let mut rem_val: String = buf_as_str(enum_buf)
+            if aggregate_kind(st, rem_err_ty) == 6 {
+                let dst_tag: i64 = error_member_index(st, rem_err_ty, member)
+                rem_val = "(widen " ++ rem_err_kir ++ " " ++ i64_text(dst_tag) ++ " " ++ rem_val ++ ")"
+            }
+            buf_push_str(out, " (arm " ++ pat ++ " (wrap err " ++ rem_res_kir ++ " " ++ rem_val ++ "))")
+            v += 1
+        }
+        m += 1
+    }
+    buf_push_str(out, " (default " ++ pattern_unreachable_value(st, rem_res_ty) ++ "))")
+    return buf_as_str(out)
+}
+
+fn parse_catch_match(st: CompilerState, pos: i64, lhs: String, ty: i64) -> String {
+    advance(st)
+    if !expect_kind(st, 123, "`{` after `catch match`") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut payload: i64 = -1
+    let mut error_ty: i64 = -1
+    if aggregate_kind(st, ty) == 5 {
+        payload = type_component(st, ty, 0)
+        error_ty = type_component(st, ty, 1)
+    } else if ty >= 0 {
+        report_error_at(st, pos, "E0207", "`catch match` requires a Result operand")
+    }
+    if error_ty == 3 {
+        report_error_at(st, pos, "E0202", "cannot match a void error in `catch match`")
+    }
+    flow_value_use(st, pos, lhs, ty, 9)
+    let ok_flow: i64 = flow_split(st, "")
+    let err_name: String = new_temporary(st)
+    let err_subject: String = "(var " ++ err_name ++ ")"
+    let origin: i64 = island_value_origin(st, ty, lhs)
+    let plans: i64 = ivec_new()
+    let coverage: i64 = ivec_new()
+    let routes: i64 = ivec_new()
+    let arm_exits_list: i64 = ivec_new()
+    let arms: i64 = operand_list()
+    let match_flow: i64 = flow_match_start(st, err_subject)
+    let mut missing: String = ""
+    if error_ty >= 0 && error_ty != 3 {
+        missing = coverage_missing(st, coverage, error_ty)
+    }
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let errors: i64 = error_count(st)
+        let arm_pos: i64 = cur_pos(st)
+        let base: i64 = var_count(st)
+        flow_match_arm(st, match_flow)
+        let group: PatternGroup = parse_pattern_group(st, error_ty, err_subject)
+        let keys: i64 = group.keys
+        let nodes: i64 = group.nodes
+        if error_count(st) != errors {
+            restore_vars(st, base)
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let guarded: bool = consume_kw(st, "if")
+        let _commit_move: bool = register_pattern_bindings(st, group.bindings)
+        let mut local: i64 = base
+        while origin != 0 && local < var_count(st) {
+            ivec_set(st.var_island_origins, local, origin)
+            local += 1
+        }
+        let mut guard: String = ""
+        if guarded {
+            activate_pattern_bindings(st, group.bindings, base, true)
+            let guard_pos: i64 = cur_pos(st)
+            let depth: i64 = read_state_cell(st.guard_depth)
+            write_state_cell(st.guard_depth, depth + 1)
+            guard = parse_scoped_expr(st, 2)
+            write_state_cell(st.guard_depth, depth)
+            let _bool: bool = require_type(st, guard_pos, 2, get_last_ty(st), "match guard")
+        }
+        if !expect_kind(st, 21, "`=>` after the pattern") {
+            restore_vars(st, base)
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        flow_match_guard(st, match_flow, guard)
+        activate_pattern_bindings(st, group.bindings, base, false)
+        if error_ty >= 0 && error_ty != 3 {
+            let mut i: i64 = 0
+            let mut reachable: bool = false
+            while i < ivec_len(nodes) && !reachable {
+                reachable = pattern_solution(st, coverage, error_ty, ivec_get(nodes, i)) != 0
+                i += 1
+            }
+            if str_eq(missing, "") || !reachable {
+                report_error_at(st, arm_pos, "E0847", "unreachable match arm")
+            }
+            if !guarded {
+                i = 0
+                while i < ivec_len(nodes) {
+                    let _covered: i64 = ivec_push(coverage, coverage_type_vector(ivec_get(nodes, i)))
+                    i += 1
+                }
+                missing = coverage_missing(st, coverage, error_ty)
+            }
+        }
+        set_block_exit(st, false)
+        parse_typed_branch(st, arms, payload, 1)
+        let exited: bool = block_exits(st)
+        let arm_idx: i64 = ivec_len(plans)
+        let tails: i64 = ivec_get(arms, 0)
+        let types: i64 = ivec_get(arms, 2)
+        let arm_tail: String = svec_get(tails, arm_idx)
+        if !exited && payload >= 0 && payload != 3 {
+            set_last_ty(st, ivec_get(types, arm_idx))
+            if str_eq(arm_tail, "") {
+                let _req: bool = require_type(st, arm_pos, payload, 3, "catch match arm")
+            } else {
+                let coerced: String = coerce_value(st, arm_pos, payload, arm_tail, "catch match arm")
+                svec_set(tails, arm_idx, coerced)
+                ivec_set(types, arm_idx, get_last_ty(st))
+            }
+        }
+        flow_exit_bindings(st, base, arm_pos)
+        flow_match_arm_end(st, match_flow)
+        restore_vars(st, base)
+
+        let mut selection: String = ""
+        let mut condition: String = svec_get(group.conditions, 0)
+        let mut selector: String = "(int 0)"
+        if svec_len(group.conditions) > 1 {
+            let local_sel: String = new_temporary(st)
+            selection = " (let " ++ local_sel ++ " i64 " ++ pattern_selector(group.conditions) ++ ")"
+            selector = "(var " ++ local_sel ++ ")"
+            condition = "(bin >= " ++ selector ++ " (int 0))"
+        }
+        let plan: i64 = svec_new()
+        let _selection: i64 = svec_push(plan, selection)
+        let _condition: i64 = svec_push(plan, condition)
+        let _bindings: i64 = svec_push(plan, pattern_bindings_kir(st, group.bindings, selector))
+        let _guard: i64 = svec_push(plan, guard)
+        let _plan: i64 = ivec_push(plans, plan)
+        let _route: i64 = ivec_push(routes, keys)
+        let _exited: i64 = ivec_push(arm_exits_list, if exited { 1 } else { 0 })
+        let comma: bool = consume_kind(st, 44)
+        while consume_kind(st, 59) {}
+        if peek_kind(st) != 125 && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) && !comma {
+            report_error_at(st, cur_pos(st), "E0101", "expected `,` between match arms")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after catch match arms")
+    if payload < 0 || error_ty < 0 || error_ty == 3 {
+        flow_pattern_match_end(st, match_flow, routes)
+        flow_join(st, ok_flow)
+        set_last_ty(st, payload)
+        set_block_exit(st, false)
+        return "(void)"
+    }
+    if str_eq(missing, "") {
+        if ivec_len(plans) == 0 {
+            report_error_at(st, pos, "E0846", "empty `catch match`")
+        }
+        flow_pattern_match_end(st, match_flow, routes)
+        flow_join(st, ok_flow)
+        let handler: String = lower_pattern_match(plans, arms, ty_to_kir(st, payload), payload != 3)
+        set_last_ty(st, payload)
+        set_block_exit(st, false)
+        return "(catch " ++ lhs ++ " " ++ err_name ++ " " ++ ty_to_kir(st, error_ty) ++ " " ++ handler ++ ")"
+    }
+    flow_match_arm(st, match_flow)
+    flow_match_guard(st, match_flow, "")
+    flow_match_arm_end(st, match_flow)
+    let wild_keys: i64 = svec_new()
+    let _wild: i64 = svec_push(wild_keys, "_")
+    let _wild_route: i64 = ivec_push(routes, wild_keys)
+    flow_pattern_match_end(st, match_flow, routes)
+    flow_join(st, ok_flow)
+
+    let ret: i64 = read_state_cell(st.return_ty)
+    if aggregate_kind(st, ret) != 5 {
+        report_error_at(st, pos, "E0846",
+            "non-exhaustive `catch match`; unhandled error `" ++ missing ++ "` requires a `Result` return type")
+        set_last_ty(st, payload)
+        set_block_exit(st, false)
+        return pattern_unreachable_value(st, payload)
+    }
+    let remaining_members: i64 = ivec_new()
+    let mut rem_err_ty: i64 = error_ty
+    if aggregate_kind(st, error_ty) == 6 {
+        let all_members: i64 = member_types(st, error_ty)
+        let mut m_idx: i64 = 0
+        while m_idx < ivec_len(all_members) {
+            let member: i64 = ivec_get(all_members, m_idx)
+            if !str_eq(coverage_missing(st, coverage, member), "") {
+                let _keep: i64 = ivec_push(remaining_members, member)
+            }
+            m_idx += 1
+        }
+        if ivec_len(remaining_members) == 1 {
+            rem_err_ty = ivec_get(remaining_members, 0)
+        } else {
+            rem_err_ty = intern_type(st, pos, 6, remaining_members)
+        }
+    } else {
+        let _single: i64 = ivec_push(remaining_members, error_ty)
+    }
+    let target_err: i64 = type_component(st, ret, 1)
+    if !can_widen_error(st, target_err, rem_err_ty) && aggregate_kind(st, rem_err_ty) == 6 {
+        let mut culprit: String = missing
+        let mut c_idx: i64 = 0
+        while c_idx < ivec_len(remaining_members) {
+            let rem_m: i64 = ivec_get(remaining_members, c_idx)
+            if !can_widen_error(st, target_err, rem_m) {
+                culprit = coverage_missing(st, coverage, rem_m)
+                break
+            }
+            c_idx += 1
+        }
+        report_error_at(st, pos, "E0846",
+            "unhandled error `" ++ culprit ++ "` in `catch match` is not covered by return type `" ++
+            type_name(st, ret) ++ "`")
+        set_last_ty(st, payload)
+        set_block_exit(st, false)
+        return pattern_unreachable_value(st, payload)
+    }
+    let rem_res_ty: i64 = result_type(st, pos, payload, rem_err_ty)
+    let rem_res_kir: String = ty_to_kir(st, rem_res_ty)
+    let tails: i64 = ivec_get(arms, 0)
+    let bodies: i64 = ivec_get(arms, 1)
+    let mut a: i64 = 0
+    while a < ivec_len(plans) {
+        if ivec_get(arm_exits_list, a) == 0 {
+            let t: String = svec_get(tails, a)
+            if payload == 3 {
+                if !str_eq(t, "") {
+                    svec_set(bodies, a, svec_get(bodies, a) ++ " (expr " ++ t ++ ")")
+                }
+                svec_set(tails, a, "(wrap ok " ++ rem_res_kir ++ " (void))")
+            } else {
+                svec_set(tails, a, "(wrap ok " ++ rem_res_kir ++ " " ++ t ++ ")")
+            }
+        }
+        a += 1
+    }
+    let fallback_err: String = narrow_catch_error_fallback(
+        st, error_ty, rem_err_ty, remaining_members, rem_res_ty, err_subject)
+    let matched_or_err: String = lower_pattern_match_or(plans, arms, fallback_err, rem_res_kir, true)
+    let mut ok_bind: String = "_"
+    let mut ok_val: String = "(void)"
+    if payload != 3 {
+        ok_bind = new_temporary(st)
+        ok_val = "(var " ++ ok_bind ++ ")"
+    }
+    let narrowed: String = "(match_expr " ++ rem_res_kir ++ " " ++ lhs ++
+        " (arm ok:" ++ ok_bind ++ ":" ++ ty_to_kir(st, payload) ++ " (wrap ok " ++ rem_res_kir ++ " " ++ ok_val ++ "))" ++
+        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, error_ty) ++ " " ++ matched_or_err ++ "))"
+    set_last_ty(st, rem_res_ty)
+    set_block_exit(st, false)
+    return lower_try_result(st, pos, pos, narrowed, "`catch match`")
 }
 
 fn parse_match(st: CompilerState, mode: i64) -> String {

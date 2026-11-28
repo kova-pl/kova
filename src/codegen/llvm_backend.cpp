@@ -5451,7 +5451,22 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
 #endif
+    arg_storage.push_back("--as-needed");
+    arg_storage.push_back("-lm");
     arg_storage.push_back("-lc");
+    const std::string libgcc_s = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib64/libgcc_s.so.1",
+        "/lib64/libgcc_s.so.1",
+        "/usr/lib/libgcc_s.so.1",
+    });
+    if (!libgcc_s.empty()) {
+        arg_storage.push_back("--as-needed");
+        arg_storage.push_back(libgcc_s);
+    }
     if (!crtn.empty()) arg_storage.push_back(crtn);
 
     std::vector<const char*> args;
