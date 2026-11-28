@@ -6,7 +6,7 @@
 
 本目录参照 [Go Documentation](https://go.dev/doc/) 与 [The Rust Bookshelf](https://doc.rust-lang.org/) 的组织方式，提供从入门教程、专题深潜、工程惯用法到底层编译器规范的完整文档矩阵。
 
-> **v1.0 交付与消融收敛说明**：`keelc` v1.0 已完成全量自举与 **RFC-0001 至 RFC-0008** 全部 8 项扩展能力落地（`57/57` CTest、`506/506` Stage-1 一致性、`13/13` LSP stdio、`stage2 == stage3` 字节级自举）。默认 v1.0 核心收敛为 **MVS + Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程 + 24B German `String` + Stage-1 单前端 + 零开销全命中 CAS**；Tier 2 `Region` / Tier 3 `Pinned` / `io_uring`、UI/View/Dev（`-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）、`keel-obsd` 与 AI WASM `--apply-plan` 作为可选模块化能力按需启用，非 UI 工程零额外开销。
+> **v0.2.0 / v1.0 核心编译器交付与外围生态拆分说明**：`keelc 0.2.0` 已完成 **Stage-1 唯一前端 + Stage-2 自举固定点**（`46/46` CTest、`stage2 == stage3` 字节级自举、Stage-0 C++ 零残留审计通过、`package_release.sh` 核心包验证通过）。核心仓库聚焦 **MVS + Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程 + 24B German `String` + Stage-1 单前端 + 零开销全局 CAS + `keel-obsd` + WASM/WASI P2**；脚本扩展、数据库驱动与 UI/View/Dev 预览栈已分别拆分为独立外围仓库 **`jihuayu/keel-script`**、**`jihuayu/keel-data`** 与 **`jihuayu/keel-ui`**。
 > **网页版阅读提示**：交互式网页文档已独立发布在仓库的 `gh-pages` 分支（适配 GitHub Pages），提供左侧目录树、全文即时搜索、明/暗/护眼主题切换以及分栏对照的“实例学 Keel”浏览体验。
 
 ## 一、从哪里开始阅读？

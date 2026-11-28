@@ -10,7 +10,9 @@
 
 ## v1.0 已交付核心能力与架构收敛
 
-> **全量门禁验证通过（`35c597d` / `3f97e3d`）**：**57/57 CTest PASS · `stage2 == stage3` 字节级自举固定点 · 506/506 Stage-1 一致性门禁（228 双端 + 0 Stage-0 独有 + 227 Stage-1 独有 + 31 fmt + 9 metadata + 11 specialized） · 13/13 LSP stdio · 全部 8 项 RFC（RFC-0001 至 RFC-0008）已实装**
+> **全量门禁验证通过（`v0.2.0` · `62476f2b`）**：**46/46 CTest PASS · `stage2 == stage3` 字节级自举固定点（Stage-1 唯一前端 + Stage-2 自举）· Stage-0 C++ 零残留审计通过 · 13/13 LSP stdio · `package_release.sh` 核心包验证通过 · 全部 8 项 RFC（RFC-0001 至 RFC-0008）已实装**
+>
+> **外围生态独立仓库**：脚本扩展（`jihuayu/keel-script`）、数据库驱动（`jihuayu/keel-data`）与 UI/View/Dev 预览栈（`jihuayu/keel-ui`）已从核心编译器仓库拆分为独立项目。
 
 ### 默认 v1.0 核心 vs 可选按需模块（消融收敛）
 - **默认 v1.0 核心（零额外体积/构建税）**：可变值语义（MVS）+ Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程运行时 + 24B German `String`（`<= 23B` SSO 零分配）+ Stage-1 自举单前端（冻结 Stage-0 C++ 自举种子）+ 零开销全命中全局 CAS（跳过文本 KIR 物化：500 包 Worktree-2 **16/16 CGU 命中，`kir_deserialize_us = 0`**，9/9 缓存自测通过）。
@@ -166,3 +168,13 @@ bash scripts/package_release.sh build/macos-arm64-release v1.0.0
 | **50 包** | 16,244 LOC | 320.6 ms | **111.1 ms** | 273.1 ms | **85.3 ms** |
 | **200 包** | 64,997 LOC | 993.5 ms | **299.0 ms** | 945.7 ms | **214.6 ms** |
 | **500 包** | 162,506 LOC | 2,641.9 ms | **777.2 ms**（< 1s） | 2,522.6 ms | **586.4 ms**（< 1s） |
+
+### `v0.2.0` 空载 3 轮基准摘要（`62476f2b` · Apple M2 Max）
+
+- **B7（JSON & CoW）**：50,000 条 JSON 记录 **218,149 rec/s**（235.989 ms）；`shared_read` **116.58M ops/s**；`fork_write` **6.67M ops/s**（所有校验和精确匹配）。
+- **B8（C10K I/O & 纤程）**：1,000 连接 **42,327.0 QPS**（53.63 KiB/conn）、5,000 连接 **73,047.5 QPS**（48.19 KiB/conn）、10,000 连接 **43,568.3 QPS**（46.45 KiB/conn，0 errors）；10,000 纤程创建+归约 **20.764 ms**。
+- **B9（UI SSR / Resume）**：核心仓库已剥离 UI/View 栈，相关基准迁移至 `jihuayu/keel-ui`。
+- **B10（500 包单体增量）**：冷编译 **3,193.35 ms**、叶包改动 **504.05 ms**（15/16 CGU 命中）、Worktree-2 冷编译 **210.69 ms**（16/16 CGU 命中，`kir_deserialize_us = 0`）。
+- **B11（WASM `wasm32-wasip2`）**：compute 体积 **8,030 B**（4,828 B gz），冷编译+实例化 **0.267 ms**；Workload B **1.06M/s**（V8 265.06 k/s）；Workload C **31.41M/s**（`0.000e+00` 相对误差）。
+- **B12（错误路径 & `keel-obsd` 开销）**：0% / 1% / 50% 错误率 **2.390 / 2.461 / 2.681 ns/call**（对比 C++ try/catch 50% 错误率 `2,742.807 ns/call`）；`live_obsd` **69,139 QPS**（`+1.23%` vs `obs=off` `68,297 QPS`，P50 `384.96 µs`，10,513 事件全量回收）。
+- **B13（自举编译器吞吐 & LSP）**：Stage-1 自举编译（37,120 SLOC）**92,002.864 ms**（403.47 LOC/s）；持久 LSP P50：`initialize` **20.43 ms**、`completion` **10.76 ms**、`definition` **17.44 ms**、`hover` **19.77 ms**。
