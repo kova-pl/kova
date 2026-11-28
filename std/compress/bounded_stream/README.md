@@ -30,6 +30,11 @@ one RFC 1951 stream on `finish`, and exposes the compressed bytes in bounded
 chunks with `feed`, validates the complete stream on `finish_input`, and
 exposes expanded bytes through `read`.
 
+The writer searches back-references only within `max_window_bytes` and checks
+`max_compressed_bytes` before each emitted byte reaches its output buffer.
+Output is never materialized past the compressed quota; an oversized stream
+fails without first building a complete temporary encoder buffer.
+
 The reader validates the same stored, fixed, and dynamic Huffman blocks as
 `std.compress.deflate`, but uses a non-materializing walker first. That walker
 returns `TrailingData` unless the final block ends exactly at the last input
@@ -45,7 +50,9 @@ import std.compress.bounded_stream.gzip_stream.{
 ```
 
 `GzipWriter` emits one RFC 1952 member using `std.compress.gzip` stored blocks.
-The writer computes CRC32 and ISIZE from the buffered payload.
+The writer computes CRC32 and ISIZE from the buffered payload. gzip finalizers
+copy codec output into independently owned buffers before entering the finished
+state, so destroying an enclosing arena cannot invalidate later reads or close.
 
 `GzipReader.create(limits)` accepts exactly one member. Use
 `GzipReader.create_with_policy(limits, GzipMemberPolicy.Concatenated)` to
@@ -82,11 +89,18 @@ Limit failures are explicit: `CompressedLimitExceeded`,
 
 ## Cancellation and ownership
 
-`cancel()` is sticky. It records `BoundedError.Cancelled`, releases buffered
-input/output immediately, and every later operation returns that same error.
-Fatal validation, quota, CRC, and ISIZE failures are sticky in the same way.
+`DeflateWriter`, `DeflateReader`, `GzipWriter`, and `GzipReader` are `@unique`
+linear owners. Copying one is a compile error; transfer it with `move` and pass
+the owner itself across helper boundaries rather than duplicating its buffer
+handles.
 
-`close()` is idempotent and releases all remaining buffers. Call it after
-success, cancellation, or an error, preferably from `defer`. Adapter `read`
-results are appended to the caller's destination buffer; the adapters own their
-internal buffers and never return borrowed slices.
+`cancel()` is sticky. It records `BoundedError.Cancelled`, releases buffered
+input/output immediately, and every later borrowed operation returns that same
+error. Fatal validation, quota, CRC, and ISIZE failures are sticky in the same
+way.
+
+`close(move self)` consumes the adapter and releases all remaining buffers.
+Register it with `defer` immediately after construction or bind the adapter with
+`using`. Do not retain an adapter after close. Adapter `read` results are
+appended to the caller's destination buffer; the adapters own their internal
+buffers and never return borrowed slices.

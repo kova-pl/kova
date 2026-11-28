@@ -48,6 +48,19 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
+for source in tests/dwu/035/*_noncopyable.keel; do
+    diagnostic="$TMP/$(basename "$source").stderr"
+    if "$KEELC" check "$source" >/dev/null 2>"$diagnostic"; then
+        printf 'expected a compile error for %s\n' "$source" >&2
+        exit 1
+    fi
+    if ! grep -q 'E0713' "$diagnostic"; then
+        printf 'expected E0713 for %s\n' "$source" >&2
+        cat "$diagnostic" >&2
+        exit 1
+    fi
+done
+
 for test_file in tests/dwu/035/*_test.keel; do
     TMPDIR="$TMP" "$KEELC" test "$test_file" "$@"
 done

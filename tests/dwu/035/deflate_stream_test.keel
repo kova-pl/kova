@@ -22,14 +22,17 @@ fn bytes_hex(input: ByteBuffer) -> String {
     return hex_encode_bytes(ByteString.from_bytes(input))
 }
 
-fn write_chunked(
-    mut writer: DeflateWriter,
+fn write_deflate_chunks(
+    move mut writer: DeflateWriter,
     data: ByteString,
     chunk_bytes: i64,
-) -> Result[void, BoundedError] {
+) -> Result[DeflateWriter, BoundedError] {
     let all = match data.to_bytes() {
         Ok(value) => value,
-        Err(_) => { return Err(BoundedError.AllocationFailed) },
+        Err(_) => {
+            writer.close()
+            return Err(BoundedError.AllocationFailed)
+        },
     }
     defer all.destroy()
     let mut offset = 0
@@ -40,21 +43,28 @@ fn write_chunked(
             chunk_bytes
         }
         let chunk = all.slice(offset, offset + count) catch |_| {
+            writer.close()
             return Err(BoundedError.InvalidArgument)
         }
         let written = writer.write(ByteString.from_bytes(chunk))
         chunk.destroy()
-        try written
+        match written {
+            Ok(_) => {},
+            Err(error) => {
+                writer.close()
+                return Err(error)
+            },
+        }
         offset += count
     }
-    return Ok(void)
+    return Ok(move writer)
 }
 
-fn feed_chunked(
-    mut reader: DeflateReader,
+fn feed_deflate_chunks(
+    move mut reader: DeflateReader,
     data: ByteBuffer,
     chunk_bytes: i64,
-) -> Result[void, BoundedError] {
+) -> Result[DeflateReader, BoundedError] {
     let mut offset = 0
     while offset < data.len() {
         let count = if data.len() - offset < chunk_bytes {
@@ -63,20 +73,31 @@ fn feed_chunked(
             chunk_bytes
         }
         let chunk = data.slice(offset, offset + count) catch |_| {
+            reader.close()
             return Err(BoundedError.InvalidArgument)
         }
         let fed = reader.feed(ByteString.from_bytes(chunk))
         chunk.destroy()
-        try fed
+        match fed {
+            Ok(_) => {},
+            Err(error) => {
+                reader.close()
+                return Err(error)
+            },
+        }
         offset += count
     }
-    return Ok(void)
+    return Ok(move reader)
 }
 
-fn drain_deflate_writer(mut writer: DeflateWriter) -> Result[ByteBuffer, BoundedError] {
+fn drain_deflate_writer(
+    move mut writer: DeflateWriter,
+    chunk_bytes: i64,
+) -> Result[ByteBuffer, BoundedError] {
+    defer writer.close()
     let output = buffer()
     while true {
-        match writer.read(output, 3) {
+        match writer.read(output, chunk_bytes) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
@@ -88,10 +109,14 @@ fn drain_deflate_writer(mut writer: DeflateWriter) -> Result[ByteBuffer, Bounded
     return Ok(output)
 }
 
-fn drain_deflate_reader(mut reader: DeflateReader) -> Result[ByteBuffer, BoundedError] {
+fn drain_deflate_reader(
+    move mut reader: DeflateReader,
+    chunk_bytes: i64,
+) -> Result[ByteBuffer, BoundedError] {
+    defer reader.close()
     let output = buffer()
     while true {
-        match reader.read(output, 5) {
+        match reader.read(output, chunk_bytes) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
@@ -105,37 +130,27 @@ fn drain_deflate_reader(mut reader: DeflateReader) -> Result[ByteBuffer, Bounded
 
 fn roundtrip(input: ByteString, write_chunk: i64, read_chunk: i64) -> bool {
     let limits = BoundedLimits.new()
-    let mut writer = DeflateWriter.create(limits) catch |_| { return false }
-    try_write(writer, input, write_chunk) catch |_| {
-        writer.cancel()
+    let writer = DeflateWriter.create(limits) catch |_| { return false }
+    let mut writer = write_deflate_chunks(move writer, input, write_chunk) catch |_| {
         return false
     }
     writer.finish() catch |_| {
-        writer.cancel()
+        writer.close()
         return false
     }
-    let wire = drain_deflate_writer(writer) catch |_| { return false }
+    let wire = drain_deflate_writer(move writer, 3) catch |_| { return false }
     defer wire.destroy()
-    let mut reader = DeflateReader.create(limits) catch |_| { return false }
-    feed_chunked(reader, wire, read_chunk) catch |_| {
-        reader.cancel()
+    let reader = DeflateReader.create(limits) catch |_| { return false }
+    let mut reader = feed_deflate_chunks(move reader, wire, read_chunk) catch |_| {
         return false
     }
     reader.finish_input() catch |_| {
-        reader.cancel()
+        reader.close()
         return false
     }
-    let expanded = drain_deflate_reader(reader) catch |_| { return false }
+    let expanded = drain_deflate_reader(move reader, 5) catch |_| { return false }
     defer expanded.destroy()
     return bytes_hex(expanded) == hex_encode_bytes(input)
-}
-
-fn try_write(
-    mut writer: DeflateWriter,
-    data: ByteString,
-    chunk_bytes: i64,
-) -> Result[void, BoundedError] {
-    return write_chunked(writer, data, chunk_bytes)
 }
 
 test "deflate chunked round trip across one-byte and prime chunks" {
@@ -155,19 +170,20 @@ test "deflate chunked round trip across one-byte and prime chunks" {
 test "deflate trailing garbage and truncation are rejected" {
     let limits = BoundedLimits.new()
     let input = ByteString.from_str("strict deflate boundary")
-    let mut writer = DeflateWriter.create(limits) catch |_| {
+    let writer = DeflateWriter.create(limits) catch |_| {
         assert_msg(false, "writer create failed")
         return
     }
-    write_chunked(writer, input, 5) catch |_| {
+    let mut writer = write_deflate_chunks(move writer, input, 5) catch |_| {
         assert_msg(false, "writer write failed")
         return
     }
     writer.finish() catch |_| {
         assert_msg(false, "writer finish failed")
+        writer.close()
         return
     }
-    let wire = drain_deflate_writer(writer) catch |_| {
+    let wire = drain_deflate_writer(move writer, 3) catch |_| {
         assert_msg(false, "writer drain failed")
         return
     }
@@ -177,11 +193,14 @@ test "deflate trailing garbage and truncation are rejected" {
     defer trailing.destroy()
     trailing.append_bytes(wire) catch |_| {}
     trailing.push_byte(0) catch |_| {}
-    let mut trailing_reader = DeflateReader.create(limits) catch |_| {
+    let trailing_reader = DeflateReader.create(limits) catch |_| {
         assert_msg(false, "reader create failed")
         return
     }
-    feed_chunked(trailing_reader, trailing, 2) catch |_| {}
+    let mut trailing_reader = feed_deflate_chunks(move trailing_reader, trailing, 2) catch |_| {
+        assert_msg(false, "reader feed failed")
+        return
+    }
     assert(match trailing_reader.finish_input() {
         Err(BoundedError.TrailingData) => true,
         _ => false,
@@ -193,11 +212,14 @@ test "deflate trailing garbage and truncation are rejected" {
         return
     }
     defer truncated.destroy()
-    let mut truncated_reader = DeflateReader.create(limits) catch |_| {
+    let truncated_reader = DeflateReader.create(limits) catch |_| {
         assert_msg(false, "reader create failed")
         return
     }
-    feed_chunked(truncated_reader, truncated, 1) catch |_| {}
+    let mut truncated_reader = feed_deflate_chunks(move truncated_reader, truncated, 1) catch |_| {
+        assert_msg(false, "reader feed failed")
+        return
+    }
     assert(match truncated_reader.finish_input() {
         Err(BoundedError.Truncated) => true,
         _ => false,
