@@ -248,11 +248,80 @@ fn check_wrapped_eviction() -> void {
     table.destroy()
 }
 
+fn block_from_hex(wire: String) -> ByteString {
+    return hex_decode(wire) catch |_| {
+        assert_eq(0, 1)
+        ByteString.from_str("")
+    }
+}
+
+fn check_encoder_size_updates() -> Result[void, HpackErr] {
+    let mut encoder = HpackEncoder.create(4096, false)
+    let fields: []HeaderField = [HeaderField.new("custom", "value")]
+    let initial = try encoder.encode(fields)
+    initial.destroy()
+    assert_eq(encoder.table_len(), 1)
+
+    try encoder.set_table_limit(0)
+    assert_eq(encoder.table_len(), 0)
+    let empty: []HeaderField = []
+    let reduced = try encoder.encode(empty)
+    assert_eq(wire_hex(reduced), "20")
+    reduced.destroy()
+
+    try encoder.set_table_limit(4096)
+    try encoder.set_max_table_size(4096)
+    let seeded = try encoder.encode(fields)
+    seeded.destroy()
+    assert_eq(encoder.table_len(), 1)
+    try encoder.set_max_table_size(0)
+    try encoder.set_max_table_size(256)
+    try encoder.set_max_table_size(4096)
+    let updates = try encoder.encode(empty)
+    assert_eq(wire_hex(updates), "203fe11f")
+    updates.destroy()
+    let following = try encoder.encode(empty)
+    assert_eq(following.len(), 0)
+    following.destroy()
+    encoder.destroy()
+    return Ok(void)
+}
+
+fn check_decoder_size_updates() -> Result[void, HpackErr] {
+    let mut decoder = HpackDecoder.create(4096)
+    try decoder.set_table_limit(256)
+    try decoder.set_table_limit(4096)
+    let rejections: []String = ["", "82", "4001610162", "3fe11f2082"]
+    for wire in rejections {
+        match decoder.decode(block_from_hex(wire)) {
+            Err(error) => assert_eq(error == HpackErr.InvalidTableSizeUpdate, true),
+            Ok(headers) => {
+                headers.destroy()
+                assert_eq(0, 1)
+            },
+        }
+    }
+    assert_eq(decoder.table_len(), 0)
+    assert_eq(decoder.max_table_size(), 256)
+
+    let fields = try decoder.decode(block_from_hex("203fe11f82"))
+    assert_eq(fields.len(), 1)
+    assert_eq(decoder.max_table_size(), 4096)
+    fields.destroy()
+    let following = try decoder.decode(block_from_hex("82"))
+    assert_eq(following.len(), 1)
+    following.destroy()
+    decoder.destroy()
+    return Ok(void)
+}
+
 fn main() {
     check_integer_rejections()
     check_huffman_rejections()
     check_block_rejections()
     check_resize_and_eviction()
     check_wrapped_eviction()
+    check_encoder_size_updates() catch |_| { assert_eq(0, 1) }
+    check_decoder_size_updates() catch |_| { assert_eq(0, 1) }
     println("invalid-encoding corpus PASS")
 }
