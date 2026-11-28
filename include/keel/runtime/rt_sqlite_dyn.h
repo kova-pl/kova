@@ -14,6 +14,8 @@ enum {
     KEEL_SQLITE_BUSY = 5,
     KEEL_SQLITE_LOCKED = 6,
     KEEL_SQLITE_NOMEM = 7,
+    KEEL_SQLITE_READONLY = 8,
+    KEEL_SQLITE_INTERRUPT = 9,
     KEEL_SQLITE_CORRUPT = 11,
     KEEL_SQLITE_CANTOPEN = 14,
     KEEL_SQLITE_CONSTRAINT = 19,
@@ -33,6 +35,13 @@ enum {
 };
 
 enum {
+    KEEL_SQLITE_CHECKPOINT_PASSIVE = 0,
+    KEEL_SQLITE_CHECKPOINT_FULL = 1,
+    KEEL_SQLITE_CHECKPOINT_RESTART = 2,
+    KEEL_SQLITE_CHECKPOINT_TRUNCATE = 3,
+};
+
+enum {
     KEEL_SQLITE_INTEGER = 1,
     KEEL_SQLITE_FLOAT = 2,
     KEEL_SQLITE_TEXT = 3,
@@ -45,7 +54,8 @@ int32_t keel_sqlite_backend_status(void);
 /* Runs of related operations on a connection and its statements must be
  * serialized by the caller. Individual bridge calls validate handle generations.
  * Open returns zero on failure. Use db = 0 for this thread's open diagnostic.
- * Close finalizes every remaining statement and rolls back an open transaction. */
+ * Close finalizes remaining statements and blobs and rolls back explicit transactions.
+ * It returns the first cleanup error even when the database has been closed. */
 int64_t keel_sqlite_open(const char* path, int32_t flags);
 int32_t keel_sqlite_is_open(int64_t db);
 int32_t keel_sqlite_close(int64_t db);
@@ -56,7 +66,21 @@ int32_t keel_sqlite_extended_errcode(int64_t db);
 const char* keel_sqlite_errmsg(int64_t db);
 /* Copy the diagnostic into the current Keel memory scope. */
 const char* keel_sqlite_error_message(int64_t db);
+/* Static message for a returned status, including after a handle is consumed. */
+const char* keel_sqlite_status_message(int32_t status);
 int32_t keel_sqlite_get_autocommit(int64_t db);
+int32_t keel_sqlite_reset_session(int64_t db);
+/* May run concurrently with any operation, including close. */
+int32_t keel_sqlite_interrupt(int64_t db);
+/* Checkpoint main. SQLite reports -1 for counts it cannot determine. */
+typedef struct {
+    int32_t log_frames;
+    int32_t checkpointed_frames;
+} keel_sqlite_checkpoint_frames_t;
+int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames);
+/* Copy main to an on-disk destination. A failed backup removes a destination
+ * created by this call. BUSY or LOCKED can be retried by the caller. */
+int32_t keel_sqlite_backup_to(int64_t db, const char* dest_path);
 int64_t keel_sqlite_changes(int64_t db);
 int64_t keel_sqlite_total_changes(int64_t db);
 int64_t keel_sqlite_last_insert_rowid(int64_t db);
@@ -69,6 +93,8 @@ int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset);
 int64_t keel_sqlite_next_offset(int64_t stmt);
 int32_t keel_sqlite_stmt_is_open(int64_t stmt);
 int32_t keel_sqlite_bind_parameter_count(int64_t stmt);
+/* The name includes its SQLite prefix. Unknown names return zero. */
+int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name);
 int32_t keel_sqlite_bind_null(int64_t stmt, int64_t index);
 int32_t keel_sqlite_bind_int64(int64_t stmt, int64_t index, int64_t value);
 int32_t keel_sqlite_bind_double(int64_t stmt, int64_t index, double value);
@@ -100,6 +126,20 @@ double keel_sqlite_column_double(int64_t stmt, int64_t col);
 int32_t keel_sqlite_column_text_into(int64_t stmt, int64_t col, int64_t buffer);
 int32_t keel_sqlite_column_blob_into(int64_t stmt, int64_t col, int64_t buffer);
 const char* keel_sqlite_text_view(int64_t buffer);
+
+/* Incremental BLOB handles are scoped to their connection. SQLite never
+ * resizes the value through a handle. Use an explicit transaction to roll
+ * back multiple writes as a unit. Close returns SQLite's commit status and
+ * consumes the handle on success or failure. Subsequent calls return CLOSED. */
+int64_t keel_sqlite_blob_open(int64_t db, const char* db_name, const char* table,
+                              const char* column, int64_t rowid, int32_t read_write);
+int32_t keel_sqlite_blob_is_open(int64_t blob);
+int64_t keel_sqlite_blob_bytes(int64_t blob);
+/* Read replaces the contents of owned Bytes and updates its length on success.
+ * Write consumes the existing contents of the caller's buffer directly. */
+int32_t keel_sqlite_blob_read(int64_t blob, int64_t offset, int64_t size, int64_t buffer);
+int32_t keel_sqlite_blob_write(int64_t blob, int64_t offset, int64_t buffer);
+int32_t keel_sqlite_blob_close(int64_t blob);
 
 #ifdef __cplusplus
 }

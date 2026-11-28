@@ -12,6 +12,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -435,6 +436,241 @@ void test_returning_rollback(const std::string& path) {
     initial.unchanged();
 }
 
+void test_named_parameters_and_interrupt() {
+    const Audit initial;
+    const int64_t db = open();
+    const int64_t params = prepare(db, "SELECT :value + @value + $value + :value");
+    CHECK(keel_sqlite_bind_parameter_count(params) == 3);
+    CHECK(keel_sqlite_bind_parameter_index(params, "value") == 0);
+    CHECK(keel_sqlite_bind_parameter_index(params, ":missing") == 0);
+    for (const char* name : {":value", "@value", "$value"}) {
+        const int index = keel_sqlite_bind_parameter_index(params, name);
+        CHECK(index >= 1 && index <= 3);
+        CHECK(keel_sqlite_bind_int64(params, index, index) == KEEL_SQLITE_OK);
+    }
+    CHECK(keel_sqlite_interrupt(db) == KEEL_SQLITE_OK); // Idle interrupts are no-ops.
+    CHECK(keel_sqlite_step(params) == KEEL_SQLITE_ROW);
+    CHECK(keel_sqlite_column_int64(params, 0) == 7);
+    CHECK(keel_sqlite_finalize(params) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_bind_parameter_index(params, ":value") == KEEL_SQLITE_CLOSED);
+    CHECK(keel_sqlite_interrupt(params) == KEEL_SQLITE_CLOSED);
+
+    // Yield one row before starting the long computation, so cancellation
+    // also works if the stepping thread has yet to reenter SQLite.
+    const int64_t query = prepare(db, "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL "
+        "SELECT x+1 FROM n WHERE x<50000000) SELECT 0 UNION ALL SELECT sum(x) FROM n");
+    CHECK(keel_sqlite_step(query) == KEEL_SQLITE_ROW);
+    std::promise<void> starting;
+    auto started = starting.get_future();
+    auto step = std::async(std::launch::async, [&] {
+        starting.set_value();
+        return keel_sqlite_step(query);
+    });
+    started.wait();
+    CHECK(step.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    CHECK(keel_sqlite_interrupt(db) == KEEL_SQLITE_OK);
+    CHECK(step.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(step.get() == KEEL_SQLITE_INTERRUPT);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_INTERRUPT);
+    CHECK(keel_sqlite_finalize(query) == KEEL_SQLITE_INTERRUPT);
+    CHECK(scalar_int(db, "SELECT 42") == 42);
+
+    auto interrupt = std::async(std::launch::async, [&] {
+        while (keel_sqlite_interrupt(db) == KEEL_SQLITE_OK) std::this_thread::yield();
+    });
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    interrupt.get();
+    CHECK(keel_sqlite_interrupt(db) == KEEL_SQLITE_CLOSED);
+    initial.unchanged();
+}
+
+void test_checkpoint_and_backup(const fs::path& directory) {
+    const Audit initial;
+    const auto source_path = (directory / "source.db").string();
+    const auto dest_path = (directory / "backup.db").string();
+    const int64_t source = open(source_path.c_str());
+    keel_sqlite_checkpoint_frames_t frames{};
+    exec(source, "PRAGMA page_size=4096");
+    CHECK(scalar_text(source, "PRAGMA journal_mode=WAL") == "wal");
+    exec(source, "CREATE TABLE data (x)");
+    const auto insert = prepare(source, "INSERT INTO data VALUES (zeroblob(1048576)) RETURNING rowid");
+    CHECK(keel_sqlite_step_rows(insert) == KEEL_SQLITE_ROW);
+    const int busy = keel_sqlite_backup_to(source, dest_path.c_str()) & 255;
+    CHECK(busy == KEEL_SQLITE_BUSY || busy == KEEL_SQLITE_LOCKED);
+    CHECK(!fs::exists(dest_path));
+    CHECK(keel_sqlite_reset_session(source) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_column_type(insert, 0) == 0);
+    CHECK(keel_sqlite_finalize(insert) == KEEL_SQLITE_OK);
+    CHECK(scalar_int(source, "SELECT count(*) FROM data") == 0);
+    exec(source, "INSERT INTO data VALUES (zeroblob(1048576))");
+    CHECK(keel_sqlite_wal_checkpoint(source, -1, &frames) == KEEL_SQLITE_MISUSE);
+    CHECK(frames.log_frames == -1 && frames.checkpointed_frames == -1);
+    CHECK(keel_sqlite_wal_checkpoint(source, KEEL_SQLITE_CHECKPOINT_PASSIVE, &frames) == KEEL_SQLITE_OK);
+    CHECK(frames.log_frames > 0 && frames.checkpointed_frames == frames.log_frames);
+
+    // The source stays open and may continue writing after the backup.
+    CHECK(keel_sqlite_backup_to(source, source_path.c_str()) == KEEL_SQLITE_MISUSE);
+#if !defined(_WIN32)
+    const auto alias = directory / "source-alias.db";
+    fs::create_hard_link(source_path, alias);
+    CHECK(keel_sqlite_backup_to(source, alias.c_str()) == KEEL_SQLITE_MISUSE);
+    CHECK(fs::equivalent(source_path, alias));
+#endif
+    CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_OK);
+    exec(source, "INSERT INTO data VALUES (zeroblob(1048576))");
+    const auto new_dest = (directory / "new-backup.db").string();
+    keel_rt_audit_oom_arm(2);
+    CHECK(keel_sqlite_backup_to(source, new_dest.c_str()) == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1);
+    keel_rt_audit_oom_disarm();
+    CHECK(!fs::exists(new_dest));
+
+    keel_rt_audit_oom_arm(2); // Open and copy one chunk, then abort.
+    CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1);
+    keel_rt_audit_oom_disarm();
+    const auto dest = open(dest_path.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_int(dest, "SELECT sum(length(x)) FROM data") == 1048576);
+    CHECK(keel_sqlite_close(dest) == KEEL_SQLITE_OK);
+
+    for (const auto mode : {KEEL_SQLITE_CHECKPOINT_FULL, KEEL_SQLITE_CHECKPOINT_RESTART,
+                           KEEL_SQLITE_CHECKPOINT_TRUNCATE}) {
+        CHECK(keel_sqlite_wal_checkpoint(source, mode, &frames) == KEEL_SQLITE_OK);
+        CHECK(frames.log_frames >= 0 && frames.checkpointed_frames == frames.log_frames);
+    }
+    CHECK(frames.log_frames == 0);
+    CHECK(keel_sqlite_close(source) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_wal_checkpoint(source, KEEL_SQLITE_CHECKPOINT_PASSIVE, &frames) == KEEL_SQLITE_CLOSED);
+    CHECK(frames.log_frames == -1 && frames.checkpointed_frames == -1);
+    CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_CLOSED);
+    initial.unchanged();
+}
+
+void test_incremental_blob(const fs::path& directory) {
+    const Audit initial;
+    const auto path = (directory / "blob.db").string();
+    const int64_t db = open(path.c_str());
+    exec(db, "CREATE TABLE data(x BLOB)");
+    exec(db, "INSERT INTO data VALUES (zeroblob(8))");
+    CHECK(keel_sqlite_blob_open(db, "main", "data", "x", 2, 1) == 0);
+    CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_ERROR);
+    CHECK(keel_sqlite_blob_open(db, "temp", "data", "x", 1, 0) == 0);
+
+    // Fill the registry to force a failure after the native BLOB opens.
+    std::array<int64_t, 7> statements;
+    for (auto& stmt : statements) stmt = prepare(db, "SELECT 1");
+    const Audit filled;
+    for (int64_t fail_after : {0, 1}) {
+        keel_rt_audit_oom_arm(fail_after);
+        CHECK(keel_sqlite_blob_open(db, "main", "data", "x", 1, 1) == 0);
+        CHECK(keel_sqlite_errcode(db) == KEEL_SQLITE_NOMEM && keel_rt_audit_oom_hits() == 1);
+        keel_rt_audit_oom_disarm();
+        filled.unchanged();
+    }
+    for (auto stmt : statements) CHECK(keel_sqlite_finalize(stmt) == KEEL_SQLITE_OK);
+
+    const int64_t writer = keel_sqlite_blob_open(db, "main", "data", "x", 1, 1);
+    const int64_t reader = keel_sqlite_blob_open(db, "main", "data", "x", 1, 0);
+    CHECK(writer && reader && keel_sqlite_blob_is_open(writer));
+    CHECK(keel_rt_audit_live_handles() == initial.handles + 3);
+    CHECK(!keel_sqlite_blob_is_open(db) && !keel_sqlite_stmt_is_open(writer));
+    CHECK(keel_sqlite_blob_bytes(writer) == 8);
+
+    const int64_t bytes = keel_bytes_create_owned(0);
+    CHECK(bytes != 0);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_blob_read(reader, 0, 8, bytes) == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1 && keel_bytes_len(bytes) == 0);
+    keel_rt_audit_oom_disarm();
+    CHECK(keel_sqlite_blob_read(reader, 0, 8, bytes) == KEEL_SQLITE_OK);
+    CHECK(keel_bytes_len(bytes) == 8);
+    CHECK(keel_sqlite_blob_read(reader, 8, 0, bytes) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_blob_read(reader, 7, 2, bytes) == KEEL_SQLITE_RANGE);
+    CHECK(keel_sqlite_blob_read(reader, std::numeric_limits<int64_t>::max(), 1, bytes) == KEEL_SQLITE_RANGE);
+
+    constexpr std::array<unsigned char, 4> sample{0xab, 0, 0xcd, 0xef};
+    std::memcpy(keel_bytes_data(bytes), sample.data(), sample.size());
+    keel_bytes_commit(bytes, sample.size());
+    CHECK(keel_sqlite_blob_write(reader, 2, bytes) == KEEL_SQLITE_READONLY);
+    CHECK(keel_sqlite_blob_write(writer, 5, bytes) == KEEL_SQLITE_RANGE);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_blob_write(writer, 2, bytes) == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1);
+    keel_rt_audit_oom_disarm();
+    CHECK(keel_sqlite_blob_write(writer, 2, bytes) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_blob_close(writer) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_blob_read(reader, 2, 4, bytes) == KEEL_SQLITE_OK);
+    CHECK(std::memcmp(keel_bytes_data(bytes), sample.data(), sample.size()) == 0);
+    CHECK(keel_sqlite_blob_close(reader) == KEEL_SQLITE_OK);
+    CHECK(scalar_text(db, "SELECT hex(x) FROM data") == "0000AB00CDEF0000");
+    CHECK(keel_sqlite_blob_bytes(writer) == KEEL_SQLITE_CLOSED);
+
+    exec(db, "BEGIN IMMEDIATE");
+    const int64_t rollback = keel_sqlite_blob_open(db, "main", "data", "x", 1, 1);
+    CHECK(rollback && rollback != writer);
+    CHECK(keel_sqlite_blob_write(rollback, 0, bytes) == KEEL_SQLITE_OK);
+    keel_rt_audit_oom_arm(0);
+    CHECK(keel_sqlite_blob_write(rollback, 4, bytes) == KEEL_SQLITE_NOMEM);
+    CHECK(keel_rt_audit_oom_hits() == 1);
+    CHECK(keel_sqlite_close(db) == KEEL_SQLITE_OK);
+    keel_rt_audit_oom_disarm();
+    CHECK(!keel_sqlite_blob_is_open(rollback));
+    CHECK(keel_sqlite_blob_read(rollback, 0, 4, bytes) == KEEL_SQLITE_CLOSED);
+    CHECK(keel_sqlite_blob_write(rollback, 0, bytes) == KEEL_SQLITE_CLOSED);
+    CHECK(keel_sqlite_blob_close(rollback) == KEEL_SQLITE_CLOSED);
+    keel_bytes_destroy(bytes);
+    initial.unchanged();
+
+    const int64_t restored = open(path.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_text(restored, "SELECT hex(x) FROM data") == "0000AB00CDEF0000");
+    CHECK(keel_sqlite_close(restored) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_blob_close_contention(const fs::path& directory) {
+    const Audit initial;
+    const auto path = (directory / "blob-contention.db").string();
+    const int64_t reader = open(path.c_str());
+    CHECK(scalar_text(reader, "PRAGMA journal_mode=DELETE") == "delete");
+    exec(reader, "CREATE TABLE data (id INTEGER PRIMARY KEY, value BLOB)");
+    exec(reader, "INSERT INTO data VALUES(1, x'00')");
+
+    const int64_t bytes = keel_bytes_create_owned(1);
+    CHECK(bytes && keel_bytes_push(bytes, 42));
+    for (bool close_database : {false, true}) {
+        exec(reader, "BEGIN");
+        CHECK(scalar_text(reader, "SELECT hex(value) FROM data") == "00"); // Holds SHARED until COMMIT.
+        const int64_t writer = open(path.c_str());
+        const int64_t blob = keel_sqlite_blob_open(writer, "main", "data", "value", 1, 1);
+        CHECK(blob && keel_sqlite_get_autocommit(writer));
+        CHECK(keel_sqlite_blob_write(blob, 0, bytes) == KEEL_SQLITE_OK);
+        const int status = close_database ? keel_sqlite_close(writer) : keel_sqlite_blob_close(blob);
+        CHECK(status == KEEL_SQLITE_BUSY);
+        CHECK(keel_sqlite_is_open(writer) == !close_database);
+        CHECK(!keel_sqlite_blob_is_open(blob));
+        CHECK(keel_sqlite_blob_close(blob) == KEEL_SQLITE_CLOSED);
+        CHECK(keel_sqlite_close(writer) == KEEL_SQLITE_OK);
+        exec(reader, "COMMIT");
+        CHECK(scalar_text(reader, "SELECT hex(value) FROM data") == "00");
+    }
+    keel_bytes_destroy(bytes);
+    CHECK(keel_sqlite_close(reader) == KEEL_SQLITE_OK);
+    initial.unchanged();
+}
+
+void test_close_reports_finalize_error() {
+    const Audit initial;
+    const int64_t db = open();
+    exec(db, "CREATE TABLE data (value UNIQUE)");
+    exec(db, "INSERT INTO data VALUES (1)");
+    const int64_t stmt = prepare(db, "INSERT INTO data VALUES (1)");
+    CHECK(keel_sqlite_step(stmt) == unique_constraint);
+    CHECK(prepare(db, "SELECT 1"));
+    CHECK(keel_sqlite_close(db) == unique_constraint);
+    CHECK(!keel_sqlite_is_open(db) && !keel_sqlite_stmt_is_open(stmt));
+    initial.unchanged();
+}
+
 } // namespace
 
 int main() {
@@ -448,7 +684,12 @@ int main() {
     test_sql_errors_and_scripts();
     test_single_statement_preflight();
     test_handle_reuse();
+    test_named_parameters_and_interrupt();
     const TempDir temp;
+    test_checkpoint_and_backup(temp.path);
+    test_incremental_blob(temp.path);
+    test_blob_close_contention(temp.path);
+    test_close_reports_finalize_error();
     const auto path = (temp.path / "wal.sqlite3").string();
     test_wal_and_busy(path);
     test_oom_rollback(path);

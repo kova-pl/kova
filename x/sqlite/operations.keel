@@ -1,0 +1,106 @@
+//! Connection health, cancellation, WAL maintenance, backup, and incremental BLOBs.
+
+package x.sqlite
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.internal.rt.{SqliteCheckpointFrames, keel_bytes_data, keel_sqlite_interrupt, keel_sqlite_reset_session,
+    keel_sqlite_wal_checkpoint, keel_sqlite_backup_to, keel_sqlite_blob_open, keel_sqlite_blob_is_open,
+    keel_sqlite_blob_bytes, keel_sqlite_blob_read, keel_sqlite_blob_write, keel_sqlite_blob_close}
+
+pub enum SqliteTxMode { Deferred, Immediate, Exclusive }
+pub enum SqliteCheckpointMode { Passive, Full, Restart, Truncate }
+
+pub struct SqliteCheckpointResult {
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
+impl SqliteDb {
+    pub fn ping(self) -> Result[void, SqliteError] { return self.command("SELECT 1") }
+
+    // The pool borrower must release statement and BLOB handles before recycling.
+    // Reset rolls back an open transaction, including an unfinished RETURNING write.
+    pub fn reset_session(self) -> Result[void, SqliteError] {
+        return self.check(unsafe { keel_sqlite_reset_session(self.handle) })
+    }
+
+    // May be called from a different thread while a query is running.
+    pub fn interrupt(self) -> Result[void, SqliteError] {
+        // The bridge returns OK or Closed without modifying query diagnostics.
+        let status = unsafe { keel_sqlite_interrupt(self.handle) }
+        if status == 0 { return Ok(void) }
+        if status == -2 { return Err(sqlite_closed()) }
+        return Err(sqlite_error(SqliteErrorKind.BackendUnavailable, status, "SQLite backend unavailable"))
+    }
+
+    // Returns the WAL log frame count and checkpointed frame count for main.
+    // Each count can be -1 when SQLite cannot determine it.
+    pub fn wal_checkpoint(self, mode: SqliteCheckpointMode) -> Result[SqliteCheckpointResult, SqliteError] {
+        let db = try self.require_open()
+        let code: i32 = match mode {
+            SqliteCheckpointMode.Passive => 0,
+            SqliteCheckpointMode.Full => 1,
+            SqliteCheckpointMode.Restart => 2,
+            SqliteCheckpointMode.Truncate => 3,
+        }
+        let counts = Bytes.owned_with_capacity(sizeof[SqliteCheckpointFrames]()) catch |_| { return Err(self.memory()) }
+        defer counts.destroy()
+        let storage = unsafe { keel_bytes_data(counts.runtime_handle()) as *mut SqliteCheckpointFrames }
+        try self.check(unsafe { keel_sqlite_wal_checkpoint(db, code, storage) })
+        let frames = unsafe { *storage }
+        return Ok(SqliteCheckpointResult {
+            log_frames: frames.log_frames as i64, checkpointed_frames: frames.checkpointed_frames as i64,
+        })
+    }
+
+    // Copies main to a file while other connections may use the source database.
+    pub fn backup_to(self, dest_path: String) -> Result[void, SqliteError] {
+        return self.check(unsafe { keel_sqlite_backup_to(self.handle, dest_path) })
+    }
+
+    pub fn open_blob(self, db_name: String, table: String, column: String, rowid: i64, read_write: bool) -> Result[SqliteBlob, SqliteError] {
+        let db = try self.require_open()
+        let write: i32 = if read_write { 1 } else { 0 }
+        let handle = unsafe { keel_sqlite_blob_open(db, db_name, table, column, rowid, write) }
+        if handle == 0 { return Err(self.failure()) }
+        return Ok(SqliteBlob { db: self, handle: handle })
+    }
+}
+
+// A fixed-length SQLite value. Copies share a handle and close together.
+// Use an explicit transaction to make multiple writes atomic as a group.
+pub struct SqliteBlob {
+    db: SqliteDb,
+    handle: i64,
+}
+
+impl SqliteBlob {
+    pub fn is_open(self) -> bool { return unsafe { keel_sqlite_blob_is_open(self.handle) } != 0 }
+
+    pub fn len(self) -> Result[i64, SqliteError] {
+        let size = unsafe { keel_sqlite_blob_bytes(self.handle) }
+        if size < 0 { return Err(sqlite_closed()) }
+        return Ok(size)
+    }
+
+    // Replaces the contents of a heap-owned buffer with size bytes at offset.
+    // Reserving enough capacity first lets repeated reads reuse the storage.
+    pub fn read_into(self, offset: i64, size: i64, buf: ByteBuffer) -> Result[void, SqliteError] {
+        return self.db.check(unsafe { keel_sqlite_blob_read(self.handle, offset, size, buf.runtime_handle()) })
+    }
+
+    // Writes exactly buf.len() bytes starting at offset. Arena buffers can be used as input.
+    pub fn write(self, offset: i64, buf: ByteBuffer) -> Result[void, SqliteError] {
+        return self.db.check(unsafe { keel_sqlite_blob_write(self.handle, offset, buf.runtime_handle()) })
+    }
+
+    // Closing a writer can commit its autocommit transaction. Close consumes
+    // the handle even if that commit fails. Re-closing a copy returns Closed.
+    pub fn close(self) -> Result[void, SqliteError] {
+        let status = unsafe { keel_sqlite_blob_close(self.handle) }
+        if status == 0 { return Ok(void) }
+        let error = sqlite_close_error(status)
+        if error.kind == SqliteErrorKind.OutOfMemory { self.db.close() catch |_| {} }
+        return Err(error)
+    }
+}

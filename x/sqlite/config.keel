@@ -1,0 +1,247 @@
+//! Connection options, SQLite file URIs, and PRAGMA initialization.
+
+package x.sqlite
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.encoding.{ByteString}
+import std.internal.rt.{keel_sqlite_text_view}
+
+pub enum SqliteSynchronous { Off, Normal, Full, Extra }
+
+pub struct SqliteConfig {
+    pub path: String,
+    pub read_only: bool,
+    pub create: bool,
+    pub wal: bool,
+    pub busy_timeout_ms: i64,
+    pub foreign_keys: bool,
+    pub synchronous: Option[SqliteSynchronous] = None,
+    pub cache_size_kb: Option[i64] = None,
+    pub temp_store_memory: Option[bool] = None,
+    pub mmap_size: Option[i64] = None,
+    pub wal_autocheckpoint: Option[i64] = None,
+}
+
+impl SqliteConfig {
+    pub fn create(path: String) -> SqliteConfig {
+        return SqliteConfig {
+            path: path, read_only: false, create: true, wal: false,
+            busy_timeout_ms: 0, foreign_keys: false,
+        }
+    }
+
+    // Keep the original URI so SQLite applies its own URI parameters and path escaping.
+    // Driver options accept percent escapes and ASCII case-insensitive values.
+    // SQLite's native mode values use lowercase.
+    pub fn from_dsn(dsn: String) -> Result[SqliteConfig, SqliteError] {
+        let raw = ByteString.from_str(dsn)
+        let prefix = ByteString.from_str("file:")
+        let mut i = 0
+        while i < prefix.len() {
+            if raw.at(i) != prefix.at(i) { return Err(dsn_error("SQLite DSN must begin with file:")) }
+            i += 1
+        }
+        let path_end = dsn_find(raw, 5, raw.len(), 63, 35)
+        if path_end == 5 { return Err(dsn_error("SQLite DSN requires a path")) }
+        let mut config = SqliteConfig.create(dsn)
+        if raw.at(path_end) != Some(63) { return Ok(config) }
+        let query_end = dsn_find(raw, path_end + 1, raw.len(), 35, 35)
+        if path_end + 1 == query_end { return Ok(config) }
+
+        let scratch = Bytes.owned_with_capacity(0) catch |_| { return Err(dsn_memory()) }
+        defer scratch.destroy()
+        let mut start = path_end + 1
+        let mut mode_seen = false
+        while start < query_end {
+            let end = dsn_find(raw, start, query_end, 38, 38)
+            let equals = dsn_find(raw, start, end, 61, 61)
+            let key = dsn_key(try dsn_text(raw, start, equals, scratch, false))
+            if key != DsnOption.Other {
+                if key == DsnOption.Mode {
+                    if mode_seen { return Err(dsn_error("duplicate SQLite DSN mode")) }
+                    mode_seen = true
+                }
+                let value = try dsn_text(raw, equals + 1, end, scratch, key != DsnOption.Mode)
+                config = try apply_dsn_option(config, key, value)
+            }
+            start = end + 1
+        }
+        try config.validate()
+        return Ok(config)
+    }
+
+    fn validate(self) -> Result[void, SqliteError] {
+        if let Some(kb) = self.cache_size_kb {
+            if kb < 0 || kb > 2147483647 { return Err(dsn_error("SQLite cache size out of range")) }
+        }
+        if let Some(bytes) = self.mmap_size {
+            if bytes < 0 { return Err(dsn_error("SQLite mmap size out of range")) }
+        }
+        if let Some(pages) = self.wal_autocheckpoint {
+            if pages < 0 || pages > 2147483647 { return Err(dsn_error("SQLite WAL autocheckpoint out of range")) }
+        }
+        return Ok(void)
+    }
+}
+
+enum DsnOption { Mode, Journal, Timeout, ForeignKeys, Synchronous, Cache, TempStore, Mmap, Autocheckpoint, Other }
+
+fn dsn_key(key: String) -> DsnOption {
+    if key == "mode" { return DsnOption.Mode }
+    if key == "_journal_mode" { return DsnOption.Journal }
+    if key == "_busy_timeout" { return DsnOption.Timeout }
+    if key == "_foreign_keys" { return DsnOption.ForeignKeys }
+    if key == "_synchronous" { return DsnOption.Synchronous }
+    if key == "_cache_size_kb" { return DsnOption.Cache }
+    if key == "_temp_store_memory" { return DsnOption.TempStore }
+    if key == "_mmap_size" { return DsnOption.Mmap }
+    if key == "_wal_autocheckpoint" { return DsnOption.Autocheckpoint }
+    return DsnOption.Other
+}
+
+fn apply_dsn_option(mut config: SqliteConfig, key: DsnOption, value: String) -> Result[SqliteConfig, SqliteError] {
+    match key {
+        DsnOption.Mode => {
+            if value != "ro" && value != "rw" && value != "rwc" && value != "memory" {
+                return Err(dsn_error("SQLite DSN mode must be ro, rw, rwc, or memory"))
+            }
+            config.read_only = value == "ro"
+            config.create = value == "rwc" || value == "memory"
+        },
+        DsnOption.Journal => {
+            if value != "wal" { return Err(dsn_error("SQLite DSN _journal_mode must be WAL")) }
+            config.wal = true
+        },
+        DsnOption.Timeout => {
+            let timeout = try dsn_number(value)
+            if timeout < 0 || timeout > 2147483647 { return Err(dsn_error("SQLite DSN busy timeout out of range")) }
+            config.busy_timeout_ms = timeout
+        },
+        DsnOption.ForeignKeys => { config.foreign_keys = try dsn_bool(value) },
+        DsnOption.Synchronous => { config.synchronous = Some(try dsn_synchronous(value)) },
+        DsnOption.Cache => { config.cache_size_kb = Some(try dsn_number(value)) },
+        DsnOption.TempStore => { config.temp_store_memory = Some(try dsn_bool(value)) },
+        DsnOption.Mmap => { config.mmap_size = Some(try dsn_number(value)) },
+        DsnOption.Autocheckpoint => { config.wal_autocheckpoint = Some(try dsn_number(value)) },
+        DsnOption.Other => {},
+    }
+    return Ok(config)
+}
+
+fn dsn_error(message: String) -> SqliteError {
+    return sqlite_error(SqliteErrorKind.Misuse, 21, message)
+}
+
+fn dsn_memory() -> SqliteError {
+    return sqlite_error(SqliteErrorKind.OutOfMemory, 7, "SQLite DSN allocation failed")
+}
+
+fn dsn_number(value: String) -> Result[i64, SqliteError] {
+    let bytes = ByteString.from_str(value)
+    let mut pos = if bytes.at(0) == Some(43) { 1 } else { 0 }
+    if pos >= bytes.len() { return Err(dsn_error("invalid integer in SQLite DSN")) }
+    let mut number: i64 = 0
+    while pos < bytes.len() {
+        let digit = (bytes.at(pos) orelse 0) as i64 - 48
+        if digit < 0 || digit > 9 || number > (9223372036854775807 - digit) / 10 {
+            return Err(dsn_error("invalid integer in SQLite DSN"))
+        }
+        number = number * 10 + digit
+        pos += 1
+    }
+    return Ok(number)
+}
+
+fn dsn_bool(value: String) -> Result[bool, SqliteError] {
+    if value == "1" || value == "on" || value == "true" || value == "yes" { return Ok(true) }
+    if value == "0" || value == "off" || value == "false" || value == "no" { return Ok(false) }
+    return Err(dsn_error("invalid boolean in SQLite DSN"))
+}
+
+fn dsn_synchronous(value: String) -> Result[SqliteSynchronous, SqliteError] {
+    if value == "off" || value == "0" { return Ok(SqliteSynchronous.Off) }
+    if value == "normal" || value == "1" { return Ok(SqliteSynchronous.Normal) }
+    if value == "full" || value == "2" { return Ok(SqliteSynchronous.Full) }
+    if value == "extra" || value == "3" { return Ok(SqliteSynchronous.Extra) }
+    return Err(dsn_error("invalid SQLite DSN synchronous mode"))
+}
+
+fn dsn_find(raw: ByteString, start: i64, end: i64, first: u8, second: u8) -> i64 {
+    let mut pos = start
+    while pos < end {
+        let byte = raw.at(pos) orelse 0
+        if byte == first || byte == second { break }
+        pos += 1
+    }
+    return pos
+}
+
+fn dsn_hex_digit(byte: u8) -> i64 {
+    if byte >= 48 && byte <= 57 { return (byte - 48) as i64 }
+    if byte >= 65 && byte <= 70 { return (byte - 55) as i64 }
+    if byte >= 97 && byte <= 102 { return (byte - 87) as i64 }
+    return -1
+}
+
+// The String borrows scratch and is consumed before the next call.
+fn dsn_text(raw: ByteString, start: i64, end: i64, scratch: ByteBuffer, fold_case: bool) -> Result[String, SqliteError] {
+    scratch.clear()
+    let mut pos = start
+    while pos < end {
+        let mut byte = raw.at(pos) orelse 0
+        if byte == 37 {
+            if end - pos < 3 { return Err(dsn_error("invalid SQLite DSN percent escape")) }
+            let high = dsn_hex_digit(raw.at(pos + 1) orelse 0)
+            let low = dsn_hex_digit(raw.at(pos + 2) orelse 0)
+            if high < 0 || low < 0 { return Err(dsn_error("invalid SQLite DSN percent escape")) }
+            byte = (high * 16 + low) as u8
+            pos += 2
+        }
+        if byte == 0 { return Err(dsn_error("NUL in SQLite DSN option")) }
+        if fold_case && byte >= 65 && byte <= 90 { byte += 32 }
+        scratch.push_byte(byte) catch |_| { return Err(dsn_memory()) }
+        pos += 1
+    }
+    scratch.push_byte(0) catch |_| { return Err(dsn_memory()) }
+    return Ok(unsafe { keel_sqlite_text_view(scratch.runtime_handle()) })
+}
+
+impl SqliteDb {
+    fn configure_pragmas(self, config: SqliteConfig) -> Result[void, SqliteError] {
+        if let Some(mode) = config.synchronous {
+            try self.command(match mode {
+                SqliteSynchronous.Off => "PRAGMA synchronous=OFF",
+                SqliteSynchronous.Normal => "PRAGMA synchronous=NORMAL",
+                SqliteSynchronous.Full => "PRAGMA synchronous=FULL",
+                SqliteSynchronous.Extra => "PRAGMA synchronous=EXTRA",
+            })
+        }
+        if let Some(kb) = config.cache_size_kb {
+            try self.pragma_integer("PRAGMA cache_size=-", kb)
+        }
+        if let Some(memory) = config.temp_store_memory {
+            try self.command(if memory { "PRAGMA temp_store=MEMORY" } else { "PRAGMA temp_store=FILE" })
+        }
+        if let Some(bytes) = config.mmap_size {
+            try self.pragma_integer("PRAGMA mmap_size=", bytes)
+        }
+        if let Some(pages) = config.wal_autocheckpoint {
+            try self.pragma_integer("PRAGMA wal_autocheckpoint=", pages)
+        }
+        return Ok(void)
+    }
+
+    fn pragma_integer(self, prefix: String, value: i64) -> Result[void, SqliteError] {
+        let sql = Bytes.owned_from_str(prefix) catch |_| { return Err(self.memory()) }
+        defer sql.destroy()
+        let mut scale = 1
+        while value / scale >= 10 { scale *= 10 }
+        while scale > 0 {
+            let digit = ((value / scale) % 10 + 48) as u8
+            sql.push_byte(digit) catch |_| { return Err(self.memory()) }
+            scale /= 10
+        }
+        sql.push_byte(0) catch |_| { return Err(self.memory()) }
+        return self.command(unsafe { keel_sqlite_text_view(sql.runtime_handle()) })
+    }
+}

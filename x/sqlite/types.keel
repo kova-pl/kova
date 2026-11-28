@@ -4,26 +4,8 @@ package x.sqlite
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{keel_sqlite_errcode, keel_sqlite_extended_errcode, keel_sqlite_error_message,
+import std.internal.rt.{keel_sqlite_errcode, keel_sqlite_extended_errcode, keel_sqlite_error_message, keel_sqlite_status_message,
     keel_sqlite_text_view}
-
-pub struct SqliteConfig {
-    pub path: String,
-    pub read_only: bool,
-    pub create: bool,
-    pub wal: bool,
-    pub busy_timeout_ms: i64,
-    pub foreign_keys: bool,
-}
-
-impl SqliteConfig {
-    pub fn create(path: String) -> SqliteConfig {
-        return SqliteConfig {
-            path: path, read_only: false, create: true, wal: false,
-            busy_timeout_ms: 0, foreign_keys: false,
-        }
-    }
-}
 
 pub enum SqliteErrorKind {
     BackendUnavailable,
@@ -48,6 +30,13 @@ pub struct SqliteError {
     pub message: String,
 }
 
+impl SqliteError {
+    pub fn is_busy(self) -> bool { return self.code == 5 }
+    pub fn is_locked(self) -> bool { return self.code == 6 }
+    pub fn is_constraint(self) -> bool { return self.code == 19 }
+    pub fn is_retryable(self) -> bool { return self.is_busy() || self.is_locked() }
+}
+
 fn sqlite_error(kind: SqliteErrorKind, code: i32, message: String) -> SqliteError {
     return SqliteError { kind: kind, code: code, extended_code: code, message: message }
 }
@@ -56,6 +45,16 @@ fn sqlite_diagnostic(db: i64, opening: bool) -> SqliteError {
     let code = unsafe { keel_sqlite_errcode(db) }
     if code == -2 { return sqlite_closed() }
     let extended = unsafe { keel_sqlite_extended_errcode(db) }
+    return sqlite_diagnostic_error(code, extended, unsafe { keel_sqlite_error_message(db) }, opening)
+}
+
+fn sqlite_close_error(status: i32) -> SqliteError {
+    if status == -2 { return sqlite_closed() }
+    let code = if status < 0 { status } else { status & 255 }
+    return sqlite_diagnostic_error(code, status, unsafe { keel_sqlite_status_message(status) }, false)
+}
+
+fn sqlite_diagnostic_error(code: i32, extended: i32, message: String, opening: bool) -> SqliteError {
     let kind = match code {
         -1 => SqliteErrorKind.BackendUnavailable,
         5 => SqliteErrorKind.Busy,
@@ -76,7 +75,7 @@ fn sqlite_diagnostic(db: i64, opening: bool) -> SqliteError {
     }
     return SqliteError {
         kind: kind, code: code, extended_code: extended,
-        message: unsafe { keel_sqlite_error_message(db) },
+        message: message,
     }
 }
 

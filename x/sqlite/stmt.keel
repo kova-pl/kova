@@ -1,10 +1,11 @@
-//! Prepared statements, positional bindings, and typed row snapshots.
+//! Prepared statements, parameter binding, and streaming or collected rows.
 
 package x.sqlite
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{keel_sqlite_stmt_is_open, keel_sqlite_bind_parameter_count, keel_sqlite_bind_null, keel_sqlite_bind_int64,
+import std.internal.rt.{keel_bytes_commit, keel_sqlite_text_view, keel_sqlite_stmt_is_open,
+    keel_sqlite_bind_parameter_count, keel_sqlite_bind_parameter_index, keel_sqlite_bind_null, keel_sqlite_bind_int64,
     keel_sqlite_bind_double, keel_sqlite_bind_text, keel_sqlite_bind_blob, keel_sqlite_step, keel_sqlite_step_rows,
     keel_sqlite_reset, keel_sqlite_clear_bindings, keel_sqlite_finalize, keel_sqlite_column_count,
     keel_sqlite_column_name_into, keel_sqlite_column_type, keel_sqlite_column_int64, keel_sqlite_column_double,
@@ -50,6 +51,40 @@ impl SqliteStmt {
         return SqliteCursor { db: self.db, stmt: stmt }.bind(index, value)
     }
 
+    // Names include the SQLite prefix (:name, @name or $name).
+    pub fn param_index(self, name: String) -> Option[i64] {
+        let index = unsafe { keel_sqlite_bind_parameter_index(self.handle, name) }
+        if index <= 0 { return None }
+        return Some(index as i64)
+    }
+
+    pub fn bind_named_null(self, name: String) -> Result[void, SqliteError] {
+        return self.bind_named(name, SqliteValue.Null)
+    }
+
+    pub fn bind_named_int(self, name: String, value: i64) -> Result[void, SqliteError] {
+        return self.bind_named(name, SqliteValue.Int(value))
+    }
+
+    pub fn bind_named_float(self, name: String, value: f64) -> Result[void, SqliteError] {
+        return self.bind_named(name, SqliteValue.Float(value))
+    }
+
+    pub fn bind_named_text(self, name: String, value: String) -> Result[void, SqliteError] {
+        return self.bind_named(name, SqliteValue.Text(value))
+    }
+
+    pub fn bind_named_blob(self, name: String, value: ByteBuffer) -> Result[void, SqliteError] {
+        return self.bind_named(name, SqliteValue.Blob(value))
+    }
+
+    fn bind_named(self, name: String, value: SqliteValue) -> Result[void, SqliteError] {
+        let index = unsafe { keel_sqlite_bind_parameter_index(self.handle, name) }
+        if index == -2 { return Err(sqlite_closed()) }
+        if index == 0 { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "unknown SQLite parameter name")) }
+        return SqliteCursor { db: self.db, stmt: self.handle }.bind(index as i64, value)
+    }
+
     // True means a row is available. False means execution finished.
     // Autocommit RETURNING writes commit when execution finishes. Abandoning
     // the statement or failing to read a row rolls back its write.
@@ -90,6 +125,74 @@ impl SqliteStmt {
             return Err(error)
         }
         return Ok(rows)
+    }
+
+    pub fn column_count(self) -> Result[i64, SqliteError] {
+        let count = unsafe { keel_sqlite_column_count(self.handle) }
+        if count < 0 { return Err(sqlite_closed()) }
+        return Ok(count as i64)
+    }
+
+    // Metadata is available before the first step. The name uses the current memory scope.
+    pub fn column_name(self, col: i64) -> Result[String, SqliteError] {
+        let name = try self.column_bytes(col, SqliteColumnCopy.Name)
+        defer name.destroy()
+        unsafe { keel_bytes_commit(name.runtime_handle(), name.len() - 1) }
+        let text = name.to_str() catch |_| { return Err(self.db.memory()) }
+        return Ok(text)
+    }
+
+    // Read values from the current row after step returns true. Numeric getters use
+    // SQLite's conversions, including zero for NULL. Indices start at zero.
+    pub fn column_is_null(self, col: i64) -> Result[bool, SqliteError] {
+        return Ok(try self.column_kind(col) == 5)
+    }
+
+    pub fn column_i64(self, col: i64) -> Result[i64, SqliteError] {
+        let _kind = try self.column_kind(col)
+        return Ok(unsafe { keel_sqlite_column_int64(self.handle, col) })
+    }
+
+    pub fn column_f64(self, col: i64) -> Result[f64, SqliteError] {
+        let _kind = try self.column_kind(col)
+        return Ok(unsafe { keel_sqlite_column_double(self.handle, col) })
+    }
+
+    // The returned text borrows buf until it is changed or destroyed.
+    // Use column_is_null before reading nullable text.
+    pub fn column_str_into(self, col: i64, buf: ByteBuffer) -> Result[String, SqliteError] {
+        let cursor = SqliteCursor { db: self.db, stmt: self.handle }
+        cursor.copy_bytes(col, SqliteColumnCopy.Text, buf) catch |error| {
+            cursor.abort_rows()
+            return Err(error)
+        }
+        return Ok(unsafe { keel_sqlite_text_view(buf.runtime_handle()) })
+    }
+
+    // The caller destroys the returned buffer. Use column_is_null to distinguish NULL from empty.
+    pub fn column_blob(self, col: i64) -> Result[ByteBuffer, SqliteError] {
+        return self.column_bytes(col, SqliteColumnCopy.Blob)
+    }
+
+    fn column_kind(self, col: i64) -> Result[i32, SqliteError] {
+        let kind = unsafe { keel_sqlite_column_type(self.handle, col) }
+        if kind == -2 { return Err(sqlite_closed()) }
+        if kind == 0 {
+            let error = self.db.failure()
+            SqliteCursor { db: self.db, stmt: self.handle }.abort_rows()
+            return Err(error)
+        }
+        return Ok(kind)
+    }
+
+    fn column_bytes(self, col: i64, content: SqliteColumnCopy) -> Result[ByteBuffer, SqliteError] {
+        let stmt = try self.require_open()
+        let cursor = SqliteCursor { db: self.db, stmt: stmt }
+        let bytes = cursor.read_bytes(col, content) catch |error| {
+            cursor.abort_rows()
+            return Err(error)
+        }
+        return Ok(bytes)
     }
 }
 
@@ -222,6 +325,14 @@ impl SqliteCursor {
 
     fn read_bytes(self, col: i64, content: SqliteColumnCopy) -> Result[ByteBuffer, SqliteError] {
         let bytes = Bytes.owned_with_capacity(0) catch |_| { return Err(self.db.memory()) }
+        self.copy_bytes(col, content, bytes) catch |error| {
+            bytes.destroy()
+            return Err(error)
+        }
+        return Ok(bytes)
+    }
+
+    fn copy_bytes(self, col: i64, content: SqliteColumnCopy, bytes: ByteBuffer) -> Result[void, SqliteError] {
         let buffer = bytes.runtime_handle()
         let status = unsafe {
             match content {
@@ -231,11 +342,10 @@ impl SqliteCursor {
             }
         }
         if status != 0 {
-            bytes.destroy()
             if unsafe { keel_sqlite_stmt_is_open(self.stmt) } == 0 { return Err(sqlite_closed()) }
             return Err(self.db.failure())
         }
-        return Ok(bytes)
+        return Ok(void)
     }
 
     fn run(self, want_rows: bool) -> Result[SqliteRows, SqliteError] {

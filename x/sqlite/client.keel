@@ -10,7 +10,7 @@ import std.internal.rt.{keel_sqlite_backend_status, keel_sqlite_open, keel_sqlit
     keel_sqlite_errcode, keel_sqlite_get_autocommit, keel_sqlite_text_view}
 
 // One owner serializes exchanges and closes the connection. Closing it
-// invalidates every copy of the handle and all its statements.
+// invalidates every copy of the handle and all its statements and BLOBs.
 pub struct SqliteDb {
     handle: i64,
 }
@@ -27,6 +27,7 @@ impl SqliteDb {
         if backend != 0 {
             return Err(sqlite_error(SqliteErrorKind.BackendUnavailable, backend, "SQLite backend unavailable"))
         }
+        try config.validate()
         // SQLite OPEN_URI and exactly one access mode.
         let flags: i32 = if config.read_only { 65 } else if config.create { 70 } else { 66 }
         let handle = unsafe { keel_sqlite_open(config.path, flags) }
@@ -51,7 +52,7 @@ impl SqliteDb {
         if config.foreign_keys {
             let _result = try self.exec("PRAGMA foreign_keys=ON")
         }
-        return Ok(void)
+        return self.configure_pragmas(config)
     }
 
     fn require_open(self) -> Result[i64, SqliteError] {
@@ -80,9 +81,11 @@ impl SqliteDb {
 
     pub fn is_open(self) -> bool { return unsafe { keel_sqlite_is_open(self.handle) } != 0 }
 
+    // Check the result even when all handles are invalidated. This call may
+    // report an error from finalizing an outstanding statement or BLOB.
     pub fn close(self) -> Result[void, SqliteError] {
-        let db = self.handle
-        if unsafe { keel_sqlite_close(db) } != 0 { return Err(sqlite_diagnostic(db, false)) }
+        let status = unsafe { keel_sqlite_close(self.handle) }
+        if status != 0 { return Err(sqlite_close_error(status)) }
         return Ok(void)
     }
 
@@ -159,8 +162,16 @@ impl SqliteDb {
         return Ok(rows)
     }
 
-    pub fn begin(self) -> Result[void, SqliteError] { return self.command("BEGIN") }
-    pub fn begin_immediate(self) -> Result[void, SqliteError] { return self.command("BEGIN IMMEDIATE") }
+    pub fn begin(self) -> Result[void, SqliteError] { return self.begin_tx(SqliteTxMode.Deferred) }
+    pub fn begin_immediate(self) -> Result[void, SqliteError] { return self.begin_tx(SqliteTxMode.Immediate) }
+    pub fn begin_exclusive(self) -> Result[void, SqliteError] { return self.begin_tx(SqliteTxMode.Exclusive) }
+    pub fn begin_tx(self, mode: SqliteTxMode) -> Result[void, SqliteError] {
+        return self.command(match mode {
+            SqliteTxMode.Deferred => "BEGIN",
+            SqliteTxMode.Immediate => "BEGIN IMMEDIATE",
+            SqliteTxMode.Exclusive => "BEGIN EXCLUSIVE",
+        })
+    }
     pub fn commit(self) -> Result[void, SqliteError] { return self.command("COMMIT") }
     pub fn rollback(self) -> Result[void, SqliteError] { return self.command("ROLLBACK") }
 

@@ -32,7 +32,20 @@ STUB1(int32_t, errcode, db, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, extended_errcode, db, KEEL_SQLITE_UNAVAILABLE)
 STUB1(const char*, errmsg, db, "SQLite backend unavailable")
 STUB1(const char*, error_message, db, "SQLite backend unavailable")
+KEEL_WASM_ABI const char* keel_sqlite_status_message(int32_t status) {
+    (void)status; return "SQLite backend unavailable";
+}
 STUB1(int32_t, get_autocommit, db, 0)
+STUB1(int32_t, reset_session, db, KEEL_SQLITE_UNAVAILABLE)
+STUB1(int32_t, interrupt, db, KEEL_SQLITE_UNAVAILABLE)
+KEEL_WASM_ABI int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
+    (void)db; (void)mode;
+    if (frames) *frames = (keel_sqlite_checkpoint_frames_t){-1, -1};
+    return KEEL_SQLITE_UNAVAILABLE;
+}
+KEEL_WASM_ABI int32_t keel_sqlite_backup_to(int64_t db, const char* dest_path) {
+    (void)db; (void)dest_path; return KEEL_SQLITE_UNAVAILABLE;
+}
 STUB1(int64_t, changes, db, 0)
 STUB1(int64_t, total_changes, db, 0)
 STUB1(int64_t, last_insert_rowid, db, 0)
@@ -44,6 +57,9 @@ KEEL_WASM_ABI int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int6
 }
 STUB1(int64_t, next_offset, stmt, 0)
 STUB1(int32_t, bind_parameter_count, stmt, 0)
+KEEL_WASM_ABI int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name) {
+    (void)stmt; (void)name; return 0;
+}
 STUB2(int32_t, bind_null, stmt, index, KEEL_SQLITE_UNAVAILABLE)
 BIND_STUB(int64, int64_t)
 BIND_STUB(double, double)
@@ -65,6 +81,19 @@ STUB2(double, column_double, stmt, col, 0)
 COLUMN_STUB(text)
 COLUMN_STUB(blob)
 STUB1(const char*, text_view, buffer, "")
+KEEL_WASM_ABI int64_t keel_sqlite_blob_open(int64_t db, const char* db_name, const char* table,
+                                           const char* column, int64_t rowid, int32_t read_write) {
+    (void)db; (void)db_name; (void)table; (void)column; (void)rowid; (void)read_write; return 0;
+}
+STUB1(int32_t, blob_is_open, blob, 0)
+STUB1(int64_t, blob_bytes, blob, KEEL_SQLITE_UNAVAILABLE)
+KEEL_WASM_ABI int32_t keel_sqlite_blob_read(int64_t blob, int64_t offset, int64_t size, int64_t buffer) {
+    (void)blob; (void)offset; (void)size; (void)buffer; return KEEL_SQLITE_UNAVAILABLE;
+}
+KEEL_WASM_ABI int32_t keel_sqlite_blob_write(int64_t blob, int64_t offset, int64_t buffer) {
+    (void)blob; (void)offset; (void)buffer; return KEEL_SQLITE_UNAVAILABLE;
+}
+STUB1(int32_t, blob_close, blob, KEEL_SQLITE_UNAVAILABLE)
 
 #else
 
@@ -82,6 +111,10 @@ typedef HMODULE sqlite_module_t;
 typedef FARPROC sqlite_symbol_t;
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 typedef void* sqlite_module_t;
 typedef void* sqlite_symbol_t;
 #endif
@@ -96,12 +129,15 @@ typedef void* sqlite_symbol_t;
  * 64-bit integer ABI, independent of the host's typedef for int64_t. */
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
+typedef struct sqlite3_backup sqlite3_backup;
+typedef struct sqlite3_blob sqlite3_blob;
 typedef long long sqlite3_int64;
 typedef unsigned long long sqlite3_uint64;
 typedef void (*sqlite_destructor_t)(void*);
 #define SQLITE_TRANSIENT ((sqlite_destructor_t)-1)
 
-#define SQLITE_SYMBOLS(X) \
+#define SQLITE_REQUIRED_SYMBOLS(X) \
+    X(int, sqlite3_threadsafe, (void)) \
     X(int, sqlite3_open_v2, (const char*, sqlite3**, int, const char*)) \
     X(int, sqlite3_close_v2, (sqlite3*)) \
     X(int, sqlite3_busy_timeout, (sqlite3*, int)) \
@@ -110,6 +146,7 @@ typedef void (*sqlite_destructor_t)(void*);
     X(int, sqlite3_exec, (sqlite3*, const char*, int (*)(void*, int, char**, char**), void*, char**)) \
     X(int, sqlite3_stmt_readonly, (sqlite3_stmt*)) \
     X(int, sqlite3_bind_parameter_count, (sqlite3_stmt*)) \
+    X(int, sqlite3_bind_parameter_index, (sqlite3_stmt*, const char*)) \
     X(int, sqlite3_bind_null, (sqlite3_stmt*, int)) \
     X(int, sqlite3_bind_int64, (sqlite3_stmt*, int, sqlite3_int64)) \
     X(int, sqlite3_bind_double, (sqlite3_stmt*, int, double)) \
@@ -132,16 +169,30 @@ typedef void (*sqlite_destructor_t)(void*);
     X(sqlite3_int64, sqlite3_last_insert_rowid, (sqlite3*)) \
     X(int, sqlite3_errcode, (sqlite3*)) \
     X(int, sqlite3_extended_errcode, (sqlite3*)) \
+    X(void, sqlite3_interrupt, (sqlite3*)) \
     X(const char*, sqlite3_errmsg, (sqlite3*)) \
     X(const char*, sqlite3_errstr, (int)) \
     X(int, sqlite3_get_autocommit, (sqlite3*))
 
+#define SQLITE_OPTIONAL_SYMBOLS(X) \
+    X(const char*, sqlite3_db_filename, (sqlite3*, const char*)) \
+    X(int, sqlite3_wal_checkpoint_v2, (sqlite3*, const char*, int, int*, int*)) \
+    X(sqlite3_backup*, sqlite3_backup_init, (sqlite3*, const char*, sqlite3*, const char*)) \
+    X(int, sqlite3_backup_step, (sqlite3_backup*, int)) \
+    X(int, sqlite3_backup_finish, (sqlite3_backup*)) \
+    X(int, sqlite3_blob_open, (sqlite3*, const char*, const char*, const char*, sqlite3_int64, int, sqlite3_blob**)) \
+    X(int, sqlite3_blob_bytes, (sqlite3_blob*)) \
+    X(int, sqlite3_blob_read, (sqlite3_blob*, void*, int, int)) \
+    X(int, sqlite3_blob_write, (sqlite3_blob*, const void*, int, int)) \
+    X(int, sqlite3_blob_close, (sqlite3_blob*)) \
+    X(sqlite3_int64, sqlite3_changes64, (sqlite3*)) \
+    X(sqlite3_int64, sqlite3_total_changes64, (sqlite3*))
+
 static struct {
 #define DECLARE(result, name, args) result (*name) args;
-    SQLITE_SYMBOLS(DECLARE)
+    SQLITE_REQUIRED_SYMBOLS(DECLARE)
+    SQLITE_OPTIONAL_SYMBOLS(DECLARE)
 #undef DECLARE
-    sqlite3_int64 (*sqlite3_changes64)(sqlite3*);
-    sqlite3_int64 (*sqlite3_total_changes64)(sqlite3*);
     bool loaded;
 } sqlite;
 
@@ -172,12 +223,14 @@ static bool sqlite_load(const char* path) {
     memcpy(&sqlite.name, &symbol, sizeof(symbol)); \
 } while (0);
 #define LOAD_REQUIRED(result, name, args) LOAD(name, true)
-    SQLITE_SYMBOLS(LOAD_REQUIRED)
+    SQLITE_REQUIRED_SYMBOLS(LOAD_REQUIRED)
 #undef LOAD_REQUIRED
-    LOAD(sqlite3_changes64, false)
-    LOAD(sqlite3_total_changes64, false)
+#define LOAD_OPTIONAL(result, name, args) LOAD(name, false)
+    SQLITE_OPTIONAL_SYMBOLS(LOAD_OPTIONAL)
+#undef LOAD_OPTIONAL
 #undef LOAD
 
+    if (!sqlite.sqlite3_threadsafe()) goto fail;
     sqlite.loaded = true;
     return true;
 fail:
@@ -234,6 +287,7 @@ int32_t keel_sqlite_backend_status(void) {
 }
 
 typedef struct sqlite_statement sqlite_statement_t;
+typedef struct sqlite_blob sqlite_blob_t;
 
 #if defined(_WIN32)
 typedef SRWLOCK sqlite_mutex_t;
@@ -254,8 +308,10 @@ static void mutex_unlock(sqlite_mutex_t* mutex) { pthread_mutex_unlock(mutex); }
 typedef struct {
     sqlite3* native;
     sqlite_statement_t* first;
+    sqlite_blob_t* first_blob;
     sqlite_mutex_t mutex;
     size_t refs;  /* Registry ownership and in-flight callers. */
+    bool closing; /* Read and written under registry_mutex. */
     int64_t row_writer;  /* Statement owning the result collection savepoint. */
     int status;
     const char* local_error;
@@ -273,14 +329,24 @@ struct sqlite_statement {
     bool dml;
 };
 
+struct sqlite_blob {
+    sqlite3_blob* native;
+    sqlite_blob_t* next;
+    sqlite_blob_t** prev_link;
+    int64_t handle;
+};
+
 static SQLITE_THREAD_LOCAL int open_status;
 static SQLITE_THREAD_LOCAL char open_message[512];
 static SQLITE_THREAD_LOCAL char connection_message[1024];
 
+typedef enum { DB_SLOT, STMT_SLOT, BLOB_SLOT } sqlite_slot_kind_t;
+
 typedef struct {
     int64_t handle;
     sqlite_db_t* db;
-    sqlite_statement_t* stmt;
+    void* child;
+    sqlite_slot_kind_t kind;
     uint32_t next_free;
 } sqlite_slot_t;
 
@@ -295,11 +361,11 @@ static uint32_t free_slot = NO_SLOT;
 /* Preserve generations across table disposal and refuse allocation at exhaustion. */
 static uint64_t generation;
 
-static sqlite_slot_t* find_slot(int64_t handle, bool statement) {
+static sqlite_slot_t* find_slot(int64_t handle, sqlite_slot_kind_t kind) {
     uint32_t index = (uint64_t)handle & (SLOT_LIMIT - 1);
     if (handle <= 0 || index >= slot_capacity) return NULL;
     sqlite_slot_t* slot = &slots[index];
-    return slot->handle == handle && (slot->stmt != NULL) == statement ? slot : NULL;
+    return slot->handle == handle && slot->kind == kind ? slot : NULL;
 }
 
 static bool grow_slots(void) {
@@ -317,14 +383,14 @@ static bool grow_slots(void) {
     return true;
 }
 
-static int64_t add_slot(sqlite_db_t* db, sqlite_statement_t* stmt) {
+static int64_t add_slot(sqlite_db_t* db, sqlite_slot_kind_t kind, void* child) {
     mutex_lock(&registry_mutex);
     int64_t handle = 0;
     if (generation < ((uint64_t)INT64_MAX >> SLOT_BITS) && (free_slot != NO_SLOT || grow_slots())) {
         uint32_t index = free_slot;
         free_slot = slots[index].next_free;
         handle = (int64_t)((++generation << SLOT_BITS) | index);
-        slots[index] = (sqlite_slot_t){.handle = handle, .db = db, .stmt = stmt};
+        slots[index] = (sqlite_slot_t){.handle = handle, .db = db, .child = child, .kind = kind};
         ++active_slots;
         keel_rt_audit_change_handles(1);
     }
@@ -360,9 +426,9 @@ static void release_db(sqlite_db_t* db) {
 
 /* Pin the connection before waiting on its mutex. Revalidate the slot after
  * locking so a pending caller never uses a statement finalized while waiting. */
-static sqlite_db_t* lock_handle(int64_t handle, bool statement, sqlite_statement_t** stmt) {
+static sqlite_db_t* lock_handle(int64_t handle, sqlite_slot_kind_t kind, void** child) {
     mutex_lock(&registry_mutex);
-    sqlite_slot_t* slot = find_slot(handle, statement);
+    sqlite_slot_t* slot = find_slot(handle, kind);
     sqlite_db_t* db = slot ? slot->db : NULL;
     if (db) ++db->refs;
     mutex_unlock(&registry_mutex);
@@ -370,9 +436,9 @@ static sqlite_db_t* lock_handle(int64_t handle, bool statement, sqlite_statement
 
     mutex_lock(&db->mutex);
     mutex_lock(&registry_mutex);
-    slot = find_slot(handle, statement);
+    slot = find_slot(handle, kind);
     bool valid = slot != NULL;
-    if (valid && stmt) *stmt = slot->stmt;
+    if (valid && child) *child = slot->child;
     mutex_unlock(&registry_mutex);
     if (valid) return db;
     mutex_unlock(&db->mutex);
@@ -385,34 +451,52 @@ static void unlock_db(sqlite_db_t* db) {
     release_db(db);
 }
 
-static int32_t is_open(int64_t handle, bool statement) {
+static int32_t is_open(int64_t handle, sqlite_slot_kind_t kind) {
     mutex_lock(&registry_mutex);
-    bool found = find_slot(handle, statement) != NULL;
+    bool found = find_slot(handle, kind) != NULL;
     mutex_unlock(&registry_mutex);
     return found;
 }
 
-int32_t keel_sqlite_is_open(int64_t db) { return is_open(db, false); }
-int32_t keel_sqlite_stmt_is_open(int64_t stmt) { return is_open(stmt, true); }
+int32_t keel_sqlite_is_open(int64_t db) { return is_open(db, DB_SLOT); }
+int32_t keel_sqlite_stmt_is_open(int64_t stmt) { return is_open(stmt, STMT_SLOT); }
+int32_t keel_sqlite_blob_is_open(int64_t blob) { return is_open(blob, BLOB_SLOT); }
+
+int32_t keel_sqlite_interrupt(int64_t handle) {
+    /* step holds the connection mutex. Only the registry guards this call,
+     * so it can interrupt step while close still excludes native teardown. */
+    mutex_lock(&registry_mutex);
+    sqlite_slot_t* slot = find_slot(handle, DB_SLOT);
+    bool live = slot && !slot->db->closing;
+    if (live) sqlite.sqlite3_interrupt(slot->db->native);
+    mutex_unlock(&registry_mutex);
+    return live ? KEEL_SQLITE_OK : KEEL_SQLITE_CLOSED;
+}
 
 #define DB_CALL(type, name, args, closed, expression) \
     type keel_sqlite_##name args { \
-        sqlite_db_t* db = lock_handle(handle, false, NULL); \
+        sqlite_db_t* db = lock_handle(handle, DB_SLOT, NULL); \
         if (!db) return closed; \
+        type result = (expression); \
+        unlock_db(db); \
+        return result; \
+    }
+
+#define CHILD_CALL(kind, child_type, child, type, name, args, closed, expression) \
+    type keel_sqlite_##name args { \
+        void* object; \
+        sqlite_db_t* db = lock_handle(handle, kind, &object); \
+        if (!db) return closed; \
+        child_type* child = object; \
         type result = (expression); \
         unlock_db(db); \
         return result; \
     }
 
 #define STMT_CALL(type, name, args, closed, expression) \
-    type keel_sqlite_##name args { \
-        sqlite_statement_t* stmt; \
-        sqlite_db_t* db = lock_handle(handle, true, &stmt); \
-        if (!db) return closed; \
-        type result = (expression); \
-        unlock_db(db); \
-        return result; \
-    }
+    CHILD_CALL(STMT_SLOT, sqlite_statement_t, stmt, type, name, args, closed, expression)
+#define BLOB_CALL(type, name, args, closed, expression) \
+    CHILD_CALL(BLOB_SLOT, sqlite_blob_t, blob, type, blob_##name, args, closed, expression)
 
 static int record(sqlite_db_t* db, int status, const char* message) {
     db->status = status;
@@ -437,6 +521,13 @@ static const char* status_message(int status) {
     return sqlite.sqlite3_errstr(status);
 }
 
+const char* keel_sqlite_status_message(int32_t status) {
+    if (status > 0 && keel_sqlite_backend_status() != KEEL_SQLITE_OK) {
+        return "SQLite backend unavailable";
+    }
+    return status_message(status);
+}
+
 int64_t keel_sqlite_open(const char* path, int32_t flags) {
     open_message[0] = '\0';
     open_status = keel_sqlite_backend_status();
@@ -457,12 +548,13 @@ int64_t keel_sqlite_open(const char* path, int32_t flags) {
         return 0;
     }
     db->refs = 1;
-    open_status = sqlite.sqlite3_open_v2(path, &db->native, flags, NULL);
+    enum { SQLITE_OPEN_FULLMUTEX = 0x00010000 };
+    open_status = sqlite.sqlite3_open_v2(path, &db->native, flags | SQLITE_OPEN_FULLMUTEX, NULL);
     if (open_status == KEEL_SQLITE_OK) {
         open_status = sqlite.sqlite3_extended_result_codes(db->native, 1);
     }
     if (open_status == KEEL_SQLITE_OK) {
-        int64_t handle = add_slot(db, NULL);
+        int64_t handle = add_slot(db, DB_SLOT, NULL);
         if (handle) return handle;
         open_status = KEEL_SQLITE_NOMEM;
     } else if (db->native) {
@@ -477,6 +569,15 @@ int64_t keel_sqlite_open(const char* path, int32_t flags) {
 
 static int finalize(sqlite_statement_t* stmt);
 
+static int close_blob(sqlite_db_t* db, sqlite_blob_t* blob) {
+    remove_slot(blob->handle);
+    *blob->prev_link = blob->next;
+    if (blob->next) blob->next->prev_link = blob->prev_link;
+    int status = sqlite.sqlite3_blob_close(blob->native);
+    keel_rt_audit_free(blob, sizeof(*blob));
+    return native_status(db, status);
+}
+
 static int rollback_rows(sqlite_db_t* db) {
     if (!db->row_writer) return KEEL_SQLITE_OK;
     /* The savepoint started in autocommit, so a full ROLLBACK affects only
@@ -490,15 +591,31 @@ static int rollback_rows(sqlite_db_t* db) {
 }
 
 static int close_db(sqlite_db_t* db, int64_t handle) {
+    mutex_lock(&registry_mutex);
+    db->closing = true;
+    mutex_unlock(&registry_mutex);
     /* Try rollback before finalizing. If SQLite cannot run ROLLBACK, the
      * explicit transaction still prevents finalize from committing it. */
-    rollback_rows(db);
-    while (db->first) finalize(db->first);
+    int first_error = rollback_rows(db);
+    while (db->first) {
+        int status = finalize(db->first);
+        if (first_error == KEEL_SQLITE_OK) first_error = status;
+    }
+    while (db->first_blob) {
+        int status = close_blob(db, db->first_blob);
+        if (first_error == KEEL_SQLITE_OK) first_error = status;
+    }
     int status = sqlite.sqlite3_close_v2(db->native);
-    if (status != KEEL_SQLITE_OK) return native_status(db, status);
+    if (status != KEEL_SQLITE_OK) {
+        mutex_lock(&registry_mutex);
+        db->closing = false;
+        mutex_unlock(&registry_mutex);
+        if (first_error == KEEL_SQLITE_OK) return native_status(db, status);
+        return record(db, first_error, NULL);
+    }
     remove_slot(handle);
     release_db(db);
-    return KEEL_SQLITE_OK;
+    return first_error;
 }
 
 DB_CALL(int32_t, close, (int64_t handle), KEEL_SQLITE_OK, close_db(db, handle))
@@ -513,7 +630,7 @@ DB_CALL(int32_t, busy_timeout, (int64_t handle, int64_t ms), KEEL_SQLITE_CLOSED,
 
 int32_t keel_sqlite_extended_errcode(int64_t handle) {
     if (!handle) return open_status;
-    sqlite_db_t* db = lock_handle(handle, false, NULL);
+    sqlite_db_t* db = lock_handle(handle, DB_SLOT, NULL);
     if (!db) return KEEL_SQLITE_CLOSED;
     int status = db->status;
     unlock_db(db);
@@ -526,7 +643,7 @@ int32_t keel_sqlite_errcode(int64_t handle) {
 
 const char* keel_sqlite_errmsg(int64_t handle) {
     if (!handle) return open_message[0] ? open_message : status_message(open_status);
-    sqlite_db_t* db = lock_handle(handle, false, NULL);
+    sqlite_db_t* db = lock_handle(handle, DB_SLOT, NULL);
     if (!db) return status_message(KEEL_SQLITE_CLOSED);
     const char* message = db->local_error;
     if (!message && db->status > 0 && db->status != KEEL_SQLITE_ROW && db->status != KEEL_SQLITE_DONE &&
@@ -550,6 +667,185 @@ const char* keel_sqlite_error_message(int64_t handle) {
 }
 
 DB_CALL(int32_t, get_autocommit, (int64_t handle), 0, sqlite.sqlite3_get_autocommit(db->native))
+
+typedef struct {
+#if defined(_WIN32)
+    wchar_t* path;
+    size_t path_size;
+    BY_HANDLE_FILE_INFORMATION identity;
+#else
+    struct stat identity;
+#endif
+    bool created;
+} backup_destination_t;
+
+#if defined(_WIN32)
+static int reserve_backup_destination(const char* path, backup_destination_t* dest) {
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!length) return KEEL_SQLITE_CANTOPEN;
+    dest->path_size = (size_t)length * sizeof(*dest->path);
+    dest->path = keel_rt_audit_malloc(dest->path_size);
+    if (!dest->path) return KEEL_SQLITE_NOMEM;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, dest->path, length)) {
+        return KEEL_SQLITE_CANTOPEN;
+    }
+    HANDLE file = CreateFileW(dest->path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+    }
+    dest->created = GetFileInformationByHandle(file, &dest->identity) != 0;
+    CloseHandle(file);
+    return dest->created ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+}
+
+static void release_backup_destination(const char* path, backup_destination_t* dest, bool failed) {
+    (void)path;
+    if (failed && dest->created) {
+        HANDLE file = CreateFileW(dest->path, DELETE | FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION actual;
+            if (GetFileInformationByHandle(file, &actual) &&
+                actual.dwVolumeSerialNumber == dest->identity.dwVolumeSerialNumber &&
+                actual.nFileIndexHigh == dest->identity.nFileIndexHigh &&
+                actual.nFileIndexLow == dest->identity.nFileIndexLow) {
+                FILE_DISPOSITION_INFO disposition = {TRUE};
+                SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+            }
+            CloseHandle(file);
+        }
+    }
+    if (dest->path) keel_rt_audit_free(dest->path, dest->path_size);
+}
+#else
+static bool same_file(const struct stat* left, const struct stat* right) {
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino;
+}
+
+static int reserve_backup_destination(const char* path, backup_destination_t* dest) {
+    if (!keel_rt_audit_allow_alloc()) return KEEL_SQLITE_NOMEM;
+    int file;
+    do {
+        file = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    } while (file < 0 && errno == EINTR);
+    if (file < 0) return errno == EEXIST ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+    int status;
+    do {
+        status = fstat(file, &dest->identity);
+    } while (status < 0 && errno == EINTR);
+    dest->created = status == 0;
+    close(file);
+    return dest->created ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+}
+
+static void release_backup_destination(const char* path, backup_destination_t* dest, bool failed) {
+    struct stat actual;
+    if (failed && dest->created && lstat(path, &actual) == 0 && same_file(&dest->identity, &actual)) {
+        unlink(path);
+    }
+}
+#endif
+
+static bool backup_files_match(const char* source, const char* dest) {
+    if (!source || !*source) return false;
+    if (strcmp(source, dest) == 0) return true;
+#if !defined(_WIN32)
+    struct stat source_stat, dest_stat;
+    return stat(source, &source_stat) == 0 && stat(dest, &dest_stat) == 0 &&
+           same_file(&source_stat, &dest_stat);
+#else
+    return false;
+#endif
+}
+
+typedef struct {
+    const char* dest;
+    bool match;
+} backup_match_t;
+
+static int match_backup_main(void* context, int count, char** values, char** columns) {
+    (void)columns;
+    backup_match_t* match = context;
+    if (count >= 3 && values[1] && strcmp(values[1], "main") == 0) {
+        match->match = backup_files_match(values[2], match->dest);
+    }
+    return 0;
+}
+
+static int copy_backup(sqlite_db_t* db, sqlite3* dest, const char* path) {
+    backup_match_t match = {.dest = path};
+    if (sqlite.sqlite3_db_filename) {
+        const char* dest_name = sqlite.sqlite3_db_filename(dest, "main");
+        if (dest_name) match.dest = dest_name;
+        match.match = backup_files_match(sqlite.sqlite3_db_filename(db->native, "main"), match.dest);
+    } else {
+        int status = sqlite.sqlite3_exec(db->native, "PRAGMA database_list", match_backup_main, &match, NULL);
+        if (status != KEEL_SQLITE_OK) return native_status(db, status);
+    }
+    if (match.match) return record(db, KEEL_SQLITE_MISUSE, "SQLite backup destination is the source file");
+
+    sqlite3_backup* backup = sqlite.sqlite3_backup_init(dest, "main", db->native, "main");
+    if (!backup) {
+        return record(db, sqlite.sqlite3_extended_errcode(dest), "could not initialize SQLite backup");
+    }
+    int status;
+    do {
+        status = keel_rt_audit_allow_alloc() ? sqlite.sqlite3_backup_step(backup, 128) : KEEL_SQLITE_NOMEM;
+    } while (status == KEEL_SQLITE_OK);
+    /* Closing an incomplete backup rolls back its destination transaction. */
+    int finish = sqlite.sqlite3_backup_finish(backup);
+    if (status == KEEL_SQLITE_DONE) status = finish;
+    return record(db, status, status == KEEL_SQLITE_OK ? NULL : "could not complete SQLite backup");
+}
+
+static int backup_to(sqlite_db_t* db, const char* path) {
+    if (!sqlite.sqlite3_backup_init || !sqlite.sqlite3_backup_step || !sqlite.sqlite3_backup_finish) {
+        return record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite online backup is unavailable");
+    }
+    if (!path || !*path || strcmp(path, ":memory:") == 0) {
+        return record(db, KEEL_SQLITE_MISUSE, "SQLite backup requires a destination file");
+    }
+    /* Claim new paths explicitly so failure cleanup cannot remove an existing database. */
+    backup_destination_t destination = {0};
+    sqlite3* dest = NULL;
+    int status = reserve_backup_destination(path, &destination);
+    if (status == KEEL_SQLITE_OK) {
+        status = sqlite.sqlite3_open_v2(path, &dest, KEEL_SQLITE_OPEN_READWRITE, NULL);
+    }
+    if (status == KEEL_SQLITE_OK) {
+        status = copy_backup(db, dest, path);
+    } else {
+        record(db, status, "could not open SQLite backup destination");
+    }
+    if (dest) sqlite.sqlite3_close_v2(dest);
+    release_backup_destination(path, &destination, status != KEEL_SQLITE_OK);
+    return status;
+}
+
+DB_CALL(int32_t, backup_to, (int64_t handle, const char* path), KEEL_SQLITE_CLOSED, backup_to(db, path))
+
+int32_t keel_sqlite_wal_checkpoint(int64_t handle, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
+    int log = -1;
+    int checkpointed = -1;
+    sqlite_db_t* db = lock_handle(handle, DB_SLOT, NULL);
+    int status = KEEL_SQLITE_CLOSED;
+    if (db) {
+        if (mode < KEEL_SQLITE_CHECKPOINT_PASSIVE || mode > KEEL_SQLITE_CHECKPOINT_TRUNCATE) {
+            status = record(db, KEEL_SQLITE_MISUSE, "invalid SQLite WAL checkpoint mode");
+        } else if (!sqlite.sqlite3_wal_checkpoint_v2) {
+            status = record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite WAL checkpoint is unavailable");
+        } else {
+            status = native_status(db, sqlite.sqlite3_wal_checkpoint_v2(db->native, "main", mode,
+                                                                        &log, &checkpointed));
+        }
+        unlock_db(db);
+    }
+    if (frames) *frames = (keel_sqlite_checkpoint_frames_t){log, checkpointed};
+    return status;
+}
 
 /* SQLite before 3.37 provides only the 32-bit change counter, widened here. */
 DB_CALL(int64_t, changes, (int64_t handle), 0,
@@ -736,7 +1032,7 @@ static int64_t prepare(sqlite_db_t* db, const char* sql, int64_t offset, bool si
         return 0;
     }
 
-    stmt->handle = add_slot(db, stmt);
+    stmt->handle = add_slot(db, STMT_SLOT, stmt);
     if (!stmt->handle) {
         sqlite.sqlite3_finalize(stmt->native);
         keel_rt_audit_free(stmt, sizeof(*stmt));
@@ -760,6 +1056,8 @@ DB_CALL(int64_t, prepare_next, (int64_t handle, const char* sql, int64_t offset)
 STMT_CALL(int64_t, next_offset, (int64_t handle), 0, stmt->next_offset)
 STMT_CALL(int32_t, bind_parameter_count, (int64_t handle), KEEL_SQLITE_CLOSED,
           sqlite.sqlite3_bind_parameter_count(stmt->native))
+STMT_CALL(int32_t, bind_parameter_index, (int64_t handle, const char* name), KEEL_SQLITE_CLOSED,
+          name ? sqlite.sqlite3_bind_parameter_index(stmt->native, name) : 0)
 
 static bool valid_index(sqlite_statement_t* stmt, int64_t index) {
     if (index > 0 && index <= INT_MAX) return true;
@@ -853,6 +1151,18 @@ static int discard_rows(sqlite_statement_t* stmt) {
     }
     return status;
 }
+
+static int reset_session(sqlite_db_t* db) {
+    if (db->row_writer) {
+        for (sqlite_statement_t* stmt = db->first; stmt; stmt = stmt->next) {
+            if (stmt->handle == db->row_writer) return discard_rows(stmt);
+        }
+    }
+    if (sqlite.sqlite3_get_autocommit(db->native)) return KEEL_SQLITE_OK;
+    return native_status(db, sqlite.sqlite3_exec(db->native, "ROLLBACK", NULL, NULL, NULL));
+}
+
+DB_CALL(int32_t, reset_session, (int64_t handle), KEEL_SQLITE_CLOSED, reset_session(db))
 
 STMT_CALL(int32_t, begin_rows, (int64_t handle), KEEL_SQLITE_CLOSED, begin_rows(stmt))
 STMT_CALL(int32_t, finish_rows, (int64_t handle), KEEL_SQLITE_CLOSED, finish_rows(stmt))
@@ -989,5 +1299,89 @@ STMT_CALL(int32_t, column_blob_into, (int64_t handle, int64_t col, int64_t buffe
           column_blob_into(stmt, col, buffer))
 
 const char* keel_sqlite_text_view(int64_t buffer) { return buffer ? keel_bytes_data(buffer) : ""; }
+
+static int64_t open_blob(sqlite_db_t* db, const char* db_name, const char* table,
+                         const char* column, int64_t rowid, int32_t read_write) {
+    if (!sqlite.sqlite3_blob_open || !sqlite.sqlite3_blob_bytes || !sqlite.sqlite3_blob_read ||
+        !sqlite.sqlite3_blob_write || !sqlite.sqlite3_blob_close) {
+        record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite incremental BLOB I/O is unavailable");
+        return 0;
+    }
+    if (db->row_writer) {
+        collecting_rows(db);
+        return 0;
+    }
+    if (!db_name || !table || !column) {
+        record(db, KEEL_SQLITE_MISUSE, "invalid SQLite BLOB identifier");
+        return 0;
+    }
+    sqlite_blob_t* blob = keel_rt_audit_calloc(sizeof(*blob));
+    if (!blob) {
+        record(db, KEEL_SQLITE_NOMEM, NULL);
+        return 0;
+    }
+    int status = sqlite.sqlite3_blob_open(db->native, db_name, table, column, rowid,
+                                          read_write != 0, &blob->native);
+    native_status(db, status);
+    if (status == KEEL_SQLITE_OK) {
+        blob->handle = add_slot(db, BLOB_SLOT, blob);
+        if (blob->handle) {
+            blob->next = db->first_blob;
+            blob->prev_link = &db->first_blob;
+            if (blob->next) blob->next->prev_link = &blob->next;
+            db->first_blob = blob;
+            return blob->handle;
+        }
+        sqlite.sqlite3_blob_close(blob->native);
+        record(db, KEEL_SQLITE_NOMEM, NULL);
+    }
+    keel_rt_audit_free(blob, sizeof(*blob));
+    return 0;
+}
+
+static bool blob_range_valid(sqlite_blob_t* blob, int64_t offset, int64_t size) {
+    const int64_t length = sqlite.sqlite3_blob_bytes(blob->native);
+    return offset >= 0 && offset <= length && size >= 0 && size <= length - offset;
+}
+
+static int read_blob(sqlite_db_t* db, sqlite_blob_t* blob, int64_t offset, int64_t size, int64_t buffer) {
+    if (!buffer || keel_bytes_is_arena_backed(buffer)) {
+        return record(db, KEEL_SQLITE_MISUSE, "SQLite BLOB reads require owned Bytes");
+    }
+    if (!blob_range_valid(blob, offset, size)) {
+        return record(db, KEEL_SQLITE_RANGE, "SQLite BLOB read out of range");
+    }
+    if (size > keel_bytes_capacity(buffer) && !keel_bytes_reserve(buffer, size - keel_bytes_len(buffer))) {
+        return record(db, KEEL_SQLITE_NOMEM, NULL);
+    }
+    char empty;
+    char* data = size ? keel_bytes_data(buffer) : &empty;
+    int status = sqlite.sqlite3_blob_read(blob->native, data, (int)size, (int)offset);
+    if (status == KEEL_SQLITE_OK) keel_bytes_commit(buffer, size);
+    return native_status(db, status);
+}
+
+static int write_blob(sqlite_db_t* db, sqlite_blob_t* blob, int64_t offset, int64_t buffer) {
+    if (!buffer) return record(db, KEEL_SQLITE_MISUSE, "SQLite BLOB write requires Bytes");
+    if (db->row_writer) return collecting_rows(db);
+    const int64_t size = keel_bytes_len(buffer);
+    if (!blob_range_valid(blob, offset, size)) {
+        return record(db, KEEL_SQLITE_RANGE, "SQLite BLOB write out of range");
+    }
+    if (size && !keel_rt_audit_allow_alloc()) return record(db, KEEL_SQLITE_NOMEM, NULL);
+    const char empty = 0;
+    const char* data = size ? keel_bytes_data(buffer) : &empty;
+    return native_status(db, sqlite.sqlite3_blob_write(blob->native, data, (int)size, (int)offset));
+}
+
+DB_CALL(int64_t, blob_open, (int64_t handle, const char* db_name, const char* table,
+                            const char* column, int64_t rowid, int32_t read_write), 0,
+        open_blob(db, db_name, table, column, rowid, read_write))
+BLOB_CALL(int64_t, bytes, (int64_t handle), KEEL_SQLITE_CLOSED, sqlite.sqlite3_blob_bytes(blob->native))
+BLOB_CALL(int32_t, read, (int64_t handle, int64_t offset, int64_t size, int64_t buffer), KEEL_SQLITE_CLOSED,
+          read_blob(db, blob, offset, size, buffer))
+BLOB_CALL(int32_t, write, (int64_t handle, int64_t offset, int64_t buffer), KEEL_SQLITE_CLOSED,
+          write_blob(db, blob, offset, buffer))
+BLOB_CALL(int32_t, close, (int64_t handle), KEEL_SQLITE_CLOSED, close_blob(db, blob))
 
 #endif
