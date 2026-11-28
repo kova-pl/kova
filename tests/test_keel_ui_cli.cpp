@@ -127,10 +127,10 @@ const FormatCase formats[] = {
 @view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [Text(TextProps { text: "hi" })],
+        children: [child],
         on_click: || refresh(),
-        macos: Some(MacOsProps { backdrop: MacBackdrop.HeaderView }),
-        style: Style { padding: Edges.all(16), flex: 1.0 },
+        macos: macos_opts,
+        style: Style { padding: padding, flex: 1.0 },
         text: "title",
     })
 }
@@ -138,10 +138,10 @@ fn panel() -> UiNode {
 fn panel() -> UiNode {
     return Column(ColumnProps {
         text: "title",
-        style: Style { padding: Edges.all(16), flex: 1.0 },
-        macos: Some(MacOsProps { backdrop: MacBackdrop.HeaderView }),
+        style: Style { padding: padding, flex: 1.0 },
+        macos: macos_opts,
         on_click: || refresh(),
-        children: [Text(TextProps { text: "hi" })],
+        children: [child],
     })
 }
 )"},
@@ -160,12 +160,12 @@ fn panel() -> UiNode {
 )", R"(@view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        style: Style { flex: 1.0 },
         children: [Text(TextProps {
             text: "hi",
             style: Style { flex: 1.0 },
             children: [],
         })],
+        style: Style { flex: 1.0 },
     })
 }
 )"},
@@ -313,7 +313,7 @@ fn order_panel(state: ref OrderViewModel) -> UiNode {
     return Column(ColumnProps {
         text: header_title.rx(),
         style: Style { padding: Edges.all(16), flex: 1.0 },
-        macos: Some(MacOsProps { backdrop: MacBackdrop.HeaderView }),
+        macos: macos_opts,
         desktop: Some(DesktopProps { window_drag: true }),
         on_click: || refresh(),
         children: [

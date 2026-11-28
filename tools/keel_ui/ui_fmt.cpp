@@ -4,7 +4,6 @@
 #include <iostream>
 #include <iterator>
 #include <set>
-#include <span>
 
 namespace keel::ui_tool {
 namespace fs = std::filesystem;
@@ -254,21 +253,18 @@ int field_group(std::string_view name) {
 
 bool value_is_pure(const std::vector<SourceToken>& tokens, size_t first, size_t end) {
     if (first >= end) return true;
-    const auto value = tokens[first].text;
-    if (value == "|" || value == "||" || value == "[" ||
-        (value == "Style" && first + 1 < end && tokens[first + 1].text == "{")) return true;
-    constexpr std::string_view methods[] = {
-        "rx", "get", "peek_once", "bind", "const", "all", "symmetric", "clone", "len", "is_empty", "map", "filter",
-    };
-    constexpr std::string_view functions[] = {
-        "Some", "None", "Style", "Edges", "Rx", "memo", "ColorToken", "FontToken", "ShadowToken", "Ok", "Err",
+    // A bare closure defers its body. All other initializers are inspected
+    // through their nested tokens, including array and struct elements.
+    if (tokens[first].text == "|" || tokens[first].text == "||") return true;
+    constexpr std::string_view effects[] = {
+        "(", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        "let", "mut", "move", "new", "unsafe", "try", "return", "break", "continue", "defer", "errdefer",
     };
     for (auto i = first; i < end; ++i) {
-        if (tokens[i].text != "(") continue;
-        if (i == first || !identifier(tokens[i - 1])) return false;
-        const auto names = i > first + 1 && tokens[i - 2].text == "." ?
-            std::span<const std::string_view>(methods) : std::span<const std::string_view>(functions);
-        if (std::ranges::find(names, tokens[i - 1].text) == names.end()) return false;
+        const auto& token = tokens[i];
+        if (std::ranges::find(effects, token.text) != std::end(effects)) return false;
+        // Interpolated expressions are inside a single lexer token.
+        if (token.kind == SourceTokenKind::Literal && word_start(token.text.front())) return false;
     }
     return true;
 }

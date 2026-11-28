@@ -97,10 +97,10 @@ void test_formatter_canonical_order(const fs::path& compiler, const TempDirector
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [Text(TextProps { text: "hi" })],
+        children: [child],
         on_click: || refresh(),
-        macos: Some(MacOsProps { backdrop: MacBackdrop.HeaderView }),
-        style: Style { padding: Edges.all(16), flex: 1.0 },
+        macos: macos_opts,
+        style: Style { padding: padding, flex: 1.0 },
         text: "title",
     })
 }
@@ -147,6 +147,29 @@ fn panel() -> UiNode {
     check(inner != std::string::npos);
     check(formatted.find("style:", inner) != std::string::npos);
     check(formatted.find("children:", inner) > formatted.find("style:", inner));
+}
+
+void test_formatter_preserves_effectful_children(const fs::path& compiler, const TempDirectory& fixture) {
+    const auto file = fixture.write("effectful.keel", R"(
+fn panel(child: UiNode) -> UiNode {
+    let mut gap = 0
+    let first = Row(RowProps {
+        children: [if true { gap += 1; child } else { child }],
+        gap: gap,
+    })
+    return Row(RowProps {
+        children: [update_gap(child)],
+        gap: gap,
+    })
+}
+)");
+    const auto result = run_process(compiler.string(), {"ui", "fmt", file.string()}, fixture.path.string());
+    check(result.status == 0);
+    const auto formatted = TempDirectory::read(file);
+    const auto second = formatted.find("return Row");
+    check(second != std::string::npos);
+    for (const auto part : {formatted.substr(0, second), formatted.substr(second)})
+        check(position_of(part, "children:") < position_of(part, "gap:"));
 }
 
 void test_formatter_spread_is_anchored(const fs::path& compiler,
@@ -207,6 +230,7 @@ int main(int argc, char** argv) {
     test_ui_handler_lint(compiler, fixture);
     test_formatter_canonical_order(compiler, fixture);
     test_formatter_nested_order(compiler, fixture);
+    test_formatter_preserves_effectful_children(compiler, fixture);
     test_formatter_spread_is_anchored(compiler, fixture);
     test_formatter_comments_disable_reorder(compiler, fixture);
     std::cout << "ui fmt/lint tests passed\n";
