@@ -22,6 +22,7 @@ cd "$root"
 "$compiler" fmt --check \
     std/schema/json2020/types.keel \
     std/schema/json2020/value.keel \
+    std/schema/json2020/number.keel \
     std/schema/json2020/uri.keel \
     std/schema/json2020/dialect.keel \
     std/schema/json2020/pattern.keel \

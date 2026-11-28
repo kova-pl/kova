@@ -4,7 +4,6 @@ package std.schema.json2020
 
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.math.{floor}
 import std.text.scan.{byte_at, byte_len, byte_slice, char_count}
 
 const VALUE_NULL: i64 = 0
@@ -17,7 +16,7 @@ const VALUE_OBJECT: i64 = 5
 struct SchemaJsonNode {
     kind: i64,
     flag: bool,
-    number: f64,
+    number: ExactNumber,
     text: String,
     keys: Vec[String],
     children: Vec[i64],
@@ -59,8 +58,8 @@ impl JsonDocument {
         return node.text
     }
 
-    fn number_at(self, index: i64) -> f64 {
-        let node = self.node(index) orelse { return 0.0 }
+    fn number_at(self, index: i64) -> ExactNumber {
+        let node = self.node(index) orelse { return zero_number() }
         return node.number
     }
 
@@ -129,7 +128,7 @@ impl JsonDocument {
         self.nodes.push(SchemaJsonNode {
             kind: VALUE_STRING,
             flag: false,
-            number: 0.0,
+            number: zero_number(),
             text: text,
             keys: Vec[String].create(),
             children: Vec[i64].create(),
@@ -151,7 +150,7 @@ impl JsonDocument {
     }
 }
 
-fn add_node(nodes: Vec[SchemaJsonNode], kind: i64, flag: bool, number: f64, text: String,
+fn add_node(nodes: Vec[SchemaJsonNode], kind: i64, flag: bool, number: ExactNumber, text: String,
     keys: Vec[String], children: Vec[i64],
 ) -> i64 {
     let index = nodes.len()
@@ -166,8 +165,54 @@ fn add_node(nodes: Vec[SchemaJsonNode], kind: i64, flag: bool, number: f64, text
     return index
 }
 
+// JsonCursor validates numbers with skip_value but does not expose their source
+// spans. Walk the same source in document order, skipping quoted strings, to
+// retain each token's spelling. Each source byte is scanned at most once here.
+struct NumberTokens {
+    source: String,
+    offset: Vec[i64],
+}
+
+impl NumberTokens {
+    fn next(self) -> String {
+        let size = byte_len(self.source)
+        let mut pos = self.offset.get(0) orelse 0
+        while pos < size {
+            let ch = byte_at(self.source, pos)
+            if ch == 45 || decimal_digit(ch) {
+                let start = pos
+                while pos < size {
+                    let part = byte_at(self.source, pos)
+                    if !decimal_digit(part) && part != 45 && part != 43 &&
+                    part != 46 && part != 69 && part != 101 {
+                        break
+                    }
+                    pos += 1
+                }
+                self.offset.set(0, pos)
+                return decimal_slice(self.source, start, pos)
+            }
+            pos += 1
+            if ch == 34 {
+                while pos < size {
+                    let part = byte_at(self.source, pos)
+                    pos += 1
+                    if part == 34 {
+                        break
+                    }
+                    if part == 92 {
+                        pos += 1
+                    }
+                }
+            }
+        }
+        return ""
+    }
+}
+
 fn parse_json_value(
     cursor: JsonCursor,
+    numbers: NumberTokens,
     nodes: Vec[SchemaJsonNode],
     depth: i64,
 ) -> Result[i64, JsonDecodeErr] {
@@ -189,11 +234,11 @@ fn parse_json_value(
         }
         while true {
             let key = (try cursor.next_object_field()) orelse { break }
-            let child = try parse_json_value(cursor, nodes, depth + 1)
+            let child = try parse_json_value(cursor, numbers, nodes, depth + 1)
             keys.push(key)
             children.push(child)
         }
-        let index = add_node(nodes, VALUE_OBJECT, false, 0.0, "", keys, children)
+        let index = add_node(nodes, VALUE_OBJECT, false, zero_number(), "", keys, children)
         complete = true
         return Ok(index)
     }
@@ -207,9 +252,9 @@ fn parse_json_value(
             }
         }
         while try cursor.next_array_elem() {
-            children.push(try parse_json_value(cursor, nodes, depth + 1))
+            children.push(try parse_json_value(cursor, numbers, nodes, depth + 1))
         }
-        let index = add_node(nodes, VALUE_ARRAY, false, 0.0, "",
+        let index = add_node(nodes, VALUE_ARRAY, false, zero_number(), "",
             Vec[String].create(), children,
         )
         complete = true
@@ -217,29 +262,26 @@ fn parse_json_value(
     }
     if ch == 34 {
         let text = try cursor.read_string()
-        return Ok(add_node(nodes, VALUE_STRING, false, 0.0, text,
+        return Ok(add_node(nodes, VALUE_STRING, false, zero_number(), text,
             Vec[String].create(), Vec[i64].create(),
         ))
     }
     if ch == 45 || (ch >= 48 && ch <= 57) {
-        let integer = cursor.read_i64()
-        let number = match integer {
-            Ok(value) => value as f64,
-            Err(_) => try cursor.read_f64(),
-        }
-        return Ok(add_node(nodes, VALUE_NUMBER, false, number, "",
+        try cursor.skip_value()
+        let token = numbers.next()
+        return Ok(add_node(nodes, VALUE_NUMBER, false, parse_number(token), token,
             Vec[String].create(), Vec[i64].create(),
         ))
     }
     if ch == 116 || ch == 102 {
         let value = try cursor.read_bool()
-        return Ok(add_node(nodes, VALUE_BOOL, value, 0.0, "",
+        return Ok(add_node(nodes, VALUE_BOOL, value, zero_number(), "",
             Vec[String].create(), Vec[i64].create(),
         ))
     }
     if ch == 110 {
         try cursor.read_null()
-        return Ok(add_node(nodes, VALUE_NULL, false, 0.0, "",
+        return Ok(add_node(nodes, VALUE_NULL, false, zero_number(), "",
             Vec[String].create(), Vec[i64].create(),
         ))
     }
@@ -252,7 +294,11 @@ fn parse_json(text: String) -> Result[JsonDocument, SchemaError] {
     }
     let cursor = JsonCursor.create(text)
     let nodes = Vec[SchemaJsonNode].create()
-    let parsed = parse_json_value(cursor, nodes, 0)
+    let offset = Vec[i64].with_capacity(1)
+    defer offset.destroy()
+    offset.push(0)
+    let numbers = NumberTokens { source: text, offset: offset }
+    let parsed = parse_json_value(cursor, numbers, nodes, 0)
     let root = match parsed {
         Ok(value) => value,
         Err(_) => {
@@ -302,7 +348,7 @@ fn json_equal(left_doc: JsonDocument, left: i64, right_doc: JsonDocument, right:
         return a.flag == b.flag
     }
     if a.kind == VALUE_NUMBER {
-        return a.number == b.number
+        return compare_numbers(a.number, b.number) == 0
     }
     if a.kind == VALUE_STRING {
         return a.text == b.text
@@ -410,11 +456,4 @@ fn pointer_unescape(token: String) -> String {
 
 fn string_scalar_count(text: String) -> i64 {
     return char_count(text)
-}
-
-fn is_integral_number(value: f64) -> bool {
-    if (value - value) != 0.0 {
-        return false
-    }
-    return unsafe { floor(value) } == value
 }

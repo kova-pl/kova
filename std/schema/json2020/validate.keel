@@ -3,6 +3,7 @@
 package std.schema.json2020
 
 import std.collections.{Vec}
+import std.json.{JsonCursor}
 import std.text.scan.{byte_at, byte_len, byte_slice}
 
 struct ActiveFrame {
@@ -410,20 +411,12 @@ fn instance_matches_type(document: JsonDocument, instance: i64, name: String) ->
 fn nonnegative_integer_keyword(schema: JsonDocument, schema_node: i64, keyword: String,
 ) -> Result[i64, SchemaError] {
     let value = schema.object_member(schema_node, keyword) orelse { return Ok(-1) }
-    if !schema.is_number(value) || !is_integral_number(schema.number_at(value)) ||
-    schema.number_at(value) < 0.0 || schema.number_at(value) > 9223372036854775807.0 {
-        return Err(SchemaError.InvalidSchema(keyword ++ " must be a nonnegative integer"))
+    if schema.is_number(value) {
+        if let Some(count) = number_cardinality(schema.number_at(value)) {
+            return Ok(count)
+        }
     }
-    return Ok(schema.number_at(value) as i64)
-}
-
-fn numeric_keyword(schema: JsonDocument, schema_node: i64, keyword: String,
-) -> Result[f64, SchemaError] {
-    let value = schema.object_member(schema_node, keyword) orelse { return Ok(0.0) }
-    if !schema.is_number(value) {
-        return Err(SchemaError.InvalidSchema(keyword ++ " must be a number"))
-    }
-    return Ok(schema.number_at(value))
+    return Err(SchemaError.InvalidSchema(keyword ++ " must be a nonnegative integer"))
 }
 
 fn apply_assertions(ctx: ValidationContext, schema: JsonDocument, doc_index: i64,
@@ -476,11 +469,19 @@ fn apply_assertions(ctx: ValidationContext, schema: JsonDocument, doc_index: i64
         let value = ctx.instance.number_at(instance)
         let multiple = schema.object_member(schema_node, "multipleOf")
         if let Some(multiple_node) = multiple {
-            let divisor = try numeric_keyword(schema, schema_node, "multipleOf")
+            if !schema.is_number(multiple_node) {
+                return Err(SchemaError.InvalidSchema("multipleOf must be a number"))
+            }
+            let divisor = JsonCursor.create(schema.text_at(multiple_node)).read_f64() catch |_| {
+                return Err(SchemaError.InvalidSchema("multipleOf must be a number"))
+            }
             if divisor <= 0.0 {
                 return Err(SchemaError.InvalidSchema("multipleOf must be greater than zero"))
             }
-            let quotient = value / divisor
+            let approximate = JsonCursor.create(ctx.instance.text_at(instance)).read_f64() catch |_| {
+                return Err(SchemaError.InvalidJson)
+            }
+            let quotient = approximate / divisor
             let mut divisible = true
             if quotient > 9223372036854775807.0 || quotient < -9223372036854775808.0 {
                 divisible = false
@@ -616,19 +617,19 @@ fn apply_assertions(ctx: ValidationContext, schema: JsonDocument, doc_index: i64
 }
 
 fn numeric_bound(ctx: ValidationContext, schema: JsonDocument, doc_index: i64,
-    schema_node: i64, instance_path: String, keyword: String, value: f64,
+    schema_node: i64, instance_path: String, keyword: String, value: ExactNumber,
     exclusive: bool,
 ) -> Result[bool, SchemaError] {
-    let present = schema.object_member(schema_node, keyword)
-    if present == None {
-        return Ok(true)
+    let bound = schema.object_member(schema_node, keyword) orelse { return Ok(true) }
+    if !schema.is_number(bound) {
+        return Err(SchemaError.InvalidSchema(keyword ++ " must be a number"))
     }
-    let bound = try numeric_keyword(schema, schema_node, keyword)
+    let ordering = compare_numbers(value, schema.number_at(bound))
     let upper = keyword == "maximum" || keyword == "exclusiveMaximum"
     let failed = if upper {
-        if exclusive { value >= bound } else { value > bound }
+        if exclusive { ordering >= 0 } else { ordering > 0 }
     } else {
-        if exclusive { value <= bound } else { value < bound }
+        if exclusive { ordering <= 0 } else { ordering < 0 }
     }
     if failed {
         fail_keyword(ctx, doc_index, schema_node, keyword, instance_path,
