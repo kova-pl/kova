@@ -1,6 +1,7 @@
 //! DWU w3-048 acceptance corpus for carrier-aware shutdown signaling.
 
-package dwu.w3_048
+// Use the controller's package so the contention test can hold its gate.
+package std.sync.shutdown
 
 import std.io.{Reactor}
 import std.sync.shutdown.{
@@ -249,6 +250,34 @@ fn test_pre_triggered_and_timeout() -> void {
     require("pre-triggered timeout returns true", pre_triggered.wait_timeout(500))
 }
 
+fn test_wait_timeout_with_gate_held(timeout_ms: i64) -> void {
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+
+    signal.gate.lock()
+    match scope.spawn(move || {
+        require("wait with held gate observes an open signal", !signal.wait_timeout(timeout_ms))
+        finished.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn waiter with held gate", false) },
+    }
+    let outcome = finished.wait_until(monotonic_now_ns() + 2000000000)
+    signal.gate.unlock()
+    require("waiter with held gate joins", scope.join() == 0)
+    match outcome {
+        Ok(_) => {},
+        Err(_) => { require("wait returns before the gate is released", false) },
+    }
+    require("wait with held gate leaves no registration", signal.waiter_count() == 0)
+}
+
 fn test_timeout_early_wakeup() -> void {
     let reactor = Reactor.create()
     defer reactor.destroy()
@@ -444,6 +473,8 @@ fn main() -> i64 {
     test_concurrent_idempotent()
     test_multi_waiter_wakeup()
     test_pre_triggered_and_timeout()
+    test_wait_timeout_with_gate_held(0)
+    test_wait_timeout_with_gate_held(20)
     test_timeout_early_wakeup()
     test_canceled_after_registration()
     test_canceled_before_wait()

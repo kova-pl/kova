@@ -1,33 +1,32 @@
 //! Carrier-aware idempotent shutdown signaling and sticky cancellation.
 //!
-//! The closed flag, generation, reason, and waiter count all live behind one
-//! `CoMutex`. A persistent `Completion` provides the actual wakeup, so a
-//! trigger racing with a waiter can never be missed: the waiter either sees
-//! the closed flag under the gate or observes the already-completed latch.
+//! A `CoMutex` serializes triggers. Waiters read the published closed flag
+//! and track registration atomically, then wait on a persistent `Completion`.
+//! The latch preserves any trigger that races with waiter registration.
 
 package std.sync.shutdown
 
-import std.collections.{Vec}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{monotonic_now_ns}
 
 extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "c" fn keel_collection_words_create(count: i64) -> i64
+extern "c" fn keel_collection_words_destroy(address: i64) -> void
+// The native atomic ABI takes the address of an aligned i64 word.
+@no_suspend extern "c" fn keel_atomic_i64_load(word: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_store(word: usize, value: i64, order: i32) -> void
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(word: usize, delta: i64, order: i32) -> i64
 
-fn shutdown_closed_word() -> i64 { return 0 }
-fn shutdown_generation_word() -> i64 { return 1 }
-fn shutdown_reason_word() -> i64 { return 2 }
-fn shutdown_waiters_word() -> i64 { return 3 }
-fn shutdown_state_words() -> i64 { return 4 }
+const SHUTDOWN_CLOSED_WORD: i64 = 0
+const SHUTDOWN_REASON_WORD: i64 = 1
+const SHUTDOWN_WAITERS_WORD: i64 = 2
+const SHUTDOWN_STATE_WORDS: i64 = 3
 
-fn shutdown_state_create() -> Vec[i64] {
-    let state = Vec[i64].with_capacity(shutdown_state_words())
-    state.push(0)
-    state.push(0)
-    state.push(0)
-    state.push(0)
-    return state
-}
+// Memory orders from keel_mem_order_t.
+const SHUTDOWN_RELAXED: i32 = 0
+const SHUTDOWN_ACQUIRE: i32 = 1
+const SHUTDOWN_RELEASE: i32 = 2
 
 // Copies share the gate, completion, and state storage. The owner must keep
 // this value alive until every copy and every waiter has finished.
@@ -37,7 +36,7 @@ fn shutdown_state_create() -> Vec[i64] {
 pub struct ShutdownController {
     gate: CoMutex,
     ready: Completion,
-    state: Vec[i64],
+    state: i64,
 }
 
 // `ShutdownToken` is the observer-side name used by cancellation-aware
@@ -49,10 +48,13 @@ pub type ShutdownWaiter = ShutdownController
 
 impl ShutdownController {
     pub fn create() -> ShutdownController {
+        // The runtime initializes the backing words to zero.
+        let state = unsafe { keel_collection_words_create(SHUTDOWN_STATE_WORDS) }
+        assert_msg(state != 0, "shutdown state allocation failed")
         return ShutdownController {
             gate: CoMutex.create(),
             ready: Completion.create(),
-            state: shutdown_state_create(),
+            state: state,
         }
     }
 
@@ -64,8 +66,8 @@ impl ShutdownController {
         let previous = unsafe { keel_cancel_shield_enter(0) }
         defer { unsafe { keel_cancel_shield_leave(previous) } }
         // Leave the inner shield with no deadline while the outer shield
-        // keeps cancellation masked. Restore the caller's shield before
-        // returning so that waiting on the completion stays cancellable.
+        // keeps cancellation masked. Restore the caller's shield after
+        // acquiring the gate.
         unsafe {
             let _ = keel_cancel_shield_enter(0)
             keel_cancel_shield_leave(0)
@@ -73,12 +75,8 @@ impl ShutdownController {
         self.gate.lock()
     }
 
-    fn state_word(self, word: i64) -> i64 {
-        return self.state.index_get(word)
-    }
-
-    fn set_state_word(self, word: i64, value: i64) -> void {
-        let _ = self.state.set(word, value)
+    @no_suspend fn state_word_address(self, word: i64) -> usize {
+        return (self.state + word * sizeof[i64]()) as usize
     }
 
     // Returns true only for the call that performed the open -> closed
@@ -87,13 +85,21 @@ impl ShutdownController {
     pub fn trigger_with_reason(self, reason: i64) -> bool {
         self.lock_gate()
         defer self.gate.unlock()
-        if self.state_word(shutdown_closed_word()) != 0 {
+        if self.is_shut_down() {
             return false
         }
-        self.set_state_word(shutdown_closed_word(), 1)
-        self.set_state_word(shutdown_generation_word(), 1)
-        self.set_state_word(shutdown_reason_word(), reason)
-        // Complete the latch before releasing the gate to observers.
+        unsafe {
+            keel_atomic_i64_store(
+                self.state_word_address(SHUTDOWN_REASON_WORD),
+                reason,
+                SHUTDOWN_RELAXED,
+            )
+            keel_atomic_i64_store(
+                self.state_word_address(SHUTDOWN_CLOSED_WORD),
+                1,
+                SHUTDOWN_RELEASE,
+            )
+        }
         self.ready.complete()
         return true
     }
@@ -110,10 +116,11 @@ impl ShutdownController {
         return self.trigger_with_reason(reason)
     }
 
-    pub fn is_shut_down(self) -> bool {
-        self.lock_gate()
-        defer self.gate.unlock()
-        return self.state_word(shutdown_closed_word()) != 0
+    @no_suspend pub fn is_shut_down(self) -> bool {
+        return unsafe { keel_atomic_i64_load(
+            self.state_word_address(SHUTDOWN_CLOSED_WORD),
+            SHUTDOWN_ACQUIRE,
+        ) != 0 }
     }
 
     pub fn is_shutdown(self) -> bool {
@@ -121,15 +128,17 @@ impl ShutdownController {
     }
 
     pub fn generation(self) -> i64 {
-        self.lock_gate()
-        defer self.gate.unlock()
-        return self.state_word(shutdown_generation_word())
+        return if self.is_shut_down() { 1 } else { 0 }
     }
 
     pub fn reason(self) -> i64 {
-        self.lock_gate()
-        defer self.gate.unlock()
-        return self.state_word(shutdown_reason_word())
+        if !self.is_shut_down() {
+            return 0
+        }
+        return unsafe { keel_atomic_i64_load(
+            self.state_word_address(SHUTDOWN_REASON_WORD),
+            SHUTDOWN_RELAXED,
+        ) }
     }
 
     pub fn code(self) -> i64 {
@@ -137,31 +146,36 @@ impl ShutdownController {
     }
 
     // Exposes registered waiters for diagnostics and teardown checks. A
-    // waiter increments this under the gate before parking and decrements it
+    // waiter increments this before parking and decrements it
     // after waking, timing out, or observing cancellation.
     pub fn waiter_count(self) -> i64 {
-        self.lock_gate()
-        defer self.gate.unlock()
-        return self.state_word(shutdown_waiters_word())
+        return unsafe { keel_atomic_i64_load(
+            self.state_word_address(SHUTDOWN_WAITERS_WORD),
+            SHUTDOWN_RELAXED,
+        ) }
     }
 
-    fn begin_wait(self) -> bool {
-        self.lock_gate()
-        defer self.gate.unlock()
-        if self.state_word(shutdown_closed_word()) != 0 {
+    @no_suspend fn begin_wait(self) -> bool {
+        if self.is_shut_down() {
             return false
         }
-        let waiters = self.state_word(shutdown_waiters_word())
-        self.set_state_word(shutdown_waiters_word(), waiters + 1)
+        unsafe {
+            let _ = keel_atomic_i64_fetch_add(
+                self.state_word_address(SHUTDOWN_WAITERS_WORD),
+                1,
+                SHUTDOWN_RELAXED,
+            )
+        }
         return true
     }
 
-    fn end_wait(self) -> void {
-        self.lock_gate()
-        defer self.gate.unlock()
-        let waiters = self.state_word(shutdown_waiters_word())
+    @no_suspend fn end_wait(self) -> void {
+        let waiters = unsafe { keel_atomic_i64_fetch_add(
+            self.state_word_address(SHUTDOWN_WAITERS_WORD),
+            -1,
+            SHUTDOWN_RELAXED,
+        ) }
         assert_msg(waiters > 0, "shutdown waiter count underflow")
-        self.set_state_word(shutdown_waiters_word(), waiters - 1)
     }
 
     // Blocks until the signal is closed. Task cancellation may end the wait
@@ -188,16 +202,16 @@ impl ShutdownController {
         if timeout_ms <= 0 {
             return self.is_shut_down()
         }
-        if !self.begin_wait() {
-            return true
-        }
-        defer self.end_wait()
         let now = monotonic_now_ns()
         let deadline = if timeout_ms > (9223372036854775807 - now) / 1000000 {
             9223372036854775807
         } else {
             now + timeout_ms * 1000000
         }
+        if !self.begin_wait() {
+            return monotonic_now_ns() < deadline
+        }
+        defer self.end_wait()
         return match self.ready.wait_until(deadline) {
             Ok(_) => true,
             Err(_) => false,
@@ -230,15 +244,12 @@ impl ShutdownController {
     // Destroying with a registered waiter is rejected instead of freeing a
     // latch that parked tasks still reference.
     pub fn destroy(self) -> void {
-        self.lock_gate()
-        let waiters = self.state_word(shutdown_waiters_word())
-        self.gate.unlock()
-        assert_msg(waiters == 0, "shutdown signal destroyed with active waiters")
+        assert_msg(self.waiter_count() == 0, "shutdown signal destroyed with active waiters")
         let gate = self.gate
         let ready = self.ready
         let state = self.state
         gate.destroy()
         ready.destroy()
-        state.destroy()
+        unsafe { keel_collection_words_destroy(state) }
     }
 }
