@@ -214,6 +214,38 @@ fn test_writer_rejections() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_failed_add_is_atomic() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let rejected_path = repeat("long-segment/", 30) ++ "rejected.bin"
+    let rejected_payload = try bytes_of("bad")
+    let mut rejected = try TarEntry.regular(rejected_path, rejected_payload)
+    rejected.mode = -1
+    let failed = match writer.add(rejected) {
+        Err(TarErr.InvalidSize) => true,
+        _ => false,
+    }
+    rejected.destroy()
+    require(failed, "writer rejects an entry after PAX preparation")
+
+    let accepted_payload = try bytes_of("ok")
+    let accepted = try TarEntry.regular("accepted.txt", accepted_payload)
+    try writer.add(accepted)
+    accepted.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let entry = first orelse {
+        require(false, "missing entry after rejected add")
+        return Ok(void)
+    }
+    require(entry.path == "accepted.txt", "failed add does not rename the next entry")
+    entry.destroy()
+    require(match try reader.next() { None => true, _ => false }, "atomic add reaches EOF")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_ustar_roundtrip() {
         Ok(_) => true,
@@ -235,7 +267,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth, "writer test failed")
+    let sixth = match test_failed_add_is_atomic() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth, "writer test failed")
     println("dwu w1-007 writer PASS")
     return 0
 }

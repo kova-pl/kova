@@ -113,10 +113,7 @@ impl TarWriter {
         return Ok(actual)
     }
 
-    fn add_entry(mut self, entry: TarEntry) -> Result[void, TarErr] {
-        if self.finished {
-            return Err(TarErr.InvalidHeader)
-        }
+    fn write_entry(mut self, entry: TarEntry) -> Result[void, TarErr] {
         if entry.mtime_nsec < 0 || entry.mtime_nsec >= 1000000000 {
             return Err(TarErr.InvalidSize)
         }
@@ -131,8 +128,8 @@ impl TarWriter {
         let mtime_pax = entry.mtime < 0 || entry.mtime > TAR_OCTAL_MAX || entry.mtime_nsec != 0
         let needs_pax = path_pax || link_pax || size_pax || mtime_pax
 
+        let mut records = ""
         if needs_pax {
-            let mut records = ""
             if path_pax {
                 records = records ++ try pax_record("path", entry.path)
             }
@@ -148,7 +145,6 @@ impl TarWriter {
                     writer_mtime(entry.mtime, entry.mtime_nsec),
                 )
             }
-            try self.append_pax(TarType.PaxExtended, records)
         }
 
         let header_path = if path_pax { "PaxEntry" } else { entry.path }
@@ -159,7 +155,7 @@ impl TarWriter {
         } else {
             0
         }
-        try self.append_header(TarHeader {
+        let block = try tar_encode_header(TarHeader {
             path: header_path,
             link_path: header_link,
             kind: entry.kind,
@@ -169,8 +165,27 @@ impl TarWriter {
             gid: entry.gid,
             mtime: header_mtime,
         })
+        defer block.destroy()
+        if needs_pax {
+            try self.append_pax(TarType.PaxExtended, records)
+        }
+        try writer_append(self.output, block)
         try writer_append(self.output, entry.data)
         return writer_padding(self.output, size)
+    }
+
+    fn add_entry(mut self, entry: TarEntry) -> Result[void, TarErr] {
+        if self.finished {
+            return Err(TarErr.InvalidHeader)
+        }
+        let checkpoint = self.output.len()
+        match self.write_entry(entry) {
+            Ok(_) => { return Ok(void) },
+            Err(error) => {
+                self.output.set_len(checkpoint)
+                return Err(error)
+            },
+        }
     }
 
     pub fn add(mut self, entry: TarEntry) -> Result[void, TarErr] {
