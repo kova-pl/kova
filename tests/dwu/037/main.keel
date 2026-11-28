@@ -21,6 +21,7 @@ import std.fs.capability.{
     Metadata,
     OpenOptions,
     ReadDir,
+    ReadDirBuilder,
 }
 import std.path.components.{Component, PathStyle, PathView}
 
@@ -500,7 +501,7 @@ impl Fs for FakeFs {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
         }
-        let entries = Vec[DirEntry].create()
+        let mut entries = try ReadDirBuilder.create()
         let mut index = 0
         while index < self.nodes.len() {
             let node = match self.nodes.get(index) {
@@ -520,7 +521,7 @@ impl Fs for FakeFs {
             entries.destroy()
             return Err(FsError.LimitExceeded)
         }
-        return Ok(ReadDir.create(entries))
+        return Ok(entries.finish())
     }
 
     pub fn metadata(
@@ -874,16 +875,6 @@ fn expect_file(actual: Result[File, FsError]) -> File {
     }
 }
 
-fn expect_read_dir(actual: Result[ReadDir, FsError]) -> ReadDir {
-    return match actual {
-        Ok(value) => value,
-        Err(_) => {
-            assert_msg(false, "expected directory iterator")
-            ReadDir.create(Vec[DirEntry].create())
-        },
-    }
-}
-
 fn expect_bytes_text(actual: Result[ByteBuffer, FsError], expected: String) -> void {
     match actual {
         Ok(buffer) => {
@@ -995,12 +986,15 @@ fn check_object_safe_dispatch() -> void {
     backend.destroy()
 }
 
-fn check_read_dir() -> void {
+fn check_read_dir() -> Result[void, FsError] {
     let backend = fake_fs(FsCapabilities.read_write())
+    defer backend.destroy()
     let dir = expect_dir(backend.open_dir(PathView.posix("data")))
     expect_error(backend.read_dir(dir, 2), FsError.LimitExceeded)
     expect_error(backend.read_dir(dir, -1), FsError.InvalidOptions)
-    let mut entries = expect_read_dir(backend.read_dir(dir, 16))
+    let snapshot = try backend.read_dir(dir, 16)
+    let mut entries = move snapshot
+    defer entries.destroy()
     expect_entry(entries.next(), "a.txt")
     expect_entry(entries.next(), "b.txt")
     expect_entry(entries.next(), "nested")
@@ -1022,7 +1016,8 @@ fn check_read_dir() -> void {
     expect_void(backend.close_dir(dir))
 
     let empty = expect_dir(backend.open_dir(PathView.posix("empty")))
-    let mut empty_entries = expect_read_dir(backend.read_dir(empty, 0))
+    let mut empty_entries = try backend.read_dir(empty, 0)
+    defer empty_entries.destroy()
     match empty_entries.next() {
         Ok(value) => {
             match value {
@@ -1034,7 +1029,7 @@ fn check_read_dir() -> void {
     }
     expect_void(empty_entries.close())
     expect_void(backend.close_dir(empty))
-    backend.destroy()
+    return Ok(void)
 }
 
 fn check_positional_io() -> void {
@@ -1274,7 +1269,7 @@ fn check_open_options() -> void {
 fn main() -> i64 {
     check_capability_discovery()
     check_object_safe_dispatch()
-    check_read_dir()
+    expect_void(check_read_dir())
     check_positional_io()
     check_handle_semantics()
     check_directory_rename()
