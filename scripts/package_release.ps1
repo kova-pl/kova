@@ -84,16 +84,12 @@ try {
         @'
 package smoke
 import std.sync
-import x.sql
-import x.pg
-import x.redis
-import x.sqlite
-import x.mysql
-import x.kafka
+import x.ui.{PrimitiveKind}
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()
+    if PrimitiveKind.View == PrimitiveKind.Text { return 1 }
     return 0
 }
 '@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
@@ -106,8 +102,7 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        foreach ($path in @('/std/sync/sync.keel', '/x/pg/pg.keel', '/x/redis/redis.keel',
-                            '/x/sqlite/sqlite.keel', '/x/mysql/mysql.keel', '/x/kafka/kafka.keel', '/x/sql/sql.keel')) {
+        foreach ($path in @('/std/sync/sync.keel', '/x/ui/ui.keel')) {
             if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
                 throw "Package smoke expected bundled $path in the semantic snapshot."
             }

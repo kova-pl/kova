@@ -190,11 +190,7 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
-            set(standalone_sources ${sources})
-            if(pack STREQUAL "micro")
-                list(APPEND standalone_sources x/sqlite/native/rt_sqlite_dyn.c)
-            endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${standalone_sources})
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
@@ -212,16 +208,11 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             SOURCES src/runtime/rt_wasm_math.c FLAGS ${pic_flags})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
-        # Let the linker pull SQLite stubs into only the chunks that call them.
-        keel_compile_wasm_objects(sqlite_objects "${triple}" "${directory}/pic"
-            SOURCES x/sqlite/native/rt_sqlite_dyn.c FLAGS ${pic_flags})
-        keel_add_wasm_archive("sqlite_${arch}_pic" ${sqlite_objects})
-
         # The existing layered compiler loads this single archive and expects
         # the backtrace entry point. Keep those callers working during migration.
         keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${sqlite_objects})
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES src/runtime/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
@@ -915,23 +906,6 @@ keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
-keel_add_runtime_test(sqlite)
-target_sources(keelc_rt_sqlite_tests PRIVATE x/sqlite/native/rt_sqlite_dyn.c)
-set_tests_properties(keelc_rt_sqlite_tests PROPERTIES SKIP_RETURN_CODE 77)
-if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    foreach(demo IN ITEMS x_sqlite_demo x_sqlite_prod_demo x_sql_pool_demo
-                          x_pg_prod_demo x_mysql_prod_demo x_driver_pools_demo)
-        set(demo_dir "${CMAKE_CURRENT_BINARY_DIR}/${demo}-test")
-        file(MAKE_DIRECTORY "${demo_dir}")
-        add_test(NAME keelc_${demo} COMMAND "${_keel_public_exe}" run
-            "--global-cache-dir=${CMAKE_CURRENT_BINARY_DIR}/.keel-cache"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${demo}.keel"
-            WORKING_DIRECTORY "${demo_dir}")
-        set_tests_properties(keelc_${demo} PROPERTIES TIMEOUT 120)
-    endforeach()
-    set_tests_properties(keelc_x_sqlite_demo keelc_x_sqlite_prod_demo keelc_x_driver_pools_demo
-        PROPERTIES SKIP_RETURN_CODE 77)
-endif()
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)

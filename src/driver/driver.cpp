@@ -1215,7 +1215,7 @@ struct WasmBaseInputs {
         auto material = "keel-wasm-abi.v9\n" + target + "\n" + (modular ? "modular\n" : "legacy\n");
         material += build::blake3_hex(read_wasm_input(core));
         if (modular) {
-            for (const auto pack : {"gc", "collections", "bytes", "err", "json", "debug", "sqlite"}) {
+            for (const auto pack : {"gc", "collections", "bytes", "err", "json", "debug"}) {
                 auto archive = codegen::wasm_runtime_pack(triple, pack, true);
                 if (archive.empty()) continue;
                 material += std::string(pack) + build::blake3_hex(read_wasm_input(archive));
@@ -2106,9 +2106,6 @@ void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& pr
     std::string error;
     if (!routes.empty() && !codegen::infer_wasm_chunk_effects(program, wasm32_target_triple, effects, error))
         throw std::runtime_error(error);
-    std::vector<std::string> chunk_libraries;
-    if (const auto sqlite = base.archives.find("sqlite"); sqlite != base.archives.end())
-        chunk_libraries.push_back(sqlite->second);
     emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
                                                   std::string& bytes, std::string& error) {
         if (chunk.is_base()) return link_wasm_base_chunk(base, plan, chunk, scratch, bytes, error);
@@ -2144,7 +2141,7 @@ void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& pr
         }
         codegen::LlvmBackend backend;
         if (!backend.compile_object(program, object, error, options)) return false;
-        if (!codegen::LlvmBackend::link_wasm({object}, output, error, options, chunk_libraries)) return false;
+        if (!codegen::LlvmBackend::link_wasm({object}, output, error, options)) return false;
         bytes = read_wasm_input(output);
         return true;
     }, !opts.wasm_static_manifest.empty());
