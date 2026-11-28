@@ -107,14 +107,16 @@ def audit_library_name(name, source, build_owned=False):
 
 def audit_link_input(name, source, build_dir, search_dirs=()):
     paths = input_paths(name, source, build_dir)
-    paths.extend(directory / name for directory in search_dirs)
+    if "/" not in name and "\\" not in name and LIBRARY_FILE.search(name):
+        paths.extend(directory / name for directory in search_dirs)
     for path in paths:
-        for candidate in {Path(os.path.abspath(path)), path.resolve()}:
+        resolved = path.resolve()
+        build_owned = resolved.is_relative_to(build_dir) and resolved.is_file()
+        for candidate in {Path(os.path.abspath(path)), resolved}:
             if STAGE0_OBJECT.fullmatch(candidate.name):
                 raise AuditError(f"{source}: forbidden Stage-0 object {candidate}")
             if LIBRARY_FILE.search(candidate.name):
-                build_owned = candidate.suffix.lower() in {".a", ".lib"} and candidate.is_relative_to(build_dir)
-                audit_library_name(candidate.name, source, build_owned)
+                audit_library_name(candidate.name, source, build_owned and candidate.suffix.lower() in {".a", ".lib"})
             elif candidate.suffix.lower() in {".ld", ".lds", ".rsp"}:
                 raise AuditError(f"{source}: unaudited linker input {candidate}")
 
@@ -166,7 +168,7 @@ def audit_response(rsp, build_dir):
                     if candidate.is_file():
                         audit_link_input(str(candidate), source, build_dir)
     for name, source in inputs:
-        audit_link_input(name, source, build_dir)
+        audit_link_input(name, source, build_dir, search_dirs)
 
 
 def audit_symbols(stdout, executable):
@@ -235,6 +237,17 @@ class SelfTests(unittest.TestCase):
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
             self.audit("libkeel_codegen.a -Wl,--start-group,libkeel_frontend.a,--end-group")
 
+    def test_bare_coff_library_names(self):
+        self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")
+        with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
+            self.audit("keel_frontend.lib")
+
+        directory = self.build_dir / "local"
+        directory.mkdir()
+        (directory / "msvcprt.lib").write_bytes(b"!<arch>\n")
+        with self.assertRaisesRegex(AuditError, "outside the production allowlist"):
+            self.audit("msvcprt.lib /LIBPATH:local")
+
     def test_forbidden_library_flags(self):
         for arg in ("-lkeel_ir", "-l keel_comptime", "-Wl,-l:libkeel_sema.a",
                     "--library=keel_ir_lower"):
@@ -250,6 +263,7 @@ class SelfTests(unittest.TestCase):
 
     def test_response_fails_closed(self):
         (self.build_dir / "cycle.rsp").write_text("@keel_backend_libs.rsp", encoding="utf-8")
+        (self.build_dir / "libextra.a").write_bytes(b"!<arch>\n")
         for response, message in (
             ("@cycle.rsp", "cyclic response file"),
             ("@missing.rsp", "missing or ambiguous nested response file"),
