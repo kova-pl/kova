@@ -758,12 +758,15 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
     for (std::string library; std::getline(requested, library);)
         if (!library.empty()) link.push_back(std::move(library));
 #if defined(__linux__)
-    link.emplace_back("--build-id");
+    link.emplace_back(options.native_linker == build::NativeLinker::Mold ? "-Wl,--build-id" : "--build-id");
 #endif
     codegen::LlvmBackend backend;
-    const codegen::CodegenOptions codegen_options{.opt_level = options.opt_level, .verify_llvm = true,
+    const codegen::CodegenOptions codegen_options{.release_opt = options.release_opt,
+        .opt_level = options.opt_level, .verify_llvm = true,
         .contracts = &contracts, .release_symbols = release_symbols ? codegen::CodegenOptions::ReleaseSymbols::LineTables :
-            codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames};
+            codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames,
+        .linkage = self_link ? codegen::LinkageMode::Static : options.linkage,
+        .use_mold = options.native_linker == build::NativeLinker::Mold};
     if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
         !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
         throw std::runtime_error(error);

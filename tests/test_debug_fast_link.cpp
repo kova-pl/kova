@@ -68,7 +68,7 @@ public:
     fs::path path;
 };
 
-std::string run(const fs::path& work, const std::vector<std::string>& command) {
+std::string run(const fs::path& work, const std::vector<std::string>& command, int expected_status = 0) {
     const auto stdout_file = (work / "stdout").string();
     const auto stderr_file = (work / "stderr").string();
     fs::remove(stdout_file);
@@ -81,8 +81,8 @@ std::string run(const fs::path& work, const std::vector<std::string>& command) {
 #if defined(_WIN32)
     std::erase(out, '\r');
 #endif
-    require(status == 0, command.front() + " exited " + std::to_string(status) + "\n" + error +
-                         "\n" + out + read(stderr_file));
+    require(status == expected_status, command.front() + " exited " + std::to_string(status) +
+                ", expected " + std::to_string(expected_status) + "\n" + error + "\n" + out + read(stderr_file));
     return out;
 }
 
@@ -323,6 +323,38 @@ int main(void) {
     run(work, {executable.string()});
 }
 
+void test_observed_linkage(const fs::path& work, const std::string& keelc, const fs::path& tools) {
+    const auto source = work / "observed.keel";
+    const auto output = executable_path(work / "observed");
+    write(source, "package observed\nfn main() { println(\"observed\") }\n");
+    const std::vector<std::string> build{keelc, "build", source.string(), "-O0", "--obs-anchors=explicit",
+                                         "-o", output.string()};
+    for (const auto* linkage : {"--linkage=dynamic", "--linkage=static"}) {
+        auto command = build;
+        command.emplace_back(linkage);
+        run(work, command);
+        require(fs::is_regular_file(output.string() + ".obs-manifest.json"), "observed manifest is emitted");
+        const auto listing = dependencies(work, output, tools);
+        require(listing.contains("keel_rt_shared") == (std::string_view(linkage) == "--linkage=dynamic"),
+                "observed build uses " + std::string(linkage) + ":\n" + listing);
+        require(run(work, {output.string()}) == "observed\n", "observed executable runs");
+    }
+    auto rejected = build;
+    rejected.insert(rejected.end(), {"--linkage=dynamic", "--linker=mold"});
+    run(work, rejected, 1);
+    require(read(work / "stderr").contains("--linker=mold requires a Linux static executable link"),
+            "observed build validates the selected linker");
+#if defined(__linux__)
+    if (llvm::sys::findProgramByName("mold")) {
+        auto command = build;
+        command.insert(command.end(), {"--linkage=static", "--linker=mold"});
+        run(work, command);
+        require(!dependencies(work, output, tools).contains("keel_rt_shared"), "observed mold build links the static runtime");
+        require(run(work, {output.string()}) == "observed\n", "observed mold executable runs");
+    }
+#endif
+}
+
 std::vector<fs::path> merged_libraries(const fs::path& cache) {
     std::vector<fs::path> result;
     const auto folder = keel::build::GlobalCacheLayout(cache).runtime_path("native-deps");
@@ -537,6 +569,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_runtime_boundary(scratch.path, argv[2], std::string_view(argv[3]) == "msvc", argv[4], argv[5], argv[6]);
+        test_observed_linkage(scratch.path, argv[1], argv[6]);
         test_project(scratch.path, argv[1], argv[6], argv[2], std::string_view(argv[3]) == "msvc", argv[4]);
         std::cout << "Debug fast-link checks passed\n";
         return 0;

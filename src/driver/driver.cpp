@@ -5085,9 +5085,13 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
     }
 }
 
-extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    const char* anchors, int64_t verify_lock, int64_t release_symbols, int64_t release,
+    const char* linkage, const char* linker) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
     if (*anchors && !validate_obs_anchors(anchors)) return 2;
     const auto& project = host_project(handle);
     try {
@@ -5097,12 +5101,23 @@ extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, c
         options.obs_anchors = anchors;
         options.verify_perf_lock = verify_lock != 0;
         options.opt_level = static_cast<int>(opt);
+        options.release_opt = release != 0;
+        options.linkage = *mode;
+        options.native_linker = *selected;
         return link_observed_kir(options, {project.root, project.x_dependency}, project.overlay,
                                  kir, output, keep_object, libraries, self_link != 0, release_symbols != 0);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
+}
+
+// Keep the original entry point for the checked-in bootstrap KIR.
+extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    return keel_host_observed_build_ex(handle, input, kir, output, keep_object, opt, libraries, self_link,
+                                      anchors, verify_lock, release_symbols, 0, "auto", "lld");
 }
 
 extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,
