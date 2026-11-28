@@ -913,6 +913,15 @@ fn shared_library_filename(input: String) -> String {
     return "lib" ++ stem ++ ".so"
 }
 
+fn prefer_verified_native_release(command: String, opts: CliOptions, project_root: String) -> bool {
+    return command == "build" && opts.release && opts.opt_level > 0 && opts.linker == "lld" &&
+        opts.target == "" && project_root == "" && opts.linkage != "dynamic" &&
+        !opts.self_link && !opts.shared && buf_as_str(opts.libraries) == "" &&
+        !opts.timings && opts.global_cache_dir == "" && opts.release_symbols != "line-tables" &&
+        opts.probe == "" && !opts.verify_perf_lock && opts.obs_anchors == "" &&
+        !opts.dump_ir && opts.graph == "" && opts.header_path == ""
+}
+
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
     let input: String = unsafe { keel_host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
@@ -961,9 +970,17 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         cli_error("failed to write KIR file " ++ opts.kir_path)
         return 2
     }
-    let bridge_ir: Option[LlvmEmitResult] = if str_eq(opts.linker, "stage1") {
+    let project_root = unsafe { keel_host_project_root(project) }
+    let mut stage1_link = opts.linker == "stage1"
+    let mut bridge_ir: Option[LlvmEmitResult] = if stage1_link || prefer_verified_native_release(command, opts, project_root) {
         bridge_native_ir(kir, str_eq(opts.release_symbols, "line-tables"))
     } else { None }
+    if !stage1_link {
+        if let Some(emitted) = bridge_ir {
+            stage1_link = svec_len(emitted.diagnostics) == 0
+            if !stage1_link { bridge_ir = None }
+        }
+    }
     let mut emit_legacy_llvm = opts.emit_llvm
     if opts.emit_llvm {
         if let Some(emitted) = bridge_ir {
@@ -986,7 +1003,6 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     if str_eq(command, "check") { return 0 }
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
-    let project_root = unsafe { keel_host_project_root(project) }
     let workspace = if project_root == "" { path_dirname(input) } else { project_root }
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
@@ -1028,7 +1044,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
             retain = 1
         }
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let rc: i64 = if str_eq(opts.linker, "stage1") {
+        let rc: i64 = if stage1_link {
             let line_tables = str_eq(opts.release_symbols, "line-tables")
             let error = bridge_native_link(kir, bridge_ir, output, object_path, libraries, opts.opt_level, opts.release,
                 line_tables, opts.verify_llvm, workspace)
