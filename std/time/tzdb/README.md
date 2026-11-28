@@ -35,6 +35,8 @@ The primary APIs are available both as methods and free functions:
 Historical transitions use the 64-bit TZif table. Instants after the last
 stored transition use the parsed POSIX footer, including `M`, `J`, and
 day-of-year rules, explicit transition times, and UTC/standard/wall bases.
+Coincident DST end/start pairs are collapsed so all-year DST remains in
+effect across the year boundary.
 Civil resolution accepts years `-9999..9999`; the POSIX evaluator uses
 adjacent-year expansion up to year `10000`.
 
