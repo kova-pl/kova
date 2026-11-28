@@ -224,6 +224,7 @@ class AtomicCacheWriter:
                 expected_digest,
                 path="expected_digest",
             )
+        self._owner_pid = os.getpid()
         descriptor, temporary = tempfile.mkstemp(
             prefix=".fetch-",
             suffix=".part",
@@ -273,6 +274,9 @@ class AtomicCacheWriter:
             self.write(value)
 
     def _discard_staging(self) -> None:
+        # The parent may still need this path after the child unwinds a commit.
+        if os.getpid() != self._owner_pid:
+            return
         try:
             self._temporary.unlink()
         except FileNotFoundError:
