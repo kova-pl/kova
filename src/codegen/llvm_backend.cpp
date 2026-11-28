@@ -5941,7 +5941,8 @@ public:
             if (c == '\\' && !rest_.empty()) {
                 c = rest_.front();
                 rest_.remove_prefix(1);
-                if (c == 'n') c = '\n';
+                if (c == '0') c = '\0';
+                else if (c == 'n') c = '\n';
                 else if (c == 't') c = '\t';
                 else if (c == 'r') c = '\r';
             }

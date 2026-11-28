@@ -113,6 +113,7 @@ inline std::optional<std::string> decode_kir_string(std::string_view atom) {
             case '\\':
                 if (++i == atom.size()) return {};
                 switch (atom[i]) {
+                    case '0': value += '\0'; break;
                     case 'n': value += '\n'; break;
                     case 'r': value += '\r'; break;
                     case 't': value += '\t'; break;
