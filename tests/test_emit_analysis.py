@@ -307,6 +307,13 @@ fn main() -> i64 {
 
 
 def check_state_layout(temp):
+    fixture = FIXTURES / "ui_state_snap_gen1.keel"
+    selected = export(fixture, temp / "state-alias.json", "--analysis-filter=ui.state")
+    assert selected == export(fixture, temp / "state-bare.json", "--analysis-filter=state")
+    assert selected["structs"]
+    excluded = export(fixture, temp / "unrelated-state.json", "--analysis-filter=unrelated.state")
+    assert not excluded["structs"] and not excluded["enums"] and not excluded["functions"]
+
     for name in ("ui_state_snap_gen1", "ui_state_snap_nested"):
         fixture = FIXTURES / f"{name}.keel"
         legacy = temp / "state.jsonl"
