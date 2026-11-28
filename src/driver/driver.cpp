@@ -3711,15 +3711,15 @@ void compile_stage1_prerequisite(const HostProject& parent, const build::BuildSt
 
 }  // namespace
 
-extern "C" int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
-                                             int64_t system_libs, int64_t eject, int64_t help,
-                                             const char* definitions) {
+static int64_t resolve_host_project(const char* input, const char* command, const char* target,
+                                    int64_t system_libs, int64_t eject, int64_t help,
+                                    const char* definitions, const char* requested_root) {
     try {
         auto project = std::make_unique<HostProject>();
         const auto path = *input ? fs::weakly_canonical(fs::absolute(input)) : fs::current_path();
         const bool directory = !*input || fs::is_directory(path);
-        auto root = directory ? path : path.parent_path();
-        while (!fs::is_regular_file(root / "keel.mod")) {
+        auto root = *requested_root ? fs::path(requested_root) : directory ? path : path.parent_path();
+        while (!*requested_root && !fs::is_regular_file(root / "keel.mod")) {
             if (root == root.parent_path()) {
                 root.clear();
                 break;
@@ -3729,7 +3729,8 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
         if (root.empty() && directory) throw std::runtime_error("no keel.mod found");
         build::set_cache_workspace(root.empty() ? path.parent_path() : root);
         auto& manifest = project->native.manifest;
-        if (!root.empty()) project->overlay = load_project_overlay(root, manifest, &project->native);
+        if (!root.empty() && fs::is_regular_file(root / "keel.mod"))
+            project->overlay = load_project_overlay(root, manifest, &project->native);
         project->root = root.generic_string();
         project->x_dependency = manifest.has_dependency_alias("x");
         const std::string_view action(command);
@@ -3785,17 +3786,23 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
     }
 }
 
+extern "C" int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
+                                             int64_t system_libs, int64_t eject, int64_t help,
+                                             const char* definitions) {
+    return resolve_host_project(input, command, target, system_libs, eject, help, definitions, "");
+}
+
 extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
                                                       int64_t system_libs, int64_t eject, int64_t help,
                                                       const char* definitions, const char* cache,
-                                                      int64_t fields, int64_t inputs) {
+                                                      int64_t fields, int64_t inputs, const char* requested_root) {
     try {
         if (cache && *cache) build::set_cli_hot_cache(cache);
     } catch (const std::exception& error) {
         keel_svec_push(fields, error.what());
         return 0;
     }
-    const auto handle = keel_host_resolve_project(input, command, target, system_libs, eject, help, definitions);
+    const auto handle = resolve_host_project(input, command, target, system_libs, eject, help, definitions, requested_root);
     if (!handle) {
         keel_svec_push(fields, host_project_error.c_str());
         return 0;

@@ -29,9 +29,10 @@ import syntax
 import fmt_layout
 import bridge_link
 import compiler_timings
+import driver_analysis
 
 extern "c" fn keel_host_resolve_project_snapshot(path: String, command: String, target: String,
-    system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64) -> i64
+    system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64, root: String) -> i64
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
@@ -47,7 +48,6 @@ extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: Stri
 extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
     args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
-extern "c" fn keel_host_run_analysis_worker() -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
@@ -764,12 +764,12 @@ struct CompilerProject {
     error: String,
 }
 
-fn resolve_compiler_project(command: String, opts: CliOptions) -> CompilerProject {
+fn resolve_compiler_project(command: String, opts: CliOptions, root: String) -> CompilerProject {
     let fields = svec_new()
     let inputs = svec_new()
     let handle = unsafe {
         keel_host_resolve_project_snapshot(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject),
-            flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs)
+            flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs, root)
     }
     let message = svec_get(fields, 0)
     let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
@@ -1229,6 +1229,10 @@ fn stage1_analyzer_available() -> i64 {
 fn stage1_analysis_document(input: String, handle: i64, target: String, filter: String, path: String,
                             root: String, x_dependency: i64) -> String {
     let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
+    return compiler_analysis_document(input, project, target, filter, path)
+}
+
+fn compiler_analysis_document(input: String, project: SourceProject, target: String, filter: String, path: String) -> String {
     let mut triple = target
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
@@ -1378,7 +1382,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     if opts.timings {
         timings = timings_new(command == "build" && (opts.timings_json || opts.timings_chrome != ""))
     }
-    let resolved = resolve_compiler_project(command, opts)
+    let resolved = resolve_compiler_project(command, opts, "")
     let project = resolved.source.handle
     if project == 0 {
         if opts.help { return 0 }
@@ -1457,7 +1461,7 @@ fn compiler_main(embedded: bool) -> i64 {
             cli_error("use keelc check --analysis-worker without additional arguments")
             return 2
         }
-        return unsafe { keel_host_run_analysis_worker() }
+        return driver_analysis_worker()
     }
     if str_eq(command, "check") && (any_arg_equals("--ci-governance") || check_uses_host_tool(argc)) {
         return unsafe { keel_host_dispatch_current_tool(argc) }

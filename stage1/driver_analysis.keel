@@ -1,0 +1,219 @@
+package keelc_stage1
+
+import build_manifest
+import driver_c_bindgen
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_host_stdin_fd() -> i64
+extern "c" fn keel_host_stdout_fd() -> i64
+
+fn analysis_worker_absolute(path: String) -> bool {
+    if unsafe { keel_host_os() } == "windows" {
+        return has_drive_root(path) || str_starts_with(path, "//") || str_starts_with(path, "\\\\")
+    }
+    return str_starts_with(path, "/")
+}
+
+fn analysis_worker_raw(data: BuildData, node: i64) -> String {
+    return str_slice(data.source, ivec_get(data.spans, node * 2), ivec_get(data.spans, node * 2 + 1))
+}
+
+fn analysis_worker_failure(error: String, diagnostics: String) -> String {
+    return "\"ok\":false,\"error\":" ++ build_quote(error) ++ ",\"diagnostics\":" ++ diagnostics
+}
+
+fn analysis_worker_error(error: String) -> String {
+    return analysis_worker_failure(error, "[]")
+}
+
+fn analysis_worker_diagnostics(text: String) -> String {
+    let report = build_parse_data(text, "diagnostics", true)
+    let data = report.data
+    let node = build_field(data, report.root, "diagnostics")
+    let items = build_children(data, node)
+    let mut message = "analysis failed"
+    let mut i = 0
+    while items != 0 && i < ivec_len(items) {
+        let item = ivec_get(items, i)
+        if build_field_text(data, item, "severity") == "error" {
+            message = build_field_text(data, item, "message")
+            break
+        }
+        i += 1
+    }
+    return analysis_worker_failure(message, if node == 0 { "[]" } else { analysis_worker_raw(data, node) })
+}
+
+fn analysis_worker_check(data: BuildData, request: i64) -> String {
+    let started = unsafe { keel_monotonic_now_ns() }
+    let fields = build_strings("entry project_root target filter output", 32)
+    let mut i = 0
+    while i < svec_len(fields) {
+        let name = svec_get(fields, i)
+        let field = build_field(data, request, name)
+        if field != 0 && build_kind(data, field) != BUILD_DATA_STRING {
+            return analysis_worker_error(name ++ " must be a string without NUL bytes")
+        }
+        i += 1
+    }
+    let raw_entry = build_field_text(data, request, "entry")
+    if !analysis_worker_absolute(raw_entry) { return analysis_worker_error("entry must be an absolute path") }
+    let entry = build_weakly_canonical(raw_entry)
+    if build_path_has_kind(entry, 2) { return analysis_worker_error("entry must be a source file") }
+    let raw_root = build_field_text(data, request, "project_root")
+    if raw_root != "" && !analysis_worker_absolute(raw_root) { return analysis_worker_error("project_root must be an absolute path") }
+    let root = if raw_root == "" { "" } else { build_weakly_canonical(raw_root) }
+    if root != "" && !build_path_has_kind(root, 2) { return analysis_worker_error("project_root must be a directory") }
+    let output = build_field_text(data, request, "output")
+    if build_field(data, request, "output") != 0 && !analysis_worker_absolute(output) {
+        return analysis_worker_error("output must be an absolute path")
+    }
+    let contracts = build_field(data, request, "referenced_contracts")
+    let contracts_value = build_value(data, contracts)
+    if contracts != 0 && (build_kind(data, contracts) != BUILD_DATA_WORD ||
+        (contracts_value != "true" && contracts_value != "false")) {
+        return analysis_worker_error("referenced_contracts must be a boolean")
+    }
+    let changed = build_field(data, request, "changed")
+    if changed != 0 && build_kind(data, changed) != BUILD_DATA_ARRAY {
+        return analysis_worker_error("changed must be an array")
+    }
+    let paths = build_children(data, changed)
+    i = 0
+    while paths != 0 && i < ivec_len(paths) {
+        let path = ivec_get(paths, i)
+        if build_kind(data, path) != BUILD_DATA_STRING || !analysis_worker_absolute(build_value(data, path)) {
+            return analysis_worker_error("changed path must be an absolute path")
+        }
+        i += 1
+    }
+
+    let overlays = build_field(data, request, "overlays")
+    if overlays != 0 && build_kind(data, overlays) != BUILD_DATA_OBJECT {
+        return analysis_worker_error("overlays must be an object")
+    }
+    let files = build_children(data, overlays)
+    let index = if files == 0 || ivec_len(files) == 0 { 0 } else { sym_index_new() }
+    let sources = svec_new()
+    i = 0
+    while files != 0 && i < ivec_len(files) {
+        let file = ivec_get(files, i)
+        let path = build_label(data, file)
+        if !analysis_worker_absolute(path) { return analysis_worker_error("overlay path must be an absolute path") }
+        if build_kind(data, file) != BUILD_DATA_STRING { return analysis_worker_error("overlay text must be a string without NUL bytes") }
+        let key = build_weakly_canonical(path)
+        if sym_index_find(index, key) >= 0 { return analysis_worker_error("overlays contain multiple paths for " ++ key) }
+        sym_index_insert(index, key, i)
+        let _source = svec_push(sources, build_value(data, file))
+        i += 1
+    }
+
+    let target = build_field_text(data, request, "target")
+    let opts = CliOptions { ..default_cli_options(0), input: entry, target: target }
+    let resolved = resolve_compiler_project("check", opts, root)
+    if resolved.source.handle == 0 { return analysis_worker_error(resolved.error) }
+    defer { unsafe { keel_host_finalize_project(resolved.source.handle) } }
+    let project = SourceProject { ..resolved.source, overlay_index: index, overlay_text: sources }
+    let name_filter = build_field_text(data, request, "filter")
+    let filter = if contracts_value == "true" { "@referenced-contracts:" ++ name_filter } else { name_filter }
+    let document = compiler_analysis_document(entry, project, target, filter, if output == "" { entry } else { output })
+    if !str_starts_with(document, "{\"schema\":\"keel.analysis.v1\",") { return analysis_worker_diagnostics(document) }
+
+    let mut payload = ""
+    if output == "" {
+        let end = str_len(document)
+        payload = "\"analysis\":" ++ str_slice(document, 0, if str_at(document, end - 1) == 10 { end - 1 } else { end })
+    } else {
+        let destination = build_normal_path(output)
+        if unsafe { keel_host_mkdir_p(path_dirname(destination)) } != 0 || !driver_write_atomic(destination, document) {
+            return analysis_worker_error("failed to write analysis export to " ++ output)
+        }
+        payload = "\"output\":" ++ build_quote(output)
+    }
+    let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000
+    let fraction = i64_text(1000 + elapsed % 1000)
+    return "\"ok\":true," ++ payload ++ ",\"elapsed_ms\":" ++ i64_text(elapsed / 1000) ++ "." ++ str_slice(fraction, 1, 4)
+}
+
+struct AnalysisWorkerInput {
+    file: i64,
+    bytes: i64,
+    cursor: i64,
+}
+
+fn analysis_worker_line(input: AnalysisWorkerInput) -> Option[String] {
+    let line = buf_new()
+    let address = build_bytes_address(input.bytes)
+    let mut valid = true
+    let mut seen = false
+    while true {
+        let mut pos = ivec_get(input.cursor, 0)
+        if pos == ivec_get(input.cursor, 1) {
+            let size = unsafe { keel_host_read(input.file, address, 16384) }
+            if size <= 0 {
+                if seen { return Some(if valid { buf_as_str(line) } else { "" }) }
+                return None
+            }
+            ivec_set(input.cursor, 1, size)
+            pos = 0
+        }
+        let byte = unsafe { ptr_load[u8](address, pos) } as i64
+        ivec_set(input.cursor, 0, pos + 1)
+        if byte == 10 { return Some(if valid { buf_as_str(line) } else { "" }) }
+        if byte == 0 { valid = false }
+        if valid { buf_push_byte(line, byte) }
+        seen = true
+    }
+    return None
+}
+
+fn analysis_worker_reply(input: AnalysisWorkerInput) -> bool {
+    let line = analysis_worker_line(input) orelse { return false }
+    let request = build_parse_data(line, "analysis request", true)
+    let mut id = "null"
+    let mut shutdown = false
+    let mut response = analysis_worker_error(request.error)
+    if request.error == "" {
+        let data = request.data
+        let root = request.root
+        if build_kind(data, root) != BUILD_DATA_OBJECT {
+            response = analysis_worker_error("request must be a JSON object")
+        } else {
+            let id_field = build_field(data, root, "id")
+            if id_field != 0 { id = analysis_worker_raw(data, id_field) }
+            let command = build_field(data, root, "cmd")
+            let verb = build_value(data, command)
+            if command != 0 && build_kind(data, command) != BUILD_DATA_STRING {
+                response = analysis_worker_error("cmd must be a string without NUL bytes")
+            } else if verb == "shutdown" {
+                response = "\"ok\":true"
+                shutdown = true
+            } else if verb != "" {
+                response = analysis_worker_error("unknown command " ++ verb)
+            } else if id_field == 0 {
+                response = analysis_worker_error("request requires an id")
+            } else {
+                response = analysis_worker_check(data, root)
+            }
+        }
+    }
+    let text = "{\"id\":" ++ id ++ "," ++ response ++ "}\n"
+    let bytes = unsafe { keel_bytes_from_str_owned(text) }
+    if bytes == 0 { return false }
+    defer build_bytes_drop(bytes)
+    return build_write_all(unsafe { keel_host_stdout_fd() }, bytes) && !shutdown
+}
+
+fn driver_analysis_worker() -> i64 {
+    let bytes = unsafe { keel_bytes_create_owned(16384) }
+    if bytes == 0 { return 1 }
+    defer build_bytes_drop(bytes)
+    let input = AnalysisWorkerInput { file: unsafe { keel_host_stdin_fd() }, bytes: bytes, cursor: build_int_buffer(2, 0) }
+    let mut running = true
+    while running {
+        let arena = ArenaMgr.try_create(9223372036854775807) orelse { return 1 }
+        defer arena.destroy()
+        running = with (mem: arena) { analysis_worker_reply(input) }
+    }
+    return 0
+}
