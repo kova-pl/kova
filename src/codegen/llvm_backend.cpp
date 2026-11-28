@@ -323,6 +323,37 @@ public:
         return std::move(llvm_mod_);
     }
 
+    // Layout follows the same physical types and logical field paths as codegen.
+    // The result is size/alignment followed by offset/size/alignment per field.
+    std::string type_layout(sema::SemTypeId id) {
+        auto* type = llvm_type(id);
+        const auto& layout = llvm_mod_->getDataLayout();
+        if (type->isVoidTy()) return "0 1";
+        std::string result = std::to_string(layout.getTypeAllocSize(type).getFixedValue()) +
+            " " + std::to_string(layout.getABITypeAlign(type).value());
+        if (const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind)) {
+            const auto paths = field_paths_.find(type);
+            for (unsigned i = 0; i < record->fields.size(); ++i) {
+                uint64_t offset = 0;
+                llvm::Type* member = type;
+                const auto descend = [&](unsigned index) {
+                    auto* physical = llvm::cast<llvm::StructType>(member);
+                    offset += layout.getStructLayout(physical)->getElementOffset(index);
+                    member = physical->getElementType(index);
+                };
+                if (paths == field_paths_.end()) descend(i);
+                else for (const auto index : paths->second[i]) descend(index);
+                const auto& field = record->fields[i];
+                const auto alignment = std::max<uint64_t>(field.alignment,
+                    record->packed ? 1 : layout.getABITypeAlign(member).value());
+                result += " " + std::to_string(offset) +
+                    " " + std::to_string(layout.getTypeAllocSize(member).getFixedValue()) +
+                    " " + std::to_string(alignment);
+            }
+        }
+        return result;
+    }
+
 private:
     const WasmChunkLinkage* wasm_chunk() const {
         return contracts_ ? contracts_->wasm_chunk : nullptr;
@@ -5933,6 +5964,13 @@ public:
         return types;
     }
 
+    Type layout_type(std::string_view text) {
+        KirLine line(text, 1);
+        const auto type = parse_ty(line);
+        line.end();
+        return type;
+    }
+
 private:
     struct SourceComment {
         size_t source_line;
@@ -8079,6 +8117,34 @@ bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::
     }
 }
 
+struct KirLayoutQuery {
+    sema::TypePool types;
+    ir::IrModule module;
+    llvm::LLVMContext context;
+    KirDeserializer parser;
+    LlvmLowerer lowerer;
+
+    KirLayoutQuery(std::string_view declarations, const llvm::TargetMachine& target)
+        : parser(declarations, types, module, nullptr),
+          lowerer(parse(), context, target, true, false, false, false, nullptr) {}
+
+    const ir::IrModule& parse() {
+        parser.parse();
+        return module;
+    }
+};
+
+const llvm::TargetMachine* layout_target(std::string_view triple) {
+    thread_local std::string active_triple;
+    thread_local std::unique_ptr<llvm::TargetMachine> target;
+    if (!target || active_triple != triple) {
+        std::string error;
+        target = create_target_machine(triple, llvm::OptimizationLevel::O0, error);
+        active_triple = triple;
+    }
+    return target.get();
+}
+
 ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source);
 ir::IrStmtPtr clone_ir_stmt(const ir::IrStmt& source);
 
@@ -8876,6 +8942,42 @@ extern "C" const char* keel_backend_source_root(void) {
     if (*installed) return installed;
     static const auto source = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().generic_string();
     return source.c_str();
+}
+
+extern "C" const char* keel_backend_layout_target(const char* triple) {
+    thread_local std::string result;
+    const auto* target = layout_target(triple);
+    if (!target) return "";
+    const auto layout = target->createDataLayout();
+    result = target->getTargetTriple().str() + " " + std::to_string(layout.getPointerSize()) +
+        (layout.isLittleEndian() ? " little" : " big");
+    return result.c_str();
+}
+
+extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {
+    const auto* target = layout_target(triple);
+    if (!target) return 0;
+    try {
+        return reinterpret_cast<intptr_t>(new KirLayoutQuery(declarations, *target));
+    } catch (const KirError&) {
+        return 0;
+    }
+}
+
+extern "C" const char* keel_backend_layout_get(int64_t handle, const char* type) {
+    if (!handle) return "";
+    thread_local std::string result;
+    try {
+        auto& query = *reinterpret_cast<KirLayoutQuery*>(static_cast<intptr_t>(handle));
+        result = query.lowerer.type_layout(query.parser.layout_type(type));
+        return result.c_str();
+    } catch (const KirError&) {
+        return "";
+    }
+}
+
+extern "C" void keel_backend_layout_close(int64_t handle) {
+    delete reinterpret_cast<KirLayoutQuery*>(static_cast<intptr_t>(handle));
 }
 
 extern "C" int64_t keel_backend_compile_kir(const char* kir_text,

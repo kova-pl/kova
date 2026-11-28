@@ -81,6 +81,13 @@ int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level,
                                        const char* target_triple, int64_t wasm_debug);
 int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc);
 
+// Type-only KIR declarations use the same target ABI as object generation.
+// Returned text is valid until the next call to the same query on this thread.
+const char* keel_backend_layout_target(const char* triple);
+int64_t keel_backend_layout_open(const char* declarations, const char* triple);
+const char* keel_backend_layout_get(int64_t handle, const char* type);
+void keel_backend_layout_close(int64_t handle);
+
 // The JSON result is valid until the next decode call on the same thread.
 const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
 
