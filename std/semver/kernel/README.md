@@ -42,8 +42,13 @@ intervals. It uses `=v` for a singleton, `>=lo <hi` for a bounded interval,
 
 ## Acceptance tests
 
-Run `tests/dwu/001/run.sh` from the repository. The bootstrap harness stages
-the kernel and the shared cases in a temporary directory and imports the
-kernel by its local filename. The standard harness uses the same cases
-through the `std.semver.kernel` import. Pass `bootstrap` or `standard` to
-run one harness, or set `KEELC` to the absolute path of another compiler.
+Run `tests/dwu/001/run.sh` from the repository. It uses `build/keelc`, then
+the release or debug compiler for the current CMake preset. Set `KEELC` to
+another executable compiler when needed.
+
+The bootstrap harness stages the kernel and shared cases in a temporary
+directory and imports the kernel by its local filename. The standard harness
+stages a temporary compiler root whose `std` directory targets this checkout.
+It then imports `std.semver.kernel` from the worktree even when the compiler
+supplied by `KEELC` has its own installed standard library. Pass `bootstrap`
+or `standard` to run one harness.
