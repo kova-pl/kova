@@ -48,7 +48,23 @@ cd "$root"
 
 for name in addr_test socket_test error_test; do
     TMPDIR="$work" "$compiler" build "tests/dwu/041/$name.keel" -o "$work/$name"
-    DWU041_TMPDIR="$socket_work" "$work/$name"
+    if [ "$name" != error_test ]; then
+        DWU041_TMPDIR="$socket_work" "$work/$name"
+        continue
+    fi
+    case $(uname -s) in
+        Darwin)
+            "${CC:-cc}" -dynamiclib tests/dwu/041/staging_faults.c -o "$work/faults.dylib"
+            DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
+                DYLD_INSERT_LIBRARIES="$work/faults.dylib" "$work/$name"
+            ;;
+        Linux)
+            "${CC:-cc}" -shared -fPIC tests/dwu/041/staging_faults.c -ldl -o "$work/faults.so"
+            DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
+                LD_PRELOAD="$work/faults.so" "$work/$name"
+            ;;
+        *) DWU041_TMPDIR="$socket_work" "$work/$name" ;;
+    esac
 done
 
 printf 'DWU 041 Unix sockets PASS\n'

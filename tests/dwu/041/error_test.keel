@@ -10,6 +10,8 @@ extern "c" fn mkdir(path: String, mode: i32) -> i32
 extern "c" fn chmod(path: String, mode: i32) -> i32
 extern "c" fn rmdir(path: String) -> i32
 extern "c" fn geteuid() -> i32
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
@@ -126,6 +128,46 @@ fn test_invalid_addresses() -> void {
     )
 }
 
+fn test_staging_no_space() -> Result[void, UnixError] {
+    let addr = try test_addr("no-space")
+    let stale = try UnixListener.bind(addr)
+    stale.close()
+
+    require("enable staging allocation failure", unsafe {
+        setenv("DWU041_STAGE_ENOSPC", "1", 1)
+    } == 0,
+    )
+    defer { let _cleared = unsafe { unsetenv("DWU041_STAGE_ENOSPC") } }
+    require("occupied path wins over staging allocation failure", match UnixListener.bind(addr) {
+        Err(UnixError.AddrInUse) => true,
+        Err(_) => false,
+        Ok(move listener) => {
+            listener.close()
+            false
+        },
+    },
+    )
+    require("reclaim retries the bind after removing the stale socket", match UnixListener.bind_reclaim(addr) {
+        Err(UnixError.NoSpace) => true,
+        Err(_) => false,
+        Ok(move listener) => {
+            listener.close()
+            false
+        },
+    },
+    )
+    require("reclaim removed the stale socket", match UnixStream.connect(addr) {
+        Err(UnixError.NotFound) => true,
+        Err(_) => false,
+        Ok(move stream) => {
+            stream.close()
+            false
+        },
+    },
+    )
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -163,5 +205,8 @@ fn main() {
     test_stale_socket() catch |_| { assert(false) }
     test_invalid_addresses()
     test_permission_denied() catch |_| { assert(false) }
+    if env_get("DWU041_FAULTS").is_some() {
+        test_staging_no_space() catch |_| { assert(false) }
+    }
     println("DWU 041 Unix errors PASS")
 }
