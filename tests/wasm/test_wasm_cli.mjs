@@ -344,7 +344,7 @@ async function layered(compiler, work, t) {
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
 }
 
-async function externalBase(compiler, work, t) {
+async function externalBase(compiler, work, t, stage1) {
   const base = join(work, "base")
   const baseURL = "https://static.example/keel/v1"
   const targetArg = `--target=${browserTarget}`
@@ -429,8 +429,10 @@ async function externalBase(compiler, work, t) {
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   assert.deepEqual(await run("v2", "-Oz", 44n), v1)
 
-  const modernApp = join(work, "modern.keel")
-  await writeFile(modernApp, `package modern
+  // Modern std packages require the Stage-1 ABI used by the base packer.
+  if (stage1) {
+    const modernApp = join(work, "modern.keel")
+    await writeFile(modernApp, `package modern
 import std.text.{split_once}
 import std.bytes.{Bytes}
 lazy  import modern_route
@@ -449,14 +451,15 @@ fn main() -> i64 {
     return if pair.is_some() && text == "a=b" { modern_route.left() + modern_route.right() } else { 0 }
 }
 `)
-  await writeFile(join(work, "modern_route.keel"),
-    "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
-  const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
-  assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
-  const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
-  const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
-  assert.ok(routeId)
-  assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
+    await writeFile(join(work, "modern_route.keel"),
+      "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
+    const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
+    assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
+    const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
+    const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
+    assert.ok(routeId)
+    assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
+  }
 
   const mirror = "https://mirror.example/base/"
   const check = JSON.parse(cli(compiler, ["check", app, ...flags, `--wasm-base-url=${mirror}`], work).stdout)
@@ -761,12 +764,13 @@ for (const compiler of compilers) {
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
       if (target === "layered") {
-        await layered(compiler, work, t)
-        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t))
-        await nestedSuspension(compiler, work)
         const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
         assert.ifError(version.error)
-        if (version.status === 0 && version.stdout.includes("(stage1 self-hosted)"))
+        const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
+        await layered(compiler, work, t)
+        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t, stage1))
+        await nestedSuspension(compiler, work)
+        if (stage1)
           await t.test("Stage-1 compile-time loop in a layered app", () => stage1ComptimeLoop(compiler, work))
         await selectiveLazyType(compiler, work)
         await genericHomes(compiler, work)
