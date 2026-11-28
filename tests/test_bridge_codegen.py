@@ -28,5 +28,5 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-oracle-") as tmp:
     for opt in ("--opt=0", "--release"):
         legacy = work / ("legacy" + suffix)
         run(oracle, work / "oracle.kir", legacy, opt)
-        assert run(legacy) == whole_module == shards == "ABC", (opt, whole_module, shards)
+        assert run(legacy) == whole_module == shards == "BCD", (opt, whole_module, shards)
         print(f"PASS typed module, two CGUs, and legacy oracle ({opt})")

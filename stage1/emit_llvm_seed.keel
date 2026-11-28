@@ -14,6 +14,7 @@ import emit_llvm_wasm
 
 struct LlvmEmitOptions {
     portable_seed: bool = false,
+    bridge_abi: bool = false,
     debug_mode: i64 = LLVM_DEBUG_NONE,
     optimized: bool = false,
     compact_wasm: bool = false,
@@ -55,32 +56,33 @@ fn llvm_kir_signature(types: LlvmTypes, decl: KirDecl) -> LlvmSignature {
     return LlvmSignature { result: llvm_lower_type(types, decl.signature.result), parameters: params }
 }
 
-fn llvm_kir_symbol(decl: KirDecl) -> String {
-    if decl.signature.abi.convention == KIR_ABI_RUNTIME { return llvm_runtime_symbol(decl.bridge_name) }
+fn llvm_kir_symbol(out: LlvmOutput, decl: KirDecl) -> String {
+    let name = if decl.kind == KIR_DECL_EXTERN && decl.link_name != "" { decl.link_name } else { decl.bridge_name }
+    if decl.signature.abi.convention == KIR_ABI_RUNTIME { return llvm_runtime_symbol(out, name) }
     if decl.kind == KIR_DECL_FUNCTION && (decl.signature.abi.convention == KIR_ABI_C ||
         decl.signature.abi.convention == KIR_ABI_WASM) {
         return ".kovar.impl." ++ decl.bridge_name
     }
-    return decl.bridge_name
+    return name
 }
 
-fn llvm_kir_ramp(decl: KirDecl) -> String { return ".kovar.coro." ++ llvm_kir_symbol(decl) }
+fn llvm_kir_ramp(out: LlvmOutput, decl: KirDecl) -> String { return ".kovar.coro." ++ llvm_kir_symbol(out, decl) }
 
 fn llvm_kir_lookup(module: LlvmModuleLowering, symbol: SymbolId) -> KirDecl {
     return module.program.module.declarations.index_get(kir_decl_slot(module.program.module, symbol))
 }
 
-fn llvm_kir_linkage(decl: KirDecl) -> String {
+fn llvm_kir_linkage(out: LlvmOutput, decl: KirDecl) -> String {
     if decl.linkage == KIR_LINK_WEAK { return "weak " }
     if decl.linkage == KIR_LINK_LOCAL { return "internal " }
-    if llvm_kir_symbol(decl) != decl.bridge_name { return "hidden " }
+    if llvm_kir_symbol(out, decl) != decl.bridge_name { return "hidden " }
     return ""
 }
 
 fn llvm_kir_extern(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSignature) {
     let out = module.types.out
     let abi = decl.signature.abi
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(out, decl)
     if abi.variadic {
         llvm_error(out, "variadic C calls need an explicit fixed-signature adapter for " ++ name)
         return
@@ -109,7 +111,7 @@ fn llvm_kir_extern(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSig
 fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl, define: bool) {
     let out = module.types.out
     let ty = llvm_lower_type(module.types, decl.ty)
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(out, decl)
     let storage = if decl.writable { "global " } else { "constant " }
     if !llvm_reserve_symbol(out, name, "global " ++ ty.ir) {
         llvm_error(out, "duplicate LLVM global " ++ name)
@@ -123,7 +125,7 @@ fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl, define: bool) {
         return
     }
     let literal = llvm_constant(out, ty, decl.initializer)
-    llvm_line(out.globals, llvm_global(name) ++ " = " ++ llvm_kir_linkage(decl) ++ storage ++ ty.ir ++
+    llvm_line(out.globals, llvm_global(name) ++ " = " ++ llvm_kir_linkage(out, decl) ++ storage ++ ty.ir ++
         " " ++ literal ++ ", align " ++ i64_text(ty.align))
 }
 
@@ -173,7 +175,7 @@ fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, ope
         }
         i += 1
     }
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(body.out, decl)
     if decl.kind == KIR_DECL_EXTERN && decl.signature.abi.convention == KIR_ABI_C {
         let foreign = llvm_foreign_signature(types, sig)
         return llvm_foreign_call(body, name, foreign, args)
@@ -184,7 +186,7 @@ fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, ope
     }
     if decl.signature.coroutine == KIR_CORO_STACKLESS && decl.kind == KIR_DECL_FUNCTION {
         if let Some(frame) = function.frame {
-            return llvm_stackless_await(body, frame, llvm_global(llvm_kir_ramp(decl)), args, sig.result, llvm_cancel_target(body, frame.cleanup))
+            return llvm_stackless_await(body, frame, llvm_global(llvm_kir_ramp(body.out, decl)), args, sig.result, llvm_cancel_target(body, frame.cleanup))
         }
     }
     return llvm_call(body, llvm_global(name), sig, args)
@@ -211,28 +213,30 @@ fn llvm_kir_function_address(function: LlvmKirFunction, operand: KirOperand) -> 
 
 fn llvm_kir_runtime(function: LlvmKirFunction, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue]) -> String {
     let decl = llvm_kir_lookup(function.module, inst.symbol)
-    let name = llvm_kir_symbol(decl)
-    if inst.opcode == KIR_OP_FIBER_SPAWN && name == "kovar_vthread_spawn_native" && args.len() == 3 {
+    let name = if decl.signature.abi.convention == KIR_ABI_RUNTIME {
+        llvm_runtime_basename(llvm_kir_symbol(body.out, decl))
+    } else { "" }
+    if inst.opcode == KIR_OP_FIBER_SPAWN && name == "vthread_spawn_native" && args.len() == 3 {
         if let Some(callback) = llvm_kir_function_address(function, inst.operands.index_get(1)) {
             if callback.kind == KIR_DECL_FUNCTION && callback.signature.coroutine == KIR_CORO_STACKLESS {
                 let sig = llvm_kir_signature(function.module.types, callback)
                 if sig.parameters.len() == 1 && sig.result.kind == LLVM_TY_VOID {
-                    let entry = llvm_stackless_spawn_entry(body.out, llvm_kir_ramp(callback), sig)
+                    let entry = llvm_stackless_spawn_entry(body.out, llvm_kir_ramp(body.out, callback), sig)
                     return llvm_spawn_call(body, args.index_get(0), entry, args.index_get(2).value, false, true)
                 }
             }
         }
     }
     if let Some(frame) = function.frame {
-        if name == "kovar_coro_yield" || name == "kovar_fiber_yield" {
+        if name == "coro_yield" || name == "fiber_yield" {
             llvm_stackless_yield(body, frame, llvm_cancel_target(body, frame.cleanup))
             return ""
         }
-        if name == "kovar_io_reactor_sleep_ns" { return llvm_stackless_sleep(body, frame, args.index_get(1), llvm_cancel_target(body, frame.cleanup)) }
-        if name == "kovar_sync_chan_recv" || name == "kovar_sync_chan_send" {
-            return llvm_stackless_channel(body, frame, args, name == "kovar_sync_chan_recv", llvm_cancel_target(body, frame.cleanup))
+        if name == "io_reactor_sleep_ns" { return llvm_stackless_sleep(body, frame, args.index_get(1), llvm_cancel_target(body, frame.cleanup)) }
+        if name == "sync_chan_recv" || name == "sync_chan_send" {
+            return llvm_stackless_channel(body, frame, args, name == "sync_chan_recv", llvm_cancel_target(body, frame.cleanup))
         }
-        if name == "kovar_wasm_require_chunk" {
+        if name == "wasm_require_chunk" {
             llvm_stackless_chunk(body, frame, args.index_get(0), llvm_cancel_target(body, frame.cleanup))
             return ""
         }
@@ -281,11 +285,11 @@ fn llvm_kir_instruction(function: LlvmKirFunction, body: LlvmBody, inst: KirInst
         if global.bridge_address.namespace != 0 {
             return llvm_kir_direct(function, body, llvm_kir_lookup(function.module, global.bridge_address), args)
         }
-        return llvm_global(llvm_kir_symbol(global))
+        return llvm_global(llvm_kir_symbol(body.out, global))
     }
     if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE {
         let callee = llvm_kir_lookup(function.module, inst.symbol)
-        let name = llvm_kir_symbol(callee)
+        let name = llvm_kir_symbol(body.out, callee)
         if op == KIR_OP_FN_ADDR { return llvm_global(name) }
         let signature = llvm_kir_signature(types, callee)
         // Closures use the Keel calling convention, including those wrapping C externs.
@@ -465,11 +469,11 @@ fn llvm_kir_block(function: LlvmKirFunction, body: LlvmBody, slot: i64, ordinal:
 
 fn llvm_kir_function_body(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig: LlvmSignature, coro: bool) {
     let out = module.types.out
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(out, decl)
     let block_order = kir_block_order(cfg)
     let numbers = kir_value_numbers(cfg, block_order)
     let body = llvm_body(out)
-    let ramp = llvm_kir_ramp(decl)
+    let ramp = llvm_kir_ramp(out, decl)
     let frame: Option[LlvmStackless] = if coro {
         Some(llvm_stackless_begin(body, name, "%arg.0", "%arg.1", llvm_stackless_output(sig)))
     } else { None }
@@ -505,7 +509,7 @@ fn llvm_kir_function_body(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg
         llvm_define_function(out, body, ramp, llvm_stackless_signature(out.target, sig),
             if decl.linkage == KIR_LINK_LOCAL { "internal " } else { "hidden " }, " presplitcoroutine")
     } else {
-        llvm_define_function(out, body, name, sig, llvm_kir_linkage(decl), llvm_debug_function_attachment(debug))
+        llvm_define_function(out, body, name, sig, llvm_kir_linkage(out, decl), llvm_debug_function_attachment(debug))
     }
 }
 
@@ -516,8 +520,8 @@ fn llvm_kir_function(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig
     let out = module.types.out
     let export_name = decl.signature.abi.export_name
     if out.target.abi == LLVM_ABI_WASM && export_name != "" {
-        let poll = "kovar_sl_fn_" ++ export_name
-        llvm_stackless_poll(out, poll, llvm_kir_ramp(decl), sig, llvm_wasm_export_attributes(poll))
+        let poll = llvm_runtime_symbol(out, "sl_fn_" ++ export_name)
+        llvm_stackless_poll(out, poll, llvm_kir_ramp(out, decl), sig, llvm_wasm_export_attributes(poll))
         if export_name == "main" && sig.parameters.len() == 0 { llvm_wasm_poll_exports(out, poll, sig.result) }
     }
 }
@@ -525,7 +529,7 @@ fn llvm_kir_function(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig
 fn llvm_kir_export(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSignature) {
     let out = module.types.out
     let abi = decl.signature.abi
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(out, decl)
     let exported = if abi.export_name == "" { decl.bridge_name } else { abi.export_name }
     if abi.convention == KIR_ABI_WASM {
         if llvm_is_wasip2(out.target) {
@@ -543,11 +547,11 @@ fn llvm_kir_export(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSig
 
 fn llvm_kir_import_definition(module: LlvmModuleLowering, decl: KirDecl, sig: LlvmSignature) {
     let out = module.types.out
-    let name = llvm_kir_symbol(decl)
+    let name = llvm_kir_symbol(out, decl)
     llvm_declare(out, name, sig.result.ir, llvm_function_parameters(sig, false), "")
     if decl.signature.coroutine == KIR_CORO_STACKLESS {
         let ramp = llvm_stackless_signature(out.target, sig)
-        llvm_declare(out, llvm_kir_ramp(decl), ramp.result.ir, llvm_function_parameters(ramp, false), "")
+        llvm_declare(out, llvm_kir_ramp(out, decl), ramp.result.ir, llvm_function_parameters(ramp, false), "")
     }
 }
 
@@ -607,7 +611,7 @@ fn llvm_emit_buffer(verified: KirVerified, options: LlvmEmitOptions, unit: Optio
     let program = verified.program
     let mod = program.module
     let target = llvm_target_from_kir(mod.target, options.portable_seed)
-    let out = LlvmOutput { ..llvm_output(target), compact_wasm: target.abi == LLVM_ABI_WASM && options.compact_wasm }
+    let out = LlvmOutput { ..llvm_output(target), bridge_abi: options.bridge_abi, compact_wasm: target.abi == LLVM_ABI_WASM && options.compact_wasm }
     let little = str_starts_with(mod.target.data_layout, "e")
     if !little || (options.portable_seed && mod.target.pointer_bits != 64) {
         llvm_error(out, "LLVM emission requires little-endian layout and a 64-bit portable seed")
