@@ -317,6 +317,9 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     if op == "void" && end == first {
         return Some(BridgeKirValue { block: block })
     }
+    if op == "PTR_LOAD" || op == "PTR_STORE" || op == "sizeof" || op == "ALIGNOF" {
+        return bridge_kir_storage(body, block, form, start, depth)
+    }
     if op == "var" && end == first + 1 {
         let local = bridge_kir_local(body, operand) orelse { return None }
         return Some(BridgeKirValue { block: block, operand: bridge_kir_read_local(body, block, local) })
@@ -426,6 +429,44 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         return Some(BridgeKirValue { block: block, operand: KirOperand {} })
     }
     return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: decl.signature.result }) })
+}
+
+fn bridge_kir_storage(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
+                      start: i64, depth: i64) -> Option[BridgeKirValue] {
+    let op = body_token(form, start + 1)
+    let ty = bridge_kir_type(body.module, body_token(form, start + 2))
+    if !kir_value_type(body.module.types, ty) { return None }
+    let end = body_next(form, start) - 1
+    let mut cursor = start + 3
+    if op == "sizeof" || op == "ALIGNOF" {
+        if cursor != end { return None }
+        let inst = KirInstruction { ..kir_instruction(if op == "sizeof" { KIR_OP_SIZEOF } else { KIR_OP_ALIGNOF }),
+            subject: ty }
+        let value = kir_emit_value(body.cfg, entry, inst, KirValue { ty: bridge_kir_type(body.module, "i64") })
+        return Some(BridgeKirValue { block: entry, operand: value })
+    }
+
+    let storing = op == "PTR_STORE"
+    let inst = kir_instruction(if storing { KIR_OP_STORAGE_STORE } else { KIR_OP_STORAGE_LOAD })
+    let mut block = entry
+    let mut i = 0
+    while i < (if storing { 3 } else { 2 }) {
+        if cursor >= end { return None }
+        let result = bridge_kir_expr(body, block, form, cursor, depth + 1) orelse { return None }
+        if result.block.slot < 0 { return Some(result) }
+        block = result.block
+        inst.operands.push(result.operand)
+        cursor = body_next(form, cursor)
+        i += 1
+    }
+    if cursor != end { return None }
+    if storing {
+        if !kir_type_eq(ty, kir_op_type(inst, 2)) { return None }
+        kir_emit(body.cfg, block, inst)
+        return Some(BridgeKirValue { block: block })
+    }
+    let value = kir_emit_value(body.cfg, block, inst, KirValue { ty: ty })
+    return Some(BridgeKirValue { block: block, operand: value })
 }
 
 fn bridge_kir_assignment_place(form: SnapshotForm, start: i64) -> i64 {

@@ -278,3 +278,31 @@ test "verified Bridge unbound with expressions retain block scope" {
     assert_eq(svec_len(emitted.diagnostics), 0)
     assert_eq(contains(emitted.ir, "@\"llvm.sadd.with.overflow.i64\"(i64 7, i64 35)"), true)
 }
+
+test "verified Bridge typed storage uses element strides and target layout" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let header = "KIR 2\nSTRUCT Cell value:i32 extra:i32\nEXT storage i64\nFN main i64\nLET base i64 (call storage)\n"
+    let source = header ++
+        "EXPR (PTR_STORE struct:Cell (var base) (int 2) (struct Cell value=(scalar i32 42)))\n" ++
+        "LET cell struct:Cell (PTR_LOAD struct:Cell (var base) (int 2))\n" ++
+        "EXPR (call print_i64 (ALIGNOF struct:Cell))\n" ++
+        "RET (sizeof struct:Cell)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified typed storage")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_msg(svec_len(emitted.diagnostics) == 0, llvm_join(emitted.diagnostics, "\n"))
+    assert_msg(contains(emitted.ir, "inttoptr i64"), "expected LLVM IR to contain inttoptr i64")
+    assert_msg(contains(emitted.ir, "getelementptr %"), "expected LLVM IR to contain getelementptr %")
+    assert_msg(contains(emitted.ir, ", i64 2"), "expected LLVM IR to contain , i64 2")
+    assert_msg(contains(emitted.ir, ", align 4"), "expected LLVM IR to contain , align 4")
+    assert_eq(contains(emitted.ir, "select i1 true, i64 4, i64 poison"), true)
+    assert_eq(contains(emitted.ir, "select i1 true, i64 8, i64 poison"), true)
+    let invalid = header ++ "RET (PTR_LOAD i64 (var base) (bool 1))\nENDFN\n"
+    if let Some(_verified) = bridge_verify_kir(invalid, target) {
+        assert_msg(false, "expected the verifier to reject a non-integer storage index")
+    }
+}
