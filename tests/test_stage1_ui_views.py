@@ -191,7 +191,7 @@ def check_call_spans(temp):
 
 def check_diagnostics():
     cases = {
-        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 11, 23, "`create_effect` compute closure cannot write a signal"),
+        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 14, 24, "`create_effect` compute closure cannot write a signal"),
         "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
