@@ -80,6 +80,18 @@ class SignatureMismatchError(VerificationError):
     code = "signature_mismatch"
 
 
+class MissingSignatureError(VerificationError):
+    """Required signature metadata is absent."""
+
+    code = "missing_signature"
+
+
+class MissingKeyError(VerificationError):
+    """A required key or trust-store record is absent."""
+
+    code = "missing_key"
+
+
 class CacheError(LockTrustError):
     """Base class for content-addressed cache failures."""
 
@@ -137,6 +149,8 @@ __all__ = [
     "LockBuildError",
     "LockTrustError",
     "LockfileError",
+    "MissingKeyError",
+    "MissingSignatureError",
     "ReplayError",
     "RevokedKeyError",
     "SignatureError",
