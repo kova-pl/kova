@@ -455,7 +455,10 @@ class Index:
         word = syntax.word(i)
         if i < 0:
             return None
-        if syntax.tokens[i].kind in ("template", "literal"):
+        kind = syntax.tokens[i].kind
+        if kind == "char":
+            return self.primitives["char"]
+        if kind in ("template", "literal"):
             return self.primitives["String"]
         if word in (")", "]", "}") and i in syntax.groups:
             opening = syntax.groups[i]

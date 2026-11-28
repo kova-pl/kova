@@ -144,7 +144,7 @@ def lex_tokens(text, offset, tokens, hole=False):
                 end += 2 if text[end] == "\\" and end + 1 < len(text) else 1
             if end < len(text) and text[end] == quote:
                 end += 1
-            tokens.append(Token("<literal>", offset, end, "literal"))
+            tokens.append(Token("<literal>", offset, end, "char" if quote == "'" else "literal"))
         elif kind not in ("space", "line"):
             if hole:
                 if word in ("(", "[", "{"):
