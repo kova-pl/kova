@@ -25,7 +25,8 @@ vendored input by SHA-256. The payload under `data/16.0.0/` covers:
 - the official `GraphemeBreakTest.txt` and `NormalizationTest.txt`
   conformance suites used by the acceptance tests.
 
-`load_input_manifest()` verifies every digest before parsing. Any mirror,
+`load_input_manifest()` verifies every digest before parsing and rejects
+manifests that omit any UCD source consumed by the builder. Any mirror,
 reordering of manifest entries, or process hash seed produces the same table
 bytes because all ranges, aliases, sequences, and mappings are sorted and
 merged deterministically.

@@ -34,6 +34,7 @@ if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 
 from lookup import Unicode16LookupError, Unicode16Tables  # noqa: E402
+from unicode16gen import ManifestError, load_input_manifest  # noqa: E402
 
 
 def digest_lines(entries: list[tuple[str, str]]) -> str:
@@ -158,6 +159,41 @@ class Unicode16Acceptance(unittest.TestCase):
             digest_lines(entries),
             self.fixture["input_set_sha256"],
         )
+
+    def test_manifest_rejects_missing_builder_source_pins(self) -> None:
+        document = json.loads(INPUT_MANIFEST.read_text(encoding="utf-8"))
+        document["data_root"] = str(DATA_ROOT.resolve())
+        document["sources"] = [
+            source for source in document["sources"] if source["path"] != "Scripts.txt"
+        ]
+        manifest = self.temp / "missing-scripts-input-manifest.json"
+        manifest.write_text(
+            json.dumps(document, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(ManifestError, "Scripts.txt"):
+            load_input_manifest(manifest)
+
+        output_dir = self.temp / "missing-scripts-output"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(GENERATOR),
+                "--input-manifest",
+                str(manifest),
+                "--output-dir",
+                str(output_dir),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("Scripts.txt", completed.stderr)
+        self.assertFalse(output_dir.exists())
 
     def test_repeated_and_shuffled_generation_is_byte_identical(self) -> None:
         primary = self.generated["primary"][1]

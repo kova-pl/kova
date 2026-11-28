@@ -11,6 +11,23 @@ from typing import Any
 
 UNICODE_VERSION = "16.0.0"
 INPUT_MANIFEST_SCHEMA = 1
+REQUIRED_BUILD_INPUT_PATHS = frozenset(
+    {
+        "CompositionExclusions.txt",
+        "DerivedCoreProperties.txt",
+        "DerivedNormalizationProps.txt",
+        "PropList.txt",
+        "PropertyAliases.txt",
+        "PropertyValueAliases.txt",
+        "ScriptExtensions.txt",
+        "Scripts.txt",
+        "UnicodeData.txt",
+        "auxiliary/GraphemeBreakProperty.txt",
+        "emoji/emoji-data.txt",
+        "emoji/emoji-sequences.txt",
+        "emoji/emoji-zwj-sequences.txt",
+    }
+)
 
 
 class ManifestError(RuntimeError):
@@ -113,6 +130,12 @@ def load_input_manifest(
             raise ManifestError(f"duplicate pinned input path: {path}")
         seen.add(path)
         pins.append(InputPin(path=path, url=url, sha256=digest))
+
+    missing = sorted(REQUIRED_BUILD_INPUT_PATHS - seen)
+    if missing:
+        raise ManifestError(
+            "input manifest is missing required UCD source pins: " + ", ".join(missing)
+        )
 
     pins.sort(key=lambda pin: pin.path)
     if verify_hashes:
