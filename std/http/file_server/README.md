@@ -98,7 +98,10 @@ when the transport needs to send headers before reading the body;
 the body themselves.
 
 `respond()` and `serve_conn()` bridge the service to
-`std.http.HttpKeepAliveConn` for bounded handler-compatible responses.
+`std.http.HttpKeepAliveConn`. They share the 1 MiB body limit used by
+`handle()`. An oversized file response returns `HttpErr.MessageTooLarge`
+before the server reads file data. A selected range within the limit can
+still be served from a larger file.
 
 ## Tests
 

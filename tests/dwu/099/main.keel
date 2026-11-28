@@ -35,6 +35,7 @@ import std.http.file_server.{
 }
 import std.http.{
     HttpClientConn,
+    HttpErr,
     HttpRequest,
     HttpResponse,
     HttpResponseWithHeaders,
@@ -315,6 +316,7 @@ impl Fs for CountingFs {
         offset: u64,
         max_bytes: i64,
     ) -> Result[ByteBuffer, FsError] {
+        self.reads.set(1, (self.reads.get(1) orelse 0) + 1)
         let chunk = try self.inner.read_at(file, offset, max_bytes)
         self.reads.set(0, (self.reads.get(0) orelse 0) + chunk.len())
         return Ok(chunk)
@@ -1160,6 +1162,48 @@ fn run_suite[F: Fs](fs: F, label: String) -> void {
     println("suite " ++ label ++ " PASS")
 }
 
+fn expect_buffer_limit(server: FileServer, req: HttpRequest) -> void {
+    match server.handle(req) {
+        Err(FileServerErr.Http(HttpErr.MessageTooLarge)) => {},
+        _ => { assert_msg(false, "buffered file should exceed the HTTP body limit") },
+    }
+}
+
+fn check_buffer_limit(fs: OsFs, root: String) -> void {
+    assert_eq(unsafe { truncate(root ++ "/oversized.bin", 1048577) }, 0)
+    let reads = Vec[i64].create()
+    defer reads.destroy()
+    reads.push(0)
+    reads.push(0)
+    let server = FileServer.new(CountingFs { inner: fs, reads: reads, inflate_file_len: 0 })
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+
+    expect_buffer_limit(server, request("GET", "/oversized.bin"))
+    expect_buffer_limit(server, request("HEAD", "/oversized.bin"))
+    expect_buffer_limit(server, request_headers("GET", "/oversized.bin", "Range: bytes=0-"))
+    expect_buffer_limit(
+        server,
+        request_headers("GET", "/oversized.bin", "If-None-Match: \"other\""),
+    )
+    expect_status(
+        server.handle(request_headers("GET", "/oversized.bin", "If-None-Match: *")),
+        304,
+        "oversized wildcard has no body",
+    )
+    assert_eq(reads.get(1) orelse - 1, 0)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    let exact = expect_status(
+        server.handle(request_headers("GET", "/oversized.bin", "Range: bytes=0-1048575")),
+        206,
+        "buffer limit allows exactly one MiB",
+    )
+    assert_eq(byte_len(exact.response.body), 1048576)
+    assert_eq(header(exact, "Content-Range"), "bytes 0-1048575/1048577")
+    assert_eq(reads.get(0) orelse - 1, 1048576)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+}
+
 fn check_os_symlinks(root: String) -> void {
     let fs = match OsFs.rooted(root) {
         Ok(value) => value,
@@ -1195,6 +1239,7 @@ fn check_os_symlinks(root: String) -> void {
 
     let reads = Vec[i64].create()
     reads.push(0)
+    reads.push(0)
     let counting = CountingFs { inner: fs, reads: reads, inflate_file_len: 0 }
     let counting_server = FileServer.new(counting)
     let ranged = expect_status(
@@ -1207,6 +1252,7 @@ fn check_os_symlinks(root: String) -> void {
     reads.destroy()
 
     let lying_reads = Vec[i64].create()
+    lying_reads.push(0)
     lying_reads.push(0)
     let lying = CountingFs {
         inner: fs,
@@ -1475,6 +1521,7 @@ fn main() {
     }
     defer os_fs.destroy()
     run_suite(os_fs, "os")
+    check_buffer_limit(os_fs, root)
     check_os_symlinks(root)
 
     let embed_fs = match EmbedFs.from_entries(assets()) {
