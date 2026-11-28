@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +23,7 @@ from scripts.obs_hunt.vc_backends import (
 )
 
 Z3_PATH = os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def base_vc(**overrides):
@@ -126,6 +129,7 @@ class VCSchemaTests(unittest.TestCase):
         self.assertEqual(aggregate_exit_code(statuses), 1)
         statuses.append({"status": "error"})
         self.assertEqual(aggregate_exit_code(statuses), 3)
+        self.assertEqual(aggregate_exit_code([]), 3)
 
     def test_prelude_adds_rfc12_bounds_without_losing_interfaces(self):
         prelude = (
@@ -231,6 +235,11 @@ class Z3BackendTests(unittest.TestCase):
         self.assertEqual(result["status"], "countermodel")
         self.assertEqual(result["evidence"]["model"]["len"], 0)
 
+    def test_unknown_profile_is_unsupported_not_error(self):
+        result, _ = self.check(base_vc(id="nia_profile", profile="QF_NIA"))
+        self.assertEqual(result["status"], "unsupported")
+        self.assertEqual(result_exit_code(result["status"]), 2)
+
     def test_countermodel_for_empty_slice_boundary(self):
         vc = base_vc(
             id="empty_slice_end",
@@ -297,7 +306,11 @@ class Z3BackendTests(unittest.TestCase):
         for removed in premise_indices:
             reduced = [index for index in premise_indices if index != removed]
             run = run_z3(
-                emit_smtlib2(checked, premise_indices=reduced),
+                emit_smtlib2(
+                    checked,
+                    premise_indices=reduced,
+                    include_goal_negation=False,
+                ),
                 z3_path=Z3_PATH,
                 timeout=10,
             )
@@ -321,6 +334,26 @@ class Z3BackendTests(unittest.TestCase):
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "no_witness_within_bound")
         self.assertEqual(result_exit_code(result["status"]), 0)
+
+    def test_trace_sat_is_witness_not_countermodel(self):
+        vc = base_vc(
+            id="trace_witness",
+            scope="trace",
+            bound={"max_events": 8},
+            symbols={"i": "Int"},
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "observation",
+                    "ref": "event:43",
+                    "expr": ["le", ["int", "0"], ["v", "i"]],
+                }
+            ],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        result, _ = self.check(vc)
+        self.assertEqual(result["status"], "witness")
+        self.assertEqual(result_exit_code(result["status"]), 1)
 
     def test_polarity_inversion_negative_control(self):
         vc = base_vc(
@@ -372,6 +405,273 @@ class Z3BackendTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertNotEqual(result["status"], "proved")
         self.assertNotEqual(result["status"], "countermodel")
+
+
+@unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
+class SolverRunnerCLITests(unittest.TestCase):
+    def run_cli(self, payload, *extra_args, env_extra=None):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        root = Path(tempdir.name)
+        vc_path = root / "vc.json"
+        vc_path.write_text(json.dumps(payload), encoding="utf-8")
+        out = root / "out"
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["RFC12_Z3"] = Z3_PATH
+        if env_extra:
+            env.update(env_extra)
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.obs_hunt.solver_runner",
+                "--vc",
+                str(vc_path),
+                "--out",
+                str(out),
+                *extra_args,
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        return completed, out
+
+    def test_single_vc_exit_codes(self):
+        false_goal = base_vc(
+            id="false_goal",
+            symbols={"i": "Int"},
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "path",
+                    "ref": "nonnegative",
+                    "expr": ["le", ["int", "0"], ["v", "i"]],
+                }
+            ],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        infeasible = base_vc(
+            id="infeasible_cli",
+            symbols={"i": "Int"},
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "path",
+                    "ref": "a",
+                    "expr": ["lt", ["v", "i"], ["int", "0"]],
+                },
+                {
+                    "id": "p1",
+                    "basis": "path",
+                    "ref": "b",
+                    "expr": ["le", ["int", "0"], ["v", "i"]],
+                },
+            ],
+            goal=["bool", True],
+        )
+        invalid = base_vc(
+            id="invalid_cli",
+            symbols={"flag": "Bool"},
+            premises=[],
+            goal=["lt", ["v", "flag"], ["int", "1"]],
+        )
+
+        cases = [
+            (base_vc(), 0, "proved"),
+            (false_goal, 1, "countermodel"),
+            (infeasible, 2, "infeasible"),
+            (invalid, 3, "error"),
+        ]
+        for vc, expected_exit, expected_status in cases:
+            with self.subTest(vc_id=vc["id"]):
+                completed, out = self.run_cli(vc)
+                self.assertEqual(
+                    completed.returncode,
+                    expected_exit,
+                    msg=completed.stderr,
+                )
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["status"], expected_status)
+                self.assertTrue((out / "results.json").is_file())
+                if expected_status != "error":
+                    why3_goal = out / result["evidence"]["why3"]["path"]
+                    text = why3_goal.read_text(encoding="utf-8")
+                    self.assertIn("module Rfc12Vc_", text)
+                    self.assertIn("goal vc_", text)
+
+    def test_batch_precedence_and_individual_results(self):
+        false_goal = base_vc(
+            id="batch_false",
+            symbols={"i": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        infeasible = base_vc(
+            id="batch_infeasible",
+            symbols={"i": "Int"},
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "path",
+                    "ref": "a",
+                    "expr": ["lt", ["v", "i"], ["int", "0"]],
+                },
+                {
+                    "id": "p1",
+                    "basis": "path",
+                    "ref": "b",
+                    "expr": ["le", ["int", "0"], ["v", "i"]],
+                },
+            ],
+            goal=["bool", True],
+        )
+        completed, out = self.run_cli(
+            [base_vc(id="batch_proved"), false_goal, infeasible]
+        )
+        self.assertEqual(completed.returncode, 1, msg=completed.stderr)
+        results = json.loads(completed.stdout)
+        self.assertEqual(
+            [item["status"] for item in results],
+            ["proved", "countermodel", "infeasible"],
+        )
+        persisted = json.loads((out / "results.json").read_text())
+        self.assertEqual(len(persisted), 3)
+        record_files = sorted((out / "records").glob("*.result.json"))
+        self.assertEqual(len(record_files), 3)
+
+    def test_batch_error_has_highest_precedence(self):
+        completed, _ = self.run_cli(
+            [
+                base_vc(id="batch_ok"),
+                base_vc(
+                    id="batch_bad",
+                    symbols={"flag": "Bool"},
+                    premises=[],
+                    goal=["not", ["int", "1"]],
+                ),
+            ]
+        )
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        results = json.loads(completed.stdout)
+        self.assertEqual(results[0]["status"], "proved")
+        self.assertEqual(results[1]["status"], "error")
+
+    def test_jsonl_and_file_list_batches(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            first = root / "first.json"
+            second = root / "second.json"
+            first.write_text(json.dumps(base_vc(id="first")), encoding="utf-8")
+            second.write_text(
+                json.dumps(base_vc(id="second")), encoding="utf-8"
+            )
+            file_list = root / "vcs.json"
+            file_list.write_text(
+                json.dumps(["first.json", "second.json"]),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["RFC12_Z3"] = Z3_PATH
+            out = root / "out-list"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.obs_hunt.solver_runner",
+                    "--vc",
+                    str(file_list),
+                    "--out",
+                    str(out),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            self.assertEqual(len(json.loads(completed.stdout)), 2)
+
+            jsonl = root / "batch.jsonl"
+            jsonl.write_text(
+                json.dumps(base_vc(id="jsonl_one"))
+                + "\n"
+                + json.dumps(base_vc(id="jsonl_two"))
+                + "\n",
+                encoding="utf-8",
+            )
+            out_jsonl = root / "out-jsonl"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.obs_hunt.solver_runner",
+                    "--vc",
+                    str(jsonl),
+                    "--out",
+                    str(out_jsonl),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            self.assertEqual(len(json.loads(completed.stdout)), 2)
+
+    def test_empty_batch_and_timeout_are_not_success(self):
+        completed, out = self.run_cli([])
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        self.assertEqual(json.loads(completed.stdout)["status"], "error")
+        self.assertTrue((out / "results.json").is_file())
+
+        completed, _ = self.run_cli(
+            base_vc(id="timeout_cli"), "--timeout", "0.000001"
+        )
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertEqual(json.loads(completed.stdout)["status"], "unknown")
+
+    def test_cvc5_disagreement_is_exit_three(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            fake = Path(tempdir) / "cvc5"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then\n'
+                '  echo "cvc5 fake 1.0"\n'
+                "  exit 0\n"
+                "fi\n"
+                "cat >/dev/null 2>/dev/null || true\n"
+                "printf 'unsat\\n'\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            completed, out = self.run_cli(
+                base_vc(id="differential_case"),
+                "--differential",
+                env_extra={"RFC12_CVC5": str(fake)},
+            )
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("backend disagreement", result["reason"])
+        artifact_result = json.loads(
+            (out / "differential_case" / "result.json").read_text()
+        )
+        self.assertEqual(artifact_result["status"], "error")
+        artifact_manifest = json.loads(
+            (out / "differential_case" / "manifest.json").read_text()
+        )
+        self.assertEqual(artifact_manifest["status"], "error")
 
 
 if __name__ == "__main__":

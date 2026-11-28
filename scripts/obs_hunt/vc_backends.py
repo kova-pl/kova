@@ -8,8 +8,8 @@ stdout/stderr/exit-status tuple as untrusted solver evidence.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -251,8 +251,6 @@ def _expect_nonempty_string(value: Any, path: str) -> str:
 
 def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
     origin = _expect_mapping(origin, path)
-    if not origin:
-        _fail("origin must identify at least one build/input/operation source", path)
 
     for key in ("build_id", "input_digest"):
         if key in origin and origin[key] is not None:
@@ -275,10 +273,8 @@ def _check_bound(bound: Any, scope: str, path: str) -> Any:
         return None
 
     if bound is None:
-        _fail("trace-scope VCV1 requires an explicit non-empty bound object", path)
+        _fail("trace-scope VCV1 requires an explicit bound object", path)
     bound = _expect_mapping(bound, path)
-    if not bound:
-        _fail("trace-scope VCV1 requires an explicit non-empty bound object", path)
 
     numeric_limits = {
         "max_depth",
@@ -600,6 +596,10 @@ def validate_vc(vc: Any) -> ValidatedVC:
     )
 
 
+validate_vc_v1 = validate_vc
+type_check_vc = validate_vc
+
+
 def make_result(
     vc_id: str,
     scope: str,
@@ -685,6 +685,8 @@ def result_exit_code(status: str) -> int:
 def aggregate_exit_code(results: Sequence[Mapping[str, Any]]) -> int:
     """Apply RFC-0012 batch precedence: error > witness > unknown > proof."""
 
+    if not results:
+        return 3
     codes = {result_exit_code(str(result["status"])) for result in results}
     for code in (3, 1, 2, 0):
         if code in codes:
@@ -774,6 +776,8 @@ def _smt_symbol_map(vc: ValidatedVC) -> dict[str, str]:
             _SMT_SIMPLE_SYMBOL_RE.fullmatch(name)
             and name not in _SMT_RESERVED_NAMES
             and name not in used
+            and not name.startswith("rfc12_premise_")
+            and name != GOAL_ASSERTION_NAME
         ):
             candidate = name
         else:
@@ -871,7 +875,7 @@ def emit_smtlib2(
     vc: ValidatedVC | Mapping[str, Any],
     *,
     premise_indices: Sequence[int] | None = None,
-    include_goal_negation: bool = False,
+    include_goal_negation: bool = True,
     request: str | None = None,
 ) -> str:
     """Emit a complete QF_LIA SMT-LIB2 query for one phase.
@@ -949,6 +953,10 @@ def emit_smtlib2(
         lines.append("(get-unsat-core)")
     lines.append("")
     return "\n".join(lines)
+
+
+emit_smt_lib2 = emit_smtlib2
+emit_smt_query = emit_smtlib2
 
 
 def _why3_symbol_map(vc: ValidatedVC) -> dict[str, str]:
@@ -1101,6 +1109,7 @@ def emit_why3(
         f"(* RFC-0012 VCV1 Why3 goal: {safe_vc_id} *)",
         f"module {module}",
         "  use int.Int",
+        "  use bool.Bool",
         "",
         "  predicate in_bounds (i len: int) =",
         "    0 <= i /\\ i < len",
@@ -1137,6 +1146,8 @@ def emit_why3(
 
 
 emit_mlw = emit_why3
+emit_why3_goal = emit_why3
+emit_mlw_goal = emit_why3
 
 
 def write_why3(
@@ -1241,9 +1252,13 @@ def run_z3(
     elif len(result_tokens) > 1:
         status = "error"
         reason = f"Z3 emitted multiple satisfiability results: {result_tokens}"
-    elif unsupported and not result_tokens:
-        status = "unsupported"
-        reason = "Z3 reported an unsupported operation"
+    elif unsupported:
+        if result_tokens:
+            status = "error"
+            reason = "Z3 reported unsupported together with a satisfiability result"
+        else:
+            status = "unsupported"
+            reason = "Z3 reported an unsupported operation"
     elif not result_tokens:
         status = "error"
         reason = "Z3 emitted no sat/unsat/unknown result"
@@ -1261,6 +1276,10 @@ def run_z3(
         errors=errors,
         reason=reason,
     )
+
+
+run_z3_cli = run_z3
+run_smt_query = run_z3
 
 
 def _default_z3_path() -> str | None:
@@ -1578,7 +1597,7 @@ def _parse_model_value(value: Any, sort: str) -> Any:
 
 def parse_model(
     stdout: str,
-    symbols: Mapping[str, str] | ValidatedVC,
+    symbols: Mapping[str, str] | ValidatedVC | None = None,
 ) -> dict[str, Any]:
     """Parse a Z3 model and map SMT identifiers back to VCV1 symbol names."""
 
@@ -1586,8 +1605,11 @@ def parse_model(
         checked = symbols
         symbol_map = _smt_symbol_map(checked)
         sorts = dict(checked.symbols)
-    else:
+    elif symbols is not None:
         symbol_map = dict(symbols)
+        sorts = {}
+    else:
+        symbol_map = {}
         sorts = {}
 
     definitions: dict[str, list[Any]] = {}
@@ -1596,7 +1618,17 @@ def parse_model(
             raise SolverOutputError("malformed define-fun in Z3 model")
         definitions[str(definition[1])] = definition
 
-    reverse_map = {smt_name: name for name, smt_name in symbol_map.items()}
+    if symbol_map:
+        reverse_map = {
+            smt_name: name for name, smt_name in symbol_map.items()
+        }
+    else:
+        reverse_map = {
+            name: name
+            for name in definitions
+            if not name.startswith("rfc12_premise_")
+            and name != GOAL_ASSERTION_NAME
+        }
     model: dict[str, Any] = {}
     for smt_name, original_name in reverse_map.items():
         definition = definitions.get(smt_name)
@@ -1613,6 +1645,9 @@ def parse_model(
             )
         model[original_name] = _parse_model_value(definition[4], sort)
     return model
+
+
+parse_z3_model = parse_model
 
 
 def _labels_to_selection(
@@ -1860,7 +1895,7 @@ def _failure_status(run: SolverRun) -> str:
 
 
 def _failure_reason(phase: str, run: SolverRun) -> str:
-    if run.status == "error" and run.has_smt_error and not run.timed_out:
+    if run.status == "error" and run.has_smt_error:
         return f"{phase}: Z3 emitted an SMT error: {run.reason}"
     if run.timed_out:
         return f"{phase}: Z3 timed out"
@@ -1895,6 +1930,7 @@ def _finalize_result(
         "queries": dict(store.queries),
         "transcripts": dict(store.transcripts),
         "why3": dict(store.why3) if store.why3 is not None else None,
+        "result": store.relative(store.vc_dir / "result.json"),
         "solver": dict(tools["z3"]),
         "tools": {name: dict(info) for name, info in tools.items()},
     }
@@ -1905,8 +1941,9 @@ def _finalize_result(
     )
     evidence["manifest"] = store.relative(manifest_path)
 
-    result = make_result(vc.id, vc.scope, status, reason, evidence)
     result_path = store.vc_dir / "result.json"
+    evidence["result"] = store.relative(result_path)
+    result = make_result(vc.id, vc.scope, status, reason, evidence)
     result_path.write_text(
         json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -1921,6 +1958,7 @@ def check_vc(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     z3_path: str | None = None,
     tools: Mapping[str, Mapping[str, Any]] | None = None,
+    fallback_vc_id: str | None = None,
 ) -> dict[str, Any]:
     """Type-check and check one VCV1 using the direct Z3 CLI backend.
 
@@ -1932,7 +1970,9 @@ def check_vc(
     try:
         checked = _as_validated_vc(vc)
     except VCValidationError as exc:
-        return validation_error_result(raw_vc, exc)
+        return validation_error_result(
+            raw_vc, exc, fallback_vc_id=fallback_vc_id
+        )
 
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return make_result(
@@ -2169,3 +2209,4 @@ def check_vc(
 
 
 solve_vc = check_vc
+run_backend = check_vc
