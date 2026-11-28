@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -207,6 +208,8 @@ class CommandLineTests(unittest.TestCase):
             str(self.trust_path),
             "--index",
             str(self.index_path),
+            "--expected-lock-digest",
+            self.golden_lock.digest,
             "--cache",
             str(self.cache_root),
             "--at",
@@ -219,6 +222,44 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["cache"]["entries"], 2)
         self.assertEqual(report["key_ids"], [support.KEY_ID])
         self.assertEqual(completed.stderr, b"")
+
+    def test_verify_rejects_rewritten_index_digest_with_valid_package_signatures(self) -> None:
+        replacement = replace(self.snapshot, epoch=self.snapshot.epoch + 1)
+        rewritten = replace(self.golden_lock, index_digest=replacement.digest)
+        self.index_path.write_text(serialize_snapshot(replacement), encoding="utf-8")
+        self.lock_path.write_text(serialize_lockfile(rewritten), encoding="utf-8")
+        options = ("verify", str(self.lock_path), "--trust", str(self.trust_path))
+        packages_only = self.run_cli(*options)
+        self.assertEqual(packages_only.returncode, 0, packages_only.stderr.decode())
+        self.assertNotIn("index_verified", json.loads(packages_only.stdout))
+
+        options += ("--index", str(self.index_path))
+        unpinned = self.run_cli(*options)
+        self.assertEqual(unpinned.returncode, 1)
+        self.assertEqual(unpinned.stdout, b"")
+        self.assertIn(b"missing_expected_lock_digest", unpinned.stderr)
+
+        pinned = self.run_cli(*options, "--expected-lock-digest", self.golden_lock.digest)
+        self.assertEqual(pinned.returncode, 1)
+        self.assertEqual(pinned.stdout, b"")
+        self.assertIn(b"lock_digest_mismatch", pinned.stderr)
+
+    def test_verify_index_requires_a_recorded_index_digest_even_with_a_pin(self) -> None:
+        without_index = replace(self.golden_lock, index_digest=None)
+        self.lock_path.write_text(serialize_lockfile(without_index), encoding="utf-8")
+        completed = self.run_cli(
+            "verify",
+            str(self.lock_path),
+            "--trust",
+            str(self.trust_path),
+            "--index",
+            str(self.index_path),
+            "--expected-lock-digest",
+            without_index.digest,
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, b"")
+        self.assertIn(b"missing_index_digest", completed.stderr)
 
     def test_verify_corrupt_cache_exits_nonzero_without_stdout(self) -> None:
         package = self.golden_lock.package("http_client")

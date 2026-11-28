@@ -8,12 +8,13 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from ..index_format import parse_auto
+from ..index_format import normalize_sha256, parse_auto
 from ..index_format.errors import IndexFormatError
 from ..solver.errors import SolverError
 from .cache import ContentAddressedCache
 from .canonical import canonical_json_bytes, strict_json_loads
 from .errors import (
+    DigestMismatchError,
     LockTrustError,
     MissingSignatureError,
     ValidationError,
@@ -234,7 +235,29 @@ def _run_verify(arguments: argparse.Namespace) -> int:
     )
     report = verification.to_mapping()
     report["command"] = "verify"
+    if arguments.expected_lock_digest is not None:
+        expected = normalize_sha256(
+            arguments.expected_lock_digest, path="expected_lock_digest"
+        )
+        if verification.digest != expected:
+            raise DigestMismatchError(
+                f"expected lock digest {expected} does not match {verification.digest}",
+                path="lockfile.digest",
+                code="lock_digest_mismatch",
+            )
     if arguments.index:
+        if arguments.expected_lock_digest is None:
+            raise ValidationError(
+                "--index requires an independently trusted --expected-lock-digest",
+                path="expected_lock_digest",
+                code="missing_expected_lock_digest",
+            )
+        if lockfile.index_digest is None:
+            raise ValidationError(
+                "the lockfile has no source index digest",
+                path="lockfile.index_digest",
+                code="missing_index_digest",
+            )
         snapshot = parse_auto(_read(arguments.index))
         verify_lock_against_snapshot(
             lockfile,
@@ -420,7 +443,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify_parser.add_argument("lockfile", help="lockfile path, or '-' for stdin")
     verify_parser.add_argument("--trust", required=True, help="trust-store path")
-    verify_parser.add_argument("--index", help="optional source index snapshot")
+    verify_parser.add_argument(
+        "--index", help="source index snapshot (requires --expected-lock-digest)"
+    )
+    verify_parser.add_argument(
+        "--expected-lock-digest",
+        metavar="SHA256",
+        help="independently trusted SHA-256 digest of the canonical lock body",
+    )
     verify_parser.add_argument("--cache", help="optional content-addressed cache root")
     verify_parser.add_argument(
         "--dependency-groups",
