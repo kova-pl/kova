@@ -585,6 +585,122 @@ KeelKviewStatus sandbox_frame(const KeelKviewModule& module, const KeelKviewHost
     return status;
 }
 
+void test_agent_modules() {
+    static_assert(KEEL_KVIEW_PURE_CHANGE_VALIDATOR ==
+                  static_cast<int>(CallbackRole::PureChangeValidator));
+    static_assert(KEEL_KVIEW_AGENT_ACTION_ENTRY == static_cast<int>(CallbackRole::AgentActionEntry));
+    auto hir = unit();
+    hir.templates = {{10, {text_node(21, "Preferences")}}};
+    const auto legacy = encode_kview_module(hir);
+    check(KviewModuleView::read(legacy).header().wire_minor == 0, "legacy module uses v1.0");
+
+    hir.callback_imports = {{1, 2, CallbackRole::AgentActionEntry, true, "apply"}};
+    auto& descriptor = hir.agent_descriptors.emplace_back();
+    descriptor.template_id = 10;
+    descriptor.structural_slot_id = 21;
+    descriptor.component_kind = "settings";
+    descriptor.label_expr.text = "Preferences";
+    descriptor.policy_kind = AgentPolicyKind::Confirm;
+    descriptor.confirm_expr = AgentBinding{AgentBindingKind::StaticString, "Apply?"};
+    descriptor.actions = {{"apply", 0, {Bool}}};
+    const auto optional = encode_kview_module(hir);
+    const auto view = KviewModuleView::read(optional);
+    check(view.header().wire_minor == 1 && !(view.header().required_features & FEAT_AGENT_SCHEMA),
+          "v1.1 module has optional AGNT");
+    const auto agnt = *view.section(SectionTag::AGNT);
+    // AGNT is last in the encoder's directory.
+    const size_t entry = kKviewHeaderSize + (view.header().section_count - 1u) * kKviewDirectoryEntrySize;
+    const auto patch = [](Bytes& bytes, size_t offset, uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i)
+            bytes.at(offset + i) = static_cast<uint8_t>(value >> (i * 8));
+    };
+    auto unfamiliar = optional;
+    patch(unfamiliar, entry, 0x12345678);
+
+    auto verification = verifier_for(hir);
+    verification.registry.callback_imports = {{hir.callback_imports.front(), {Bool}, std::nullopt}};
+    Arena arena;
+    KeelKviewHost host{};
+    unsigned resolved = 0;
+    host.context = &resolved;
+    host.resolve_callback = [](void* context, uint64_t, uint64_t, KeelKviewCallbackRole, KeelKviewCallback*) {
+        ++*static_cast<unsigned*>(context);
+        return false;
+    };
+    KeelKviewFrame frame{};
+    for (const auto* bytes : std::array<const Bytes*, 3>{&legacy, &optional, &unfamiliar}) {
+        const auto module = native_module(*bytes, verification);
+        if (bytes == &optional) {
+            check(module.agents.bytes == optional.data() + agnt.offset &&
+                      module.agents.length == agnt.length && module.agents.count == agnt.count,
+                  "VM retains the verified optional AGNT section");
+        } else {
+            check(!module.agents.bytes, "legacy and unknown optional tags have no AGNT view");
+        }
+        const KeelKviewBinding binding{&module, nullptr, 0, 0};
+        check(keel_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) == KEEL_KVIEW_OK &&
+                  frame.op_count == 3 && frame.stats.nodes_emitted == 1 &&
+                  text_ops(frame) == std::vector<std::string_view>{"Preferences"},
+              "v1.0 and v1.1 render the same frame");
+        check(resolved == 0, "mount does not resolve agent actions");
+    }
+
+    auto bad = optional;
+    patch(bad, agnt.offset + 28, UINT32_MAX);
+    KeelKviewModule refused = native_module(optional, verification);
+    check(keel_kview_prepare_native(&refused, bad.data(), bad.size(), verify, &verification) ==
+              KEEL_KVIEW_MODULE_REJECTED && !refused.mode && !refused.agents.bytes &&
+              verification.diagnostic.find("AGNT action table offset") != std::string::npos,
+          "malformed optional AGNT fails verification before mount");
+    const auto check_envelope = [&](const Bytes& bytes) {
+        const auto calls = verification.calls;
+        check(keel_kview_prepare_native(&refused, bytes.data(), bytes.size(), verify, &verification) ==
+                  KEEL_KVIEW_MODULE_REJECTED && verification.calls == calls && !refused.mode,
+              "VM rejects invalid AGNT envelope before calling the verifier");
+    };
+    bad = optional;
+    bad[6] = 0;
+    check_envelope(bad);
+    bad[6] = 2;
+    check_envelope(bad);
+    bad = optional;
+    bad[4] = 2;
+    check_envelope(bad);
+    bad = optional;
+    patch(bad, 8, UINT32_C(1) << 31);
+    check_envelope(bad);
+    bad = legacy;
+    bad[6] = 1;
+    patch(bad, 8, FEAT_AGENT_SCHEMA);
+    check_envelope(bad);
+
+    const PackageSigner signer;
+    KviewEncodeOptions options;
+    options.required_features = FEAT_SANDBOX_PKG;
+    options.require_agent_schema = true;
+    auto payload = encode_kview_module(hir, options);
+    const auto package = signer.sign(payload);
+    KeelKviewModule module{};
+    KeelViewPackageStatus envelope{};
+    check(keel_kview_prepare_package(&module, package.data(), package.size(), &signer.root, 1,
+                                   verify, &verification, &envelope) == KEEL_KVIEW_OK &&
+              envelope == KEEL_VPKG_OK && verification.sandbox && module.agents.count == 1,
+          "signed v1.1 package can require AGNT");
+    KeelViewBudget budget;
+    keel_view_budget_init(&budget, nullptr, 0);
+    check(sandbox_frame(module, host, budget, arena, frame) == KEEL_KVIEW_OK &&
+              text_ops(frame) == std::vector<std::string_view>{"Preferences"} && resolved == 0,
+          "required AGNT does not invoke agent actions during package mount");
+    const auto signed_agents = KviewModuleView::read(payload).section(SectionTag::AGNT);
+    patch(payload, signed_agents->offset + 4, 22);
+    const auto invalid_package = signer.sign(payload);
+    check(keel_kview_prepare_package(&refused, invalid_package.data(), invalid_package.size(), &signer.root, 1,
+                                   verify, &verification, &envelope) == KEEL_KVIEW_MODULE_REJECTED &&
+              envelope == KEEL_VPKG_OK && !refused.mode &&
+              verification.diagnostic.find("AGNT template or structural slot") != std::string::npos,
+          "a valid package signature cannot admit malformed AGNT");
+}
+
 void test_signed_packages() {
     const PackageSigner signer;
     auto hir = unit({field(500, GermanString24, 8, 4096, sizeof(keel_str_t))});
@@ -840,6 +956,8 @@ int main() {
         std::puts("PASS native offsets, German Strings, frame ownership and zero heap allocations");
         test_control_flow();
         std::puts("PASS When, keyed Each, CHLD and CIMP");
+        test_agent_modules();
+        std::puts("PASS KVW1 v1.0 and v1.1 rendering with verified AGNT");
         test_signed_packages();
         test_sandbox_limits();
         std::puts("PASS signed package admission, sandbox budgets and egress");

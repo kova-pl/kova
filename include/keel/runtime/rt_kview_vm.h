@@ -33,10 +33,12 @@ typedef struct {
 typedef struct {
     KeelKviewSection strings, styles, fields, callbacks, children, programs;
     uint8_t mode;
+    KeelKviewSection agents; /* Optional verified v1.1 metadata for the host. */
 } KeelKviewModule;
 
 /* Trusted host hook. Return true only after verify_kview_module succeeds
  * on this exact span, using sandbox_mode and the host's .bmeta registry.
+ * This includes AGNT validation when present, even for render-only hosts.
  * Verification happens at load time. A failed prepare clears out. */
 typedef bool (*KeelKviewVerify)(void* context, const uint8_t* bytes, size_t length,
                                bool sandbox_mode);
@@ -94,6 +96,7 @@ typedef struct {
 
 typedef enum {
     KEEL_KVIEW_EVENT_VOID, KEEL_KVIEW_PURE_MEMO, KEEL_KVIEW_PACKAGE_HOST_FN,
+    KEEL_KVIEW_PURE_CHANGE_VALIDATOR, KEEL_KVIEW_AGENT_ACTION_ENTRY,
 } KeelKviewCallbackRole;
 
 typedef struct {
