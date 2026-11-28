@@ -1940,6 +1940,139 @@ def parse_model(
 parse_z3_model = parse_model
 
 
+def _evaluate_expr(expr: Expr, assignment: Mapping[str, Any]) -> Any:
+    op = expr[0]
+    if op == "v":
+        name = expr[1]
+        if name not in assignment:
+            raise SolverOutputError(f"model omitted symbol {name!r}")
+        return assignment[name]
+    if op == "int":
+        return int(expr[1], 10)
+    if op == "bool":
+        return expr[1]
+    if op == "not":
+        return not _evaluate_expr(expr[1], assignment)
+    if op == "ite":
+        return (
+            _evaluate_expr(expr[2], assignment)
+            if _evaluate_expr(expr[1], assignment)
+            else _evaluate_expr(expr[3], assignment)
+        )
+    if op == "mul_const":
+        return int(expr[1]) * _evaluate_expr(expr[2], assignment)
+    if op == "and":
+        return _evaluate_expr(expr[1], assignment) and _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "or":
+        return _evaluate_expr(expr[1], assignment) or _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "implies":
+        return (not _evaluate_expr(expr[1], assignment)) or _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "eq":
+        return _evaluate_expr(expr[1], assignment) == _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "lt":
+        return _evaluate_expr(expr[1], assignment) < _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "le":
+        return _evaluate_expr(expr[1], assignment) <= _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "add":
+        return _evaluate_expr(expr[1], assignment) + _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "sub":
+        return _evaluate_expr(expr[1], assignment) - _evaluate_expr(
+            expr[2], assignment
+        )
+    if op == "in_bounds":
+        index = _evaluate_expr(expr[1], assignment)
+        length = _evaluate_expr(expr[2], assignment)
+        return 0 <= index < length
+    if op == "in_slice":
+        lo = _evaluate_expr(expr[1], assignment)
+        hi = _evaluate_expr(expr[2], assignment)
+        length = _evaluate_expr(expr[3], assignment)
+        return 0 <= lo <= hi <= length
+    raise SolverOutputError(
+        f"validated expression has unknown operator {op!r}"
+    )
+
+
+def validate_countermodel(
+    vc: ValidatedVC,
+    model: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate all premises and the negated goal on a decoded Z3 model."""
+
+    errors: list[str] = []
+    assignment = dict(model)
+    expected_names = set(vc.symbols)
+    actual_names = set(assignment)
+    if actual_names != expected_names:
+        missing = sorted(expected_names - actual_names)
+        extra = sorted(actual_names - expected_names)
+        if missing:
+            errors.append(f"missing model variable(s): {', '.join(missing)}")
+        if extra:
+            errors.append(f"unexpected model variable(s): {', '.join(extra)}")
+
+    for name, sort in vc.symbols.items():
+        if name not in assignment:
+            continue
+        value = assignment[name]
+        if sort == "Bool" and type(value) is not bool:
+            errors.append(f"symbol {name!r} is not Boolean in the model")
+        if sort == "Int" and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            errors.append(f"symbol {name!r} is not an integer in the model")
+
+    premise_results: dict[str, Any] = {}
+    assignment_valid = not errors
+    if assignment_valid:
+        for premise in vc.premises:
+            try:
+                value = _evaluate_expr(premise.expr, assignment)
+            except (SolverOutputError, TypeError, ValueError) as exc:
+                errors.append(
+                    f"premise {premise.id!r} could not be evaluated: {exc}"
+                )
+                premise_results[premise.id] = None
+                continue
+            premise_results[premise.id] = value
+            if type(value) is not bool or not value:
+                errors.append(f"model violates premise {premise.id!r}")
+
+    goal_value: Any = None
+    if assignment_valid:
+        try:
+            goal_value = _evaluate_expr(vc.goal, assignment)
+        except (SolverOutputError, TypeError, ValueError) as exc:
+            errors.append(f"goal could not be evaluated: {exc}")
+        else:
+            if type(goal_value) is not bool:
+                errors.append("goal did not evaluate to Bool")
+            elif goal_value:
+                errors.append("model satisfies the goal instead of negating it")
+
+    return {
+        "valid": not errors,
+        "premises": premise_results,
+        "goal": goal_value,
+        "negated_goal": goal_value is False,
+        "errors": errors,
+    }
+
+
 def _labels_to_selection(
     vc: ValidatedVC,
     labels: Sequence[str],
@@ -2446,6 +2579,21 @@ def check_vc(
                 tool_map,
             )
         evidence["model"] = model
+        model_validation = validate_countermodel(checked, model)
+        evidence["model_validation"] = model_validation
+        if not model_validation["valid"]:
+            reason = (
+                "Z3 model failed obligation validation: "
+                + "; ".join(model_validation["errors"])
+            )
+            return _finalize_result(
+                checked,
+                store,
+                "unknown",
+                reason,
+                evidence,
+                tool_map,
+            )
         if checked.scope == PROGRAM_SCOPE:
             return _finalize_result(
                 checked,

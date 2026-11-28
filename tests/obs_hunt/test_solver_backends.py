@@ -518,6 +518,10 @@ class Z3BackendTests(unittest.TestCase):
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "countermodel")
         self.assertGreaterEqual(result["evidence"]["model"]["i"], 0)
+        self.assertTrue(result["evidence"]["model_validation"]["valid"])
+        self.assertTrue(
+            result["evidence"]["model_validation"]["negated_goal"]
+        )
 
     def test_timeout_is_unknown_not_success(self):
         result, out = self.check(base_vc(id="timeout_case"), timeout=0.000001)
@@ -652,6 +656,75 @@ print("unexpected diagnostic", file=sys.stderr)
         run = run_z3("(check-sat)\n", z3_path=str(fake))
         self.assertEqual(run.status, "unknown")
         self.assertIn("stderr", run.reason)
+
+    def test_countermodel_must_satisfy_premises_and_negate_goal(self):
+        vc = base_vc(
+            id="invalid_countermodel",
+            symbols={"i": "Int"},
+            premises=[
+                {
+                    "id": "nonnegative",
+                    "basis": "path",
+                    "ref": "nonnegative",
+                    "expr": ["le", ["int", "0"], ["v", "i"]],
+                }
+            ],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-model)" in data:
+    print("sat")
+    print("((define-fun i () Int (- 1)))")
+elif "(assert (! (not " in data:
+    print("sat")
+else:
+    print("sat")
+""",
+            vc=vc,
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "countermodel")
+        validation = result["evidence"]["model_validation"]
+        self.assertFalse(validation["valid"])
+        self.assertIn("violates premise", result["reason"])
+        self.assertIn("satisfies the goal", result["reason"])
+
+    def test_countermodel_rejects_unexpected_model_variables(self):
+        vc = base_vc(
+            id="extra_model_symbol",
+            symbols={"i": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-model)" in data:
+    print("sat")
+    print("((define-fun i () Int 0) (define-fun injected () Int 1))")
+elif "(assert (! (not " in data:
+    print("sat")
+else:
+    print("sat")
+""",
+            vc=vc,
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("unexpected definition", result["reason"])
 
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
