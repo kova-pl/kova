@@ -635,9 +635,27 @@ SourceOverlay load_project_overlay(const fs::path& root, build::Manifest& manife
     return dependency_overlay(root, dependencies, native);
 }
 
-std::string format_generated_source(const std::string& path, std::string source) {
+std::string format_generated_source(const std::string& path, std::string source,
+                                    [[maybe_unused]] bool fix_return_arrows = false) {
 #if KEEL_HOST_ONLY
-    auto formatted = format_with_stage1(path, source);
+    if (!has_stage1_formatter()) return source;
+    auto candidate = source;
+    if (fix_return_arrows) {
+        // The init templates still use the seed's return-type syntax.
+        const auto canonical = detail::canonical_string(path);
+        if (const auto snapshot = analyze_with_stage1(canonical, nullptr, false)) {
+            std::set<std::size_t, std::greater<>> offsets;
+            for (const auto& diagnostic : snapshot->diagnostics) {
+                if (diagnostic.code == "E0701" && diagnostic.offset >= 0 &&
+                    static_cast<std::size_t>(diagnostic.offset) <= source.size() &&
+                    detail::resolve_reported_path(canonical, diagnostic.file) == canonical) {
+                    offsets.insert(static_cast<std::size_t>(diagnostic.offset));
+                }
+            }
+            for (const auto offset : offsets) candidate.insert(offset, "-> ");
+        }
+    }
+    auto formatted = format_with_stage1(path, candidate);
     return formatted.ok ? std::move(formatted.output) : std::move(source);
 #else
     return Formatter::insert_return_arrows(SourceFile(path, std::move(source)));
@@ -673,8 +691,8 @@ void init_project(const Options& options) {
         std::ostringstream contents;
         contents << input.rdbuf();
         input.close();
-        write_interop_output((staging / source).string(),
-            format_generated_source(source, contents.str()));
+        const auto source_path = (staging / source).string();
+        write_interop_output(source_path, format_generated_source(source_path, contents.str(), true));
         fs::create_directory(staging / "tests");
         write_interop_output((staging / "tests/main_test.keel").string(),
             "test \"arithmetic\" {\n    assert_eq(2 + 2, 4)\n}\n");
