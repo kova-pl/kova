@@ -457,8 +457,8 @@ SEARCH_JS = """(() => {
   "use strict";
 
   const script = document.currentScript;
-  const input = document.getElementById("search");
-  const results = document.getElementById("search-results");
+  const input = document.getElementById("renderer:search");
+  const results = document.getElementById("renderer:search-results");
   if (!input || !results) return;
 
   const siteRoot = script && script.dataset.siteRoot ? script.dataset.siteRoot : "";
@@ -467,6 +467,18 @@ SEARCH_JS = """(() => {
     : siteRoot + "search-index.json";
 
   const normalize = (value) => String(value || "").toLocaleLowerCase();
+  const safeSearchUrl = (value) => {
+    if (typeof value !== "string" || !value) return "";
+    if (value !== value.trim()) return "";
+    if (/[\\u0000-\\u001f\\u007f\\\\]/.test(value)) return "";
+    if (value.startsWith("/")) return "";
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return "";
+    const path = value.split(/[?#]/, 1)[0];
+    if (path.split("/").some((part) => part === "." || part === "..")) {
+      return "";
+    }
+    return value;
+  };
   const entryWords = (entry) => [
     entry.name,
     entry.kind,
@@ -512,9 +524,13 @@ SEARCH_JS = """(() => {
       return;
     }
     const matches = entries
-      .map((entry) => ({ entry, words: entryWords(entry) }))
+      .map((entry) => ({
+        entry,
+        url: safeSearchUrl(entry.url),
+        words: entryWords(entry),
+      }))
       .map((item) => ({ ...item, rank: score(item.entry, item.words, query) }))
-      .filter((item) => item.rank > 0)
+      .filter((item) => item.url && item.rank > 0)
       .sort((left, right) => {
         if (left.rank !== right.rank) return right.rank - left.rank;
         const leftName = normalize(left.entry.name);
@@ -534,9 +550,9 @@ SEARCH_JS = """(() => {
       return;
     }
 
-    for (const { entry } of matches) {
+    for (const { entry, url } of matches) {
       const link = document.createElement("a");
-      link.href = siteRoot + entry.url;
+      link.href = siteRoot + url;
 
       const name = document.createElement("span");
       name.textContent = entry.name;

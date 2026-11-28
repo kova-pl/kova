@@ -10,7 +10,7 @@ from typing import Sequence
 
 from ..site_model import InvalidSiteInput, SiteModelError
 from .errors import SiteRenderError
-from .renderer import render_site_from_mapping, write_site
+from .renderer import render_site_from_mapping, write_site_files
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -119,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if output_path is None or str(output_path) == "-":
             _write_stdout(files["index.html"])
         else:
-            write_site(files, output_path)
+            write_site_files(files, output_path)
     except (
         InvalidSiteInput,
         SiteModelError,

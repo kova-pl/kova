@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
 import json
+import os
 from pathlib import Path, PurePosixPath
+import stat
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -23,6 +26,7 @@ from ..site_model import (
     build_site_from_mapping,
     relative_href,
     serialize_search_index,
+    symbol_url,
 )
 from .assets import SEARCH_JS, STYLE_CSS
 from .errors import SiteRenderError
@@ -30,7 +34,19 @@ from .errors import SiteRenderError
 
 SEARCH_GLOBAL = "KOVAR_SEARCH_INDEX"
 _ALLOWED_LINK_SCHEMES = frozenset({"ftp", "http", "https", "mailto", "tel"})
+_NETWORK_SCHEMES = frozenset({"ftp", "http", "https"})
 _UNSAFE_SCHEMES = frozenset({"blob", "data", "file", "javascript", "vbscript"})
+_DOCUMENT_KEYS = frozenset(
+    {"packages", "pages", "schema", "search_index", "site_name", "symbols"}
+)
+_RENDERER_ID_PREFIX = "renderer:"
+_MAIN_ID = f"{_RENDERER_ID_PREFIX}main"
+_SEARCH_INPUT_ID = f"{_RENDERER_ID_PREFIX}search"
+_SEARCH_HINT_ID = f"{_RENDERER_ID_PREFIX}search-hint"
+_SEARCH_RESULTS_ID = f"{_RENDERER_ID_PREFIX}search-results"
+_PACKAGES_TITLE_ID = f"{_RENDERER_ID_PREFIX}packages-title"
+_MODULES_TITLE_ID = f"{_RENDERER_ID_PREFIX}modules-title"
+_SYMBOLS_TITLE_ID = f"{_RENDERER_ID_PREFIX}symbols-title"
 _ARTIFACT_PATH_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyz"
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -70,14 +86,18 @@ def safe_href(value: object) -> str:
     except ValueError:
         return ""
     scheme = parsed.scheme.lower()
-    if scheme:
-        if scheme in _UNSAFE_SCHEMES or scheme not in _ALLOWED_LINK_SCHEMES:
-            return ""
-        if scheme in {"ftp", "http", "https"} and not parsed.netloc:
-            return ""
-        return href
-    if href.startswith("//") and not parsed.netloc:
+    if scheme in _UNSAFE_SCHEMES or (
+        scheme and scheme not in _ALLOWED_LINK_SCHEMES
+    ):
         return ""
+    if scheme in _NETWORK_SCHEMES or href.startswith("//"):
+        try:
+            hostname = parsed.hostname
+            _ = parsed.port
+        except ValueError:
+            return ""
+        if not hostname or any(character.isspace() for character in hostname):
+            return ""
     return href
 
 
@@ -297,20 +317,21 @@ def _render_shell(
         f'<link rel="stylesheet" href="{_text(root + "style.css")}">\n'
         "</head>\n"
         "<body>\n"
-        '<a class="skip-link" href="#main">Skip to content</a>\n'
+        f'<a class="skip-link" href="#{_MAIN_ID}">Skip to content</a>\n'
         '<div class="layout">\n'
         '<aside class="sidebar">\n'
         f'<a class="brand" href="{_text(brand_href)}">{_text(model.site_name)}</a>\n'
         '<div class="search" role="search">\n'
-        '<label for="search">Search</label>\n'
-        '<input id="search" type="search" autocomplete="off" spellcheck="false" '
-        'aria-controls="search-results" aria-describedby="search-hint">\n'
-        '<div id="search-hint" class="muted">Press / to focus search.</div>\n'
-        '<div id="search-results" class="search-results" hidden></div>\n'
+        f'<label for="{_SEARCH_INPUT_ID}">Search</label>\n'
+        f'<input id="{_SEARCH_INPUT_ID}" type="search" autocomplete="off" '
+        f'spellcheck="false" aria-controls="{_SEARCH_RESULTS_ID}" '
+        f'aria-describedby="{_SEARCH_HINT_ID}">\n'
+        f'<div id="{_SEARCH_HINT_ID}" class="muted">Press / to focus search.</div>\n'
+        f'<div id="{_SEARCH_RESULTS_ID}" class="search-results" hidden></div>\n'
         "</div>\n"
         f"{navigation}\n"
         "</aside>\n"
-        f'<main id="main">\n{content}\n</main>\n'
+        f'<main id="{_MAIN_ID}">\n{content}\n</main>\n'
         "</div>\n"
         f'<script src="{_text(root + "search-index.js")}"></script>\n'
         f'<script src="{_text(root + "search.js")}" '
@@ -360,16 +381,16 @@ def _render_root_page(model: SiteModel, indexes: _Indexes) -> str:
 
     if packages:
         package_section = (
-            '<section aria-labelledby="packages-title">\n'
-            '<h2 id="packages-title">Packages</h2>\n'
+            f'<section aria-labelledby="{_PACKAGES_TITLE_ID}">\n'
+            f'<h2 id="{_PACKAGES_TITLE_ID}">Packages</h2>\n'
             '<div class="card-grid">\n'
             + "\n".join(packages)
             + "\n</div>\n</section>"
         )
     else:
         package_section = (
-            '<section aria-labelledby="packages-title">\n'
-            '<h2 id="packages-title">Packages</h2>\n'
+            f'<section aria-labelledby="{_PACKAGES_TITLE_ID}">\n'
+            f'<h2 id="{_PACKAGES_TITLE_ID}">Packages</h2>\n'
             '<p class="empty">No packages were provided.</p>\n'
             "</section>"
         )
@@ -416,15 +437,15 @@ def _render_package_page(
             "</a>"
         )
     module_section = (
-        '<section aria-labelledby="modules-title">\n'
-        '<h2 id="modules-title">Modules</h2>\n'
+        f'<section aria-labelledby="{_MODULES_TITLE_ID}">\n'
+        f'<h2 id="{_MODULES_TITLE_ID}">Modules</h2>\n'
         '<div class="card-grid">\n'
         + "\n".join(cards)
         + "\n</div>\n</section>"
         if cards
         else (
-            '<section aria-labelledby="modules-title">\n'
-            '<h2 id="modules-title">Modules</h2>\n'
+            f'<section aria-labelledby="{_MODULES_TITLE_ID}">\n'
+            f'<h2 id="{_MODULES_TITLE_ID}">Modules</h2>\n'
             '<p class="empty">This package has no documented modules.</p>\n'
             "</section>"
         )
@@ -516,15 +537,15 @@ def _render_module_page(
         symbols.append(_render_symbol(page, symbol, symbol_links))
     if symbols:
         symbol_section = (
-            '<section aria-labelledby="symbols-title">\n'
-            '<h2 id="symbols-title">Symbols</h2>\n'
+            f'<section aria-labelledby="{_SYMBOLS_TITLE_ID}">\n'
+            f'<h2 id="{_SYMBOLS_TITLE_ID}">Symbols</h2>\n'
             + "\n".join(symbols)
             + "\n</section>"
         )
     else:
         symbol_section = (
-            '<section aria-labelledby="symbols-title">\n'
-            '<h2 id="symbols-title">Symbols</h2>\n'
+            f'<section aria-labelledby="{_SYMBOLS_TITLE_ID}">\n'
+            f'<h2 id="{_SYMBOLS_TITLE_ID}">Symbols</h2>\n'
             '<p class="empty">This module has no documented symbols.</p>\n'
             "</section>"
         )
@@ -572,6 +593,57 @@ def _canonical_search_index(index: SearchIndex) -> SearchIndex:
             )
         ),
         schema=index.schema,
+    )
+
+
+def _canonical_search_entry(
+    entry: SearchEntry,
+    pages_by_id: Mapping[str, SitePage],
+    symbols_by_id: Mapping[str, SiteSymbol],
+) -> SearchEntry:
+    if entry.symbol_id:
+        symbol = symbols_by_id.get(entry.symbol_id)
+        if symbol is None:
+            raise InvalidSiteInput(
+                f"search entry {entry.id!r} references unknown symbol "
+                f"{entry.symbol_id!r}"
+            )
+        page = pages_by_id.get(symbol.page_id)
+        if page is None:
+            raise InvalidSiteInput(
+                f"symbol {symbol.id!r} references unknown page {symbol.page_id!r}"
+            )
+        page_id = page.id
+        anchor = symbol.anchor
+        url = symbol_url(page.url, anchor)
+    else:
+        page = pages_by_id.get(entry.page_id)
+        if page is None:
+            raise InvalidSiteInput(
+                f"search entry {entry.id!r} references unknown page "
+                f"{entry.page_id!r}"
+            )
+        page_id = page.id
+        anchor = ""
+        url = page.url
+    _artifact_path(url.partition("#")[0])
+    return replace(entry, page_id=page_id, anchor=anchor, url=url)
+
+
+def _canonicalize_model(model: SiteModel) -> SiteModel:
+    pages_by_id = {page.id: page for page in model.pages}
+    symbols_by_id = {symbol.id: symbol for symbol in model.symbols}
+    for page in model.pages:
+        _artifact_path(page.url)
+    entries = tuple(
+        _canonical_search_entry(entry, pages_by_id, symbols_by_id)
+        for entry in model.search_index.entries
+    )
+    return replace(
+        model,
+        search_index=_canonical_search_index(
+            SearchIndex(entries=entries, schema=model.search_index.schema)
+        ),
     )
 
 
@@ -624,7 +696,7 @@ def _coerce_model(
     model: SiteModel | Mapping[str, Any] | Sequence[Any],
 ) -> SiteModel:
     if isinstance(model, SiteModel):
-        return model
+        return _canonicalize_model(model)
     return render_model_from_document(model)
 
 
@@ -823,6 +895,7 @@ def load_site_model(
         ),
         schema=str(value.get("schema", SITE_SCHEMA)),
     )
+    model = _canonicalize_model(model)
     if strict:
         model.raise_for_errors()
     return model
@@ -1005,11 +1078,154 @@ def render_site_from_json(
     )
 
 
+_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(
+    os, "O_NOFOLLOW", 0
+)
+_FILE_OPEN_FLAGS = (
+    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+)
+_DIR_FD_SUPPORTED = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
+def _unsafe_symlink_error(target: Path) -> SiteRenderError:
+    return SiteRenderError(
+        f"refusing to write site artifact {str(target)!r} through a symlink"
+    )
+
+
+def _write_artifact_nofollow(
+    root: Path,
+    target: Path,
+    parts: Sequence[str],
+    data: bytes,
+) -> None:
+    try:
+        directory_fd = os.open(root, _DIRECTORY_OPEN_FLAGS)
+    except OSError as error:
+        if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise _unsafe_symlink_error(target) from error
+        raise
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, dir_fd=directory_fd)
+            except FileExistsError:
+                pass
+            try:
+                child_fd = os.open(
+                    part,
+                    _DIRECTORY_OPEN_FLAGS,
+                    dir_fd=directory_fd,
+                )
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise _unsafe_symlink_error(target) from error
+                raise
+            os.close(directory_fd)
+            directory_fd = child_fd
+
+        try:
+            artifact_fd = os.open(
+                parts[-1],
+                _FILE_OPEN_FLAGS,
+                0o666,
+                dir_fd=directory_fd,
+            )
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise _unsafe_symlink_error(target) from error
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(artifact_fd).st_mode):
+                raise SiteRenderError(
+                    f"refusing to write non-regular site artifact "
+                    f"{str(target)!r}"
+                )
+            offset = 0
+            while offset < len(data):
+                offset += os.write(artifact_fd, data[offset:])
+        finally:
+            os.close(artifact_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _write_artifact_fallback(
+    root: Path,
+    target: Path,
+    parts: Sequence[str],
+    data: bytes,
+) -> None:
+    current = root
+    if current.is_symlink():
+        raise SiteRenderError(
+            f"refusing to write site artifact {str(target)!r} through a symlink"
+        )
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise SiteRenderError(
+                f"refusing to write site artifact {str(target)!r} "
+                "through a symlink"
+            )
+        current.mkdir(exist_ok=True)
+        if current.is_symlink():
+            raise SiteRenderError(
+                f"refusing to write site artifact {str(target)!r} "
+                "through a symlink"
+            )
+    if target.is_symlink():
+        raise SiteRenderError(
+            f"refusing to write site artifact {str(target)!r} through a symlink"
+        )
+    target.write_bytes(data)
+
+
+def _write_artifact(
+    root: Path,
+    relative: str,
+    data: bytes,
+) -> Path:
+    relative_path = _artifact_path(relative)
+    parts = PurePosixPath(relative_path).parts
+    target = root.joinpath(*parts)
+    root.mkdir(parents=True, exist_ok=True)
+    if _DIR_FD_SUPPORTED:
+        _write_artifact_nofollow(root, target, parts, data)
+    else:
+        _write_artifact_fallback(root, target, parts, data)
+    return target
+
+
+def write_site_files(
+    files: Mapping[str, str | bytes],
+    output: str | Path,
+) -> tuple[Path, ...]:
+    """Write pre-rendered site artifacts and return their paths."""
+
+    if not isinstance(files, Mapping):
+        raise TypeError("site artifacts must be a mapping")
+    root = Path(output)
+    written: list[Path] = []
+    for relative, contents in sorted(files.items()):
+        data = (
+            contents
+            if isinstance(contents, bytes)
+            else str(contents).encode("utf-8")
+        )
+        written.append(_write_artifact(root, str(relative), data))
+    return tuple(written)
+
+
 def write_site(
     model: SiteModel | Mapping[str, Any] | Sequence[Any],
     output: str | Path,
 ) -> tuple[Path, ...]:
-    """Write a rendered site and return its artifact paths in sorted order."""
+    """Render a site model or source document, then write its artifacts."""
 
     if (
         isinstance(model, (str, Path))
@@ -1017,42 +1233,16 @@ def write_site(
         and isinstance(output, (SiteModel, Mapping, Sequence))
     ):
         model, output = output, model
-    is_document = isinstance(model, Mapping) and any(
-        key in model
-        for key in (
-            "packages",
-            "pages",
-            "schema",
-            "search_index",
-            "site_name",
-            "symbols",
+    if (
+        isinstance(model, Mapping)
+        and model
+        and not any(key in _DOCUMENT_KEYS for key in model)
+    ):
+        raise SiteRenderError(
+            "write_site expects a site document or model; "
+            "use write_site_files for rendered artifacts"
         )
-    )
-    is_document = is_document or (
-        isinstance(model, Sequence)
-        and not isinstance(model, (str, bytes, bytearray))
-    )
-    if isinstance(model, SiteModel) or is_document:
-        files = render_site(model)
-    else:
-        files = model
-    root = Path(output)
-    written: list[Path] = []
-    for relative, contents in sorted(files.items()):
-        relative_path = _artifact_path(relative)
-        target = root.joinpath(*PurePosixPath(relative_path).parts)
-        data = (
-            contents
-            if isinstance(contents, bytes)
-            else str(contents).encode("utf-8")
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        written.append(target)
-    return tuple(written)
-
-
-write_site_files = write_site
+    return write_site_files(render_site(model), output)
 
 
 class SiteRenderer:

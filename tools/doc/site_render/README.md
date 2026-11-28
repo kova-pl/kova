@@ -40,15 +40,21 @@ write_site(model, Path("site"))
 
 `render_site` returns a dictionary keyed by POSIX-style relative paths.
 `render_site_bytes` returns the same mapping encoded as UTF-8, and `write_site`
-writes the artifacts under an output directory. `SiteRenderer` provides the
-same operations as an object wrapper. The renderer functions also accept a
-JSON-compatible site document or a serialized `SiteModel.to_dict()` payload;
-`load_site_model` exposes the serialized-model decoder directly.
+renders a source document or model before writing the artifacts under an output
+directory. Empty source documents render the normal empty-site artifacts.
+`write_site_files` writes an already-rendered artifact mapping. `SiteRenderer`
+provides the same operations as an object wrapper. The renderer functions also
+accept a JSON-compatible site document or a serialized `SiteModel.to_dict()`
+payload; `load_site_model` exposes the serialized-model decoder directly.
 
 All documentation text, titles, names, signatures, aliases, anchors, and link
 labels are HTML-escaped. Link targets are restricted to safe relative URLs or
 the `ftp`, `http`, `https`, `mailto`, and `tel` schemes; unsafe or malformed
-targets are rendered as plain text without an `href`.
+targets are rendered as plain text without an `href`. Search-result URLs are
+derived from validated page and symbol records rather than trusting serialized
+search payloads. Renderer-owned element IDs use a reserved prefix that cannot
+collide with model-assigned symbol anchors. Artifact writes reject symlinks in
+the output path and destination.
 
 ## CLI
 

@@ -32,12 +32,15 @@ from tools.doc.site_model import (
     build_site_from_mapping,
 )
 from tools.doc.site_render import (
+    SiteRenderError,
     escape_html,
+    load_site_model,
     render_site,
     render_site_bytes,
     render_site_from_mapping,
     safe_href,
     write_site,
+    write_site_files,
 )
 
 
@@ -117,6 +120,7 @@ class LinkCollector(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.hrefs: list[str] = []
+        self.id_values: list[str] = []
         self.ids: set[str] = set()
 
     def handle_starttag(
@@ -126,6 +130,7 @@ class LinkCollector(HTMLParser):
     ) -> None:
         values = dict(attrs)
         if values.get("id"):
+            self.id_values.append(values["id"])
             self.ids.add(values["id"])
         if values.get("href"):
             self.hrefs.append(values["href"])
@@ -281,8 +286,11 @@ class SiteRenderAcceptance(unittest.TestCase):
         )
         self.assertNotIn("</script", self.files["search-index.js"])
         self.assertIn("KOVAR_SEARCH_INDEX", self.files["search.js"])
-        self.assertIn('id="search"', self.files["index.html"])
-        self.assertIn('id="search-results"', self.files["index.html"])
+        self.assertIn('id="renderer:search"', self.files["index.html"])
+        self.assertIn(
+            'id="renderer:search-results"',
+            self.files["index.html"],
+        )
 
     def test_escaping_and_unsafe_links(self) -> None:
         core = self.files["p/acme-alpha/core.html"]
@@ -322,9 +330,27 @@ class SiteRenderAcceptance(unittest.TestCase):
         self.assertEqual(safe_href("JaVaScRiPt:alert(1)"), "")
         self.assertEqual(safe_href("data:text/html,<script>"), "")
         self.assertEqual(safe_href("vbscript:msgbox(1)"), "")
-        self.assertEqual(safe_href("https://example.invalid/docs"), "https://example.invalid/docs")
-        self.assertEqual(safe_href("mailto:docs@example.invalid"), "mailto:docs@example.invalid")
-        self.assertEqual(safe_href("../api.html#trait.Client"), "../api.html#trait.Client")
+        self.assertEqual(
+            safe_href("https://example.invalid/docs"),
+            "https://example.invalid/docs",
+        )
+        self.assertEqual(
+            safe_href("mailto:docs@example.invalid"),
+            "mailto:docs@example.invalid",
+        )
+        self.assertEqual(
+            safe_href("../api.html#trait.Client"),
+            "../api.html#trait.Client",
+        )
+        for malformed in (
+            "https://example.invalid:bad/docs",
+            "https://example.invalid:70000/docs",
+            "//example.invalid:bad/docs",
+            "https://:443/docs",
+            "https://exa mple.invalid/docs",
+        ):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(safe_href(malformed), "")
 
         injected = replace(
             self.model,
@@ -347,6 +373,182 @@ class SiteRenderAcceptance(unittest.TestCase):
         injected_html = render_site(injected)["p/acme-alpha/index.html"]
         self.assertNotIn('href="javascript:', injected_html)
         self.assertIn("Attack", injected_html)
+
+        invalid_authority = replace(
+            self.model,
+            links=self.model.links
+            + (
+                ResolvedLink(
+                    source_id="package:acme.alpha",
+                    source_page_id="package:acme.alpha",
+                    target="attack",
+                    label="Bad port",
+                    status="external",
+                    kind="external",
+                    page_id="",
+                    anchor="",
+                    href="https://example.invalid:bad/docs",
+                    url="https://example.invalid:bad/docs",
+                ),
+            ),
+        )
+        invalid_html = render_site(invalid_authority)[
+            "p/acme-alpha/index.html"
+        ]
+        self.assertNotIn(
+            'href="https://example.invalid:bad/',
+            invalid_html,
+        )
+        self.assertIn("Bad port", invalid_html)
+
+    def test_search_results_derive_safe_site_urls(self) -> None:
+        widget_entry = next(
+            entry
+            for entry in self.model.search_index.entries
+            if entry.url == "p/acme-alpha/core.html#struct.Widget"
+        )
+        unsafe_url = "javascript:alert(document.domain)"
+
+        serialized = self.model.to_dict()
+        for entry in serialized["search_index"]["entries"]:
+            if entry["id"] == widget_entry.id:
+                entry["url"] = unsafe_url
+                entry["anchor"] = "javascript"
+                break
+        rendered = render_site(serialized)
+        for artifact in (
+            "index.html",
+            "search-index.json",
+            "search-index.js",
+        ):
+            with self.subTest(artifact=artifact):
+                self.assertNotIn(unsafe_url, rendered[artifact])
+        loaded = load_site_model(serialized)
+        loaded_entry = next(
+            entry
+            for entry in loaded.search_index.entries
+            if entry.id == widget_entry.id
+        )
+        self.assertEqual(
+            loaded_entry.url,
+            "p/acme-alpha/core.html#struct.Widget",
+        )
+        self.assertEqual(loaded_entry.anchor, "struct.Widget")
+
+        unsafe_entry = replace(
+            widget_entry,
+            anchor="javascript",
+            url=unsafe_url,
+        )
+        unsafe_model = replace(
+            self.model,
+            search_index=replace(
+                self.model.search_index,
+                entries=tuple(
+                    unsafe_entry if entry.id == widget_entry.id else entry
+                    for entry in self.model.search_index.entries
+                ),
+            ),
+        )
+        direct = render_site(unsafe_model)
+        self.assertNotIn(unsafe_url, direct["search-index.json"])
+        self.assertNotIn(unsafe_url, direct["search-index.js"])
+
+        search_js = rendered["search.js"]
+        self.assertIn("const safeSearchUrl", search_js)
+        self.assertIn("link.href = siteRoot + url", search_js)
+        self.assertNotIn("link.href = siteRoot + entry.url", search_js)
+
+    def test_renderer_ids_do_not_collide_with_symbol_anchors(self) -> None:
+        document = json.loads(json.dumps(self.document))
+        symbols = document["packages"][0]["modules"][0]["symbols"]
+        symbols[0]["anchor"] = "symbols-title"
+        symbols[1]["anchor"] = "main"
+        model = build_site_from_mapping(document)
+        files = render_site(model)
+        core = files["p/acme-alpha/core.html"]
+
+        self.assertIn(
+            '<article class="symbol struct" id="symbols-title">',
+            core,
+        )
+        self.assertIn('<article class="symbol fn" id="main">', core)
+        self.assertIn('id="renderer:symbols-title"', core)
+        self.assertIn('href="#symbols-title"', core)
+        self.assertIn('href="#main"', core)
+        for path, text in files.items():
+            if not path.endswith(".html"):
+                continue
+            collector = LinkCollector()
+            collector.feed(text)
+            collector.close()
+            with self.subTest(path=path):
+                self.assertEqual(
+                    len(collector.id_values),
+                    len(collector.ids),
+                )
+
+    def test_write_site_renders_an_empty_source_document(self) -> None:
+        expected = {
+            path: text.encode("utf-8")
+            for path, text in render_site({}).items()
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="kovar-site-render-empty-"
+        ) as temporary:
+            root = Path(temporary)
+            output = root / "empty"
+            written = write_site({}, output)
+            self.assertEqual(directory_bytes(output), expected)
+            self.assertEqual(
+                tuple(path.relative_to(output) for path in written),
+                tuple(Path(path) for path in sorted(expected)),
+            )
+            self.assertIn(
+                "No packages were provided.",
+                (output / "index.html").read_text(encoding="utf-8"),
+            )
+
+            artifacts = root / "artifacts"
+            self.assertEqual(write_site_files({}, artifacts), ())
+            self.assertFalse(artifacts.exists())
+            with self.assertRaises(SiteRenderError):
+                write_site(
+                    {"index.html": "pre-rendered"},
+                    root / "invalid",
+                )
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_write_site_refuses_symlinked_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="kovar-site-render-symlink-"
+        ) as temporary:
+            root = Path(temporary)
+            output = root / "site"
+            output.mkdir()
+            outside = root / "outside.html"
+            outside.write_text("do not touch\n", encoding="utf-8")
+            (output / "index.html").symlink_to(outside)
+
+            with self.assertRaises(SiteRenderError):
+                write_site({}, output)
+            self.assertEqual(
+                outside.read_text(encoding="utf-8"),
+                "do not touch\n",
+            )
+            self.assertTrue((output / "index.html").is_symlink())
+
+            parent_output = root / "site-parent"
+            parent_output.mkdir()
+            outside_directory = root / "outside"
+            outside_directory.mkdir()
+            (parent_output / "p").symlink_to(
+                outside_directory,
+                target_is_directory=True,
+            )
+            with self.assertRaises(SiteRenderError):
+                write_site(self.model, parent_output)
+            self.assertEqual(list(outside_directory.iterdir()), [])
 
     def test_byte_identical_under_shuffled_input(self) -> None:
         expected = site_bytes(self.model)

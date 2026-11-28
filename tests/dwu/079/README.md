@@ -16,8 +16,12 @@ The suite verifies:
 - relative cross-package links in package, module, and symbol sections;
 - every generated local link, asset reference, and fragment target;
 - a client-side search index and assets that work from nested pages;
+- search-result URLs re-derived from validated page and symbol records;
 - strict escaping of documentation, titles, labels, and link URLs;
 - rejection of malformed and script-capable links without emitting an `href`;
+- renderer IDs that cannot shadow model-assigned symbol anchors;
+- empty source documents that render and write a complete site;
+- refusal to write through symlinked artifact paths;
 - byte-identical artifacts after reversed and shuffled input order;
 - byte-identical directory output across process hash seeds;
 - identical output from source JSON and serialized `SiteModel` JSON;
