@@ -793,6 +793,7 @@ static wchar_t* windows_environment(const char* const* envp) {
         used += (size_t)length;
     }
     block[used] = L'\0';
+    block[used + 1] = L'\0';
     return block;
 }
 
