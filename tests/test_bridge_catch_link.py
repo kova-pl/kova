@@ -46,7 +46,15 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
     scalar = work / "scalar.kova"
     scalar.write_text(
         'fn double(n: i64) -> i64 { return n + n }\n'
-        'fn main() -> i64 { println("typed"); print_i64(double(21)); return 7 }\n',
+        'fn adjust(n: i64) -> i64 {\n'
+        '    if n < 0 { return 0 } else {\n'
+        '        let doubled = double(n)\n'
+        '        if doubled == 42 { return doubled }\n'
+        '    }\n'
+        '    return n\n'
+        '}\n'
+        'fn main() -> i64 { println("typed"); print_i64(adjust(21));\n'
+        '    print_i64(adjust(7)); print_i64(adjust(0 - 1)); return 7 }\n',
         encoding="utf-8",
     )
     output = work / ("scalar" + suffix)
@@ -54,4 +62,5 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         ir = run(compiler, "build", scalar, "--linker=stage1", opt, "--emit-llvm", "-o", output, cwd=work)
         assert 'source_filename = "module.kova"' in ir
         assert 'define i32 @"main"(' in ir and '@"keel_fn_double"' in ir
-        assert run(output, cwd=work, status=7) == "typed\n42\n"
+        assert 'icmp slt i64' in ir and 'icmp eq i64' in ir and 'br i1' in ir
+        assert run(output, cwd=work, status=7) == "typed\n42\n7\n0\n"
