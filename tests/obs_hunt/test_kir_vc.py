@@ -78,7 +78,7 @@ def solve(vc, constraints=()):
     else:
         status = "infeasible" if feasible == ["unsat"] else "unknown"
     return {"version": 1, "vc_id": vc["id"], "scope": vc["scope"], "status": status,
-            "reason": None, "evidence": evidence}
+            "reason": "", "evidence": evidence}
 
 
 def equal(name, value):
@@ -151,7 +151,7 @@ class KirVCTest(unittest.TestCase):
             self.assertEqual(vc["profile"], "QF_LIA")
             self.assertIsNone(vc["bound"])
             self.assertEqual({p["basis"] for p in vc["premises"]}, {"path", "semantics"})
-            span = vc["origin"]["span"]
+            span = vc["origin"]["source"]
             self.assertEqual(SOURCE.read_bytes()[span["offset"]:span["end_offset"]], spelling)
         mlw = render_mlw([guarded, weak, sub])
         self.assertIn("use keel_prelude.Rfc12Bounds", mlw)
@@ -190,10 +190,67 @@ class KirVCTest(unittest.TestCase):
                 output = lower_analysis(changed, SOURCE)
                 issue, = [d for d in output.diagnostics if ".wrap_add:" in d["vc_id"]]
                 self.assertEqual(issue["status"], "unsupported")
-                self.assertTrue(issue["reason"]["obligation"].startswith("arithmetic."))
+                self.assertTrue(issue["evidence"]["obligation"].startswith("arithmetic."))
                 self.assertIn({"type_ref": "width_and_signedness", "mode": "overflow_mode"}[field],
-                              issue["reason"]["missing_field"])
+                              issue["evidence"]["missing_field"])
                 self.assertFalse(any(".wrap_add:" in vc["id"] for vc in output.vcs))
+
+    def test_variants_use_discriminants_independently_of_payload(self):
+        controls = [
+            ("option_guarded", "value_some", "value_payload", b"Some(payload)"),
+            ("result_guarded", "value_ok", "value_payload", b"Ok(payload)"),
+            ("unpack_union", None, "value_error_0_0_payload", b".Alpha(code)"),
+        ]
+        for output in (self.live_output, self.captured_output):
+            for function, tag, payload, spelling in controls:
+                with self.subTest(function=function, evidence="live" if output is self.live_output else "capture"):
+                    vc = self.vc(output, function, "variant.payload")
+                    span = vc["origin"]["source"]
+                    self.assertEqual(SOURCE.read_bytes()[span["offset"]:span["end_offset"]], spelling)
+                    constraints = [equal(payload, 0)]
+                    if function == "unpack_union":
+                        constraints.append(["not", var("value_ok")])
+                    self.verdict(vc, "proved", *constraints)
+                    # Drop only the matching projection's dominating guard.
+                    weak = {**vc, "premises": vc["premises"][:-1]}
+                    self.assertEqual(vc["premises"][-1]["basis"], "path")
+                    model = self.verdict(weak, "countermodel", *constraints)
+                    self.assertEqual(model[payload], 0)
+                    if tag:
+                        self.assertIs(model[tag], False)
+                    else:
+                        self.assertEqual(model["value_error_member"], 1)
+            self.verdict(self.vc(output, "option_zero", "variant.payload"), "proved")
+
+    def test_null_checks_and_error_propagation(self):
+        for output in (self.live_output, self.captured_output):
+            self.verdict(self.vc(output, "nonnull_guarded", "null.dereference"), "proved")
+            model = self.verdict(self.vc(output, "nonnull_weak", "null.dereference"), "countermodel")
+            self.assertEqual(model["address"], 0)
+            for function, spelling in [("propagate", b"value?"), ("propagate_union", b"try value")]:
+                failed = self.vc(output, function, "variant.propagation")
+                span = failed["origin"]["source"]
+                self.assertEqual(SOURCE.read_bytes()[span["offset"]:span["end_offset"]], spelling)
+                self.verdict(failed, "proved", ["not", var("value_ok")])
+                self.verdict(failed, "infeasible", var("value_ok"))
+                succeeded = self.vc(output, function, "variant.try_payload")
+                self.verdict(succeeded, "proved", equal("value_payload", 0))
+                self.verdict(succeeded, "infeasible", ["not", var("value_ok")])
+
+    def test_missing_variant_discriminants(self):
+        changed = copy.deepcopy(self.captured)
+        function = next(f for f in changed["functions"] if f["name"] == "option_guarded")
+        guard = function["kir_body"][2][1]
+        guard[3][1] = None
+        changed["enums"][0]["variants"][0].pop("tag")
+        output = lower_analysis(changed, SOURCE)
+        for function, missing in [("option_guarded", "kir.match_expr.arm.discriminant"),
+                                  ("unpack_union", "analysis.enums.variants.tag")]:
+            issue, = [d for d in output.diagnostics if f".{function}:" in d["vc_id"]]
+            self.assertEqual(issue["status"], "unsupported")
+            self.assertEqual(issue["evidence"]["obligation"], "variant.payload")
+            self.assertEqual(issue["evidence"]["missing_field"], missing)
+            self.assertFalse(any(f".{function}:" in vc["id"] for vc in output.vcs))
 
     def test_version_digest_and_missing_endpoint(self):
         changed = copy.deepcopy(self.captured)
@@ -212,4 +269,4 @@ class KirVCTest(unittest.TestCase):
         matching = [issue for issue in output.diagnostics if ".index_guarded:" in issue["vc_id"]]
         self.assertEqual(len(matching), 1)
         self.assertEqual(matching[0]["status"], "unsupported")
-        self.assertEqual(matching[0]["reason"]["missing_field"], "kir.slice.length")
+        self.assertEqual(matching[0]["evidence"]["missing_field"], "kir.slice.length")
