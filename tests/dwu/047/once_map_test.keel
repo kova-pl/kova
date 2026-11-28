@@ -571,6 +571,44 @@ fn test_entry_growth_failure() -> void {
     require("the retried value stays published", map.get(1) == Some(45) && map.len() == 1)
 }
 
+fn test_claim_insert_failure() -> void {
+    let map = OnceMap[i64, i64].create()
+    defer map.destroy()
+
+    let failed = isolate[i64](|| {
+        // Allow all three slot reserves, then fail the in-flight insert.
+        unsafe { keel_rt_audit_oom_arm(3) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return map.get_or_init(1, || { return 99 })
+    })
+    require("in-flight insert traps once", match failed {
+        Err(_) => unsafe { keel_rt_audit_oom_hits() } == 1,
+        Ok(_) => false,
+    },
+    )
+    require("failed claim leaves no attempt or value", map.in_flight_count() == 0 && map.len() == 0)
+
+    let retried = isolate[i64](|| {
+        // The recycled slot needs only the in-flight map's dense allocation.
+        unsafe { keel_rt_audit_oom_arm(1) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return map.get_or_init(1, || {
+            unsafe { keel_rt_audit_oom_disarm() }
+            return 45
+        },
+        )
+    })
+    require("retry reuses the failed claim's slot", match retried {
+        Ok(value) => value == 45,
+        Err(_) => false,
+    },
+    )
+    require(
+        "retried claim publishes and drains",
+        map.get(1) == Some(45) && map.in_flight_count() == 0,
+    )
+}
+
 fn test_repeated_follower_retries() -> void {
     let map = OnceMap[String, i64].create()
     defer map.destroy()
@@ -635,6 +673,7 @@ pub fn main() -> i64 {
     test_cleanup_after_shield_deadline()
     test_hash_map_insert_growth_failure()
     test_entry_growth_failure()
+    test_claim_insert_failure()
     test_repeated_follower_retries()
     require(
         "suite releases audited collection storage",
