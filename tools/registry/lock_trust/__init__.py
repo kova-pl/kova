@@ -75,6 +75,7 @@ from .model import (
     canonical_package_payload,
     canonical_signing_payload,
     canonicalize_lockfile,
+    canonicalize_lock,
     canonicalize_payload,
     dependency_edge_from_mapping,
     dump_lockfile,
@@ -107,7 +108,9 @@ from .replay import (
     create_lockfile,
     find_lockfile,
     lock_snapshot,
+    lock,
     lockfile_from_resolution,
+    lockfile_from_snapshot,
     offline_replay,
     replay,
     replay_lockfile,
@@ -135,10 +138,12 @@ from .trust import (
     load_signing_key,
     load_trust_store,
     normalize_timestamp,
+    parse_trust,
     parse_timestamp,
     parse_trust_store,
     serialize_trust_store,
     serialize_trust_store_bytes,
+    serialize_trust,
     sign_payload,
     trust_store_from_mapping,
     trusted_key_from_mapping,
@@ -157,6 +162,8 @@ from .trust import (
 # Concise aliases used by callers that model signatures as first-class values.
 Signature = SignatureMetadata
 LockDependency = DependencyEdge
+verify_lock = verify_lockfile
+verify = verify_lockfile
 
 
 __all__ = [
@@ -227,6 +234,7 @@ __all__ = [
     "canonical_package_payload",
     "canonical_signing_payload",
     "canonicalize_lockfile",
+    "canonicalize_lock",
     "canonicalize_payload",
     "coerce_now",
     "create_lockfile",
@@ -246,10 +254,12 @@ __all__ = [
     "load_signing_key",
     "load_trust_store",
     "lock_snapshot",
+    "lock",
     "lockfile_body",
     "lockfile_digest",
     "lockfile_from_mapping",
     "lockfile_from_resolution",
+    "lockfile_from_snapshot",
     "locked_package_from_mapping",
     "locked_package_payload_bytes",
     "merge_input",
@@ -258,6 +268,7 @@ __all__ = [
     "offline_replay",
     "package_payload_digest",
     "parse_lock",
+    "parse_trust",
     "parse_lockfile",
     "parse_timestamp",
     "parse_trust_store",
@@ -267,6 +278,7 @@ __all__ = [
     "serialize_lock",
     "serialize_lockfile",
     "serialize_lockfile_bytes",
+    "serialize_trust",
     "serialize_trust_store",
     "serialize_trust_store_bytes",
     "sha256_bytes",
@@ -289,9 +301,11 @@ __all__ = [
     "verify_index_digest",
     "verify_index_package",
     "verify_lock_against_snapshot",
+    "verify_lock",
     "verify_lockfile",
     "verify_lockfile_against_index",
     "verify_locked_package",
     "verify_signature",
     "verify_snapshot",
+    "verify",
 ]

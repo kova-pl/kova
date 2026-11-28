@@ -16,13 +16,16 @@ from ..index_format import (
     package_to_mapping,
     source_from_mapping,
     validate_package_name,
+    validate_package,
     validate_snapshot,
     validate_source,
 )
 from ..index_format.errors import IndexFormatError
 from ..index_format.model import source_to_mapping
 from .canonical import (
+    canonical_json,
     canonical_json_bytes,
+    encode_base64url,
     merge_input,
     normalize_binary_text,
     sha256_bytes,
@@ -126,10 +129,15 @@ class SignatureMetadata:
     value: str
 
     def to_mapping(self) -> dict[str, str]:
+        value = (
+            encode_base64url(self.value)
+            if isinstance(self.value, (bytes, bytearray, memoryview))
+            else self.value
+        )
         return {
             "algorithm": self.algorithm,
             "key_id": self.key_id,
-            "value": self.value,
+            "value": value,
         }
 
     def verify(
@@ -168,15 +176,25 @@ def validate_signature_metadata(
             "invalid_signature_algorithm",
         )
     key_id = validate_key_id(signature.key_id, path=path + ".key_id")
-    try:
-        value = normalize_binary_text(
-            signature.value,
-            length=64,
-            path=path + ".value",
-            code="invalid_signature",
-        )
-    except ValidationError:
-        raise
+    if isinstance(signature.value, (bytes, bytearray, memoryview)):
+        raw_value = bytes(signature.value)
+        if len(raw_value) != 64:
+            raise _fail(
+                "expected exactly 64 decoded signature bytes",
+                path + ".value",
+                "invalid_signature",
+            )
+        value = encode_base64url(raw_value)
+    else:
+        try:
+            value = normalize_binary_text(
+                signature.value,
+                length=64,
+                path=path + ".value",
+                code="invalid_signature",
+            )
+        except ValidationError:
+            raise
     return SignatureMetadata(
         algorithm=algorithm,
         key_id=key_id,
@@ -321,10 +339,17 @@ class LockedPackage:
         return canonical_json_bytes(self.payload())
 
     def to_mapping(self) -> dict[str, Any]:
+        dependencies = sorted(
+            self.dependencies,
+            key=lambda item: (
+                item.name,
+                SemVer.parse(item.version).sort_key,
+            ),
+        )
         result: dict[str, Any] = {
             "dependencies": [
                 dependency.to_mapping()
-                for dependency in self.dependencies
+                for dependency in dependencies
             ],
             "name": self.name,
             "source": source_to_mapping(self.source),
@@ -490,13 +515,8 @@ class Lockfile:
         return lockfile_digest(self)
 
     def body(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "format": FORMAT,
-            "packages": [package.to_mapping() for package in self.packages],
-        }
-        if self.index_digest is not None:
-            result["index_digest"] = self.index_digest
-        return result
+        canonical = validate_lockfile(self, require_signatures=False)
+        return _lockfile_body(canonical.packages, canonical.index_digest)
 
     def to_mapping(self) -> dict[str, Any]:
         canonical = validate_lockfile(self, require_signatures=False)
@@ -509,6 +529,16 @@ class Lockfile:
             if package.name == name:
                 return package
         raise KeyError(name)
+
+    @property
+    def versions(self) -> dict[str, str]:
+        return {
+            package.name: package.version
+            for package in self.packages
+        }
+
+    def __contains__(self, name: object) -> bool:
+        return any(package.name == name for package in self.packages)
 
     @classmethod
     def from_mapping(
@@ -531,6 +561,10 @@ class Lockfile:
         return load_lockfile(path, **options)
 
     @classmethod
+    def from_file(cls, path: str, **options: Any) -> "Lockfile":
+        return load_lockfile(path, **options)
+
+    @classmethod
     def from_resolution(
         cls,
         snapshot: Snapshot,
@@ -547,6 +581,21 @@ class Lockfile:
             require_signatures=require_signatures,
         )
 
+    def dump(
+        self,
+        path: str,
+        *,
+        require_signatures: bool = True,
+    ) -> None:
+        dump_lockfile(
+            self,
+            path,
+            require_signatures=require_signatures,
+        )
+
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
+
     def verify(self, trust_store: Any, *, now: Any = None) -> Any:
         from .trust import verify_lockfile
 
@@ -562,6 +611,19 @@ class Lockfile:
 LockFile = Lockfile
 
 
+def _lockfile_body(
+    packages: tuple[LockedPackage, ...],
+    index_digest: str | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "format": FORMAT,
+        "packages": [package.to_mapping() for package in packages],
+    }
+    if index_digest is not None:
+        result["index_digest"] = index_digest
+    return result
+
+
 def _check_dependency_graph(packages: tuple[LockedPackage, ...], *, path: str) -> None:
     by_name = {package.name: package for package in packages}
     edges: dict[str, tuple[str, ...]] = {}
@@ -573,6 +635,15 @@ def _check_dependency_graph(packages: tuple[LockedPackage, ...], *, path: str) -
                     f"locked dependency {dependency.name!r} is not present in the lockfile",
                     f"{path}.packages[{index}].dependencies",
                     "missing_lock_target",
+                )
+            target = by_name[dependency.name]
+            if target.version != dependency.version:
+                raise _fail(
+                    f"locked edge {package.name} -> {dependency.name}@"
+                    f"{dependency.version} does not match locked version "
+                    f"{target.version}",
+                    f"{path}.packages[{index}].dependencies",
+                    "dependency_version_mismatch",
                 )
             targets.append(dependency.name)
         edges[package.name] = tuple(targets)
@@ -840,9 +911,13 @@ def locked_package_payload_bytes(package: LockedPackage) -> bytes:
 
 
 def index_package_payload(record: PackageRecord) -> dict[str, Any]:
+    try:
+        canonical = validate_package(record)
+    except IndexFormatError as error:
+        raise _wrap_index_error(error) from error
     return {
         "format": INDEX_PACKAGE_PAYLOAD_FORMAT,
-        "package": package_to_mapping(record),
+        "package": package_to_mapping(canonical),
     }
 
 
@@ -909,6 +984,7 @@ def canonical_signing_payload(payload: Any) -> bytes:
 parse_lock = parse_lockfile
 serialize_lock = serialize_lockfile
 validate_lock = validate_lockfile
+canonicalize_lock = canonicalize_lockfile
 
 
 __all__ = [
@@ -929,6 +1005,7 @@ __all__ = [
     "canonical_package_payload",
     "canonical_signing_payload",
     "canonicalize_lockfile",
+    "canonicalize_lock",
     "canonicalize_payload",
     "dependency_edge_from_mapping",
     "dump_lockfile",

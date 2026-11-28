@@ -17,6 +17,7 @@ from ..index_format import (
 from ..index_format.errors import IndexFormatError
 from ..solver.ranges import requirement_matches
 from .cache import CacheEntry, ContentAddressedCache
+from .canonical import canonical_json
 from .errors import LockBuildError, ReplayError, ValidationError
 from .model import (
     DependencyEdge,
@@ -363,6 +364,8 @@ def lock_snapshot(
 
 
 find_lockfile = lock_snapshot
+lockfile_from_snapshot = lockfile_from_resolution
+lock = lock_snapshot
 
 
 def verify_lock_against_snapshot(
@@ -480,6 +483,10 @@ class ReplayArtifact:
     cache_path: Path
     output_path: Path | None = None
 
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.name, self.version)
+
     def to_mapping(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "cache_path": str(self.cache_path),
@@ -510,6 +517,29 @@ class ReplayResult:
     def valid(self) -> bool:
         return True
 
+    @property
+    def packages(self) -> tuple[str, ...]:
+        return tuple(artifact.name for artifact in self.artifacts)
+
+    @property
+    def digests(self) -> dict[str, str]:
+        return {
+            artifact.name: artifact.digest
+            for artifact in self.artifacts
+        }
+
+    def artifact(self, name: str) -> ReplayArtifact:
+        for artifact in self.artifacts:
+            if artifact.name == name:
+                return artifact
+        raise KeyError(name)
+
+    def __iter__(self):
+        return iter(self.artifacts)
+
+    def __len__(self) -> int:
+        return len(self.artifacts)
+
     def to_mapping(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "artifacts": [artifact.to_mapping() for artifact in self.artifacts],
@@ -522,6 +552,9 @@ class ReplayResult:
         if self.verification is not None:
             result["key_ids"] = list(self.verification.key_ids)
         return result
+
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
 
 
 def replay_lockfile(
@@ -606,7 +639,9 @@ __all__ = [
     "create_lockfile",
     "find_lockfile",
     "lock_snapshot",
+    "lock",
     "lockfile_from_resolution",
+    "lockfile_from_snapshot",
     "offline_replay",
     "replay",
     "replay_lockfile",
