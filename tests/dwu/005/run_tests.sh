@@ -2,7 +2,13 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-KEELC=${KEELC:-/Users/jihuayu/code/keel/build/keelc}
+if [ -z "${KEELC:-}" ]; then
+    if [ -x "$ROOT/build/keelc" ]; then
+        KEELC="$ROOT/build/keelc"
+    else
+        KEELC=keelc
+    fi
+fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dwu-005.XXXXXX")
 
 cleanup() {
