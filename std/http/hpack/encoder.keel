@@ -1,0 +1,133 @@
+//! Stateful HPACK header block encoder.
+
+package std.http.hpack
+
+import std.bytes.{Bytes}
+
+pub struct HpackEncoder {
+    table: DynamicTable,
+    huffman: bool,
+    pending_size_update: i64,
+}
+
+fn encoder_append(output: Bytes, part: Bytes) -> Result[void, HpackErr] {
+    output.append_bytes(part) catch |_| {
+        part.destroy()
+        return Err(HpackErr.BufferError)
+    }
+    part.destroy()
+    return Ok(void)
+}
+
+impl HpackEncoder {
+    pub fn create(max_table_size: i64, huffman: bool) -> HpackEncoder {
+        return HpackEncoder {
+            table: DynamicTable.create(max_table_size),
+            huffman: huffman,
+            pending_size_update: -1,
+        }
+    }
+
+    pub fn use_huffman(mut self, enabled: bool) -> void {
+        self.huffman = enabled
+    }
+
+    pub fn huffman_enabled(self) -> bool {
+        return self.huffman
+    }
+
+    pub fn max_table_size(self) -> i64 { return self.table.max_size() }
+    pub fn table_limit(self) -> i64 { return self.table.limit() }
+    pub fn table_size(self) -> i64 { return self.table.size() }
+    pub fn table_len(self) -> i64 { return self.table.len() }
+
+    // The update is emitted at the start of the next non-empty header block.
+    pub fn set_max_table_size(mut self, max_size: i64) -> Result[void, HpackErr] {
+        try self.table.set_max_size(max_size)
+        self.pending_size_update = max_size
+        return Ok(void)
+    }
+
+    pub fn set_table_limit(mut self, limit: i64) -> Result[void, HpackErr] {
+        try self.table.set_limit(limit)
+        if self.pending_size_update > self.table.max_size() {
+            self.pending_size_update = self.table.max_size()
+        }
+        return Ok(void)
+    }
+
+    fn begin_block(mut self, output: Bytes) -> Result[void, HpackErr] {
+        if self.pending_size_update < 0 {
+            return Ok(void)
+        }
+        let update = encode_table_size_update(self.pending_size_update) catch |error| {
+            return Err(error)
+        }
+        self.pending_size_update = -1
+        return encoder_append(output, update)
+    }
+
+    fn encode_one(mut self, output: Bytes, field: HeaderField, indexing: HeaderIndexing) -> Result[void, HpackErr] {
+        let name_index = self.table.find_name(field.name) orelse 0
+        let encoded = encode_literal(field, name_index, indexing, self.huffman) catch |error| {
+            return Err(error)
+        }
+        try encoder_append(output, encoded)
+        if indexing == HeaderIndexing.Incremental {
+            self.table.add(field)
+        }
+        return Ok(void)
+    }
+
+    fn encode_indexed_or_literal(mut self, output: Bytes, field: HeaderField) -> Result[void, HpackErr] {
+        let exact = self.table.find_exact(field.name, field.value)
+        if exact != None {
+            let index = exact orelse 0
+            let encoded = encode_indexed(index) catch |error| { return Err(error) }
+            return encoder_append(output, encoded)
+        }
+        return self.encode_one(output, field, HeaderIndexing.Incremental)
+    }
+
+    // Encode a complete header block. Exact static or dynamic matches become
+    // indexed fields; all other fields use incremental indexing.
+    pub fn encode(mut self, fields: []HeaderField) -> Result[Bytes, HpackErr] {
+        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
+        self.begin_block(output) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        let mut index = 0
+        while index < fields.len {
+            self.encode_indexed_or_literal(output, fields[index]) catch |error| {
+                output.destroy()
+                return Err(error)
+            }
+            index += 1
+        }
+        return Ok(output)
+    }
+
+    // Force one literal representation class for every field in the block.
+    pub fn encode_with_policy(mut self, fields: []HeaderField,
+        indexing: HeaderIndexing) -> Result[Bytes, HpackErr] {
+        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
+        self.begin_block(output) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        let mut index = 0
+        while index < fields.len {
+            self.encode_one(output, fields[index], indexing) catch |error| {
+                output.destroy()
+                return Err(error)
+            }
+            index += 1
+        }
+        return Ok(output)
+    }
+
+    pub fn destroy(self) -> void {
+        self.table.destroy()
+    }
+}
