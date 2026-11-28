@@ -377,16 +377,7 @@ impl H2Connection {
     }
 
     pub fn active_stream_count(self) -> i64 {
-        let mut count = 0
-        let mut index = 0
-        while index < self.streams.len() {
-            let stream = self.streams.get(index) orelse { break }
-            if stream.state != H2StreamState.Closed {
-                count += 1
-            }
-            index += 1
-        }
-        return count
+        return self.stream_count()
     }
 
     fn find_stream(self, stream_id: i64) -> Option[i64] {
@@ -402,9 +393,36 @@ impl H2Connection {
     }
 
     pub fn stream_state(self, stream_id: i64) -> Option[H2StreamState] {
-        let index = self.find_stream(stream_id) orelse { return None }
+        let index = self.find_stream(stream_id) orelse {
+            return if self.closed_stream_id(stream_id) { Some(H2StreamState.Closed) } else { None }
+        }
         let stream = self.streams.get(index) orelse { return None }
         return Some(stream.state)
+    }
+
+    // Without a live record, IDs at or below their initiator's high-water
+    // mark are closed, including skipped IDs. Outstanding DATA credit is the
+    // only state retained after the stream record is removed.
+    fn closed_stream_id(self, stream_id: i64) -> bool {
+        if self.locally_initiated(stream_id) {
+            return stream_id > 0 && stream_id < self.next_local_stream_id
+        }
+        return stream_id > 0 && stream_id <= self.last_peer_stream_id
+    }
+
+    fn store_stream(mut self, index: i64, mut stream: H2Stream) -> void {
+        if stream.state != H2StreamState.Closed {
+            let _ = self.streams.set(index, stream)
+            return
+        }
+        let _ = self.streams.remove(index)
+        stream.destroy()
+        if index < self.rr_cursor {
+            self.rr_cursor -= 1
+        }
+        if self.rr_cursor >= self.streams.len() {
+            self.rr_cursor = 0
+        }
     }
 
     pub fn stream_send_window(self, stream_id: i64) -> Option[i64] {
@@ -427,6 +445,9 @@ impl H2Connection {
 
     pub fn set_stream_weight(self, stream_id: i64, weight: i64) -> Result[void, H2Error] {
         let index = self.find_stream(stream_id) orelse {
+            if self.closed_stream_id(stream_id) {
+                return Ok(void)
+            }
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
         }
         let mut stream = self.streams.get(index) orelse {
@@ -683,10 +704,8 @@ impl H2Connection {
             let mut index = 0
             while index < self.streams.len() {
                 let mut stream = self.streams.get(index) orelse { break }
-                if stream.state != H2StreamState.Closed {
-                    try stream.recv_window.adjust_initial(delta)
-                    let _ = self.streams.set(index, stream)
-                }
+                try stream.recv_window.adjust_initial(delta)
+                let _ = self.streams.set(index, stream)
                 index += 1
             }
         }
@@ -707,12 +726,8 @@ impl H2Connection {
             let mut index = 0
             while index < self.streams.len() {
                 let mut stream = self.streams.get(index) orelse { break }
-                if stream.state != H2StreamState.Closed {
-                    stream.send_window.adjust_initial(delta) catch |error| {
-                        return Err(error)
-                    }
-                    let _ = self.streams.set(index, stream)
-                }
+                try stream.send_window.adjust_initial(delta)
+                let _ = self.streams.set(index, stream)
                 index += 1
             }
         }
@@ -780,15 +795,15 @@ impl H2Connection {
         let mut index = 0
         while index < self.streams.len() {
             let mut stream = self.streams.get(index) orelse { break }
-            if self.locally_initiated(stream.id) && stream.id > last_stream_id &&
-            stream.state != H2StreamState.Closed {
-                stream.clear_queue()
+            if self.locally_initiated(stream.id) && stream.id > last_stream_id {
                 stream.close()
-                let _ = self.streams.set(index, stream)
-                connection_push_event(events, H2Event.StreamClosed(stream.id)) catch |event_error| {
+                let stream_id = stream.id
+                self.store_stream(index, stream)
+                connection_push_event(events, H2Event.StreamClosed(stream_id)) catch |event_error| {
                     debug_data.destroy()
                     return Err(event_error)
                 }
+                continue
             }
             index += 1
         }
@@ -811,31 +826,24 @@ impl H2Connection {
             return Err(h2_frame_size_error(header.stream_id))
         }
         let increment = (try frame_payload_u32(payload, 0)) & H2_MAX_WINDOW
-        if increment == 0 {
-            if header.stream_id == 0 {
+        if header.stream_id == 0 {
+            if increment == 0 {
                 return Err(h2_protocol_error(0))
             }
-            let index = self.find_stream(header.stream_id) orelse {
-                return Err(h2_protocol_error(header.stream_id))
-            }
-            try self.fail_stream(index, H2_PROTOCOL_ERROR)
-            return Ok(void)
-        }
-        if header.stream_id == 0 {
-            self.conn_send_window.increase(increment) catch |error| {
-                return Err(error)
-            }
+            try self.conn_send_window.increase(increment)
         } else {
             let index = self.find_stream(header.stream_id) orelse {
+                if self.closed_stream_id(header.stream_id) {
+                    return Ok(void)
+                }
                 return Err(h2_protocol_error(header.stream_id))
             }
-            let mut stream = self.streams.get(index) orelse { return Ok(void) }
-            if stream.state == H2StreamState.Closed {
-                return Ok(void)
+            if increment == 0 {
+                return self.fail_stream(index, H2_PROTOCOL_ERROR)
             }
+            let mut stream = self.streams.get(index) orelse { return Ok(void) }
             stream.send_window.increase(increment) catch |_| {
-                try self.fail_stream(index, H2_FLOW_CONTROL_ERROR)
-                return Ok(void)
+                return self.fail_stream(index, H2_FLOW_CONTROL_ERROR)
             }
             let _ = self.streams.set(index, stream)
         }
@@ -861,12 +869,12 @@ impl H2Connection {
         }
         let error_code = try frame_payload_u32(payload, 0)
         let index = self.find_stream(header.stream_id) orelse {
+            if self.closed_stream_id(header.stream_id) {
+                return Ok(void)
+            }
             return Err(h2_protocol_error(header.stream_id))
         }
         let mut stream = self.streams.get(index) orelse { return Ok(void) }
-        if stream.state == H2StreamState.Closed {
-            return Ok(void)
-        }
         let now = monotonic_now_ns()
         let rapid = self.reset_guard.counts_rapid_reset(stream.opened_at_ns, now)
         let allowed = self.reset_guard.note(stream.opened_at_ns, now) catch |error| {
@@ -875,9 +883,8 @@ impl H2Connection {
         if !allowed {
             return Err(h2_enhance_your_calm())
         }
-        stream.clear_queue()
         stream.close()
-        let _ = self.streams.set(index, stream)
+        self.store_stream(index, stream)
         try connection_push_event(events, H2Event.StreamReset(H2ResetEvent {
             stream_id: header.stream_id,
             error_code: error_code,
@@ -896,10 +903,15 @@ impl H2Connection {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
         }
-        let ignored = self.above_sent_goaway_cutoff(header.stream_id)
         let index = self.find_stream(header.stream_id) orelse - 1
+        let ignored = self.above_sent_goaway_cutoff(header.stream_id) ||
+        (index < 0 && self.closed_stream_id(header.stream_id))
         if index < 0 && !ignored {
             return Err(h2_protocol_error(header.stream_id))
+        }
+        try self.conn_recv_window.receive(header.length)
+        if ignored {
+            return self.return_receive_credit(0, header.length)
         }
         let mut start = 0
         let mut end = payload.len()
@@ -913,12 +925,6 @@ impl H2Connection {
             }
             start = 1
             end -= padding
-        }
-        self.conn_recv_window.receive(header.length) catch |error| {
-            return Err(error)
-        }
-        if ignored {
-            return self.return_receive_credit(0, header.length)
         }
         let mut stream = self.streams.get(index) orelse {
             return Err(h2_protocol_error(header.stream_id))
@@ -960,7 +966,7 @@ impl H2Connection {
         }
         let closed = stream.state == H2StreamState.Closed
         let stream_id = stream.id
-        let _ = self.streams.set(index, stream)
+        self.store_stream(index, stream)
         try connection_push_event(events, H2Event.Data(H2DataEvent {
             stream_id: stream_id,
             data: data,
@@ -1010,7 +1016,10 @@ impl H2Connection {
             }
             return Ok(void)
         }
-        if !self.peer_parity_valid(stream_id) || stream_id <= self.last_peer_stream_id {
+        if self.closed_stream_id(stream_id) {
+            return Ok(void)
+        }
+        if !self.peer_parity_valid(stream_id) {
             return Err(h2_protocol_error(stream_id))
         }
         self.last_peer_stream_id = stream_id
@@ -1148,7 +1157,7 @@ impl H2Connection {
             stream.mark_remote_end()
         }
         let closed = stream.state == H2StreamState.Closed
-        let _ = self.streams.set(index, stream)
+        self.store_stream(index, stream)
         try connection_push_event(events, H2Event.Headers(H2HeadersEvent {
             stream_id: stream_id,
             fields: fields,
@@ -1166,15 +1175,10 @@ impl H2Connection {
         let mut stream = self.streams.get(index) orelse {
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, 0))
         }
-        let stream_id = stream.id
-        if stream.state == H2StreamState.Closed {
-            return Ok(void)
-        }
-        stream.clear_queue()
-        stream.close()
-        let _ = self.streams.set(index, stream)
         let payload = try connection_u32_value(code)
-        try self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, payload)
+        try self.queue_frame(H2_FRAME_RST_STREAM, 0, stream.id, payload)
+        stream.close()
+        self.store_stream(index, stream)
         return Ok(void)
     }
 
@@ -1263,10 +1267,11 @@ impl H2Connection {
         if self.is_draining() {
             return Err(h2_error(H2Err.GoAway, H2_NO_ERROR, 0))
         }
-        if self.peer_settings.max_concurrent_streams >= 0 &&
-        self.active_stream_count() >= self.peer_settings.max_concurrent_streams {
-            return Err(h2_error(H2Err.StreamLimit, H2_REFUSED_STREAM, 0))
-        }
+        let active = self.active_stream_count()
+        if active >= self.max_local_streams || (self.peer_settings.max_concurrent_streams >= 0 &&
+            active >= self.peer_settings.max_concurrent_streams) {
+                return Err(h2_error(H2Err.StreamLimit, H2_REFUSED_STREAM, 0))
+            }
         if self.next_local_stream_id > H2_MAX_WINDOW {
             return Err(h2_error(H2Err.GoAway, H2_NO_ERROR, 0))
         }
@@ -1303,6 +1308,9 @@ impl H2Connection {
         end_stream: bool,
     ) -> Result[void, H2Error] {
         let index = self.find_stream(stream_id) orelse {
+            if self.closed_stream_id(stream_id) {
+                return Err(h2_error(H2Err.StreamClosed, H2_STREAM_CLOSED, stream_id))
+            }
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
         }
         let mut stream = self.streams.get(index) orelse {
@@ -1323,7 +1331,7 @@ impl H2Connection {
         if end_stream {
             stream.mark_local_end()
         }
-        let _ = self.streams.set(index, stream)
+        self.store_stream(index, stream)
         return Ok(void)
     }
 
@@ -1340,7 +1348,7 @@ impl H2Connection {
         trailers.destroy()
         stream.queued_trailers = None
         stream.mark_local_end()
-        let _ = self.streams.set(index, stream)
+        self.store_stream(index, stream)
         return Ok(void)
     }
 
@@ -1352,6 +1360,9 @@ impl H2Connection {
     ) -> Result[void, H2Error] {
         let index = self.find_stream(stream_id) orelse {
             data.destroy()
+            if self.closed_stream_id(stream_id) {
+                return Err(h2_error(H2Err.StreamClosed, H2_STREAM_CLOSED, stream_id))
+            }
             return Err(h2_error(H2Err.StreamNotFound, H2_STREAM_CLOSED, stream_id))
         }
         let mut stream = self.streams.get(index) orelse {
@@ -1404,8 +1415,8 @@ impl H2Connection {
             let mut stream = self.streams.get(index) orelse { break }
             let pending = stream.queued_bytes
             if pending == 0 && stream.queued_trailers != None {
-                try self.emit_queued_trailers(index)
                 self.rr_cursor = (index + 1) % self.streams.len()
+                try self.emit_queued_trailers(index)
                 continue
             }
             let available = connection_min(
@@ -1452,31 +1463,25 @@ impl H2Connection {
                 stream.queued_end_stream = false
                 stream.mark_local_end()
             }
-            let _ = self.streams.set(index, stream)
-            if stream.queued_bytes == 0 && stream.queued_trailers != None {
+            let trailers_ready = stream.queued_bytes == 0 && stream.queued_trailers != None
+            self.rr_cursor = (index + 1) % self.streams.len()
+            self.store_stream(index, stream)
+            if trailers_ready {
                 try self.emit_queued_trailers(index)
             }
             sent += length
-            self.rr_cursor = (index + 1) % self.streams.len()
         }
         return Ok(sent)
     }
 
     pub fn reset_stream(mut self, stream_id: i64, code: i64) -> Result[void, H2Error] {
         let index = self.find_stream(stream_id) orelse {
+            if self.closed_stream_id(stream_id) {
+                return Ok(void)
+            }
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
         }
-        let mut stream = self.streams.get(index) orelse {
-            return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
-        }
-        if stream.state == H2StreamState.Closed {
-            return Ok(void)
-        }
-        stream.clear_queue()
-        stream.close()
-        let _ = self.streams.set(index, stream)
-        let payload = try connection_u32_value(code)
-        return self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, payload)
+        return self.fail_stream(index, code)
     }
 
     fn return_receive_credit(mut self, stream_id: i64, amount: i64) -> Result[void, H2Error] {

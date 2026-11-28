@@ -38,6 +38,9 @@ per-block allocation limit for the lifetime of the connection.
   in batches. The engine credits padding and discarded DATA automatically.
   Credit for delivered bytes still outstanding after the receive side closes
   updates the connection window.
+- `stream_count()` and `active_stream_count()` count live streams. Closed
+  stream IDs remain queryable through `stream_state()` after the engine
+  releases their window and queue records.
 - `begin_goaway()` / `finish_goaway()` implement graceful draining.
 - `request_shutdown()` / `poll_shutdown()` provide the runtime-independent
   shutdown hook.

@@ -39,6 +39,7 @@ import std.http.h2_connection.{
     H2StreamState,
     H2Window,
     append_bytes,
+    append_frame_header,
     destroy_events,
     encode_frame,
     encode_frame_bytes,
@@ -48,6 +49,7 @@ import std.http.h2_connection.{
     parse_frame_header,
 }
 import std.http.hpack.{HeaderField, HpackEncoder}
+import std.mem.{ArenaMgr}
 import std.text.{repeat}
 
 struct Wire {
@@ -1502,14 +1504,14 @@ fn test_frame_and_stream_id_errors() -> void {
     defer parity_client.destroy()
     defer parity_server.destroy()
     let wrong_parity = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 2, "")
-    let parity_result = parity_server.feed(wrong_parity) catch |error| {
-        wrong_parity.destroy()
-        require_eq("client wrong parity code", error.code, H2_PROTOCOL_ERROR)
-        return
+    defer wrong_parity.destroy()
+    match parity_server.feed(wrong_parity) {
+        Err(error) => require_eq("client wrong parity code", error.code, H2_PROTOCOL_ERROR),
+        Ok(events) => {
+            destroy_events(events)
+            require("client wrong parity rejected", false)
+        },
     }
-    destroy_events(parity_result)
-    wrong_parity.destroy()
-    require("client wrong parity rejected", false)
 
     let (mut order_client, mut order_server) = create_pair(
         H2ConnectionConfig.defaults(H2Role.Server),
@@ -1525,34 +1527,36 @@ fn test_frame_and_stream_id_errors() -> void {
     destroy_events(high_events)
     high.destroy()
     let low = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, "")
-    let low_result = order_server.feed(low) catch |error| {
-        low.destroy()
-        require_eq("decreasing stream id code", error.code, H2_PROTOCOL_ERROR)
+    defer low.destroy()
+    let low_events = order_server.feed(low) catch |_| {
+        require("skipped stream headers can be discarded", false)
         return
     }
-    destroy_events(low_result)
-    low.destroy()
-    require("decreasing stream id rejected", false)
+    require_eq("skipped stream yields no events", low_events.len(), 0)
+    destroy_events(low_events)
+    require("skipped peer ID is closed", order_server.stream_state(1) == Some(H2StreamState.Closed))
 
     let (mut size_client, mut size_server) = create_pair(
         H2ConnectionConfig.defaults(H2Role.Server),
     )
     defer size_client.destroy()
     defer size_server.destroy()
-    let oversized_payload = Bytes.from_str(repeat("f", 16385)) catch |_| {
-        require("oversized payload", false)
+    let oversized = Bytes.with_capacity(9) catch |_| {
+        require("oversized frame header", false)
         return
     }
-    let oversized = frame_bytes(H2_FRAME_DATA, 0, 1, oversized_payload)
-    oversized_payload.destroy()
-    let size_result = size_server.feed(oversized) catch |error| {
-        oversized.destroy()
-        require_eq("oversized frame code", error.code, H2_FRAME_SIZE_ERROR)
+    defer oversized.destroy()
+    append_frame_header(oversized, 16385, H2_FRAME_DATA, 0, 1) catch |_| {
+        require("encode oversized frame header", false)
         return
     }
-    destroy_events(size_result)
-    oversized.destroy()
-    require("oversized frame rejected", false)
+    match size_server.feed(oversized) {
+        Err(error) => require_eq("oversized frame code", error.code, H2_FRAME_SIZE_ERROR),
+        Ok(events) => {
+            destroy_events(events)
+            require("oversized frame rejected", false)
+        },
+    }
     let size_goaway = size_server.take_output() catch |_| {
         require("oversized GOAWAY", false)
         return
@@ -1846,6 +1850,60 @@ fn test_padded_data_credit() -> Result[void, H2Error] {
         ),
         Ok(_) => require("DATA bytes acknowledged twice", false),
     }
+    return Ok(void)
+}
+
+fn test_closed_stream_retirement() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let first = try client.open_stream(request_headers("/retain-credit"))
+    try client.queue_text(first, "body", true)
+    require_eq("first request body sent", try client.pump(4), 4)
+    let mut id = first
+    let mut count = 0
+    while count < 150 {
+        let request = try client.take_output()
+        defer request.destroy()
+        destroy_events(try server.feed(request))
+        try server.send_headers(id, [HeaderField.new(":status", "204")], true)
+        let response = try server.take_output()
+        defer response.destroy()
+        destroy_events(try client.feed(response))
+        require_eq("server retires closed stream storage", server.stream_count(), 0)
+        require_eq("client retires closed stream storage", client.stream_count(), 0)
+        count += 1
+        if count < 150 {
+            id = try client.open_stream_ends(request_headers("/retire"))
+        }
+    }
+    require(
+        "old stream ID still classifies as closed",
+        server.stream_state(first) == Some(H2StreamState.Closed),
+    )
+    let late = frame_text(H2_FRAME_DATA, 0, first, "late")
+    defer late.destroy()
+    let late_headers = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, first, "")
+    defer late_headers.destroy()
+    try append_bytes(late, late_headers)
+    let reset = u32_payload(H2_CANCEL)
+    defer reset.destroy()
+    let late_reset = frame_bytes(H2_FRAME_RST_STREAM, 0, first, reset)
+    defer late_reset.destroy()
+    try append_bytes(late, late_reset)
+    let update = u32_payload(1)
+    defer update.destroy()
+    let late_update = frame_bytes(H2_FRAME_WINDOW_UPDATE, 0, first, update)
+    defer late_update.destroy()
+    try append_bytes(late, late_update)
+    let late_events = try server.feed(late)
+    defer destroy_events(late_events)
+    require_eq("late frames yield no application events", late_events.len(), 0)
+    require_eq("late DATA credit is restored", server.connection_recv_window(), 65531)
+    try server.acknowledge_data(first, 4)
+    require_eq("old stream can acknowledge delivered DATA", server.connection_recv_window(), 65535)
+    require("late frames leave connection usable", !server.failed())
     return Ok(void)
 }
 
@@ -2170,6 +2228,11 @@ fn main() -> void {
     test_idle_data_and_priority_size()
     test_receive_flow_control()
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
+    let retirement_memory = ArenaMgr.create(4 * 1024 * 1024)
+    defer retirement_memory.destroy()
+    with (mem: retirement_memory) {
+        test_closed_stream_retirement() catch |_| { require("closed stream retirement", false) }
+    }
     test_rapid_reset_defense()
     test_goaway_drain_and_shutdown()
     test_directional_goaway() catch |_| { require("directional GOAWAY exchange", false) }
