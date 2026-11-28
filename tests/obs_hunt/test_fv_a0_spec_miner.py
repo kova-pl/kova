@@ -282,8 +282,13 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
             "bound": None,
         }
 
-        vc = establishment_vc(candidate, compiler)
-        self.assertEqual(vc["goal"], candidate["goal"])
+        _, (_, marker, zero) = guard
+        for path_expr in (guard, ["not", ["eq", zero, marker]]):
+            with self.subTest(path_expr=path_expr):
+                path = dict(replay_path, expr=path_expr)
+                vc = establishment_vc(candidate, dict(compiler, premises=[path]))
+                self.assertEqual(vc["goal"], candidate["goal"])
+                self.assertEqual(vc["premises"], [path])
 
         for goal in (consequence, ["implies", ["not", guard], consequence]):
             with self.subTest(goal=goal):
@@ -291,6 +296,7 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
                     establishment_vc(dict(candidate, goal=goal), compiler)
 
         for premises in ([], [dict(replay_path, expr=["not", guard])],
+                         [dict(replay_path, expr=["eq", zero, marker])],
                          [dict(replay_path, basis="semantics")]):
             with self.subTest(premises=premises):
                 with self.assertRaisesRegex(ValueError, "compiler path condition"):

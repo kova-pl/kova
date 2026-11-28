@@ -164,6 +164,14 @@ def _replay_condition(field):
     return ["not", ["eq", _in(field), _integer(0)]]
 
 
+def _normalize_replay_condition(expr):
+    # VCV1 represents a nonzero test as a negated equality.
+    match expr:
+        case ["not", ["eq", ["int", "0"], ["v", str(name)]]] if name.startswith("in."):
+            return _replay_condition(name.removeprefix("in."))
+    return expr
+
+
 def _replay_marker_fields(fields):
     return [
         field.name for field in fields
@@ -289,7 +297,8 @@ def establishment_vc(candidate, compiler_vc):
                 or not isinstance(goal, list) or len(goal) != 3
                 or goal[:2] != ["implies", replay["guard"]]):
             raise ValueError("replay candidates require the recorded replay guard as antecedent")
-        if not any(premise["basis"] == "path" and premise["expr"] == replay["guard"]
+        if not any(premise["basis"] == "path"
+                   and _normalize_replay_condition(premise["expr"]) == replay["guard"]
                    for premise in compiler_vc["premises"]):
             raise ValueError("the program context must bind the replay guard to a compiler path condition")
     elif "idempotent_replay" in candidate["id"]:
