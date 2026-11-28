@@ -1,0 +1,1946 @@
+//! Deterministic in-memory filesystem with 4 KB crash replay.
+//!
+//! The backend keeps a live namespace and an independent durable image. File
+//! data and namespace changes become durable only through `sync_file`,
+//! `sync_dir`, or `flush`; `crash_and_replay` rebuilds a backend from that
+//! durable image and an optional prefix of the pending 4 KB sector journal.
+
+package std.fs.sim
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.fs.capability.{
+    Dir,
+    DirEntry,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+    ReadDirBuilder,
+}
+import std.path.components.{Component, PathStyle, PathView}
+import std.text.scan.{byte_at, byte_len}
+
+pub const SECTOR_BYTES: i64 = 4096
+pub const ALL_4K_SECTORS: u64 = 18446744073709551615
+
+const HANDLE_STRIDE: i64 = 1 << 32
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+pub enum SimFault {
+    Io,
+    NoSpace,
+    Crash,
+}
+
+pub enum SimOp {
+    Open,
+    OpenDir,
+    ReadDir,
+    Metadata,
+    ReadAt,
+    WriteAt,
+    CreateDir,
+    RemoveFile,
+    RemoveDir,
+    Rename,
+    SyncFile,
+    SyncDir,
+    CloseFile,
+    CloseDir,
+    Flush,
+    CrashReplay,
+}
+
+pub struct SimFaultRule {
+    pub operation: SimOp,
+    pub at_step: i64,
+    pub kind: SimFault,
+}
+
+pub struct SimOpRecord {
+    pub step: i64,
+    pub operation: SimOp,
+    pub path: String,
+    pub outcome: i64,
+}
+
+impl SimOpRecord {
+    pub fn succeeded(self) -> bool {
+        return self.outcome == 0
+    }
+}
+
+struct SimClock {
+    seed: u64,
+    step: i64,
+    rng_state: u64,
+    next_node_id: i64,
+    next_tx: i64,
+    crashed: bool,
+}
+
+struct SimNode {
+    id: i64,
+    path: String,
+    kind: FileKind,
+    data: ByteBuffer,
+    durable_data: ByteBuffer,
+    removed: bool,
+    durable_exists: bool,
+    durable_path: String,
+    durable_kind: FileKind,
+}
+
+struct SimFileHandle {
+    node_id: i64,
+    readable: bool,
+    writable: bool,
+    closed: bool,
+}
+
+struct SimDirHandle {
+    node_id: i64,
+    closed: bool,
+}
+
+struct SimSector {
+    index: i64,
+    bytes: ByteBuffer,
+}
+
+struct SimPendingWrite {
+    step: i64,
+    tx: i64,
+    node_id: i64,
+    length_after: i64,
+    truncate: bool,
+    sectors: Vec[SimSector],
+}
+
+struct SimPendingMeta {
+    step: i64,
+    operation: SimOp,
+    path: String,
+    destination: String,
+}
+
+pub struct SimFs {
+    issuer: i64,
+    caps: FsCapabilities,
+    clock: Vec[SimClock],
+    nodes: Vec[SimNode],
+    file_handles: Vec[SimFileHandle],
+    dir_handles: Vec[SimDirHandle],
+    pending_writes: Vec[SimPendingWrite],
+    pending_meta: Vec[SimPendingMeta],
+    faults: Vec[SimFaultRule],
+    log: Vec[SimOpRecord],
+}
+
+fn sim_empty_bytes() -> Result[ByteBuffer, FsError] {
+    return match ByteBuffer.with_capacity(0) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(FsError.LimitExceeded),
+    }
+}
+
+fn sim_copy_bytes(source: ByteBuffer) -> Result[ByteBuffer, FsError] {
+    return match source.slice(0, source.len()) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(FsError.LimitExceeded),
+    }
+}
+
+fn sim_mix64(mixed: u64) -> u64 {
+    let mut value = mixed
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return value ^ (value >> 31)
+}
+
+fn sim_seed_issuer(seed: u64) -> i64 {
+    let value = (seed & 1073741823) as i64
+    if value == 0 {
+        return 1
+    }
+    return value
+}
+
+fn sim_clock(fs: SimFs) -> SimClock {
+    return match fs.clock.get(0) {
+        Some(value) => value,
+        None => SimClock {
+            seed: 0,
+            step: 0,
+            rng_state: 0,
+            next_node_id: 1,
+            next_tx: 1,
+            crashed: false,
+        },
+    }
+}
+
+fn sim_store_clock(fs: SimFs, clock: SimClock) -> void {
+    let _ = fs.clock.set(0, clock)
+}
+
+fn sim_error_code(error: FsError) -> i64 {
+    return match error {
+        FsError.NotFound => 1,
+        FsError.PermissionDenied => 2,
+        FsError.ReadOnly => 3,
+        FsError.PathEscape => 4,
+        FsError.SymlinkEscape => 5,
+        FsError.CrossMount => 6,
+        FsError.Unsupported => 7,
+        FsError.InvalidPath => 8,
+        FsError.InvalidOptions => 9,
+        FsError.InvalidOffset => 10,
+        FsError.InvalidHandle => 11,
+        FsError.NotAFile => 12,
+        FsError.NotADirectory => 13,
+        FsError.AlreadyExists => 14,
+        FsError.DirectoryNotEmpty => 15,
+        FsError.LimitExceeded => 16,
+        FsError.Closed => 17,
+        FsError.Io => 18,
+    }
+}
+
+fn sim_operation_code(operation: SimOp) -> i64 {
+    return match operation {
+        SimOp.Open => 1,
+        SimOp.OpenDir => 2,
+        SimOp.ReadDir => 3,
+        SimOp.Metadata => 4,
+        SimOp.ReadAt => 5,
+        SimOp.WriteAt => 6,
+        SimOp.CreateDir => 7,
+        SimOp.RemoveFile => 8,
+        SimOp.RemoveDir => 9,
+        SimOp.Rename => 10,
+        SimOp.SyncFile => 11,
+        SimOp.SyncDir => 12,
+        SimOp.CloseFile => 13,
+        SimOp.CloseDir => 14,
+        SimOp.Flush => 15,
+        SimOp.CrashReplay => 16,
+    }
+}
+
+fn sim_begin(fs: SimFs, operation: SimOp, path: String) -> Result[i64, FsError] {
+    let mut clock = sim_clock(fs)
+    if clock.crashed {
+        return Err(FsError.Closed)
+    }
+    clock.step += 1
+    let step = clock.step
+    let mut selected: Option[SimFault] = None
+    let mut index = 0
+    while index < fs.faults.len() {
+        let rule = match fs.faults.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if rule.operation == operation && rule.at_step == step {
+            selected = Some(rule.kind)
+            break
+        }
+        index += 1
+    }
+    match selected {
+        Some(kind) => {
+            if kind == SimFault.Crash {
+                clock.crashed = true
+            }
+            sim_store_clock(fs, clock)
+            let error = match kind {
+                SimFault.Io => FsError.Io,
+                SimFault.NoSpace => FsError.LimitExceeded,
+                SimFault.Crash => FsError.Io,
+            }
+            fs.log.push(SimOpRecord {
+                step: step,
+                operation: operation,
+                path: path,
+                outcome: sim_error_code(error),
+            })
+            return Err(error)
+        },
+        None => {
+            sim_store_clock(fs, clock)
+            return Ok(step)
+        },
+    }
+}
+
+fn sim_finish[T](
+    fs: SimFs,
+    step: i64,
+    operation: SimOp,
+    path: String,
+    move result: Result[T, FsError],
+) -> Result[T, FsError] {
+    return match move result {
+        Ok(move value) => {
+            fs.log.push(SimOpRecord {
+                step: step,
+                operation: operation,
+                path: path,
+                outcome: 0,
+            })
+            Ok(move value)
+        },
+        Err(error) => {
+            fs.log.push(SimOpRecord {
+                step: step,
+                operation: operation,
+                path: path,
+                outcome: sim_error_code(error),
+            })
+            Err(error)
+        },
+    }
+}
+
+fn sim_finish_void(
+    fs: SimFs,
+    step: i64,
+    operation: SimOp,
+    path: String,
+    result: Result[void, FsError],
+) -> Result[void, FsError] {
+    return match result {
+        Ok(_) => {
+            fs.log.push(SimOpRecord {
+                step: step,
+                operation: operation,
+                path: path,
+                outcome: 0,
+            })
+            Ok(void)
+        },
+        Err(error) => {
+            fs.log.push(SimOpRecord {
+                step: step,
+                operation: operation,
+                path: path,
+                outcome: sim_error_code(error),
+            })
+            Err(error)
+        },
+    }
+}
+
+fn sim_node_new(id: i64, path: String, kind: FileKind) -> Result[SimNode, FsError] {
+    let data = try sim_empty_bytes()
+    let durable_data = match sim_empty_bytes() {
+        Ok(value) => value,
+        Err(error) => {
+            data.destroy()
+            return Err(error)
+        },
+    }
+    return Ok(SimNode {
+        id: id,
+        path: path,
+        kind: kind,
+        data: data,
+        durable_data: durable_data,
+        removed: false,
+        durable_exists: true,
+        durable_path: path,
+        durable_kind: kind,
+    })
+}
+
+fn sim_node_destroy(node: SimNode) -> void {
+    let SimNode { data: data, durable_data: durable_data,..} = node
+    data.destroy()
+    durable_data.destroy()
+}
+
+fn sim_restore_node(saved: SimNode) -> Result[SimNode, FsError] {
+    let data = try sim_copy_bytes(saved.durable_data)
+    let durable_data = match sim_copy_bytes(saved.durable_data) {
+        Ok(value) => value,
+        Err(error) => {
+            data.destroy()
+            return Err(error)
+        },
+    }
+    return Ok(SimNode {
+        id: saved.id,
+        path: saved.durable_path,
+        kind: saved.durable_kind,
+        data: data,
+        durable_data: durable_data,
+        removed: false,
+        durable_exists: true,
+        durable_path: saved.durable_path,
+        durable_kind: saved.durable_kind,
+    })
+}
+
+pub fn create(seed: u64) -> Result[SimFs, FsError] {
+    return SimFs.create_with_issuer(seed, FsCapabilities.read_write(), sim_seed_issuer(seed))
+}
+
+pub fn create_with_caps(seed: u64, caps: FsCapabilities) -> Result[SimFs, FsError] {
+    return SimFs.create_with_issuer(seed, caps, sim_seed_issuer(seed))
+}
+
+pub fn create_with_issuer(
+    seed: u64,
+    caps: FsCapabilities,
+    issuer: i64,
+) -> Result[SimFs, FsError] {
+    return SimFs.create_with_issuer(seed, caps, issuer)
+}
+
+fn sim_empty() -> ByteBuffer {
+    return match sim_empty_bytes() {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "sim fs: empty allocation failed")
+            sim_empty()
+        },
+    }
+}
+
+impl SimFs {
+    pub fn create(seed: u64) -> Result[SimFs, FsError] {
+        return create(seed)
+    }
+
+    pub fn create_with_caps(seed: u64, caps: FsCapabilities) -> Result[SimFs, FsError] {
+        return create_with_caps(seed, caps)
+    }
+
+    pub fn create_with_issuer(
+        seed: u64,
+        caps: FsCapabilities,
+        issuer: i64,
+    ) -> Result[SimFs, FsError] {
+        if issuer <= 0 || issuer > 2147483647 {
+            return Err(FsError.InvalidOptions)
+        }
+        let nodes = Vec[SimNode].create()
+        let root = match sim_node_new(1, ".", FileKind.Directory) {
+            Ok(value) => value,
+            Err(error) => {
+                nodes.destroy()
+                return Err(error)
+            },
+        }
+        nodes.push(root)
+        let clock = Vec[SimClock].create()
+        clock.push(SimClock {
+            seed: seed,
+            step: 0,
+            rng_state: seed,
+            next_node_id: 2,
+            next_tx: 1,
+            crashed: false,
+        })
+        return Ok(SimFs {
+            issuer: issuer,
+            caps: caps,
+            clock: clock,
+            nodes: nodes,
+            file_handles: Vec[SimFileHandle].create(),
+            dir_handles: Vec[SimDirHandle].create(),
+            pending_writes: Vec[SimPendingWrite].create(),
+            pending_meta: Vec[SimPendingMeta].create(),
+            faults: Vec[SimFaultRule].create(),
+            log: Vec[SimOpRecord].create(),
+        })
+    }
+
+    pub fn seed(self) -> u64 {
+        return sim_clock(self).seed
+    }
+
+    pub fn issuer(self) -> i64 {
+        return self.issuer
+    }
+
+    pub fn current_step(self) -> i64 {
+        return sim_clock(self).step
+    }
+
+    pub fn has_crashed(self) -> bool {
+        return sim_clock(self).crashed
+    }
+
+    pub fn next_random_u64(self) -> u64 {
+        let mut clock = sim_clock(self)
+        let next = clock.rng_state.wrapping_add(0x9e3779b97f4a7c15)
+        let value = sim_mix64(next)
+        clock.rng_state = next
+        sim_store_clock(self, clock)
+        return value
+    }
+
+    pub fn schedule_fault(
+        self,
+        operation: SimOp,
+        at_step: i64,
+        kind: SimFault,
+    ) -> Result[void, FsError] {
+        let clock = sim_clock(self)
+        if at_step <= clock.step {
+            return Err(FsError.InvalidOptions)
+        }
+        self.faults.push(SimFaultRule {
+            operation: operation,
+            at_step: at_step,
+            kind: kind,
+        })
+        return Ok(void)
+    }
+
+    pub fn clear_faults(self) -> void {
+        self.faults.clear()
+    }
+
+    pub fn operation_count(self) -> i64 {
+        return self.log.len()
+    }
+
+    pub fn operation_at(self, index: i64) -> Option[SimOpRecord] {
+        return self.log.get(index)
+    }
+
+    pub fn log_hash(self) -> u64 {
+        let mut hash = FNV_OFFSET
+        let mut index = 0
+        while index < self.log.len() {
+            let record = match self.log.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            hash = sim_hash_i64(hash, record.step)
+            hash = sim_hash_i64(hash, sim_operation_code(record.operation))
+            hash = sim_hash_i64(hash, record.outcome)
+            let size = byte_len(record.path)
+            let mut at = 0
+            while at < size {
+                hash = (hash ^ (byte_at(record.path, at) as u64)).wrapping_mul(FNV_PRIME)
+                at += 1
+            }
+            hash = (hash ^ 255).wrapping_mul(FNV_PRIME)
+            index += 1
+        }
+        return hash
+    }
+
+    pub fn pending_write_count(self) -> i64 {
+        return self.pending_writes.len()
+    }
+
+    pub fn pending_metadata_count(self) -> i64 {
+        return self.pending_meta.len()
+    }
+
+    pub fn pending_sector_count(self) -> i64 {
+        let mut total = 0
+        let mut index = 0
+        while index < self.pending_writes.len() {
+            let record = match self.pending_writes.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            total += record.sectors.len()
+            index += 1
+        }
+        return total
+    }
+
+    pub fn flush(self) -> Result[void, FsError] {
+        let step = try sim_begin(self, SimOp.Flush, ".")
+        return sim_finish_void(self, step, SimOp.Flush, ".", sim_flush_impl(self))
+    }
+
+    pub fn crash_and_replay(
+        self,
+        seed: u64,
+        crash_step: i64,
+        partial_4k_mask: u64,
+    ) -> Result[SimFs, FsError] {
+        let source_clock = sim_clock(self)
+        if crash_step < 0 || crash_step > source_clock.step {
+            return Err(FsError.InvalidOptions)
+        }
+        let mut recovered = try SimFs.create_with_issuer(seed, self.caps, self.issuer + 1)
+        let mut index = 0
+        while index < self.nodes.len() {
+            let node = match self.nodes.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if node.durable_exists && node.id != 1 {
+                let restored = sim_restore_node(node) catch |error| {
+                    recovered.destroy()
+                    return Err(error)
+                }
+                recovered.nodes.push(restored)
+            }
+            index += 1
+        }
+
+        let mut last_pending_step = -1
+        let mut cutoff_index = 0
+        while cutoff_index < self.pending_writes.len() {
+            let record = match self.pending_writes.get(cutoff_index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if record.step <= crash_step && record.step > last_pending_step {
+                last_pending_step = record.step
+            }
+            cutoff_index += 1
+        }
+
+        let mut replay_index = 0
+        while replay_index < self.pending_writes.len() {
+            let record = match self.pending_writes.get(replay_index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if record.step <= crash_step {
+                let mask = if record.step < last_pending_step {
+                    ALL_4K_SECTORS
+                } else {
+                    partial_4k_mask
+                }
+                match sim_find_id(recovered, record.node_id) {
+                    Some(node_index) => {
+                        let mut node = match recovered.nodes.get(node_index) {
+                            Some(value) => value,
+                            None => { break },
+                        }
+                        sim_apply_record(node.data, record, mask) catch |error| {
+                            recovered.destroy()
+                            return Err(error)
+                        }
+                        let _ = recovered.nodes.set(node_index, node)
+                    },
+                    None => {},
+                }
+            }
+            replay_index += 1
+        }
+
+        index = 0
+        while index < recovered.nodes.len() {
+            let mut node = match recovered.nodes.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            let durable = sim_copy_bytes(node.data) catch |error| {
+                recovered.destroy()
+                return Err(error)
+            }
+            let previous_durable = node.durable_data
+            node.durable_data = durable
+            previous_durable.destroy()
+            node.durable_exists = true
+            node.durable_path = node.path
+            node.durable_kind = node.kind
+            let _ = recovered.nodes.set(index, node)
+            index += 1
+        }
+
+        let mut log_index = 0
+        while log_index < self.log.len() {
+            let record = match self.log.get(log_index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if record.step <= crash_step {
+                recovered.log.push(record)
+            }
+            log_index += 1
+        }
+        let mut recovered_clock = sim_clock(recovered)
+        recovered_clock.step = crash_step
+        recovered_clock.next_node_id = source_clock.next_node_id
+        recovered_clock.next_tx = source_clock.next_tx
+        recovered_clock.crashed = false
+        sim_store_clock(recovered, recovered_clock)
+        let replay_step = sim_begin(recovered, SimOp.CrashReplay, "") catch |error| {
+            recovered.destroy()
+            return Err(error)
+        }
+        recovered.log.push(SimOpRecord {
+            step: replay_step,
+            operation: SimOp.CrashReplay,
+            path: "",
+            outcome: 0,
+        })
+        return Ok(recovered)
+    }
+
+    pub fn destroy(self) -> void {
+        let SimFs {
+            clock: clock,
+            nodes: nodes,
+            file_handles: file_handles,
+            dir_handles: dir_handles,
+            pending_writes: pending_writes,
+            pending_meta: pending_meta,
+            faults: faults,
+            log: log,
+            ..,
+        } = self
+        let mut index = 0
+        while index < nodes.len() {
+            match nodes.get(index) {
+                Some(node) => sim_node_destroy(node),
+                None => {},
+            }
+            index += 1
+        }
+        index = 0
+        while index < pending_writes.len() {
+            match pending_writes.get(index) {
+                Some(record) => sim_pending_write_destroy(record),
+                None => {},
+            }
+            index += 1
+        }
+        file_handles.destroy()
+        dir_handles.destroy()
+        pending_writes.destroy()
+        pending_meta.destroy()
+        faults.destroy()
+        log.destroy()
+        clock.destroy()
+        nodes.destroy()
+    }
+}
+
+fn sim_hash_i64(hash: u64, value: i64) -> u64 {
+    let mut current = hash
+    let bits = value as u64
+    let mut shift = 0
+    while shift < 64 {
+        current = (current ^ ((bits >> (shift as u64)) & 255)).wrapping_mul(FNV_PRIME)
+        shift += 8
+    }
+    return current
+}
+
+fn sim_append_component(current: String, component: String) -> String {
+    if current == "" {
+        return component
+    }
+    return current ++ "/" ++ component
+}
+
+fn sim_normalize(path: PathView) -> Result[String, FsError] {
+    if path.style() != PathStyle.Posix || path.is_empty() || !path.is_valid() {
+        return Err(FsError.InvalidPath)
+    }
+    let mut cursor = path.components()
+    let mut relative = ""
+    while true {
+        match cursor.next() {
+            Some(Component.Prefix(_)) => { return Err(FsError.PathEscape) },
+            Some(Component.RootDir) => { return Err(FsError.PathEscape) },
+            Some(Component.ParentDir) => { return Err(FsError.PathEscape) },
+            Some(Component.CurDir) => {},
+            Some(Component.Normal(value)) => {
+                relative = sim_append_component(relative, value)
+            },
+            None => { break },
+        }
+    }
+    if relative == "" {
+        return Ok(".")
+    }
+    return Ok(relative)
+}
+
+fn sim_parent_path(path: String) -> String {
+    if path == "." {
+        return "."
+    }
+    return match PathView.posix(path).parent() {
+        Some(value) => {
+            let text = value.as_str()
+            if text == "" { "." } else { text }
+        },
+        None => ".",
+    }
+}
+
+fn sim_child_name(path: String) -> String {
+    return match PathView.posix(path).file_name() {
+        Some(value) => value,
+        None => "",
+    }
+}
+
+fn sim_prefixes(path: String) -> Vec[String] {
+    let prefixes = Vec[String].create()
+    if path == "." {
+        return prefixes
+    }
+    let mut cursor = PathView.posix(path).components()
+    let mut current = ""
+    while true {
+        match cursor.next() {
+            Some(Component.Normal(value)) => {
+                current = sim_append_component(current, value)
+                prefixes.push(current)
+            },
+            Some(_) => {},
+            None => { break },
+        }
+    }
+    return prefixes
+}
+
+fn sim_find_path(fs: SimFs, path: String) -> Option[i64] {
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { return None },
+        }
+        if !node.removed && node.path == path {
+            return Some(index)
+        }
+        index += 1
+    }
+    return None
+}
+
+fn sim_find_id(fs: SimFs, id: i64) -> Option[i64] {
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { return None },
+        }
+        if node.id == id {
+            return Some(index)
+        }
+        index += 1
+    }
+    return None
+}
+
+fn sim_walk(fs: SimFs, path: String) -> Result[i64, FsError] {
+    if path == "." {
+        return match sim_find_path(fs, path) {
+            Some(index) => Ok(index),
+            None => Err(FsError.NotFound),
+        }
+    }
+    let prefixes = sim_prefixes(path)
+    defer prefixes.destroy()
+    if prefixes.len() == 0 {
+        return Err(FsError.InvalidPath)
+    }
+    let last = prefixes.len() - 1
+    let mut index = 0
+    while index < prefixes.len() {
+        let prefix = match prefixes.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.NotFound) },
+        }
+        let node_index = match sim_find_path(fs, prefix) {
+            Some(value) => value,
+            None => { return Err(FsError.NotFound) },
+        }
+        let node = match fs.nodes.get(node_index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if index < last && node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+        if index == last {
+            return Ok(node_index)
+        }
+        index += 1
+    }
+    return Err(FsError.NotFound)
+}
+
+fn sim_path_under(path: String, scope: String) -> bool {
+    if scope == "." {
+        return true
+    }
+    if path == scope {
+        return true
+    }
+    return PathView.posix(path).starts_with(PathView.posix(scope))
+}
+
+fn sim_rewrite_path(path: String, source: String, destination: String) -> Option[String] {
+    if path == source {
+        return Some(destination)
+    }
+    let view = PathView.posix(path)
+    if !view.starts_with(PathView.posix(source)) {
+        return None
+    }
+    let relative = match view.strip_prefix(PathView.posix(source)) {
+        Some(value) => value.as_str(),
+        None => { return None },
+    }
+    if relative == "" {
+        return Some(destination)
+    }
+    return Some(destination ++ "/" ++ relative)
+}
+
+fn sim_offset(offset: u64) -> Result[i64, FsError] {
+    if offset > (9223372036854775807 as u64) {
+        return Err(FsError.InvalidOffset)
+    }
+    let value = offset as i64
+    if value < 0 {
+        return Err(FsError.InvalidOffset)
+    }
+    return Ok(value)
+}
+
+fn sim_handle_index(fs: SimFs, token: i64) -> Result[i64, FsError] {
+    if token <= 0 || token / HANDLE_STRIDE != fs.issuer {
+        return Err(FsError.InvalidHandle)
+    }
+    let slot = token % HANDLE_STRIDE
+    if slot == 0 {
+        return Err(FsError.InvalidHandle)
+    }
+    return Ok(slot - 1)
+}
+
+fn sim_file_handle_index(fs: SimFs, file: File) -> Result[i64, FsError] {
+    let index = try sim_handle_index(fs, file.token())
+    let handle = match fs.file_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Err(FsError.Closed)
+    }
+    return Ok(index)
+}
+
+fn sim_file_node_index(
+    fs: SimFs,
+    file: File,
+    require_read: bool,
+    require_write: bool,
+) -> Result[i64, FsError] {
+    let handle_index = try sim_file_handle_index(fs, file)
+    let handle = match fs.file_handles.get(handle_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if require_read && !handle.readable {
+        return Err(FsError.PermissionDenied)
+    }
+    if require_write && !handle.writable {
+        return Err(FsError.PermissionDenied)
+    }
+    let node_index = match sim_find_id(fs, handle.node_id) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if node.kind != FileKind.File {
+        return Err(FsError.NotAFile)
+    }
+    return Ok(node_index)
+}
+
+fn sim_dir_handle_index(fs: SimFs, dir: Dir) -> Result[i64, FsError] {
+    let index = try sim_handle_index(fs, dir.token())
+    let handle = match fs.dir_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Err(FsError.Closed)
+    }
+    return Ok(index)
+}
+
+fn sim_dir_node_index(fs: SimFs, dir: Dir) -> Result[i64, FsError] {
+    let handle_index = try sim_dir_handle_index(fs, dir)
+    let handle = match fs.dir_handles.get(handle_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let node_index = match sim_find_id(fs, handle.node_id) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if node.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    return Ok(node_index)
+}
+
+fn sim_next_node_id(fs: SimFs) -> i64 {
+    let mut clock = sim_clock(fs)
+    let id = clock.next_node_id
+    clock.next_node_id += 1
+    sim_store_clock(fs, clock)
+    return id
+}
+
+fn sim_next_tx(fs: SimFs) -> i64 {
+    let mut clock = sim_clock(fs)
+    let tx = clock.next_tx
+    clock.next_tx += 1
+    sim_store_clock(fs, clock)
+    return tx
+}
+
+fn sim_push_meta(
+    fs: SimFs,
+    step: i64,
+    operation: SimOp,
+    path: String,
+    destination: String,
+) -> void {
+    fs.pending_meta.push(SimPendingMeta {
+        step: step,
+        operation: operation,
+        path: path,
+        destination: destination,
+    })
+}
+
+fn sim_capture_sector(data: ByteBuffer, index: i64) -> Result[SimSector, FsError] {
+    let bytes = match ByteBuffer.with_capacity(SECTOR_BYTES) {
+        Ok(value) => value,
+        Err(_) => { return Err(FsError.LimitExceeded) },
+    }
+    let base = index * SECTOR_BYTES
+    let mut offset = 0
+    while offset < SECTOR_BYTES {
+        let byte = data.at(base + offset) orelse 0
+        bytes.push_byte(byte) catch |_| {
+            bytes.destroy()
+            return Err(FsError.LimitExceeded)
+        }
+        offset += 1
+    }
+    return Ok(SimSector { index: index, bytes: bytes })
+}
+
+fn sim_sector_destroy(sector: SimSector) -> void {
+    sector.bytes.destroy()
+}
+
+fn sim_pending_write_destroy(record: SimPendingWrite) -> void {
+    let mut index = 0
+    while index < record.sectors.len() {
+        match record.sectors.get(index) {
+            Some(sector) => sim_sector_destroy(sector),
+            None => {},
+        }
+        index += 1
+    }
+    record.sectors.destroy()
+}
+
+fn sim_note_write(
+    fs: SimFs,
+    step: i64,
+    node: SimNode,
+    start: i64,
+    size: i64,
+    length_after: i64,
+) -> Result[void, FsError] {
+    if size <= 0 {
+        return Ok(void)
+    }
+    let sectors = Vec[SimSector].create()
+    let first = start / SECTOR_BYTES
+    let last = (start + size - 1) / SECTOR_BYTES
+    let mut index = first
+    while index <= last {
+        let sector = sim_capture_sector(node.data, index) catch |error| {
+            let mut cleanup = 0
+            while cleanup < sectors.len() {
+                match sectors.get(cleanup) {
+                    Some(value) => sim_sector_destroy(value),
+                    None => {},
+                }
+                cleanup += 1
+            }
+            sectors.destroy()
+            return Err(error)
+        }
+        sectors.push(sector)
+        index += 1
+    }
+    fs.pending_writes.push(SimPendingWrite {
+        step: step,
+        tx: sim_next_tx(fs),
+        node_id: node.id,
+        length_after: length_after,
+        truncate: false,
+        sectors: sectors,
+    })
+    return Ok(void)
+}
+
+fn sim_note_truncate(fs: SimFs, step: i64, node: SimNode) -> void {
+    fs.pending_writes.push(SimPendingWrite {
+        step: step,
+        tx: sim_next_tx(fs),
+        node_id: node.id,
+        length_after: 0,
+        truncate: true,
+        sectors: Vec[SimSector].create(),
+    })
+}
+
+fn sim_set_length(buffer: ByteBuffer, length: i64) -> Result[void, FsError] {
+    if length < 0 {
+        return Err(FsError.InvalidOptions)
+    }
+    let current = buffer.len()
+    if length > current {
+        buffer.reserve(length - current) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        buffer.set_len(length)
+        let mut index = current
+        while index < length {
+            buffer.set(index, 0) catch |_| {
+                return Err(FsError.Io)
+            }
+            index += 1
+        }
+    } else if length < current {
+        buffer.set_len(length)
+    }
+    return Ok(void)
+}
+
+fn sim_apply_sector(buffer: ByteBuffer, sector: SimSector) -> Result[void, FsError] {
+    let base = sector.index * SECTOR_BYTES
+    let end = base + SECTOR_BYTES
+    if buffer.len() < end {
+        buffer.reserve(end - buffer.len()) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        buffer.set_len(end)
+    }
+    let mut offset = 0
+    while offset < SECTOR_BYTES {
+        let byte = sector.bytes.at(offset) orelse 0
+        buffer.set(base + offset, byte) catch |_| {
+            return Err(FsError.Io)
+        }
+        offset += 1
+    }
+    return Ok(void)
+}
+
+fn sim_apply_record(
+    buffer: ByteBuffer,
+    record: SimPendingWrite,
+    mask: u64,
+) -> Result[void, FsError] {
+    if mask == 0 {
+        return Ok(void)
+    }
+    let mut applied = false
+    if record.truncate {
+        if (mask & 1) != 0 {
+            buffer.clear()
+            applied = true
+        }
+    } else {
+        let mut index = 0
+        while index < record.sectors.len() {
+            let sector = match record.sectors.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            let include = if index < 64 {
+                ((mask >> (index as u64)) & 1) != 0
+            } else {
+                mask == ALL_4K_SECTORS
+            }
+            if include {
+                try sim_apply_sector(buffer, sector)
+                applied = true
+            }
+            index += 1
+        }
+    }
+    if applied {
+        try sim_set_length(buffer, record.length_after)
+    }
+    return Ok(void)
+}
+
+fn sim_commit_writes_for_node(fs: SimFs, node_index: i64) -> Result[void, FsError] {
+    let mut node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let mut index = 0
+    while index < fs.pending_writes.len() {
+        let record = match fs.pending_writes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if record.node_id == node.id {
+            try sim_apply_record(node.durable_data, record, ALL_4K_SECTORS)
+            let removed = match fs.pending_writes.remove(index) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            sim_pending_write_destroy(removed)
+        } else {
+            index += 1
+        }
+    }
+    let _ = fs.nodes.set(node_index, node)
+    return Ok(void)
+}
+
+fn sim_sync_metadata(fs: SimFs, scope: String) -> void {
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let mut node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if !node.removed && sim_path_under(node.path, scope) {
+            node.durable_exists = true
+            node.durable_path = node.path
+            node.durable_kind = node.kind
+            let _ = fs.nodes.set(index, node)
+        } else if node.durable_exists &&
+        sim_path_under(node.durable_path, scope) {
+            node.durable_exists = false
+            let _ = fs.nodes.set(index, node)
+        }
+        index += 1
+    }
+
+    let mut meta_index = 0
+    while meta_index < fs.pending_meta.len() {
+        let record = match fs.pending_meta.get(meta_index) {
+            Some(value) => value,
+            None => { break },
+        }
+        let covered = sim_path_under(record.path, scope) ||
+        (record.operation == SimOp.Rename && sim_path_under(record.destination, scope))
+        if covered {
+            let _ = fs.pending_meta.remove(meta_index)
+        } else {
+            meta_index += 1
+        }
+    }
+}
+
+fn sim_flush_impl(fs: SimFs) -> Result[void, FsError] {
+    sim_sync_metadata(fs, ".")
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let mut node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        node.durable_exists = !node.removed
+        node.durable_path = node.path
+        node.durable_kind = node.kind
+        if node.kind == FileKind.File {
+            let durable = try sim_copy_bytes(node.data)
+            let previous_durable = node.durable_data
+            node.durable_data = durable
+            previous_durable.destroy()
+        }
+        let _ = fs.nodes.set(index, node)
+        index += 1
+    }
+    index = 0
+    while index < fs.pending_writes.len() {
+        match fs.pending_writes.get(index) {
+            Some(record) => sim_pending_write_destroy(record),
+            None => {},
+        }
+        index += 1
+    }
+    fs.pending_writes.clear()
+    fs.pending_meta.clear()
+    return Ok(void)
+}
+
+fn sim_open_impl(
+    fs: SimFs,
+    step: i64,
+    path: PathView,
+    options: OpenOptions,
+) -> Result[File, FsError] {
+    if !options.is_valid() {
+        return Err(FsError.InvalidOptions)
+    }
+    if options.read && !fs.caps.open_read {
+        return Err(FsError.Unsupported)
+    }
+    if options.needs_write() {
+        if fs.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !fs.caps.open_write {
+            return Err(FsError.Unsupported)
+        }
+    }
+    if fs.file_handles.len() == HANDLE_STRIDE - 1 {
+        return Err(FsError.LimitExceeded)
+    }
+    let relative = try sim_normalize(path)
+    let mut node_index = -1
+    match sim_find_path(fs, relative) {
+        Some(value) => {
+            node_index = try sim_walk(fs, relative)
+            let mut node = match fs.nodes.get(node_index) {
+                Some(current) => current,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if node.kind != FileKind.File {
+                return Err(FsError.NotAFile)
+            }
+            if options.exclusive {
+                return Err(FsError.AlreadyExists)
+            }
+            if options.truncate {
+                node.data.clear()
+                sim_note_truncate(fs, step, node)
+            }
+        },
+        None => {
+            if !options.create {
+                let _ = try sim_walk(fs, relative)
+                return Err(FsError.NotFound)
+            }
+            let parent_path = sim_parent_path(relative)
+            let parent_index = try sim_walk(fs, parent_path)
+            let parent = match fs.nodes.get(parent_index) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if parent.kind != FileKind.Directory {
+                return Err(FsError.NotADirectory)
+            }
+            let id = sim_next_node_id(fs)
+            let mut created = try sim_node_new(id, relative, FileKind.File)
+            created.durable_exists = false
+            fs.nodes.push(created)
+            node_index = fs.nodes.len() - 1
+            sim_push_meta(fs, step, SimOp.Open, relative, "")
+        },
+    }
+    let node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    fs.file_handles.push(SimFileHandle {
+        node_id: node.id,
+        readable: options.read,
+        writable: options.write,
+        closed: false,
+    })
+    return Ok(File.from_token(fs.issuer * HANDLE_STRIDE + fs.file_handles.len()))
+}
+
+fn sim_open_dir_impl(fs: SimFs, path: PathView) -> Result[Dir, FsError] {
+    if !fs.caps.open_dir {
+        return Err(FsError.Unsupported)
+    }
+    if fs.dir_handles.len() == HANDLE_STRIDE - 1 {
+        return Err(FsError.LimitExceeded)
+    }
+    let relative = try sim_normalize(path)
+    let node_index = try sim_walk(fs, relative)
+    let node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if node.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    fs.dir_handles.push(SimDirHandle {
+        node_id: node.id,
+        closed: false,
+    })
+    return Ok(Dir.from_token(fs.issuer * HANDLE_STRIDE + fs.dir_handles.len()))
+}
+
+fn sim_str_less(left: String, right: String) -> bool {
+    let left_len = byte_len(left)
+    let right_len = byte_len(right)
+    let common = if left_len < right_len { left_len } else { right_len }
+    let mut index = 0
+    while index < common {
+        let left_byte = byte_at(left, index)
+        let right_byte = byte_at(right, index)
+        if left_byte != right_byte {
+            return left_byte < right_byte
+        }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn sim_entry_less(left: DirEntry, right: DirEntry) -> bool {
+    return sim_str_less(left.name, right.name)
+}
+
+fn sim_read_dir_impl(fs: SimFs, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+    if !fs.caps.read_dir {
+        return Err(FsError.Unsupported)
+    }
+    if max_entries < 0 {
+        return Err(FsError.InvalidOptions)
+    }
+    let dir_index = try sim_dir_node_index(fs, dir)
+    let directory = match fs.nodes.get(dir_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let entries = Vec[DirEntry].create()
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if !node.removed && node.path != "." &&
+        sim_parent_path(node.path) == directory.path {
+            entries.push(DirEntry {
+                name: sim_child_name(node.path),
+                kind: node.kind,
+            })
+        }
+        index += 1
+    }
+    entries.sort_by(sim_entry_less)
+    let mut builder = ReadDirBuilder.create(max_entries) catch |error| {
+        entries.destroy()
+        return Err(error)
+    }
+    index = 0
+    while index < entries.len() {
+        let entry = match entries.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if !builder.try_push(entry) {
+            builder.destroy()
+            entries.destroy()
+            return Err(FsError.LimitExceeded)
+        }
+        index += 1
+    }
+    entries.destroy()
+    return Ok(builder.finish())
+}
+
+fn sim_metadata_impl(
+    fs: SimFs,
+    path: PathView,
+    follow_symlinks: bool,
+) -> Result[Metadata, FsError] {
+    let _ = follow_symlinks
+    if !fs.caps.metadata {
+        return Err(FsError.Unsupported)
+    }
+    let relative = try sim_normalize(path)
+    let index = try sim_walk(fs, relative)
+    let node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let len = if node.kind == FileKind.File { node.data.len() as u64 } else { 0 }
+    return Ok(Metadata { kind: node.kind, len: len })
+}
+
+fn sim_create_dir_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, FsError] {
+    if fs.caps.is_read_only() {
+        return Err(FsError.ReadOnly)
+    }
+    if !fs.caps.create_dir {
+        return Err(FsError.Unsupported)
+    }
+    let relative = try sim_normalize(path)
+    match sim_find_path(fs, relative) {
+        Some(_) => { return Err(FsError.AlreadyExists) },
+        None => {},
+    }
+    let parent_path = sim_parent_path(relative)
+    let parent_index = try sim_walk(fs, parent_path)
+    let parent = match fs.nodes.get(parent_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if parent.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    let id = sim_next_node_id(fs)
+    let mut created = try sim_node_new(id, relative, FileKind.Directory)
+    created.durable_exists = false
+    fs.nodes.push(created)
+    sim_push_meta(fs, step, SimOp.CreateDir, relative, "")
+    return Ok(void)
+}
+
+fn sim_remove_file_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, FsError] {
+    if fs.caps.is_read_only() {
+        return Err(FsError.ReadOnly)
+    }
+    if !fs.caps.remove_file {
+        return Err(FsError.Unsupported)
+    }
+    let relative = try sim_normalize(path)
+    let index = try sim_walk(fs, relative)
+    let mut node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if node.kind != FileKind.File {
+        return Err(FsError.NotAFile)
+    }
+    node.removed = true
+    let _ = fs.nodes.set(index, node)
+    sim_push_meta(fs, step, SimOp.RemoveFile, relative, "")
+    return Ok(void)
+}
+
+fn sim_remove_dir_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, FsError] {
+    if fs.caps.is_read_only() {
+        return Err(FsError.ReadOnly)
+    }
+    if !fs.caps.remove_dir {
+        return Err(FsError.Unsupported)
+    }
+    let relative = try sim_normalize(path)
+    if relative == "." {
+        return Err(FsError.PermissionDenied)
+    }
+    let index = try sim_walk(fs, relative)
+    let node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if node.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    let mut child = 0
+    while child < fs.nodes.len() {
+        let candidate = match fs.nodes.get(child) {
+            Some(value) => value,
+            None => { break },
+        }
+        if !candidate.removed && candidate.path != relative &&
+        sim_parent_path(candidate.path) == relative {
+            return Err(FsError.DirectoryNotEmpty)
+        }
+        child += 1
+    }
+    let mut node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    node.removed = true
+    let _ = fs.nodes.set(index, node)
+    sim_push_meta(fs, step, SimOp.RemoveDir, relative, "")
+    return Ok(void)
+}
+
+fn sim_rename_impl(
+    fs: SimFs,
+    step: i64,
+    from: PathView,
+    to: PathView,
+) -> Result[void, FsError] {
+    if fs.caps.is_read_only() {
+        return Err(FsError.ReadOnly)
+    }
+    if !fs.caps.rename {
+        return Err(FsError.Unsupported)
+    }
+    let source = try sim_normalize(from)
+    let destination = try sim_normalize(to)
+    if source == "." {
+        return Err(FsError.PermissionDenied)
+    }
+    match sim_find_path(fs, destination) {
+        Some(_) => { return Err(FsError.AlreadyExists) },
+        None => {},
+    }
+    let source_index = try sim_walk(fs, source)
+    let source_node = match fs.nodes.get(source_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let parent_path = sim_parent_path(destination)
+    if source_node.kind == FileKind.Directory &&
+    PathView.posix(parent_path).starts_with(PathView.posix(source)) {
+        return Err(FsError.InvalidPath)
+    }
+    let parent_index = try sim_walk(fs, parent_path)
+    let parent = match fs.nodes.get(parent_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if parent.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    let mut cursor = 0
+    while cursor < fs.nodes.len() {
+        let mut node = match fs.nodes.get(cursor) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if !node.removed {
+            match sim_rewrite_path(node.path, source, destination) {
+                Some(value) => {
+                    node.path = value
+                    let _ = fs.nodes.set(cursor, node)
+                },
+                None => {},
+            }
+        }
+        cursor += 1
+    }
+    sim_push_meta(fs, step, SimOp.Rename, source, destination)
+    return Ok(void)
+}
+
+fn sim_read_at_impl(
+    fs: SimFs,
+    file: File,
+    offset: u64,
+    max_bytes: i64,
+) -> Result[ByteBuffer, FsError] {
+    if !fs.caps.read_at {
+        return Err(FsError.Unsupported)
+    }
+    if max_bytes < 0 {
+        return Err(FsError.InvalidOptions)
+    }
+    let index = try sim_file_node_index(fs, file, true, false)
+    let start = try sim_offset(offset)
+    let node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if start >= node.data.len() || max_bytes == 0 {
+        return sim_empty_bytes()
+    }
+    let available = node.data.len() - start
+    let count = if max_bytes < available { max_bytes } else { available }
+    return match node.data.slice(start, start + count) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(FsError.Io),
+    }
+}
+
+fn sim_write_at_impl(
+    fs: SimFs,
+    step: i64,
+    file: File,
+    offset: u64,
+    data: ByteBuffer,
+) -> Result[i64, FsError] {
+    if fs.caps.is_read_only() {
+        return Err(FsError.ReadOnly)
+    }
+    if !fs.caps.write_at {
+        return Err(FsError.Unsupported)
+    }
+    let index = try sim_file_node_index(fs, file, false, true)
+    let start = try sim_offset(offset)
+    let size = data.len()
+    if size == 0 {
+        return Ok(0)
+    }
+    let end = match start.checked_add(size) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidOffset) },
+    }
+    let mut node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if start > node.data.len() {
+        let old_len = node.data.len()
+        node.data.reserve(start - old_len + size) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        node.data.set_len(start)
+        let mut hole = old_len
+        while hole < start {
+            node.data.set(hole, 0) catch |_| { return Err(FsError.Io) }
+            hole += 1
+        }
+    }
+    if end > node.data.len() {
+        node.data.reserve(end - node.data.len()) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        node.data.set_len(end)
+    }
+    let mut position = 0
+    while position < size {
+        let byte = match data.at(position) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidOptions) },
+        }
+        node.data.set(start + position, byte) catch |_| { return Err(FsError.Io) }
+        position += 1
+    }
+    let _ = fs.nodes.set(index, node)
+    try sim_note_write(fs, step, node, start, size, node.data.len())
+    return Ok(size)
+}
+
+fn sim_sync_file_impl(fs: SimFs, file: File) -> Result[void, FsError] {
+    if !fs.caps.sync_file {
+        return Err(FsError.Unsupported)
+    }
+    let index = try sim_file_node_index(fs, file, false, false)
+    return sim_commit_writes_for_node(fs, index)
+}
+
+fn sim_sync_dir_impl(fs: SimFs, dir: Dir) -> Result[void, FsError] {
+    if !fs.caps.sync_dir {
+        return Err(FsError.Unsupported)
+    }
+    let index = try sim_dir_node_index(fs, dir)
+    let node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    sim_sync_metadata(fs, node.path)
+    return Ok(void)
+}
+
+fn sim_close_file_impl(fs: SimFs, file: File) -> Result[void, FsError] {
+    let index = try sim_handle_index(fs, file.token())
+    let mut handle = match fs.file_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Ok(void)
+    }
+    handle.closed = true
+    let _ = fs.file_handles.set(index, handle)
+    return Ok(void)
+}
+
+fn sim_close_dir_impl(fs: SimFs, dir: Dir) -> Result[void, FsError] {
+    let index = try sim_handle_index(fs, dir.token())
+    let mut handle = match fs.dir_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Ok(void)
+    }
+    handle.closed = true
+    let _ = fs.dir_handles.set(index, handle)
+    return Ok(void)
+}
+
+impl Fs for SimFs {
+    pub fn capabilities(self) -> FsCapabilities {
+        return self.caps
+    }
+
+    pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.Open, text)
+        return sim_finish(self, step, SimOp.Open, text, sim_open_impl(self, step, path, options))
+    }
+
+    pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.OpenDir, text)
+        return sim_finish(self, step, SimOp.OpenDir, text, sim_open_dir_impl(self, path))
+    }
+
+    pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+        let step = try sim_begin(self, SimOp.ReadDir, "")
+        return sim_finish(
+            self,
+            step,
+            SimOp.ReadDir,
+            "",
+            sim_read_dir_impl(self, dir, max_entries),
+        )
+    }
+
+    pub fn metadata(
+        self,
+        path: PathView,
+        follow_symlinks: bool,
+    ) -> Result[Metadata, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.Metadata, text)
+        return sim_finish(
+            self,
+            step,
+            SimOp.Metadata,
+            text,
+            sim_metadata_impl(self, path, follow_symlinks),
+        )
+    }
+
+    pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.CreateDir, text)
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.CreateDir,
+            text,
+            sim_create_dir_impl(self, step, path),
+        )
+    }
+
+    pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.RemoveFile, text)
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.RemoveFile,
+            text,
+            sim_remove_file_impl(self, step, path),
+        )
+    }
+
+    pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
+        let text = path.as_str()
+        let step = try sim_begin(self, SimOp.RemoveDir, text)
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.RemoveDir,
+            text,
+            sim_remove_dir_impl(self, step, path),
+        )
+    }
+
+    pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
+        let text = from.as_str() ++ "->" ++ to.as_str()
+        let step = try sim_begin(self, SimOp.Rename, text)
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.Rename,
+            text,
+            sim_rename_impl(self, step, from, to),
+        )
+    }
+
+    pub fn read_at(
+        self,
+        file: File,
+        offset: u64,
+        max_bytes: i64,
+    ) -> Result[ByteBuffer, FsError] {
+        let step = try sim_begin(self, SimOp.ReadAt, "")
+        return sim_finish(
+            self,
+            step,
+            SimOp.ReadAt,
+            "",
+            sim_read_at_impl(self, file, offset, max_bytes),
+        )
+    }
+
+    pub fn write_at(
+        self,
+        file: File,
+        offset: u64,
+        data: ByteBuffer,
+    ) -> Result[i64, FsError] {
+        let step = try sim_begin(self, SimOp.WriteAt, "")
+        return sim_finish(
+            self,
+            step,
+            SimOp.WriteAt,
+            "",
+            sim_write_at_impl(self, step, file, offset, data),
+        )
+    }
+
+    pub fn sync_file(self, file: File) -> Result[void, FsError] {
+        let step = try sim_begin(self, SimOp.SyncFile, "")
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.SyncFile,
+            "",
+            sim_sync_file_impl(self, file),
+        )
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        let step = try sim_begin(self, SimOp.SyncDir, "")
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.SyncDir,
+            "",
+            sim_sync_dir_impl(self, dir),
+        )
+    }
+
+    pub fn close_file(self, file: File) -> Result[void, FsError] {
+        let step = try sim_begin(self, SimOp.CloseFile, "")
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.CloseFile,
+            "",
+            sim_close_file_impl(self, file),
+        )
+    }
+
+    pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
+        let step = try sim_begin(self, SimOp.CloseDir, "")
+        return sim_finish_void(
+            self,
+            step,
+            SimOp.CloseDir,
+            "",
+            sim_close_dir_impl(self, dir),
+        )
+    }
+}

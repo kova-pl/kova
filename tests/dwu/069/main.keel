@@ -1,0 +1,891 @@
+//! DWU-069 deterministic simulated filesystem and 4 KB crash replay suite.
+
+package tests.dwu_069
+
+import std.bytes.{ByteBuffer}
+import std.fs.capability.{
+    Dir,
+    DirEntry,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+    ReadDirBuilder,
+}
+import std.fs.sim.{
+    ALL_4K_SECTORS,
+    SECTOR_BYTES,
+    SimFault,
+    SimFs,
+    SimOp,
+    SimOpRecord,
+}
+import std.path.components.{PathView}
+
+fn empty_bytes() -> ByteBuffer {
+    return match ByteBuffer.with_capacity(0) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: empty allocation failed")
+            empty_bytes()
+        },
+    }
+}
+
+fn text_bytes(text: String) -> ByteBuffer {
+    return match ByteBuffer.from_str(text) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: text allocation failed")
+            empty_bytes()
+        },
+    }
+}
+
+fn filled_bytes(byte: u8, count: i64) -> ByteBuffer {
+    let buffer = match ByteBuffer.with_capacity(count) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: byte allocation failed")
+            return empty_bytes()
+        },
+    }
+    let mut index = 0
+    while index < count {
+        buffer.push_byte(byte) catch |_| {
+            assert_msg(false, "dwu-069: byte allocation failed")
+            buffer.destroy()
+            return empty_bytes()
+        }
+        index += 1
+    }
+    return buffer
+}
+
+fn expect_void(actual: Result[void, FsError]) -> void {
+    match actual {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "dwu-069: expected successful fs operation") },
+    }
+}
+
+fn expect_i64(actual: Result[i64, FsError]) -> i64 {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected integer result")
+            0
+        },
+    }
+}
+
+fn expect_file(actual: Result[File, FsError]) -> File {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected file handle")
+            File.from_token(-1)
+        },
+    }
+}
+
+fn expect_dir(actual: Result[Dir, FsError]) -> Dir {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected directory handle")
+            Dir.from_token(-1)
+        },
+    }
+}
+
+fn expect_bytes(actual: Result[ByteBuffer, FsError]) -> ByteBuffer {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected byte buffer")
+            empty_bytes()
+        },
+    }
+}
+
+fn expect_sim(actual: Result[SimFs, FsError]) -> SimFs {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected simulator")
+            expect_sim(SimFs.create(0))
+        },
+    }
+}
+
+fn expect_metadata(actual: Result[Metadata, FsError]) -> Metadata {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected metadata")
+            Metadata { kind: FileKind.Other, len: 0 }
+        },
+    }
+}
+
+fn expect_error[T](actual: Result[T, FsError], expected: FsError) -> void {
+    match actual {
+        Ok(_) => { assert_msg(false, "dwu-069: expected filesystem error") },
+        Err(value) => { assert_eq(value, expected) },
+    }
+}
+
+fn expect_bytes_text(actual: Result[ByteBuffer, FsError], expected: String) -> void {
+    match actual {
+        Ok(buffer) => {
+            defer buffer.destroy()
+            let text = match buffer.to_str() {
+                Ok(value) => value,
+                Err(_) => {
+                    assert_msg(false, "dwu-069: expected UTF-8 bytes")
+                    ""
+                },
+            }
+            assert_eq(text, expected)
+        },
+        Err(_) => { assert_msg(false, "dwu-069: expected bytes") },
+    }
+}
+
+fn expect_entry(actual: Result[Option[DirEntry], FsError], name: String) -> void {
+    match actual {
+        Ok(value) => {
+            match value {
+                Some(entry) => { assert_eq(entry.name, name) },
+                None => { assert_msg(false, "dwu-069: expected directory entry") },
+            }
+        },
+        Err(_) => { assert_msg(false, "dwu-069: expected directory entry result") },
+    }
+}
+
+fn expect_byte(buffer: ByteBuffer, index: i64, expected: u8) -> void {
+    let actual = buffer.at(index) orelse 255
+    assert_eq(actual, expected)
+}
+
+fn verify_fill(buffer: ByteBuffer, start: i64, count: i64, expected: u8) -> void {
+    let mut index = start
+    let end = start + count
+    while index < end {
+        expect_byte(buffer, index, expected)
+        index += 1
+    }
+}
+
+fn create_text_file(fs: SimFs, path: String, text: String) -> void {
+    let file = expect_file(fs.open(PathView.posix(path), OpenOptions.create_new()))
+    let data = text_bytes(text)
+    defer data.destroy()
+    assert_eq(expect_i64(fs.write_at(file, 0, data)), data.len())
+    expect_void(fs.close_file(file))
+}
+
+fn create_filled_file(fs: SimFs, path: String, byte: u8, count: i64) -> void {
+    let file = expect_file(fs.open(PathView.posix(path), OpenOptions.create_new()))
+    let data = filled_bytes(byte, count)
+    defer data.destroy()
+    assert_eq(expect_i64(fs.write_at(file, 0, data)), count)
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+}
+
+fn read_whole(fs: SimFs, path: String, max_bytes: i64) -> ByteBuffer {
+    let file = expect_file(fs.open(PathView.posix(path), OpenOptions.read_only()))
+    defer fs.close_file(file) catch |_| {}
+    return expect_bytes(fs.read_at(file, 0, max_bytes))
+}
+
+fn file_text(fs: SimFs, path: String, max_bytes: i64) -> String {
+    let buffer = read_whole(fs, path, max_bytes)
+    defer buffer.destroy()
+    return match buffer.to_str() {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected UTF-8 file")
+            ""
+        },
+    }
+}
+
+fn dynamic_read(fs: dyn Fs, path: String, max_bytes: i64) -> Result[ByteBuffer, FsError] {
+    let file = try fs.open(PathView.posix(path), OpenOptions.read_only())
+    defer fs.close_file(file) catch |_| {}
+    return fs.read_at(file, 0, max_bytes)
+}
+
+fn check_capabilities_and_prng() -> void {
+    let read_only = FsCapabilities.read_only()
+    let read_write = FsCapabilities.read_write()
+    assert_eq(read_only.is_read_only(), true)
+    assert_eq(read_write.is_writable(), true)
+    assert_eq(read_write.supports_open(OpenOptions.create_new()), true)
+
+    let first = expect_sim(SimFs.create(7001))
+    let second = expect_sim(SimFs.create(7001))
+    let different = expect_sim(SimFs.create(7002))
+    assert_eq(first.seed(), 7001)
+    assert_eq(first.issuer(), second.issuer())
+    let first_random = first.next_random_u64()
+    let second_random = second.next_random_u64()
+    let different_random = different.next_random_u64()
+    assert_eq(first_random, second_random)
+    assert_eq(first_random != different_random, true)
+    assert_eq(first.next_random_u64(), second.next_random_u64())
+    first.destroy()
+    second.destroy()
+    different.destroy()
+}
+
+fn check_crud() -> void {
+    let fs = expect_sim(SimFs.create(7101))
+    defer fs.destroy()
+
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    defer fs.close_dir(root) catch |_| {}
+    let root_meta = expect_metadata(fs.metadata(PathView.posix("."), false))
+    assert_eq(root_meta.kind, FileKind.Directory)
+    assert_eq(root_meta.len, 0)
+
+    expect_void(fs.create_dir(PathView.posix("data")))
+    expect_void(fs.create_dir(PathView.posix("data/nested")))
+    create_text_file(fs, "data/b.txt", "bravo")
+    create_text_file(fs, "data/a.txt", "alpha")
+    create_text_file(fs, "data/c.txt", "charlie")
+
+    let data_dir = expect_dir(fs.open_dir(PathView.posix("data")))
+    defer fs.close_dir(data_dir) catch |_| {}
+    expect_error(fs.read_dir(data_dir, 3), FsError.LimitExceeded)
+    let mut snapshot = expect_entries(fs.read_dir(data_dir, 4))
+    assert_eq(snapshot.remaining(), 4)
+    expect_entry(snapshot.next(), "a.txt")
+    expect_entry(snapshot.next(), "b.txt")
+    expect_entry(snapshot.next(), "c.txt")
+    expect_entry(snapshot.next(), "nested")
+    match snapshot.next() {
+        Ok(value) => {
+            match value {
+                Some(_) => { assert_msg(false, "dwu-069: read_dir exceeded bound") },
+                None => {},
+            }
+        },
+        Err(_) => { assert_msg(false, "dwu-069: read_dir failed") },
+    }
+    expect_void(snapshot.close())
+    expect_error(snapshot.next(), FsError.Closed)
+    snapshot.destroy()
+
+    let file = expect_file(fs.open(PathView.posix("data/a.txt"), OpenOptions.read_write()))
+    expect_bytes_text(fs.read_at(file, 1, 2), "lp")
+    let patch = text_bytes("XY")
+    assert_eq(expect_i64(fs.write_at(file, 1, patch)), 2)
+    patch.destroy()
+    expect_bytes_text(fs.read_at(file, 0, 16), "aXYha")
+    let tail = text_bytes("Z")
+    assert_eq(expect_i64(fs.write_at(file, 8, tail)), 1)
+    tail.destroy()
+    let holed = expect_bytes(fs.read_at(file, 0, 16))
+    assert_eq(holed.len(), 9)
+    expect_byte(holed, 5, 0)
+    expect_byte(holed, 6, 0)
+    expect_byte(holed, 7, 0)
+    expect_byte(holed, 8, 90)
+    holed.destroy()
+    expect_void(fs.close_file(file))
+
+    let mut append_options = OpenOptions.read_write()
+    append_options.append = true
+    let appended = expect_file(fs.open(PathView.posix("data/a.txt"), append_options))
+    let suffix = text_bytes("!")
+    assert_eq(expect_i64(fs.write_at(appended, 9, suffix)), 1)
+    suffix.destroy()
+    expect_void(fs.sync_file(appended))
+    expect_void(fs.close_file(appended))
+    expect_error(fs.read_at(File.from_token(0), 0, 1), FsError.InvalidHandle)
+
+    let mut truncate_options = OpenOptions.read_write()
+    truncate_options.truncate = true
+    let truncated = expect_file(fs.open(PathView.posix("data/a.txt"), truncate_options))
+    assert_eq(expect_metadata(fs.metadata(PathView.posix("data/a.txt"), false)).len, 0)
+    let fresh = text_bytes("fresh")
+    assert_eq(expect_i64(fs.write_at(truncated, 0, fresh)), 5)
+    fresh.destroy()
+    expect_void(fs.close_file(truncated))
+    expect_bytes_text(dynamic_read(fs, "data/a.txt", 16), "fresh")
+
+    expect_void(fs.rename(PathView.posix("data/a.txt"), PathView.posix("data/renamed.txt")))
+    expect_error(
+        fs.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    let stable = expect_file(
+        fs.open(PathView.posix("data/renamed.txt"), OpenOptions.read_only()),
+    )
+    expect_void(fs.rename(PathView.posix("data"), PathView.posix("moved")))
+    expect_bytes_text(fs.read_at(stable, 0, 16), "fresh")
+    expect_void(fs.close_file(stable))
+    assert_eq(file_text(fs, "moved/renamed.txt", 16), "fresh")
+
+    expect_void(fs.remove_file(PathView.posix("moved/b.txt")))
+    expect_void(fs.remove_file(PathView.posix("moved/c.txt")))
+    expect_error(fs.remove_dir(PathView.posix("moved")), FsError.DirectoryNotEmpty)
+    expect_void(fs.remove_dir(PathView.posix("moved/nested")))
+    expect_void(fs.remove_file(PathView.posix("moved/renamed.txt")))
+    expect_void(fs.remove_dir(PathView.posix("moved")))
+    expect_error(fs.open_dir(PathView.posix("moved")), FsError.NotFound)
+
+    let closed = expect_file(fs.open(PathView.posix("missing"), OpenOptions.create_new()))
+    expect_void(fs.close_file(closed))
+    expect_void(fs.close_file(closed))
+    expect_error(fs.read_at(closed, 0, 1), FsError.Closed)
+    expect_error(fs.read_at(File.from_token(0), 0, 1), FsError.InvalidHandle)
+}
+
+fn expect_entries(actual: Result[ReadDir, FsError]) -> ReadDir {
+    return match actual {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: expected directory snapshot")
+            empty_snapshot()
+        },
+    }
+}
+
+fn empty_snapshot() -> ReadDir {
+    let builder = match ReadDirBuilder.create(0) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dwu-069: snapshot builder failed")
+            return empty_snapshot()
+        },
+    }
+    return builder.finish()
+}
+
+fn check_confinement() -> void {
+    let fs = expect_sim(SimFs.create(7201))
+    defer fs.destroy()
+    let read = OpenOptions.read_only()
+
+    expect_error(fs.open(PathView.posix("../outside"), read), FsError.PathEscape)
+    expect_error(fs.open(PathView.posix("/etc/passwd"), read), FsError.PathEscape)
+    expect_error(fs.open(PathView.posix("data/../../outside"), read), FsError.PathEscape)
+    expect_error(fs.open(PathView.posix("data/nested/../file"), read), FsError.PathEscape)
+    expect_error(fs.open(PathView.posix(""), read), FsError.InvalidPath)
+    expect_error(fs.open(PathView.posix("bad\0name"), read), FsError.InvalidPath)
+    expect_error(fs.open(PathView.windows("data/file"), read), FsError.InvalidPath)
+    expect_error(fs.open_dir(PathView.posix("../outside")), FsError.PathEscape)
+    expect_error(fs.create_dir(PathView.posix("/rooted")), FsError.PathEscape)
+    expect_error(
+        fs.rename(PathView.posix("data"), PathView.posix("../moved")),
+        FsError.PathEscape,
+    )
+    expect_error(
+        fs.metadata(PathView.posix("data/../../x"), false),
+        FsError.PathEscape,
+    )
+
+    expect_void(fs.create_dir(PathView.posix("data")))
+    expect_void(fs.create_dir(PathView.posix("data/nested")))
+    create_text_file(fs, "data/file.txt", "payload")
+    expect_error(
+        fs.open(PathView.posix("data"), read),
+        FsError.NotAFile,
+    )
+    expect_error(
+        fs.open_dir(PathView.posix("data/file.txt")),
+        FsError.NotADirectory,
+    )
+    expect_error(
+        fs.open(PathView.posix("missing/child"), read),
+        FsError.NotFound,
+    )
+    expect_error(
+        fs.create_dir(PathView.posix("missing/child")),
+        FsError.NotFound,
+    )
+    expect_error(fs.create_dir(PathView.posix("data")), FsError.AlreadyExists)
+    expect_error(fs.remove_dir(PathView.posix(".")), FsError.PermissionDenied)
+    expect_error(
+        fs.rename(PathView.posix("data"), PathView.posix("data/inside")),
+        FsError.InvalidPath,
+    )
+    let dotted = expect_file(
+        fs.open(PathView.posix("data/./file.txt"), OpenOptions.read_only()),
+    )
+    expect_bytes_text(fs.read_at(dotted, 0, 16), "payload")
+    expect_void(fs.close_file(dotted))
+}
+
+fn check_issuer_isolation() -> void {
+    let left = expect_sim(
+        SimFs.create_with_issuer(7301, FsCapabilities.read_write(), 101),
+    )
+    let right = expect_sim(
+        SimFs.create_with_issuer(7301, FsCapabilities.read_write(), 202),
+    )
+    defer left.destroy()
+    defer right.destroy()
+    create_text_file(left, "left.txt", "left")
+    create_text_file(right, "right.txt", "right")
+    expect_void(left.create_dir(PathView.posix("left-dir")))
+    expect_void(right.create_dir(PathView.posix("right-dir")))
+
+    let left_file = expect_file(
+        left.open(PathView.posix("left.txt"), OpenOptions.read_write()),
+    )
+    let right_file = expect_file(
+        right.open(PathView.posix("right.txt"), OpenOptions.read_write()),
+    )
+    let left_dir = expect_dir(left.open_dir(PathView.posix("left-dir")))
+    let right_dir = expect_dir(right.open_dir(PathView.posix("right-dir")))
+    let patch = text_bytes("x")
+    defer patch.destroy()
+
+    expect_error(right.read_at(left_file, 0, 1), FsError.InvalidHandle)
+    expect_error(right.write_at(left_file, 0, patch), FsError.InvalidHandle)
+    expect_error(right.sync_file(left_file), FsError.InvalidHandle)
+    expect_error(right.close_file(left_file), FsError.InvalidHandle)
+    expect_error(right.read_dir(left_dir, 1), FsError.InvalidHandle)
+    expect_error(right.sync_dir(left_dir), FsError.InvalidHandle)
+    expect_error(right.close_dir(left_dir), FsError.InvalidHandle)
+
+    expect_bytes_text(left.read_at(left_file, 0, 16), "left")
+    expect_bytes_text(right.read_at(right_file, 0, 16), "right")
+    expect_void(left.sync_dir(left_dir))
+    expect_void(right.sync_dir(right_dir))
+    expect_void(left.close_file(left_file))
+    expect_void(right.close_file(right_file))
+    expect_void(left.close_dir(left_dir))
+    expect_void(right.close_dir(right_dir))
+}
+
+fn check_read_only() -> void {
+    let fs = expect_sim(SimFs.create_with_caps(7401, FsCapabilities.read_only()))
+    defer fs.destroy()
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    defer fs.close_dir(root) catch |_| {}
+    let mut snapshot = expect_entries(fs.read_dir(root, 0))
+    match snapshot.next() {
+        Ok(value) => {
+            match value {
+                Some(_) => { assert_msg(false, "dwu-069: read-only root not empty") },
+                None => {},
+            }
+        },
+        Err(_) => { assert_msg(false, "dwu-069: read-only snapshot failed") },
+    }
+    snapshot.destroy()
+    expect_void(fs.sync_dir(root))
+    expect_error(
+        fs.open(PathView.posix("missing"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    expect_error(
+        fs.open(PathView.posix("missing"), OpenOptions.create_new()),
+        FsError.ReadOnly,
+    )
+    expect_error(fs.create_dir(PathView.posix("new")), FsError.ReadOnly)
+    expect_error(fs.remove_file(PathView.posix("missing")), FsError.ReadOnly)
+    expect_error(
+        fs.rename(PathView.posix("missing"), PathView.posix("other")),
+        FsError.ReadOnly,
+    )
+}
+
+fn check_faults_and_log() -> void {
+    let fs = expect_sim(SimFs.create(7501))
+    defer fs.destroy()
+    let mut create_options = OpenOptions.read_write()
+    create_options.create = true
+    create_options.exclusive = true
+    let file = expect_file(fs.open(PathView.posix("fault.txt"), create_options))
+    let base = text_bytes("base")
+    assert_eq(expect_i64(fs.write_at(file, 0, base)), 4)
+    base.destroy()
+    let patch = text_bytes("XX")
+    defer patch.destroy()
+
+    let io_step = fs.current_step() + 1
+    expect_void(fs.schedule_fault(SimOp.WriteAt, io_step, SimFault.Io))
+    expect_error(fs.write_at(file, 0, patch), FsError.Io)
+    expect_bytes_text(fs.read_at(file, 0, 8), "base")
+    fs.clear_faults()
+
+    let no_space_step = fs.current_step() + 1
+    expect_void(fs.schedule_fault(SimOp.WriteAt, no_space_step, SimFault.NoSpace))
+    expect_error(fs.write_at(file, 0, patch), FsError.LimitExceeded)
+    let failure_index = fs.operation_count() - 1
+    expect_bytes_text(fs.read_at(file, 0, 8), "base")
+    fs.clear_faults()
+
+    let failure = match fs.operation_at(failure_index) {
+        Some(value) => value,
+        None => {
+            assert_msg(false, "dwu-069: missing fault log record")
+            failed_record()
+        },
+    }
+    assert_eq(failure.operation, SimOp.WriteAt)
+    assert_eq(failure.succeeded(), false)
+
+    let crash_step = fs.current_step() + 1
+    expect_void(fs.schedule_fault(SimOp.Metadata, crash_step, SimFault.Crash))
+    expect_error(fs.metadata(PathView.posix("fault.txt"), false), FsError.Io)
+    assert_eq(fs.has_crashed(), true)
+    expect_error(fs.metadata(PathView.posix("fault.txt"), false), FsError.Closed)
+    let recovered = expect_sim(fs.crash_and_replay(7601, crash_step, ALL_4K_SECTORS))
+    defer recovered.destroy()
+    assert_eq(recovered.has_crashed(), false)
+    assert_eq(recovered.current_step(), crash_step + 1)
+    let replay_record = match recovered.operation_at(recovered.operation_count() - 1) {
+        Some(value) => value,
+        None => {
+            assert_msg(false, "dwu-069: missing replay log record")
+            failed_record()
+        },
+    }
+    assert_eq(replay_record.operation, SimOp.CrashReplay)
+    assert_eq(replay_record.succeeded(), true)
+
+    let first = expect_sim(SimFs.create(7701))
+    let second = expect_sim(SimFs.create(7701))
+    defer first.destroy()
+    defer second.destroy()
+    run_log_scenario(first)
+    run_log_scenario(second)
+    assert_eq(first.log_hash(), second.log_hash())
+    expect_void(first.create_dir(PathView.posix("extra")))
+    assert_eq(first.log_hash() != second.log_hash(), true)
+}
+
+fn failed_record() -> SimOpRecord {
+    return SimOpRecord {
+        step: -1,
+        operation: SimOp.WriteAt,
+        path: "",
+        outcome: 1,
+    }
+}
+
+fn run_log_scenario(fs: SimFs) -> void {
+    expect_void(fs.create_dir(PathView.posix("logs")))
+    create_text_file(fs, "logs/entry.txt", "deterministic")
+    expect_void(fs.rename(PathView.posix("logs/entry.txt"), PathView.posix("logs/renamed.txt")))
+    assert_eq(file_text(fs, "logs/renamed.txt", 32), "deterministic")
+}
+
+fn check_4k_alignment() -> void {
+    let fs = expect_sim(SimFs.create(7801))
+    defer fs.destroy()
+    let mut create_options = OpenOptions.read_write()
+    create_options.create = true
+    create_options.exclusive = true
+    let file = expect_file(fs.open(PathView.posix("blocks.bin"), create_options))
+    let first_sector = filled_bytes(65, SECTOR_BYTES)
+    let second_sector = filled_bytes(66, SECTOR_BYTES)
+    assert_eq(expect_i64(fs.write_at(file, 0, first_sector)), SECTOR_BYTES)
+    assert_eq(fs.pending_sector_count(), 1)
+    let second_count = expect_i64(fs.write_at(file, SECTOR_BYTES as u64, second_sector))
+    assert_eq(second_count, SECTOR_BYTES)
+    assert_eq(fs.pending_sector_count(), 2)
+    first_sector.destroy()
+    second_sector.destroy()
+
+    let aligned = expect_bytes(fs.read_at(file, 0, SECTOR_BYTES * 2))
+    verify_fill(aligned, 0, SECTOR_BYTES, 65)
+    verify_fill(aligned, SECTOR_BYTES, SECTOR_BYTES, 66)
+    aligned.destroy()
+
+    let crossing = filled_bytes(67, 16)
+    assert_eq(expect_i64(fs.write_at(file, (SECTOR_BYTES - 8) as u64, crossing)), 16)
+    crossing.destroy()
+    assert_eq(fs.pending_sector_count(), 4)
+    expect_void(fs.sync_file(file))
+    assert_eq(fs.pending_sector_count(), 0)
+    let torn = expect_bytes(fs.read_at(file, 0, SECTOR_BYTES * 2))
+    verify_fill(torn, SECTOR_BYTES - 9, 1, 65)
+    verify_fill(torn, SECTOR_BYTES - 8, 16, 67)
+    verify_fill(torn, SECTOR_BYTES + 8, SECTOR_BYTES - 8, 66)
+    torn.destroy()
+    expect_void(fs.close_file(file))
+}
+
+fn crash_baseline(seed: u64) -> SimFs {
+    let fs = expect_sim(SimFs.create(seed))
+    let file = expect_file(fs.open(PathView.posix("crash.bin"), OpenOptions.create_new()))
+    let content = filled_bytes(65, SECTOR_BYTES * 2)
+    defer content.destroy()
+    assert_eq(expect_i64(fs.write_at(file, 0, content)), SECTOR_BYTES * 2)
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+    expect_void(fs.flush())
+    assert_eq(fs.pending_write_count(), 0)
+    assert_eq(fs.pending_sector_count(), 0)
+    return fs
+}
+
+fn check_crash_before_sync() -> void {
+    let fs = crash_baseline(7901)
+    defer fs.destroy()
+    let old_handle = expect_file(
+        fs.open(PathView.posix("crash.bin"), OpenOptions.read_only()),
+    )
+    let file = expect_file(fs.open(PathView.posix("crash.bin"), OpenOptions.read_write()))
+    let patch = filled_bytes(66, 12)
+    assert_eq(expect_i64(fs.write_at(file, (SECTOR_BYTES - 6) as u64, patch)), 12)
+    patch.destroy()
+    expect_void(fs.close_file(file))
+    let crash_step = fs.current_step()
+    assert_eq(fs.pending_sector_count(), 2)
+
+    let lost = expect_sim(fs.crash_and_replay(7901, crash_step, 0))
+    expect_error(lost.read_at(old_handle, 0, 1), FsError.InvalidHandle)
+    let lost_bytes = read_whole(lost, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(lost_bytes, 0, SECTOR_BYTES * 2, 65)
+    lost_bytes.destroy()
+    lost.destroy()
+
+    let torn = expect_sim(fs.crash_and_replay(7901, crash_step, 1))
+    let torn_bytes = read_whole(torn, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(torn_bytes, SECTOR_BYTES - 8, 2, 65)
+    verify_fill(torn_bytes, SECTOR_BYTES - 6, 6, 66)
+    verify_fill(torn_bytes, SECTOR_BYTES, 6, 65)
+    verify_fill(torn_bytes, SECTOR_BYTES + 6, SECTOR_BYTES - 6, 65)
+    torn_bytes.destroy()
+    torn.destroy()
+
+    let full = expect_sim(fs.crash_and_replay(7901, crash_step, ALL_4K_SECTORS))
+    let full_bytes = read_whole(full, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(full_bytes, SECTOR_BYTES - 6, 12, 66)
+    verify_fill(full_bytes, SECTOR_BYTES + 6, SECTOR_BYTES - 6, 65)
+    full_bytes.destroy()
+
+    let replay = expect_sim(fs.crash_and_replay(7901, crash_step, ALL_4K_SECTORS))
+    let replay_bytes = read_whole(replay, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(replay_bytes, SECTOR_BYTES - 6, 12, 66)
+    assert_eq(full.log_hash(), replay.log_hash())
+    replay_bytes.destroy()
+    replay.destroy()
+    full.destroy()
+    expect_void(fs.close_file(old_handle))
+}
+
+fn check_crash_after_sync() -> void {
+    let fs = crash_baseline(8001)
+    defer fs.destroy()
+    let file = expect_file(fs.open(PathView.posix("crash.bin"), OpenOptions.read_write()))
+    let patch = filled_bytes(67, 12)
+    assert_eq(expect_i64(fs.write_at(file, (SECTOR_BYTES - 6) as u64, patch)), 12)
+    patch.destroy()
+    expect_void(fs.sync_file(file))
+    let sync_step = fs.current_step()
+    expect_void(fs.close_file(file))
+    assert_eq(fs.pending_sector_count(), 0)
+
+    let recovered = expect_sim(fs.crash_and_replay(8001, sync_step, 0))
+    let bytes = read_whole(recovered, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(bytes, SECTOR_BYTES - 8, 2, 65)
+    verify_fill(bytes, SECTOR_BYTES - 6, 12, 67)
+    verify_fill(bytes, SECTOR_BYTES + 6, SECTOR_BYTES - 6, 65)
+    bytes.destroy()
+    recovered.destroy()
+
+    let flushed_fs = crash_baseline(8011)
+    defer flushed_fs.destroy()
+    let flushed_file = expect_file(
+        flushed_fs.open(PathView.posix("crash.bin"), OpenOptions.read_write()),
+    )
+    let flushed_patch = filled_bytes(68, 12)
+    let flushed_count = expect_i64(
+        flushed_fs.write_at(flushed_file, (SECTOR_BYTES - 6) as u64, flushed_patch),
+    )
+    assert_eq(flushed_count, 12)
+    flushed_patch.destroy()
+    expect_void(flushed_fs.flush())
+    let flush_step = flushed_fs.current_step()
+    expect_void(flushed_fs.close_file(flushed_file))
+    let flushed = expect_sim(flushed_fs.crash_and_replay(8011, flush_step, 0))
+    let flushed_bytes = read_whole(flushed, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(flushed_bytes, SECTOR_BYTES - 6, 12, 68)
+    flushed_bytes.destroy()
+    flushed.destroy()
+}
+
+fn check_namespace_durability() -> void {
+    let fs = expect_sim(SimFs.create(8051))
+    defer fs.destroy()
+    create_text_file(fs, "meta.txt", "abc")
+    let create_step = fs.current_step()
+    assert_eq(fs.pending_metadata_count(), 1)
+
+    let no_name = expect_sim(fs.crash_and_replay(8051, create_step, ALL_4K_SECTORS))
+    expect_error(
+        no_name.open(PathView.posix("meta.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    no_name.destroy()
+
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    expect_void(fs.sync_dir(root))
+    expect_void(fs.close_dir(root))
+    assert_eq(fs.pending_metadata_count(), 0)
+    let metadata_step = fs.current_step()
+
+    let empty_file = expect_sim(fs.crash_and_replay(8051, metadata_step, 0))
+    let empty_meta = expect_metadata(empty_file.metadata(PathView.posix("meta.txt"), false))
+    assert_eq(empty_meta.kind, FileKind.File)
+    assert_eq(empty_meta.len, 0)
+    let empty = read_whole(empty_file, "meta.txt", 8)
+    assert_eq(empty.len(), 0)
+    empty.destroy()
+    empty_file.destroy()
+
+    let replayed = expect_sim(fs.crash_and_replay(8051, metadata_step, ALL_4K_SECTORS))
+    assert_eq(file_text(replayed, "meta.txt", 8), "abc")
+    replayed.destroy()
+
+    let file = expect_file(
+        fs.open(PathView.posix("meta.txt"), OpenOptions.read_write()),
+    )
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+    let data_step = fs.current_step()
+    let durable = expect_sim(fs.crash_and_replay(8051, data_step, 0))
+    assert_eq(file_text(durable, "meta.txt", 8), "abc")
+    durable.destroy()
+
+    expect_void(fs.remove_file(PathView.posix("meta.txt")))
+    let remove_step = fs.current_step()
+    let rollback = expect_sim(fs.crash_and_replay(8051, remove_step, ALL_4K_SECTORS))
+    assert_eq(file_text(rollback, "meta.txt", 8), "abc")
+    rollback.destroy()
+
+    let root_again = expect_dir(fs.open_dir(PathView.posix(".")))
+    expect_void(fs.sync_dir(root_again))
+    expect_void(fs.close_dir(root_again))
+    let removed_step = fs.current_step()
+    let removed = expect_sim(fs.crash_and_replay(8051, removed_step, ALL_4K_SECTORS))
+    expect_error(
+        removed.open(PathView.posix("meta.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    removed.destroy()
+}
+
+fn check_truncate_replay() -> void {
+    let fs = crash_baseline(8071)
+    defer fs.destroy()
+    let mut truncate_options = OpenOptions.read_write()
+    truncate_options.truncate = true
+    let file = expect_file(fs.open(PathView.posix("crash.bin"), truncate_options))
+    expect_void(fs.close_file(file))
+    let truncate_step = fs.current_step()
+
+    let kept = expect_sim(fs.crash_and_replay(8071, truncate_step, 0))
+    let kept_bytes = read_whole(kept, "crash.bin", SECTOR_BYTES * 2)
+    assert_eq(kept_bytes.len(), SECTOR_BYTES * 2)
+    kept_bytes.destroy()
+    kept.destroy()
+
+    let dropped = expect_sim(fs.crash_and_replay(8071, truncate_step, 1))
+    let dropped_bytes = read_whole(dropped, "crash.bin", 8)
+    assert_eq(dropped_bytes.len(), 0)
+    dropped_bytes.destroy()
+    dropped.destroy()
+}
+
+fn check_atomic_rename() -> void {
+    let fs = crash_baseline(8101)
+    defer fs.destroy()
+    expect_void(
+        fs.rename(PathView.posix("crash.bin"), PathView.posix("renamed.bin")),
+    )
+    let rename_step = fs.current_step()
+    assert_eq(fs.pending_metadata_count(), 1)
+
+    let before_sync = expect_sim(fs.crash_and_replay(8101, rename_step, ALL_4K_SECTORS))
+    let old_content = read_whole(before_sync, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(old_content, 0, SECTOR_BYTES * 2, 65)
+    old_content.destroy()
+    expect_error(
+        before_sync.open(PathView.posix("renamed.bin"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    before_sync.destroy()
+
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    expect_void(fs.sync_dir(root))
+    expect_void(fs.close_dir(root))
+    assert_eq(fs.pending_metadata_count(), 0)
+    let sync_step = fs.current_step()
+    let after_sync = expect_sim(fs.crash_and_replay(8101, sync_step, ALL_4K_SECTORS))
+    expect_error(
+        after_sync.open(PathView.posix("crash.bin"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    let new_content = read_whole(after_sync, "renamed.bin", SECTOR_BYTES * 2)
+    verify_fill(new_content, 0, SECTOR_BYTES * 2, 65)
+    new_content.destroy()
+    after_sync.destroy()
+
+    let dir_fs = expect_sim(SimFs.create(8111))
+    defer dir_fs.destroy()
+    expect_void(dir_fs.create_dir(PathView.posix("src")))
+    create_text_file(dir_fs, "src/item.txt", "directory")
+    expect_void(dir_fs.flush())
+    expect_void(
+        dir_fs.rename(PathView.posix("src"), PathView.posix("dst")),
+    )
+    let dir_rename_step = dir_fs.current_step()
+    let dir_before = expect_sim(
+        dir_fs.crash_and_replay(8111, dir_rename_step, ALL_4K_SECTORS),
+    )
+    assert_eq(file_text(dir_before, "src/item.txt", 16), "directory")
+    expect_error(
+        dir_before.open_dir(PathView.posix("dst")),
+        FsError.NotFound,
+    )
+    dir_before.destroy()
+
+    let dir_root = expect_dir(dir_fs.open_dir(PathView.posix(".")))
+    expect_void(dir_fs.sync_dir(dir_root))
+    expect_void(dir_fs.close_dir(dir_root))
+    let dir_sync_step = dir_fs.current_step()
+    let dir_after = expect_sim(
+        dir_fs.crash_and_replay(8111, dir_sync_step, ALL_4K_SECTORS),
+    )
+    expect_error(
+        dir_after.open_dir(PathView.posix("src")),
+        FsError.NotFound,
+    )
+    assert_eq(file_text(dir_after, "dst/item.txt", 16), "directory")
+    dir_after.destroy()
+}
+
+fn main() -> i64 {
+    check_capabilities_and_prng()
+    check_crud()
+    check_confinement()
+    check_issuer_isolation()
+    check_read_only()
+    check_faults_and_log()
+    check_4k_alignment()
+    check_crash_before_sync()
+    check_crash_after_sync()
+    check_namespace_durability()
+    check_truncate_replay()
+    check_atomic_rename()
+    println("dwu-069 fs sim crash replay PASS")
+    return 0
+}
