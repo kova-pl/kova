@@ -421,6 +421,11 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
     }
     let mut options = SqliteConfig.create(path)
     options.busy_timeout_ms = 1000
+    options.foreign_keys = true
+    options.synchronous = Some(SqliteSynchronous.Normal)
+    options.cache_size_kb = Some(64)
+    options.temp_store_memory = Some(true)
+    options.wal_autocheckpoint = Some(32)
     let pool = SqlitePool.open(options, 2) catch |error| {
         if let PoolErr[SqliteError].Driver(driver) = error { assert_msg(false, driver.message) }
         return fail_fixture[void]("open split SQLite pool")
@@ -465,8 +470,26 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
     assert_eq(checked(pool.with_reader[i64](second, sqlite_count), "second new WAL snapshot"), 2)
     checked(pool.release_reader(first), "return first WAL reader")
     checked(pool.discard_reader(second), "discard second WAL reader")
+
+    let dirty = checked(pool.acquire_writer(), "borrow SQLite writer to change pragmas")
+    checked(pool.with_writer[void](dirty, |db| {
+        let _ = checked(db.exec("CREATE TABLE parents(id INTEGER PRIMARY KEY); " ++
+            "CREATE TABLE children(parent_id INTEGER REFERENCES parents(id)); " ++
+            "PRAGMA foreign_keys=OFF; PRAGMA busy_timeout=0; PRAGMA synchronous=OFF; " ++
+            "PRAGMA cache_size=-16; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=0"), "change SQLite session pragmas")
+        assert_eq(checked(db.autocommit(), "check SQLite autocommit"), true)
+    }), "change pragmas on borrowed SQLite writer")
+    checked(pool.release_writer(dirty), "restore SQLite writer pragmas")
+    assert_eq(pool.stats().writer.idle, 1)
     let last = checked(pool.acquire_writer(), "writer after reset")
     assert_eq(checked(pool.with_writer[i64](last, sqlite_count), "verify rolled-back write"), 2)
+    checked(pool.with_writer[void](last, |db| {
+        db.exec("INSERT INTO children VALUES (99)") catch |error| {
+            assert_eq(error.kind, SqliteErrorKind.Constraint)
+            return
+        }
+        assert_msg(false, "recycled SQLite writer accepted an orphan row")
+    }), "verify foreign-key enforcement after reuse")
     checked(pool.discard_writer(last), "discard SQLite writer")
     checked(pool.close(), "close split SQLite pool")
 }

@@ -207,6 +207,40 @@ fn dsn_text(raw: ByteString, start: i64, end: i64, scratch: ByteBuffer, fold_cas
 }
 
 impl SqliteDb {
+    fn restore_pool_session(self, config: SqliteConfig) -> Result[void, SqliteError] {
+        try self.reset_session()
+        if !(try self.autocommit()) {
+            return Err(sqlite_error(SqliteErrorKind.Io, 1, "SQLite reset left a transaction open"))
+        }
+        try self.configure(config)
+        try self.verify_pragma("PRAGMA busy_timeout", config.busy_timeout_ms)
+        try self.verify_pragma("PRAGMA foreign_keys", if config.foreign_keys { 1 } else { 0 })
+        if let Some(mode) = config.synchronous {
+            try self.verify_pragma("PRAGMA synchronous", match mode {
+                SqliteSynchronous.Off => 0,
+                SqliteSynchronous.Normal => 1,
+                SqliteSynchronous.Full => 2,
+                SqliteSynchronous.Extra => 3,
+            })
+        }
+        if let Some(kb) = config.cache_size_kb { try self.verify_pragma("PRAGMA cache_size", -kb) }
+        if let Some(memory) = config.temp_store_memory {
+            try self.verify_pragma("PRAGMA temp_store", if memory { 2 } else { 1 })
+        }
+        if let Some(bytes) = config.mmap_size { try self.verify_pragma("PRAGMA mmap_size", bytes) }
+        if let Some(pages) = config.wal_autocheckpoint { try self.verify_pragma("PRAGMA wal_autocheckpoint", pages) }
+        return Ok(void)
+    }
+
+    fn verify_pragma(self, sql: String, expected: i64) -> Result[void, SqliteError] {
+        let rows = try self.pragma(sql)
+        defer rows.destroy()
+        if rows.get_i64(0, 0) != Some(expected) {
+            return Err(sqlite_error(SqliteErrorKind.Io, 1, "SQLite did not restore the configured pragma"))
+        }
+        return Ok(void)
+    }
+
     fn configure_pragmas(self, config: SqliteConfig) -> Result[void, SqliteError] {
         if let Some(mode) = config.synchronous {
             try self.command(match mode {
