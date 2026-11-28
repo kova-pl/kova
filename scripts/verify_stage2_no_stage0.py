@@ -21,7 +21,7 @@ PRODUCTION_LIBRARIES = {
     "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 STAGE0_OBJECT = re.compile(
-    r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp\.(?:o|obj)$",
+    r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader|c_interop_stage0)\.cpp\.(?:o|obj)$",
     re.IGNORECASE,
 )
 LIBRARY_FILE = re.compile(r"(?:\.dll\.a|\.a|\.lib|\.dylib|\.dll|\.so(?:\.[^/]+)?)$", re.IGNORECASE)
@@ -258,11 +258,12 @@ class SelfTests(unittest.TestCase):
                 self.audit(arg)
 
     def test_forbidden_object_in_nested_response(self):
-        (self.build_dir / "nested.rsp").write_text(
-            '"CMakeFiles/legacy library.dir/src/loader.cpp.o"', encoding="utf-8",
-        )
-        with self.assertRaisesRegex(AuditError, "forbidden Stage-0 object"):
-            self.audit("-Xlinker @nested.rsp")
+        for name in ("loader.cpp.o", "c_interop_stage0.cpp.obj"):
+            (self.build_dir / "nested.rsp").write_text(
+                f'"CMakeFiles/legacy library.dir/src/{name}"', encoding="utf-8",
+            )
+            with self.subTest(name=name), self.assertRaisesRegex(AuditError, "forbidden Stage-0 object"):
+                self.audit("-Xlinker @nested.rsp")
 
     def test_response_fails_closed(self):
         (self.build_dir / "cycle.rsp").write_text("@keel_backend_libs.rsp", encoding="utf-8")
