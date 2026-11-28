@@ -155,9 +155,13 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
         if (agent_stream) (void)stream.emit(event, JsonValue::object({{"message", JsonValue::string(last_notice)}}));
         else std::cerr << last_notice << '\n';
     };
+    using Clock = std::chrono::steady_clock;
+    auto active_until = Clock::time_point::min();
     while (!once && !stop_requested) {
         try {
             const auto refresh = engine.refresh();
+            if (refresh.path == dev::DevRefreshPath::Path0)
+                active_until = Clock::now() + std::chrono::seconds(1);
             if (refresh.path == dev::DevRefreshPath::PathA_LogicHotSwap)
                 notice("dev_refresh_pending", "Logic edit requires publishing a new dev host");
             else if (refresh.path == dev::DevRefreshPath::PathB_StateMigration)
@@ -166,7 +170,9 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
         } catch (const std::runtime_error& error) {
             notice("dev_refresh_error", error.what());
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        // Poll more often during a burst of saves, while retaining the idle interval.
+        const auto interval = Clock::now() < active_until ? 10 : 40;
+        std::this_thread::sleep_for(std::chrono::milliseconds(interval));
     }
     preview.stop();
     return 0;
