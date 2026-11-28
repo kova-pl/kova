@@ -243,6 +243,21 @@ fn kir_text_wrapper_tag(kind: i64, tag: i64) -> String {
     return if tag == 0 { "ok" } else { "err" }
 }
 
+// Bridge assigns union tags in enum declaration order. Typed Kovar IR
+// carries its own tags, so translate only at the legacy reader boundary.
+fn kir_text_union_member(text: KirText, ty: KirType, member: i64) -> i64 {
+    let types = text.mod.types
+    let selected = kir_symbol_key(kir_get_type(types, ty.args.index_get(member)).symbol)
+    let mut index = 0
+    let mut i = 0
+    while i < ty.args.len() {
+        let key = kir_symbol_key(kir_get_type(types, ty.args.index_get(i)).symbol)
+        if kir_order_bytes(key, selected) < 0 { index += 1 }
+        i += 1
+    }
+    return index
+}
+
 fn kir_text_variant(text: KirText, ty: KirType, tag: i64, member: i64) -> String {
     let prefix = if member < 0 { "variant:" } else { "errunion:" ++ i64_text(member) ++ ":" }
     return prefix ++ kir_text_name(text, ty.symbol) ++ ":" ++ i64_text(tag)
@@ -264,8 +279,8 @@ fn kir_text_tag(body: KirTextBody, input: KirType, operand: String) -> String {
             }
             let mut j = 0
             while j < en.variants.len() {
-                let member = if input.kind == KIR_T_ENUM { -1 } else { i }
-                let tag = if member < 0 { j } else { member }
+                let member = if input.kind == KIR_T_ENUM { -1 } else { kir_text_union_member(body.text, input, i) }
+                let tag = if member < 0 { j } else { i }
                 kir_text_arm(out, kir_text_variant(body.text, en, j, member), "(int " ++ i64_text(tag) ++ ")")
                 j += 1
             }
@@ -296,7 +311,7 @@ fn kir_text_payload(body: KirTextBody, inst: KirInstruction, input: KirType, val
         let end = if union { en.variants.len() } else { first + 1 }
         let mut i = first
         while i < end {
-            let member = if union { inst.index } else { -1 }
+            let member = if union { kir_text_union_member(text, input, inst.index) } else { -1 }
             let variant = en.variants.index_get(i)
             let pattern = buf_new()
             let product = buf_new()
@@ -355,7 +370,9 @@ fn kir_text_instruction(body: KirTextBody, inst: KirInstruction) -> String {
         let ty = kir_get_type(text.mod.types, inst.ty)
         return "(wrap " ++ kir_text_wrapper_tag(ty.kind, inst.index) ++ " " ++ kir_text_type(text, inst.ty) ++ args ++ ")"
     } else if op == KIR_OP_ERROR_WIDEN {
-        return "(widen " ++ kir_text_type(text, inst.ty) ++ " " ++ i64_text(inst.index) ++ args ++ ")"
+        let ty = kir_get_type(text.mod.types, inst.ty)
+        let member = kir_text_union_member(text, ty, inst.index)
+        return "(widen " ++ kir_text_type(text, inst.ty) ++ " " ++ i64_text(member) ++ args ++ ")"
     } else if op == KIR_OP_TAG || op == KIR_OP_PAYLOAD {
         let input = kir_get_type(text.mod.types, kir_op_type(inst, 0))
         let value = kir_text_operand(body, inst.operands.index_get(0))
