@@ -2,12 +2,12 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-compiler="${KEELC_BIN:-/Users/jihuayu/code/keel/build/keelc}"
+compiler="${KEELC_BIN:-keelc}"
 if ! compiler="$(command -v -- "$compiler")"; then
-    printf 'Cannot find keelc. Set KEELC_BIN to an executable compiler.\n' >&2
+    printf 'Cannot find keelc. Add it to PATH or set KEELC_BIN to an executable compiler.\n' >&2
     exit 1
 fi
-if [[ "$compiler" != /* ]]; then
+if [[ "$compiler" != /* && "$compiler" != [A-Za-z]:/* ]]; then
     compiler="$PWD/$compiler"
 fi
 cd -- "$suite_dir/../../.."
