@@ -1,0 +1,91 @@
+//! Free-function spelling for programs that do not import `std.err`.
+
+package tests.dwu_074_entry
+
+import std.err.request_isolation.entry.{isolate}
+import std.err.request_isolation.{CancelToken, RequestOutcome, RequestScope}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn trap_divide() -> Result[i64, i64] {
+    let value = 8 / 0
+    return Ok(value)
+}
+
+fn main() -> i64 {
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let completed = isolate(scope, token, || -> Result[i64, i64] {
+        return Ok(42)
+    },
+    )
+    match completed {
+        RequestOutcome.Ok(value) => {
+            require("entry ok", value == 42)
+        },
+        _ => {
+            require("entry ok outcome", false)
+        },
+    }
+
+    let failed = isolate(scope, token, || -> Result[i64, i64] {
+        return Err(7)
+    },
+    )
+    match failed {
+        RequestOutcome.HandlerFailed(error) => {
+            require("entry failure", error == 7)
+        },
+        _ => {
+            require("entry failure outcome", false)
+        },
+    }
+
+    let trapped = isolate(scope, token, || -> Result[i64, i64] {
+        return trap_divide()
+    },
+    )
+    match trapped {
+        RequestOutcome.FaultIsolated(info) => {
+            let matches = match info.kind {
+                TrapKind.DivByZero => true,
+                _ => false,
+            }
+            require("entry trap kind", matches)
+        },
+        _ => {
+            require("entry trap outcome", false)
+        },
+    }
+
+    require("entry cancel", token.cancel(19))
+    let canceled = isolate(scope, token, || -> Result[i64, i64] {
+        assert_msg(false, "entry canceled handler must not run")
+        return Ok(1)
+    },
+    )
+    match canceled {
+        RequestOutcome.Canceled(reason) => {
+            require("entry cancel reason", reason == 19)
+        },
+        _ => {
+            require("entry cancel outcome", false)
+        },
+    }
+
+    require("entry active zero", scope.active_count() == 0)
+    require("entry waiter zero", scope.waiter_count() == 0)
+    require("entry hook zero", scope.hook_count() == 0)
+    require("entry outcomes", scope.started_count() == scope.outcome_count())
+    require("entry token waiters", token.waiter_count() == 0)
+    token.destroy()
+    scope.destroy()
+    println("DWU 074 entry PASS")
+    println("skipped=0")
+    return 0
+}
