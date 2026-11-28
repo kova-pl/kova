@@ -1,42 +1,54 @@
 # Rooted OS `Fs`
 
-`std.fs.os.OsFs` implements the `std.fs.capability.Fs` contract over one
-trusted root directory. Paths passed to the capability are POSIX,
-backend-relative `PathView` values; they never name a host path directly.
+`std.fs.os.OsFs` implements the `std.fs.capability.Fs` contract over a trusted
+root directory. `OsFs.rooted` accepts a relative or absolute host path for that
+directory. The resulting capability accepts POSIX, root-relative `PathView`
+values and rejects absolute paths, parent components, empty paths, and NUL
+bytes.
 
 ## Confinement
 
-The backend holds a descriptor for the root directory. Each lookup duplicates
-that descriptor and walks one component at a time with
-`openat(..., O_NOFOLLOW)`, so:
+Each path lookup starts at the held root descriptor. Linux uses `openat2` with
+`RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and `RESOLVE_NO_XDEV`. macOS uses
+root-relative beneath and no-symlink lookup flags and checks the resolved
+object's volume and, for nested paths, its live path. Symlinks can be
+inspected with `metadata(path, false)`. Following one returns
+`FsError.SymlinkEscape`.
 
-- absolute paths and parent (`..`) components are rejected before lookup;
-- embedded NULs, empty paths and non-POSIX path styles are rejected;
-- intermediate and final symlinks are rejected with `FsError.SymlinkEscape`;
-- mutations use the same parent descriptors as lookup (`mkdirat`,
-  `unlinkat`, and `renameat`) rather than re-joining a host path;
-- directory and file device changes beneath the root are rejected with
-  `FsError.CrossMount`.
-
-The backend targets POSIX systems that provide `openat`, `pread`, `pwrite`,
-and directory `fsync`.
+File creation, directory creation, removal, and rename are supported for
+direct children of the root. Nested name changes return `FsError.Unsupported`
+when they would require acting through a movable parent descriptor. Existing
+nested files and directories support lookup and handle-based I/O. File
+truncation happens on the validated file descriptor. Rename uses an atomic
+no-replace operation and returns `FsError.AlreadyExists` for an occupied
+destination.
 
 ## Handles and limits
 
-`File` and `Dir` values are opaque tokens issued by one `OsFs` instance.
-Handles capture read/write rights at open time and become `FsError.Closed` at
-close. `read_dir` takes a bounded snapshot with `ReadDirBuilder`; it returns
-`FsError.LimitExceeded` instead of truncating an oversized directory.
+`File` and `Dir` are opaque tokens issued by one backend. File tokens retain
+the access rights granted at open. `read_at` returns an owned buffer,
+including for empty reads. `read_dir` returns a move-only snapshot or an
+error if the directory exceeds the caller's entry limit or enumeration fails.
 
-`OsFs.destroy` closes the root descriptor and every handle still open in the
-captured backend value. Callers should close handles promptly and destroy the
-backend after their last operation.
-
-## Capabilities
+`OsFs.close` and `OsFs.destroy` close the root and all outstanding handles.
+Either call invalidates every copy of the backend. Calls through a closed
+backend return `FsError.Closed`, and its operation capabilities are disabled.
 
 `capabilities` reflects the runtime's current `FS_READ` and `FS_WRITE` bits.
-Read operations are rejected with `FsError.Unsupported` when read access is
-absent. Writes and mutations return `FsError.ReadOnly` without write access.
+Read operations return `FsError.Unsupported` when read access is absent.
+Writes and mutations return `FsError.ReadOnly` without write access.
+
+## Native build
+
+Compile the companion C source with the target's C compiler and link the
+object into the Keel executable. Linux requires a kernel with `openat2` and
+a C toolchain with the Linux UAPI headers. macOS requires the beneath and
+no-symlink lookup flags exposed by the SDK and kernel.
+
+```sh
+cc -std=c11 -pthread -c std/fs/os/native.c -o os_fs.o
+keelc run main.keel --link-lib="$PWD/os_fs.o"
+```
 
 ## Example
 

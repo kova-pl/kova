@@ -1,9 +1,7 @@
 //! Rooted POSIX filesystem backend for the `std.fs.capability.Fs` contract.
 //!
-//! Every lookup starts at a held root directory descriptor and walks one
-//! component at a time with `openat(..., O_NOFOLLOW)`. Absolute paths, parent
-//! components, embedded NULs and symlinks are rejected before a mutation can
-//! affect the host filesystem.
+//! Native lookups resolve from the held root descriptor. Operations that
+//! change a name require a direct child of that root.
 
 package std.fs.os
 
@@ -28,30 +26,45 @@ import std.internal.rt.{
     keel_buf_free,
     keel_buf_new,
     keel_buf_push_byte,
-    keel_bytes_at,
-    keel_bytes_data,
     keel_bytes_commit,
-    keel_str_address,
     keel_str_byte_at,
     keel_str_byte_len,
 }
 import std.path.components.{Component, PathStyle, PathView}
 
-extern "c" fn openat(dir: i32, path: String, flags: i32, mode: i32) -> i32
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn pread(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> i64
 extern "c" fn pwrite(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> i64
-extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
 extern "c" fn fsync(fd: i32) -> i32
-extern "c" fn fstat(fd: i32, status: *mut u8) -> i32
-extern "c" fn fchmod(fd: i32, mode: i32) -> i32
-extern "c" fn mkdirat(dir: i32, path: String, mode: i32) -> i32
-extern "c" fn unlinkat(dir: i32, path: String, flags: i32) -> i32
-extern "c" fn renameat(old_dir: i32, old_path: String, new_dir: i32, new_path: String) -> i32
-extern "c" fn fdopendir(fd: i32) -> i64
-extern "c" fn readdir(stream: i64) -> i64
-extern "c" fn closedir(stream: i64) -> i32
 extern "c" fn keel_cap_require(bit: u64) -> bool
+
+extern "c" fn keel_confined_fs_register() -> i64
+extern "c" fn keel_confined_fs_enter(id: i64) -> bool
+extern "c" fn keel_confined_fs_leave() -> void
+extern "c" fn keel_confined_fs_retire(id: i64) -> void
+extern "c" fn keel_confined_fs_token() -> i64
+extern "c" fn keel_confined_fs_root(root: String) -> i32
+extern "c" fn keel_confined_fs_open_dir(root: i32, path: String) -> i32
+extern "c" fn keel_confined_fs_open_file(
+    root: i32,
+    path: String,
+    read: bool,
+    write: bool,
+    create: bool,
+    exclusive: bool,
+    truncate: bool,
+) -> i32
+extern "c" fn keel_confined_fs_file_size(fd: i32) -> i64
+extern "c" fn keel_confined_fs_metadata(root: i32, path: String, size: *mut u8) -> i32
+extern "c" fn keel_confined_fs_create_dir(root: i32, path: String) -> i32
+extern "c" fn keel_confined_fs_remove(root: i32, path: String, directory: bool) -> i32
+extern "c" fn keel_confined_fs_rename(root: i32, from: String, to: String) -> i32
+extern "c" fn keel_confined_fs_dir_stream(dir: i32) -> i64
+extern "c" fn keel_confined_fs_next(stream: i64) -> i64
+extern "c" fn keel_confined_fs_end(stream: i64) -> void
+extern "c" fn keel_confined_fs_entry_name(entry: i64) -> i64
+extern "c" fn keel_confined_fs_entry_name_len(entry: i64) -> i64
+extern "c" fn keel_confined_fs_entry_kind(dir: i32, entry: i64) -> i32
 
 @cfg(target_os: "macos")
 extern "c" fn __error() -> i64
@@ -87,90 +100,21 @@ fn errno_name_too_long() -> i64 { return 63 }
 @cfg(target_os: "linux")
 fn errno_name_too_long() -> i64 { return 36 }
 
-fn o_rdonly() -> i32 { return 0 }
-fn o_wronly() -> i32 { return 1 }
-fn o_rdwr() -> i32 { return 2 }
-
 @cfg(target_os: "macos")
-fn o_nonblock() -> i32 { return 0x4 }
-
-@cfg(target_os: "linux")
-fn o_nonblock() -> i32 { return 0x800 }
-
-@cfg(target_os: "macos")
-fn o_nofollow() -> i32 { return 0x100 }
-
-@cfg(target_os: "linux")
-fn o_nofollow() -> i32 { return 0x20000 }
-
-@cfg(target_os: "macos")
-fn o_directory() -> i32 { return 0x100000 }
-
-@cfg(target_os: "linux")
-fn o_directory() -> i32 { return 0x10000 }
-
-@cfg(target_os: "macos")
-fn o_cloexec() -> i32 { return 0x1000000 }
-
-@cfg(target_os: "linux")
-fn o_cloexec() -> i32 { return 0x80000 }
-
-@cfg(target_os: "macos")
-fn o_creat() -> i32 { return 0x200 }
-
-@cfg(target_os: "linux")
-fn o_creat() -> i32 { return 0x40 }
-
-@cfg(target_os: "macos")
-fn o_truncate() -> i32 { return 0x400 }
-
-@cfg(target_os: "linux")
-fn o_truncate() -> i32 { return 0x200 }
-
-@cfg(target_os: "macos")
-fn o_exclusive() -> i32 { return 0x800 }
-
-@cfg(target_os: "linux")
-fn o_exclusive() -> i32 { return 0x80 }
-
-@cfg(target_os: "macos")
-fn at_remove_dir() -> i32 { return 0x80 }
-
-@cfg(target_os: "linux")
-fn at_remove_dir() -> i32 { return 0x200 }
-
-@cfg(target_os: "macos")
-fn dirent_type_offset() -> i64 { return 20 }
-
-@cfg(target_os: "linux")
-fn dirent_type_offset() -> i64 { return 18 }
-
-@cfg(target_os: "macos")
-fn dirent_name_offset() -> i64 { return 21 }
-
-@cfg(target_os: "linux")
-fn dirent_name_offset() -> i64 { return 19 }
-
-fn dirent_type(address: i64) -> i64 {
-    return unsafe { ptr_load[u8](address, dirent_type_offset()) } as i64
-}
-
-@cfg(target_os: "macos")
-fn dirent_name_length(address: i64) -> i64 {
-    let low = unsafe { ptr_load[u8](address, 18) } as i64
-    let high = unsafe { ptr_load[u8](address, 19) } as i64
-    return low | (high << 8)
+fn unsupported_errno(status: i64) -> bool {
+    return status == 45 || status == 78 || status == 102
 }
 
 @cfg(target_os: "linux")
-fn dirent_name_length(address: i64) -> i64 {
-    let start = dirent_name_offset()
-    let mut length = 0
-    while unsafe { ptr_load[u8](address, start + length) } != 0 {
-        length += 1
-    }
-    return length
+fn unsupported_errno(status: i64) -> bool {
+    return status == 38 || status == 95
 }
+
+@cfg(target_os: "macos")
+fn escape_errno(status: i64) -> bool { return status == 107 }
+
+@cfg(target_os: "linux")
+fn escape_errno(status: i64) -> bool { return status == 11 }
 
 fn os_text_len(text: String) -> i64 {
     return unsafe { keel_str_byte_len(text) }
@@ -213,32 +157,16 @@ fn os_error(status: i64) -> FsError {
     if status == 27 { return FsError.LimitExceeded }
     if status == 28 { return FsError.LimitExceeded }
     if status == 30 { return FsError.ReadOnly }
-    if status == 36 { return FsError.LimitExceeded }
     if status == errno_loop() { return FsError.SymlinkEscape }
     if status == errno_not_empty() { return FsError.DirectoryNotEmpty }
     if status == errno_name_too_long() { return FsError.InvalidPath }
     return FsError.Io
 }
 
-fn open_error(status: i64) -> FsError {
-    if status == 2 { return FsError.NotFound }
-    if status == 13 || status == 1 { return FsError.PermissionDenied }
-    if status == 17 { return FsError.AlreadyExists }
-    if status == 20 { return FsError.NotADirectory }
-    if status == 21 { return FsError.NotAFile }
-    if status == 30 { return FsError.ReadOnly }
-    if status == errno_loop() { return FsError.SymlinkEscape }
-    if status == errno_name_too_long() { return FsError.InvalidPath }
-    return FsError.Io
-}
-
-fn lookup_error(status: i64) -> FsError {
-    if status == 2 { return FsError.NotFound }
-    if status == 13 || status == 1 { return FsError.PermissionDenied }
-    if status == 20 { return FsError.NotADirectory }
-    if status == errno_loop() { return FsError.SymlinkEscape }
-    if status == errno_name_too_long() { return FsError.InvalidPath }
-    return FsError.Io
+fn path_error(status: i64) -> FsError {
+    if unsupported_errno(status) { return FsError.Unsupported }
+    if escape_errno(status) { return FsError.PathEscape }
+    return os_error(status)
 }
 
 fn write_error(status: i64) -> FsError {
@@ -286,27 +214,6 @@ fn os_normalize_path(path: PathView) -> Result[String, FsError] {
     return Ok(relative)
 }
 
-fn parent_path(path: String) -> String {
-    let size = os_text_len(path)
-    let mut slash = size
-    while slash > 0 && os_text_byte(path, slash - 1) != 47 {
-        slash -= 1
-    }
-    if slash == 0 {
-        return "."
-    }
-    return os_text_slice(path, 0, slash - 1)
-}
-
-fn leaf_path(path: String) -> String {
-    let size = os_text_len(path)
-    let mut slash = size
-    while slash > 0 && os_text_byte(path, slash - 1) != 47 {
-        slash -= 1
-    }
-    return os_text_slice(path, slash, size)
-}
-
 fn is_descendant(path: String, parent: String) -> bool {
     if parent == "." {
         return path != "."
@@ -341,62 +248,17 @@ fn text_from_utf8_bytes(address: i64, length: i64) -> String {
     return result
 }
 
-fn token_mix(seed: i64, sequence: i64) -> i64 {
-    let mut value = (seed as u64) ^
-    (sequence as u64).wrapping_mul(6364136223846793005 as u64)
-    value ^= value >> 27
-    value = value.wrapping_mul(1442695040888963407 as u64)
-    value ^= value >> 31
-    if value == 0 {
-        return 1
-    }
-    return value as i64
-}
-
-@cfg(target_os: "macos")
-fn stat_device(storage: ByteBuffer) -> i64 {
-    return stat_device_word(storage) & 4294967295
-}
-
-@cfg(target_os: "linux")
-fn stat_device(storage: ByteBuffer) -> i64 {
-    return stat_device_word(storage)
-}
-
-fn stat_device_word(storage: ByteBuffer) -> i64 {
-    let handle = storage.runtime_handle()
-    let mut value = 0 as u64
-    let mut index = 0
-    while index < 8 {
-        let byte = unsafe { keel_bytes_at(handle, index) } as u64
-        value |= byte << ((index * 8) as u64)
-        index += 1
-    }
-    return value as i64
-}
-
-fn fd_device(fd: i32) -> Result[i64, FsError] {
-    let storage = Bytes.with_capacity(256) catch |_| { return Err(FsError.Io) }
-    defer storage.destroy()
-    storage.set_len(256)
-    let address = unsafe { keel_bytes_data(storage.runtime_handle()) }
-    if unsafe { fstat(fd, address) } != 0 {
-        return Err(os_error(errno_read()))
-    }
-    return Ok(stat_device(storage))
-}
-
 fn entry_less(left: DirEntry, right: DirEntry) -> bool {
     return os_text_less(left.name, right.name)
 }
 
-enum EntryProbe {
-    File,
-    Directory,
-    Symlink,
-    Missing,
-    Denied,
-    Failed,
+fn entry_kind(kind: i32) -> FileKind {
+    return match kind {
+        1 => FileKind.File,
+        2 => FileKind.Directory,
+        3 => FileKind.Symlink,
+        _ => FileKind.Other,
+    }
 }
 
 struct FileHandle {
@@ -415,11 +277,9 @@ struct DirHandle {
 
 pub struct OsFs {
     root_fd: i32,
-    root_device: i64,
-    seed: i64,
+    id: i64,
     file_handles: Vec[FileHandle],
     dir_handles: Vec[DirHandle],
-    closed: bool,
 }
 
 fn cap_read() -> bool {
@@ -435,31 +295,58 @@ impl OsFs {
         if !cap_read() && !cap_write() {
             return Err(FsError.PermissionDenied)
         }
-        let root_fd = unsafe {
-            openat(-2, root, o_rdonly() | o_directory() | o_nofollow() | o_cloexec(), 0)
+        let size = os_text_len(root)
+        if size == 0 {
+            return Err(FsError.InvalidPath)
         }
+        let mut index = 0
+        while index < size {
+            if os_text_byte(root, index) == 0 {
+                return Err(FsError.InvalidPath)
+            }
+            index += 1
+        }
+        let root_fd = unsafe { keel_confined_fs_root(root) }
         if root_fd < 0 {
-            return Err(lookup_error(errno_read()))
+            return Err(path_error(errno_read()))
         }
-        let root_fd = root_fd as i32
-        let root_device = fd_device(root_fd) catch |error| {
+        let files = match Vec[FileHandle].try_owned_with_capacity(0) {
+            Some(value) => value,
+            None => {
+                close_fd(root_fd)
+                return Err(FsError.LimitExceeded)
+            },
+        }
+        let dirs = match Vec[DirHandle].try_owned_with_capacity(0) {
+            Some(value) => value,
+            None => {
+                files.destroy()
+                close_fd(root_fd)
+                return Err(FsError.LimitExceeded)
+            },
+        }
+        let id = unsafe { keel_confined_fs_register() }
+        if id == 0 {
+            dirs.destroy()
+            files.destroy()
             close_fd(root_fd)
-            return Err(error)
+            return Err(FsError.LimitExceeded)
         }
-        let seed = token_mix(root_fd as i64, unsafe { keel_str_address(root) })
         return Ok(OsFs {
             root_fd: root_fd,
-            root_device: root_device,
-            seed: seed,
-            file_handles: Vec[FileHandle].create(),
-            dir_handles: Vec[DirHandle].create(),
-            closed: false,
+            id: id,
+            file_handles: files,
+            dir_handles: dirs,
         })
     }
 
-    fn capabilities_now(self) -> FsCapabilities {
-        let read = cap_read()
-        let write = cap_write()
+    fn enter(self) -> bool {
+        return unsafe { keel_confined_fs_enter(self.id) }
+    }
+
+    fn capabilities_now(active: bool) -> FsCapabilities {
+        let read = active && cap_read()
+        let write = active && cap_write()
         return FsCapabilities {
             open_read: read,
             open_write: write,
@@ -475,10 +362,6 @@ impl OsFs {
             sync_file: read || write,
             sync_dir: read,
         }
-    }
-
-    fn issue_token(self) -> i64 {
-        return token_mix(self.seed, self.file_handles.len() + self.dir_handles.len() + 1)
     }
 
     fn file_slot(self, file: File) -> Result[i64, FsError] {
@@ -519,209 +402,59 @@ impl OsFs {
         return Err(FsError.InvalidHandle)
     }
 
-    fn duplicate_root(self) -> Result[i32, FsError] {
-        let fd = unsafe {
-            openat(
-                self.root_fd,
-                ".",
-                o_rdonly() | o_directory() | o_nofollow() | o_cloexec(),
-                0,
-            )
-        }
-        if fd < 0 {
-            return Err(os_error(errno_read()))
-        }
-        return Ok(fd as i32)
-    }
-
-    fn open_subdir(self, path: String) -> Result[i32, FsError] {
-        let mut fd = try self.duplicate_root()
-        if path == "." {
-            return Ok(fd)
-        }
-        let size = os_text_len(path)
-        let mut start = 0
-        while start < size {
-            let mut end = start
-            while end < size && os_text_byte(path, end) != 47 {
-                end += 1
-            }
-            if end > start {
-                let name = os_text_slice(path, start, end)
-                let next = unsafe {
-                    openat(
-                        fd,
-                        name,
-                        o_rdonly() | o_directory() | o_nofollow() | o_cloexec(),
-                        0,
-                    )
-                }
-                let status = errno_read()
-                if next < 0 {
-                    let error = self.directory_error(fd, name, status)
-                    close_fd(fd)
-                    return Err(error)
-                }
-                let device = fd_device(next as i32) catch |error| {
-                    close_fd(next as i32)
-                    close_fd(fd)
-                    return Err(error)
-                }
-                if device != self.root_device {
-                    close_fd(next as i32)
-                    close_fd(fd)
-                    return Err(FsError.CrossMount)
-                }
-                close_fd(fd)
-                fd = next as i32
-            }
-            start = end + 1
-        }
-        return Ok(fd)
-    }
-
-    fn open_parent(self, path: String) -> Result[i32, FsError] {
-        return self.open_subdir(parent_path(path))
-    }
-
-    fn directory_error(self, parent: i32, name: String, status: i64) -> FsError {
-        if status != 20 {
-            return lookup_error(status)
-        }
-        let probe = unsafe {
-            openat(
-                parent,
-                name,
-                o_rdonly() | o_nofollow() | o_nonblock() | o_cloexec(),
-                0,
-            )
-        }
-        if probe >= 0 {
-            close_fd(probe as i32)
-            return FsError.NotADirectory
-        }
-        return lookup_error(errno_read())
-    }
-
-    fn probe_entry(self, parent: i32, name: String) -> EntryProbe {
-        let directory = unsafe {
-            openat(
-                parent,
-                name,
-                o_rdonly() | o_directory() | o_nofollow() | o_cloexec(),
-                0,
-            )
-        }
-        if directory >= 0 {
-            close_fd(directory as i32)
-            return EntryProbe.Directory
-        }
-        let directory_error = errno_read()
-        let file = unsafe {
-            openat(
-                parent,
-                name,
-                o_rdonly() | o_nofollow() | o_nonblock() | o_cloexec(),
-                0,
-            )
-        }
-        if file >= 0 {
-            close_fd(file as i32)
-            return EntryProbe.File
-        }
-        let file_error = errno_read()
-        if directory_error == errno_loop() || file_error == errno_loop() {
-            return EntryProbe.Symlink
-        }
-        if file_error == 2 {
-            return EntryProbe.Missing
-        }
-        if file_error == 13 || file_error == 1 {
-            return EntryProbe.Denied
-        }
-        return EntryProbe.Failed
-    }
-
-    fn probe_kind(self, parent: i32, name: String) -> FileKind {
-        return match self.probe_entry(parent, name) {
-            EntryProbe.File => FileKind.File,
-            EntryProbe.Directory => FileKind.Directory,
-            EntryProbe.Symlink => FileKind.Symlink,
-            EntryProbe.Missing => FileKind.Other,
-            EntryProbe.Denied => FileKind.Other,
-            EntryProbe.Failed => FileKind.Other,
-        }
-    }
-
     fn file_size(fd: i32) -> Result[i64, FsError] {
-        let size = unsafe { lseek(fd, 0, 2) }
+        let size = unsafe { keel_confined_fs_file_size(fd) }
         if size < 0 {
             return Err(os_error(errno_read()))
         }
         return Ok(size)
     }
 
-    fn add_file_handle(self, fd: i32, readable: bool, writable: bool) -> Result[File, FsError] {
-        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
-            close_fd(fd)
-            return Err(FsError.LimitExceeded)
+    fn remove(self, path: PathView, directory: bool) -> Result[void, FsError] {
+        if !self.enter() {
+            return Err(FsError.Closed)
         }
-        let token = self.issue_token()
-        self.file_handles.push(FileHandle {
-            token: token,
-            fd: fd,
-            readable: readable,
-            writable: writable,
-            closed: false,
-        })
-        return Ok(File.from_token(token))
-    }
-
-    fn add_dir_handle(self, fd: i32) -> Result[Dir, FsError] {
-        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
-            close_fd(fd)
-            return Err(FsError.LimitExceeded)
+        defer unsafe { keel_confined_fs_leave() }
+        if !cap_write() {
+            return Err(FsError.ReadOnly)
         }
-        let token = self.issue_token()
-        self.dir_handles.push(DirHandle {
-            token: token,
-            fd: fd,
-            closed: false,
-        })
-        return Ok(Dir.from_token(token))
+        let relative = try os_normalize_path(path)
+        if relative == "." {
+            return Err(FsError.PermissionDenied)
+        }
+        if unsafe { keel_confined_fs_remove(self.root_fd, relative, directory) } != 0 {
+            return Err(path_error(errno_read()))
+        }
+        return Ok(void)
     }
 
     pub fn destroy(self) -> void {
-        if self.closed {
+        if !self.enter() {
             return
         }
+        defer unsafe { keel_confined_fs_leave() }
+        unsafe { keel_confined_fs_retire(self.id) }
         let files = self.file_handles
         let dirs = self.dir_handles
         let mut file_index = 0
         while file_index < files.len() {
-            let mut handle = match files.get(file_index) {
+            let handle = match files.get(file_index) {
                 Some(value) => value,
                 None => { break },
             }
             if !handle.closed {
                 close_fd(handle.fd)
-                handle.closed = true
-                handle.fd = -1
-                files.set(file_index, handle)
             }
             file_index += 1
         }
         let mut dir_index = 0
         while dir_index < dirs.len() {
-            let mut handle = match dirs.get(dir_index) {
+            let handle = match dirs.get(dir_index) {
                 Some(value) => value,
                 None => { break },
             }
             if !handle.closed {
                 close_fd(handle.fd)
-                handle.closed = true
-                handle.fd = -1
-                dirs.set(dir_index, handle)
             }
             dir_index += 1
         }
@@ -745,112 +478,92 @@ pub fn open_root(root: String) -> Result[OsFs, FsError] {
 
 impl Fs for OsFs {
     pub fn capabilities(self) -> FsCapabilities {
-        return self.capabilities_now()
+        let active = self.enter()
+        if active {
+            unsafe { keel_confined_fs_leave() }
+        }
+        return OsFs.capabilities_now(active)
     }
 
     pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
-        let backend = self
-        if backend.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !options.is_valid() {
             return Err(FsError.InvalidOptions)
         }
-        let caps = backend.capabilities_now()
+        let caps = OsFs.capabilities_now(true)
         if options.read && !caps.open_read {
             return Err(FsError.Unsupported)
         }
-        if options.needs_write() {
-            if caps.is_read_only() {
-                return Err(FsError.ReadOnly)
-            }
-            if !caps.open_write {
-                return Err(FsError.Unsupported)
-            }
-        }
-        if !options.read && !options.write {
-            return Err(FsError.InvalidOptions)
+        if options.needs_write() && !caps.open_write {
+            return Err(FsError.ReadOnly)
         }
         let relative = try os_normalize_path(path)
         if relative == "." {
             return Err(FsError.NotAFile)
         }
-        let parent = try backend.open_parent(relative)
-        defer close_fd(parent)
-        let name = leaf_path(relative)
-        let probe = backend.probe_entry(parent, name)
-        if probe == EntryProbe.Symlink {
-            return Err(FsError.SymlinkEscape)
+        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
         }
-        if probe == EntryProbe.Directory || probe == EntryProbe.Failed {
-            return Err(FsError.NotAFile)
+        let token = unsafe { keel_confined_fs_token() }
+        if token == 0 {
+            return Err(FsError.LimitExceeded)
         }
-        if probe == EntryProbe.Denied {
-            return Err(FsError.PermissionDenied)
+        let fd = unsafe {
+            keel_confined_fs_open_file(
+                self.root_fd,
+                relative,
+                options.read,
+                options.write,
+                options.create,
+                options.exclusive,
+                options.truncate,
+            )
         }
-        if probe == EntryProbe.Missing && !options.create {
-            return Err(FsError.NotFound)
-        }
-        if options.exclusive && probe != EntryProbe.Missing {
-            return Err(FsError.AlreadyExists)
-        }
-
-        let mut flags = if options.read && options.write {
-            o_rdwr()
-        } else if options.write {
-            o_wronly()
-        } else {
-            o_rdonly()
-        }
-        flags |= o_nofollow() | o_nonblock() | o_cloexec()
-        if options.create {
-            flags |= o_creat()
-        }
-        if options.exclusive {
-            flags |= o_exclusive()
-        }
-        if options.truncate {
-            flags |= o_truncate()
-        }
-        let created = probe == EntryProbe.Missing && options.create
-        let fd = unsafe { openat(parent, name, flags, 0o600) }
         if fd < 0 {
-            return Err(open_error(errno_read()))
+            return Err(path_error(errno_read()))
         }
-        let device = fd_device(fd as i32) catch |error| {
-            close_fd(fd as i32)
-            return Err(error)
-        }
-        if device != backend.root_device {
-            close_fd(fd as i32)
-            return Err(FsError.CrossMount)
-        }
-        if created {
-            if unsafe { fchmod(fd, 0o600) } != 0 {
-                let status = errno_read()
-                close_fd(fd)
-                return Err(open_error(status))
-            }
-        }
-        return backend.add_file_handle(fd as i32, options.read, options.write)
+        self.file_handles.push(FileHandle {
+            token: token,
+            fd: fd,
+            readable: options.read,
+            writable: options.write,
+            closed: false,
+        })
+        return Ok(File.from_token(token))
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
         let relative = try os_normalize_path(path)
-        let fd = try self.open_subdir(relative)
-        return self.add_dir_handle(fd)
+        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let token = unsafe { keel_confined_fs_token() }
+        if token == 0 {
+            return Err(FsError.LimitExceeded)
+        }
+        let fd = unsafe { keel_confined_fs_open_dir(self.root_fd, relative) }
+        if fd < 0 {
+            return Err(path_error(errno_read()))
+        }
+        self.dir_handles.push(DirHandle { token: token, fd: fd, closed: false })
+        return Ok(Dir.from_token(token))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
@@ -862,54 +575,37 @@ impl Fs for OsFs {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
         }
-        let duplicate = unsafe {
-            openat(
-                handle.fd,
-                ".",
-                o_rdonly() | o_directory() | o_nofollow() | o_cloexec(),
-                0,
-            )
-        }
-        if duplicate < 0 {
-            return Err(os_error(errno_read()))
-        }
-        let stream = unsafe { fdopendir(duplicate as i32) }
+        let stream = unsafe { keel_confined_fs_dir_stream(handle.fd) }
         if stream == 0 {
-            close_fd(duplicate as i32)
             return Err(os_error(errno_read()))
         }
-        defer { let _ = unsafe { closedir(stream) } }
+        defer unsafe { keel_confined_fs_end(stream) }
 
         let entries = Vec[DirEntry].create()
         defer entries.destroy()
         while true {
-            let address = unsafe { readdir(stream) }
+            let address = unsafe { keel_confined_fs_next(stream) }
             if address == 0 {
+                let status = errno_read()
+                if status != 0 {
+                    return Err(os_error(status))
+                }
                 break
             }
-            let name_len = dirent_name_length(address)
-            let name_start = address + dirent_name_offset()
+            let name_start = unsafe { keel_confined_fs_entry_name(address) }
+            let name_len = unsafe { keel_confined_fs_entry_name_len(address) }
             let name = text_from_utf8_bytes(name_start, name_len)
             if name == "." || name == ".." {
                 continue
             }
-            if entries.len() >= max_entries {
+            if entries.len() >= max_entries || !entries.try_reserve(entries.len() + 1) {
                 return Err(FsError.LimitExceeded)
             }
-            if !entries.try_reserve(entries.len() + 1) {
-                return Err(FsError.LimitExceeded)
+            let kind = unsafe { keel_confined_fs_entry_kind(handle.fd, address) }
+            if kind < 0 {
+                return Err(os_error(errno_read()))
             }
-            let kind = match dirent_type(address) {
-                4 => FileKind.Directory,
-                8 => FileKind.File,
-                10 => FileKind.Symlink,
-                0 => self.probe_kind(handle.fd, name),
-                _ => FileKind.Other,
-            }
-            entries.push(DirEntry { name: name, kind: kind })
-        }
-        if entries.len() > max_entries {
-            return Err(FsError.LimitExceeded)
+            entries.push(DirEntry { name: name, kind: entry_kind(kind) })
         }
         entries.sort_by(entry_less)
         let mut builder = try ReadDirBuilder.create(max_entries)
@@ -936,55 +632,34 @@ impl Fs for OsFs {
         path: PathView,
         follow_symlinks: bool,
     ) -> Result[Metadata, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
         let relative = try os_normalize_path(path)
-        if relative == "." {
-            return Ok(Metadata { kind: FileKind.Directory, len: 0 })
+        let size = Bytes.with_capacity(8) catch |_| { return Err(FsError.LimitExceeded) }
+        defer size.destroy()
+        let address = size.as_mut_ptr()
+        let status = unsafe { keel_confined_fs_metadata(self.root_fd, relative, address) }
+        if status < 0 {
+            return Err(path_error(errno_read()))
         }
-        let parent = try self.open_parent(relative)
-        defer close_fd(parent)
-        let name = leaf_path(relative)
-        match self.probe_entry(parent, name) {
-            EntryProbe.Directory => {
-                return Ok(Metadata { kind: FileKind.Directory, len: 0 })
-            },
-            EntryProbe.File => {
-                let fd = unsafe {
-                    openat(
-                        parent,
-                        name,
-                        o_rdonly() | o_nofollow() | o_nonblock() | o_cloexec(),
-                        0,
-                    )
-                }
-                if fd < 0 {
-                    return Err(open_error(errno_read()))
-                }
-                defer close_fd(fd as i32)
-                let size = try OsFs.file_size(fd as i32)
-                return Ok(Metadata { kind: FileKind.File, len: size as u64 })
-            },
-            EntryProbe.Symlink => {
-                if follow_symlinks {
-                    return Err(FsError.SymlinkEscape)
-                }
-                return Ok(Metadata { kind: FileKind.Symlink, len: 0 })
-            },
-            EntryProbe.Missing => { return Err(FsError.NotFound) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
+        let kind = entry_kind(status)
+        if kind == FileKind.Symlink && follow_symlinks {
+            return Err(FsError.SymlinkEscape)
         }
+        let len = unsafe { * (address as *mut u64) }
+        return Ok(Metadata { kind: kind, len: len })
     }
 
     pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
@@ -992,82 +667,25 @@ impl Fs for OsFs {
         if relative == "." {
             return Err(FsError.AlreadyExists)
         }
-        let parent = try self.open_parent(relative)
-        defer close_fd(parent)
-        let name = leaf_path(relative)
-        match self.probe_entry(parent, name) {
-            EntryProbe.Missing => {},
-            EntryProbe.Symlink => { return Err(FsError.SymlinkEscape) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
-            _ => { return Err(FsError.AlreadyExists) },
-        }
-        if unsafe { mkdirat(parent, name, 0o700) } != 0 {
-            return Err(open_error(errno_read()))
+        if unsafe { keel_confined_fs_create_dir(self.root_fd, relative) } != 0 {
+            return Err(path_error(errno_read()))
         }
         return Ok(void)
     }
 
     pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
-        if self.closed {
-            return Err(FsError.Closed)
-        }
-        if !cap_write() {
-            return Err(FsError.ReadOnly)
-        }
-        let relative = try os_normalize_path(path)
-        if relative == "." {
-            return Err(FsError.PermissionDenied)
-        }
-        let parent = try self.open_parent(relative)
-        defer close_fd(parent)
-        let name = leaf_path(relative)
-        match self.probe_entry(parent, name) {
-            EntryProbe.File => {},
-            EntryProbe.Symlink => { return Err(FsError.SymlinkEscape) },
-            EntryProbe.Directory => { return Err(FsError.NotAFile) },
-            EntryProbe.Missing => { return Err(FsError.NotFound) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
-        }
-        if unsafe { unlinkat(parent, name, 0) } != 0 {
-            return Err(os_error(errno_read()))
-        }
-        return Ok(void)
+        return self.remove(path, false)
     }
 
     pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
-        if self.closed {
-            return Err(FsError.Closed)
-        }
-        if !cap_write() {
-            return Err(FsError.ReadOnly)
-        }
-        let relative = try os_normalize_path(path)
-        if relative == "." {
-            return Err(FsError.PermissionDenied)
-        }
-        let parent = try self.open_parent(relative)
-        defer close_fd(parent)
-        let name = leaf_path(relative)
-        match self.probe_entry(parent, name) {
-            EntryProbe.Directory => {},
-            EntryProbe.Symlink => { return Err(FsError.SymlinkEscape) },
-            EntryProbe.File => { return Err(FsError.NotADirectory) },
-            EntryProbe.Missing => { return Err(FsError.NotFound) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
-        }
-        if unsafe { unlinkat(parent, name, at_remove_dir()) } != 0 {
-            return Err(os_error(errno_read()))
-        }
-        return Ok(void)
+        return self.remove(path, true)
     }
 
     pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
@@ -1079,32 +697,8 @@ impl Fs for OsFs {
         if is_descendant(target, source) {
             return Err(FsError.InvalidPath)
         }
-        let source_parent = try self.open_parent(source)
-        defer close_fd(source_parent)
-        let source_name = leaf_path(source)
-        match self.probe_entry(source_parent, source_name) {
-            EntryProbe.File => {},
-            EntryProbe.Directory => {},
-            EntryProbe.Symlink => { return Err(FsError.SymlinkEscape) },
-            EntryProbe.Missing => { return Err(FsError.NotFound) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
-        }
-
-        let target_parent = try self.open_parent(target)
-        defer close_fd(target_parent)
-        let target_name = leaf_path(target)
-        match self.probe_entry(target_parent, target_name) {
-            EntryProbe.Missing => {},
-            EntryProbe.Symlink => { return Err(FsError.SymlinkEscape) },
-            EntryProbe.Denied => { return Err(FsError.PermissionDenied) },
-            EntryProbe.Failed => { return Err(FsError.Io) },
-            _ => { return Err(FsError.AlreadyExists) },
-        }
-        if unsafe {
-            renameat(source_parent, source_name, target_parent, target_name)
-        } != 0 {
-            return Err(os_error(errno_read()))
+        if unsafe { keel_confined_fs_rename(self.root_fd, source, target) } != 0 {
+            return Err(path_error(errno_read()))
         }
         return Ok(void)
     }
@@ -1115,9 +709,10 @@ impl Fs for OsFs {
         offset: u64,
         max_bytes: i64,
     ) -> Result[ByteBuffer, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
@@ -1135,33 +730,29 @@ impl Fs for OsFs {
         if !handle.readable {
             return Err(FsError.PermissionDenied)
         }
-        if max_bytes == 0 {
-            let empty = Bytes.with_capacity(0) catch |_| {
-                return Err(FsError.Io)
-            }
-            return Ok(empty)
-        }
-        let size = try OsFs.file_size(handle.fd)
         let start = offset as i64
-        if start >= size {
-            let empty = Bytes.with_capacity(0) catch |_| {
-                return Err(FsError.Io)
-            }
-            return Ok(empty)
+        let count = if max_bytes == 0 {
+            0
+        } else {
+            let size = try OsFs.file_size(handle.fd)
+            let available = if start < size { size - start } else { 0 }
+            if max_bytes < available { max_bytes } else { available }
         }
-        let available = size - start
-        let count = if max_bytes < available { max_bytes } else { available }
-        let buffer = Bytes.with_capacity(count) catch |_| {
+        let buffer = Bytes.owned_with_capacity(count) catch |_| {
             return Err(FsError.LimitExceeded)
         }
-        let address = unsafe { keel_bytes_data(buffer.runtime_handle()) }
+        if count == 0 {
+            return Ok(buffer)
+        }
+        let address = buffer.as_mut_ptr()
         let mut received = unsafe { pread(handle.fd, address, count as usize, start) }
         while received < 0 && errno_read() == 4 {
             received = unsafe { pread(handle.fd, address, count as usize, start) }
         }
         if received < 0 {
+            let status = errno_read()
             buffer.destroy()
-            return Err(os_error(errno_read()))
+            return Err(os_error(status))
         }
         unsafe { keel_bytes_commit(buffer.runtime_handle(), received) }
         return Ok(buffer)
@@ -1173,9 +764,10 @@ impl Fs for OsFs {
         offset: u64,
         data: ByteBuffer,
     ) -> Result[i64, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
@@ -1194,6 +786,9 @@ impl Fs for OsFs {
         if count == 0 {
             return Ok(0)
         }
+        if count > 9223372036854775807 - (offset as i64) {
+            return Err(FsError.InvalidOffset)
+        }
         let mut written = 0
         while written < count {
             let remaining = if written == 0 {
@@ -1211,14 +806,15 @@ impl Fs for OsFs {
                     (offset as i64) + written,
                 )
             }
+            let status = if result < 0 { errno_read() } else { 0 }
             if written != 0 {
                 remaining.destroy()
             }
             if result < 0 {
-                if errno_read() == 4 {
+                if status == 4 {
                     continue
                 }
-                return Err(write_error(errno_read()))
+                return Err(write_error(status))
             }
             if result == 0 {
                 return Err(FsError.Io)
@@ -1229,9 +825,10 @@ impl Fs for OsFs {
     }
 
     pub fn sync_file(self, file: File) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() && !cap_write() {
             return Err(FsError.Unsupported)
         }
@@ -1247,9 +844,10 @@ impl Fs for OsFs {
     }
 
     pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
@@ -1268,9 +866,10 @@ impl Fs for OsFs {
     }
 
     pub fn close_file(self, file: File) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         let token = file.token()
         let mut index = 0
         while index < self.file_handles.len() {
@@ -1294,9 +893,10 @@ impl Fs for OsFs {
     }
 
     pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
-        if self.closed {
+        if !self.enter() {
             return Err(FsError.Closed)
         }
+        defer unsafe { keel_confined_fs_leave() }
         let token = dir.token()
         let mut index = 0
         while index < self.dir_handles.len() {

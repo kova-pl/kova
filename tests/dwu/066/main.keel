@@ -2,7 +2,7 @@
 
 package tests.dwu_066
 
-import std.bytes.{Bytes}
+import std.bytes.{ByteBuffer, Bytes}
 import std.fs.capability.{
     Dir,
     File,
@@ -13,8 +13,13 @@ import std.fs.capability.{
     OpenOptions,
 }
 import std.fs.os.{OsFs}
+import std.mem.{ArenaMgr}
 import std.os.{env_get}
 import std.path.components.{PathView}
+
+extern "c" fn dwu066_fail_next_readdir() -> void
+extern "c" fn dwu066_occupy_next_rename() -> void
+extern "c" fn dwu066_move_next_open_parent() -> void
 
 fn expect_error[T](actual: Result[T, FsError], expected: FsError) -> void {
     match actual {
@@ -190,21 +195,19 @@ fn dynamic_read(fs: dyn Fs, path: String) -> Result[String, FsError] {
 }
 
 fn check_crud(fs: OsFs) -> Result[void, FsError] {
-    try fs.create_dir(PathView.posix("data"))
-    try fs.create_dir(PathView.posix("data/nested"))
-    try write_new(fs, "data/hello.txt", "hello")
-    try write_new(fs, "data/empty.txt", "")
+    try write_new(fs, "hello.txt", "hello")
+    try write_new(fs, "empty.txt", "")
     try write_new(fs, "stable.txt", "stable")
 
     let metadata = expect_metadata(fs.metadata(PathView.posix("data/hello.txt"), false))
     assert_eq(metadata.kind, FileKind.File)
     assert_eq(metadata.len, 5)
-    let empty_metadata = expect_metadata(fs.metadata(PathView.posix("data/empty.txt"), false))
+    let empty_metadata = expect_metadata(fs.metadata(PathView.posix("empty.txt"), false))
     assert_eq(empty_metadata.len, 0)
     let dir_metadata = expect_metadata(fs.metadata(PathView.posix("data"), false))
     assert_eq(dir_metadata.kind, FileKind.Directory)
 
-    expect_text_content(fs, "data/hello.txt", "hello")
+    expect_text_content(fs, "hello.txt", "hello")
     expect_text_content(fs, "data/./hello.txt", "hello")
     expect_text_content(fs, "data//hello.txt", "hello")
 
@@ -237,19 +240,18 @@ fn check_crud(fs: OsFs) -> Result[void, FsError] {
     expect_text_content(fs, "data/hello.txt", "")
 
     try write_existing(fs, "data/hello.txt", "hello")
-    assert_eq(expect_text(entry_names(fs, "data", 16)), "empty.txt:file,hello.txt:file,nested:dir")
+    assert_eq(expect_text(entry_names(fs, "data", 16)), "hello.txt:file,nested:dir,write-only:file")
     let root_names = expect_text(entry_names(fs, ".", 16))
     assert_msg(root_names != "", "root directory snapshot was empty")
 
-    try fs.rename(PathView.posix("data/hello.txt"), PathView.posix("data/renamed.txt"))
-    expect_text_content(fs, "data/renamed.txt", "hello")
-    expect_error(fs.metadata(PathView.posix("data/hello.txt"), false), FsError.NotFound)
-    try fs.rename(PathView.posix("data/renamed.txt"), PathView.posix("data/hello.txt"))
+    try fs.rename(PathView.posix("hello.txt"), PathView.posix("renamed.txt"))
+    expect_text_content(fs, "renamed.txt", "hello")
+    expect_error(fs.metadata(PathView.posix("hello.txt"), false), FsError.NotFound)
+    try fs.rename(PathView.posix("renamed.txt"), PathView.posix("hello.txt"))
 
-    try fs.create_dir(PathView.posix("data/nested/deep"))
     expect_error(fs.remove_dir(PathView.posix("data")), FsError.DirectoryNotEmpty)
-    try fs.remove_file(PathView.posix("data/empty.txt"))
-    try fs.remove_dir(PathView.posix("data/nested/deep"))
+    try fs.remove_file(PathView.posix("empty.txt"))
+    expect_error(fs.metadata(PathView.posix("empty.txt"), false), FsError.NotFound)
     try fs.create_dir(PathView.posix("trash"))
     try fs.remove_dir(PathView.posix("trash"))
     try fs.create_dir(PathView.posix("rename-me"))
@@ -265,6 +267,8 @@ fn check_handles(fs: OsFs, root: String) -> Result[void, FsError] {
     expect_error(fs.read_dir(dir, 0), FsError.LimitExceeded)
     expect_error(fs.read_dir(dir, -1), FsError.InvalidOptions)
     expect_void(fs.sync_dir(dir))
+    unsafe { dwu066_fail_next_readdir() }
+    expect_error(fs.read_dir(dir, 8), FsError.Io)
     let mut entries = try fs.read_dir(dir, 8)
     defer entries.destroy()
     expect_void(entries.close())
@@ -288,7 +292,7 @@ fn check_handles(fs: OsFs, root: String) -> Result[void, FsError] {
     expect_error(fs.read_at(file, 0, 8), FsError.Closed)
 
     let write_only = expect_file(
-        fs.open(PathView.posix("stable.txt"), OpenOptions.write_only()),
+        fs.open(PathView.posix("data/write-only"), OpenOptions.write_only()),
     )
     expect_error(fs.read_at(write_only, 0, 8), FsError.PermissionDenied)
     expect_void(fs.close_file(write_only))
@@ -350,7 +354,7 @@ fn check_confinement(fs: OsFs) -> Result[void, FsError] {
     assert_eq(link.kind, FileKind.Symlink)
     let names = expect_text(entry_names(fs, ".", 16))
     assert_msg(
-        names == "data:dir,escape:link,file-escape:link,stable.txt:file",
+        names == "data:dir,escape:link,file-escape:link,hello.txt:file,move-dir:dir,stable.txt:file",
         "unexpected root entries",
     )
     return Ok(void)
@@ -375,7 +379,7 @@ fn check_errors(fs: OsFs) -> Result[void, FsError] {
         FsError.InvalidPath,
     )
     expect_error(
-        fs.rename(PathView.posix("stable.txt"), PathView.posix("data/hello.txt")),
+        fs.rename(PathView.posix("stable.txt"), PathView.posix("hello.txt")),
         FsError.AlreadyExists,
     )
     expect_error(
@@ -428,6 +432,91 @@ fn check_errors(fs: OsFs) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_backend_lifetime(root: String) -> Result[void, FsError] {
+    let first = try OsFs.rooted(root)
+    let alias = first
+    let file = try first.open(PathView.posix("stable.txt"), OpenOptions.read_only())
+    let dir = try first.open_dir(PathView.posix("."))
+    first.close()
+    expect_error(alias.read_at(file, 0, 8), FsError.Closed)
+    expect_error(alias.read_dir(dir, 8), FsError.Closed)
+    expect_error(alias.open_dir(PathView.posix(".")), FsError.Closed)
+    assert_eq(alias.capabilities().open_read, false)
+    alias.destroy()
+
+    let replacement = try OsFs.rooted(root)
+    defer replacement.destroy()
+    let live = try replacement.open(PathView.posix("stable.txt"), OpenOptions.read_only())
+    defer replacement.close_file(live) catch |_| {}
+    expect_error(replacement.read_at(file, 0, 8), FsError.InvalidHandle)
+    expect_error(replacement.close_file(file), FsError.InvalidHandle)
+    let data = try replacement.read_at(live, 0, 8)
+    defer data.destroy()
+    assert_eq(data.len(), 6)
+    return Ok(void)
+}
+
+fn read_in_arena(fs: OsFs, file: File, offset: u64, limit: i64) -> Result[ByteBuffer, FsError] {
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    return with (mem: arena) { fs.read_at(file, offset, limit) }
+}
+
+fn check_owned_reads(fs: OsFs) -> Result[void, FsError] {
+    let file = try fs.open(PathView.posix("stable.txt"), OpenOptions.read_only())
+    defer fs.close_file(file) catch |_| {}
+    let data = try read_in_arena(fs, file, 1, 4)
+    defer data.destroy()
+    assert_eq(data.is_arena_backed(), false)
+    let text = data.to_str() catch |_| { return Err(FsError.Io) }
+    assert_eq(text, "tabl")
+
+    let empty = try read_in_arena(fs, file, 0, 0)
+    defer empty.destroy()
+    assert_eq(empty.is_arena_backed(), false)
+    assert_eq(empty.len(), 0)
+
+    let eof = try read_in_arena(fs, file, 6, 4)
+    defer eof.destroy()
+    assert_eq(eof.is_arena_backed(), false)
+    assert_eq(eof.len(), 0)
+    return Ok(void)
+}
+
+fn check_mutation_boundary(fs: OsFs) -> Result[void, FsError] {
+    expect_error(fs.create_dir(PathView.posix("data/new-dir")), FsError.Unsupported)
+    expect_error(
+        fs.open(PathView.posix("data/new-file"), OpenOptions.create_new()),
+        FsError.Unsupported,
+    )
+    expect_error(fs.remove_file(PathView.posix("data/hello.txt")), FsError.Unsupported)
+    expect_error(fs.remove_dir(PathView.posix("data/nested")), FsError.Unsupported)
+    expect_error(
+        fs.rename(PathView.posix("data/hello.txt"), PathView.posix("new-file")),
+        FsError.Unsupported,
+    )
+    expect_error(
+        fs.rename(PathView.posix("stable.txt"), PathView.posix("data/new-file")),
+        FsError.Unsupported,
+    )
+    expect_text_content(fs, "data/hello.txt", "hello")
+    expect_error(fs.metadata(PathView.posix("data/new-dir"), false), FsError.NotFound)
+    expect_error(fs.metadata(PathView.posix("data/new-file"), false), FsError.NotFound)
+    unsafe { dwu066_occupy_next_rename() }
+    expect_error(
+        fs.rename(PathView.posix("stable.txt"), PathView.posix("occupied.txt")),
+        FsError.AlreadyExists,
+    )
+    expect_text_content(fs, "stable.txt", "stable")
+    expect_text_content(fs, "occupied.txt", "occupied")
+
+    let mut options = OpenOptions.write_only()
+    options.truncate = true
+    unsafe { dwu066_move_next_open_parent() }
+    expect_error(fs.open(PathView.posix("move-dir/input"), options), FsError.NotFound)
+    return Ok(void)
+}
+
 fn run(root: String) -> Result[void, FsError] {
     let fs = try OsFs.rooted(root)
     defer fs.destroy()
@@ -437,6 +526,9 @@ fn run(root: String) -> Result[void, FsError] {
     try check_handles(fs, root)
     try check_confinement(fs)
     try check_errors(fs)
+    try check_backend_lifetime(root)
+    try check_owned_reads(fs)
+    try check_mutation_boundary(fs)
     return Ok(void)
 }
 

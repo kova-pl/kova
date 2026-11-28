@@ -1,35 +1,27 @@
 # DWU-066 Rooted OS Filesystem Gate
 
-This suite exercises `std.fs.os.OsFs` through the
-`std.fs.capability.Fs` contract on a private scratch directory tree.
-
-## Run
+Run from the repository root.
 
 ```sh
 bash tests/dwu/066/run_tests.sh
 ```
 
-The runner resolves the compiler in this order:
+The runner resolves the compiler from `KEELC`, `build/keelc`,
+`/Users/jihuayu/code/keel/build/keelc`, or `PATH`, in that order. It uses
+`CC` or `cc` to build the native shim and fault-injection hooks. It checks
+formatting and compilation, runs with the native memory sanitizer, compares
+stdout with `main.stdout`, and reports `dirty_files=0` after removing the
+scratch tree.
 
-1. `KEELC` when set
-2. `$ROOT/build/keelc`
-3. `/Users/jihuayu/code/keel/build/keelc`
-4. `keelc` on `PATH`
+The suite opens a relative root. It covers direct-child CRUD and rename,
+nested lookup and positional I/O, directory snapshots and metadata, and
+traversal, absolute-path, NUL, symlink, type, and bounds errors. It checks
+that a write-only host file can be opened for writing and that a newly
+created file gets mode `0600` with an unrestrictive umask.
 
-It creates a temporary root plus an out-of-root target and two escaping
-symlinks, checks formatting and compilation, runs the suite with the native
-memory sanitizer, compares stdout with `main.stdout`, and reports
-`dirty_files=0` after removing the scratch tree.
-
-## Coverage
-
-- File creation, fixed-right handles, positional writes, truncation,
-  metadata, bounded snapshots, sync, rename, and removal
-- Rooted directory iteration with file, directory, and symlink kinds
-- Parent-component, absolute-path, embedded-NUL, wrong-style, and empty-path
-  rejection
-- Final and intermediate symlink escape rejection plus non-following symlink
-  metadata
-- Missing entries, wrong file types, existing destinations, invalid options,
-  invalid offsets, closed handles, and cross-backend tokens
-- Descriptor cleanup validated by `--sanitize=mem`
+It verifies that backend aliases become closed, stale tokens fail against a
+replacement backend, and reads survive destruction of the caller's arena.
+The native test hooks move a parent between classification and open, occupy
+a destination immediately before rename, and fail enumeration after a
+directory entry has been yielded. The suite checks the reported errors and
+verifies that the affected files retain their contents.
