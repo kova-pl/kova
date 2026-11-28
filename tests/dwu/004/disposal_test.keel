@@ -1,0 +1,183 @@
+//! DWU 004: explicit disposal reaches owned iterator storage exactly once.
+
+package dwu.w1_004
+
+import std.collections.{Vec}
+import std.iter.generic
+
+struct Counter {
+    cell: Vec[i64],
+}
+
+impl Counter {
+    fn create() -> Counter {
+        let cell = Vec[i64].with_capacity(1)
+        cell.push(0)
+        return Counter { cell: cell }
+    }
+
+    fn bump(mut self) -> void {
+        self.cell.index_set(0, self.cell.index_get(0) + 1)
+    }
+
+    fn get(self) -> i64 {
+        return self.cell.index_get(0)
+    }
+}
+
+pub struct TrackedIter[T] {
+    source: SliceIter[T],
+    polls: Counter,
+    disposals: Counter,
+    disposed: bool,
+}
+
+impl[T] TrackedIter[T] {
+    fn create(source: SliceIter[T], polls: Counter, disposals: Counter) -> TrackedIter[T] {
+        return TrackedIter[T] {
+            source: source,
+            polls: polls,
+            disposals: disposals,
+            disposed: false,
+        }
+    }
+}
+
+impl[T] Iterator for TrackedIter[T] {
+    type Item = T
+
+    pub fn next(mut self) -> Option[T] {
+        if self.disposed {
+            return None
+        }
+        self.polls.bump()
+        return match self.source.next() {
+            Some(value) => Some(value),
+            None => {
+                self.dispose()
+                None
+            },
+        }
+    }
+
+    pub fn dispose(mut self) -> void {
+        if self.disposed {
+            return
+        }
+        self.disposed = true
+        self.disposals.bump()
+        self.source.dispose()
+    }
+}
+
+pub fn main() -> i64 {
+    let explicit_disposals = Counter.create()
+    let mut explicit = TrackedIter[i64].create(
+        from_slice[i64]([1, 2]),
+        Counter.create(),
+        explicit_disposals,
+    )
+    explicit.dispose()
+    explicit.dispose()
+    assert_eq(explicit_disposals.get(), 1)
+    assert_eq(match explicit.next() { None => 1, Some(_) => 0 }, 1)
+
+    let zero_disposals = Counter.create()
+    let mut zero = take[i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([1, 2]),
+            Counter.create(),
+            zero_disposals,
+        ),
+        0,
+    )
+    assert_eq(zero_disposals.get(), 1)
+    assert_eq(match zero.next() { None => 1, Some(_) => 0 }, 1)
+    zero.dispose()
+    assert_eq(zero_disposals.get(), 1)
+
+    let take_disposals = Counter.create()
+    let mut limited = take[i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([1, 2, 3]),
+            Counter.create(),
+            take_disposals,
+        ),
+        2,
+    )
+    assert_eq(limited.next() orelse 0, 1)
+    assert_eq(limited.next() orelse 0, 2)
+    assert_eq(take_disposals.get(), 1)
+    assert_eq(match limited.next() { None => 1, Some(_) => 0 }, 1)
+    limited.dispose()
+    assert_eq(take_disposals.get(), 1)
+
+    let nested_disposals = Counter.create()
+    let mut nested = take[i64, MapIter[i64, i64, TrackedIter[i64]]](
+        map[i64, i64, TrackedIter[i64]](
+            TrackedIter[i64].create(
+                from_slice[i64]([10, 20, 30]),
+                Counter.create(),
+                nested_disposals,
+            ),
+            |value| { return value + 1 },
+        ),
+        1,
+    )
+    assert_eq(nested.next() orelse 0, 11)
+    assert_eq(nested_disposals.get(), 1)
+    nested.dispose()
+    assert_eq(nested_disposals.get(), 1)
+
+    let any_disposals = Counter.create()
+    let any_found = any[i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([1, 2, 3]),
+            Counter.create(),
+            any_disposals,
+        ),
+        |value| { return value == 1 },
+    )
+    assert_eq(any_found, true)
+    assert_eq(any_disposals.get(), 1)
+
+    let all_disposals = Counter.create()
+    let all_found = all[i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([2, 3, 4]),
+            Counter.create(),
+            all_disposals,
+        ),
+        |value| { return value % 2 == 0 },
+    )
+    assert_eq(all_found, false)
+    assert_eq(all_disposals.get(), 1)
+
+    let find_disposals = Counter.create()
+    let found = find[i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([4, 5, 6]),
+            Counter.create(),
+            find_disposals,
+        ),
+        |value| { return value > 4 },
+    )
+    assert_eq(found orelse 0, 5)
+    assert_eq(find_disposals.get(), 1)
+
+    let fold_disposals = Counter.create()
+    let total = fold[i64, i64, TrackedIter[i64]](
+        TrackedIter[i64].create(
+            from_slice[i64]([1, 2, 3]),
+            Counter.create(),
+            fold_disposals,
+        ),
+        0,
+        |accumulator, value| { return accumulator + value },
+    )
+    assert_eq(total, 6)
+    assert_eq(fold_disposals.get(), 1)
+
+    println("dwu/004 disposal PASS")
+    return 0
+}
