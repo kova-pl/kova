@@ -75,6 +75,51 @@ fs::path input_path(const fs::path& root, const fs::path& generated, const build
     return (path.is_generated ? generated : root) / path.rel_path;
 }
 
+std::string read_file(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + path.string());
+    std::string bytes(std::istreambuf_iterator<char>(file), {});
+    if (file.bad()) throw std::runtime_error("cannot read " + path.string());
+    return bytes;
+}
+
+void append_key(std::string& material, std::string_view value) {
+    material += std::to_string(value.size()) + ":";
+    material += value;
+}
+
+// Stable compiler input paths let identical codegen output reuse native
+// objects. Keep the original scratch tree alive in case it was referenced
+// by an absolute path embedded in a generated file.
+fs::path cache_generated_inputs(const fs::path& root, const fs::path& cache, const fs::path& scratch) {
+    const auto generated = scratch / "generated";
+    if (!fs::is_directory(generated)) return generated;
+    std::map<fs::path, std::string> contents;
+    for (const auto& entry : fs::recursive_directory_iterator(generated)) {
+        const auto type = entry.symlink_status().type();
+        if (type != fs::file_type::regular && type != fs::file_type::directory)
+            throw std::runtime_error("invalid generated input " + entry.path().string());
+        contents.emplace(entry.path().lexically_relative(generated),
+                         type == fs::file_type::regular ? build::blake3_hex(read_file(entry.path())) : "");
+    }
+    std::string material = "keel.native.generated.v1";
+    append_key(material, root.generic_string());
+    for (const auto& [path, hash] : contents) {
+        append_key(material, path.generic_string());
+        append_key(material, hash);
+    }
+    const auto destination = cache / "generated" / build::blake3_hex(material);
+    if (fs::is_directory(destination)) return destination;
+    fs::create_directories(destination.parent_path());
+    const auto staging = scratch / "publish";
+    fs::copy(generated, staging, fs::copy_options::recursive);
+    std::error_code error;
+    fs::rename(staging, destination, error);
+    if (error && !fs::is_directory(destination))
+        throw fs::filesystem_error("publish generated native inputs", destination, error);
+    return destination;
+}
+
 std::vector<fs::path> runtime_includes() {
     std::vector<fs::path> paths;
     for (const auto* root : {keel_backend_installed_root(), keel_backend_source_root()}) {
@@ -167,14 +212,12 @@ fs::path compile_native(const fs::path& source, const std::vector<std::string>& 
     auto preprocess = args;
     preprocess.insert(preprocess.end(), {"-E", source.string(), "-o", expanded.string()});
     (void)run_tool(preprocess, root);
-    std::ifstream file(expanded, std::ios::binary);
-    if (!file) throw std::runtime_error("clang did not preprocess " + source.string());
-    std::string material = "keel.native.v1\n" + version->second;
-    for (const auto& arg : args) material += std::to_string(arg.size()) + ":" + arg;
+    std::string material = "keel.native.v2";
+    append_key(material, version->second);
+    append_key(material, source.generic_string());
+    for (const auto& arg : args) append_key(material, arg);
     material += '\n';
-    material.append(std::istreambuf_iterator<char>(file), {});
-    if (file.bad()) throw std::runtime_error("cannot read preprocessed " + source.string());
-    file.close();
+    material += read_file(expanded);
     const auto object = cache / (build::blake3_hex(material) + ".o");
     if (fs::is_regular_file(object)) return object;
 
@@ -229,10 +272,11 @@ void build_artifact(const fs::path& root, const build::StepDag& dag, build::Step
     std::set<build::StepId> completed;
     std::map<std::string, std::string> versions;
     auto headers = runtime_includes();
-    generate_inputs(root, scratch.path, dag, requested, completed);
-    for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, scratch.path, path));
+    generate_inputs(root, scratch.path / "generated", dag, requested, completed);
+    const auto generated = cache_generated_inputs(root, cache, scratch.path);
+    for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, generated, path));
     for (const auto& source : artifact.native_sources) {
-        const auto path = input_path(root, scratch.path, source.path);
+        const auto path = input_path(root, generated, source.path);
         append_unique(inputs.objects, compile_native(path, source.flags, headers, root, cache,
                                                     scratch.path, versions, inputs).string());
     }
@@ -245,14 +289,6 @@ fs::path extension_package_root(const fs::path& source) {
              fs::is_directory(dir / "native"))) return dir;
     }
     return {};
-}
-
-std::string read_file(const fs::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + path.string());
-    std::string bytes(std::istreambuf_iterator<char>(file), {});
-    if (file.bad()) throw std::runtime_error("cannot read " + path.string());
-    return bytes;
 }
 
 build::StepId select_artifact(const build::StepDag& dag, const build::BuildEvalResult& evaluation,

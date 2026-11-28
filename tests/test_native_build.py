@@ -106,7 +106,7 @@ fn main() -> i64 {{
     original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
     assert len(original) == (6 if apple else 4), original
     run(command, work, env)
-    assert all((cache / name).stat().st_mtime_ns == modified for name, modified in original.items())
+    assert {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")} == original
     write(root / "include files" / "answer.h", "#define ANSWER 11\n")
     run(command, work, env)
     run([binary], work, env, expect=expected + 1)
