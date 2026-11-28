@@ -27,17 +27,17 @@ COMMAND_TIMEOUT = 90
 
 # Only delay writes to the test pack or its staging file. On the first write,
 # the optional marker lets Python interrupt the writer without a timing race.
-SLOW_PACK_WRITES = r"""
+CACHE_FAULTS = r"""
 #define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
-#ifndef __APPLE__
-#include <dlfcn.h>
-#endif
 
 static int is_pack(int fd) {
     const char *target = getenv("CACHE_V2_SLOW_PACK");
@@ -77,9 +77,50 @@ ssize_t write(int fd, const void *bytes, size_t size) {
     return written;
 }
 
+static int same_pid_for_compiler(void *caller) {
+    const char *binary = getenv("CACHE_V2_SAME_PID");
+    Dl_info info;
+    if (!binary || !dladdr(caller, &info)) return 0;
+    // System libraries must keep their real process identity.
+    char path[PATH_MAX];
+    return realpath(info.dli_fname, path) && strcmp(path, binary) == 0;
+}
+
+#ifdef __APPLE__
+static pid_t same_pid(void) {
+    return same_pid_for_compiler(__builtin_return_address(0)) ? 1 : getpid();
+}
+
+static int no_flock(int fd, int how) {
+#else
+pid_t getpid(void) {
+    if (same_pid_for_compiler(__builtin_return_address(0))) return 1;
+    pid_t (*next_getpid)(void) = dlsym(RTLD_NEXT, "getpid");
+    return next_getpid();
+}
+
+int flock(int fd, int how) {
+#endif
+    const char *marker = getenv("CACHE_V2_FLOCK_MARKER");
+    if (marker) {
+        int log = open(marker, O_WRONLY | O_CREAT, 0600);
+        if (log >= 0) close(log);
+        errno = ENOLCK;
+        return -1;
+    }
+#ifdef __APPLE__
+    return flock(fd, how);
+#else
+    int (*next_flock)(int, int) = dlsym(RTLD_NEXT, "flock");
+    return next_flock(fd, how);
+#endif
+}
+
 #ifdef __APPLE__
 __attribute__((used, section("__DATA,__interpose")))
-static const struct { const void *replacement, *original; } interpose = {slow_write, write};
+static const struct { const void *replacement, *original; } interpose[] = {
+    {slow_write, write}, {same_pid, getpid}, {no_flock, flock},
+};
 #endif
 """
 
@@ -210,18 +251,19 @@ class CacheV2Tests(unittest.TestCase):
         self.assertIn("base-tree.manifest", entries)
         return table, entries
 
-    def slow_pack_environment(self, pack):
-        source = self.root / "slow_pack_writes.c"
-        source.write_text(SLOW_PACK_WRITES, encoding="utf-8")
-        library = self.root / "slow_pack_writes.so"
+    def fault_environment(self, **faults):
+        source = self.root / "cache_faults.c"
+        source.write_text(CACHE_FAULTS, encoding="utf-8")
+        library = self.root / "cache_faults.so"
         cc = shlex.split(os.environ.get("CC", "cc"))
         flags, libraries, preload = {
             "darwin": (["-dynamiclib"], [], "DYLD_INSERT_LIBRARIES"),
             "linux": (["-shared", "-fPIC"], ["-ldl"], "LD_PRELOAD"),
         }[sys.platform]
         command([*cc, *flags, source, "-o", library, *libraries], self.root, self.env)
-        env = {**self.env, preload: str(library), "CACHE_V2_SLOW_PACK": str(pack)}
-        env.pop("CACHE_V2_PAUSE_MARKER", None)
+        env = {key: value for key, value in self.env.items() if not key.startswith("CACHE_V2_")}
+        env[preload] = str(library)
+        env.update({f"CACHE_V2_{key}": str(value) for key, value in faults.items()})
         return env
 
     def test_cache_zones_precedence_and_workspace_delivery(self):
@@ -291,7 +333,7 @@ class CacheV2Tests(unittest.TestCase):
         record.write_bytes(payload)
         pack = self.root / "interrupted.kpk"
         marker = self.root / "writer-paused"
-        env = self.slow_pack_environment(pack)
+        env = self.fault_environment(SLOW_PACK=pack)
         argv = [self.binary, "cache", "seal", pack, "--project", self.project]
         with subprocess.Popen(
             argv, cwd=self.project, env={**env, "CACHE_V2_PAUSE_MARKER": str(marker)},
@@ -410,6 +452,63 @@ class CacheV2Tests(unittest.TestCase):
         rejected = self.cache("pull", *ref, env=bad_env, expected_status=1)
         self.assertIn("bundle checksum", rejected.stderr)
         self.assertFalse(list(rejected_hot.rglob("*")), "corrupt bundle published entries or left staging files")
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "PID and flock injection need dyld or ld.so")
+    def test_cache_bundle_eight_clients_with_same_pid_and_editor_saves(self):
+        self.make_project()
+        rounds = int(os.environ.get("CACHE_V2_BUNDLE_ROUNDS", "500"))
+        self.assertGreater(rounds, 0, "CACHE_V2_BUNDLE_ROUNDS must be positive")
+        clients = 8
+        record = self.hot / "ac" / "ab" / "record"
+        record.parent.mkdir(parents=True)
+        flock_marker = self.root / "flock-called"
+        env = self.fault_environment(SAME_PID=self.binary.resolve(), FLOCK_MARKER=flock_marker)
+        barrier = Barrier(clients, timeout=COMMAND_TIMEOUT)
+
+        def exchange(client):
+            client_name = f"client-{client}"
+            ref = ("--workspace", "app", "--branch", "main", "--client", client_name)
+            pull_hot = self.root / f"pulled-{client_name}"
+            pull_env = {**env, **self.settings(HOT_CACHE_DIR=pull_hot)}
+            staged = record.with_suffix(f".{client_name}.tmp")
+            sequence = record.with_name(client_name)
+            sequence_stage = sequence.with_suffix(".tmp")
+            bundle_names = []
+            barrier.wait()
+            for round_number in range(rounds):
+                row = f"{client}:{round_number}:cache-v2\n".encode()
+                sequence_stage.write_bytes(row)
+                os.replace(sequence_stage, sequence)
+                staged.write_bytes(row * 4096)
+                os.replace(staged, record)
+                bundle_name = self.cache("push", *ref, env=env).stdout.strip()
+                self.assertRegex(bundle_name, r"^[0-9a-f]{64}-[0-9a-f]{32}\.kbs$")
+                self.cache("pull", *ref, env=pull_env)
+                self.assertEqual((pull_hot / sequence.relative_to(self.hot)).read_bytes(), row)
+                payload = (pull_hot / record.relative_to(self.hot)).read_bytes()
+                first_line = payload.partition(b"\n")[0]
+                expected = rb"([0-7]):([0-9]+):cache-v2"
+                match = re.fullmatch(expected, first_line)
+                self.assertIsNotNone(match, (client_name, round_number, first_line))
+                self.assertLess(int(match[2]), rounds)
+                self.assertEqual(payload, (first_line + b"\n") * 4096, (client_name, round_number))
+                bundle_names.append(bundle_name)
+            return bundle_names
+
+        with ThreadPoolExecutor(max_workers=clients) as executor:
+            generations = list(executor.map(exchange, range(clients)))
+        names = {name for history in generations for name in history}
+        self.assertEqual(len(names), clients * rounds)
+        self.assertEqual({path.name for path in (self.archive / "bundles").iterdir()}, names)
+        self.assertFalse(list(self.archive.rglob("*.tmp")), "archive retained staging files")
+        self.assertFalse(flock_marker.exists(), "stream bundle operations attempted flock")
+
+        refs = self.archive / "refs" / "app" / "main"
+        self.assertEqual(sorted(path.name for path in refs.iterdir()),
+                         [f"client-{client}.json" for client in range(clients)])
+        for client, history in enumerate(generations):
+            slot = refs / f"client-{client}.json"
+            self.assertEqual(json.loads(slot.read_text(encoding="utf-8")), {"bundle": history[-1]})
 
     @unittest.skipIf(sys.platform == "win32", "Git index stat matching needs POSIX file identities")
     def test_virtual_workspace_and_shared_cache_across_16_worktrees(self):
