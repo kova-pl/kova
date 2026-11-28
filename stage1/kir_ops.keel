@@ -1,0 +1,476 @@
+package keelc_stage1
+
+import std.collections
+import kir_decls
+
+const KIR_OPERAND_VALUE: i64 = 1
+const KIR_OPERAND_CONST: i64 = 2
+
+struct KirOperand {
+    kind: i64 = 0,
+    ty: TypeId = TypeId {},
+    value: KirValueId = KirValueId {},
+    constant: KirConstant = KirConstant {},
+}
+
+struct KirValue {
+    ty: TypeId = TypeId {},
+    region: KirRegionId = KirRegionId {},
+    retained_by: KirRegionId = KirRegionId {},
+    // Storage whose lifetime is bounded by the current function, even in
+    // the ambient region. This also covers aggregates holding stack borrows.
+    stack: bool = false,
+}
+
+const KIR_OP_COPY: i64 = 1
+const KIR_OP_UNARY: i64 = 2
+const KIR_OP_BINARY: i64 = 3
+const KIR_OP_CAST: i64 = 4
+const KIR_OP_INT: i64 = 5
+const KIR_OP_RECORD: i64 = 6
+const KIR_OP_FIELD: i64 = 7
+const KIR_OP_ENUM: i64 = 8
+const KIR_OP_ARRAY: i64 = 9
+const KIR_OP_ARRAY_GET: i64 = 10
+const KIR_OP_ARRAY_WITH: i64 = 11
+const KIR_OP_SLICE: i64 = 12
+const KIR_OP_SLICE_LEN: i64 = 13
+const KIR_OP_SLICE_RANGE: i64 = 14
+const KIR_OP_SIZEOF: i64 = 15
+const KIR_OP_ALIGNOF: i64 = 16
+const KIR_OP_STACK_SLOT: i64 = 17
+const KIR_OP_ALLOC: i64 = 18
+const KIR_OP_LOAD: i64 = 19
+const KIR_OP_STORE: i64 = 20
+const KIR_OP_GLOBAL_ADDR: i64 = 21
+const KIR_OP_CALL: i64 = 22
+const KIR_OP_FN_ADDR: i64 = 23
+const KIR_OP_CLOSURE: i64 = 24
+const KIR_OP_INVOKE: i64 = 25
+const KIR_OP_FIBER_SPAWN: i64 = 26
+const KIR_OP_FIBER_RESUME: i64 = 27
+const KIR_OP_FIBER_YIELD: i64 = 28
+const KIR_OP_FIBER_CANCEL: i64 = 29
+const KIR_OP_STACKLESS_CREATE: i64 = 30
+const KIR_OP_STACKLESS_RESUME: i64 = 31
+const KIR_OP_STACKLESS_SUSPEND: i64 = 32
+const KIR_OP_STACKLESS_DESTROY: i64 = 33
+const KIR_OP_ATOMIC_LOAD: i64 = 34
+const KIR_OP_ATOMIC_STORE: i64 = 35
+const KIR_OP_ATOMIC_RMW: i64 = 36
+const KIR_OP_ATOMIC_CMPXCHG: i64 = 37
+const KIR_OP_ATOMIC_FENCE: i64 = 38
+const KIR_OP_REGION_ENTER: i64 = 39
+const KIR_OP_REGION_LEAVE: i64 = 40
+const KIR_OP_REGION_NEW: i64 = 41
+const KIR_OP_FREEZE: i64 = 42
+const KIR_OP_IMPORT_FROZEN: i64 = 43
+const KIR_OP_ADOPT: i64 = 44
+const KIR_OP_EVACUATE: i64 = 45
+const KIR_OP_WRAP: i64 = 46
+const KIR_OP_TAG: i64 = 47
+const KIR_OP_PAYLOAD: i64 = 48
+const KIR_OP_ERROR_WIDEN: i64 = 49
+
+const KIR_ATOMIC_RELAXED: i64 = 1
+const KIR_ATOMIC_ACQUIRE: i64 = 2
+const KIR_ATOMIC_RELEASE: i64 = 3
+const KIR_ATOMIC_ACQ_REL: i64 = 4
+const KIR_ATOMIC_SEQ_CST: i64 = 5
+
+struct KirInstruction {
+    opcode: i64,
+    operands: Vec[KirOperand],
+    result: KirValueId = KirValueId {},
+    // Empty for a statement. Otherwise matches the SSA result record.
+    ty: TypeId = TypeId {},
+    // Operators, member/variant indexes, or a layout query subject.
+    operator: String = "",
+    index: i64 = 0,
+    field: i64 = 0,
+    subject: TypeId = TypeId {},
+    symbol: SymbolId = SymbolId {},
+    // Intrinsics backed by a declared runtime entry use its classified
+    // signature. Atomic helpers are specialized for the recorded order.
+    order: i64 = 0,
+    failure_order: i64 = 0,
+    region: KirRegionId = KirRegionId {},
+    destination: KirRegionId = KirRegionId {},
+    // Manager identity remains explicit even for a scalar evacuation that
+    // needs no runtime call or buffer copy.
+    manager: KirValueId = KirValueId {},
+    copies_buffers: bool = false,
+    span: KirSpan = KirSpan {},
+}
+
+fn kir_instruction(opcode: i64) -> KirInstruction {
+    return KirInstruction { opcode: opcode, operands: Vec[KirOperand].new() }
+}
+
+fn kir_operand(value: KirValueId, ty: TypeId) -> KirOperand {
+    return KirOperand { kind: KIR_OPERAND_VALUE, value: value, ty: ty }
+}
+
+fn kir_literal(ty: TypeId, constant: KirConstant) -> KirOperand {
+    return KirOperand { kind: KIR_OPERAND_CONST, ty: ty, constant: constant }
+}
+
+fn kir_empty_constant(value: KirConstant) -> bool {
+    return value.kind == KIR_CONST_NONE && value.lo == 0 && value.hi == 0 && str_eq(value.bytes, "")
+}
+
+fn kir_operand_absent(operand: KirOperand) -> bool {
+    return operand.kind == 0 && operand.value.slot == -1 && str_eq(operand.ty.key, "") &&
+        kir_empty_constant(operand.constant)
+}
+
+fn kir_operand_valid(mod: KirModule, operand: KirOperand) -> bool {
+    if operand.kind == KIR_OPERAND_VALUE {
+        return operand.value.slot >= 0 && kir_value_type(mod.types, operand.ty) &&
+            kir_empty_constant(operand.constant)
+    }
+    return operand.kind == KIR_OPERAND_CONST && operand.value.slot == -1 &&
+        kir_constant_valid(mod.types, operand.ty, operand.constant, mod.target.pointer_bits)
+}
+
+fn kir_op_type(inst: KirInstruction, index: i64) -> TypeId {
+    return inst.operands.index_get(index).ty
+}
+
+fn kir_op_has_result(inst: KirInstruction) -> bool { return inst.result.slot >= 0 }
+
+fn kir_kind_numeric(kind: i64) -> bool { return kind == KIR_T_INT || kind == KIR_T_FLOAT }
+
+fn kir_i64_type(types: KirTypeTable, id: TypeId) -> bool {
+    if kir_type_kind(types, id) != KIR_T_INT { return false }
+    let ty = kir_get_type(types, id)
+    return ty.bits == 64 && ty.signed
+}
+
+fn kir_op_result(types: KirTypeTable, inst: KirInstruction, expected: TypeId) -> bool {
+    if kir_type_kind(types, expected) == KIR_T_VOID { return !kir_op_has_result(inst) }
+    return kir_op_has_result(inst) && kir_type_eq(inst.ty, expected)
+}
+
+fn kir_op_args(inst: KirInstruction, params: Vec[TypeId], skip: i64, variadic: bool) -> bool {
+    let count = inst.operands.len() - skip
+    if count < params.len() || (!variadic && count != params.len()) { return false }
+    let mut i = 0
+    while i < params.len() {
+        if !kir_type_eq(kir_op_type(inst, i + skip), params.index_get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_op_call(mod: KirModule, inst: KirInstruction, runtime: bool) -> bool {
+    let slot = kir_decl_slot(mod, inst.symbol)
+    if slot < 0 { return false }
+    let callee = mod.declarations.index_get(slot)
+    return kir_callable(callee) && (!runtime || callee.signature.abi.convention == KIR_ABI_RUNTIME) &&
+        kir_op_args(inst, callee.signature.params, 0, callee.signature.abi.variadic) &&
+        kir_op_result(mod.types, inst, callee.signature.result)
+}
+
+fn kir_callable_type(types: KirTypeTable, id: TypeId) -> bool {
+    let kind = kir_type_kind(types, id)
+    return kind == KIR_T_FN_PTR || kind == KIR_T_CLOSURE
+}
+
+fn kir_op_closure(mod: KirModule, inst: KirInstruction) -> bool {
+    let slot = kir_decl_slot(mod, inst.symbol)
+    let kind = kir_type_kind(mod.types, inst.ty)
+    let count = inst.operands.len()
+    if slot < 0 || (inst.opcode == KIR_OP_FN_ADDR && (kind != KIR_T_FN_PTR || count != 0)) ||
+        (inst.opcode == KIR_OP_CLOSURE && (kind != KIR_T_CLOSURE || count > 1)) { return false }
+    let callee = mod.declarations.index_get(slot)
+    let ty = kir_get_type(mod.types, inst.ty)
+    if !kir_callable(callee) || callee.signature.abi.variadic || callee.signature.abi.borrowed_receiver ||
+        callee.signature.params.len() + 1 != ty.args.len() + count ||
+        !kir_type_eq(callee.signature.result, ty.args.index_get(ty.args.len() - 1)) ||
+        callee.signature.effects != ty.effects { return false }
+    if count == 1 && (kir_type_kind(mod.types, kir_op_type(inst, 0)) != KIR_T_REF ||
+        !kir_type_eq(callee.signature.params.index_get(0), kir_op_type(inst, 0))) { return false }
+    let mut i = count
+    while i < callee.signature.params.len() {
+        if !kir_type_eq(callee.signature.params.index_get(i), ty.args.index_get(i - count)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_op_invoke(types: KirTypeTable, inst: KirInstruction) -> bool {
+    if inst.operands.len() == 0 || !kir_callable_type(types, kir_op_type(inst, 0)) { return false }
+    let callable = kir_get_type(types, kir_op_type(inst, 0))
+    if callable.args.len() != inst.operands.len() { return false }
+    let mut i = 1
+    while i < inst.operands.len() {
+        if !kir_type_eq(kir_op_type(inst, i), callable.args.index_get(i - 1)) { return false }
+        i += 1
+    }
+    return kir_op_result(types, inst, callable.args.index_get(i - 1))
+}
+
+fn kir_op_compare(op: String) -> bool {
+    return str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") ||
+        str_eq(op, "<=") || str_eq(op, ">") || str_eq(op, ">=")
+}
+
+fn kir_op_scalar(types: KirTypeTable, inst: KirInstruction) -> bool {
+    let n = inst.operands.len()
+    let op = inst.operator
+    if n == 0 || n > 2 || !kir_op_has_result(inst) { return false }
+    let id = kir_op_type(inst, 0)
+    let input = kir_get_type(types, id)
+    let output = kir_get_type(types, inst.ty)
+    let same = kir_type_eq(id, inst.ty)
+    if inst.opcode == KIR_OP_COPY { return n == 1 && same }
+    if inst.opcode == KIR_OP_CAST {
+        if n != 1 { return false }
+        if same || (kir_kind_numeric(output.kind) &&
+            (kir_kind_numeric(input.kind) || input.kind == KIR_T_BOOL || input.kind == KIR_T_CHAR)) { return true }
+        if output.kind == KIR_T_CHAR { return input.kind == KIR_T_INT }
+        if output.kind == KIR_T_REF && input.kind == KIR_T_REF {
+            return kir_type_eq(input.args.index_get(0), output.args.index_get(0)) &&
+                (output.mode == KIR_MODE_ANY || output.mode == KIR_MODE_TEMP_RO)
+        }
+        return output.kind == KIR_T_PTR && input.kind == KIR_T_PTR &&
+            input.address_space == output.address_space &&
+            (output.mode != KIR_MODE_MUT || input.mode == KIR_MODE_MUT)
+    }
+    if inst.opcode == KIR_OP_UNARY {
+        return n == 1 && same && ((str_eq(op, "-") && kir_kind_numeric(input.kind)) ||
+            (str_eq(op, "!") && input.kind == KIR_T_BOOL) || (str_eq(op, "~") && input.kind == KIR_T_INT))
+    }
+    if n != 2 || !kir_type_eq(id, kir_op_type(inst, 1)) { return false }
+    if inst.opcode == KIR_OP_INT {
+        let prefix_ok = str_starts_with(op, "checked_") || str_starts_with(op, "wrapping_") ||
+            str_starts_with(op, "saturating_")
+        let len = str_len(op)
+        if input.kind != KIR_T_INT || !prefix_ok || len < 4 { return false }
+        let suffix = str_slice(op, len - 4, len)
+        let prefix = str_slice(op, 0, len - 3)
+        if !str_eq(suffix, "_add") && !str_eq(suffix, "_sub") && !str_eq(suffix, "_mul") { return false }
+        if str_eq(prefix, "checked_") {
+            return output.kind == KIR_T_OPTION && kir_type_eq(output.args.index_get(0), id)
+        }
+        return same && (str_eq(prefix, "wrapping_") || str_eq(prefix, "saturating_"))
+    }
+    if kir_op_compare(op) {
+        let ordered = kir_kind_numeric(input.kind) || input.kind == KIR_T_CHAR
+        let equality = str_eq(op, "==") || str_eq(op, "!=")
+        return output.kind == KIR_T_BOOL && (ordered || (equality &&
+            (input.kind == KIR_T_BOOL || input.kind == KIR_T_PTR || input.kind == KIR_T_STRING)))
+    }
+    if !same { return false }
+    if str_eq(op, "+") || str_eq(op, "-") || str_eq(op, "*") || str_eq(op, "/") {
+        return kir_kind_numeric(input.kind)
+    }
+    if str_eq(op, "&&") || str_eq(op, "||") { return input.kind == KIR_T_BOOL }
+    if str_eq(op, "++") { return input.kind == KIR_T_STRING }
+    return input.kind == KIR_T_INT && (str_eq(op, "%") || str_eq(op, "&") ||
+        str_eq(op, "|") || str_eq(op, "^") || str_eq(op, "<<") || str_eq(op, ">>"))
+}
+
+fn kir_op_fields(inst: KirInstruction, fields: Vec[KirField]) -> bool {
+    if inst.operands.len() != fields.len() { return false }
+    let mut i = 0
+    while i < fields.len() {
+        if !kir_type_eq(kir_op_type(inst, i), fields.index_get(i).ty) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_op_aggregate(types: KirTypeTable, inst: KirInstruction) -> bool {
+    if !kir_op_has_result(inst) { return false }
+    let op = inst.opcode
+    let output = kir_get_type(types, inst.ty)
+    let n = inst.operands.len()
+    if op == KIR_OP_RECORD { return output.kind == KIR_T_RECORD && kir_op_fields(inst, output.fields) }
+    if op == KIR_OP_ENUM {
+        return output.kind == KIR_T_ENUM && inst.index >= 0 && inst.index < output.variants.len() &&
+            kir_op_fields(inst, output.variants.index_get(inst.index).fields)
+    }
+    if op == KIR_OP_ARRAY || op == KIR_OP_SLICE {
+        if (op == KIR_OP_SLICE && output.kind != KIR_T_SLICE) ||
+            (op == KIR_OP_ARRAY && (output.kind != KIR_T_ARRAY || output.count != n)) { return false }
+        let mut i = 0
+        while i < n {
+            if !kir_type_eq(output.args.index_get(0), kir_op_type(inst, i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if n == 0 { return false }
+    let id = kir_op_type(inst, 0)
+    let mut base = kir_get_type(types, id)
+    if op == KIR_OP_FIELD {
+        if base.kind == KIR_T_REF { base = kir_get_type(types, base.args.index_get(0)) }
+        return n == 1 && base.kind == KIR_T_RECORD && inst.index >= 0 && inst.index < base.fields.len() &&
+            kir_type_eq(base.fields.index_get(inst.index).ty, inst.ty)
+    }
+    if op == KIR_OP_SLICE_LEN { return n == 1 && base.kind == KIR_T_SLICE && kir_i64_type(types, inst.ty) }
+    if n < 2 || !kir_i64_type(types, kir_op_type(inst, 1)) { return false }
+    if op == KIR_OP_SLICE_RANGE {
+        return n == 3 && base.kind == KIR_T_SLICE && kir_i64_type(types, kir_op_type(inst, 2)) &&
+            kir_type_eq(inst.ty, id)
+    }
+    if base.kind != KIR_T_ARRAY { return false }
+    if op == KIR_OP_ARRAY_GET { return n == 2 && kir_type_eq(inst.ty, base.args.index_get(0)) }
+    return n == 3 && kir_type_eq(inst.ty, id) && kir_type_eq(base.args.index_get(0), kir_op_type(inst, 2))
+}
+
+fn kir_op_pointer(types: KirTypeTable, inst: KirInstruction) -> bool {
+    let n = inst.operands.len()
+    if inst.opcode == KIR_OP_SIZEOF || inst.opcode == KIR_OP_ALIGNOF {
+        return n == 0 && kir_i64_type(types, inst.ty) && kir_value_type(types, inst.subject)
+    }
+    if n == 0 { return false }
+    if inst.opcode == KIR_OP_STACK_SLOT || inst.opcode == KIR_OP_ALLOC {
+        if n != 1 || kir_type_kind(types, inst.ty) != KIR_T_PTR { return false }
+        let ptr = kir_get_type(types, inst.ty)
+        return ptr.mode == KIR_MODE_MUT && (if inst.opcode == KIR_OP_STACK_SLOT {
+            kir_type_eq(ptr.args.index_get(0), kir_op_type(inst, 0))
+        } else { kir_i64_type(types, kir_op_type(inst, 0)) && kir_value_type(types, ptr.args.index_get(0)) })
+    }
+    let ptr = kir_get_type(types, kir_op_type(inst, 0))
+    if ptr.kind != KIR_T_PTR || !kir_value_type(types, ptr.args.index_get(0)) { return false }
+    if inst.opcode == KIR_OP_LOAD {
+        return n == 1 && kir_type_eq(inst.ty, ptr.args.index_get(0))
+    }
+    return n == 2 && !kir_op_has_result(inst) && ptr.mode == KIR_MODE_MUT &&
+        kir_type_eq(kir_op_type(inst, 1), ptr.args.index_get(0))
+}
+
+fn kir_op_global(mod: KirModule, inst: KirInstruction) -> bool {
+    let slot = kir_decl_slot(mod, inst.symbol)
+    if slot < 0 || inst.operands.len() != 0 || kir_type_kind(mod.types, inst.ty) != KIR_T_PTR { return false }
+    let decl = mod.declarations.index_get(slot)
+    let ptr = kir_get_type(mod.types, inst.ty)
+    return decl.kind == KIR_DECL_GLOBAL && kir_type_eq(decl.ty, ptr.args.index_get(0)) &&
+        (ptr.mode == KIR_MODE_MUT) == decl.writable
+}
+
+fn kir_atomic_failure(success: i64, failure: i64) -> bool {
+    return failure == KIR_ATOMIC_RELAXED ||
+        (failure == KIR_ATOMIC_ACQUIRE && (success == KIR_ATOMIC_ACQUIRE ||
+            success == KIR_ATOMIC_ACQ_REL || success == KIR_ATOMIC_SEQ_CST)) ||
+        (failure == KIR_ATOMIC_SEQ_CST && success == KIR_ATOMIC_SEQ_CST)
+}
+
+fn kir_op_atomic(mod: KirModule, inst: KirInstruction) -> bool {
+    let op = inst.opcode
+    let n = inst.operands.len()
+    if inst.order < KIR_ATOMIC_RELAXED || inst.order > KIR_ATOMIC_SEQ_CST ||
+        (op != KIR_OP_ATOMIC_CMPXCHG && inst.failure_order != 0) { return false }
+    if op == KIR_OP_ATOMIC_FENCE {
+        return n == 0 && !kir_op_has_result(inst) && inst.order != KIR_ATOMIC_RELAXED
+    }
+    if n == 0 { return false }
+    let ptr = kir_get_type(mod.types, kir_op_type(inst, 0))
+    if ptr.kind != KIR_T_PTR { return false }
+    let element = ptr.args.index_get(0)
+    let kind = kir_type_kind(mod.types, element)
+    if kind != KIR_T_INT && kind != KIR_T_PTR && kind != KIR_T_BOOL { return false }
+    if op == KIR_OP_ATOMIC_LOAD {
+        return n == 1 && kir_type_eq(element, inst.ty) &&
+            inst.order != KIR_ATOMIC_RELEASE && inst.order != KIR_ATOMIC_ACQ_REL
+    }
+    if ptr.mode != KIR_MODE_MUT || n < 2 || !kir_type_eq(element, kir_op_type(inst, 1)) { return false }
+    if op == KIR_OP_ATOMIC_STORE {
+        return n == 2 && !kir_op_has_result(inst) &&
+            inst.order != KIR_ATOMIC_ACQUIRE && inst.order != KIR_ATOMIC_ACQ_REL
+    }
+    if op == KIR_OP_ATOMIC_RMW {
+        let operator = inst.operator
+        return n == 2 && kir_type_eq(element, inst.ty) && (str_eq(operator, "exchange") ||
+            (kind == KIR_T_INT && (str_eq(operator, "add") || str_eq(operator, "sub") ||
+                str_eq(operator, "and") || str_eq(operator, "or") || str_eq(operator, "xor") ||
+                str_eq(operator, "min") || str_eq(operator, "max"))))
+    }
+    if n != 3 || !kir_type_eq(element, kir_op_type(inst, 2)) ||
+        !kir_atomic_failure(inst.order, inst.failure_order) || kir_type_kind(mod.types, inst.ty) != KIR_T_RECORD {
+        return false
+    }
+    let fields = kir_get_type(mod.types, inst.ty).fields
+    return fields.len() == 2 && kir_type_eq(fields.index_get(0).ty, element) &&
+        kir_type_kind(mod.types, fields.index_get(1).ty) == KIR_T_BOOL
+}
+
+fn kir_op_payload(ty: KirType, tag: i64, field: i64) -> TypeId {
+    if tag < 0 || field < 0 { return TypeId {} }
+    if ty.kind == KIR_T_ENUM && tag < ty.variants.len() {
+        let fields = ty.variants.index_get(tag).fields
+        if field < fields.len() { return fields.index_get(field).ty }
+    }
+    if field == 0 {
+        if ty.kind == KIR_T_OPTION && tag == 1 { return ty.args.index_get(0) }
+        if (ty.kind == KIR_T_RESULT || ty.kind == KIR_T_ERROR_UNION) && tag < ty.args.len() {
+            return ty.args.index_get(tag)
+        }
+    }
+    return TypeId {}
+}
+
+fn kir_op_error(types: KirTypeTable, inst: KirInstruction) -> bool {
+    let n = inst.operands.len()
+    if !kir_op_has_result(inst) { return false }
+    let output = kir_get_type(types, inst.ty)
+    if inst.opcode == KIR_OP_WRAP {
+        if output.kind != KIR_T_OPTION && output.kind != KIR_T_RESULT { return false }
+        if output.kind == KIR_T_OPTION && inst.index == 0 { return n == 0 }
+        let payload = kir_op_payload(output, inst.index, 0)
+        if kir_type_kind(types, payload) == KIR_T_VOID { return n == 0 }
+        return n == 1 && kir_type_eq(kir_op_type(inst, 0), payload)
+    }
+    if n != 1 { return false }
+    let input = kir_get_type(types, kir_op_type(inst, 0))
+    if inst.opcode == KIR_OP_ERROR_WIDEN {
+        return output.kind == KIR_T_ERROR_UNION &&
+            kir_type_eq(kir_op_type(inst, 0), kir_op_payload(output, inst.index, 0))
+    }
+    if input.kind != KIR_T_OPTION && input.kind != KIR_T_RESULT &&
+        input.kind != KIR_T_ENUM && input.kind != KIR_T_ERROR_UNION { return false }
+    if inst.opcode == KIR_OP_TAG { return kir_i64_type(types, inst.ty) }
+    return kir_type_eq(inst.ty, kir_op_payload(input, inst.index, inst.field))
+}
+
+fn kir_op_valid(mod: KirModule, inst: KirInstruction) -> bool {
+    if !kir_span_valid(inst.span) || inst.result.slot < -1 ||
+        (kir_op_has_result(inst) && !kir_value_type(mod.types, inst.ty)) ||
+        (!kir_op_has_result(inst) && !str_eq(inst.ty.key, "")) { return false }
+    let mut i = 0
+    while i < inst.operands.len() {
+        if !kir_operand_valid(mod, inst.operands.index_get(i)) { return false }
+        i += 1
+    }
+    let op = inst.opcode
+    let atomic = op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE
+    let has_symbol = op >= KIR_OP_GLOBAL_ADDR && op <= KIR_OP_CLOSURE ||
+        op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_EVACUATE
+    if (!has_symbol && !kir_symbol_absent(inst.symbol)) ||
+        (inst.symbol.namespace == 0 && !kir_symbol_absent(inst.symbol)) ||
+        (op != KIR_OP_SIZEOF && op != KIR_OP_ALIGNOF && !str_eq(inst.subject.key, "")) ||
+        (!atomic && (inst.order != 0 || inst.failure_order != 0)) ||
+        (op != KIR_OP_EVACUATE && inst.copies_buffers) { return false }
+    if op >= KIR_OP_COPY && op <= KIR_OP_INT { return kir_op_scalar(mod.types, inst) }
+    if op >= KIR_OP_RECORD && op <= KIR_OP_SLICE_RANGE { return kir_op_aggregate(mod.types, inst) }
+    if op >= KIR_OP_SIZEOF && op <= KIR_OP_STORE { return kir_op_pointer(mod.types, inst) }
+    if op == KIR_OP_GLOBAL_ADDR { return kir_op_global(mod, inst) }
+    if op == KIR_OP_CALL { return kir_op_call(mod, inst, false) }
+    if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE { return kir_op_closure(mod, inst) }
+    if op == KIR_OP_INVOKE { return kir_op_invoke(mod.types, inst) }
+    if op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_STACKLESS_DESTROY { return kir_op_call(mod, inst, true) }
+    if op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE {
+        return kir_op_atomic(mod, inst) && (inst.symbol.namespace == 0 || kir_op_call(mod, inst, true))
+    }
+    if op >= KIR_OP_REGION_ENTER && op <= KIR_OP_ADOPT { return kir_op_call(mod, inst, true) }
+    if op == KIR_OP_EVACUATE {
+        let n = inst.operands.len()
+        return n >= 1 && kir_op_has_result(inst) && kir_type_eq(kir_op_type(inst, 0), inst.ty) &&
+            (if inst.copies_buffers { kir_op_call(mod, inst, true) } else { n == 1 && inst.symbol.namespace == 0 })
+    }
+    if op >= KIR_OP_WRAP && op <= KIR_OP_ERROR_WIDEN { return kir_op_error(mod.types, inst) }
+    return false
+}

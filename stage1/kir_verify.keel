@@ -1,0 +1,833 @@
+package keelc_stage1
+
+import std.collections
+import kir_cfg
+
+struct KirDiagnostic {
+    code: String,
+    symbol: SymbolId,
+    span: KirSpan,
+}
+
+struct KirVerified {
+    program: KirProgram,
+}
+
+struct KirVerification {
+    // Valid until the producer mutates any of the shared builder tables.
+    verified: Option[KirVerified],
+    diagnostics: Vec[KirDiagnostic],
+}
+
+fn kir_issue(out: Vec[KirDiagnostic], code: String, symbol: SymbolId, span: KirSpan) -> bool {
+    out.push(KirDiagnostic { code: code, symbol: symbol, span: span })
+    return false
+}
+
+fn kir_verify_types(mod: KirModule, out: Vec[KirDiagnostic]) -> bool {
+    let types = mod.types
+    let none = SymbolId {}
+    if types.ids.len() != types.rows.len() {
+        return kir_issue(out, "KIR_TYPE_TABLE", none, KirSpan {})
+    }
+    let active = kir_fill_i64(types.rows.len(), 0)
+    let mut i = 0
+    while i < types.rows.len() {
+        let id = types.ids.index_get(i)
+        let ty = types.rows.index_get(i)
+        if kir_type_slot(types, id) != i || !kir_type_eq(id, kir_type_identity(ty)) ||
+            !kir_type_valid(types, ty) {
+            return kir_issue(out, "KIR_TYPE", ty.symbol, KirSpan {})
+        }
+        if kir_is_nominal(ty.kind) || ty.kind == KIR_T_DYN {
+            let slot = kir_decl_slot(mod, ty.symbol)
+            let kind = if ty.kind == KIR_T_DYN { KIR_DECL_TRAIT } else { KIR_DECL_TYPE }
+            if slot < 0 || mod.declarations.index_get(slot).kind != kind ||
+                (kind == KIR_DECL_TYPE && !kir_type_eq(id, mod.declarations.index_get(slot).ty)) {
+                return kir_issue(out, "KIR_TYPE_SYMBOL", ty.symbol, KirSpan {})
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < types.ids.len() {
+        let id = types.ids.index_get(i)
+        let ty = types.rows.index_get(i)
+        if !kir_inline_type(types, id, active) {
+            return kir_issue(out, "KIR_LAYOUT_CYCLE", ty.symbol, KirSpan {})
+        }
+        i += 1
+    }
+    i = 0
+    while i < types.rows.len() {
+        let ty = types.rows.index_get(i)
+        let mut facts = kir_field_facts(types, ty.fields)
+        let mut j = 0
+        while j < ty.variants.len() {
+            facts = facts | kir_field_facts(types, ty.variants.index_get(j).fields)
+            j += 1
+        }
+        if (facts & KIR_CAP_RO_REF) != 0 ||
+            ((facts & KIR_CAP_SLICE) != 0 && (ty.capabilities & KIR_CAP_VIEW) == 0) {
+            return kir_issue(out, "KIR_MODAL_FIELD", ty.symbol, KirSpan {})
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_verify_scopes(cfg: KirCfg) -> bool {
+    let mut i = 0
+    while i < cfg.regions.len() {
+        let region = cfg.regions.index_get(i)
+        if region.parent.slot < -1 || region.parent.slot >= i ||
+            region.manager.slot < 0 || region.manager.slot >= cfg.values.len() ||
+            region.kind < KIR_REGION_LOCAL_MUT || region.kind > KIR_REGION_ARENA ||
+            !kir_span_valid(region.span) { return false }
+        i += 1
+    }
+    i = 0
+    while i < cfg.scopes.len() {
+        let scope = cfg.scopes.index_get(i)
+        if scope.parent.slot >= i || (i == 0 && scope.parent.slot != -1) ||
+            (i != 0 && scope.parent.slot < 0) || !kir_region_has(cfg.regions, scope.region) ||
+            !kir_span_valid(scope.span) { return false }
+        if i > 0 {
+            let parent = cfg.scopes.index_get(scope.parent.slot)
+            if scope.region.slot != parent.region.slot && (scope.region.slot < 0 ||
+                cfg.regions.index_get(scope.region.slot).parent.slot != parent.region.slot) { return false }
+        } else if scope.region.slot != -1 { return false }
+        i += 1
+    }
+    return cfg.scopes.len() > 0
+}
+
+fn kir_define_value(cfg: KirCfg, defs: KirDefinitions, id: KirValueId, block: i64, pos: i64) -> bool {
+    if id.slot < 0 || id.slot >= cfg.values.len() || defs.block.index_get(id.slot) >= 0 { return false }
+    let _block = defs.block.set(id.slot, block)
+    let _pos = defs.position.set(id.slot, pos)
+    return true
+}
+
+fn kir_verify_shape(mod: KirModule, cfg: KirCfg, defs: KirDefinitions, decl: KirDecl,
+    out: Vec[KirDiagnostic]) -> bool {
+    let registered = kir_fill_i64(cfg.cleanups.len(), 0)
+    let mut i = 0
+    while i < cfg.cleanups.len() {
+        let action = cfg.cleanups.index_get(i)
+        let callee = kir_decl_slot(mod, action.callee)
+        if action.parent.slot < -1 || action.parent.slot >= i || action.scope.slot < 0 ||
+            !kir_scope_has(cfg, action.scope) || !kir_span_valid(action.span) || callee < 0 ||
+            action.kind < KIR_CLEANUP_DEFER || action.kind > KIR_CLEANUP_CONTEXT {
+            return kir_issue(out, "KIR_CLEANUP_DECL", decl.symbol, action.span)
+        }
+        let target = mod.declarations.index_get(callee)
+        if !kir_callable(target) || kir_type_kind(mod.types, target.signature.result) != KIR_T_VOID ||
+            target.signature.abi.variadic || (target.signature.effects & 7) != 0 ||
+            action.captures.len() != target.signature.params.len() ||
+            (action.parent.slot >= 0 && !kir_scope_contains(cfg,
+                cfg.cleanups.index_get(action.parent.slot).scope, action.scope)) {
+            return kir_issue(out, "KIR_CLEANUP_SIGNATURE", decl.symbol, action.span)
+        }
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        if block.scope.slot < 0 || !kir_scope_has(cfg, block.scope) || !kir_span_valid(block.span) ||
+            !kir_cleanup_has(cfg, block.entry_stack) || !kir_cleanup_in_scope(cfg, block.entry_stack, block.scope) {
+            return kir_issue(out, "KIR_BLOCK", decl.symbol, block.span)
+        }
+        if block.run_cleanup && (block.entry_stack.slot < 0 || block.parameters.len() != 0 ||
+            block.registrations.len() != 0 || block.instructions.len() != 0 ||
+            cfg.cleanups.index_get(block.entry_stack.slot).scope.slot != block.scope.slot ||
+            !kir_verify_exit(cfg, block.route)) {
+            return kir_issue(out, "KIR_CLEANUP_BLOCK", decl.symbol, block.span)
+        }
+        let mut j = 0
+        while j < block.parameters.len() {
+            if !kir_define_value(cfg, defs, block.parameters.index_get(j), i, -1) {
+                return kir_issue(out, "KIR_PARAMETER", decl.symbol, block.span)
+            }
+            j += 1
+        }
+        j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            if !kir_op_valid(mod, inst) || (kir_op_has_result(inst) &&
+                (!kir_define_value(cfg, defs, inst.result, i, j) ||
+                !kir_type_eq(cfg.values.index_get(inst.result.slot).ty, inst.ty))) {
+                return kir_issue(out, "KIR_INSTRUCTION", decl.symbol, inst.span)
+            }
+            j += 1
+        }
+        j = 0
+        let mut previous = block.entry_stack
+        let mut position = 0
+        while j < block.registrations.len() {
+            let entry = block.registrations.index_get(j)
+            if entry.cleanup.slot < 0 || !kir_cleanup_has(cfg, entry.cleanup) ||
+                registered.index_get(entry.cleanup.slot) != 0 || entry.position < position ||
+                entry.position > block.instructions.len() {
+                return kir_issue(out, "KIR_CLEANUP_REGISTRATION", decl.symbol, block.span)
+            }
+            let action = cfg.cleanups.index_get(entry.cleanup.slot)
+            if action.parent.slot != previous.slot || action.scope.slot != block.scope.slot {
+                return kir_issue(out, "KIR_CLEANUP_STACK", decl.symbol, action.span)
+            }
+            let _marked = registered.set(entry.cleanup.slot, 1)
+            previous = entry.cleanup
+            position = entry.position
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < registered.len() {
+        if registered.index_get(i) == 0 {
+            return kir_issue(out, "KIR_UNREGISTERED_CLEANUP", decl.symbol, cfg.cleanups.index_get(i).span)
+        }
+        i += 1
+    }
+    i = 0
+    while i < cfg.values.len() {
+        let value = cfg.values.index_get(i)
+        if defs.block.index_get(i) < 0 || !kir_value_type(mod.types, value.ty) ||
+            !kir_region_has(cfg.regions, value.region) || !kir_region_has(cfg.regions, value.retained_by) ||
+            (value.retained_by.slot >= 0 && !kir_frozen_value(mod.types, value.ty)) {
+            return kir_issue(out, "KIR_VALUE", decl.symbol, decl.span)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_verify_exit(cfg: KirCfg, exit: KirExit) -> bool {
+    if exit.resume.slot == -1 {
+        return exit.reason == KIR_EXIT_RETURN || exit.reason == KIR_EXIT_ERROR ||
+            exit.reason == KIR_EXIT_TRAP || exit.reason == KIR_EXIT_CANCEL
+    }
+    return kir_block_has(cfg, exit.resume) && (exit.reason == KIR_EXIT_NORMAL ||
+        exit.reason == KIR_EXIT_ERROR || exit.reason == KIR_EXIT_BREAK || exit.reason == KIR_EXIT_CONTINUE)
+}
+
+fn kir_term_matches_exit(term: KirTerminator, reason: i64) -> bool {
+    if term.reason != reason { return false }
+    if reason == KIR_EXIT_TRAP { return term.kind == KIR_TERM_TRAP }
+    if reason == KIR_EXIT_CANCEL { return term.kind == KIR_TERM_CANCEL }
+    return (reason == KIR_EXIT_RETURN || reason == KIR_EXIT_ERROR) && term.kind == KIR_TERM_RETURN
+}
+
+fn kir_verify_unwind(cfg: KirCfg, from: KirBlock, edge: KirEdge, to: KirBlock) -> bool {
+    if !kir_verify_exit(cfg, edge.exit) || (from.run_cleanup && !kir_exit_eq(from.route, edge.exit)) {
+        return false
+    }
+    let dest = kir_exit_scope(cfg, edge.exit)
+    if !kir_scope_contains(cfg, dest, from.scope) { return false }
+    let stack = kir_block_stack(cfg, from)
+    let expected = kir_next_cleanup(cfg, stack, dest, edge.exit.reason)
+    if to.entry_stack.slot != expected.slot { return false }
+    if !kir_cleanup_in_scope(cfg, expected, dest) {
+        return to.run_cleanup && kir_exit_eq(to.route, edge.exit) && edge.arguments.len() == 0
+    }
+    if to.run_cleanup { return false }
+    if edge.exit.resume.slot >= 0 { return edge.target.slot == edge.exit.resume.slot }
+    return to.scope.slot == from.scope.slot && to.instructions.len() == 0 && to.registrations.len() == 0 &&
+        to.parameters.len() == 0 && kir_term_matches_exit(to.term, edge.exit.reason)
+}
+
+fn kir_verify_edge_shape(cfg: KirCfg, from: KirBlock, edge: KirEdge) -> bool {
+    if !kir_block_has(cfg, edge.target) || edge.target.slot == cfg.entry.slot { return false }
+    let to = cfg.blocks.index_get(edge.target.slot)
+    if edge.arguments.len() != to.parameters.len() { return false }
+    if edge.unwind { return kir_verify_unwind(cfg, from, edge, to) }
+    return !from.run_cleanup && !to.run_cleanup &&
+        (to.scope.slot == from.scope.slot || cfg.scopes.index_get(to.scope.slot).parent.slot == from.scope.slot) &&
+        to.entry_stack.slot == kir_block_stack(cfg, from).slot
+}
+
+fn kir_verify_term(mod: KirModule, cfg: KirCfg, decl: KirDecl, block: KirBlock) -> bool {
+    let term = block.term
+    let kind = term.kind
+    let n = term.first.len()
+    if (term.value.kind == 0 && !kir_operand_absent(term.value)) ||
+        !kir_span_valid(term.span) || kind < KIR_TERM_JUMP || kind > KIR_TERM_UNREACHABLE ||
+        (kind != KIR_TERM_SWITCH && term.cases.len() != 0) { return false }
+    if kind <= KIR_TERM_SWITCH {
+        if term.reason != KIR_EXIT_NORMAL { return false }
+        if kind == KIR_TERM_JUMP { return n == 1 && term.value.kind == 0 }
+        if block.run_cleanup || term.value.kind == 0 { return false }
+        let ty = kir_type_kind(mod.types, term.value.ty)
+        if kind == KIR_TERM_BRANCH { return n == 2 && ty == KIR_T_BOOL }
+        if n != 1 || (ty != KIR_T_INT && ty != KIR_T_BOOL && ty != KIR_T_CHAR) { return false }
+        let mut i = 0
+        while i < term.cases.len() {
+            let key = term.cases.index_get(i).key
+            if (key.kind != KIR_CONST_INT && key.kind != KIR_CONST_BOOL) ||
+                !kir_constant_valid(mod.types, term.value.ty, key, mod.target.pointer_bits) { return false }
+            let mut j = 0
+            while j < i {
+                let previous = term.cases.index_get(j).key
+                if key.lo == previous.lo && key.hi == previous.hi { return false }
+                j += 1
+            }
+            i += 1
+        }
+        return true
+    }
+    if n != 0 ||
+        !kir_cleanup_in_scope(cfg, kir_next_cleanup(cfg, kir_block_stack(cfg, block), KirScopeId {}, term.reason),
+            KirScopeId {}) { return false }
+    if kind == KIR_TERM_UNREACHABLE {
+        return !block.run_cleanup && term.reason == KIR_EXIT_NORMAL && term.value.kind == 0 &&
+            kir_block_stack(cfg, block).slot == -1
+    }
+    if !kir_term_matches_exit(term, term.reason) || (block.run_cleanup &&
+        (block.route.resume.slot != -1 || block.route.reason != term.reason)) { return false }
+    if kind == KIR_TERM_RETURN {
+        let ty = kir_type_kind(mod.types, decl.signature.result)
+        if term.reason == KIR_EXIT_ERROR && ty != KIR_T_RESULT && ty != KIR_T_ERROR_UNION { return false }
+        return if ty == KIR_T_VOID { term.value.kind == 0 } else {
+            term.value.kind != 0 && kir_type_eq(term.value.ty, decl.signature.result)
+        }
+    }
+    return term.value.kind == 0 || kir_type_kind(mod.types, term.value.ty) == KIR_T_STRING
+}
+
+fn kir_reverse_postorder(cfg: KirCfg) -> Vec[KirBlockId] {
+    let stack = Vec[KirBlockId].new()
+    let post = Vec[KirBlockId].new()
+    let cursor = kir_fill_i64(cfg.blocks.len(), -1)
+    stack.push(cfg.entry)
+    let _entry = cursor.set(cfg.entry.slot, 0)
+    while stack.len() != 0 {
+        let node = stack.index_get(stack.len() - 1)
+        let term = cfg.blocks.index_get(node.slot).term
+        let edge = cursor.index_get(node.slot)
+        if edge == kir_edge_count(term) {
+            post.push(node)
+            let _popped = stack.pop()
+        } else {
+            let _advanced = cursor.set(node.slot, edge + 1)
+            let child = kir_edge_at(term, edge).target
+            if cursor.index_get(child.slot) < 0 {
+                let _discovered = cursor.set(child.slot, 0)
+                stack.push(child)
+            }
+        }
+    }
+    return post
+}
+
+fn kir_dominator_intersect(rank: Vec[i64], parents: Vec[i64], left: i64, right: i64) -> i64 {
+    let mut a = left
+    let mut b = right
+    while a != b {
+        if rank.index_get(a) < rank.index_get(b) { a = parents.index_get(a) }
+        else { b = parents.index_get(b) }
+    }
+    return a
+}
+
+fn kir_dominators(cfg: KirCfg, post: Vec[KirBlockId], pred: Vec[Vec[KirIncoming]]) -> Vec[i64] {
+    let parent = kir_fill_i64(cfg.blocks.len(), -1)
+    let rank = kir_fill_i64(cfg.blocks.len(), -1)
+    let _entry = parent.set(cfg.entry.slot, cfg.entry.slot)
+    let mut i = 0
+    while i < post.len() {
+        let _ranked = rank.set(post.index_get(i).slot, i)
+        i += 1
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        i = post.len() - 2
+        while i >= 0 {
+            let node = post.index_get(i).slot
+            let incoming = pred.index_get(node)
+            let mut dom = -1
+            let mut j = 0
+            while j < incoming.len() {
+                let candidate = incoming.index_get(j).block
+                if parent.index_get(candidate) >= 0 {
+                    dom = if dom < 0 { candidate } else { kir_dominator_intersect(rank, parent, dom, candidate) }
+                }
+                j += 1
+            }
+            if dom != parent.index_get(node) {
+                let _updated = parent.set(node, dom)
+                changed = true
+            }
+            i -= 1
+        }
+    }
+    return parent
+}
+
+struct KirUses {
+    mod: KirModule,
+    cfg: KirCfg,
+    defs: KirDefinitions,
+    dominators: Vec[i64],
+    predecessors: Vec[Vec[KirIncoming]],
+}
+
+fn kir_frozen_value(types: KirTypeTable, id: TypeId) -> bool {
+    let ty = kir_get_type(types, id)
+    return ty.kind == KIR_T_REF && ty.mode == KIR_MODE_FROZEN
+}
+
+fn kir_operand_info(cfg: KirCfg, operand: KirOperand) -> KirValue {
+    if operand.kind == KIR_OPERAND_VALUE { return cfg.values.index_get(operand.value.slot) }
+    return KirValue { ty: operand.ty }
+}
+
+fn kir_value_lives(cfg: KirCfg, value: KirValue, region: KirRegionId) -> bool {
+    return kir_region_outlives(cfg.regions, value.region, region) ||
+        (value.retained_by.slot >= 0 && kir_region_outlives(cfg.regions, value.retained_by, region))
+}
+
+fn kir_uses_value(ctx: KirUses, operand: KirOperand, at: i64, position: i64) -> bool {
+    if !kir_operand_valid(ctx.mod, operand) { return false }
+    if operand.kind != KIR_OPERAND_VALUE { return true }
+    let id = operand.value.slot
+    if id >= ctx.cfg.values.len() { return false }
+    let value = ctx.cfg.values.index_get(id)
+    let scope = ctx.cfg.blocks.index_get(at).scope
+    if !kir_type_eq(value.ty, operand.ty) || !kir_value_lives(ctx.cfg, value, ctx.cfg.scopes.index_get(scope.slot).region) {
+        return false
+    }
+    let def = ctx.defs.block.index_get(id)
+    if def == at { return ctx.defs.position.index_get(id) < position }
+    let mut cursor = at
+    while cursor != ctx.cfg.entry.slot {
+        cursor = ctx.dominators.index_get(cursor)
+        if cursor == def { return true }
+    }
+    return false
+}
+
+fn kir_verify_captures(ctx: KirUses, id: KirCleanupId, at: i64, position: i64) -> bool {
+    let action = ctx.cfg.cleanups.index_get(id.slot)
+    let sig = ctx.mod.declarations.index_get(kir_decl_slot(ctx.mod, action.callee)).signature
+    let mut i = 0
+    while i < action.captures.len() {
+        let operand = action.captures.index_get(i)
+        if !kir_type_eq(operand.ty, sig.params.index_get(i)) ||
+            !kir_uses_value(ctx, operand, at, position) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_provenance_eq(a: KirValue, b: KirValue) -> bool {
+    return a.region.slot == b.region.slot && a.retained_by.slot == b.retained_by.slot && a.stack == b.stack
+}
+
+fn kir_verify_phi(ctx: KirUses, at: i64, pos: i64, edge: KirEdge) -> bool {
+    let cfg = ctx.cfg
+    let block = cfg.blocks.index_get(edge.target.slot)
+    let dest = cfg.scopes.index_get(block.scope.slot).region
+    let mut i = 0
+    while i < edge.arguments.len() {
+        let operand = edge.arguments.index_get(i)
+        if !kir_uses_value(ctx, operand, at, pos) { return false }
+        let value = kir_operand_info(cfg, operand)
+        let param = cfg.values.index_get(block.parameters.index_get(i).slot)
+        if !kir_type_eq(param.ty, operand.ty) || !kir_provenance_eq(param, value) ||
+            !kir_value_lives(cfg, value, dest) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId, at: i64, pos: i64) -> bool {
+    let cfg = ctx.cfg
+    let types = ctx.mod.types
+    let op = inst.opcode
+    if !kir_region_has(cfg.regions, inst.region) || !kir_region_has(cfg.regions, inst.destination) { return false }
+    if op >= KIR_OP_REGION_ENTER && op <= KIR_OP_EVACUATE {
+        if inst.region.slot < 0 || ctx.cfg.regions.index_get(inst.region.slot).manager.slot != inst.manager.slot {
+            return false
+        }
+        let manager = cfg.values.index_get(inst.manager.slot)
+        if (kir_type_facts(types, manager.ty) & KIR_CAP_MANAGER) == 0 ||
+            !kir_value_lives(cfg, manager, cfg.regions.index_get(inst.region.slot).parent) ||
+            !kir_uses_value(ctx, kir_operand(inst.manager, manager.ty), at, pos) { return false }
+    }
+    if op == KIR_OP_EVACUATE {
+        if inst.region.slot < 0 || inst.region.slot != active.slot ||
+            cfg.regions.index_get(active.slot).parent.slot != inst.destination.slot { return false }
+        let source = kir_operand_info(cfg, inst.operands.index_get(0))
+        let result = cfg.values.index_get(inst.result.slot)
+        let facts = kir_type_facts(types, source.ty)
+        return source.region.slot == active.slot && kir_evacuable(facts) && !source.stack &&
+            result.region.slot == inst.destination.slot &&
+            inst.copies_buffers == ((facts & KIR_CAP_BUFFER) != 0) && !result.stack && result.retained_by.slot == -1
+    }
+    if op == KIR_OP_REGION_ENTER || op == KIR_OP_REGION_LEAVE {
+        if inst.destination.slot != -1 || kir_op_has_result(inst) || inst.operands.len() == 0 ||
+            inst.operands.index_get(0).value.slot != inst.manager.slot { return false }
+        return if op == KIR_OP_REGION_ENTER { cfg.regions.index_get(inst.region.slot).parent.slot == active.slot }
+            else { inst.region.slot == active.slot }
+    }
+    if op == KIR_OP_REGION_NEW || op == KIR_OP_FREEZE || op == KIR_OP_IMPORT_FROZEN || op == KIR_OP_ADOPT {
+        if !kir_op_has_result(inst) || inst.operands.len() == 0 || inst.region.slot < 0 { return false }
+        let source = kir_operand_info(cfg, inst.operands.index_get(0))
+        let result = cfg.values.index_get(inst.result.slot)
+        if result.stack || source.stack || inst.destination.slot != active.slot { return false }
+        if op == KIR_OP_IMPORT_FROZEN {
+            return source.region.slot == inst.region.slot && cfg.regions.index_get(inst.region.slot).kind == KIR_REGION_FROZEN_RO &&
+                kir_frozen_value(types, result.ty) && kir_type_eq(source.ty, result.ty) &&
+                result.region.slot == source.region.slot && result.retained_by.slot == active.slot && active.slot >= 0
+        }
+        if op == KIR_OP_FREEZE {
+            return source.region.slot == inst.region.slot && kir_frozen_value(types, result.ty) &&
+                result.region.slot == active.slot && result.retained_by.slot == -1
+        }
+        return result.region.slot == active.slot && result.retained_by.slot == -1 &&
+            active.slot >= 0 && cfg.regions.index_get(active.slot).kind != KIR_REGION_FROZEN_RO &&
+            (op == KIR_OP_REGION_NEW || source.region.slot == inst.region.slot)
+    }
+    return inst.region.slot == -1 && inst.destination.slot == -1 && inst.manager.slot == -1
+}
+
+fn kir_op_lifetime(ctx: KirUses, inst: KirInstruction, active: KirRegionId, at: i64, pos: i64) -> bool {
+    let cfg = ctx.cfg
+    let types = ctx.mod.types
+    let op = inst.opcode
+    if !kir_op_region_valid(ctx, inst, active, at, pos) { return false }
+    if op >= KIR_OP_REGION_ENTER && op <= KIR_OP_EVACUATE { return true }
+    if op == KIR_OP_STORE || op == KIR_OP_ATOMIC_STORE || op == KIR_OP_ATOMIC_RMW || op == KIR_OP_ATOMIC_CMPXCHG {
+        let ptr = kir_operand_info(cfg, inst.operands.index_get(0))
+        let stored = kir_operand_info(cfg, inst.operands.index_get(inst.operands.len() - 1))
+        let facts = kir_type_facts(types, stored.ty)
+        if (facts & KIR_CAP_RO_REF) != 0 || (stored.stack && !ptr.stack) ||
+            !kir_value_lives(cfg, stored, ptr.region) ||
+            (!ptr.stack && ptr.region.slot >= 0 && (facts & KIR_CAP_ANY_ERROR) != 0) { return false }
+    }
+    if !kir_op_has_result(inst) { return true }
+    let result = cfg.values.index_get(inst.result.slot)
+    if result.retained_by.slot >= 0 && op != KIR_OP_COPY && op != KIR_OP_CAST { return false }
+    if op == KIR_OP_STACK_SLOT { return result.stack && result.region.slot == active.slot }
+    if op == KIR_OP_GLOBAL_ADDR || op == KIR_OP_FN_ADDR { return !result.stack && result.region.slot == -1 }
+    if op == KIR_OP_ALLOC { return !result.stack && result.region.slot == active.slot }
+    let facts = kir_type_facts(types, result.ty)
+    if (facts & (KIR_CAP_BUFFER | KIR_CAP_REF | KIR_CAP_SLICE | KIR_CAP_OPAQUE | KIR_CAP_VIEW)) == 0 { return true }
+    // Value-preserving operations may shorten a borrow but cannot create
+    // retention or move a regional buffer into an older world.
+    let mut i = 0
+    while i < inst.operands.len() {
+        let value = kir_operand_info(cfg, inst.operands.index_get(i))
+        if (value.stack && !result.stack) || !kir_value_lives(cfg, value, result.region) ||
+            (result.retained_by.slot >= 0 && result.retained_by.slot != value.retained_by.slot) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_return_has_errdefer(ctx: KirUses, at: i64) -> bool {
+    let cfg = ctx.cfg
+    let pending = Vec[i64].new()
+    defer pending.destroy()
+    pending.push(at)
+    let visited = kir_fill_i64(cfg.blocks.len(), 0)
+    defer visited.destroy()
+    let mut i = 0
+    while i < pending.len() {
+        let slot = pending.index_get(i)
+        i += 1
+        if visited.index_get(slot) != 0 { continue }
+        let _seen = visited.set(slot, 1)
+        let block = cfg.blocks.index_get(slot)
+        let mut cleanup = if block.run_cleanup { block.entry_stack } else { kir_block_stack(cfg, block) }
+        while cleanup.slot >= 0 {
+            let action = cfg.cleanups.index_get(cleanup.slot)
+            if action.kind == KIR_CLEANUP_ERRDEFER { return true }
+            cleanup = action.parent
+        }
+        // The terminal suffix may have popped or skipped the errdefer.
+        // Recover the stack at the start of each incoming return route.
+        let incoming = ctx.predecessors.index_get(slot)
+        let mut j = 0
+        while j < incoming.len() {
+            let pred = incoming.index_get(j)
+            let edge = kir_edge_at(cfg.blocks.index_get(pred.block).term, pred.edge)
+            if edge.unwind && edge.exit.resume.slot < 0 { pending.push(pred.block) }
+            j += 1
+        }
+    }
+    return false
+}
+
+fn kir_return_tag_valid(ctx: KirUses, operand: KirOperand, index: i64) -> bool {
+    let cfg = ctx.cfg
+    let pending = Vec[KirOperand].new()
+    defer pending.destroy()
+    pending.push(operand)
+    let visited = kir_fill_i64(cfg.values.len(), 0)
+    defer visited.destroy()
+    let mut i = 0
+    while i < pending.len() {
+        let input = pending.index_get(i)
+        i += 1
+        let slot = input.value.slot
+        if input.kind != KIR_OPERAND_VALUE || slot < 0 || slot >= cfg.values.len() { return false }
+        if visited.index_get(slot) != 0 { continue }
+        let _seen = visited.set(slot, 1)
+        if let Some(inst) = kir_defining_inst(cfg, ctx.defs, input) {
+            if inst.opcode == KIR_OP_WRAP {
+                if inst.index != index { return false }
+            } else if inst.opcode == KIR_OP_COPY {
+                pending.push(inst.operands.index_get(0))
+            } else { return false }
+            continue
+        }
+        let block = ctx.defs.block.index_get(slot)
+        if block == cfg.entry.slot { return false }
+        let param = kir_parameter_index(cfg.blocks.index_get(block), input.value)
+        let incoming = ctx.predecessors.index_get(block)
+        let mut j = 0
+        while j < incoming.len() {
+            let pred = incoming.index_get(j)
+            let edge = kir_edge_at(cfg.blocks.index_get(pred.block).term, pred.edge)
+            pending.push(edge.arguments.index_get(param))
+            j += 1
+        }
+    }
+    return true
+}
+
+fn kir_verify_return(ctx: KirUses, block: KirBlock, at: i64) -> bool {
+    let term = block.term
+    if term.kind != KIR_TERM_RETURN || term.value.kind == 0 { return true }
+    let value = kir_operand_info(ctx.cfg, term.value)
+    let facts = kir_type_facts(ctx.mod.types, value.ty)
+    if value.stack || value.region.slot != -1 || (facts & KIR_CAP_RO_REF) != 0 { return false }
+    if kir_type_kind(ctx.mod.types, value.ty) != KIR_T_RESULT { return true }
+    let index = if term.reason == KIR_EXIT_ERROR { 1 } else { 0 }
+    if let Some(inst) = kir_defining_inst(ctx.cfg, ctx.defs, term.value) {
+        if inst.opcode == KIR_OP_WRAP { return inst.index == index }
+    }
+    return !kir_return_has_errdefer(ctx, at) || kir_return_tag_valid(ctx, term.value, index)
+}
+
+// A call with recoverable effects returns a status; a branch or switch
+// must expose any fault path that would otherwise bypass live cleanup.
+fn kir_effect_exit(term: KirTerminator, reason: i64) -> bool {
+    if term.kind != KIR_TERM_BRANCH && term.kind != KIR_TERM_SWITCH { return false }
+    let mut i = 0
+    while i < kir_edge_count(term) {
+        let edge = kir_edge_at(term, i)
+        if edge.unwind && edge.exit.reason == reason { return true }
+        i += 1
+    }
+    return false
+}
+
+fn kir_inst_effects(ctx: KirUses, inst: KirInstruction) -> i64 {
+    if inst.opcode == KIR_OP_INVOKE {
+        return kir_get_type(ctx.mod.types, kir_op_type(inst, 0)).effects
+    }
+    if inst.opcode == KIR_OP_FN_ADDR || inst.opcode == KIR_OP_CLOSURE { return 0 }
+    let slot = kir_decl_slot(ctx.mod, inst.symbol)
+    return if slot >= 0 { ctx.mod.declarations.index_get(slot).signature.effects } else { 0 }
+}
+
+fn kir_verify_effects(ctx: KirUses, block: KirBlock, inst: KirInstruction, position: i64,
+    pending: KirCleanupId, callable_effects: i64) -> bool {
+    let effects = kir_inst_effects(ctx, inst)
+    if (effects & KIR_EFFECT_SUSPEND) != 0 && (callable_effects & KIR_EFFECT_SUSPEND) == 0 { return false }
+    if pending.slot < 0 || (effects & (KIR_EFFECT_TRAP | KIR_EFFECT_CANCEL)) == 0 { return true }
+    if !kir_op_has_result(inst) || block.term.value.kind != KIR_OPERAND_VALUE ||
+        ((effects & KIR_EFFECT_TRAP) != 0 && !kir_effect_exit(block.term, KIR_EXIT_TRAP)) ||
+        ((effects & KIR_EFFECT_CANCEL) != 0 && !kir_effect_exit(block.term, KIR_EXIT_CANCEL)) {
+        return false
+    }
+    // Follow pure SSA computations after the effect. A sibling status or
+    // an unrelated constant cannot stand in for the result of this call.
+    let derived = kir_fill_i64(position + 1, 0)
+    let _status = derived.set(position, 1)
+    let mut i = position + 1
+    while i < block.instructions.len() {
+        let next = block.instructions.index_get(i)
+        if kir_inst_effects(ctx, next) != 0 || !kir_op_has_result(next) { return false }
+        let mut j = 0
+        let mut depends = 0
+        while j < next.operands.len() {
+            let operand = next.operands.index_get(j)
+            if operand.kind == KIR_OPERAND_VALUE && ctx.defs.block.index_get(operand.value.slot) ==
+                ctx.defs.block.index_get(inst.result.slot) {
+                let origin = ctx.defs.position.index_get(operand.value.slot)
+                if origin >= 0 && origin < derived.len() { depends = depends | derived.index_get(origin) }
+            }
+            j += 1
+        }
+        derived.push(depends)
+        i += 1
+    }
+    let test = block.term.value.value.slot
+    if test < 0 || test >= ctx.cfg.values.len() ||
+        ctx.defs.block.index_get(test) != ctx.defs.block.index_get(inst.result.slot) { return false }
+    let origin = ctx.defs.position.index_get(test)
+    return origin >= 0 && derived.index_get(origin) != 0
+}
+
+fn kir_verify_uses(ctx: KirUses, decl: KirDecl, order: Vec[KirBlockId], out: Vec[KirDiagnostic]) -> bool {
+    let cfg = ctx.cfg
+    let mut i = 0
+    while i < order.len() {
+        let at = order.index_get(i).slot
+        let block = cfg.blocks.index_get(at)
+        let scope = cfg.scopes.index_get(block.scope.slot)
+        if block.run_cleanup && !kir_verify_captures(ctx, block.entry_stack, at, 0) {
+            return kir_issue(out, "KIR_CLEANUP_CAPTURE", decl.symbol, block.span)
+        }
+        let mut j = 0
+        while j < block.registrations.len() {
+            let entry = block.registrations.index_get(j)
+            if !kir_verify_captures(ctx, entry.cleanup, at, entry.position) {
+                return kir_issue(out, "KIR_CLEANUP_CAPTURE", decl.symbol, block.span)
+            }
+            j += 1
+        }
+        j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            let mut k = 0
+            while k < inst.operands.len() {
+                if !kir_uses_value(ctx, inst.operands.index_get(k), at, j) {
+                    return kir_issue(out, "KIR_OPERAND_DOMINANCE_OR_REGION", decl.symbol, inst.span)
+                }
+                k += 1
+            }
+            if inst.opcode == KIR_OP_PAYLOAD && !kir_payload_guarded(cfg, ctx.defs,
+                ctx.predecessors, ctx.dominators, inst, at) {
+                return kir_issue(out, "KIR_PAYLOAD_WITHOUT_TAG_PROOF", decl.symbol, inst.span)
+            }
+            if !kir_op_lifetime(ctx, inst, scope.region, at, j) {
+                return kir_issue(out, "KIR_ISLAND_ESCAPE_OR_EVACUATE", decl.symbol, inst.span)
+            }
+            j += 1
+        }
+        if (block.term.value.kind != 0 && !kir_uses_value(ctx, block.term.value, at, j)) ||
+            !kir_verify_return(ctx, block, at) {
+            return kir_issue(out, "KIR_TERMINATOR_VALUE", decl.symbol, block.term.span)
+        }
+        let mut pending = block.entry_stack
+        let mut registration = 0
+        j = 0
+        while j < block.instructions.len() {
+            while registration < block.registrations.len() &&
+                block.registrations.index_get(registration).position <= j {
+                pending = block.registrations.index_get(registration).cleanup
+                registration += 1
+            }
+            let inst = block.instructions.index_get(j)
+            if !kir_verify_effects(ctx, block, inst, j, pending, decl.signature.effects) {
+                return kir_issue(out, "KIR_EFFECT_EXIT", decl.symbol, inst.span)
+            }
+            j += 1
+        }
+        let mut k = 0
+        while k < kir_edge_count(block.term) {
+            if !kir_verify_phi(ctx, at, j, kir_edge_at(block.term, k)) {
+                return kir_issue(out, "KIR_PHI_INPUT", decl.symbol, block.term.span)
+            }
+            k += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_verify_body(mod: KirModule, decl: KirDecl, cfg: KirCfg, out: Vec[KirDiagnostic]) -> bool {
+    if !kir_block_has(cfg, cfg.entry) || !kir_verify_scopes(cfg) {
+        return kir_issue(out, "KIR_SCOPE_OR_ENTRY", decl.symbol, decl.span)
+    }
+    let defs = KirDefinitions { block: kir_fill_i64(cfg.values.len(), -1), position: kir_fill_i64(cfg.values.len(), -1) }
+    if !kir_verify_shape(mod, cfg, defs, decl, out) { return false }
+    let entry = cfg.blocks.index_get(cfg.entry.slot)
+    if entry.scope.slot != 0 || entry.entry_stack.slot != -1 || entry.run_cleanup ||
+        entry.parameters.len() != decl.signature.params.len() {
+        return kir_issue(out, "KIR_ENTRY_PARAMETERS", decl.symbol, entry.span)
+    }
+    let mut i = 0
+    while i < entry.parameters.len() {
+        let param = cfg.values.index_get(entry.parameters.index_get(i).slot)
+        if !kir_type_eq(param.ty, decl.signature.params.index_get(i)) ||
+            param.region.slot != -1 || param.retained_by.slot != -1 {
+            return kir_issue(out, "KIR_ENTRY_PARAMETER_TYPE", decl.symbol, entry.span)
+        }
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        if !kir_verify_term(mod, cfg, decl, block) {
+            return kir_issue(out, "KIR_TERMINATOR_OR_PENDING_CLEANUP", decl.symbol, block.term.span)
+        }
+        let mut j = 0
+        while j < kir_edge_count(block.term) {
+            if !kir_verify_edge_shape(cfg, block, kir_edge_at(block.term, j)) {
+                return kir_issue(out, "KIR_EDGE_OR_CLEANUP_ROUTE", decl.symbol, block.term.span)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let post = kir_reverse_postorder(cfg)
+    if post.len() != cfg.blocks.len() {
+        return kir_issue(out, "KIR_UNREACHABLE_BLOCK", decl.symbol, decl.span)
+    }
+    let pred = kir_cfg_predecessors(cfg)
+    let ctx = KirUses {
+        mod: mod, cfg: cfg, defs: defs, dominators: kir_dominators(cfg, post, pred), predecessors: pred,
+    }
+    return kir_verify_uses(ctx, decl, post, out)
+}
+
+fn kir_verify_program(program: KirProgram) -> KirVerification {
+    let out = Vec[KirDiagnostic].new()
+    let mod = program.module
+    if str_eq(mod.package_name, "") || !kir_target_valid(mod.target) {
+        let _invalid = kir_issue(out, "KIR_MODULE_TARGET", SymbolId {}, KirSpan {})
+        return KirVerification { verified: None, diagnostics: out }
+    }
+    if !kir_verify_types(mod, out) { return KirVerification { verified: None, diagnostics: out } }
+    let names = HashMap[String, i64].new()
+    let mut i = 0
+    let mut bodies = 0
+    while i < mod.declarations.len() {
+        let decl = mod.declarations.index_get(i)
+        let key = i64_text(decl.symbol.namespace) ++ ":" ++ decl.bridge_name
+        if kir_decl_slot(mod, decl.symbol) != i || names.contains(key) || !kir_decl_valid(mod, decl) {
+            let _invalid = kir_issue(out, "KIR_DECLARATION", decl.symbol, decl.span)
+            return KirVerification { verified: None, diagnostics: out }
+        }
+        let _name = names.insert(key, i)
+        let body = kir_body_slot(program, decl.symbol)
+        if decl.kind == KIR_DECL_FUNCTION {
+            if body < 0 || body >= program.bodies.len() ||
+                !kir_symbol_eq(program.bodies.index_get(body).symbol, decl.symbol) {
+                let _invalid = kir_issue(out, "KIR_MISSING_BODY", decl.symbol, decl.span)
+                return KirVerification { verified: None, diagnostics: out }
+            }
+            bodies += 1
+        }
+        i += 1
+    }
+    if bodies != program.bodies.len() {
+        let _invalid = kir_issue(out, "KIR_ORPHAN_BODY", SymbolId {}, KirSpan {})
+        return KirVerification { verified: None, diagnostics: out }
+    }
+    i = 0
+    while i < program.bodies.len() {
+        let body = program.bodies.index_get(i)
+        let decl = mod.declarations.index_get(kir_decl_slot(mod, body.symbol))
+        let _valid = kir_verify_body(mod, decl, body.cfg, out)
+        i += 1
+    }
+    let verified: Option[KirVerified] = if out.len() == 0 { Some(KirVerified { program: program }) } else { None }
+    return KirVerification { verified: verified, diagnostics: out }
+}

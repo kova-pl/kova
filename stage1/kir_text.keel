@@ -1,0 +1,728 @@
+package keelc_stage1
+
+import std.collections
+import kir_verify
+
+struct KirTextProjection {
+    text: String,
+    diagnostics: Vec[KirDiagnostic],
+}
+
+struct KirText {
+    mod: KirModule,
+    out: i64,
+    arrays: HashMap[String, String],
+    diagnostics: Vec[KirDiagnostic],
+}
+
+struct KirTextBody {
+    text: KirText,
+    cfg: KirCfg,
+    blocks: KirBlockOrder,
+    values: Vec[i64],
+    symbol: SymbolId,
+}
+
+fn kir_text_line(text: KirText, line: String) {
+    buf_push_str(text.out, line)
+    buf_push_byte(text.out, 10)
+}
+
+fn kir_text_quote(value: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if byte == 0 { buf_push_str(out, "\\0") }
+        else if byte == 9 { buf_push_str(out, "\\t") }
+        else if byte == 10 { buf_push_str(out, "\\n") }
+        else if byte == 13 { buf_push_str(out, "\\r") }
+        else {
+            if byte == 34 || byte == 92 { buf_push_byte(out, 92) }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn kir_text_decl_name(decl: KirDecl) -> String {
+    return if decl.kind == KIR_DECL_EXTERN && !str_eq(decl.link_name, "") { decl.link_name }
+        else { decl.bridge_name }
+}
+
+fn kir_text_name(text: KirText, id: SymbolId) -> String {
+    return kir_text_decl_name(text.mod.declarations.index_get(kir_decl_slot(text.mod, id)))
+}
+
+fn kir_text_array_name(text: KirText, id: TypeId) -> String {
+    return text.arrays.get(id.key) orelse { "" }
+}
+
+fn kir_text_type_args(text: KirText, args: Vec[TypeId], count: i64) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 40)
+    let mut i = 0
+    while i < count {
+        if i != 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, "(" ++ kir_text_type(text, args.index_get(i)) ++ ")")
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    return buf_as_str(out)
+}
+
+fn kir_text_type(text: KirText, id: TypeId) -> String {
+    let ty = kir_get_type(text.mod.types, id)
+    let kind = ty.kind
+    if kind == KIR_T_VOID { return "void" }
+    if kind == KIR_T_BOOL { return "bool" }
+    if kind == KIR_T_CHAR { return "char" }
+    if kind == KIR_T_STRING { return "str" }
+    if kind == KIR_T_MEM { return "mem" }
+    if kind == KIR_T_INT {
+        let prefix = if ty.signed { "i" } else { "u" }
+        return prefix ++ (if ty.bits == 0 { "size" } else { i64_text(ty.bits) })
+    }
+    if kind == KIR_T_FLOAT { return "f" ++ i64_text(ty.bits) }
+    if kind == KIR_T_RECORD { return "struct:" ++ kir_text_name(text, ty.symbol) }
+    if kind == KIR_T_ENUM { return "enum:" ++ kir_text_name(text, ty.symbol) }
+    if kind == KIR_T_DYN { return "dyn:" ++ kir_text_name(text, ty.symbol) }
+    if kind == KIR_T_OPAQUE { return kir_text_type(text, ty.representation) }
+    if kind == KIR_T_ARRAY { return "struct:" ++ kir_text_array_name(text, id) }
+    if kind == KIR_T_FN_PTR || kind == KIR_T_CLOSURE {
+        let prefix = if kind == KIR_T_FN_PTR { "fnptr:" } else { "closure:" }
+        let count = ty.args.len() - 1
+        return prefix ++ kir_text_type_args(text, ty.args, count) ++ ":" ++
+            kir_text_type(text, ty.args.index_get(count))
+    }
+    if kind == KIR_T_ERROR_UNION {
+        let out = buf_new()
+        buf_push_str(out, "(errunion:")
+        let mut i = 0
+        while i < ty.args.len() {
+            if i != 0 { buf_push_byte(out, 44) }
+            buf_push_str(out, kir_text_type(text, ty.args.index_get(i)))
+            i += 1
+        }
+        buf_push_byte(out, 41)
+        return buf_as_str(out)
+    }
+    let inner = kir_text_type(text, ty.args.index_get(0))
+    if kind == KIR_T_REF { return "ref:" ++ inner }
+    if kind == KIR_T_PTR { return (if ty.mode == KIR_MODE_MUT { "ptr_mut:" } else { "ptr:" }) ++ inner }
+    if kind == KIR_T_SLICE { return (if ty.mode == KIR_MODE_MUT { "slice_mut:" } else { "slice:" }) ++ inner }
+    if kind == KIR_T_OPTION { return "opt:" ++ inner }
+    return "res:(" ++ inner ++ "):(" ++ kir_text_type(text, ty.args.index_get(1)) ++ ")"
+}
+
+fn kir_text_hex(value: u64) -> String {
+    let out = buf_new()
+    buf_push_str(out, "0x")
+    let mut position = 60
+    while position >= 0 {
+        let n = ((value >> (position as u64)) & 15) as i64
+        buf_push_byte(out, if n < 10 { 48 + n } else { 87 + n })
+        position -= 4
+    }
+    return buf_as_str(out)
+}
+
+fn kir_text_float(text: KirText, ty: KirType, bits: u64) -> String {
+    let width = if ty.bits == 32 { 23 } else { 52 }
+    let bias = if ty.bits == 32 { 127 } else { 1023 }
+    let sign = if (bits >> ((ty.bits - 1) as u64)) == 0 { "" } else { "-" }
+    let fraction_mask = ((1 as u64) << (width as u64)) - 1
+    let fraction = bits & fraction_mask
+    let exponent = ((bits >> (width as u64)) as i64) & (bias * 2 + 1)
+    if exponent == bias * 2 + 1 {
+        if fraction == 0 { return sign ++ "inf" }
+        if fraction != ((1 as u64) << ((width - 1) as u64)) || !str_eq(sign, "") {
+            let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_NAN_PAYLOAD", SymbolId {}, KirSpan {})
+        }
+        return "nan"
+    }
+    let mantissa = if exponent == 0 { fraction } else { fraction | (fraction_mask + 1) }
+    return sign ++ kir_text_hex(mantissa) ++ "p" ++ i64_text((if exponent == 0 { 1 } else { exponent }) - bias - width)
+}
+
+fn kir_text_zero(text: KirText, id: TypeId) -> String {
+    let ty = kir_get_type(text.mod.types, id)
+    let name = kir_text_type(text, id)
+    if ty.kind == KIR_T_BOOL { return "(bool 0)" }
+    if ty.kind == KIR_T_INT || ty.kind == KIR_T_FLOAT || ty.kind == KIR_T_CHAR { return "(scalar " ++ name ++ " 0)" }
+    if ty.kind == KIR_T_STRING { return "(str \"\")" }
+    if ty.kind == KIR_T_PTR { return "(cast " ++ name ++ " (int 0))" }
+    if ty.kind == KIR_T_OPTION { return "(wrap none " ++ name ++ ")" }
+    if ty.kind == KIR_T_OPAQUE { return kir_text_zero(text, ty.representation) }
+    if ty.kind == KIR_T_RECORD { return "(struct " ++ kir_text_name(text, ty.symbol) ++ ")" }
+    if ty.kind == KIR_T_ARRAY {
+        let array = kir_text_array_name(text, id)
+        if ty.count == 0 { return "(ARRAY_LIT " ++ array ++ ")" }
+        return "(ARRAY_REPEAT " ++ array ++ " " ++ kir_text_zero(text, ty.args.index_get(0)) ++ ")"
+    }
+    let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_ZERO", ty.symbol, KirSpan {})
+    return ""
+}
+
+fn kir_text_constant(text: KirText, id: TypeId, value: KirConstant) -> String {
+    if value.kind == KIR_CONST_ZERO { return kir_text_zero(text, id) }
+    if value.kind == KIR_CONST_STRING { return "(str " ++ kir_text_quote(value.bytes) ++ ")" }
+    let type_name = kir_text_type(text, id)
+    if value.kind == KIR_CONST_FLOAT {
+        return "(scalar " ++ type_name ++ " " ++ kir_text_float(text, kir_get_type(text.mod.types, id), value.lo) ++ ")"
+    }
+    let ty = kir_get_type(text.mod.types, id)
+    if ty.bits == 128 {
+        let low = "(cast " ++ type_name ++ " (scalar u64 " ++ kir_text_hex(value.lo) ++ "))"
+        let high = "(cast " ++ type_name ++ " (scalar u64 " ++ kir_text_hex(value.hi) ++ "))"
+        return "(bin | (bin << " ++ high ++ " (scalar " ++ type_name ++ " 64)) " ++ low ++ ")"
+    }
+    let negative = ty.signed && (value.lo >> 63) != 0
+    let digits = if negative { "-" ++ kir_text_hex((~value.lo) + 1) } else { kir_text_hex(value.lo) }
+    if value.kind == KIR_CONST_BOOL { return if value.lo == 0 { "(bool 0)" } else { "(bool 1)" } }
+    return "(scalar " ++ type_name ++ " " ++ digits ++ ")"
+}
+
+fn kir_text_value(body: KirTextBody, id: KirValueId) -> String {
+    return "$kv" ++ i64_text(body.values.index_get(id.slot))
+}
+
+fn kir_text_operand(body: KirTextBody, operand: KirOperand) -> String {
+    if operand.kind == KIR_OPERAND_CONST { return kir_text_constant(body.text, operand.ty, operand.constant) }
+    let ty = kir_text_type(body.text, operand.ty)
+    return "(PTR_LOAD " ++ ty ++ " (var " ++ kir_text_value(body, operand.value) ++ ") (int 0))"
+}
+
+fn kir_text_operands(body: KirTextBody, operands: Vec[KirOperand]) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < operands.len() {
+        buf_push_str(out, " " ++ kir_text_operand(body, operands.index_get(i)))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn kir_text_call(body: KirTextBody, symbol: SymbolId, operands: Vec[KirOperand]) -> String {
+    return "(call " ++ kir_text_name(body.text, symbol) ++ kir_text_operands(body, operands) ++ ")"
+}
+
+fn kir_text_aggregate(body: KirTextBody, inst: KirInstruction) -> String {
+    let text = body.text
+    let types = text.mod.types
+    let op = inst.opcode
+    if op == KIR_OP_FIELD {
+        let mut ty = kir_get_type(types, kir_op_type(inst, 0))
+        if ty.kind == KIR_T_REF { ty = kir_get_type(types, ty.args.index_get(0)) }
+        return "(field " ++ kir_text_operand(body, inst.operands.index_get(0)) ++ " " ++
+            ty.fields.index_get(inst.index).name ++ " " ++ i64_text(inst.index) ++ ")"
+    }
+    let ty = kir_get_type(types, inst.ty)
+    if op == KIR_OP_RECORD {
+        let out = buf_new()
+        buf_push_str(out, "(struct " ++ kir_text_name(text, ty.symbol))
+        let mut i = 0
+        while i < ty.fields.len() {
+            let field = ty.fields.index_get(i)
+            buf_push_str(out, " " ++ field.name ++ "=" ++ kir_text_operand(body, inst.operands.index_get(i)))
+            i += 1
+        }
+        buf_push_byte(out, 41)
+        return buf_as_str(out)
+    }
+    let args = kir_text_operands(body, inst.operands)
+    if op == KIR_OP_ENUM {
+        return "(enum " ++ kir_text_name(text, ty.symbol) ++ " " ++ ty.variants.index_get(inst.index).name ++
+            " " ++ i64_text(inst.index) ++ args ++ ")"
+    }
+    let head = if op == KIR_OP_ARRAY { "ARRAY_LIT" }
+        else if op == KIR_OP_ARRAY_GET { "ARRAY_GET" }
+        else if op == KIR_OP_ARRAY_WITH { "ARRAY_WITH" }
+        else if op == KIR_OP_SLICE { "SLICE_LITERAL" }
+        else if op == KIR_OP_SLICE_LEN { "SLICE_LEN" }
+        else { "SLICE_RANGE" }
+    let explicit_type = if op == KIR_OP_ARRAY { " " ++ kir_text_array_name(text, inst.ty) }
+        else if op == KIR_OP_SLICE { " " ++ kir_text_type(text, inst.ty) } else { "" }
+    return "(" ++ head ++ explicit_type ++ args ++ ")"
+}
+
+fn kir_text_wrapper_tag(kind: i64, tag: i64) -> String {
+    if kind == KIR_T_OPTION { return if tag == 0 { "none" } else { "some" } }
+    return if tag == 0 { "ok" } else { "err" }
+}
+
+// Bridge assigns union tags in enum declaration order. Typed Kovar IR
+// carries its own tags, so translate only at the legacy reader boundary.
+fn kir_text_union_member(text: KirText, ty: KirType, member: i64) -> i64 {
+    let types = text.mod.types
+    let selected = kir_symbol_key(kir_get_type(types, ty.args.index_get(member)).symbol)
+    let mut index = 0
+    let mut i = 0
+    while i < ty.args.len() {
+        let key = kir_symbol_key(kir_get_type(types, ty.args.index_get(i)).symbol)
+        if kir_order_bytes(key, selected) < 0 { index += 1 }
+        i += 1
+    }
+    return index
+}
+
+fn kir_text_variant(text: KirText, ty: KirType, tag: i64, member: i64) -> String {
+    let prefix = if member < 0 { "variant:" } else { "errunion:" ++ i64_text(member) ++ ":" }
+    return prefix ++ kir_text_name(text, ty.symbol) ++ ":" ++ i64_text(tag)
+}
+
+fn kir_text_arm(out: i64, pattern: String, expr: String) {
+    buf_push_str(out, " (arm " ++ pattern ++ " " ++ expr ++ ")")
+}
+
+fn kir_text_tag(body: KirTextBody, input: KirType, operand: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "(match_expr i64 " ++ operand)
+    if input.kind == KIR_T_ERROR_UNION || input.kind == KIR_T_ENUM {
+        let count = if input.kind == KIR_T_ENUM { 1 } else { input.args.len() }
+        let mut i = 0
+        while i < count {
+            let en = if input.kind == KIR_T_ENUM { input } else {
+                kir_get_type(body.text.mod.types, input.args.index_get(i))
+            }
+            let mut j = 0
+            while j < en.variants.len() {
+                let member = if input.kind == KIR_T_ENUM { -1 } else { kir_text_union_member(body.text, input, i) }
+                let tag = if member < 0 { j } else { i }
+                kir_text_arm(out, kir_text_variant(body.text, en, j, member), "(int " ++ i64_text(tag) ++ ")")
+                j += 1
+            }
+            i += 1
+        }
+    } else {
+        let result = input.kind == KIR_T_RESULT
+        let left = if result { "ok:_:" ++ kir_text_type(body.text, input.args.index_get(0)) } else { "none" }
+        let right = (if result { "err:_:" } else { "some:_:" }) ++
+            kir_text_type(body.text, input.args.index_get(if result { 1 } else { 0 }))
+        kir_text_arm(out, left, "(int 0)")
+        kir_text_arm(out, right, "(int 1)")
+    }
+    buf_push_str(out, " (default (int -1)))")
+    return buf_as_str(out)
+}
+
+fn kir_text_payload(body: KirTextBody, inst: KirInstruction, input: KirType, value: String) -> String {
+    let text = body.text
+    let out = buf_new()
+    buf_push_str(out, "(match_expr " ++ kir_text_type(text, inst.ty) ++ " " ++ value)
+    if input.kind == KIR_T_OPTION || input.kind == KIR_T_RESULT {
+        kir_text_arm(out, kir_text_wrapper_tag(input.kind, inst.index) ++ ":$payload:" ++ kir_text_type(text, inst.ty), "(var $payload)")
+    } else {
+        let union = input.kind == KIR_T_ERROR_UNION
+        let en = if union { kir_get_type(text.mod.types, inst.ty) } else { input }
+        let first = if union { 0 } else { inst.index }
+        let end = if union { en.variants.len() } else { first + 1 }
+        let mut i = first
+        while i < end {
+            let member = if union { kir_text_union_member(text, input, inst.index) } else { -1 }
+            let variant = en.variants.index_get(i)
+            let pattern = buf_new()
+            let product = buf_new()
+            buf_push_str(pattern, kir_text_variant(text, en, i, member))
+            buf_push_str(product, "(enum " ++ kir_text_name(text, en.symbol) ++ " " ++ variant.name ++ " " ++ i64_text(i))
+            let mut j = 0
+            while j < variant.fields.len() {
+                let bind = if union { "$payload" ++ i64_text(j) } else if j == inst.field { "$payload" } else { "_" }
+                buf_push_str(pattern, (if j == 0 { ":" } else { "," }) ++ bind ++ ":" ++ kir_text_type(text, variant.fields.index_get(j).ty))
+                if union { buf_push_str(product, " (var " ++ bind ++ ")") }
+                j += 1
+            }
+            buf_push_byte(product, 41)
+            kir_text_arm(out, buf_as_str(pattern), if union { buf_as_str(product) } else { "(var $payload)" })
+            i += 1
+        }
+    }
+    buf_push_str(out, " (default (block (expr (call keel_trap (str \"invalid Kovar IR payload\"))) (continue))))")
+    return buf_as_str(out)
+}
+
+fn kir_text_instruction(body: KirTextBody, inst: KirInstruction) -> String {
+    let text = body.text
+    let op = inst.opcode
+    if op >= KIR_OP_RECORD && op <= KIR_OP_SLICE_RANGE { return kir_text_aggregate(body, inst) }
+    let args = kir_text_operands(body, inst.operands)
+    if op == KIR_OP_COPY { return kir_text_operand(body, inst.operands.index_get(0)) }
+    if op == KIR_OP_UNARY || op == KIR_OP_BINARY || op == KIR_OP_INT {
+        let head = if op == KIR_OP_UNARY { "un" } else if op == KIR_OP_BINARY { "bin" } else { "intop" }
+        return "(" ++ head ++ " " ++ inst.operator ++ args ++ ")"
+    }
+    if op == KIR_OP_CAST { return "(cast " ++ kir_text_type(text, inst.ty) ++ args ++ ")" }
+    if op == KIR_OP_SIZEOF || op == KIR_OP_ALIGNOF {
+        let head = if op == KIR_OP_SIZEOF { "sizeof" } else { "ALIGNOF" }
+        return "(" ++ head ++ " " ++ kir_text_type(text, inst.subject) ++ ")"
+    }
+    if op == KIR_OP_STACK_SLOT || op == KIR_OP_ALLOC {
+        let ptr = kir_get_type(text.mod.types, inst.ty)
+        let alloc = if op == KIR_OP_STACK_SLOT { "(STACK_SLOT" } else {
+            "(TYPED_ALLOC " ++ kir_text_type(text, ptr.args.index_get(0))
+        }
+        return "(cast " ++ kir_text_type(text, inst.ty) ++ " " ++ alloc ++ args ++ "))"
+    }
+    if op == KIR_OP_LOAD { return "(un *" ++ args ++ ")" }
+    if op == KIR_OP_GLOBAL_ADDR {
+        let global = text.mod.declarations.index_get(kir_decl_slot(text.mod, inst.symbol))
+        if global.bridge_address.namespace != 0 {
+            return "(call " ++ kir_text_name(text, global.bridge_address) ++ ")"
+        }
+    } else if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE {
+        let head = if op == KIR_OP_FN_ADDR { "FN_ADDR" } else { "CLOSURE" }
+        return "(" ++ head ++ " " ++ kir_text_type(text, inst.ty) ++ " " ++ kir_text_name(text, inst.symbol) ++ args ++ ")"
+    } else if op == KIR_OP_INVOKE {
+        return "(INVOKE" ++ args ++ ")"
+    } else if op == KIR_OP_WRAP {
+        let ty = kir_get_type(text.mod.types, inst.ty)
+        return "(wrap " ++ kir_text_wrapper_tag(ty.kind, inst.index) ++ " " ++ kir_text_type(text, inst.ty) ++ args ++ ")"
+    } else if op == KIR_OP_ERROR_WIDEN {
+        let ty = kir_get_type(text.mod.types, inst.ty)
+        let member = kir_text_union_member(text, ty, inst.index)
+        return "(widen " ++ kir_text_type(text, inst.ty) ++ " " ++ i64_text(member) ++ args ++ ")"
+    } else if op == KIR_OP_TAG || op == KIR_OP_PAYLOAD {
+        let input = kir_get_type(text.mod.types, kir_op_type(inst, 0))
+        let value = kir_text_operand(body, inst.operands.index_get(0))
+        return if op == KIR_OP_TAG { kir_text_tag(body, input, value) } else { kir_text_payload(body, inst, input, value) }
+    } else if op == KIR_OP_EVACUATE && !inst.copies_buffers {
+        return kir_text_operand(body, inst.operands.index_get(0))
+    } else if inst.symbol.namespace != 0 {
+        return kir_text_call(body, inst.symbol, inst.operands)
+    }
+    let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_INTRINSIC_REQUIRED", body.symbol, inst.span)
+    return ""
+}
+
+fn kir_text_emit_instruction(body: KirTextBody, inst: KirInstruction) {
+    if inst.opcode == KIR_OP_STORE {
+        let ptr = kir_text_operand(body, inst.operands.index_get(0))
+        let value = kir_text_operand(body, inst.operands.index_get(1))
+        kir_text_line(body.text, "SET (un * " ++ ptr ++ ") " ++ value)
+        return
+    }
+    let expr = kir_text_instruction(body, inst)
+    if kir_op_has_result(inst) {
+        kir_text_save(body, inst.result, expr)
+    } else {
+        kir_text_line(body.text, "EXPR " ++ expr)
+    }
+}
+
+fn kir_text_save(body: KirTextBody, id: KirValueId, expr: String) {
+    let ty = kir_text_type(body.text, body.cfg.values.index_get(id.slot).ty)
+    kir_text_line(body.text, "EXPR (PTR_STORE " ++ ty ++ " (var " ++ kir_text_value(body, id) ++ ") (int 0) " ++ expr ++ ")")
+}
+
+fn kir_text_edge(body: KirTextBody, edge: KirEdge) {
+    let params = body.cfg.blocks.index_get(edge.target.slot).parameters
+    let mut i = 0
+    while i < edge.arguments.len() {
+        let operand = edge.arguments.index_get(i)
+        let name = "$edge" ++ i64_text(i)
+        kir_text_line(body.text, "LET " ++ name ++ " " ++ kir_text_type(body.text, operand.ty) ++
+            " " ++ kir_text_operand(body, operand))
+        i += 1
+    }
+    i = 0
+    while i < params.len() {
+        kir_text_save(body, params.index_get(i), "(var $edge" ++ i64_text(i) ++ ")")
+        i += 1
+    }
+    kir_text_line(body.text, "SET $pc (int " ++ i64_text(body.blocks.ordinal.index_get(edge.target.slot)) ++ ")")
+    kir_text_line(body.text, "CONTINUE")
+}
+
+fn kir_text_term(body: KirTextBody, term: KirTerminator) {
+    let text = body.text
+    let kind = term.kind
+    if kind == KIR_TERM_JUMP {
+        kir_text_edge(body, term.first.index_get(0))
+        return
+    }
+    if kind == KIR_TERM_BRANCH || kind == KIR_TERM_SWITCH {
+        let value = kir_text_operand(body, term.value)
+        if kind == KIR_TERM_BRANCH {
+            kir_text_line(text, "IF " ++ value)
+            kir_text_edge(body, term.first.index_get(0))
+            kir_text_line(text, "ELSE")
+            kir_text_edge(body, term.first.index_get(1))
+            kir_text_line(text, "ENDIF")
+        } else {
+            let mut i = 0
+            while i < term.cases.len() {
+                let arm = term.cases.index_get(i)
+                let key = kir_text_constant(text, term.value.ty, arm.key)
+                kir_text_line(text, "IF (bin == " ++ value ++ " " ++ key ++ ")")
+                kir_text_edge(body, arm.edge)
+                kir_text_line(text, "ENDIF")
+                i += 1
+            }
+            kir_text_edge(body, term.first.index_get(0))
+        }
+        return
+    }
+    if kind == KIR_TERM_RETURN {
+        let value = if term.value.kind == 0 { "" } else { " " ++ kir_text_operand(body, term.value) }
+        kir_text_line(text, "RET" ++ value)
+        return
+    }
+    if kind == KIR_TERM_CANCEL {
+        kir_text_line(text, "EXPR (call keel_task_cancel_current)")
+    }
+    let message = if term.value.kind != 0 { kir_text_operand(body, term.value) } else {
+        "(str \"Kovar IR terminated\")"
+    }
+    kir_text_line(text, "EXPR (call keel_trap " ++ message ++ ")")
+}
+
+fn kir_text_signature(text: KirText, decl: KirDecl, prefix: String, names: bool) {
+    let out = buf_new()
+    buf_push_str(out, prefix ++ kir_text_decl_name(decl) ++ " " ++ kir_text_type(text, decl.signature.result))
+    let mut i = 0
+    while i < decl.signature.params.len() {
+        let name = if names { "$arg" ++ i64_text(i) ++ ":" } else { "" }
+        buf_push_str(out, " " ++ name ++ kir_text_type(text, decl.signature.params.index_get(i)))
+        i += 1
+    }
+    kir_text_line(text, buf_as_str(out))
+}
+
+fn kir_text_body(text: KirText, decl: KirDecl, cfg: KirCfg) {
+    let blocks = kir_block_order(cfg)
+    let body = KirTextBody {
+        text: text, cfg: cfg, symbol: decl.symbol, blocks: blocks, values: kir_value_numbers(cfg, blocks),
+    }
+    let entry = cfg.blocks.index_get(cfg.entry.slot)
+    kir_text_signature(text, decl, "FN ", true)
+    // An absent Option supplies aligned stack storage at least as large as
+    // its payload. Only the payload type is ever loaded from this storage,
+    // and only after a verified definition has written the slot.
+    let mut i = 0
+    while i < blocks.order.len() {
+        let block = cfg.blocks.index_get(blocks.order.index_get(i).slot)
+        let mut j = 0
+        while j < block.parameters.len() + block.instructions.len() {
+            let is_param = j < block.parameters.len()
+            let id = if is_param { block.parameters.index_get(j) } else {
+                block.instructions.index_get(j - block.parameters.len()).result
+            }
+            if id.slot >= 0 {
+                let ty = kir_text_type(text, cfg.values.index_get(id.slot).ty)
+                kir_text_line(text, "LET " ++ kir_text_value(body, id) ++ " i64 (STACK_SLOT (wrap none opt:(" ++ ty ++ ")))")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < entry.parameters.len() {
+        kir_text_save(body, entry.parameters.index_get(i), "(var $arg" ++ i64_text(i) ++ ")")
+        i += 1
+    }
+    kir_text_line(text, "LET $pc i64 (int 0)")
+    kir_text_line(text, "WHILE (bool 1)")
+    i = 0
+    while i < blocks.order.len() {
+        let block = cfg.blocks.index_get(blocks.order.index_get(i).slot)
+        kir_text_line(text, "IF (bin == (var $pc) (int " ++ i64_text(i) ++ "))")
+        if block.run_cleanup {
+            let action = cfg.cleanups.index_get(block.entry_stack.slot)
+            kir_text_line(text, "EXPR " ++ kir_text_call(body, action.callee, action.captures))
+        }
+        let mut j = 0
+        while j < block.instructions.len() {
+            kir_text_emit_instruction(body, block.instructions.index_get(j))
+            j += 1
+        }
+        kir_text_term(body, block.term)
+        kir_text_line(text, "ENDIF")
+        i += 1
+    }
+    kir_text_line(text, "EXPR (call keel_trap (str \"invalid Kovar IR block\"))")
+    kir_text_line(text, "ENDWHILE")
+    kir_text_line(text, "ENDFN")
+}
+
+fn kir_text_declaration(text: KirText, decl: KirDecl) {
+    if decl.kind == KIR_DECL_EXTERN {
+        kir_text_signature(text, decl, "EXT ", false)
+    } else if decl.kind == KIR_DECL_TYPE {
+        let ty = kir_get_type(text.mod.types, decl.ty)
+        let name = decl.bridge_name
+        let out = buf_new()
+        if ty.kind == KIR_T_RECORD {
+            buf_push_str(out, (if ty.layout.repr == KIR_REPR_C { "STRUCT_C " } else { "STRUCT " }) ++ name)
+            let mut i = 0
+            while i < ty.fields.len() {
+                let field = ty.fields.index_get(i)
+                if !kir_valid_name(field.name) {
+                    let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_FIELD_NAME", decl.symbol, decl.span)
+                }
+                buf_push_str(out, " " ++ field.name ++ ":" ++ kir_text_type(text, field.ty))
+                i += 1
+            }
+            kir_text_line(text, buf_as_str(out))
+            if ty.layout.repr == KIR_REPR_PACKED || ty.layout.repr == KIR_REPR_TRANSPARENT {
+                let repr = if ty.layout.repr == KIR_REPR_PACKED { "packed" } else { "transparent" }
+                kir_text_line(text, "ATTR struct " ++ name ++ " repr " ++ repr)
+            }
+        } else if ty.kind == KIR_T_ENUM {
+            buf_push_str(out, "ENUM " ++ name)
+            let mut i = 0
+            while i < ty.variants.len() {
+                let variant = ty.variants.index_get(i)
+                if !kir_valid_name(variant.name) {
+                    let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_VARIANT_NAME", decl.symbol, decl.span)
+                }
+                buf_push_str(out, " " ++ variant.name)
+                if variant.fields.len() > 0 {
+                    let params = Vec[TypeId].new()
+                    let mut j = 0
+                    while j < variant.fields.len() {
+                        params.push(variant.fields.index_get(j).ty)
+                        j += 1
+                    }
+                    buf_push_str(out, kir_text_type_args(text, params, params.len()))
+                }
+                i += 1
+            }
+            kir_text_line(text, buf_as_str(out))
+            if ty.layout.tag_bits > 0 {
+                kir_text_line(text, "ATTR enum " ++ name ++ " repr u" ++ i64_text(ty.layout.tag_bits))
+            } else if ty.layout.repr == KIR_REPR_C {
+                kir_text_line(text, "ATTR enum " ++ name ++ " repr c")
+            }
+        }
+        if ty.layout.align > 0 && (ty.kind == KIR_T_RECORD || ty.kind == KIR_T_ENUM) {
+            let category = if ty.kind == KIR_T_RECORD { "struct " } else { "enum " }
+            kir_text_line(text, "ATTR " ++ category ++ name ++ " align " ++ i64_text(ty.layout.align))
+        }
+    } else if decl.kind == KIR_DECL_TRAIT {
+        let out = buf_new()
+        buf_push_str(out, "TRAIT " ++ decl.bridge_name ++ " [")
+        let mut i = 0
+        while i < decl.methods.len() {
+            let method = decl.methods.index_get(i)
+            buf_push_str(out, " " ++ method.name ++ kir_text_type_args(text, method.signature.params,
+                method.signature.params.len()) ++ "->" ++ kir_text_type(text, method.signature.result))
+            i += 1
+        }
+        buf_push_str(out, " ]")
+        kir_text_line(text, buf_as_str(out))
+        let visibility = if decl.linkage == KIR_LINK_LOCAL { "private" } else { "public" }
+        kir_text_line(text, "ATTR trait " ++ decl.bridge_name ++ " " ++ visibility)
+    } else if decl.kind == KIR_DECL_GLOBAL {
+        kir_text_line(text, "; kovar_global " ++ decl.bridge_name ++ " " ++ kir_text_type(text, decl.ty))
+    }
+    if kir_callable(decl) {
+        let name = kir_text_decl_name(decl)
+        let abi = decl.signature.abi
+        if abi.variadic || !str_eq(abi.import_module, "") || decl.linkage == KIR_LINK_WEAK {
+            let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_CALL_ABI", decl.symbol, decl.span)
+        }
+        let effect = if (decl.signature.effects & KIR_EFFECT_SUSPEND) != 0 { "may_suspend" } else { "no_suspend" }
+        if decl.kind == KIR_DECL_FUNCTION || (decl.signature.effects & KIR_EFFECT_SUSPEND) != 0 {
+            kir_text_line(text, "ATTR fn " ++ name ++ " " ++ effect)
+        }
+        if abi.borrowed_receiver { kir_text_line(text, "ATTR fn " ++ name ++ " borrow_mut_self") }
+        if !str_eq(abi.export_name, "") {
+            kir_text_line(text, "ATTR fn " ++ name ++ " export " ++ kir_text_quote(abi.export_name))
+        }
+    }
+}
+
+fn kir_text_arrays(text: KirText) {
+    let types = text.mod.types
+    let keys = Vec[String].new()
+    let mut i = 0
+    while i < types.ids.len() {
+        keys.push(types.ids.index_get(i).key)
+        i += 1
+    }
+    let permutation = kir_key_order(keys)
+    i = 0
+    while i < permutation.len() {
+        let slot = permutation.index_get(i)
+        let ty = types.rows.index_get(slot)
+        if ty.kind == KIR_T_ARRAY {
+            let name = "$kovar.array." ++ i64_text(i)
+            let _mapped = text.arrays.insert(types.ids.index_get(slot).key, name)
+            kir_text_line(text, "STRUCT " ++ name)
+        }
+        if ty.address_space != 0 {
+            let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_ADDRESS_SPACE", ty.symbol, KirSpan {})
+        }
+        i += 1
+    }
+    // Nested array attributes must follow their element declarations.
+    let emitted = HashMap[String, i64].new()
+    i = 0
+    while i < permutation.len() {
+        kir_text_array_layout(text, types.ids.index_get(permutation.index_get(i)), emitted)
+        i += 1
+    }
+}
+
+fn kir_text_array_layout(text: KirText, id: TypeId, emitted: HashMap[String, i64]) {
+    let ty = kir_get_type(text.mod.types, id)
+    if ty.kind != KIR_T_ARRAY || emitted.contains(id.key) { return }
+    let element = ty.args.index_get(0)
+    kir_text_array_layout(text, element, emitted)
+    let name = kir_text_array_name(text, id)
+    kir_text_line(text, "ATTR struct " ++ name ++ " c_array " ++ i64_text(ty.count) ++ " " ++ kir_text_type(text, element))
+    let _recorded = emitted.insert(id.key, 1)
+}
+
+// Legacy --emit-kir projection used by Bridge. The canonical/cache path
+// takes the verified typed program directly.
+fn kir_project_text(verified: KirVerified) -> KirTextProjection {
+    let program = verified.program
+    let text = KirText {
+        mod: program.module, out: buf_new(), arrays: HashMap[String, String].new(),
+        diagnostics: Vec[KirDiagnostic].new(),
+    }
+    kir_text_line(text, "KIR 2")
+    kir_text_line(text, "; Kovar IR (.kir)")
+    kir_text_line(text, "PACKAGE " ++ kir_text_quote(text.mod.package_name))
+    kir_text_arrays(text)
+    let order = kir_decl_order(text.mod)
+    let callable_names = HashMap[String, i64].new()
+    defer callable_names.destroy()
+    let mut i = 0
+    let mut declared_cancel = false
+    while i < order.len() {
+        let decl = text.mod.declarations.index_get(order.index_get(i))
+        if kir_callable(decl) {
+            let name = kir_text_decl_name(decl)
+            if callable_names.contains(name) {
+                let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_CALL_NAME", decl.symbol, decl.span)
+            }
+            let _recorded = callable_names.insert(name, i)
+            if str_eq(name, "keel_task_cancel_current") { declared_cancel = true }
+        }
+        kir_text_declaration(text, decl)
+        i += 1
+    }
+    i = 0
+    let mut needs_cancel = false
+    while i < order.len() {
+        let decl = text.mod.declarations.index_get(order.index_get(i))
+        if decl.kind == KIR_DECL_FUNCTION {
+            let body = program.bodies.index_get(kir_body_slot(program, decl.symbol))
+            let mut j = 0
+            while j < body.cfg.blocks.len() {
+                if body.cfg.blocks.index_get(j).term.kind == KIR_TERM_CANCEL { needs_cancel = true }
+                j += 1
+            }
+            kir_text_body(text, decl, body.cfg)
+        }
+        i += 1
+    }
+    if needs_cancel && !declared_cancel { kir_text_line(text, "EXT keel_task_cancel_current void") }
+    let value = if text.diagnostics.len() == 0 { buf_as_str(text.out) } else { "" }
+    return KirTextProjection { text: value, diagnostics: text.diagnostics }
+}

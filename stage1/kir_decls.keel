@@ -1,0 +1,422 @@
+package keelc_stage1
+
+import std.collections
+import kir_types
+
+const KIR_DECL_FUNCTION: i64 = 1
+const KIR_DECL_EXTERN: i64 = 2
+const KIR_DECL_GLOBAL: i64 = 3
+const KIR_DECL_TYPE: i64 = 4
+const KIR_DECL_TRAIT: i64 = 5
+
+const KIR_LINK_LOCAL: i64 = 0
+const KIR_LINK_PUBLIC: i64 = 1
+const KIR_LINK_EXTERNAL: i64 = 2
+const KIR_LINK_WEAK: i64 = 3
+
+const KIR_ABI_KOVAR: i64 = 1
+const KIR_ABI_C: i64 = 2
+const KIR_ABI_WASM: i64 = 3
+const KIR_ABI_RUNTIME: i64 = 4
+
+const KIR_PASS_DIRECT: i64 = 1
+const KIR_PASS_INDIRECT: i64 = 2
+const KIR_PASS_EXTEND_SIGN: i64 = 3
+const KIR_PASS_EXTEND_ZERO: i64 = 4
+const KIR_PASS_SPLIT: i64 = 5
+const KIR_PASS_IGNORE: i64 = 6
+
+const KIR_EFFECT_SUSPEND: i64 = 1
+const KIR_EFFECT_TRAP: i64 = 2
+const KIR_EFFECT_CANCEL: i64 = 4
+const KIR_EFFECT_ALLOC: i64 = 8
+
+const KIR_CORO_NONE: i64 = 0
+const KIR_CORO_FIBER: i64 = 1
+const KIR_CORO_STACKLESS: i64 = 2
+
+struct KirAbiPass {
+    kind: i64 = KIR_PASS_DIRECT,
+    align: i64 = 0,
+    // Physical pieces in order, for an ABI that splits an aggregate.
+    pieces: Vec[TypeId],
+}
+
+struct KirAbi {
+    convention: i64 = KIR_ABI_KOVAR,
+    result: KirAbiPass,
+    params: Vec[KirAbiPass],
+    variadic: bool = false,
+    borrowed_receiver: bool = false,
+    import_module: String = "",
+    export_name: String = "",
+}
+
+struct KirSignature {
+    // The return type is a real void type for a procedure.
+    result: TypeId = TypeId {},
+    params: Vec[TypeId],
+    effects: i64 = 0,
+    coroutine: i64 = KIR_CORO_NONE,
+    abi: KirAbi,
+}
+
+const KIR_CONST_NONE: i64 = 0
+const KIR_CONST_INT: i64 = 1
+const KIR_CONST_FLOAT: i64 = 2
+const KIR_CONST_BOOL: i64 = 3
+const KIR_CONST_STRING: i64 = 4
+const KIR_CONST_ZERO: i64 = 5
+
+// Bits store the literal value in the declared width, sign-extended for
+// signed integers. Floating values carry the exact IEEE payload.
+struct KirConstant {
+    kind: i64 = KIR_CONST_NONE,
+    lo: u64 = 0,
+    hi: u64 = 0,
+    bytes: String = "",
+}
+
+struct KirMethod {
+    name: String,
+    signature: KirSignature,
+}
+
+// Each arm is resolved against the union's representation order. A negative
+// variant covers the entire member. A default arm is recorded separately.
+struct KirCatchArm {
+    member: i64,
+    variant: i64,
+}
+
+struct KirCatchMatch {
+    union_type: TypeId,
+    arms: Vec[KirCatchArm],
+    has_default: bool = false,
+    span: KirSpan = KirSpan {},
+}
+
+struct KirDecl {
+    symbol: SymbolId,
+    bridge_name: String,
+    // Physical linkage override for foreign symbols or explicitly named
+    // exports. An empty value uses the stable Kovar symbol identity.
+    link_name: String = "",
+    kind: i64,
+    linkage: i64 = KIR_LINK_LOCAL,
+    span: KirSpan = KirSpan {},
+    signature: KirSignature,
+    // Nominal type ID or global element type.
+    ty: TypeId = TypeId {},
+    initializer: KirConstant = KirConstant {},
+    writable: bool = false,
+    // Explicit address accessor for globals lowered through the Bridge ABI.
+    bridge_address: SymbolId = SymbolId {},
+    catches: Vec[KirCatchMatch],
+    methods: Vec[KirMethod],
+}
+
+// Target and runtime ABI metadata come from target_layout and runtime_abi
+// classification. Kovar IR never performs a producer-host layout query.
+struct KirTarget {
+    triple: String,
+    data_layout: String,
+    pointer_bits: i64,
+    runtime_abi: String,
+}
+
+struct KirModule {
+    package_name: String,
+    target: KirTarget,
+    types: KirTypeTable,
+    declarations: Vec[KirDecl],
+    symbols: HashMap[String, i64],
+}
+
+fn kir_module(package_name: String, target: KirTarget) -> KirModule {
+    return KirModule {
+        package_name: package_name, target: target, types: kir_type_table(),
+        declarations: Vec[KirDecl].new(), symbols: HashMap[String, i64].new(),
+    }
+}
+
+fn kir_abi_pass() -> KirAbiPass {
+    return KirAbiPass { pieces: Vec[TypeId].new() }
+}
+
+fn kir_signature() -> KirSignature {
+    return KirSignature {
+        params: Vec[TypeId].new(),
+        abi: KirAbi { result: kir_abi_pass(), params: Vec[KirAbiPass].new() },
+    }
+}
+
+fn kir_decl(symbol: SymbolId, bridge_name: String, kind: i64) -> KirDecl {
+    return KirDecl {
+        symbol: symbol, bridge_name: bridge_name, kind: kind,
+        link_name: if kind == KIR_DECL_EXTERN { bridge_name } else { "" },
+        signature: kir_signature(), catches: Vec[KirCatchMatch].new(), methods: Vec[KirMethod].new(),
+    }
+}
+
+fn kir_decl_slot(mod: KirModule, symbol: SymbolId) -> i64 {
+    return mod.symbols.get(kir_symbol_key(symbol)) orelse { -1 }
+}
+
+fn kir_add_decl(mod: KirModule, decl: KirDecl) -> bool {
+    if !kir_symbol_valid(decl.symbol) || kir_decl_slot(mod, decl.symbol) >= 0 { return false }
+    let _previous = mod.symbols.insert(kir_symbol_key(decl.symbol), mod.declarations.len())
+    mod.declarations.push(decl)
+    return true
+}
+
+fn kir_callable(decl: KirDecl) -> bool {
+    return decl.kind == KIR_DECL_FUNCTION || decl.kind == KIR_DECL_EXTERN
+}
+
+fn kir_valid_name(name: String) -> bool {
+    if str_eq(name, "") { return false }
+    let mut i = 0
+    while i < str_len(name) {
+        let c = str_at(name, i)
+        if c <= 32 || c == 34 || c == 40 || c == 41 || c == 44 || c == 58 ||
+            c == 59 || c == 61 || c == 91 || c == 93 || c == 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_target_valid(target: KirTarget) -> bool {
+    return !str_eq(target.triple, "") && !str_eq(target.data_layout, "") &&
+        !str_eq(target.runtime_abi, "") && (target.pointer_bits == 32 || target.pointer_bits == 64)
+}
+
+fn kir_constant_valid(types: KirTypeTable, ty: TypeId, literal: KirConstant, pointer_bits: i64) -> bool {
+    if !kir_value_type(types, ty) || literal.kind < KIR_CONST_INT || literal.kind > KIR_CONST_ZERO {
+        return false
+    }
+    let t = kir_get_type(types, ty)
+    if literal.kind == KIR_CONST_STRING {
+        return t.kind == KIR_T_STRING && literal.lo == 0 && literal.hi == 0
+    }
+    if !str_eq(literal.bytes, "") { return false }
+    if literal.kind == KIR_CONST_ZERO { return literal.lo == 0 && literal.hi == 0 }
+    if literal.kind == KIR_CONST_BOOL { return t.kind == KIR_T_BOOL && literal.lo <= 1 && literal.hi == 0 }
+    if literal.kind == KIR_CONST_FLOAT {
+        return t.kind == KIR_T_FLOAT && literal.hi == 0 &&
+            (t.bits == 64 || literal.lo <= (4294967295 as u64))
+    }
+    if t.kind == KIR_T_CHAR {
+        return literal.hi == 0 && literal.lo <= (1114111 as u64) &&
+            (literal.lo < (55296 as u64) || literal.lo > (57343 as u64))
+    }
+    if t.kind != KIR_T_INT { return false }
+    let width = if t.bits == 0 { pointer_bits } else { t.bits }
+    if width == 128 { return true }
+    let negative = t.signed && (literal.lo >> (63 as u64)) != 0
+    let hi = if negative { ~(0 as u64) } else { (0 as u64) }
+    if literal.hi != hi { return false }
+    if width == 64 { return true }
+    if width < 1 || width > 64 { return false }
+    let shift = (if t.signed { width - 1 } else { width }) as u64
+    let upper = literal.lo >> shift
+    return if negative { upper == (~(0 as u64) >> shift) } else { upper == 0 }
+}
+
+fn kir_abi_pass_valid(types: KirTypeTable, ty: TypeId, pass: KirAbiPass, result: bool) -> bool {
+    let kind = kir_type_kind(types, ty)
+    if pass.kind < KIR_PASS_DIRECT || pass.kind > KIR_PASS_IGNORE || kind == 0 { return false }
+    if pass.align < 0 || (pass.align & (pass.align - 1)) != 0 ||
+        (pass.kind != KIR_PASS_INDIRECT && pass.align != 0) { return false }
+    if kind == KIR_T_VOID {
+        return result && (pass.kind == KIR_PASS_DIRECT || pass.kind == KIR_PASS_IGNORE) && pass.pieces.len() == 0
+    }
+    if (pass.kind == KIR_PASS_SPLIT) != (pass.pieces.len() > 0) { return false }
+    if (pass.kind == KIR_PASS_EXTEND_SIGN || pass.kind == KIR_PASS_EXTEND_ZERO) &&
+        kind != KIR_T_INT && kind != KIR_T_BOOL { return false }
+    let mut i = 0
+    while i < pass.pieces.len() {
+        if !kir_value_type(types, pass.pieces.index_get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn kir_signature_valid(types: KirTypeTable, sig: KirSignature) -> bool {
+    if sig.abi.convention < KIR_ABI_KOVAR || sig.abi.convention > KIR_ABI_RUNTIME ||
+        sig.coroutine < KIR_CORO_NONE || sig.coroutine > KIR_CORO_STACKLESS ||
+        (sig.effects & 15) != sig.effects ||
+        (sig.coroutine != KIR_CORO_NONE && (sig.effects & KIR_EFFECT_SUSPEND) == 0) ||
+        (sig.abi.variadic && sig.abi.convention != KIR_ABI_C) ||
+        (sig.abi.borrowed_receiver && sig.params.len() == 0) ||
+        (sig.abi.params.len() != 0 && sig.abi.params.len() != sig.params.len()) ||
+        !kir_abi_pass_valid(types, sig.result, sig.abi.result, true) {
+        return false
+    }
+    let mut i = 0
+    while i < sig.params.len() {
+        let ty = sig.params.index_get(i)
+        if !kir_value_type(types, ty) { return false }
+        if sig.abi.params.len() != 0 && !kir_abi_pass_valid(types, ty, sig.abi.params.index_get(i), false) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_catch_covers(catch_match: KirCatchMatch, member: i64, variant: i64) -> bool {
+    if catch_match.has_default { return true }
+    let mut i = 0
+    while i < catch_match.arms.len() {
+        let arm = catch_match.arms.index_get(i)
+        if arm.member == member && (arm.variant == -1 || arm.variant == variant) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn kir_catch_valid(types: KirTypeTable, catch_match: KirCatchMatch) -> bool {
+    if kir_type_kind(types, catch_match.union_type) != KIR_T_ERROR_UNION ||
+        !kir_span_valid(catch_match.span) { return false }
+    let members = kir_get_type(types, catch_match.union_type).args
+    let mut i = 0
+    while i < catch_match.arms.len() {
+        let arm = catch_match.arms.index_get(i)
+        if arm.member < 0 || arm.member >= members.len() { return false }
+        let member = kir_get_type(types, members.index_get(arm.member))
+        if arm.variant < -1 || arm.variant >= member.variants.len() { return false }
+        let mut j = 0
+        while j < i {
+            let previous = catch_match.arms.index_get(j)
+            if previous.member == arm.member &&
+                (previous.variant == -1 || arm.variant == -1 || previous.variant == arm.variant) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < members.len() {
+        let ty = kir_get_type(types, members.index_get(i))
+        let mut j = 0
+        while j < ty.variants.len() {
+            if !kir_catch_covers(catch_match, i, j) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_global_valid(mod: KirModule, decl: KirDecl) -> bool {
+    if !kir_value_type(mod.types, decl.ty) { return false }
+    if decl.linkage == KIR_LINK_EXTERNAL {
+        if decl.initializer.kind != KIR_CONST_NONE { return false }
+    } else if !kir_constant_valid(mod.types, decl.ty, decl.initializer, mod.target.pointer_bits) {
+        return false
+    }
+    if decl.bridge_address.namespace == 0 { return true }
+    let slot = kir_decl_slot(mod, decl.bridge_address)
+    if slot < 0 { return false }
+    let accessor = mod.declarations.index_get(slot)
+    if !kir_callable(accessor) || accessor.signature.params.len() != 0 ||
+        accessor.signature.effects != 0 ||
+        kir_type_kind(mod.types, accessor.signature.result) != KIR_T_PTR { return false }
+    let pointer = kir_get_type(mod.types, accessor.signature.result)
+    return kir_type_eq(pointer.args.index_get(0), decl.ty) &&
+        (pointer.mode == KIR_MODE_MUT) == decl.writable
+}
+
+fn kir_decl_valid(mod: KirModule, decl: KirDecl) -> bool {
+    if !kir_symbol_valid(decl.symbol) || !kir_valid_name(decl.bridge_name) ||
+        (!str_eq(decl.link_name, "") && !kir_valid_name(decl.link_name)) ||
+        !kir_span_valid(decl.span) || decl.linkage < KIR_LINK_LOCAL || decl.linkage > KIR_LINK_WEAK {
+        return false
+    }
+    let ns = if decl.kind == KIR_DECL_TYPE { KIR_SYMBOL_TYPE } else if decl.kind == KIR_DECL_TRAIT {
+        KIR_SYMBOL_TRAIT
+    } else { KIR_SYMBOL_VALUE }
+    if decl.symbol.namespace != ns { return false }
+    if kir_callable(decl) {
+        if (decl.kind == KIR_DECL_EXTERN) != (decl.linkage == KIR_LINK_EXTERNAL) ||
+            !kir_signature_valid(mod.types, decl.signature) || decl.methods.len() != 0 ||
+            (decl.kind == KIR_DECL_EXTERN && decl.catches.len() != 0) { return false }
+        let mut i = 0
+        while i < decl.catches.len() {
+            if !kir_catch_valid(mod.types, decl.catches.index_get(i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if decl.catches.len() != 0 { return false }
+    if decl.kind == KIR_DECL_GLOBAL { return decl.methods.len() == 0 && kir_global_valid(mod, decl) }
+    if decl.kind == KIR_DECL_TYPE {
+        let kind = kir_type_kind(mod.types, decl.ty)
+        return decl.methods.len() == 0 && kir_is_nominal(kind) &&
+            kir_symbol_eq(kir_get_type(mod.types, decl.ty).symbol, decl.symbol)
+    }
+    if decl.kind != KIR_DECL_TRAIT { return false }
+    let mut i = 0
+    while i < decl.methods.len() {
+        let method = decl.methods.index_get(i)
+        if !kir_valid_name(method.name) || !kir_signature_valid(mod.types, method.signature) { return false }
+        let mut j = 0
+        while j < i {
+            if str_eq(decl.methods.index_get(j).name, method.name) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_decl_order(mod: KirModule) -> Vec[i64] {
+    let keys = Vec[String].new()
+    let mut i = 0
+    while i < mod.declarations.len() {
+        keys.push(kir_symbol_key(mod.declarations.index_get(i).symbol))
+        i += 1
+    }
+    return kir_key_order(keys)
+}
+
+// Stable bottom-up merge sort. The result is a permutation of builder slots;
+// only the sorted identities, never the permutation itself, go on the wire.
+fn kir_key_order(keys: Vec[String]) -> Vec[i64] {
+    let mut order = Vec[i64].with_capacity(keys.len())
+    let mut next = Vec[i64].with_capacity(keys.len())
+    let mut i = 0
+    while i < keys.len() {
+        order.push(i)
+        next.push(i)
+        i += 1
+    }
+    let mut width = 1
+    while width < keys.len() {
+        let mut start = 0
+        while start < keys.len() {
+            let middle = if width < keys.len() - start { start + width } else { keys.len() }
+            let end = if width < keys.len() - middle { middle + width } else { keys.len() }
+            let mut left = start
+            let mut right = middle
+            i = start
+            while i < end {
+                let take_left = right >= end || (left < middle &&
+                    kir_order_bytes(keys.index_get(order.index_get(left)), keys.index_get(order.index_get(right))) <= 0)
+                let picked = if take_left { order.index_get(left) } else { order.index_get(right) }
+                if take_left { left += 1 } else { right += 1 }
+                let _updated = next.set(i, picked)
+                i += 1
+            }
+            start = end
+        }
+        let swap = next
+        next = order
+        order = swap
+        if width > keys.len() / 2 { break }
+        width *= 2
+    }
+    return order
+}

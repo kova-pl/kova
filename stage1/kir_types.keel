@@ -1,0 +1,538 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+
+// Kovar IR identities are independent of the order in which modules, generic
+// specializations and types are discovered. Bridge link spellings live with
+// declarations and do not participate in symbol identity.
+struct SymbolId {
+    package_name: String = "",
+    path: String = "",
+    specialization: String = "",
+    namespace: i64 = 0,
+}
+
+const KIR_SYMBOL_VALUE: i64 = 1
+const KIR_SYMBOL_TYPE: i64 = 2
+const KIR_SYMBOL_TRAIT: i64 = 3
+
+struct TypeId { key: String = "", }
+struct KirValueId { slot: i64 = -1, }
+struct KirRegionId { slot: i64 = -1, }
+
+struct KirSpan {
+    // The producer supplies source-root-relative paths for source spans.
+    file: String = "",
+    start: i64 = 0,
+    end: i64 = 0,
+}
+
+fn kir_span_valid(span: KirSpan) -> bool {
+    return span.start >= 0 && span.end >= span.start &&
+        (!str_eq(span.file, "") || span.end == 0)
+}
+
+fn kir_key_part(part: String) -> String {
+    return i64_text(str_len(part)) ++ ":" ++ part
+}
+
+fn kir_symbol_key(symbol: SymbolId) -> String {
+    return i64_text(symbol.namespace) ++ ":" ++ kir_key_part(symbol.package_name) ++
+        kir_key_part(symbol.path) ++ kir_key_part(symbol.specialization)
+}
+
+fn kir_symbol_valid(symbol: SymbolId) -> bool {
+    return symbol.namespace >= KIR_SYMBOL_VALUE && symbol.namespace <= KIR_SYMBOL_TRAIT &&
+        !str_eq(symbol.path, "") && !str_eq(symbol.package_name, "")
+}
+
+fn kir_symbol_absent(symbol: SymbolId) -> bool {
+    return symbol.namespace == 0 && str_eq(symbol.package_name, "") &&
+        str_eq(symbol.path, "") && str_eq(symbol.specialization, "")
+}
+
+fn kir_symbol_eq(a: SymbolId, b: SymbolId) -> bool {
+    return a.namespace == b.namespace && str_eq(a.package_name, b.package_name) &&
+        str_eq(a.path, b.path) && str_eq(a.specialization, b.specialization)
+}
+
+fn kir_type_eq(a: TypeId, b: TypeId) -> bool {
+    return str_eq(a.key, b.key)
+}
+
+fn kir_order_bytes(a: String, b: String) -> i64 {
+    let mut i = 0
+    while i < str_len(a) && i < str_len(b) {
+        let diff = str_at(a, i) - str_at(b, i)
+        if diff != 0 { return diff }
+        i += 1
+    }
+    return str_len(a) - str_len(b)
+}
+
+const KIR_T_VOID: i64 = 1
+const KIR_T_BOOL: i64 = 2
+const KIR_T_INT: i64 = 3
+const KIR_T_FLOAT: i64 = 4
+const KIR_T_CHAR: i64 = 5
+const KIR_T_STRING: i64 = 6
+const KIR_T_RECORD: i64 = 7
+const KIR_T_ENUM: i64 = 8
+const KIR_T_ARRAY: i64 = 9
+const KIR_T_SLICE: i64 = 10
+const KIR_T_PTR: i64 = 11
+const KIR_T_REF: i64 = 12
+const KIR_T_OPTION: i64 = 13
+const KIR_T_RESULT: i64 = 14
+const KIR_T_ERROR_UNION: i64 = 15
+const KIR_T_FN_PTR: i64 = 16
+const KIR_T_CLOSURE: i64 = 17
+const KIR_T_DYN: i64 = 18
+const KIR_T_MEM: i64 = 19
+const KIR_T_OPAQUE: i64 = 20
+
+const KIR_MODE_NONE: i64 = 0
+const KIR_MODE_MUT: i64 = 1
+const KIR_MODE_FROZEN: i64 = 2
+const KIR_MODE_ANY: i64 = 3
+const KIR_MODE_TEMP_RO: i64 = 4
+
+const KIR_REGION_LOCAL_MUT: i64 = 1
+const KIR_REGION_FROZEN_RO: i64 = 2
+const KIR_REGION_SYNC: i64 = 3
+const KIR_REGION_SLOT_POOL: i64 = 4
+const KIR_REGION_ARENA: i64 = 5
+
+const KIR_CAP_BUFFER: i64 = 1
+const KIR_CAP_LINEAR: i64 = 2
+const KIR_CAP_OPAQUE: i64 = 4
+const KIR_CAP_ANY_ERROR: i64 = 8
+const KIR_CAP_REF: i64 = 16
+const KIR_CAP_RO_REF: i64 = 32
+const KIR_CAP_SLICE: i64 = 64
+const KIR_CAP_VIEW: i64 = 128
+const KIR_CAP_MODE_CROSSING: i64 = 256
+const KIR_CAP_MANAGER: i64 = 512
+const KIR_CAP_LOCAL_MASK: i64 = KIR_CAP_BUFFER | KIR_CAP_LINEAR | KIR_CAP_OPAQUE | KIR_CAP_ANY_ERROR | KIR_CAP_VIEW | KIR_CAP_MODE_CROSSING | KIR_CAP_MANAGER
+
+struct KirRegion {
+    parent: KirRegionId = KirRegionId {},
+    kind: i64,
+    // The manager is defined in the parent region and dominates its uses.
+    manager: KirValueId,
+    span: KirSpan = KirSpan {},
+}
+
+struct KirField {
+    name: String,
+    ty: TypeId,
+}
+
+struct KirVariant {
+    name: String,
+    // Tags are the indexes in this declaration order, including empty arms.
+    fields: Vec[KirField],
+}
+
+const KIR_REPR_NATIVE: i64 = 1
+const KIR_REPR_C: i64 = 2
+const KIR_REPR_PACKED: i64 = 3
+const KIR_REPR_TRANSPARENT: i64 = 4
+const KIR_REPR_RUNTIME: i64 = 5
+
+struct KirLayout {
+    // Filled by target layout classification for the module's target.
+    size: i64 = -1,
+    align: i64 = 0,
+    repr: i64 = KIR_REPR_NATIVE,
+    tag_bits: i64 = 0,
+    offsets: Vec[i64],
+    // The offset lists for an enum follow variant and field order.
+    variants: Vec[Vec[i64]],
+}
+
+struct KirType {
+    kind: i64,
+    symbol: SymbolId = SymbolId {},
+    bits: i64 = 0,
+    signed: bool = false,
+    mode: i64 = KIR_MODE_NONE,
+    address_space: i64 = 0,
+    count: i64 = 0,
+    effects: i64 = 0,
+    // Only local capabilities are entered here. Aggregate capabilities are
+    // derived from their semantic components.
+    capabilities: i64 = 0,
+    // Callable arguments precede the return type. Result stores ok then err.
+    // Error-union member order is semantic and determines runtime tags.
+    args: Vec[TypeId],
+    fields: Vec[KirField],
+    variants: Vec[KirVariant],
+    // Opaque types identify their resolved runtime representation here.
+    representation: TypeId = TypeId {},
+    layout: KirLayout,
+}
+
+struct KirTypeTable {
+    rows: Vec[KirType],
+    ids: Vec[TypeId],
+    slots: HashMap[String, i64],
+}
+
+fn kir_type_table() -> KirTypeTable {
+    return KirTypeTable {
+        rows: Vec[KirType].new(), ids: Vec[TypeId].new(),
+        slots: HashMap[String, i64].new(),
+    }
+}
+
+fn kir_layout() -> KirLayout {
+    return KirLayout { offsets: Vec[i64].new(), variants: Vec[Vec[i64]].new() }
+}
+
+fn kir_type(kind: i64) -> KirType {
+    return KirType {
+        kind: kind, args: Vec[TypeId].new(), fields: Vec[KirField].new(),
+        variants: Vec[KirVariant].new(), layout: kir_layout(),
+    }
+}
+
+fn kir_is_nominal(kind: i64) -> bool {
+    return kind == KIR_T_RECORD || kind == KIR_T_ENUM || kind == KIR_T_OPAQUE
+}
+
+fn kir_type_identity(ty: KirType) -> TypeId {
+    let prefix = i64_text(ty.kind) ++ ":"
+    if kir_is_nominal(ty.kind) {
+        return TypeId { key: prefix ++ kir_symbol_key(ty.symbol) }
+    }
+    if ty.kind == KIR_T_DYN {
+        return TypeId { key: prefix ++ i64_text(ty.capabilities) ++ ":" ++ kir_symbol_key(ty.symbol) }
+    }
+    let out = buf_new()
+    buf_push_str(out, prefix)
+    buf_push_str(out, i64_text(ty.bits) ++ ":" ++ i64_text(ty.mode) ++ ":" ++
+        i64_text(ty.address_space) ++ ":" ++ i64_text(ty.count) ++ ":" ++
+        i64_text(ty.effects) ++ ":" ++ i64_text(ty.capabilities) ++
+        (if ty.signed { ":1:" } else { ":0:" }))
+    let mut i = 0
+    while i < ty.args.len() {
+        buf_push_str(out, kir_key_part(ty.args.index_get(i).key))
+        i += 1
+    }
+    return TypeId { key: buf_as_str(out) }
+}
+
+fn kir_type_slot(types: KirTypeTable, id: TypeId) -> i64 {
+    return types.slots.get(id.key) orelse { -1 }
+}
+
+fn kir_type_has(types: KirTypeTable, id: TypeId) -> bool {
+    return kir_type_slot(types, id) >= 0
+}
+
+fn kir_get_type(types: KirTypeTable, id: TypeId) -> KirType {
+    return types.rows.index_get(kir_type_slot(types, id))
+}
+
+fn kir_type_kind(types: KirTypeTable, id: TypeId) -> i64 {
+    let slot = kir_type_slot(types, id)
+    return if slot < 0 { 0 } else { types.rows.index_get(slot).kind }
+}
+
+// Intern a shell for a nominal declaration before resolving recursive fields.
+fn kir_intern_type(types: KirTypeTable, ty: KirType) -> TypeId {
+    let id = kir_type_identity(ty)
+    if !kir_type_has(types, id) {
+        let _previous = types.slots.insert(id.key, types.rows.len())
+        types.rows.push(ty)
+        types.ids.push(id)
+    }
+    return id
+}
+
+fn kir_define_type(types: KirTypeTable, id: TypeId, ty: KirType) -> bool {
+    let slot = kir_type_slot(types, id)
+    if slot < 0 || !kir_is_nominal(ty.kind) || !kir_type_eq(id, kir_type_identity(ty)) {
+        return false
+    }
+    return types.rows.set(slot, ty)
+}
+
+fn kir_set_layout(types: KirTypeTable, id: TypeId, layout: KirLayout) -> bool {
+    let slot = kir_type_slot(types, id)
+    if slot < 0 { return false }
+    let mut ty = types.rows.index_get(slot)
+    if !kir_layout_valid(types, ty, layout) { return false }
+    ty.layout = layout
+    return types.rows.set(slot, ty)
+}
+
+struct KirStorage {
+    size: i64,
+    align: i64,
+}
+
+fn kir_align_valid(align: i64) -> bool {
+    return align > 0 && (align & (align - 1)) == 0
+}
+
+fn kir_scalar_size(ty: KirType) -> i64 {
+    if ty.kind == KIR_T_BOOL { return 1 }
+    if ty.kind == KIR_T_CHAR { return 4 }
+    if ty.kind == KIR_T_INT || ty.kind == KIR_T_FLOAT { return ty.bits / 8 }
+    return 0
+}
+
+fn kir_field_storage(types: KirTypeTable, id: TypeId) -> Option[KirStorage] {
+    let slot = kir_type_slot(types, id)
+    if slot < 0 { return None }
+    let ty = types.rows.index_get(slot)
+    if ty.layout.size >= 0 {
+        if !kir_align_valid(ty.layout.align) || ty.layout.size < kir_scalar_size(ty) ||
+            ty.layout.size % ty.layout.align != 0 { return None }
+        return Some(KirStorage { size: ty.layout.size, align: ty.layout.align })
+    }
+    // Target-dependent and aggregate fields need classified storage.
+    let size = kir_scalar_size(ty)
+    if !kir_align_valid(size) { return None }
+    return Some(KirStorage { size: size, align: size })
+}
+
+fn kir_offsets_valid(types: KirTypeTable, fields: Vec[KirField], offsets: Vec[i64],
+    layout: KirLayout, start: i64) -> bool {
+    if offsets.len() != fields.len() { return false }
+    let mut i = 0
+    let mut end = start
+    while i < offsets.len() {
+        let storage = kir_field_storage(types, fields.index_get(i).ty) orelse { return false }
+        let align = if layout.repr == KIR_REPR_PACKED { 1 } else { storage.align }
+        let offset = offsets.index_get(i)
+        if offset < end || offset > layout.size || storage.size > layout.size - offset ||
+            align > layout.align || offset % align != 0 { return false }
+        end = offset + storage.size
+        i += 1
+    }
+    return true
+}
+
+fn kir_tag_width_valid(ty: KirType, bits: i64) -> bool {
+    if bits == 0 { return true }
+    return ty.kind == KIR_T_ENUM && (bits == 8 || bits == 16 || bits == 32 || bits == 64) &&
+        (bits != 8 || ty.variants.len() <= 256) && (bits != 16 || ty.variants.len() <= 65536)
+}
+
+fn kir_layout_valid(types: KirTypeTable, ty: KirType, layout: KirLayout) -> bool {
+    if layout.size < kir_scalar_size(ty) || !kir_align_valid(layout.align) ||
+        layout.repr < KIR_REPR_NATIVE || layout.repr > KIR_REPR_RUNTIME || !kir_tag_width_valid(ty, layout.tag_bits) ||
+        layout.size % layout.align != 0 || layout.variants.len() != ty.variants.len() ||
+        !kir_offsets_valid(types, ty.fields, layout.offsets, layout, 0) {
+        return false
+    }
+    let tag_size = if ty.kind != KIR_T_ENUM { 0 } else if layout.tag_bits == 0 { 4 } else { layout.tag_bits / 8 }
+    if tag_size > layout.size || (layout.repr != KIR_REPR_PACKED && tag_size > layout.align) { return false }
+    let mut i = 0
+    while i < layout.variants.len() {
+        let offsets = layout.variants.index_get(i)
+        if !kir_offsets_valid(types, ty.variants.index_get(i).fields, offsets, layout, tag_size) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_int_width(bits: i64) -> bool {
+    return bits == 0 || bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128
+}
+
+fn kir_type_arity(ty: KirType) -> bool {
+    let n = ty.args.len()
+    if ty.kind == KIR_T_ARRAY || ty.kind == KIR_T_SLICE || ty.kind == KIR_T_PTR ||
+        ty.kind == KIR_T_REF || ty.kind == KIR_T_OPTION {
+        return n == 1
+    }
+    if ty.kind == KIR_T_RESULT { return n == 2 }
+    if ty.kind == KIR_T_ERROR_UNION { return n >= 2 }
+    if ty.kind == KIR_T_FN_PTR || ty.kind == KIR_T_CLOSURE {
+        return n > 0
+    }
+    return n == 0
+}
+
+fn kir_value_type(types: KirTypeTable, id: TypeId) -> bool {
+    let kind = kir_type_kind(types, id)
+    return kind != 0 && kind != KIR_T_VOID
+}
+
+fn kir_fields_valid(types: KirTypeTable, fields: Vec[KirField], named: bool) -> bool {
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        if !kir_value_type(types, field.ty) || (named && str_eq(field.name, "")) { return false }
+        let mut j = 0
+        while j < i && !str_eq(field.name, "") {
+            if str_eq(fields.index_get(j).name, field.name) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_type_valid(types: KirTypeTable, ty: KirType) -> bool {
+    if ty.kind < KIR_T_VOID || ty.kind > KIR_T_OPAQUE || !kir_type_arity(ty) ||
+        ty.mode < KIR_MODE_NONE || ty.mode > KIR_MODE_TEMP_RO || ty.count < 0 ||
+        ty.address_space < 0 || (ty.capabilities & KIR_CAP_LOCAL_MASK) != ty.capabilities ||
+        !kir_tag_width_valid(ty, ty.layout.tag_bits) ||
+        (ty.layout.size == -1 && (ty.layout.align != 0 || ty.layout.offsets.len() != 0 || ty.layout.variants.len() != 0)) {
+        return false
+    }
+    if (ty.kind != KIR_T_INT && ty.signed) ||
+        (ty.kind == KIR_T_INT && !kir_int_width(ty.bits)) ||
+        (ty.kind == KIR_T_FLOAT && ty.bits != 32 && ty.bits != 64) ||
+        (ty.kind != KIR_T_INT && ty.kind != KIR_T_FLOAT && ty.bits != 0) ||
+        (ty.kind != KIR_T_ARRAY && ty.count != 0) ||
+        (ty.kind != KIR_T_PTR && ty.address_space != 0) ||
+        (ty.kind != KIR_T_FN_PTR && ty.kind != KIR_T_CLOSURE && ty.effects != 0) {
+        return false
+    }
+    if ty.kind == KIR_T_REF {
+        if ty.mode == KIR_MODE_NONE { return false }
+    } else if ty.mode != KIR_MODE_NONE &&
+        !((ty.kind == KIR_T_PTR || ty.kind == KIR_T_SLICE) && ty.mode == KIR_MODE_MUT) {
+        return false
+    }
+    if kir_is_nominal(ty.kind) {
+        if !kir_symbol_valid(ty.symbol) || ty.symbol.namespace != KIR_SYMBOL_TYPE { return false }
+    } else if ty.kind == KIR_T_DYN {
+        if !kir_symbol_valid(ty.symbol) || ty.symbol.namespace != KIR_SYMBOL_TRAIT { return false }
+    } else if !kir_symbol_absent(ty.symbol) { return false }
+    if (ty.kind != KIR_T_RECORD && ty.fields.len() != 0) ||
+        (ty.kind != KIR_T_ENUM && ty.variants.len() != 0) || !kir_fields_valid(types, ty.fields, true) {
+        return false
+    }
+    if ty.kind == KIR_T_OPAQUE {
+        if !kir_value_type(types, ty.representation) { return false }
+    } else if !str_eq(ty.representation.key, "") { return false }
+    let mut i = 0
+    while i < ty.args.len() {
+        let id = ty.args.index_get(i)
+        let kind = kir_type_kind(types, id)
+        let void_ok = ty.kind == KIR_T_PTR || ty.kind == KIR_T_RESULT ||
+            ((ty.kind == KIR_T_FN_PTR || ty.kind == KIR_T_CLOSURE) && i + 1 == ty.args.len())
+        if kind == 0 || (kind == KIR_T_VOID && !void_ok) { return false }
+        if ty.kind == KIR_T_ERROR_UNION {
+            if kind != KIR_T_ENUM { return false }
+            let mut j = 0
+            while j < i {
+                if kir_type_eq(id, ty.args.index_get(j)) { return false }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ty.variants.len() {
+        let variant = ty.variants.index_get(i)
+        if str_eq(variant.name, "") || !kir_fields_valid(types, variant.fields, false) { return false }
+        let mut j = 0
+        while j < i {
+            if str_eq(variant.name, ty.variants.index_get(j).name) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return ty.layout.size == -1 || kir_layout_valid(types, ty, ty.layout)
+}
+
+fn kir_inline_fields(types: KirTypeTable, fields: Vec[KirField], active: Vec[i64]) -> bool {
+    let mut i = 0
+    while i < fields.len() {
+        if !kir_inline_type(types, fields.index_get(i).ty, active) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Indirections terminate the layout walk. By-value recursive storage has no
+// finite layout even when a producer also supplies explicit size metadata.
+fn kir_inline_type(types: KirTypeTable, id: TypeId, active: Vec[i64]) -> bool {
+    let slot = kir_type_slot(types, id)
+    if slot < 0 || active.index_get(slot) == 1 { return false }
+    if active.index_get(slot) == 2 { return true }
+    let ty = types.rows.index_get(slot)
+    let _enter = active.set(slot, 1)
+    if !kir_inline_fields(types, ty.fields, active) { return false }
+    let mut i = 0
+    while i < ty.variants.len() {
+        if !kir_inline_fields(types, ty.variants.index_get(i).fields, active) { return false }
+        i += 1
+    }
+    if ty.kind == KIR_T_OPAQUE && !kir_inline_type(types, ty.representation, active) { return false }
+    if ty.kind == KIR_T_ARRAY || ty.kind == KIR_T_OPTION || ty.kind == KIR_T_RESULT || ty.kind == KIR_T_ERROR_UNION {
+        i = 0
+        while i < ty.args.len() {
+            if !kir_inline_type(types, ty.args.index_get(i), active) { return false }
+            i += 1
+        }
+    }
+    let _leave = active.set(slot, 2)
+    return true
+}
+
+fn kir_type_facts(types: KirTypeTable, id: TypeId) -> i64 {
+    let ty = kir_get_type(types, id)
+    let mut facts = ty.capabilities
+    if ty.kind == KIR_T_OPAQUE { return facts | kir_type_facts(types, ty.representation) }
+    if ty.kind == KIR_T_STRING { facts = facts | KIR_CAP_BUFFER }
+    if ty.kind == KIR_T_PTR || ty.kind == KIR_T_REF { facts = facts | KIR_CAP_REF }
+    if ty.mode == KIR_MODE_ANY || ty.mode == KIR_MODE_TEMP_RO { facts = facts | KIR_CAP_RO_REF }
+    if ty.kind == KIR_T_CLOSURE || ty.kind == KIR_T_DYN || ty.kind == KIR_T_MEM {
+        if ty.kind == KIR_T_MEM { return facts | KIR_CAP_OPAQUE | KIR_CAP_MANAGER }
+        return if (facts & KIR_CAP_MODE_CROSSING) != 0 { facts } else { facts | KIR_CAP_OPAQUE }
+    }
+    if ty.kind == KIR_T_PTR || ty.kind == KIR_T_REF || ty.kind == KIR_T_FN_PTR { return facts }
+    if ty.kind == KIR_T_SLICE { return facts | KIR_CAP_SLICE }
+    let mut i = 0
+    while i < ty.args.len() {
+        facts = facts | kir_type_facts(types, ty.args.index_get(i))
+        i += 1
+    }
+    facts = facts | kir_field_facts(types, ty.fields)
+    i = 0
+    while i < ty.variants.len() {
+        facts = facts | kir_field_facts(types, ty.variants.index_get(i).fields)
+        i += 1
+    }
+    return facts
+}
+
+fn kir_field_facts(types: KirTypeTable, fields: Vec[KirField]) -> i64 {
+    let mut facts = 0
+    let mut i = 0
+    while i < fields.len() {
+        facts = facts | kir_type_facts(types, fields.index_get(i).ty)
+        i += 1
+    }
+    return facts
+}
+
+fn kir_evacuable(facts: i64) -> bool {
+    return (facts & (KIR_CAP_LINEAR | KIR_CAP_OPAQUE | KIR_CAP_ANY_ERROR | KIR_CAP_REF |
+        KIR_CAP_SLICE | KIR_CAP_VIEW | KIR_CAP_MANAGER)) == 0
+}
+
+fn kir_region_has(regions: Vec[KirRegion], id: KirRegionId) -> bool {
+    return id.slot >= -1 && id.slot < regions.len()
+}
+
+fn kir_region_outlives(regions: Vec[KirRegion], outer: KirRegionId, inner: KirRegionId) -> bool {
+    let mut cursor = inner.slot
+    while cursor >= 0 {
+        if cursor == outer.slot { return true }
+        cursor = regions.index_get(cursor).parent.slot
+    }
+    return outer.slot == -1
+}
