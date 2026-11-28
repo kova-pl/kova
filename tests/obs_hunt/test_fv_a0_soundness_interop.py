@@ -80,21 +80,6 @@ def trace_vc(complete=True) -> dict:
     }
 
 
-def backend_established_result(vc_id: str) -> dict:
-    return {
-        "version": 1,
-        "vc_id": vc_id,
-        "scope": "program",
-        "status": "proved",
-        "reason": "test proof",
-        "evidence": {
-            "feasibility": {"status": "sat"},
-            "refutation": {"status": "unsat"},
-            "unsat_core": {"includes_negated_goal": True},
-        },
-    }
-
-
 def core_evidence(vc: dict, *, include_goal=True) -> dict:
     assertions = [
         f"rfc12_premise_{index}" for index in range(len(vc["premises"]))
@@ -204,13 +189,7 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
             ],
             goal=GOAL,
         )
-        registry = {
-            vc["id"]: {
-                "vc": vc,
-                "result": backend_established_result(vc["id"]),
-            }
-            for vc in (goal_proof, negated_proof)
-        }
+        registry = {vc["id"]: build_artifact(vc) for vc in (goal_proof, negated_proof)}
         dependencies = [
             {
                 "id": vc["id"],
@@ -252,6 +231,22 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
         artifact = build_artifact(parent, dependencies)
         self.assertEqual(artifact["vc"], parent)
 
+    def test_registry_requires_an_intact_artifact_for_the_registered_obligation(self):
+        child = program_vc("lemma", [], goal=GOAL)
+        artifact = build_artifact(child)
+        parent = program_vc("consumer", [
+            {"id": "use", "ref": "lemma", "basis": "proved", "expr": GOAL}
+        ])
+        entry = {"vc": child, "result": artifact["result"]}
+        unrelated = build_artifact(program_vc("lemma", [], goal=["bool", True]))
+        damaged = {**artifact, "payload_digest": "0" * 64}
+        for invalid in (entry, {**entry, "artifact": unrelated},
+                        {**entry, "artifact": damaged},
+                        {**entry, "artifact": artifact, "result": {}}):
+            with self.subTest(invalid=invalid), self.assertRaises(vc_backends.VCValidationError):
+                vc_backends.validate_vc(parent, proof_registry={"lemma": invalid})
+        vc_backends.validate_vc(parent, proof_registry={"lemma": {**entry, "artifact": artifact}})
+
     def test_backend_rejects_unestablished_trusted_assumptions(self):
         for basis in ("semantics", "path", "contract"):
             with self.subTest(basis=basis):
@@ -267,10 +262,7 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
                     ],
                 )
                 registry = {
-                    dependency["id"]: {
-                        "vc": dependency,
-                        "result": backend_established_result(dependency["id"]),
-                    }
+                    dependency["id"]: build_artifact(dependency)
                 }
                 consumer = program_vc(
                     f"consumer:{basis}",
@@ -316,10 +308,7 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
             ],
         )
         registry = {
-            dependency["id"]: {
-                "vc": dependency,
-                "result": backend_established_result(dependency["id"]),
-            }
+            dependency["id"]: build_artifact(dependency)
         }
         consumer = program_vc(
             "consumer:conjunction",
@@ -355,15 +344,10 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
                 }
             ],
         )
+        inner_artifact = build_artifact(inner)
         registry = {
-            inner["id"]: {
-                "vc": inner,
-                "result": backend_established_result(inner["id"]),
-            },
-            outer["id"]: {
-                "vc": outer,
-                "result": backend_established_result(outer["id"]),
-            },
+            inner["id"]: inner_artifact,
+            outer["id"]: build_artifact(outer, [{"id": inner["id"], "artifact": inner_artifact}]),
         }
         consumer = program_vc(
             "proof:consumer",
@@ -409,10 +393,7 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
             ],
         )
         registry = {
-            dependency["id"]: {
-                "vc": dependency,
-                "result": backend_established_result(dependency["id"]),
-            }
+            dependency["id"]: build_artifact(dependency)
         }
         consumer = program_vc(
             "proof:self-consumer",

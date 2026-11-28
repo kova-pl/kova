@@ -547,57 +547,6 @@ def _check_premises(
     return tuple(checked)
 
 
-def _validate_established_proof_result(
-    result: Any,
-    dependency: ValidatedVC,
-    path: str,
-) -> None:
-    result = _expect_mapping(result, f"{path}.result")
-    version = result.get("version")
-    if type(version) is not int or version != RESULT_VERSION:
-        _fail("proof dependency result must be ResultV1", f"{path}.result")
-    if result.get("vc_id") != dependency.id:
-        _fail(
-            "proof dependency result does not identify the referenced VC",
-            f"{path}.result.vc_id",
-        )
-    if result.get("scope") != PROGRAM_SCOPE:
-        _fail(
-            "proof dependency must be an established program proof",
-            f"{path}.result.scope",
-        )
-    if result.get("status") != "proved":
-        _fail(
-            "proof dependency result is not proved",
-            f"{path}.result.status",
-        )
-
-    evidence = _expect_mapping(
-        result.get("evidence"), f"{path}.result.evidence"
-    )
-    feasibility = evidence.get("feasibility")
-    if not isinstance(feasibility, Mapping) or feasibility.get("status") != "sat":
-        _fail(
-            "proved dependency has no satisfiable-premise evidence",
-            f"{path}.result.evidence.feasibility",
-        )
-    refutation = evidence.get("refutation")
-    if not isinstance(refutation, Mapping) or refutation.get("status") != "unsat":
-        _fail(
-            "proved dependency has no unsatisfiable-refutation evidence",
-            f"{path}.result.evidence.refutation",
-        )
-    unsat_core = evidence.get("unsat_core")
-    if (
-        not isinstance(unsat_core, Mapping)
-        or unsat_core.get("includes_negated_goal") is not True
-    ):
-        _fail(
-            "proved dependency did not bind the negated goal in its unsat core",
-            f"{path}.result.evidence.unsat_core",
-        )
-
-
 def _conjunctive_terms(expr: Expr) -> tuple[Expr, ...]:
     if expr and expr[0] == "and" and len(expr) == 3:
         return _conjunctive_terms(expr[1]) + _conjunctive_terms(expr[2])
@@ -699,9 +648,21 @@ def _resolve_proved_dependency(
     _check_proof_dependency_context(
         dependency, checked, premise, f"{path}.dependency"
     )
-    _validate_established_proof_result(
-        result, dependency, f"{path}.dependency"
-    )
+    # A registry may store the artifact itself or wrap it with the VC/result.
+    artifact = entry.get("artifact", entry)
+    try:
+        proof_artifacts.validate_proof_artifact(artifact)
+        if artifact is not entry and (
+            proof_artifacts.canonical_json(raw_dependency)
+            != proof_artifacts.canonical_json(artifact["vc"])
+            or proof_artifacts.canonical_json(result)
+            != proof_artifacts.canonical_json(artifact["result"])
+        ):
+            _fail("proof artifact does not match the registered VC and result", path)
+    except proof_artifacts.ContractValidationError as exc:
+        raise VCValidationError(str(exc), f"{path}.dependency.artifact") from exc
+    if artifact["result"]["status"] != "proved":
+        _fail("proof dependency result is not proved", f"{path}.dependency.result.status")
     return dependency
 
 
@@ -764,7 +725,7 @@ def validate_vc(
     ``ResultV1(status="error")`` should use :func:`validation_error_result`.
 
     ``proof_registry`` resolves ``basis="proved"`` premise refs to established
-    ``{"vc": VCV1, "result": ResultV1}`` records.  A proof must target the
+    program proof artifacts (optionally wrapped with their VC and result). A proof must target the
     exact premise expression in the same program semantic context, and its
     dependency graph must be acyclic.
     """

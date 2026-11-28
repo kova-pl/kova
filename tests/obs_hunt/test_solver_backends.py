@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.obs_hunt import proof_artifacts
 from scripts.obs_hunt.vc_backends import (
     SolverOutputError,
     VCValidationError,
@@ -63,9 +64,19 @@ def established_result(vc_id):
         "status": "proved",
         "reason": "test proof",
         "evidence": {
+            "solver": {
+                "binary": Z3_PATH, "version": "fixture",
+                "options": ["-smt2", "-in"], "timeout_seconds": 10,
+            },
             "feasibility": {"status": "sat"},
             "refutation": {"status": "unsat"},
-            "unsat_core": {"includes_negated_goal": True},
+            "unsat_core": {
+                "assertions": ["rfc12_premise_0", "rfc12_goal_negated"],
+                "premise_ids": ["p0"],
+                "includes_negated_goal": True,
+                "minimal": False,
+                "deletion_checks": [],
+            },
         },
     }
 
@@ -234,11 +245,12 @@ class VCSchemaTests(unittest.TestCase):
     def test_proved_dependency_binds_exact_premise_and_context(self):
         goal = ["lt", ["v", "i"], ["v", "len"]]
         dependency = base_vc(id="proof_bound", goal=goal)
+        result = established_result("proof_bound")
         registry = {
-            "proof_bound": {
-                "vc": dependency,
-                "result": established_result("proof_bound"),
-            }
+            "proof_bound": proof_artifacts.build_proof_artifact(
+                dependency, result, prelude_digest="prelude", emitter_digest="emitter",
+                solver=result["evidence"]["solver"],
+            )
         }
         consumer = base_vc(
             id="dep_consumer_ok",
