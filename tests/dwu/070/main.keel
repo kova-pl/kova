@@ -25,6 +25,10 @@ import std.fs.capability.{
 import std.fs.mount.{MountFs}
 import std.path.components.{Component, PathStyle, PathView}
 
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
 struct FakeNode {
     path: String,
     kind: FileKind,
@@ -51,6 +55,7 @@ struct FakeFs {
     dir_token_base: i64,
     caps: FsCapabilities,
     fail_close_after_release: bool,
+    arm_oom_after_open: bool,
     nodes: Vec[FakeNode],
     file_handles: Vec[FakeFileHandle],
     dir_handles: Vec[FakeDirHandle],
@@ -104,6 +109,7 @@ fn fake_fs(mut last_issuer: i64, caps: FsCapabilities) -> FakeFs {
         dir_token_base: last_issuer * FAKE_HANDLE_STRIDE,
         caps: caps,
         fail_close_after_release: false,
+        arm_oom_after_open: false,
         nodes: nodes,
         file_handles: Vec[FakeFileHandle].create(),
         dir_handles: Vec[FakeDirHandle].create(),
@@ -428,6 +434,9 @@ impl Fs for FakeFs {
             writable: options.write,
             close_attempts: 0,
         })
+        if self.arm_oom_after_open {
+            unsafe { keel_rt_audit_oom_arm(0) }
+        }
         return Ok(File.from_token(self.file_token_base + self.file_handles.len()))
     }
 
@@ -868,6 +877,10 @@ fn expect_metadata(actual: Result[Metadata, FsError]) -> Metadata {
     }
 }
 
+fn wrapper_handle_id(token: i64) -> i64 {
+    return token & ((1 << 31) - 1)
+}
+
 fn expect_file_text(fs: dyn Fs, path: String, expected: String) -> void {
     let file = expect_file(fs.open(PathView.posix(path), OpenOptions.read_only()))
     defer fs.close_file(file) catch |_| {}
@@ -1189,6 +1202,160 @@ fn check_handle_lifecycle(mut last_issuer: i64) -> void {
         expect_void(router.close_dir(dir))
         dir_iteration += 1
     }
+
+    router.destroy()
+    backend.destroy()
+}
+
+fn check_failed_open_reuses_id(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("file.txt", "reused")
+    backend.add_dir("directory")
+    let router = expect_mount(MountFs.create(728))
+    expect_void(router.mount_root(backend, false))
+
+    let missing_file = PathView.posix("missing.txt")
+    let mut file_attempts = 0
+    while file_attempts < 64 {
+        expect_error(router.open(missing_file, OpenOptions.read_only()), FsError.NotFound)
+        file_attempts += 1
+    }
+    let file = expect_file(router.open(PathView.posix("file.txt"), OpenOptions.read_only()))
+    assert_eq(wrapper_handle_id(file.token()), 1)
+    expect_void(router.close_file(file))
+
+    let missing_dir = PathView.posix("missing")
+    let mut dir_attempts = 0
+    while dir_attempts < 64 {
+        expect_error(router.open_dir(missing_dir), FsError.NotFound)
+        dir_attempts += 1
+    }
+    let dir = expect_dir(router.open_dir(PathView.posix("directory")))
+    assert_eq(wrapper_handle_id(dir.token()), 1)
+    expect_void(router.close_dir(dir))
+
+    router.destroy()
+    backend.destroy()
+}
+
+fn check_open_capacity_before_mutation(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("keep.txt", "keep")
+    backend.add_dir("directory")
+    let router = expect_mount(MountFs.create(729))
+    expect_void(router.mount_root(backend, false))
+
+    let file_path = PathView.posix("keep.txt")
+    let files = Vec[File].create()
+    while files.len() < 8 {
+        files.push(expect_file(router.open(file_path, OpenOptions.read_only())))
+    }
+    let dirs = Vec[Dir].create()
+    let dir_path = PathView.posix("directory")
+    while dirs.len() < 8 {
+        dirs.push(expect_dir(router.open_dir(dir_path)))
+    }
+    assert_eq(router.live_file_handle_count(), 8)
+    assert_eq(router.live_dir_handle_count(), 8)
+    assert_eq(backend.file_handles.len(), 8)
+    assert_eq(backend.dir_handles.len(), 8)
+
+    let mut truncate_options = OpenOptions.write_only()
+    truncate_options.truncate = true
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let truncated = router.open(file_path, truncate_options)
+    unsafe { keel_rt_audit_oom_disarm() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let created = router.open(PathView.posix("new.txt"), OpenOptions.create_new())
+    unsafe { keel_rt_audit_oom_disarm() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let opened_dir = router.open_dir(dir_path)
+    unsafe { keel_rt_audit_oom_disarm() }
+
+    expect_error(move truncated, FsError.LimitExceeded)
+    expect_error(move created, FsError.LimitExceeded)
+    expect_error(move opened_dir, FsError.LimitExceeded)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(router.live_file_handle_count(), 8)
+    assert_eq(router.live_dir_handle_count(), 8)
+    assert_eq(backend.file_handles.len(), 8)
+    assert_eq(backend.dir_handles.len(), 8)
+    let kept = expect_metadata(backend.metadata(file_path, false))
+    assert_eq(kept.len, 4 as u64)
+    expect_error(backend.metadata(PathView.posix("new.txt"), false), FsError.NotFound)
+
+    while true {
+        let file = match files.pop() {
+            Some(value) => value,
+            None => { break },
+        }
+        expect_void(router.close_file(file))
+    }
+    files.destroy()
+    while true {
+        let dir = match dirs.pop() {
+            Some(value) => value,
+            None => { break },
+        }
+        expect_void(router.close_dir(dir))
+    }
+    dirs.destroy()
+    assert_eq(router.live_file_handle_count(), 0)
+    assert_eq(router.live_dir_handle_count(), 0)
+
+    let file = expect_file(router.open(file_path, truncate_options))
+    assert_eq(expect_metadata(backend.metadata(file_path, false)).len, 0 as u64)
+    expect_void(router.close_file(file))
+    let created_file = expect_file(
+        router.open(PathView.posix("new.txt"), OpenOptions.create_new()),
+    )
+    expect_void(router.close_file(created_file))
+
+    router.destroy()
+    backend.destroy()
+}
+
+fn check_reentrant_open_uses_reserved_slot(mut last_issuer: i64) -> void {
+    let mut backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("file.txt", "truncate after reservation")
+    let router = expect_mount(MountFs.create(730))
+    expect_void(router.mount_root(backend, false))
+    expect_void(router.mount(PathView.posix("m"), router))
+
+    let file_path = PathView.posix("file.txt")
+    let fillers = Vec[File].create()
+    while fillers.len() < 8 {
+        fillers.push(expect_file(router.open(file_path, OpenOptions.read_only())))
+    }
+    assert_eq(router.live_file_handle_count(), 8)
+
+    let mut nested_path = "m"
+    let mut depth = 0
+    while depth < 8 {
+        nested_path = nested_path ++ "/m"
+        depth += 1
+    }
+    nested_path = nested_path ++ "/file.txt"
+    let mut truncate_options = OpenOptions.write_only()
+    truncate_options.truncate = true
+    backend.arm_oom_after_open = true
+    let file = expect_file(router.open(PathView.posix(nested_path), truncate_options))
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(router.live_file_handle_count(), 18)
+    assert_eq(expect_metadata(backend.metadata(file_path, false)).len, 0 as u64)
+
+    expect_void(router.close_file(file))
+    assert_eq(router.live_file_handle_count(), 8)
+    while true {
+        let filler = match fillers.pop() {
+            Some(value) => value,
+            None => { break },
+        }
+        expect_void(router.close_file(filler))
+    }
+    fillers.destroy()
+    assert_eq(router.live_file_handle_count(), 0)
 
     router.destroy()
     backend.destroy()
@@ -1544,6 +1711,9 @@ fn main() -> i64 {
     check_rename_routing(mut last_issuer)
     check_renamed_dir_handles(mut last_issuer)
     check_handle_lifecycle(mut last_issuer)
+    check_failed_open_reuses_id(mut last_issuer)
+    check_open_capacity_before_mutation(mut last_issuer)
+    check_reentrant_open_uses_reserved_slot(mut last_issuer)
     check_close_error_consumes_handle(mut last_issuer)
     check_destroy_closes_child_handles(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)

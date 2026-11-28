@@ -37,10 +37,12 @@ it. An invalid authentication tag or handle kind returns
 `FsError.InvalidHandle`. Keep issued tokens private because a caller that knows
 the exact `i64` can reconstruct the handle.
 
-Handle IDs are issued monotonically and only live records are stored. Closing
-removes a record. A later operation on that token fails with `FsError.Closed`,
-and closing it again is safe. `destroy` attempts to close every live child
-handle once and discards any close errors before freeing the router records.
+Issued handle IDs are allocated monotonically and only live records are stored.
+An open reserves its record before delegating, and a failed child open recycles
+the reservation ID. Closing removes a record. A later operation on that token
+fails with `FsError.Closed`, and closing it again is safe. `destroy` attempts
+to close every live child handle once and discards any close errors before
+freeing the router records.
 Call `close_file` or `close_dir` directly to inspect a close error. Callers own
 the child backends and must keep them alive through router destruction.
 

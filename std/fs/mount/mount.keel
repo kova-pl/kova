@@ -48,6 +48,7 @@ struct RoutedFile {
     id: i64,
     mount_index: i64,
     file: File,
+    reserved: bool,
 }
 
 struct RoutedDir {
@@ -56,6 +57,7 @@ struct RoutedDir {
     dir: Dir,
     // Full namespace path used to expose direct mount children in read_dir.
     path: String,
+    reserved: bool,
 }
 
 pub struct MountFs {
@@ -65,6 +67,8 @@ pub struct MountFs {
     dir_handles: Vec[RoutedDir],
     next_file_id: Vec[i64],
     next_dir_id: Vec[i64],
+    free_file_ids: Vec[i64],
+    free_dir_ids: Vec[i64],
 }
 
 fn mount_text_len(text: String) -> i64 {
@@ -250,6 +254,8 @@ impl MountFs {
             dir_handles: Vec[RoutedDir].create(),
             next_file_id: next_file_id,
             next_dir_id: next_dir_id,
+            free_file_ids: Vec[i64].create(),
+            free_dir_ids: Vec[i64].create(),
         })
     }
 
@@ -313,6 +319,8 @@ impl MountFs {
         let dir_handles = self.dir_handles
         let next_file_id = self.next_file_id
         let next_dir_id = self.next_dir_id
+        let free_file_ids = self.free_file_ids
+        let free_dir_ids = self.free_dir_ids
 
         // A close can reenter this router through a self-mount and remove
         // another record, so take each record out before delegating.
@@ -321,31 +329,61 @@ impl MountFs {
                 Some(value) => value,
                 None => { break },
             }
-            let entry = mounts[handle.mount_index]
-            entry.backend.close_file(handle.file) catch |_| {}
+            if !handle.reserved {
+                let entry = mounts[handle.mount_index]
+                entry.backend.close_file(handle.file) catch |_| {}
+            }
         }
         while true {
             let handle = match dir_handles.pop() {
                 Some(value) => value,
                 None => { break },
             }
-            let entry = mounts[handle.mount_index]
-            entry.backend.close_dir(handle.dir) catch |_| {}
+            if !handle.reserved {
+                let entry = mounts[handle.mount_index]
+                entry.backend.close_dir(handle.dir) catch |_| {}
+            }
         }
 
         file_handles.destroy()
         dir_handles.destroy()
         next_file_id.destroy()
         next_dir_id.destroy()
+        free_file_ids.destroy()
+        free_dir_ids.destroy()
         mounts.destroy()
     }
 
     pub fn live_file_handle_count(self) -> i64 {
-        return self.file_handles.len()
+        let mut count = 0
+        let mut index = 0
+        while index < self.file_handles.len() {
+            let handle = match self.file_handles.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if !handle.reserved {
+                count += 1
+            }
+            index += 1
+        }
+        return count
     }
 
     pub fn live_dir_handle_count(self) -> i64 {
-        return self.dir_handles.len()
+        let mut count = 0
+        let mut index = 0
+        while index < self.dir_handles.len() {
+            let handle = match self.dir_handles.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if !handle.reserved {
+                count += 1
+            }
+            index += 1
+        }
+        return count
     }
 
     fn next_file_id_value(self) -> Result[i64, FsError] {
@@ -473,7 +511,7 @@ impl MountFs {
                 Some(value) => value,
                 None => { return Err(FsError.InvalidHandle) },
             }
-            if handle.id == id {
+            if !handle.reserved && handle.id == id {
                 return Ok(Some(index))
             }
             index += 1
@@ -488,7 +526,7 @@ impl MountFs {
                 Some(value) => value,
                 None => { return Err(FsError.InvalidHandle) },
             }
-            if handle.id == id {
+            if !handle.reserved && handle.id == id {
                 return Ok(Some(index))
             }
             index += 1
@@ -524,6 +562,132 @@ impl MountFs {
         }
     }
 
+    fn reserve_file_slot(self, mount_index: i64) -> Result[i64, FsError] {
+        if !self.file_handles.try_reserve(self.file_handles.len() + 1) ||
+        !self.free_file_ids.try_reserve(self.free_file_ids.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let id = match self.free_file_ids.pop() {
+            Some(value) => value,
+            None => {
+                let next = try self.next_file_id_value()
+                if next >= MOUNT_HANDLE_LIMIT {
+                    return Err(FsError.LimitExceeded)
+                }
+                let _ = self.next_file_id.set(0, next + 1)
+                next
+            },
+        }
+        self.file_handles.push(RoutedFile {
+            id: id,
+            mount_index: mount_index,
+            file: File.from_token(0),
+            reserved: true,
+        })
+        return Ok(id)
+    }
+
+    fn finish_file_slot(self, id: i64, file: File) -> bool {
+        let mut index = 0
+        while index < self.file_handles.len() {
+            let handle = match self.file_handles.get(index) {
+                Some(value) => value,
+                None => { return false },
+            }
+            if handle.reserved && handle.id == id {
+                let updated = RoutedFile {
+                    id: id,
+                    mount_index: handle.mount_index,
+                    file: file,
+                    reserved: false,
+                }
+                return self.file_handles.set(index, updated)
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn release_file_slot(self, id: i64) -> void {
+        let mut index = 0
+        while index < self.file_handles.len() {
+            let handle = match self.file_handles.get(index) {
+                Some(value) => value,
+                None => { return },
+            }
+            if handle.reserved && handle.id == id {
+                let _ = self.file_handles.remove(index)
+                self.free_file_ids.push(id)
+                return
+            }
+            index += 1
+        }
+    }
+
+    fn reserve_dir_slot(self, mount_index: i64) -> Result[i64, FsError] {
+        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) ||
+        !self.free_dir_ids.try_reserve(self.free_dir_ids.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let id = match self.free_dir_ids.pop() {
+            Some(value) => value,
+            None => {
+                let next = try self.next_dir_id_value()
+                if next >= MOUNT_HANDLE_LIMIT {
+                    return Err(FsError.LimitExceeded)
+                }
+                let _ = self.next_dir_id.set(0, next + 1)
+                next
+            },
+        }
+        self.dir_handles.push(RoutedDir {
+            id: id,
+            mount_index: mount_index,
+            dir: Dir.from_token(0),
+            path: ".",
+            reserved: true,
+        })
+        return Ok(id)
+    }
+
+    fn finish_dir_slot(self, id: i64, dir: Dir, path: String) -> bool {
+        let mut index = 0
+        while index < self.dir_handles.len() {
+            let handle = match self.dir_handles.get(index) {
+                Some(value) => value,
+                None => { return false },
+            }
+            if handle.reserved && handle.id == id {
+                let updated = RoutedDir {
+                    id: id,
+                    mount_index: handle.mount_index,
+                    dir: dir,
+                    path: path,
+                    reserved: false,
+                }
+                return self.dir_handles.set(index, updated)
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn release_dir_slot(self, id: i64) -> void {
+        let mut index = 0
+        while index < self.dir_handles.len() {
+            let handle = match self.dir_handles.get(index) {
+                Some(value) => value,
+                None => { return },
+            }
+            if handle.reserved && handle.id == id {
+                let _ = self.dir_handles.remove(index)
+                self.free_dir_ids.push(id)
+                return
+            }
+            index += 1
+        }
+    }
+
     fn rebase_dir_paths(self, mount_index: i64, source: String, destination: String) -> void {
         let source_len = mount_text_len(source)
         let mut index = 0
@@ -532,10 +696,16 @@ impl MountFs {
                 Some(value) => value,
                 None => { break },
             }
-            if handle.mount_index == mount_index && mount_prefix_matches(handle.path, source) {
-                let suffix = byte_slice_raw(handle.path, source_len, mount_text_len(handle.path))
-                handle.path = destination ++ suffix
-                let _ = self.dir_handles.set(index, handle)
+            if !handle.reserved && handle.mount_index == mount_index {
+                if mount_prefix_matches(handle.path, source) {
+                    let suffix = byte_slice_raw(
+                        handle.path,
+                        source_len,
+                        mount_text_len(handle.path),
+                    )
+                    handle.path = destination ++ suffix
+                    let _ = self.dir_handles.set(index, handle)
+                }
             }
             index += 1
         }
@@ -652,23 +822,18 @@ impl Fs for MountFs {
         if entry.read_only && options.needs_write() {
             return Err(FsError.ReadOnly)
         }
-        let id = try self.next_file_id_value()
-        if id >= MOUNT_HANDLE_LIMIT ||
-        !self.file_handles.try_reserve(self.file_handles.len() + 1) {
-            return Err(FsError.LimitExceeded)
+        let id = try self.reserve_file_slot(route.mount_index)
+        let file = match entry.backend.open(PathView.posix(route.relative), options) {
+            Ok(value) => value,
+            Err(error) => {
+                self.release_file_slot(id)
+                return Err(error)
+            },
         }
-        let _ = self.next_file_id.set(0, id + 1)
-        let file = try entry.backend.open(PathView.posix(route.relative), options)
-        // A reentrant open can use the capacity reserved above.
-        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
+        if !self.finish_file_slot(id, file) {
             entry.backend.close_file(file) catch |_| {}
-            return Err(FsError.LimitExceeded)
+            return Err(FsError.InvalidHandle)
         }
-        self.file_handles.push(RoutedFile {
-            id: id,
-            mount_index: route.mount_index,
-            file: file,
-        })
         return Ok(File.from_token(self.handle_token(id, 0)))
     }
 
@@ -676,23 +841,18 @@ impl Fs for MountFs {
         let normalized = try mount_normalize(path)
         let route = try self.route(normalized)
         let entry = try self.mount_entry(route.mount_index)
-        let id = try self.next_dir_id_value()
-        if id >= MOUNT_HANDLE_LIMIT ||
-        !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
-            return Err(FsError.LimitExceeded)
+        let id = try self.reserve_dir_slot(route.mount_index)
+        let dir = match entry.backend.open_dir(PathView.posix(route.relative)) {
+            Ok(value) => value,
+            Err(error) => {
+                self.release_dir_slot(id)
+                return Err(error)
+            },
         }
-        let _ = self.next_dir_id.set(0, id + 1)
-        let dir = try entry.backend.open_dir(PathView.posix(route.relative))
-        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
+        if !self.finish_dir_slot(id, dir, normalized) {
             entry.backend.close_dir(dir) catch |_| {}
-            return Err(FsError.LimitExceeded)
+            return Err(FsError.InvalidHandle)
         }
-        self.dir_handles.push(RoutedDir {
-            id: id,
-            mount_index: route.mount_index,
-            dir: dir,
-            path: normalized,
-        })
         return Ok(Dir.from_token(self.handle_token(id, MOUNT_DIR_BIT)))
     }
 
