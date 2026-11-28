@@ -22,6 +22,7 @@
 #define CALL_REAL(name, ...) name(__VA_ARGS__)
 #else
 #include <dlfcn.h>
+#include <sys/vfs.h>
 #define INTERPOSE(result, name, args) result name args
 #define CALL_REAL(name, ...) \
     ((__typeof__(&name))dlsym(RTLD_NEXT, #name))(__VA_ARGS__)
@@ -150,6 +151,19 @@ INTERPOSE(int, pipe, (int descriptors[2]))
     return CALL_REAL(pipe, descriptors);
 }
 #else
+static int verified_proc_fds = -1;
+
+INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
+{
+    int result = CALL_REAL(fstatfs, fd, status);
+    if (result == 0) {
+        verified_proc_fds = fd;
+        if (getenv("DWU041_BAD_PROCFS"))
+            status->f_type = 0;
+    }
+    return result;
+}
+
 INTERPOSE(pid_t, fork, (void))
 {
     fputs("Linux staged bind attempted to fork\n", stderr);
@@ -175,7 +189,16 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
 #else
     const char prefix[] = "/proc/thread-self/fd/";
     int staged = length >= path_offset + sizeof(prefix) &&
+        length <= sizeof(struct sockaddr_un) && path[length - path_offset - 1] == '\0' &&
         memcmp(path, prefix, sizeof(prefix) - 1) == 0;
+    if (address->sa_family == AF_UNIX && staged) {
+        int proc_fds;
+        if (getenv("DWU041_BAD_PROCFS") || sscanf(path + sizeof(prefix) - 1, "%d/", &proc_fds) != 1 ||
+            proc_fds != verified_proc_fds || fcntl(proc_fds, F_GETFD) < 0) {
+            fputs("expected the verified procfs fd to stay open through bind\n", stderr);
+            abort();
+        }
+    }
 #endif
     if (address->sa_family == AF_UNIX && staged && getenv("DWU041_STAGE_EACCES")) {
         errno = EACCES;

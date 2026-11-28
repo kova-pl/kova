@@ -5,6 +5,8 @@
 //! cleanup is opt-in and unlinks only when the pathname still has the
 //! device/inode identity recorded before publication. A directory under exclusive
 //! control is required when removal must be race-free.
+//! Linux pathname binds require a trusted procfs mount at `/proc` and access to
+//! `/proc/thread-self/fd`.
 
 package std.net.unix
 
@@ -45,12 +47,15 @@ const O_PATH_FLAG: i32 = 2097152
 const SYS_FCHMODAT2: i64 = 452
 @cfg(target_os: "linux")
 const AT_EMPTY_PATH: i64 = 4096
+@cfg(target_os: "linux")
+const PROC_FD_DIRECTORY: String = "/proc/thread-self/fd"
+@cfg(target_os: "linux")
+const PROC_SUPER_MAGIC: i64 = 0x9fa0
 @cfg(target_os: "macos")
 const BIND_RESULT_MAP_FLAGS: i32 = 0x1001 // MAP_ANON | MAP_SHARED
-@cfg(target_os: "linux")
-const BIND_RESULT_MAP_FLAGS: i32 = 0x21 // MAP_ANONYMOUS | MAP_SHARED
 @cfg(target_os: "macos")
 const WNOHANG: i32 = 1
+@cfg(target_os: "macos")
 const BIND_RESULT_PROTECTION: i32 = 3 // PROT_READ | PROT_WRITE
 const STAGING_MODE: u32 = 448 // 0700
 const STAGED_SOCKET: String = "s"
@@ -58,6 +63,7 @@ const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 4
 const EINTR: i64 = 4
+@cfg(target_os: "macos")
 const ECHILD: i64 = 10
 const EEXIST: i64 = 17
 const S_IFMT_MASK: u32 = 61440
@@ -91,11 +97,17 @@ extern "c" fn memset(address: i64, byte: i32, length: i64) -> i64
 extern "c" fn keel_tcp_send_bytes(fd: i64, data: *mut u8, length: i64) -> i64
 extern "c" fn fstatat(directory: i32, path: String, status: i64, flags: i32) -> i32
 extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
+@cfg(target_os: "macos")
 extern "c" fn fork() -> i32
+@cfg(target_os: "macos")
 extern "c" fn fchdir(directory: i32) -> i32
+@cfg(target_os: "macos")
 extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
+@cfg(target_os: "macos")
 extern "c" fn usleep(microseconds: u32) -> i32
+@cfg(target_os: "macos")
 extern "c" fn _exit(status: i32) -> void
+@cfg(target_os: "macos")
 extern "c" fn mmap(
     address: i64,
     length: usize,
@@ -104,6 +116,7 @@ extern "c" fn mmap(
     fd: i32,
     offset: i64,
 ) -> i64
+@cfg(target_os: "macos")
 extern "c" fn munmap(address: i64, length: usize) -> i32
 
 @cfg(target_os: "macos")
@@ -116,6 +129,8 @@ extern "c" fn __errno_location() -> i64
 extern "c" fn syscall(number: i64, directory: i64, path: String, mode: i64, flags: i64) -> i64
 @cfg(target_os: "linux")
 extern "c" fn fchmod(fd: i32, mode: u32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn fstatfs(fd: i32, status: i64) -> i32
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -780,15 +795,33 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 
 @cfg(target_os: "linux")
 fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
-    return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS, 0)
+    let proc_fds = unsafe {
+        openat(AT_FDCWD, PROC_FD_DIRECTORY, DIRECTORY_OPEN_FLAGS | O_NOFOLLOW_FLAG)
+    }
+    if proc_fds < 0 {
+        return Err(unix_last_error())
+    }
+    defer { unix_close_fd(proc_fds) }
+    let status = unsafe { malloc(512) }
+    if status == 0 {
+        return Err(UnixError.OutOfMemory)
+    }
+    defer { unsafe { free(status) } }
+    if unsafe { fstatfs(proc_fds, status) } != 0 {
+        return Err(unix_last_error())
+    }
+    // f_type is the first word of struct statfs on the supported Linux ABIs.
+    if unsafe { ptr_load[i64](status, 0) } != PROC_SUPER_MAGIC {
+        return Err(UnixError.Unsupported)
+    }
+    // Resolve the staging fd through the verified open procfs directory.
+    let path = PROC_FD_DIRECTORY ++ "/" ++ fmt_u64(proc_fds as u64) ++ "/" ++
+    fmt_u64(directory as u64) ++ "/" ++ STAGED_SOCKET
+    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
 }
 
-fn unix_bind_staged_relative(
-    fd: i32,
-    directory: i32,
-    map_flags: i32,
-    wait_options: i32,
-) -> Result[void, UnixError] {
+@cfg(target_os: "macos")
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
     defer { unsafe { free(address.address) } }
     let result_size = 4 as usize
@@ -796,7 +829,7 @@ fn unix_bind_staged_relative(
         0,
         result_size,
         BIND_RESULT_PROTECTION,
-        map_flags,
+        BIND_RESULT_MAP_FLAGS,
         -1,
         0,
     ) }
@@ -822,8 +855,10 @@ fn unix_bind_staged_relative(
             _exit(0)
         }
     }
+    // XNU can auto-reap this helper without waking a blocking waitpid while
+    // other children are alive. Poll for its exit before reading the result.
     while true {
-        let waited = unsafe { waitpid(child, 0, wait_options) }
+        let waited = unsafe { waitpid(child, 0, WNOHANG) }
         if waited > 0 {
             break
         }
@@ -847,13 +882,6 @@ fn unix_bind_staged_relative(
         return Err(unix_os_error(errno as i64))
     }
     return Ok(void)
-}
-
-@cfg(target_os: "macos")
-fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
-    // XNU can auto-reap this helper without waking a blocking waitpid while
-    // other children are alive. Poll for its exit before reading the result.
-    return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS, WNOHANG)
 }
 
 @cfg(target_os: "windows")
@@ -1017,7 +1045,7 @@ fn unix_publish_path(
     }
     defer {
         let _removed_socket = unsafe { unlinkat(staging, STAGED_SOCKET, 0) }
-        // If waiting failed, the helper can bind once between unlink and rmdir.
+        // If waiting failed on macOS, the helper can bind between unlink and rmdir.
         // A successful rmdir prevents a later bind even through the pinned fd.
         let removed_directory = unsafe { unlinkat(parent, staging_name, flags.remove) }
         if removed_directory != 0 && unsafe { unlinkat(staging, STAGED_SOCKET, 0) } == 0 {

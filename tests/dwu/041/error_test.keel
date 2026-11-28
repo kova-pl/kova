@@ -304,6 +304,26 @@ fn test_wait_denied() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_bad_procfs() -> Result[void, UnixError] {
+    let parent = test_root() ++ "/bad-procfs"
+    require("create procfs validation directory", unsafe { mkdir(parent, 448) } == 0)
+    let addr = try UnixAddr.from_path(parent ++ "/endpoint")
+    require("simulate non-procfs fd directory", unsafe { setenv("DWU041_BAD_PROCFS", "1", 1) } == 0)
+    let bound = UnixListener.bind_cleanup(addr)
+    let _cleared = unsafe { unsetenv("DWU041_BAD_PROCFS") }
+    require("staged bind rejects a non-procfs fd directory", match bound {
+        Err(UnixError.Unsupported) => true,
+        Err(_) => false,
+        Ok(move listener) => {
+            listener.close()
+            false
+        },
+    },
+    )
+    require("procfs validation failure leaves no staging artifacts", unsafe { rmdir(parent) } == 0)
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -358,6 +378,8 @@ fn main() {
         if (env_get("DWU041_HELPER_FAULTS") orelse "0") == "1" {
             test_wait_denied() catch |_| { assert(false) }
             test_helper_exit() catch |_| { assert(false) }
+        } else {
+            test_bad_procfs() catch |_| { assert(false) }
         }
         test_staged_bind() catch |error| {
             reject("staged bind", error)
