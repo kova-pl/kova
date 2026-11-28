@@ -986,20 +986,148 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaises(artifacts.ContractValidationError):
             artifacts.build_proof_artifact(vc, result, **identity_kwargs())
 
+        for dependencies in [
+            ["proof:slice-guard"],
+            [
+                {
+                    "id": "proof:slice-guard",
+                    "digest": "sha256:proof",
+                    "validated": True,
+                    "scope": "program",
+                    "status": "proved",
+                }
+            ],
+        ]:
+            with self.subTest(dependencies=dependencies):
+                with self.assertRaises(artifacts.ContractValidationError):
+                    artifacts.build_proof_artifact(
+                        vc,
+                        result,
+                        **identity_kwargs(dependencies=dependencies),
+                    )
+
+        proof_vc = program_vc()
+        proof_vc["id"] = "vc:proof:nonnegative"
+        proof_vc["goal"] = ["le", ["int", "0"], ["v", "i"]]
+        proof = artifacts.build_proof_artifact(
+            proof_vc,
+            result_for(proof_vc),
+            dependencies=["contract:slice:v1"],
+            prelude_digest="sha256:prelude-v1",
+            emitter_digest="sha256:emitter-v1",
+            solver=copy.deepcopy(SOLVER),
+            why3_driver={"name": "z3", "version": "4.8.12"},
+        )
+        dependency = {
+            "id": "proof:slice-guard",
+            "digest": proof["cache_key"],
+            "artifact": proof,
+        }
         artifact = artifacts.build_proof_artifact(
             vc,
             result,
-            **identity_kwargs(
-                dependencies=[
-                    {
-                        "id": "proof:slice-guard",
-                        "digest": "sha256:proof",
-                        "validated": True,
-                    }
-                ]
-            ),
+            **identity_kwargs(dependencies=[dependency]),
         )
         artifacts.validate_proof_artifact(artifact)
+
+        bad_digest = copy.deepcopy(dependency)
+        bad_digest["digest"] = "0" * 64
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(dependencies=[bad_digest]),
+            )
+
+        wrong_goal = copy.deepcopy(proof_vc)
+        wrong_goal["id"] = "vc:proof:wrong-goal"
+        wrong_goal["goal"] = ["le", ["int", "0"], ["v", "len"]]
+        wrong_goal_artifact = artifacts.build_proof_artifact(
+            wrong_goal,
+            result_for(wrong_goal),
+            dependencies=["contract:slice:v1"],
+            prelude_digest="sha256:prelude-v1",
+            emitter_digest="sha256:emitter-v1",
+            solver=copy.deepcopy(SOLVER),
+            why3_driver={"name": "z3", "version": "4.8.12"},
+        )
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(
+                    dependencies=[
+                        {
+                            "id": "proof:slice-guard",
+                            "digest": wrong_goal_artifact["cache_key"],
+                            "artifact": wrong_goal_artifact,
+                        }
+                    ]
+                ),
+            )
+
+        inapplicable = copy.deepcopy(proof_vc)
+        inapplicable["id"] = "vc:proof:inapplicable"
+        inapplicable["premises"].append(
+            {
+                "id": "p:other-path",
+                "basis": "path",
+                "ref": "op:other",
+                "expr": ["lt", ["v", "len"], ["int", "8"]],
+            }
+        )
+        inapplicable_artifact = artifacts.build_proof_artifact(
+            inapplicable,
+            result_for(inapplicable),
+            dependencies=["contract:slice:v1"],
+            prelude_digest="sha256:prelude-v1",
+            emitter_digest="sha256:emitter-v1",
+            solver=copy.deepcopy(SOLVER),
+            why3_driver={"name": "z3", "version": "4.8.12"},
+        )
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(
+                    dependencies=[
+                        {
+                            "id": "proof:slice-guard",
+                            "digest": inapplicable_artifact["cache_key"],
+                            "artifact": inapplicable_artifact,
+                        }
+                    ]
+                ),
+            )
+
+        trace_proof = trace_vc()
+        trace_proof["id"] = "vc:proof:trace"
+        trace_proof["symbols"] = {"i": "Int", "len": "Int"}
+        trace_proof["premises"] = []
+        trace_proof["goal"] = ["le", ["int", "0"], ["v", "i"]]
+        trace_artifact = artifacts.build_proof_artifact(
+            trace_proof,
+            result_for(trace_proof, "witness"),
+            dependencies=["contract:slice:v1"],
+            prelude_digest="sha256:prelude-v1",
+            emitter_digest="sha256:emitter-v1",
+            solver=copy.deepcopy(SOLVER),
+            why3_driver={"name": "z3", "version": "4.8.12"},
+        )
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(
+                    dependencies=[
+                        {
+                            "id": "proof:slice-guard",
+                            "digest": trace_artifact["cache_key"],
+                            "artifact": trace_artifact,
+                        }
+                    ]
+                ),
+            )
 
 
 class BatchVerdictTests(unittest.TestCase):

@@ -884,23 +884,108 @@ def _dependency_ids(dependency: Any) -> set[str]:
     return identifiers
 
 
-def _dependency_is_validated(dependency: Any) -> bool:
-    if isinstance(dependency, str):
-        # Strings are accepted only when they name the exact dependency ref.
-        # Callers must build the closure from validated proof artifacts.
-        return True
+def _dependency_artifact(dependency: Any) -> Mapping[str, Any] | None:
     if not isinstance(dependency, Mapping):
-        return False
-    if dependency.get("validated") is True:
-        return True
-    validation = dependency.get("validation")
-    if isinstance(validation, Mapping) and validation.get("validated") is True:
-        return True
-    if dependency.get("status") in {"proved", "no_witness_within_bound"}:
-        return True
-    if dependency.get("result_status") in {"proved", "no_witness_within_bound"}:
-        return True
-    return False
+        return None
+    for field in ("artifact", "proof", "proof_artifact"):
+        artifact = dependency.get(field)
+        if isinstance(artifact, Mapping):
+            return artifact
+    if {"cache_key", "vc", "result"} <= set(dependency):
+        return dependency
+    return None
+
+
+def _expression_variables(expr: Any) -> set[str]:
+    if not isinstance(expr, (list, tuple)) or not expr:
+        return set()
+    if expr[0] == "v" and len(expr) == 2 and isinstance(expr[1], str):
+        return {expr[1]}
+    variables: set[str] = set()
+    for operand in expr[1:]:
+        variables.update(_expression_variables(operand))
+    return variables
+
+
+def _proof_establishes_premise(
+    artifact: Mapping[str, Any],
+    premise: Mapping[str, Any],
+    vc: Mapping[str, Any],
+    dependency: Mapping[str, Any],
+) -> None:
+    validate_proof_artifact(artifact)
+    proof_vc = artifact["vc"]
+    result = artifact["result"]
+    if proof_vc["scope"] != "program" or result["scope"] != "program":
+        _fail(
+            f"VCV1.premises[{premise['id']}]",
+            f"proved premise {premise['ref']!r} requires a program-scope proof",
+        )
+    if result["status"] != "proved":
+        _fail(
+            f"VCV1.premises[{premise['id']}]",
+            f"proved premise {premise['ref']!r} requires status 'proved', "
+            f"got {result['status']!r}",
+        )
+
+    declared_digest = dependency.get("digest", dependency.get("cache_key"))
+    if declared_digest is not None and declared_digest != artifact["cache_key"]:
+        _fail(
+            f"VCV1.premises[{premise['id']}]",
+            f"dependency digest does not match proof {premise['ref']!r}",
+        )
+
+    parent_symbols = vc["symbols"]
+    proof_symbols = proof_vc["symbols"]
+    target_expr = premise["expr"]
+    target_canonical = _canonical_expression(
+        target_expr,
+        parent_symbols,
+        f"premise[{premise['id']}]",
+    )
+    proof_canonical = _canonical_expression(
+        proof_vc["goal"],
+        proof_symbols,
+        f"proof[{premise['ref']}].goal",
+    )
+    if target_canonical != proof_canonical:
+        _fail(
+            f"VCV1.premises[{premise['id']}]",
+            f"dependency {premise['ref']!r} does not establish the exact premise",
+        )
+    for name in _expression_variables(target_expr):
+        if parent_symbols.get(name) != proof_symbols.get(name):
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} changes the sort of {name!r}",
+            )
+
+    parent_assumptions = {
+        canonical_json(_canonical_expression(item["expr"], parent_symbols, "premise"))
+        for item in vc["premises"]
+        if item["basis"] in {"semantics", "path", "contract"}
+    }
+    for proof_premise in proof_vc["premises"]:
+        if proof_premise["basis"] in {"semantics", "contract", "proved"}:
+            continue
+        if proof_premise["basis"] != "path":
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} uses inapplicable "
+                f"{proof_premise['basis']!r} assumptions",
+            )
+        proof_expr = canonical_json(
+            _canonical_expression(
+                proof_premise["expr"],
+                proof_symbols,
+                f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
+            )
+        )
+        if proof_expr not in parent_assumptions:
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} relies on an inapplicable path assumption",
+            )
 
 
 def validate_proved_dependencies(
@@ -915,15 +1000,30 @@ def validate_proved_dependencies(
         if premise["basis"] != "proved":
             continue
         dependency_ref = premise["ref"]
-        if not any(
-            dependency_ref in _dependency_ids(dependency)
-            and _dependency_is_validated(dependency)
+        matching = [
+            dependency
             for dependency in normalized
-        ):
+            if dependency_ref in _dependency_ids(dependency)
+        ]
+        if len(matching) != 1:
             _fail(
                 f"VCV1.premises[{premise['id']}]",
-                f"proved premise requires a validated dependency named {dependency_ref!r}",
+                "proved premise requires exactly one resolved dependency named "
+                f"{dependency_ref!r}",
             )
+        dependency = matching[0]
+        if not isinstance(dependency, Mapping):
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"proved premise {dependency_ref!r} requires an embedded proof artifact",
+            )
+        artifact = _dependency_artifact(dependency)
+        if artifact is None:
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"proved premise {dependency_ref!r} does not resolve to a proof artifact",
+            )
+        _proof_establishes_premise(artifact, premise, vc, dependency)
 
 
 def canonical_json(value: Any) -> str:
