@@ -6,16 +6,16 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import clientModule from './src/lsp_client.js';
 
-const executable = process.platform === 'win32' ? 'keelc.exe' : 'keelc';
+const executable = process.platform === 'win32' ? 'kovar.exe' : 'kovar';
 const compiler = path.resolve(process.argv[2] ?? path.join('build', 'release', executable));
 const { LspClient } = clientModule;
 
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp – ')));
-const mainPath = path.join(root, 'main – demo.keel');
-const helperPath = path.join(root, 'helper.keel');
-const lintedPath = path.join(root, 'linted.keel');
-const cachePath = path.join(root, 'cache.keel');
-const scannerPath = path.join(root, 'scanner.keel');
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kovar lsp – ')));
+const mainPath = path.join(root, 'main – demo.kova');
+const helperPath = path.join(root, 'helper.kova');
+const lintedPath = path.join(root, 'linted.kova');
+const cachePath = path.join(root, 'cache.kova');
+const scannerPath = path.join(root, 'scanner.kova');
 const bulkDirectory = path.join(root, 'bulk');
 const bulkFiles = [];
 
@@ -150,7 +150,7 @@ fs.writeFileSync(scannerPath, scannerText);
 fs.mkdirSync(bulkDirectory);
 for (let index = 0; index < bulkFileCount; ++index) {
     const suffix = String(index).padStart(2, '0');
-    const bulkPath = path.join(bulkDirectory, `part_${suffix}.keel`);
+    const bulkPath = path.join(bulkDirectory, `part_${suffix}.kova`);
     fs.writeFileSync(bulkPath,
         `package bulk.part_${suffix}\n\npub fn bulk_part_${suffix}_symbol(value: i64) -> i64 { return value + ${index} }\n`);
     bulkFiles.push(bulkPath);
@@ -234,8 +234,8 @@ try {
         rootUri,
         workspaceFolders: [{ name: 'lsp demo', uri: rootUri }]
     });
-    assert.equal(initialized.serverInfo.name, 'keelc');
-    assert.equal(initialized.serverInfo.version, '0.2.0');
+    assert.equal(initialized.serverInfo.name, 'kovar');
+    assert.equal(initialized.serverInfo.version, '0.3.0');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;
     assert.deepEqual(capabilities.textDocumentSync, {
@@ -329,19 +329,19 @@ try {
 
     const openedHelper = diagnosticsFor(helperUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: helperUri, languageId: 'keel', version: 1, text: helperText }
+        textDocument: { uri: helperUri, languageId: 'kovar', version: 1, text: helperText }
     });
     assert.deepEqual(await openedHelper, []);
 
     const openedMain = diagnosticsFor(mainUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: mainUri, languageId: 'keel', version: 1, text: mainText }
+        textDocument: { uri: mainUri, languageId: 'kovar', version: 1, text: mainText }
     });
-    assert.deepEqual(await openedMain, [], 'clean Keel v0.2 code must have no diagnostics');
+    assert.deepEqual(await openedMain, [], 'clean Kovar v0.3 code must have no diagnostics');
 
     const openedLinted = diagnosticsFor(lintedUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: lintedUri, languageId: 'keel', version: 1, text: lintedText }
+        textDocument: { uri: lintedUri, languageId: 'kovar', version: 1, text: lintedText }
     });
     const lintedDiagnostics = await openedLinted;
     assert.ok(lintedDiagnostics.some((item) =>
@@ -350,7 +350,7 @@ try {
 
     const openedCache = diagnosticsFor(cacheUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: cacheUri, languageId: 'keel', version: 1, text: cacheOpeningText }
+        textDocument: { uri: cacheUri, languageId: 'kovar', version: 1, text: cacheOpeningText }
     });
     assert.deepEqual(await openedCache, []);
     const diskOnly = await client.request('workspace/symbol', { query: 'disk_cache_before_open' });
@@ -588,4 +588,4 @@ try {
 
 assert.deepEqual(exit, { code: 0, signal: null });
 assert.equal(client.failure, undefined);
-console.log(`Keel LSP stdio test passed: 13 capabilities, ${bulkFileCount}-file workspace index, and invalidation verified`);
+console.log(`Kovar LSP stdio test passed: 13 capabilities, ${bulkFileCount}-file workspace index, and invalidation verified`);

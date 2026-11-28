@@ -1,11 +1,12 @@
-# Keel for VS Code
+# Kovar for VS Code
 
-Official syntax highlighting and language-server support for the Keel language,
-powered by the self-hosted `keelc lsp` process.
+Official syntax highlighting and language-server support for the Kovar language,
+powered by the self-hosted `kovar lsp` process.
 
 ## Features
 
-- Keel syntax highlighting, bracket matching, comments, and indentation rules.
+- Syntax highlighting, bracket matching, comments, and indentation rules for
+  `.kova` files, including `build.kova`.
 - Diagnostics published by Stage-1 analysis, with stale diagnostics cleared as
   the document changes.
 - Hover types and signatures, go-to-definition, references, completion,
@@ -13,18 +14,21 @@ powered by the self-hosted `keelc lsp` process.
 - Rename (including prepare-rename), quick fixes, semantic tokens, inlay hints,
   and document formatting when advertised by the compiler.
 
-The extension has no npm runtime dependencies. It connects to `keelc` over
+The extension has no npm runtime dependencies. It connects to `kovar` over
 stdio JSON-RPC.
 
 ## Requirements
 
-- Keel `keelc` 0.2.0 or newer.
+- Kovar `kovar` 0.3.0 or newer.
 - A trusted VS Code workspace. Syntax highlighting remains available in
   restricted workspaces, but the language server starts only after trust is
   granted.
 
-Put `keelc` on `PATH`, or configure `keel.keelcPath` to an executable. Relative
-paths in `keel.keelcPath` are resolved from the first workspace folder.
+Open the project folder so Kovar can locate `kovar.mod`, `kovar.work`, and
+`kovar.lock` and use its `.kovar-cache` directory.
+
+Put `kovar` on `PATH`, or configure `kovar.kovarPath` to an executable. Relative
+paths in `kovar.kovarPath` are resolved from the first workspace folder.
 
 ## Install
 
@@ -37,8 +41,8 @@ code --extensionDevelopmentPath="$(pwd)/editors/vscode"
 To package a VSIX from the repository root:
 
 ```sh
-cd editors/vscode
-npx --yes @vscode/vsce package --no-dependencies --skip-license --out /tmp/keel.vsix
+npm --prefix editors/vscode run package:vsix -- --out /tmp/kovar-0.3.0.vsix
+code --install-extension /tmp/kovar-0.3.0.vsix
 ```
 
 Development-only files such as `test_lsp_stdio.mjs` are excluded through
@@ -48,9 +52,9 @@ Development-only files such as `test_lsp_stdio.mjs` are excluded through
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `keel.keelcPath` | `keelc` | Compiler executable used for the language server. Bare names resolve through `PATH`; relative paths resolve from the workspace folder. |
+| `kovar.kovarPath` | `kovar` | Compiler executable used for the language server. Bare names resolve through `PATH`; relative paths resolve from the workspace folder. |
 
-Open the **Keel** output channel to inspect compiler and language-server errors.
+Open the **Kovar** output channel to inspect compiler and language-server errors.
 
 ## Development
 
@@ -63,7 +67,7 @@ npm --prefix editors/vscode run check
 Run the end-to-end stdio JSON-RPC suite against a locally built compiler:
 
 ```sh
-node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/keelc
+node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/kovar
 ```
 
 The suite exercises diagnostics and clearing via `didChange`, hover,

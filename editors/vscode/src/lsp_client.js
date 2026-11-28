@@ -20,7 +20,7 @@ class LspClient extends EventEmitter {
             this.child.once('close', (code, signal) => {
                 this.status = { code, signal };
                 if (!this.stopping || this.pending.size) {
-                    this.fail(new Error(`keelc lsp exited (${signal ?? code})`));
+                    this.fail(new Error(`kovar lsp exited (${signal ?? code})`));
                 }
                 resolve(this.status);
             });
@@ -47,7 +47,7 @@ class LspClient extends EventEmitter {
 
     request(method, params, timeout = this.timeout) {
         if (this.failure || this.status) {
-            return Promise.reject(this.failure ?? new Error('keelc lsp has stopped'));
+            return Promise.reject(this.failure ?? new Error('kovar lsp has stopped'));
         }
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
