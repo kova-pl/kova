@@ -2,29 +2,27 @@
 
 package std.http.hpack
 
-import std.collections.{Deque}
-import std.text.{byte_len}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
 
-fn table_entry_size(name: String, value: String) -> i64 {
-    let name_len = byte_len(name)
-    let value_len = byte_len(value)
+pub fn header_field_size(field: HeaderField) -> i64 {
+    let name_len = field.name.len()
+    let value_len = field.value.len()
     if name_len > 9223372036854775807 - 32 || value_len > 9223372036854775807 - 32 - name_len {
         return 9223372036854775807
     }
     return name_len + value_len + 32
 }
 
-pub fn header_field_size(field: HeaderField) -> i64 {
-    return table_entry_size(field.name, field.value)
-}
-
 // Entries are stored oldest-first. Wire indices count newest-first, so the
-// newest dynamic entry is always 62.
+// newest dynamic entry is always 62. Eviction advances the start of the live
+// range, and compaction moves each survivor only when enough slots are vacant.
 pub struct DynamicTable {
     max_size: i64,
     limit: i64,
     size: i64,
-    entries: Deque[HeaderField],
+    first: i64,
+    entries: Vec[FieldBytes],
 }
 
 impl DynamicTable {
@@ -34,29 +32,45 @@ impl DynamicTable {
             max_size: max_size,
             limit: max_size,
             size: 0,
-            entries: Deque[HeaderField].create(),
+            first: 0,
+            entries: Vec[FieldBytes].create(),
         }
     }
 
     pub fn max_size(self) -> i64 { return self.max_size }
     pub fn limit(self) -> i64 { return self.limit }
     pub fn size(self) -> i64 { return self.size }
-    pub fn len(self) -> i64 { return self.entries.len() }
-    pub fn is_empty(self) -> bool { return self.entries.len() == 0 }
+    pub fn len(self) -> i64 { return self.entries.len() - self.first }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
 
     fn evict_oldest(mut self) -> void {
-        let oldest = self.entries.pop_front() orelse { return }
-        self.size -= header_field_size(oldest)
-        if self.size < 0 { self.size = 0 }
+        let oldest = self.entries[self.first]
+        self.size -= header_field_size(oldest.view())
+        self.first += 1
+        oldest.destroy()
     }
 
     fn trim(mut self) -> void {
-        while self.size > self.max_size && self.entries.len() > 0 {
+        while self.size > self.max_size {
             self.evict_oldest()
         }
     }
 
-    // Index is the HPACK wire index: 62 is newest and 61 is static.
+    fn compact(mut self) -> void {
+        let live = self.len()
+        let mut index = 0
+        while index < live {
+            self.entries.set(index, self.entries[self.first + index])
+            index += 1
+        }
+        while self.entries.len() > live {
+            self.entries.pop()
+        }
+        self.first = 0
+    }
+
+    // Index is the HPACK wire index: 62 is newest and 61 is static. Dynamic
+    // fields borrow entry storage until the next mutation or table destruction.
     pub fn header(self, index: i64) -> Option[HeaderField] {
         if index < 1 {
             return None
@@ -65,10 +79,10 @@ impl DynamicTable {
             return static_field(index)
         }
         let depth = index - 62
-        if depth < 0 || depth >= self.entries.len() {
+        if depth >= self.len() {
             return None
         }
-        return self.entries.get(self.entries.len() - 1 - depth)
+        return Some(self.entries[self.entries.len() - 1 - depth].view())
     }
 
     // Dynamic-only access; indices are 62, 63, ... with 62 newest.
@@ -78,14 +92,16 @@ impl DynamicTable {
     }
 
     pub fn find_exact(self, name: String, value: String) -> Option[i64] {
-        let found = static_find_exact(name, value)
-        if found != None {
-            return found
-        }
+        return self.find_exact_bytes(ByteString.from_str(name), ByteString.from_str(value))
+    }
+
+    fn find_exact_bytes(self, name: ByteString, value: ByteString) -> Option[i64] {
+        let found = static_find_exact_bytes(name, value)
+        if found != None { return found }
         let mut depth = 0
-        while depth < self.entries.len() {
-            let field = self.entries.get(self.entries.len() - 1 - depth) orelse { return None }
-            if field.name == name && field.value == value {
+        while depth < self.len() {
+            let field = self.entries[self.entries.len() - 1 - depth].view()
+            if field_bytes_equal(field.name, name) && field_bytes_equal(field.value, value) {
                 return Some(62 + depth)
             }
             depth += 1
@@ -94,13 +110,16 @@ impl DynamicTable {
     }
 
     pub fn find_name(self, name: String) -> Option[i64] {
-        if static_find_name(name) != None {
-            return static_find_name(name)
-        }
+        return self.find_name_bytes(ByteString.from_str(name))
+    }
+
+    fn find_name_bytes(self, name: ByteString) -> Option[i64] {
+        let found = static_find_name_bytes(name)
+        if found != None { return found }
         let mut depth = 0
-        while depth < self.entries.len() {
-            let field = self.entries.get(self.entries.len() - 1 - depth) orelse { return None }
-            if field.name == name {
+        while depth < self.len() {
+            let field = self.entries[self.entries.len() - 1 - depth].view()
+            if field_bytes_equal(field.name, name) {
                 return Some(62 + depth)
             }
             depth += 1
@@ -108,18 +127,26 @@ impl DynamicTable {
         return None
     }
 
-    pub fn add(mut self, field: HeaderField) -> void {
+    pub fn add(mut self, field: HeaderField) -> Result[void, HpackErr] {
         let entry_size = header_field_size(field)
         if entry_size > self.max_size {
-            self.entries.clear()
-            self.size = 0
-            return
+            self.clear()
+            return Ok(void)
         }
-        while self.size > self.max_size - entry_size && self.entries.len() > 0 {
+        let entry = try FieldBytes.copy(field)
+        if self.first > 0 && self.first >= self.len() {
+            self.compact()
+        }
+        if !self.entries.try_reserve(self.entries.len() + 1) {
+            entry.destroy()
+            return Err(HpackErr.BufferError)
+        }
+        while self.size > self.max_size - entry_size {
             self.evict_oldest()
         }
-        self.entries.push_back(field)
+        self.entries.push(entry)
         self.size += entry_size
+        return Ok(void)
     }
 
     pub fn set_max_size(mut self, max_size: i64) -> Result[void, HpackErr] {
@@ -148,11 +175,15 @@ impl DynamicTable {
     }
 
     pub fn clear(mut self) -> void {
+        while !self.is_empty() {
+            self.evict_oldest()
+        }
         self.entries.clear()
-        self.size = 0
+        self.first = 0
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(mut self) -> void {
+        self.clear()
         self.entries.destroy()
     }
 }
