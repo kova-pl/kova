@@ -9,8 +9,22 @@ import std.sync.shutdown.{
     ShutdownToken,
     ShutdownWaiter,
 }
-import std.sync.{Channel, Completion, Mutex, WaitGroup}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.sync.{Channel, Completion, Mutex, SyncErr, WaitGroup}
+import std.task.{
+    TaskMgr,
+    TaskScope,
+    cancel_current,
+    is_canceled,
+    monotonic_now_ns,
+    with_cancel_shield,
+}
+
+// Cancel the registered task's sticky bit from the test carrier. A scope
+// cancellation alone only exercises the ambient cancellation token here.
+extern "c" fn keel_task_current_exec() -> i64
+extern "c" fn keel_exec_retain(task: i64) -> void
+extern "c" fn keel_task_cancel_exec(task: i64) -> void
+extern "c" fn keel_exec_release(task: i64) -> void
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -281,6 +295,84 @@ fn test_timeout_early_wakeup() -> void {
     require("early wakeup waiter unregisters", signal.waiter_count() == 0)
 }
 
+fn test_canceled_before_wait() -> void {
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 2000000000)
+    defer scope.destroy()
+
+    match scope.spawn(move || {
+        let signal = ShutdownController.create()
+        defer signal.destroy()
+        cancel_current()
+
+        match signal.wait_result() {
+            Err(SyncErr.Canceled) => {},
+            _ => { require("already canceled wait returns Canceled", false) },
+        }
+        require("already canceled timed wait returns false", !signal.wait_timeout(1000))
+        require("already canceled waits leave no registrations", signal.waiter_count() == 0)
+        with_cancel_shield[void](0, move || {
+            require("gate acquisition works with an expired shield", !signal.is_shutdown())
+        },
+        )
+        require("canceled caller can shut down", signal.shutdown())
+        require("shutdown stays sticky for canceled waiters", signal.wait_timeout(1000))
+        require("shutdown preserves task cancellation", is_canceled())
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn already canceled waiter", false) },
+    }
+    require("already canceled waiter joins", scope.join() == 0)
+}
+
+fn test_canceled_after_registration() -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+    let tasks = Channel.create(1)
+    defer tasks.destroy()
+
+    match scope.spawn(move || {
+        let task = unsafe { keel_task_current_exec() }
+        require("registered waiter has an execution record", task != 0)
+        unsafe { keel_exec_retain(task) }
+        match tasks.send(task) {
+            Ok(_) => {},
+            Err(_) => {
+                unsafe { keel_exec_release(task) }
+                require("publish waiter execution record", false)
+            },
+        }
+        match signal.wait_result() {
+            Err(SyncErr.Canceled) => {},
+            _ => { require("registered wait returns Canceled", false) },
+        }
+        require("registered waiter keeps sticky cancellation", is_canceled())
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn waiter to cancel after registration", false) },
+    }
+
+    match tasks.recv() {
+        Ok(task) => {
+            defer { unsafe { keel_exec_release(task) } }
+            require("waiter registers before cancellation", wait_for_waiters(signal, 1, reactor))
+            unsafe { keel_task_cancel_exec(task) }
+        },
+        Err(_) => { require("receive waiter execution record", false) },
+    }
+    require("registered canceled waiter joins", scope.join() == 0)
+    require("canceled waiter unregisters", signal.waiter_count() == 0)
+    require("canceling a waiter leaves the signal open", !signal.is_shutdown())
+    require("signal remains usable after waiter cancellation", signal.shutdown())
+}
+
 fn test_startup_race() -> void {
     let manager = TaskMgr.isolated(4, 1024)
     defer manager.destroy()
@@ -363,6 +455,8 @@ fn main() -> i64 {
     test_multi_waiter_wakeup()
     test_pre_triggered_and_timeout()
     test_timeout_early_wakeup()
+    test_canceled_after_registration()
+    test_canceled_before_wait()
     test_startup_race()
     test_repeated_lifecycle()
     println("DWU 048 shutdown PASS")

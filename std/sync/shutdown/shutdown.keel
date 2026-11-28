@@ -11,6 +11,9 @@ import std.collections.{Vec}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{monotonic_now_ns}
 
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+
 fn shutdown_closed_word() -> i64 { return 0 }
 fn shutdown_generation_word() -> i64 { return 1 }
 fn shutdown_reason_word() -> i64 { return 2 }
@@ -57,6 +60,19 @@ impl ShutdownController {
         return ShutdownController.create()
     }
 
+    fn lock_gate(self) -> void {
+        let previous = unsafe { keel_cancel_shield_enter(0) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        // Leave the inner shield with no deadline while the outer shield
+        // keeps cancellation masked. Restore the caller's shield before
+        // returning so that waiting on the completion stays cancellable.
+        unsafe {
+            let _ = keel_cancel_shield_enter(0)
+            keel_cancel_shield_leave(0)
+        }
+        self.gate.lock()
+    }
+
     fn state_word(self, word: i64) -> i64 {
         return self.state.index_get(word)
     }
@@ -69,15 +85,15 @@ impl ShutdownController {
     // transition. Later concurrent or sequential triggers preserve the first
     // generation and reason and return false.
     pub fn trigger_with_reason(self, reason: i64) -> bool {
-        self.gate.lock()
+        self.lock_gate()
+        defer self.gate.unlock()
         if self.state_word(shutdown_closed_word()) != 0 {
-            self.gate.unlock()
             return false
         }
         self.set_state_word(shutdown_closed_word(), 1)
         self.set_state_word(shutdown_generation_word(), 1)
         self.set_state_word(shutdown_reason_word(), reason)
-        self.gate.unlock()
+        // Complete the latch before releasing the gate to observers.
         self.ready.complete()
         return true
     }
@@ -95,7 +111,7 @@ impl ShutdownController {
     }
 
     pub fn is_shut_down(self) -> bool {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         return self.state_word(shutdown_closed_word()) != 0
     }
@@ -105,13 +121,13 @@ impl ShutdownController {
     }
 
     pub fn generation(self) -> i64 {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         return self.state_word(shutdown_generation_word())
     }
 
     pub fn reason(self) -> i64 {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         return self.state_word(shutdown_reason_word())
     }
@@ -124,25 +140,24 @@ impl ShutdownController {
     // waiter increments this under the gate before parking and decrements it
     // after waking, timing out, or observing cancellation.
     pub fn waiter_count(self) -> i64 {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         return self.state_word(shutdown_waiters_word())
     }
 
     fn begin_wait(self) -> bool {
-        self.gate.lock()
+        self.lock_gate()
+        defer self.gate.unlock()
         if self.state_word(shutdown_closed_word()) != 0 {
-            self.gate.unlock()
             return false
         }
         let waiters = self.state_word(shutdown_waiters_word())
         self.set_state_word(shutdown_waiters_word(), waiters + 1)
-        self.gate.unlock()
         return true
     }
 
     fn end_wait(self) -> void {
-        self.gate.lock()
+        self.lock_gate()
         defer self.gate.unlock()
         let waiters = self.state_word(shutdown_waiters_word())
         assert_msg(waiters > 0, "shutdown waiter count underflow")
@@ -215,7 +230,7 @@ impl ShutdownController {
     // Destroying with a registered waiter is rejected instead of freeing a
     // latch that parked tasks still reference.
     pub fn destroy(self) -> void {
-        self.gate.lock()
+        self.lock_gate()
         let waiters = self.state_word(shutdown_waiters_word())
         self.gate.unlock()
         assert_msg(waiters == 0, "shutdown signal destroyed with active waiters")
