@@ -48,9 +48,9 @@ def keel_environment(temporary: Path) -> dict[str, str]:
     return environment
 
 
-def run_keel(source: Path, temporary: Path, label: str) -> None:
+def run_keel(source: Path, temporary: Path, label: str, *options: str) -> None:
     completed = subprocess.run(
-        [KEELC, "run", str(source)],
+        [KEELC, "run", str(source), *options],
         cwd=ROOT,
         env=keel_environment(temporary),
         capture_output=True,
@@ -309,6 +309,12 @@ EDGE_SOURCE = r"""import std.unicode.text.{
 }
 import std.text.{byte_slice}
 import std.internal.rt
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
 
 fn require(ok: bool, message: String) -> void {
     if !ok {
@@ -356,12 +362,46 @@ fn is_invalid_nfc(result: Result[String, UnicodeTextError]) -> bool {
     }
 }
 
+fn check_scalar_budget() -> void {
+    let input = repeated(97, 601)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    require(is_limit(nfc_bounded(input, input.len, 0, 0)), "zero scalar budget")
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+    let empty = nfc_bounded("", 0, 0, 0) catch |_| {
+        require(false, "empty input fits zero budget")
+        ""
+    }
+    require(empty == "", "empty NFC")
+
+    let exact = nfc_bounded(input, input.len, 601, 0) catch |_| {
+        require(false, "workspace grows to the exact scalar budget")
+        ""
+    }
+    require(exact == input, "NFC at scalar budget")
+    require(is_limit(nfc_bounded(input, input.len, 600, 0)), "NFC over scalar budget")
+
+    // Allow the initial workspace header and data, then fail its first growth.
+    unsafe { keel_rt_audit_oom_arm(2) }
+    let failed_growth = is_limit(nfc_bounded(input, input.len, 601, 0))
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    require(failed_growth, "workspace growth failure")
+}
+
 fn main() -> i64 {
     let acute = scalar(769)
     let combined = "e" ++ acute
     let normalized = nfc(combined, default_nfc_limits()) catch |_| { return 31 }
     require(normalized == scalar(233), "canonical precomposed e-acute")
 
+    let nul = encode_scalar_utf8(0) orelse { return 37 }
+    require(nul == "\0", "encode U+0000 as one byte")
+    let with_nul = nfc("\0" ++ combined ++ "\0" ++ combined ++ "\0", default_nfc_limits()) catch |_| {
+        return 38
+    }
+    require(with_nul == "\0é\0é\0", "NFC preserves U+0000 and normalizes text after it")
+
+    check_scalar_budget()
     require(is_limit(nfc_bounded("abc", 2, 100, 100)), "input byte limit")
     require(is_limit(nfc_bounded("abc", 100, 2, 100)), "output scalar limit")
     require(is_limit(nfc_bounded("abc", 100, 100, -1)), "negative combining limit")
@@ -409,6 +449,22 @@ fn main() -> i64 {
     }
     require(cursor.offset() == 0, "cursor offset stays stable")
 
+    let scratch = ArenaMgr.create(65536)
+    let evacuated = with (mem: scratch) {
+        let island_text = "a" ++ acute ++ "b" ++ acute ++ "cdefghijklmnopqrstuvwxyz"
+        require(scratch.used() > 0, "cursor input lives in scratch arena")
+        let mut island_cursor = graphemes(island_text) catch |_| { return 39 }
+        let prefix = island_cursor.next() orelse { return 40 }
+        scratch.evacuate(prefix.rest)
+    }
+    scratch.destroy()
+    let mut survived = evacuated
+    let after_evacuation = survived.next() orelse { return 41 }
+    require(
+        after_evacuation.cluster.start == 3 && after_evacuation.cluster.end == 6,
+        "cursor resumes after its source arena is destroyed",
+    )
+
     let zwj = scalar(8205)
     let family = scalar(128104) ++ zwj ++ scalar(128105) ++ zwj ++ scalar(128103)
     require((grapheme_count(family) catch |_| -1) == 1, "ZWJ family cluster")
@@ -427,6 +483,17 @@ fn main() -> i64 {
         (grapheme_count(scalar(2325) ++ scalar(2381) ++ scalar(2325)) catch |_| -1) == 1,
         "Indic conjunct",
     )
+    return 0
+}
+"""
+
+PRIVATE_HELPERS_SOURCE = """import std.unicode.text
+
+fn main() -> i64 {
+    let view = Utf8View { input: "a", size: 1 }
+    if push_scalar_utf8(1, 97) {
+        return view.scalar_at(0).code
+    }
     return 0
 }
 """
@@ -486,7 +553,27 @@ def test_normalization(temporary: Path) -> tuple[int, int]:
 def test_edges(temporary: Path) -> None:
     fixture = temporary / "edges.keel"
     fixture.write_text(EDGE_SOURCE, encoding="utf-8")
-    run_keel(fixture, temporary / "tmp", "bounded edge cases")
+    run_keel(fixture, temporary / "tmp", "bounded edge cases", "--sanitize=mem")
+
+
+def test_private_helpers(temporary: Path) -> None:
+    fixture = temporary / "private_helpers.keel"
+    fixture.write_text(PRIVATE_HELPERS_SOURCE, encoding="utf-8")
+    completed = subprocess.run(
+        [KEELC, "check", str(fixture)],
+        cwd=ROOT,
+        env=keel_environment(temporary / "tmp"),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    check(
+        completed.returncode == 1
+        and "cannot use private struct `Utf8View`" in completed.stderr
+        and "cannot call private function `push_scalar_utf8`" in completed.stderr,
+        f"expected package-privacy diagnostics:\n{completed.stdout}\n{completed.stderr}",
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -522,7 +609,8 @@ def main(argv: list[str]) -> int:
             )
 
             test_edges(temporary_path)
-            print("bounded NFC: limits and explicit errors")
+            test_private_helpers(temporary_path)
+            print("edge cases: NFC limits, embedded NUL, cursor evacuation, and package privacy")
 
         check(temporary_path is not None and not temporary_path.exists(),
               "temporary build directory was not removed")

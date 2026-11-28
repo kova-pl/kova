@@ -4,37 +4,35 @@ package std.unicode.text
 
 import std.internal.rt
 
-pub struct Utf8Scalar {
-    pub code: i64,
-    pub width: i64,
+extern "c" fn keel_buf_take_text_value(handle: i64) -> i64
+
+struct Utf8Scalar {
+    code: i64,
+    width: i64,
 }
 
-pub struct Utf8View {
-    pub address: i64,
-    pub size: i64,
+struct Utf8View {
+    input: String,
+    size: i64,
 }
 
-pub fn utf8_view(text: String) -> Utf8View {
+fn utf8_view(text: String) -> Utf8View {
     return Utf8View {
-        address: string_base(text),
-        size: unsafe { keel_str_byte_len(text) },
+        input: text,
+        size: text.len,
     }
-}
-
-fn unicode_text_byte_at(address: i64, size: i64, index: i64) -> i64 {
-    if index < 0 || index >= size {
-        return -1
-    }
-    return unsafe { ptr_load[u8](address, index) } as i64
 }
 
 impl Utf8View {
-    pub fn scalar_at(self, position: i64) -> Utf8Scalar {
-        let first = unicode_text_byte_at(self.address, self.size, position)
-        if first >= 0 && first < 128 {
+    fn scalar_at(self, position: i64) -> Utf8Scalar {
+        let invalid = Utf8Scalar { code: -1, width: 1 }
+        if position < 0 || position >= self.size {
+            return invalid
+        }
+        let first = self.input[position] as i64
+        if first < 128 {
             return Utf8Scalar { code: first, width: 1 }
         }
-        let invalid = Utf8Scalar { code: -1, width: 1 }
         if first < 194 || first > 244 {
             return invalid
         }
@@ -45,7 +43,7 @@ impl Utf8View {
         let mut code = first & (127 >> width)
         let mut index = 1
         while index < width {
-            let next = unicode_text_byte_at(self.address, self.size, position + index)
+            let next = self.input[position + index] as i64
             if next < 128 || next > 191 {
                 return invalid
             }
@@ -73,7 +71,7 @@ fn unicode_text_is_valid_utf8(text: String) -> bool {
     return true
 }
 
-pub fn push_scalar_utf8(buffer: i64, code: i64) -> bool {
+fn push_scalar_utf8(buffer: i64, code: i64) -> bool {
     if code < 0 || code > 1114111 || (code >= 55296 && code <= 57343) {
         return false
     }
@@ -99,11 +97,19 @@ pub fn push_scalar_utf8(buffer: i64, code: i64) -> bool {
     return true
 }
 
+fn unicode_text_finish_utf8(buffer: i64) -> String {
+    // Copy the String value out before the buffer is freed.
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
 pub fn encode_scalar_utf8(code: i64) -> Option[String] {
     let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 {
+        return None
+    }
     defer { unsafe { keel_buf_free(buffer) } }
     if !push_scalar_utf8(buffer, code) {
         return None
     }
-    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+    return Some(unicode_text_finish_utf8(buffer))
 }

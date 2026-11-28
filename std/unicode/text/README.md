@@ -29,9 +29,9 @@ assert_eq(second.cluster.end, 4)
 ```
 
 `graphemes(text)` validates UTF-8 and returns a `GraphemeIter` whose `next()`
-returns a `GraphemePart`: one byte-offset cluster plus the cursor for the next
-call. Exhaustion returns `None`. After UTF-8 validation, the cursor retains
-only offsets and cluster-local state; it does not build a code-point buffer.
+returns a `GraphemePart` with one byte-offset cluster and the cursor for the
+next call. Exhaustion returns `None`. The cursor retains the source string
+and current byte offset. Each call tracks segmentation state for one cluster.
 
 The segmenter implements UAX #29 extended grapheme clusters, including:
 
@@ -115,6 +115,8 @@ The gate verifies:
   NFC input/expected assertions;
 - explicit input, output, combining-run, stream-safe, and invalid-UTF-8
   failures;
+- embedded U+0000, bounded workspace growth, cursor evacuation, and UTF-8
+  helper visibility;
 - RI pairs, ZWJ sequences, Hangul, CRLF, prepend, and Indic conjunct edges;
 - temporary-directory cleanup and `dirty_files=0`.
 
