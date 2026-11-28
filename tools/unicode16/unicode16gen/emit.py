@@ -695,10 +695,8 @@ def _write_read_only(path: Path, payload: bytes) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        if path.exists():
-            path.chmod(0o644)
+        temporary.chmod(0o444)
         os.replace(temporary, path)
-        path.chmod(0o444)
     except BaseException:
         try:
             temporary.unlink()

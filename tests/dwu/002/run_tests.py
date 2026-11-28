@@ -36,6 +36,7 @@ if str(TOOL_DIR) not in sys.path:
 
 from lookup import Unicode16LookupError, Unicode16Tables  # noqa: E402
 from unicode16gen import ManifestError, load_input_manifest  # noqa: E402
+from unicode16gen.emit import _write_read_only  # noqa: E402
 
 
 def digest_lines(entries: list[tuple[str, str]]) -> str:
@@ -272,6 +273,36 @@ class Unicode16Acceptance(unittest.TestCase):
                 )
                 self.assertNotIn(".tmp", path.name)
             self.assertEqual({path.name for path in output_dir.iterdir()}, OUTPUT_NAMES)
+
+    def test_interrupted_artifact_publish_keeps_read_only_files(self) -> None:
+        target = self.temp / "interrupted-artifact"
+        target.write_bytes(b"previous\n")
+        target.chmod(0o444)
+        staged_modes: list[int] = []
+
+        def interrupted_replace(source: str, destination: str) -> None:
+            staged_modes.append(Path(source).stat().st_mode & 0o777)
+            self.assertEqual(Path(destination), target)
+            raise OSError("injected publish interruption")
+
+        with mock.patch(
+            "unicode16gen.emit.os.replace",
+            side_effect=interrupted_replace,
+        ):
+            with self.assertRaisesRegex(OSError, "injected publish interruption"):
+                _write_read_only(target, b"replacement\n")
+
+        self.assertEqual(staged_modes, [0o444])
+        self.assertEqual(target.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(target.read_bytes(), b"previous\n")
+        self.assertEqual(
+            [
+                path
+                for path in self.temp.iterdir()
+                if path.name.startswith(f".{target.name}.")
+            ],
+            [],
+        )
 
     def test_dataset_digest_is_stable_and_verifiable(self) -> None:
         expected = self.fixture["dataset_sha256"]

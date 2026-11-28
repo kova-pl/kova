@@ -50,6 +50,8 @@ The output directory receives three files, each with mode `0444`:
 The generated files contain no timestamps, absolute paths, random identifiers,
 or host-specific values. Re-running the generator over the same pin is a
 byte-for-byte no-op, including when an existing read-only output is replaced.
+The staging file is made read-only before replacement, so an interrupted rerun
+cannot publish a writable artifact.
 
 ## Digest Contract
 
