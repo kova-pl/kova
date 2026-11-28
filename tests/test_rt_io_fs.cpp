@@ -880,7 +880,7 @@ void test_reactor_async_watch() {
     read_payload(pair.reader);
 #if defined(__APPLE__)
     AsyncWatch invalid;
-    require(keel_reactor_watch_fd_async(reactor, INT_MAX, KEEL_REACTOR_READ, 0,
+    require(keel_reactor_watch_fd_async(reactor, INT_MAX, KEEL_REACTOR_READ | KEEL_REACTOR_WRITE, 0,
                                        async_watch_cb, &invalid) == KEEL_IO_OK &&
                 invalid.done.try_acquire_for(2s) && invalid.result == KEEL_IO_CLOSED &&
                 invalid.calls.load() == 1,

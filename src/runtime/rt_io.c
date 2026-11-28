@@ -1327,7 +1327,7 @@ static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_
 }
 
 #else
-enum { REACTOR_KQUEUE_BATCH = 256, REACTOR_KQUEUE_CHANGES = 128 };
+enum { REACTOR_KQUEUE_BATCH = 256, REACTOR_KQUEUE_CHANGES = 128, REACTOR_KQUEUE_INLINE_WATCHES = 4096 };
 
 static int reactor_kqueue_change(reactor_shard_t* shard, struct kevent* ev, int count) {
     int rc;
@@ -1516,8 +1516,24 @@ static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch
                                   reactor_wait_t** wakes) {
     unsigned events = reactor_watch_events(watch);
 #if defined(KEEL_REACTOR_KQUEUE)
-    (void)wakes;
-    if (events & ~watch->events) reactor_queue_change(shard, watch);
+    unsigned arm = events & ~watch->events;
+    if (!arm) return;
+    /* A single direct add lets the blocked driver stay asleep until the fd
+     * is ready. Defer to the changelist once a shard has enough watches to
+     * amortize that extra wake or already has pending changes. */
+    if (shard->watch_count <= REACTOR_KQUEUE_INLINE_WATCHES && !shard->changes &&
+        (arm == KEEL_REACTOR_READ || arm == KEEL_REACTOR_WRITE)) {
+        struct kevent change;
+        reactor_kqueue_filters(watch, arm, EV_ADD | EV_ONESHOT, &change);
+        if (reactor_kqueue_change(shard, &change, 1) == 0) {
+            watch->events |= arm;
+        } else {
+            reactor_fail_watch(shard, watch, errno == EBADF || errno == ENOENT
+                               ? KEEL_IO_CLOSED : KEEL_IO_OTHER, wakes);
+        }
+    } else {
+        reactor_queue_change(shard, watch);
+    }
 #else
     if (!events) {
 #if defined(_WIN32)
