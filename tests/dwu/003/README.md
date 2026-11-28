@@ -27,11 +27,13 @@ The compiler defaults to the repository-relative `build/keelc`, falls back to
 - POSIX and Windows component ordering, including leading `.` and parent `..`
 - Drive, UNC, verbatim drive, verbatim UNC, device namespace, and generic
   verbatim prefixes
-- Root-relative Windows joins and drive-only attachment
-- Parent and `pop` behavior for empty, root, drive, UNC, and normal paths
+- Root-relative Windows joins, bare disk attachment, and verbatim-drive separation
+- Parent and `pop` behavior for empty, root, drive, UNC, and normal paths,
+  including scratch-handle release when there is no parent
 - File names, hidden files, multi-dot names, trailing dots, and empty extensions
 - Component-wise `starts_with` and `strip_prefix`, including case folding for
   Windows normal components
-- Lexical normalization for relative escape preservation and rooted clamping
+- Lexical normalization for relative escape preservation, rooted clamping,
+  drive-shape guards, and embedded NUL preservation
 - `PathView` to `PathBuf` and `PathBuf` to `PathView` round-trips with style
   preservation
