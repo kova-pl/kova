@@ -637,7 +637,7 @@ def check_view_inputs(temp):
             location = node["source_span"]
             assert tuple(location[k] for k in ("line", "col", "end_line", "end_col")) in spans
     assert any(symbol.get("synthetic") and symbol.get("kir_body") for symbol in symbols.values())
-    assert any(symbol["package"] == "std.ui" and symbol["name"] == "Column" for symbol in symbols.values())
+    assert any(symbol["package"] == "x.ui" and symbol["name"] == "Column" for symbol in symbols.values())
     assert "ColumnProps" in {record["link_name"] for record in report["structs"]}
 
 
