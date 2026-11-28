@@ -334,6 +334,13 @@ bool has_stage1_analyzer() {
 #endif
 }
 
+std::string_view stage1_analysis_error() {
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) return "Stage-1 analyzer is not linked";
+#endif
+    return "Stage-1 analysis did not return a semantic snapshot";
+}
+
 bool has_stage1_formatter() {
 #if defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_format_available != nullptr &&

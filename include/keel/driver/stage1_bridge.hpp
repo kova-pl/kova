@@ -192,6 +192,7 @@ struct Stage1FormatResult {
 [[nodiscard]] std::optional<Stage1Snapshot> parse_stage1_snapshot(std::string_view text);
 
 [[nodiscard]] bool has_stage1_analyzer();
+[[nodiscard]] std::string_view stage1_analysis_error();
 [[nodiscard]] bool has_stage1_formatter();
 
 [[nodiscard]] Stage1FormatResult format_with_stage1(const std::string& path,

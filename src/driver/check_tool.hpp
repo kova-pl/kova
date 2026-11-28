@@ -25,7 +25,7 @@ inline CheckOutcome check_target(const std::string& target, const std::string& c
         Stage1Diagnostic diagnostic;
         diagnostic.code = "E0000";
         diagnostic.severity = "error";
-        diagnostic.message = "Stage-1 analysis did not return a semantic snapshot";
+        diagnostic.message = stage1_analysis_error();
         diagnostic.file = outcome.target;
         diagnostic.line = 1;
         diagnostic.col = 1;
@@ -383,13 +383,19 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
 
     const bool raw_output = syntax_only || emit_bmeta || emit_llvm || emit_mgr_graph || emit_sema_json;
     if (raw_output) {
+#if KEEL_HOST_ONLY
+        if (!has_stage1_analyzer()) {
+            std::cerr << "error: " << stage1_analysis_error() << '\n';
+            return 2;
+        }
+        if (emit_sema_json && !syntax_only && !emit_bmeta && !emit_llvm && !emit_mgr_graph && passthrough.empty()) {
+#else
         if (emit_sema_json && compiler_exe.empty() && has_stage1_analyzer()) {
+#endif
             int status = 0;
             bool emitted = false;
             for (const auto& target : discovery.files) {
-                const auto* text = keel_host_analyze_with_stage1_json(
-                    detail::canonical_string(target).c_str(), 0, 1);
-                const std::string_view snapshot = text ? text : "";
+                const auto snapshot = raw_stage1_snapshot(detail::canonical_string(target), nullptr, true);
                 if (!snapshot.empty()) {
                     std::cout << snapshot << '\n';
                     emitted = true;

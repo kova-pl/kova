@@ -1,7 +1,9 @@
 #pragma once
 
 #include "keel/driver/baseline.hpp"
+#if !KEEL_HOST_ONLY
 #include "keel/driver/query_session.hpp"
+#endif
 #include "keel/driver/stage1_bridge.hpp"
 #include "keel/sema/json.hpp"
 
@@ -348,9 +350,10 @@ inline bool known_lint_rule(std::string_view rule) {
     return lint_codes().contains(std::string(rule));
 }
 
+#if !KEEL_HOST_ONLY
 inline std::optional<Stage1Snapshot> snapshot_from_stage0(
     const std::string& entry,
-    const ModuleLoader::Overlay* overlay = nullptr) {
+    const SourceOverlay* overlay = nullptr) {
     try {
         SemanticQueryOptions options;
         options.local_lints = true;
@@ -409,14 +412,21 @@ inline std::optional<Stage1Snapshot> snapshot_from_stage0(
     }
 }
 
+#endif
+
 inline std::optional<Stage1Snapshot> analyze_snapshot_for(const std::string& entry,
                                                           const std::string& compiler) {
     const auto path = canonical_string(entry);
+#if KEEL_HOST_ONLY
+    (void)compiler;
+    return analyze_with_stage1(path, nullptr, true);
+#else
     if (has_stage1_analyzer()) return analyze_with_stage1(path, nullptr, true);
     if (!compiler.empty()) {
         if (auto snapshot = snapshot_from_compiler(compiler, path)) return snapshot;
     }
     return snapshot_from_stage0(path);
+#endif
 }
 
 inline bool snapshot_has_errors(const Stage1Snapshot& snapshot) {
@@ -434,12 +444,13 @@ inline bool validate_candidate(const std::string& entry,
                                const std::string& content,
                                const std::string& compiler) {
     const auto path = canonical_string(entry);
-    if (has_stage1_analyzer()) {
-        ModuleLoader::Overlay overlay;
-        overlay.emplace(path, content);
-        if (const auto snapshot = analyze_with_stage1(path, &overlay, true))
-            return !snapshot_has_errors(*snapshot);
-    }
+    const SourceOverlay overlay{{path, content}};
+    if (const auto snapshot = analyze_with_stage1(path, &overlay, true))
+        return !snapshot_has_errors(*snapshot);
+#if KEEL_HOST_ONLY
+    (void)compiler;
+    return false;
+#else
     if (!compiler.empty()) {
         const auto directory = fs::path(path).parent_path();
         const auto candidate = directory /
@@ -461,14 +472,13 @@ inline bool validate_candidate(const std::string& entry,
     try {
         SemanticQueryOptions options;
         options.local_lints = false;
-        ModuleLoader::Overlay overlay;
-        overlay.emplace(path, content);
         static SemanticQuerySession session;
         const auto publication = session.analyze(path, options, {}, &overlay);
         return publication.value && !publication.value->diagnostics.has_errors();
     } catch (const std::exception&) {
         return false;
     }
+#endif
 }
 
 inline bool atomic_write_file(const fs::path& path, std::string_view content) {
@@ -1149,8 +1159,11 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
     const auto original = read_text_file(path);
     if (source == original) return analyze_snapshot_for(entry, compiler);
 
-    ModuleLoader::Overlay overlay;
+    SourceOverlay overlay;
     overlay.emplace(path, source);
+#if KEEL_HOST_ONLY
+    return analyze_with_stage1(path, &overlay, true);
+#else
     if (has_stage1_analyzer()) return analyze_with_stage1(path, &overlay, true);
 
     if (!compiler.empty()) {
@@ -1178,6 +1191,7 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
         }
     }
     return snapshot_from_stage0(path, &overlay);
+#endif
 }
 
 inline bool source_uses_memory_manager(const SourceFileModel& model,
@@ -2726,7 +2740,7 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
             Stage1Diagnostic diagnostic;
             diagnostic.code = "E0000";
             diagnostic.severity = "error";
-            diagnostic.message = "Stage-1 analysis did not return a semantic snapshot";
+            diagnostic.message = stage1_analysis_error();
             diagnostic.file = canonical_target;
             diagnostic.line = 1;
             diagnostic.col = 1;
@@ -3073,8 +3087,10 @@ inline int run_lint_cli(int argc, char** argv) {
     }
 
     std::string compiler;
+#if !KEEL_HOST_ONLY
     if (argc > 0 && (has_stage1_analyzer() || detail::is_keel_compiler(argv[0] ? argv[0] : "")))
         compiler = argv[0];
+#endif
 
     std::size_t applied = 0;
     if (fix) {
