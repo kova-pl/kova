@@ -4,8 +4,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/resolver.hpp"
 #include "keel/build/fetch.hpp"
-#include "keel/common/diag.hpp"
-#include "keel/frontend/lexer.hpp"
+#include "keel/build/detail/build_lex.hpp"
 
 #include <algorithm>
 #include <array>
@@ -194,17 +193,16 @@ inline std::string module_from_relative(const fs::path& relative) {
 inline bool scan_keel_file(const fs::path& root, const fs::path& file, FileScan& out, std::string& error) {
     std::string contents = read_text(file, error);
     if (!error.empty()) return false;
-    keel::SourceFile source(file.string(), std::move(contents));
-    keel::DiagEngine diagnostics;
-    const auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    using detail::TokenKind;
+    const auto scan = detail::BuildLexer(contents).scan();
+    const auto& tokens = scan.tokens;
     const auto text = [&](size_t index) {
-        return std::string(source.slice(tokens[index].span()));
+        return std::string(std::string_view(contents).substr(tokens[index].offset, tokens[index].length));
     };
     const auto skip_trivia = [&](size_t& index) {
         while (index < tokens.size()) {
             const auto kind = tokens[index].kind;
-            if (kind == keel::TokenKind::Newline || kind == keel::TokenKind::DocComment ||
-                kind == keel::TokenKind::Semi) {
+            if (kind == TokenKind::DocComment || kind == TokenKind::Semi) {
                 ++index;
                 continue;
             }
@@ -213,16 +211,16 @@ inline bool scan_keel_file(const fs::path& root, const fs::path& file, FileScan&
     };
 
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (tokens[i].kind == keel::TokenKind::KwImport) {
+        if (tokens[i].kind == TokenKind::KwImport) {
             size_t j = i + 1;
             skip_trivia(j);
-            if (j >= tokens.size() || tokens[j].kind != keel::TokenKind::Ident) continue;
+            if (j >= tokens.size() || tokens[j].kind != TokenKind::Ident) continue;
             std::vector<std::string> path{text(j++)};
-            while (j < tokens.size() && tokens[j].kind == keel::TokenKind::Dot) {
+            while (j < tokens.size() && tokens[j].kind == TokenKind::Dot) {
                 ++j;
                 if (j >= tokens.size()) break;
-                if (tokens[j].kind == keel::TokenKind::LBrace) break;
-                if (tokens[j].kind != keel::TokenKind::Ident) break;
+                if (tokens[j].kind == TokenKind::LBrace) break;
+                if (tokens[j].kind != TokenKind::Ident) break;
                 path.push_back(text(j++));
             }
             const auto full = join_path(path);
@@ -230,14 +228,14 @@ inline bool scan_keel_file(const fs::path& root, const fs::path& file, FileScan&
                 out.imports.insert(path.front());
                 out.import_paths.insert(full);
             }
-        } else if (tokens[i].kind == keel::TokenKind::KwPackage) {
+        } else if (tokens[i].kind == TokenKind::KwPackage) {
             size_t j = i + 1;
             skip_trivia(j);
             std::vector<std::string> path;
             while (j < tokens.size()) {
-                if (tokens[j].kind != keel::TokenKind::Ident) break;
+                if (tokens[j].kind != TokenKind::Ident) break;
                 path.push_back(text(j++));
-                if (j >= tokens.size() || tokens[j].kind != keel::TokenKind::Dot) break;
+                if (j >= tokens.size() || tokens[j].kind != TokenKind::Dot) break;
                 ++j;
             }
             const auto full = join_path(path);
