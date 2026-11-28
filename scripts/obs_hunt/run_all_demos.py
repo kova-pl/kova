@@ -73,6 +73,33 @@ GOAL_ASSERTION_NAME = "rfc12_goal_negated"
 _CONCLUSIVE_COMPILER_STATUSES = frozenset(
     {"proved", "countermodel", "infeasible"}
 )
+CANDIDATE_STATUSES = (
+    "proved",
+    "refuted",
+    "infeasible",
+    "unsupported",
+    "missing",
+)
+_CANDIDATE_STATUS_SET = frozenset(CANDIDATE_STATUSES)
+_RESULT_TO_CANDIDATE_STATUS = {
+    "proved": "proved",
+    "no_witness_within_bound": "proved",
+    "countermodel": "refuted",
+    "witness": "refuted",
+    "infeasible": "infeasible",
+    "unsupported": "unsupported",
+    "missing": "missing",
+    "unknown": "missing",
+    "error": "missing",
+}
+KNOWN_FIXTURE_CANDIDATE_COVERAGE = {
+    "total_sites": 66,
+    "proved": 50,
+    "refuted": 14,
+    "infeasible": 0,
+    "unsupported": 2,
+    "missing": 0,
+}
 _SMT_ERROR_RE = re.compile(r"\(error(?:\s|\)|\")")
 _SAT_TOKEN_RE = re.compile(r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$")
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -110,6 +137,82 @@ class DemoCase:
     result: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class CandidateCoverage:
+    """Mutually exclusive outcomes for every candidate emitted by lowering."""
+
+    sites: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        unknown = {
+            status for status in self.sites.values()
+            if status not in _CANDIDATE_STATUS_SET
+        }
+        if unknown:
+            raise ValueError(
+                f"unknown candidate status(es): {', '.join(sorted(unknown))}"
+            )
+
+    @property
+    def total_sites(self) -> int:
+        return len(self.sites)
+
+    @property
+    def total_candidate_sites(self) -> int:
+        return self.total_sites
+
+    def count(self, status: str) -> int:
+        if status not in _CANDIDATE_STATUS_SET:
+            raise ValueError(f"unknown candidate status {status!r}")
+        return sum(value == status for value in self.sites.values())
+
+    @property
+    def proved(self) -> int:
+        return self.count("proved")
+
+    @property
+    def refuted(self) -> int:
+        return self.count("refuted")
+
+    @property
+    def infeasible(self) -> int:
+        return self.count("infeasible")
+
+    @property
+    def unsupported(self) -> int:
+        return self.count("unsupported")
+
+    @property
+    def missing(self) -> int:
+        return self.count("missing")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "total_sites": self.total_sites,
+            "total_candidate_sites": self.total_candidate_sites,
+            "proved": self.proved,
+            "refuted": self.refuted,
+            "infeasible": self.infeasible,
+            "unsupported": self.unsupported,
+            "missing": self.missing,
+            "sites": dict(sorted(self.sites.items())),
+        }
+
+
+class LoweredCandidates(tuple):
+    """Lowered VCs paired with diagnostics from the same lowering invocation."""
+
+    def __new__(
+        cls,
+        vcs: Sequence[Mapping[str, Any]],
+        diagnostics: Sequence[Mapping[str, Any]],
+    ) -> "LoweredCandidates":
+        instance = super().__new__(cls, tuple(vcs))
+        instance.vcs = tuple(vcs)
+        instance.diagnostics = tuple(diagnostics)
+        return instance
+
+
 @dataclass
 class IntegrationCheck:
     module: str
@@ -122,6 +225,19 @@ class IntegrationCheck:
         return asdict(self)
 
 
+class IntegrationChecks(list[IntegrationCheck]):
+    """Integration results plus the candidate ledger used to obtain them."""
+
+    def __init__(
+        self,
+        checks: Sequence[IntegrationCheck],
+        *,
+        candidate_coverage: CandidateCoverage | None = None,
+    ) -> None:
+        super().__init__(checks)
+        self.candidate_coverage = candidate_coverage
+
+
 @dataclass
 class DemoReport:
     z3: dict[str, Any]
@@ -129,6 +245,7 @@ class DemoReport:
     batch: BatchVerdict
     fail_closed_checks: list[dict[str, Any]] = field(default_factory=list)
     integrations: list[IntegrationCheck] = field(default_factory=list)
+    candidate_coverage: CandidateCoverage | None = None
     elapsed_ms: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
@@ -147,8 +264,156 @@ class DemoReport:
             "batch": self.batch.as_dict(),
             "fail_closed_checks": self.fail_closed_checks,
             "integrations": [check.as_dict() for check in self.integrations],
+            "candidate_coverage": (
+                self.candidate_coverage.as_dict()
+                if self.candidate_coverage is not None
+                else None
+            ),
             "elapsed_ms": self.elapsed_ms,
         }
+
+
+def _candidate_status(status: str | None) -> str:
+    if status is None:
+        return "missing"
+    try:
+        return _RESULT_TO_CANDIDATE_STATUS[status]
+    except KeyError as exc:
+        raise ValueError(f"unknown candidate result status {status!r}") from exc
+
+
+def build_candidate_coverage(
+    vcs: Sequence[Mapping[str, Any]],
+    diagnostics: Sequence[Mapping[str, Any]] | None = None,
+    results: Sequence[Mapping[str, Any]] | Mapping[str, str] = (),
+) -> CandidateCoverage:
+    """Account for every lowered VC and diagnostic exactly once.
+
+    A VC without a result is ``missing`` rather than silently absent.  Lowering
+    diagnostics retain their ``unsupported`` or ``missing`` disposition.
+    """
+
+    attached_vcs = getattr(vcs, "vcs", None)
+    if attached_vcs is not None:
+        if diagnostics is None:
+            diagnostics = getattr(vcs, "diagnostics", ())
+        vcs = attached_vcs
+    elif diagnostics is None:
+        diagnostics = ()
+
+    if isinstance(results, Mapping):
+        result_statuses = dict(results)
+    else:
+        result_statuses: dict[str, str] = {}
+        for result in results:
+            vc_id = result.get("vc_id")
+            status = result.get("status")
+            if not isinstance(vc_id, str) or not vc_id:
+                raise ValueError("candidate result is missing a VC id")
+            if not isinstance(status, str) or not status:
+                raise ValueError(f"candidate result {vc_id!r} is missing a status")
+            if vc_id in result_statuses:
+                raise ValueError(f"duplicate candidate result for VC {vc_id!r}")
+            result_statuses[vc_id] = status
+
+    sites: dict[str, str] = {}
+    known_results: set[str] = set()
+    for vc in vcs:
+        vc_id = vc.get("id")
+        if not isinstance(vc_id, str) or not vc_id:
+            raise ValueError("lowered VC is missing an id")
+        if vc_id in sites:
+            raise ValueError(f"duplicate lowered candidate site {vc_id!r}")
+        sites[vc_id] = _candidate_status(result_statuses.get(vc_id))
+        known_results.add(vc_id)
+
+    unexpected_results = sorted(set(result_statuses) - known_results)
+    if unexpected_results:
+        raise ValueError(
+            "candidate result(s) have no lowered VC: "
+            + ", ".join(unexpected_results)
+        )
+
+    for diagnostic in diagnostics:
+        vc_id = diagnostic.get("vc_id")
+        status = diagnostic.get("status")
+        if not isinstance(vc_id, str) or not vc_id:
+            raise ValueError("lowering diagnostic is missing a VC id")
+        if vc_id in sites:
+            raise ValueError(f"duplicate lowered candidate site {vc_id!r}")
+        if status not in {"unsupported", "missing"}:
+            raise ValueError(
+                f"lowering diagnostic {vc_id!r} has invalid status {status!r}"
+            )
+        sites[vc_id] = status
+
+    return CandidateCoverage(sites)
+
+
+def assert_candidate_coverage(
+    coverage: CandidateCoverage,
+    expected: Mapping[str, Any],
+    *,
+    context: str = "candidate coverage",
+) -> None:
+    """Fail when the candidate denominator or one of its buckets changes."""
+
+    if not isinstance(expected, Mapping):
+        raise TypeError("expected candidate coverage must be a mapping")
+    actual = coverage.as_dict()
+    supported_fields = {
+        "total_sites",
+        "total_candidate_sites",
+        "sites",
+        *CANDIDATE_STATUSES,
+    }
+    unsupported_fields = set(expected) - supported_fields
+    if unsupported_fields:
+        raise ValueError(
+            "unknown expected candidate coverage field(s): "
+            + ", ".join(sorted(unsupported_fields))
+        )
+
+    failures: list[str] = []
+    expected_total = expected.get(
+        "total_sites",
+        expected.get("total_candidate_sites"),
+    )
+    if expected_total is not None and actual["total_sites"] != expected_total:
+        failures.append(
+            f"total_sites expected {expected_total}, got {actual['total_sites']}"
+        )
+    for status in CANDIDATE_STATUSES:
+        if status in expected and actual[status] != expected[status]:
+            failures.append(
+                f"{status} expected {expected[status]}, got {actual[status]}"
+            )
+    if "sites" in expected:
+        expected_sites = expected["sites"]
+        if not isinstance(expected_sites, Mapping):
+            raise TypeError("expected candidate sites must be a mapping")
+        missing_sites = sorted(set(expected_sites) - set(coverage.sites))
+        unexpected_sites = sorted(set(coverage.sites) - set(expected_sites))
+        changed_sites = sorted(
+            site_id
+            for site_id in set(expected_sites) & set(coverage.sites)
+            if expected_sites[site_id] != coverage.sites[site_id]
+        )
+        if missing_sites:
+            failures.append(
+                "missing candidate site(s): " + ", ".join(missing_sites)
+            )
+        if unexpected_sites:
+            failures.append(
+                "unexpected candidate site(s): " + ", ".join(unexpected_sites)
+            )
+        if changed_sites:
+            failures.append(
+                "changed candidate site status: " + ", ".join(changed_sites)
+            )
+    if failures:
+        details = "; ".join(failures)
+        raise DemoFailure(f"{context} denominator mismatch: {details}")
 
 
 def _safe_component(value: str) -> str:
@@ -1176,7 +1441,9 @@ def _check_trace_ingest() -> IntegrationCheck:
 def _check_kir_vc(
     solver: Z3CLI,
     out_dir: Path,
-) -> tuple[IntegrationCheck, tuple[dict[str, Any], ...] | None]:
+    *,
+    expected_candidate_coverage: Mapping[str, Any] | None = None,
+) -> tuple[IntegrationCheck, LoweredCandidates | None]:
     module, present, error = _optional_module("kir_vc")
     if not present:
         return IntegrationCheck("kir_vc", False, False, True, error), None
@@ -1207,6 +1474,10 @@ def _check_kir_vc(
         report = invoke_compiler(source_path)
         lowering = lower_analysis(report, source_path)
         vcs = list(lowering.vcs)
+        diagnostics_value = getattr(lowering, "diagnostics", None)
+        if diagnostics_value is None:
+            raise IntegrationFailure("lowering did not expose diagnostics")
+        diagnostics = list(diagnostics_value)
         for vc in vcs:
             validate_vc_v1(vc)
         if not vcs:
@@ -1214,6 +1485,18 @@ def _check_kir_vc(
         vc_ids = [vc["id"] for vc in vcs]
         if len(set(vc_ids)) != len(vc_ids):
             raise IntegrationFailure("analysis produced duplicate VC ids")
+        lowering_coverage = build_candidate_coverage(vcs, diagnostics)
+        if expected_candidate_coverage is not None:
+            stage_expectation = {
+                key: value
+                for key, value in expected_candidate_coverage.items()
+                if key in {"total_sites", "total_candidate_sites", "unsupported"}
+            }
+            assert_candidate_coverage(
+                lowering_coverage,
+                stage_expectation,
+                context="fixture lowering",
+            )
         guarded_vc, weakened_vc = _compiler_slice_pair(vcs)
         direct_dir = out_dir / "direct-z3"
         guarded_result = _solve_vc(solver, guarded_vc, direct_dir)
@@ -1237,10 +1520,12 @@ def _check_kir_vc(
         True,
         True,
         True,
-        f"live compiler lowered {len(vcs)} VC(s); direct Z3 proved the guarded "
-        "slice and refuted the weakened upper bound; the complete lowered set "
-        "is available for Track C",
-    ), tuple(vcs)
+        f"live compiler lowered {len(vcs)} VC(s) and reported "
+        f"{lowering_coverage.unsupported} unsupported diagnostic(s); "
+        f"candidate denominator {lowering_coverage.total_sites}; direct Z3 "
+        "proved the guarded slice and refuted the weakened upper bound; the "
+        "complete lowered set is available for Track C",
+    ), LoweredCandidates(vcs, diagnostics)
 
 
 def _check_vc_backends(
@@ -1641,16 +1926,38 @@ def run_integration_checks(
     cases: Sequence[DemoCase],
     solver: Z3CLI,
     out_dir: Path,
-) -> list[IntegrationCheck]:
+) -> IntegrationChecks:
     out_dir.mkdir(parents=True, exist_ok=True)
-    kir_check, compiler_vcs = _check_kir_vc(solver, out_dir / "kir_vc")
+    kir_check, compiler_vcs = _check_kir_vc(
+        solver,
+        out_dir / "kir_vc",
+        expected_candidate_coverage=KNOWN_FIXTURE_CANDIDATE_COVERAGE,
+    )
     backend_check, compiler_statuses = _check_vc_backends(
         cases,
         solver,
         out_dir / "vc_backends",
         compiler_vcs,
     )
-    return [
+    candidate_coverage = None
+    compiler_diagnostics = getattr(compiler_vcs, "diagnostics", None)
+    if compiler_diagnostics is not None:
+        try:
+            candidate_coverage = build_candidate_coverage(
+                compiler_vcs,
+                compiler_diagnostics,
+                compiler_statuses,
+            )
+            if backend_check.present and backend_check.ok:
+                assert_candidate_coverage(
+                    candidate_coverage,
+                    KNOWN_FIXTURE_CANDIDATE_COVERAGE,
+                    context="fixture candidate coverage",
+                )
+        except Exception as exc:
+            kir_check.ok = False
+            kir_check.detail = f"{kir_check.detail}; {type(exc).__name__}: {exc}"
+    checks = [
         _check_trace_ingest(),
         kir_check,
         backend_check,
@@ -1662,6 +1969,10 @@ def run_integration_checks(
             compiler_statuses,
         ),
     ]
+    return IntegrationChecks(
+        checks,
+        candidate_coverage=candidate_coverage,
+    )
 
 
 @contextlib.contextmanager
@@ -1701,6 +2012,17 @@ def _print_human_report(report: DemoReport) -> None:
     for check in report.integrations:
         state = "absent" if not check.present else ("PASS" if check.ok else "FAIL")
         print(f"  {state:<6} {check.module:<15} {check.detail}")
+    if report.candidate_coverage is not None:
+        coverage = report.candidate_coverage.as_dict()
+        print(
+            "Candidate coverage: "
+            f"total={coverage['total_sites']} "
+            f"proved={coverage['proved']} "
+            f"refuted={coverage['refuted']} "
+            f"infeasible={coverage['infeasible']} "
+            f"unsupported={coverage['unsupported']} "
+            f"missing={coverage['missing']}"
+        )
     print("")
     print(f"PASS in {report.elapsed_ms:.1f} ms")
 
@@ -1752,6 +2074,11 @@ def run_demo(
         batch=batch,
         fail_closed_checks=fail_closed,
         integrations=integrations,
+        candidate_coverage=getattr(
+            integrations,
+            "candidate_coverage",
+            None,
+        ),
         elapsed_ms=(time.monotonic() - started) * 1000.0,
     )
 
