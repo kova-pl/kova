@@ -152,8 +152,9 @@ _IDEMPOTENCY_TOKENS = {
     "msg", "operation", "op", "correlation", "key", "token",
 }
 
-_REPLAY_MARKER_TOKENS = {
-    "replay", "replayed", "retry", "retried", "attempt", "duplicate",
+_REPLAY_MARKER_NAMES = {
+    "replay", "replayed", "is_replay", "is_replayed", "replay_flag",
+    "is_retry", "is_retried", "retry_flag", "is_duplicate",
 }
 
 _REPLAY_FLAG = "__replay"
@@ -167,7 +168,8 @@ def _replay_marker_fields(fields):
     return [
         field.name for field in fields
         if field.role in ("in", "pre_state")
-        and _name_tokens(field.name) & _REPLAY_MARKER_TOKENS
+        and field.dim != SemanticDim.OPAQUE_ID
+        and field.name.lower() in _REPLAY_MARKER_NAMES
     ]
 
 
@@ -188,7 +190,8 @@ def _replay_key_candidates(fields):
 def _select_replay_source(fields, samples):
     ok_samples = [sample for sample in samples if sample.get("status", "Ok") == "Ok"]
     for marker in _replay_marker_fields(fields):
-        if any(_is_live(sample.get("in", {}).get(marker)) for sample in ok_samples):
+        values = [sample["in"][marker] for sample in ok_samples if marker in sample.get("in", {})]
+        if all(type(value) in (bool, int) and value in (0, 1) for value in values) and any(values):
             return "explicit_marker", marker, marker
     for key in _replay_key_candidates(fields):
         if not _name_tokens(key) & _IDEMPOTENCY_TOKENS:

@@ -172,6 +172,9 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
 
     def test_t7_explicit_marker_guards_candidate(self):
         fields = [
+            FieldSpec("retry_request_id", SemanticDim.OPAQUE_ID, "in"),
+            FieldSpec("is_retry", SemanticDim.OPAQUE_ID, "in"),
+            FieldSpec("retry_attempt", SemanticDim.QUOTA_COUNT, "in"),
             FieldSpec("replay", SemanticDim.STATE_ENUM, "in"),
             FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
             FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
@@ -182,6 +185,8 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
             {"in": {"replay": 0, "state": 0}, "out": {"state": 2}},
             {"in": {"replay": 1, "state": 2}, "out": {"state": 2}},
         ]
+        for index, sample in enumerate(samples, start=100):
+            sample["in"].update(retry_request_id=index, is_retry=1, retry_attempt=1)
 
         candidates = DynamicInvariantMiner(min_support=4).mine_candidates(
             fields,
@@ -202,6 +207,7 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         )
         self.assertEqual(t7["origin"]["event_ids"], ["b", "d"])
         self.assertEqual(t7["origin"]["replay"]["applicability"], "explicit_marker")
+        self.assertEqual(t7["origin"]["replay"]["key"], "replay")
 
     def test_t7_program_vc_requires_the_compiler_replay_guard_as_antecedent(self):
         fields = [
