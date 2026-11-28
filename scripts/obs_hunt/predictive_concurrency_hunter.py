@@ -108,7 +108,10 @@ class Schedule:
         self.accesses = defaultdict(list)
         self.matches = {}
 
-        if not trace["complete"]:
+        if (not trace["complete"]
+                or trace["producer"] == "keel-obsd" and trace["producer_version"] == "1"):
+            # Schema-v1 CausalSlice is an endpoint projection. Refuse a
+            # hand-built or stale record that marks it complete as well.
             self.gap("capture_incomplete", field="complete")
         if not self.events:
             self.gap("empty_capture", field="events")

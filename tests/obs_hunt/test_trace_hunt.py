@@ -65,11 +65,34 @@ class TraceIngestTests(unittest.TestCase):
         sample["status"] = "ok"
         sample["data"] = {"history_gap": False, "causal_edges": [], "correlated": []}
         sample["coverage"].update(dropped=0, missing=[], shard_epochs=[])
-        self.assertTrue(normalize_obsd(json.dumps(sample).encode())["complete"])
+        self.assertFalse(normalize_obsd(json.dumps(sample).encode())["complete"])
         sample["cursor"] = "page-2"
         capture = json.dumps(sample).encode()
         self.assertFalse(normalize_obsd(capture)["complete"])
         self.assertFalse(normalize_obsd(capture + b'\n{"schem')["complete"])
+
+    def test_obsd_lock_overlap_projection_is_never_complete(self):
+        sample = json.loads((FIXTURES / "obsd_trace.jsonl").read_bytes())
+        sample["status"] = "ok"
+        sample["cursor"] = None
+        sample["coverage"].update(dropped=0, missing=[], shard_epochs=[])
+        sample["data"] = {
+            "history_gap": False,
+            "correlated": [],
+            "causal_edges": [{
+                "kind": "lock_overlap", "lock_id": 400, "lock_generation": 1,
+                "from": {"entity_id": 201, "generation": 1, "mono_ns": 105,
+                         "site_id": 4, "worker": 0, "event_kind": 258},
+                "to": {"entity_id": 202, "generation": 1, "mono_ns": 110,
+                       "site_id": 4, "worker": 0, "event_kind": 260},
+            }],
+        }
+        trace = normalize_obsd(json.dumps(sample).encode())
+        self.assertFalse(trace["complete"])
+        report, = hunt_concurrency(trace)
+        self.assertEqual(report["result"]["status"], "unknown")
+        self.assertIn("capture_incomplete",
+                      {gap["code"] for gap in report["result"]["evidence"]["gaps"]})
 
     def test_obsd_missing_lifetime_is_incomplete(self):
         sample = json.loads((FIXTURES / "obsd_trace.jsonl").read_bytes())

@@ -106,7 +106,14 @@ def _json_lines(contents):
 
 
 def normalize_obsd(contents):
-    """Read JSONL of consecutive CausalSlice replies rendered by obs_client.cpp."""
+    """Read JSONL of consecutive CausalSlice replies rendered by obs_client.cpp.
+
+    CausalSlice renders the endpoints needed to explain selected edges, not a
+    complete event history. In particular, lock overlaps expose the acquiring
+    and waiting events while suppressing the matching release and wait-end
+    records. The response therefore cannot certify that the omitted
+    transitions did not occur, even when its page-level coverage is clean.
+    """
     pages, complete = _json_lines(contents)
     if not pages:
         raise ValueError("missing obsd causal-slice response")
@@ -194,7 +201,10 @@ def normalize_obsd(contents):
             complete = False
             continue
         events[after]["peer"] = ids[before]
-    return _trace("keel-obsd", "1", build_id, complete, list(events.values()))
+    # Schema-v1 CausalSlice has no event-history coverage declaration. Keep
+    # the projection fail-closed so an apparently open hold or pending wait
+    # cannot be promoted into a complete-trace verdict.
+    return _trace("keel-obsd", "1", build_id, False, list(events.values()))
 
 
 def normalize_flight_recorder(contents):
