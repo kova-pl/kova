@@ -2,7 +2,7 @@ package keelc_stage1
 
 import std.collections
 import runtime_abi
-import kir_verify
+import kir_cgu
 import emit_llvm_types
 import emit_llvm_ops
 import emit_llvm_agg
@@ -31,45 +31,9 @@ struct LlvmEmitResult {
     diagnostics: i64,
 }
 
-fn llvm_target_token(text: String, token: String) -> bool {
-    let mut start = 0
-    let mut i = 0
-    while i <= str_len(text) {
-        if i == str_len(text) || str_at(text, i) == 45 {
-            if str_starts_with(str_slice(text, start, i), token) { return true }
-            start = i + 1
-        }
-        i += 1
-    }
-    return false
-}
-
-fn llvm_target_from_kir(target: KirTarget, portable: bool) -> LlvmTarget {
-    if portable { return llvm_portable_target() }
-    let triple = target.triple
-    let arm = str_starts_with(triple, "aarch64-") || str_starts_with(triple, "arm64-")
-    let windows = llvm_target_token(triple, "windows") || llvm_target_token(triple, "win32") ||
-        llvm_target_token(triple, "mingw")
-    let darwin = llvm_target_token(triple, "darwin") || llvm_target_token(triple, "macos")
-    let wasm = str_starts_with(triple, "wasm32-") || str_starts_with(triple, "wasm64-")
-    let abi = if wasm { LLVM_ABI_WASM } else if arm {
-        if darwin { LLVM_ABI_DARWIN_ARM } else if windows { LLVM_ABI_WIN_ARM } else { LLVM_ABI_AAPCS }
-    } else if windows { LLVM_ABI_WIN64 } else { LLVM_ABI_SYSV }
-    return LlvmTarget {
-        triple: triple, data_layout: target.data_layout, abi: abi, pointer_bytes: target.pointer_bits / 8,
-        i128_align: if llvm_target_token(target.data_layout, "i128:128") { 16 } else { 8 },
-    }
-}
-
-fn llvm_seed_signature(out: LlvmOutput, name: String, signature: LlvmSignature) {
-    let mut valid = llvm_seed_boundary_type(signature.result.ir)
-    let mut i = 0
-    while i < signature.parameters.len() {
-        let ty = signature.parameters.index_get(i)
-        valid = valid && ty.kind != LLVM_TY_VOID && llvm_seed_boundary_type(ty.ir)
-        i += 1
-    }
-    if !valid { llvm_error(out, "portable C boundary requires i64, ptr or void for " ++ name) }
+struct LlvmEmissionPlan {
+    definitions: HashMap[String, i64],
+    references: KirReferences,
 }
 
 struct LlvmModuleLowering {
@@ -107,7 +71,8 @@ fn llvm_kir_lookup(module: LlvmModuleLowering, symbol: SymbolId) -> KirDecl {
 
 fn llvm_kir_linkage(decl: KirDecl) -> String {
     if decl.linkage == KIR_LINK_WEAK { return "weak " }
-    if decl.linkage == KIR_LINK_LOCAL || llvm_kir_symbol(decl) != decl.bridge_name { return "internal " }
+    if decl.linkage == KIR_LINK_LOCAL { return "internal " }
+    if llvm_kir_symbol(decl) != decl.bridge_name { return "hidden " }
     return ""
 }
 
@@ -136,7 +101,7 @@ fn llvm_kir_extern(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSig
     }
 }
 
-fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl) {
+fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl, define: bool) {
     let out = module.types.out
     let ty = llvm_lower_type(module.types, decl.ty)
     let name = llvm_kir_symbol(decl)
@@ -145,8 +110,8 @@ fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl) {
         llvm_error(out, "duplicate LLVM global " ++ name)
         return
     }
-    if decl.linkage == KIR_LINK_EXTERNAL {
-        if out.target.abi == LLVM_ABI_SEED && !llvm_seed_boundary_type(ty.ir) {
+    if !define {
+        if decl.linkage == KIR_LINK_EXTERNAL && out.target.abi == LLVM_ABI_SEED && !llvm_seed_boundary_type(ty.ir) {
             llvm_error(out, "portable seed cannot import C aggregate global " ++ name)
         }
         llvm_line(out.globals, llvm_global(name) ++ " = external " ++ storage ++ ty.ir)
@@ -632,7 +597,8 @@ fn llvm_kir_function(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig
     llvm_finish_cfg(body, entry, buffers, edges)
     if let Some(frame) = frame {
         llvm_stackless_finish(body, frame)
-        llvm_define_function(out, body, ramp, llvm_stackless_signature(out.target, sig), "internal ", " presplitcoroutine")
+        llvm_define_function(out, body, ramp, llvm_stackless_signature(out.target, sig),
+            if decl.linkage == KIR_LINK_LOCAL { "internal " } else { "hidden " }, " presplitcoroutine")
         llvm_kir_sync_coro(out, name, ramp, sig, llvm_kir_linkage(decl))
         let export_name = decl.signature.abi.export_name
         if out.target.abi == LLVM_ABI_WASM && export_name != "" {
@@ -664,9 +630,69 @@ fn llvm_kir_export(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSig
     }
 }
 
-// An empty IR buffer means that a target or ABI contract failed. Source paths,
-// in seed and ordinary modes, come from the driver rather than the host.
-fn emit_llvm_module(verified: KirVerified, options: LlvmEmitOptions) -> LlvmEmitResult {
+fn llvm_kir_import_definition(module: LlvmModuleLowering, decl: KirDecl, sig: LlvmSignature) {
+    let out = module.types.out
+    let name = llvm_kir_symbol(decl)
+    llvm_declare(out, name, sig.result.ir, llvm_function_parameters(sig, false), "")
+    if decl.signature.coroutine == KIR_CORO_STACKLESS {
+        let ramp = llvm_stackless_signature(out.target, sig)
+        llvm_declare(out, llvm_kir_ramp(decl), ramp.result.ir, llvm_function_parameters(ramp, false), "")
+    }
+}
+
+fn llvm_emission_plan(program: KirProgram, unit: Option[KirCgu], out: LlvmOutput) -> LlvmEmissionPlan {
+    let plan = LlvmEmissionPlan { definitions: HashMap[String, i64].new(), references: kir_references() }
+    let mod = program.module
+    if let Some(shard) = unit {
+        let mut i = 0
+        while i < shard.definitions.len() {
+            let symbol = shard.definitions.index_get(i)
+            let slot = kir_decl_slot(mod, symbol)
+            let key = kir_symbol_key(symbol)
+            if slot < 0 || !kir_is_definition(mod.declarations.index_get(slot)) || plan.definitions.contains(key) {
+                llvm_error(out, "invalid or duplicate LLVM CGU definition " ++ key)
+            } else {
+                let _owned = plan.definitions.insert(key, 1)
+                let decl = mod.declarations.index_get(slot)
+                kir_ref_symbol(plan.references, symbol)
+                kir_ref_definition(program, plan.references, decl)
+            }
+            i += 1
+        }
+        i = 0
+        while i < plan.references.symbols.len() {
+            let symbol = plan.references.symbols.index_get(i)
+            let decl = mod.declarations.index_get(kir_decl_slot(mod, symbol))
+            kir_ref_decl(mod, plan.references, decl)
+            if decl.kind == KIR_DECL_GLOBAL { kir_ref_symbol(plan.references, decl.bridge_address) }
+            if kir_is_definition(decl) && decl.linkage == KIR_LINK_LOCAL &&
+                !plan.definitions.contains(kir_symbol_key(symbol)) {
+                llvm_error(out, "local LLVM symbol crosses CGUs: " ++ decl.bridge_name)
+            }
+            i += 1
+        }
+    } else {
+        let mut i = 0
+        while i < mod.declarations.len() {
+            let decl = mod.declarations.index_get(i)
+            if kir_is_definition(decl) {
+                let _definition = plan.definitions.insert(kir_symbol_key(decl.symbol), 1)
+            }
+            kir_ref_symbol(plan.references, decl.symbol)
+            i += 1
+        }
+        i = 0
+        while i < mod.types.ids.len() {
+            plan.references.types.push(mod.types.ids.index_get(i))
+            i += 1
+        }
+    }
+    return plan
+}
+
+// An empty IR buffer means a target or ABI contract failed. Source paths
+// are supplied by the driver and normalized before emission.
+fn llvm_emit_buffer(verified: KirVerified, options: LlvmEmitOptions, unit: Option[KirCgu]) -> LlvmEmitResult {
     let program = verified.program
     let mod = program.module
     let target = llvm_target_from_kir(mod.target, options.portable_seed)
@@ -676,36 +702,49 @@ fn emit_llvm_module(verified: KirVerified, options: LlvmEmitOptions) -> LlvmEmit
         llvm_error(out, "LLVM emission requires little-endian layout and a 64-bit portable seed")
         return LlvmEmitResult { ir: "", diagnostics: out.errors }
     }
+    if let Some(_shard) = unit {
+        if options.portable_seed {
+            llvm_error(out, "portable emission requires a single seed module")
+            return LlvmEmitResult { ir: "", diagnostics: out.errors }
+        }
+    }
+    let plan = llvm_emission_plan(program, unit, out)
     let type_table = llvm_type_table(out, mod.types)
     let type_keys = Vec[String].new()
     let mut i = 0
-    while i < mod.types.ids.len() {
-        type_keys.push(mod.types.ids.index_get(i).key)
+    while i < plan.references.types.len() {
+        type_keys.push(plan.references.types.index_get(i).key)
         i += 1
     }
     let type_order = kir_key_order(type_keys)
     i = 0
     while i < type_order.len() {
-        let _type = llvm_lower_type(type_table, mod.types.ids.index_get(type_order.index_get(i)))
+        let _type = llvm_lower_type(type_table, plan.references.types.index_get(type_order.index_get(i)))
         i += 1
     }
     let debug = llvm_debug_start(out, options.debug_mode, options.source_root, options.source_file,
         options.sources, options.optimized, options.split_dwarf)
     let module = LlvmModuleLowering { program: program, types: type_table, debug: debug }
-    let order = kir_decl_order(mod)
+    let order = kir_symbol_order(plan.references.symbols)
     i = 0
     while i < order.len() {
-        let decl = mod.declarations.index_get(order.index_get(i))
+        let symbol = plan.references.symbols.index_get(order.index_get(i))
+        let decl = llvm_kir_lookup(module, symbol)
+        let owned = plan.definitions.contains(kir_symbol_key(symbol))
         if decl.kind == KIR_DECL_EXTERN { llvm_kir_extern(module, decl, llvm_kir_signature(type_table, decl)) }
-        if decl.kind == KIR_DECL_GLOBAL { llvm_kir_global(module, decl) }
+        if decl.kind == KIR_DECL_GLOBAL { llvm_kir_global(module, decl, owned) }
+        if decl.kind == KIR_DECL_FUNCTION && !owned {
+            llvm_kir_import_definition(module, decl, llvm_kir_signature(type_table, decl))
+        }
         i += 1
     }
     i = 0
     while i < order.len() {
-        let decl = mod.declarations.index_get(order.index_get(i))
-        if decl.kind == KIR_DECL_FUNCTION {
+        let symbol = plan.references.symbols.index_get(order.index_get(i))
+        let decl = llvm_kir_lookup(module, symbol)
+        if decl.kind == KIR_DECL_FUNCTION && plan.definitions.contains(kir_symbol_key(symbol)) {
             let sig = llvm_kir_signature(type_table, decl)
-            let body = program.bodies.index_get(kir_body_slot(program, decl.symbol))
+            let body = program.bodies.index_get(kir_body_slot(program, symbol))
             llvm_kir_function(module, decl, body.cfg, sig)
             llvm_kir_export(module, decl, sig)
         }
@@ -714,4 +753,12 @@ fn emit_llvm_module(verified: KirVerified, options: LlvmEmitOptions) -> LlvmEmit
     let path = llvm_debug_path(options.source_root, options.source_file)
     let source = if options.portable_seed { "stage1_seed.kova" } else if path != "" { path } else { "module.kova" }
     return LlvmEmitResult { ir: llvm_output_text(out, source), diagnostics: out.errors }
+}
+
+fn emit_llvm_module(verified: KirVerified, options: LlvmEmitOptions) -> LlvmEmitResult {
+    return llvm_emit_buffer(verified, options, None)
+}
+
+fn emit_llvm_cgu(verified: KirVerified, unit: KirCgu, options: LlvmEmitOptions) -> LlvmEmitResult {
+    return llvm_emit_buffer(verified, options, Some(unit))
 }
