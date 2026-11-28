@@ -823,6 +823,10 @@ int run_cli(int argc, char** argv) {
 
     Options opts;
     const std::string_view sub = argv[1];
+    if (sub == "help") {
+        print_usage(std::cout);
+        return 0;
+    }
     if (sub == "fetch") return fetch_cli(argc, argv);
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
     if (sub == "wasm") return run_wasm_cli(argc, argv);

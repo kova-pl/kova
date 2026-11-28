@@ -502,13 +502,32 @@ void test_unknown_flag_compatibility(const fs::path& compiler) {
     check(!fs::exists(temp.path() / "record.txt"), "unknown flags never launch external tools");
 }
 
+void test_bare_help(const fs::path& compiler) {
+    TempDirectory temp("help");
+    const auto tools = temp.path() / "tools";
+    copy_executable(self_executable, tools / mock_tool_filename("help"));
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.set(tools.string());
+    ScopedEnvironment path("PATH");
+    path.set(tools.string());
+    MockEnvironment mock_environment(temp.path() / "record.txt", 41);
+
+    const auto result = run_command(compiler, {"help"});
+    check(result.status == 0, "bare help is a builtin command: " + result.err);
+    check(result.out.find("Usage") != std::string::npos,
+          "bare help prints usage: " + result.out);
+    check(!fs::exists(temp.path() / "record.txt"), "bare help never launches keel-help");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (std::getenv("KEEL_TOOL_DISPATCH_ACTIVE")) return run_mock(argc, argv);
-    check(argc == 2, "tool dispatch test requires the compiler path");
+    check(argc == 2 || argc == 3,
+          "tool dispatch test requires the compiler path and optional Stage-0 path");
     self_executable = fs::absolute(argv[0]);
     const auto compiler = fs::absolute(argv[1]);
+    const fs::path stage0_compiler = argc == 3 ? fs::absolute(argv[2]) : fs::path();
 
     test_identifier_validation();
     test_windows_argument_quoting();
@@ -521,5 +540,7 @@ int main(int argc, char** argv) {
     test_missing_tool(compiler);
     test_unsafe_names_are_rejected(compiler);
     test_unknown_flag_compatibility(compiler);
+    test_bare_help(compiler);
+    if (!stage0_compiler.empty()) test_bare_help(stage0_compiler);
     std::cout << "tool dispatch tests passed\n";
 }
