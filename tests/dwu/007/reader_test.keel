@@ -1,0 +1,378 @@
+package dwu.w1_007.reader_test
+
+import std.archive.tar.{TAR_BLOCK_BYTES, TarEntry, TarErr, TarHeader, TarReader, TarType,
+    pax_record, tar_encode_header, tar_header_zero, tar_rewrite_header_checksum,
+}
+import std.bytes.{ByteBuffer, Bytes}
+import std.text.{repeat}
+
+fn require(condition: bool, message: String) -> void {
+    if !condition {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn append_block(output: ByteBuffer, block: ByteBuffer) -> Result[void, TarErr] {
+    output.append_bytes(block) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn append_zeroes(output: ByteBuffer, count: i64) -> Result[void, TarErr] {
+    let mut index = 0
+    while index < count {
+        output.push_byte(0) catch |_| { return Err(TarErr.OutOfMemory) }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn append_padding(output: ByteBuffer, size: i64) -> Result[void, TarErr] {
+    return append_zeroes(output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+}
+
+fn append_header(output: ByteBuffer, header: TarHeader) -> Result[void, TarErr] {
+    let block = try tar_encode_header(header)
+    defer block.destroy()
+    return append_block(output, block)
+}
+
+fn append_zeros(output: ByteBuffer, count: i64) -> Result[void, TarErr] {
+    let block = try tar_header_zero()
+    defer block.destroy()
+    let mut index = 0
+    while index < count {
+        try append_block(output, block)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn append_bytes(output: ByteBuffer, value: ByteBuffer) -> Result[void, TarErr] {
+    output.append_bytes(value) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn append_text(output: ByteBuffer, value: String) -> Result[void, TarErr] {
+    let decoded = Bytes.from_str(value) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer decoded.destroy()
+    return append_bytes(output, decoded)
+}
+
+fn build_ustar_archive() -> Result[ByteBuffer, TarErr] {
+    let output = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    let content = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer content.destroy()
+    content.push_byte(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    content.push_byte(1) catch |_| { return Err(TarErr.OutOfMemory) }
+    content.push_byte(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    content.push_byte(255) catch |_| { return Err(TarErr.OutOfMemory) }
+    content.push_byte(65) catch |_| { return Err(TarErr.OutOfMemory) }
+
+    try append_header(output, TarHeader {
+        path: "bin/payload.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: content.len(),
+        mode: 420,
+        uid: 7,
+        gid: 9,
+        mtime: 1700000000,
+    },
+    )
+    try append_bytes(output, content)
+    try append_padding(output, content.len())
+    try append_header(output, TarHeader {
+        path: "empty.txt",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 384,
+        uid: 7,
+        gid: 9,
+        mtime: 1700000001,
+    },
+    )
+    try append_header(output, TarHeader {
+        path: "nested",
+        link_path: "",
+        kind: TarType.Directory,
+        size: 0,
+        mode: 493,
+        uid: 7,
+        gid: 9,
+        mtime: 1700000002,
+    },
+    )
+    try append_header(output, TarHeader {
+        path: "latest",
+        link_path: "opt/kova/releases/2026.11.28",
+        kind: TarType.Symlink,
+        size: 0,
+        mode: 511,
+        uid: 7,
+        gid: 9,
+        mtime: 1700000003,
+    },
+    )
+    try append_zeros(output, 2)
+    return Ok(output)
+}
+
+fn test_ustar_sequence() -> Result[void, TarErr] {
+    let archive = try build_ustar_archive()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let file = first orelse {
+        require(false, "missing regular entry")
+        return Ok(void)
+    }
+    require(file.path == "bin/payload.bin" && file.kind == TarType.Regular,
+        "regular path and type",
+    )
+    require(file.size == 5 && file.data.len() == 5, "binary payload length")
+    require(file.data.at(0) == Some(0 as u8) && file.data.at(3) == Some(255 as u8),
+        "binary payload bytes",
+    )
+    require(file.mtime == 1700000000 && file.mtime_nsec == 0, "header mtime")
+    file.destroy()
+
+    let second = try reader.next()
+    let empty_entry = second orelse {
+        require(false, "missing empty file")
+        return Ok(void)
+    }
+    require(empty_entry.path == "empty.txt" && empty_entry.size == 0 &&
+        empty_entry.data.len() == 0, "empty file",
+    )
+    empty_entry.destroy()
+
+    let third = try reader.next()
+    let directory = third orelse {
+        require(false, "missing directory")
+        return Ok(void)
+    }
+    require(directory.path == "nested" && directory.kind == TarType.Directory,
+        "directory entry",
+    )
+    directory.destroy()
+
+    let fourth = try reader.next()
+    let symlink = fourth orelse {
+        require(false, "missing symlink")
+        return Ok(void)
+    }
+    require(symlink.kind == TarType.Symlink && symlink.link_path == "opt/kova/releases/2026.11.28",
+        "symlink target",
+    )
+    symlink.destroy()
+
+    let eof = try reader.next()
+    require(match eof { None => true, _ => false }, "two zero blocks end the archive")
+    return Ok(void)
+}
+
+fn build_pax_archive(global: bool) -> Result[ByteBuffer, TarErr] {
+    let output = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    let long_path = repeat("deep/", 50) ++ "payload.bin"
+    let records = try pax_record(if global { "path" } else { "path" }, long_path) ++
+    try pax_record("mtime", "1700000000.987654321")
+    let payload = Bytes.from_str(records) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer payload.destroy()
+    try append_header(output, TarHeader {
+        path: if global { "PaxHeaders/global" } else { "PaxHeaders/entry" },
+        link_path: "",
+        kind: if global { TarType.PaxGlobal } else { TarType.PaxExtended },
+        size: payload.len(),
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 1700000000,
+    },
+    )
+    try append_bytes(output, payload)
+    try append_padding(output, payload.len())
+    let content = Bytes.from_str("abc") catch |_| { return Err(TarErr.OutOfMemory) }
+    defer content.destroy()
+    try append_header(output, TarHeader {
+        path: "short-name",
+        link_path: "",
+        kind: TarType.Regular,
+        size: content.len(),
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append_bytes(output, content)
+    try append_padding(output, content.len())
+    try append_zeros(output, 2)
+    return Ok(output)
+}
+
+fn test_pax_sequence() -> Result[void, TarErr] {
+    let long_path = repeat("deep/", 50) ++ "payload.bin"
+    let local_archive = try build_pax_archive(false)
+    defer local_archive.destroy()
+    let mut local_reader = TarReader.create(local_archive)
+    let local = try local_reader.next()
+    let local_entry = local orelse {
+        require(false, "missing local PAX entry")
+        return Ok(void)
+    }
+    require(local_entry.path == long_path, "per-file PAX path override")
+    require(local_entry.mtime == 1700000000 && local_entry.mtime_nsec == 987654321,
+        "per-file PAX mtime override",
+    )
+    require(local_entry.data.len() == 3, "PAX entry payload")
+    local_entry.destroy()
+    require(match try local_reader.next() { None => true, _ => false }, "PAX local EOF")
+
+    let global_archive = try build_pax_archive(true)
+    defer global_archive.destroy()
+    let mut global_reader = TarReader.create(global_archive)
+    let global = try global_reader.next()
+    let global_entry = global orelse {
+        require(false, "missing global PAX entry")
+        return Ok(void)
+    }
+    require(global_entry.path == long_path && global_entry.mtime_nsec == 987654321,
+        "global PAX overrides subsequent entries",
+    )
+    global_entry.destroy()
+    require(match try global_reader.next() { None => true, _ => false }, "PAX global EOF")
+    return Ok(void)
+}
+
+fn test_pax_large_size_is_bounded_by_input() -> Result[void, TarErr] {
+    let output = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    let records = try pax_record("size", "8589934592")
+    let payload = Bytes.from_str(records) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer payload.destroy()
+    try append_header(output, TarHeader {
+        path: "PaxHeaders/size",
+        link_path: "",
+        kind: TarType.PaxExtended,
+        size: payload.len(),
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append_bytes(output, payload)
+    try append_padding(output, payload.len())
+    try append_header(output, TarHeader {
+        path: "sparse.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append_zeros(output, 2)
+    defer output.destroy()
+    let mut reader = TarReader.create(output)
+    let result = match reader.next() {
+        Err(TarErr.TruncatedData) => true,
+        _ => false,
+    }
+    require(result, "PAX size above 8 GiB is parsed and bounded")
+    return Ok(void)
+}
+
+fn expect_error(archive: ByteBuffer, expected: TarErr) -> bool {
+    let mut reader = TarReader.create(archive)
+    return match reader.next() {
+        Err(error) => error == expected,
+        _ => false,
+    }
+}
+
+fn test_rejections() -> Result[void, TarErr] {
+    let archive = try build_ustar_archive()
+    defer archive.destroy()
+    let truncated_header = archive.slice(0, 511) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer truncated_header.destroy()
+    require(expect_error(truncated_header, TarErr.TruncatedHeader), "truncated header")
+
+    let header = try tar_encode_header(TarHeader {
+        path: "cut.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 10,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+    defer header.destroy()
+    let truncated_data = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer truncated_data.destroy()
+    try append_block(truncated_data, header)
+    try append_zeroes(truncated_data, 4)
+    require(expect_error(truncated_data, TarErr.TruncatedData), "truncated data")
+
+    let bad_checksum = try build_ustar_archive()
+    defer bad_checksum.destroy()
+    bad_checksum.set(0, 97) catch |_| { return Err(TarErr.OutOfMemory) }
+    require(expect_error(bad_checksum, TarErr.InvalidChecksum), "bad checksum")
+
+    let bad_type = try tar_encode_header(TarHeader {
+        path: "type.txt",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+    defer bad_type.destroy()
+    bad_type.set(156, 57) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(bad_type)
+    require(expect_error(bad_type, TarErr.InvalidTypeFlag), "invalid typeflag")
+
+    let bad_size = try tar_encode_header(TarHeader {
+        path: "size.txt",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+    defer bad_size.destroy()
+    bad_size.set(124, 120) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(bad_size)
+    require(expect_error(bad_size, TarErr.InvalidSize), "invalid size field")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let first = match test_ustar_sequence() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let second = match test_pax_sequence() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let third = match test_pax_large_size_is_bounded_by_input() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fourth = match test_rejections() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth, "reader test failed")
+    println("dwu w1-007 reader PASS")
+    return 0
+}
