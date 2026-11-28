@@ -13,7 +13,6 @@ package std.fs.capability
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{Vec}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new}
-import std.mem.{__with_default_mem}
 import std.path.components.{PathView}
 
 extern "c" fn keel_buf_push_span(buffer: i64, data: *mut u8, length: usize) -> void
@@ -348,7 +347,16 @@ impl ReadDirBuilder {
         if len >= self.max_entries || !self.entries.try_reserve(len + 1) {
             return false
         }
-        let name = Bytes.owned_from_str(entry.name) catch |_| { return false }
+        let length = entry.name.len()
+        let name = Bytes.owned_with_capacity(length) catch |_| { return false }
+        let mut index = 0
+        while index < length {
+            name.push_byte(entry.name[index]) catch |_| {
+                name.destroy()
+                return false
+            }
+            index += 1
+        }
         self.entries.push(SnapshotEntry { name: name, kind: entry.kind })
         return true
     }
@@ -383,9 +391,8 @@ impl ReadDir {
             Some(value) => value,
             None => { return Ok(None) },
         }
-        // Use the default text arena so the name survives both the snapshot
-        // and any memory scope active when it is yielded.
-        let name = try __with_default_mem(entry.name, copy_snapshot_name)
+        // The copy outlives the snapshot and belongs to the caller's memory scope.
+        let name = try copy_snapshot_name(entry.name)
         self.cursor += 1
         return Ok(Some(DirEntry { name: name, kind: entry.kind }))
     }
