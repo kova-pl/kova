@@ -644,6 +644,12 @@ target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
 keel_enable_warnings(keelc-seed-boot)
 keel_apply_rpath(keelc-seed-boot)
 
+add_executable(keelc-ll-seed-boot bootstrap/boot_from_ll.c)
+set_target_properties(keelc-ll-seed-boot PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(keelc-ll-seed-boot PRIVATE keel_llvm_lld_shim)
+keel_enable_warnings(keelc-ll-seed-boot)
+keel_apply_rpath(keelc-ll-seed-boot)
+
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
