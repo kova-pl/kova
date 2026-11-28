@@ -1,0 +1,513 @@
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+import build_virtual_workspace
+import build_manifest
+import build_bmeta
+import build_step_dag
+import build_linker
+
+struct BuildWasmPackage {
+    name: String,
+    semantic: String,
+    source_paths: i64,
+    source_text: i64,
+    eager: i64,
+    lazy_imports: i64,
+}
+
+struct BuildWasmChunk {
+    pkg: BuildWasmPackage,
+    layer: i64,
+    dependencies: i64,
+    preload: i64,
+    key: String,
+    id: String,
+    url: String,
+    integrity: String,
+    external: bool,
+}
+
+struct BuildWasmPlan {
+    entry: String,
+    abi: String,
+    optimize: i64,
+    names: i64,
+    chunks: Vec[BuildWasmChunk],
+    order: i64,
+    error: String,
+}
+
+fn build_wasm_set(items: i64, item: String) {
+    if build_string_index(items, item) < 0 { build_sorted_insert(items, item) }
+}
+
+fn build_wasm_append_once(items: i64, item: String) {
+    if build_string_index(items, item) < 0 { let _id = svec_push(items, item) }
+}
+
+fn build_wasm_sorted(items: i64) -> i64 {
+    let out = svec_new()
+    let mut i = 0
+    while i < svec_len(items) {
+        build_wasm_set(out, svec_get(items, i))
+        i += 1
+    }
+    return out
+}
+
+fn build_wasm_package_name(name: String) -> bool {
+    if str_eq(name, "") || str_len(name) > 4096 || str_starts_with(name, ".") ||
+        build_ends(name, ".") || build_contains(name, "..") { return false }
+    let mut i = 0
+    while i < str_len(name) {
+        let byte = str_at(name, i)
+        if !build_word_byte(byte) && byte != 46 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_wasm_base_layer(name: String) -> i64 {
+    if build_one_of(name, "kovar_rt_core|kovar_rt_gc|kovar_rt_debug") { return 0 }
+    if build_one_of(name, "std_core|std.alloc|std.mem|std.bytes|std.collections|std.json|std.err|std.fmt|std.iter|std.encoding|std.regex|std.url|std.text|std.compress|std.cache|std.internal.opaque") { return 1 }
+    return -1
+}
+
+fn build_wasm_fingerprint(value: String) -> bool {
+    return str_len(value) >= 16 && build_hex_digest(value, str_len(value)) && str_eq(value, build_lower(value))
+}
+
+fn build_wasm_stem(name: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < str_len(name) {
+        let byte = str_at(name, i)
+        buf_push_byte(out, if byte == 46 { 95 } else { byte })
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_wasm_chunk_key(plan: BuildWasmPlan, chunk: BuildWasmChunk, fingerprints: i64) -> String {
+    let paths = build_wasm_sorted(chunk.pkg.source_paths)
+    if svec_len(paths) != svec_len(chunk.pkg.source_paths) || svec_len(paths) != svec_len(chunk.pkg.source_text) { return "" }
+    let out = buf_new()
+    build_option_frame(out, "kovar.wasm-chunk.v1")
+    build_option_frame(out, plan.abi)
+    build_option_frame(out, i64_text(if chunk.layer <= 1 { 5 } else { plan.optimize }))
+    build_option_frame(out, i64_text(svec_len(paths)))
+    let mut i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        if !build_workspace_name(path) { return "" }
+        build_option_frame(out, path)
+        build_option_frame(out, svec_get(chunk.pkg.source_text, build_string_index(chunk.pkg.source_paths, path)))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(fingerprints) {
+        build_option_frame(out, svec_get(fingerprints, i))
+        i += 1
+    }
+    return build_blake3_text(buf_as_str(out))
+}
+
+fn build_wasm_pick(plan: BuildWasmPlan, id: i64) -> BuildWasmChunk {
+    return plan.chunks.get(id) orelse BuildWasmChunk {
+        pkg: BuildWasmPackage { name: "", semantic: "", source_paths: svec_new(), source_text: svec_new(),
+            eager: svec_new(), lazy_imports: svec_new() },
+        layer: -1, dependencies: svec_new(), preload: svec_new(), key: "", id: "", url: "", integrity: "", external: false }
+}
+
+fn build_wasm_walk(plan: BuildWasmPlan, id: i64, state: i64, urls: i64, depth: i64) -> String {
+    let status = ivec_get(state, id)
+    let node = build_wasm_pick(plan, id)
+    if status == 2 { return "" }
+    if status == 1 || depth > 512 { return "cyclic or too deep eager Wasm import at " ++ node.pkg.name }
+    ivec_set(state, id, 1)
+    let fingerprints = svec_new()
+    let mut i = 0
+    while i < svec_len(node.dependencies) {
+        let name = svec_get(node.dependencies, i)
+        let index = build_string_index(plan.names, name)
+        if index < 0 { return "unknown eager Wasm import " ++ node.pkg.name ++ " -> " ++ name }
+        let target = build_wasm_pick(plan, index)
+        if target.layer > node.layer || target.layer == 3 { return "invalid eager Wasm import " ++ node.pkg.name ++ " -> " ++ name }
+        let error = build_wasm_walk(plan, index, state, urls, depth + 1)
+        if !str_eq(error, "") { return error }
+        let dep = build_wasm_pick(plan, index)
+        let mut p = 0
+        while p < svec_len(dep.preload) {
+            build_wasm_append_once(node.preload, svec_get(dep.preload, p))
+            p += 1
+        }
+        build_wasm_append_once(node.preload, dep.id)
+        build_wasm_set(fingerprints, dep.pkg.semantic)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(node.pkg.lazy_imports) {
+        let name = svec_get(node.pkg.lazy_imports, i)
+        let index = build_string_index(plan.names, name)
+        if index < 0 || node.layer <= 1 || build_wasm_base_layer(name) >= 0 {
+            return "invalid lazy Wasm import " ++ node.pkg.name ++ " -> " ++ name
+        }
+        build_wasm_set(fingerprints, build_wasm_pick(plan, index).pkg.semantic)
+        i += 1
+    }
+    let key = build_wasm_chunk_key(plan, node, fingerprints)
+    if !build_bmeta_digest(key) { return "invalid Wasm sources for " ++ node.pkg.name }
+    let name = node.pkg.name
+    let mut stem = build_wasm_stem(name)
+    let mut url_key = key
+    if str_eq(name, plan.entry) { stem = "entry" }
+    else if node.layer == 3 { stem = "chunk_" ++ stem }
+    else if str_eq(name, "kovar_rt_core") { url_key = plan.abi }
+    else if str_eq(name, "std_core") { url_key = node.pkg.semantic }
+    let url = stem ++ "." ++ str_slice(url_key, 0, 16) ++ ".wasm"
+    if build_string_index(urls, url) >= 0 { return "colliding Wasm chunk URL " ++ url }
+    let _url = svec_push(urls, url)
+    plan.chunks.set(id, BuildWasmChunk { pkg: node.pkg, layer: node.layer, dependencies: node.dependencies,
+        preload: node.preload, key: key, id: node.id, url: url, integrity: "", external: false })
+    ivec_set(state, id, 2)
+    let _id = ivec_push(plan.order, id)
+    return ""
+}
+
+fn build_wasm_plan(entry: String, abi: String, optimize: i64, packages: Vec[BuildWasmPackage]) -> BuildWasmPlan {
+    let names = svec_new()
+    let chunks = Vec[BuildWasmChunk].new()
+    let order = ivec_new()
+    let sorted = svec_new()
+    let routes = svec_new()
+    let mut error = ""
+    if !build_wasm_fingerprint(abi) || !(optimize == 0 || (optimize >= 2 && optimize <= 5)) {
+        error = "invalid Wasm ABI fingerprint or optimization level"
+    }
+    let mut i = 0
+    while i < packages.len() && str_eq(error, "") {
+        let pkg = packages.get(i) orelse {
+            error = "Wasm package index is out of bounds"
+            break
+        }
+        if !build_wasm_package_name(pkg.name) || !build_wasm_fingerprint(pkg.semantic) || build_string_index(names, pkg.name) >= 0 {
+            error = "invalid or duplicate Wasm package " ++ pkg.name
+            break
+        }
+        let _name = svec_push(names, pkg.name)
+        build_sorted_insert(sorted, pkg.name)
+        let mut j = 0
+        while j < svec_len(pkg.lazy_imports) {
+            build_wasm_set(routes, svec_get(pkg.lazy_imports, j))
+            j += 1
+        }
+        i += 1
+    }
+    if str_eq(error, "") && (build_string_index(names, "kovar_rt_core") < 0 ||
+        (!str_eq(entry, "") && (build_string_index(names, entry) < 0 || build_string_index(names, "std_core") < 0)) ||
+        build_wasm_base_layer(entry) >= 0 || build_string_index(routes, entry) >= 0) {
+        error = "Wasm chunk plan requires distinct entry, base, and lazy route packages"
+    }
+    i = 0
+    while i < packages.len() && str_eq(error, "") {
+        let pkg = packages.get(i) orelse {
+            error = "Wasm package index is out of bounds"
+            break
+        }
+        let mut layer = build_wasm_base_layer(pkg.name)
+        if layer < 0 {
+            if str_eq(entry, "") { error = "application package in Wasm base plan"; break }
+            layer = if str_eq(pkg.name, entry) || build_string_index(routes, pkg.name) >= 0 { 3 } else { 2 }
+        }
+        let deps = build_wasm_sorted(pkg.eager)
+        if !str_eq(pkg.name, "kovar_rt_core") {
+            build_wasm_set(deps, if layer == 0 || str_eq(pkg.name, "std_core") { "kovar_rt_core" } else { "std_core" })
+        }
+        chunks.push(BuildWasmChunk { pkg: pkg, layer: layer, dependencies: deps, preload: svec_new(),
+            key: "", id: "kovar:" ++ pkg.name ++ "@" ++ str_slice(pkg.semantic, 0, 16), url: "", integrity: "", external: false })
+        i += 1
+    }
+    let plan = BuildWasmPlan { entry: entry, abi: abi, optimize: optimize, names: names, chunks: chunks, order: order, error: error }
+    let states = build_int_buffer(svec_len(names), 0)
+    let urls = svec_new()
+    let mut layer = 0
+    while layer < 4 && str_eq(error, "") {
+        i = 0
+        while i < svec_len(sorted) {
+            let id = build_string_index(names, svec_get(sorted, i))
+            if build_wasm_pick(plan, id).layer == layer {
+                error = build_wasm_walk(plan, id, states, urls, 0)
+                if !str_eq(error, "") { break }
+            }
+            i += 1
+        }
+        layer += 1
+    }
+    return BuildWasmPlan { entry: entry, abi: abi, optimize: optimize, names: names, chunks: chunks, order: order, error: error }
+}
+
+fn build_wasm_sri(hash: String) -> String {
+    if !build_bmeta_digest(hash) { return "" }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = buf_new()
+    buf_push_str(out, "sha256-")
+    let mut bits = 0
+    let mut value = 0
+    let mut i = 0
+    while i < 64 {
+        value = (value << 4) | build_hex_value(str_at(hash, i))
+        bits += 4
+        if bits >= 6 {
+            bits -= 6
+            buf_push_byte(out, str_at(alphabet, (value >> bits) & 63))
+            value = value & ((1 << bits) - 1)
+        }
+        i += 1
+    }
+    buf_push_byte(out, str_at(alphabet, (value << (6 - bits)) & 63))
+    buf_push_byte(out, 61)
+    return buf_as_str(out)
+}
+
+fn build_wasm_url(base: String, relative: String) -> String {
+    if str_eq(base, "") { return relative }
+    if build_ends(base, "/") { return base ++ relative }
+    return base ++ "/" ++ relative
+}
+
+fn build_wasm_base_manifest(plan: BuildWasmPlan, text: String, target: String, override: String) -> String {
+    if !str_eq(plan.error, "") { return plan.error }
+    let doc = build_parse_data(text, "kovar-base-manifest.json", true)
+    let d = doc.data
+    let root = doc.root
+    let packages = build_field(d, root, "packages")
+    let schema = build_field_text(d, root, "schema")
+    if !str_eq(doc.error, "") || !build_fields_allowed(d, root, "schema|target|abi_fingerprint|base_url|packages") ||
+        !build_one_of(schema, "kovar.wasm-static-manifest.v1|keel.wasm-static-manifest.v1") ||
+        !str_eq(build_field_text(d, root, "target"), target) || !str_eq(build_field_text(d, root, "abi_fingerprint"), plan.abi) ||
+        build_kind(d, build_field(d, root, "base_url")) != BUILD_DATA_STRING ||
+        build_kind(d, packages) != BUILD_DATA_OBJECT { return "invalid Wasm static manifest header" }
+    let base = if str_eq(override, "") { build_field_text(d, root, "base_url") } else { override }
+    let rows = build_children(d, packages)
+    let updates = ivec_new()
+    let urls = svec_new()
+    let integrity = svec_new()
+    let mut i = 0
+    while i < ivec_len(rows) {
+        let row = ivec_get(rows, i)
+        let source = build_label(d, row)
+        let name = if str_starts_with(source, "keel_rt_") { "kovar_rt_" ++ build_tail(source, 8) } else { source }
+        let semantic = build_field_text(d, row, "semantic_fingerprint")
+        let hash = build_field_text(d, row, "sha256")
+        let key = build_field_text(d, row, "key")
+        let sri = build_field_text(d, row, "integrity")
+        let path = build_field_text(d, row, "url")
+        let preload = build_field(d, row, "preload")
+        if build_wasm_base_layer(name) < 0 ||
+            !build_fields_allowed(d, row, "logical_id|semantic_fingerprint|key|url|sha256|integrity|preload") ||
+            !build_wasm_fingerprint(semantic) || !build_bmeta_digest(key) || !build_bmeta_digest(hash) ||
+            !str_eq(sri, build_wasm_sri(hash)) || !build_workspace_name(path) || str_starts_with(path, " ") ||
+            preload == 0 || !build_manifest_list(d, preload, 0) { return "invalid Wasm base package " ++ source }
+        let logical = build_field_text(d, row, "logical_id")
+        let id = (if str_starts_with(schema, "keel.") { "keel:" } else { "kovar:" }) ++ source ++ "@" ++ str_slice(semantic, 0, 16)
+        if !str_eq(logical, id) { return "invalid Wasm base package identity " ++ source }
+        let index = build_string_index(plan.names, name)
+        if index >= 0 {
+            let chunk = build_wasm_pick(plan, index)
+            let children = build_children(d, preload)
+            if !str_eq(chunk.key, key) || !str_eq(chunk.pkg.semantic, semantic) || svec_len(chunk.preload) != ivec_len(children) {
+                return "Wasm static manifest mismatch for " ++ name
+            }
+            let mut j = 0
+            while j < ivec_len(children) {
+                let from = build_value(d, ivec_get(children, j))
+                let expected = svec_get(chunk.preload, j)
+                let mut actual = from
+                if str_starts_with(from, "keel:keel_rt_") { actual = "kovar:kovar_rt_" ++ build_tail(from, 13) }
+                else if str_starts_with(from, "keel:") { actual = "kovar:" ++ build_tail(from, 5) }
+                if !str_eq(actual, expected) { return "Wasm static manifest preload mismatch for " ++ name }
+                j += 1
+            }
+            let _index = ivec_push(updates, index)
+            let _url = svec_push(urls, build_wasm_url(base, path))
+            let _sri = svec_push(integrity, sri)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(updates) {
+        let index = ivec_get(updates, i)
+        let chunk = build_wasm_pick(plan, index)
+        plan.chunks.set(index, BuildWasmChunk { pkg: chunk.pkg, layer: chunk.layer, dependencies: chunk.dependencies,
+            preload: chunk.preload, key: chunk.key, id: chunk.id, url: svec_get(urls, i), integrity: svec_get(integrity, i), external: true })
+        i += 1
+    }
+    return ""
+}
+
+fn build_wasm_json_vector(out: i64, items: i64) {
+    buf_push_byte(out, 91)
+    let mut i = 0
+    while i < svec_len(items) {
+        if i != 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, build_bmeta_quote(svec_get(items, i)))
+        i += 1
+    }
+    buf_push_byte(out, 93)
+}
+
+fn build_wasm_importmap(plan: BuildWasmPlan) -> String {
+    if !str_eq(plan.error, "") { return "" }
+    let out = buf_new()
+    let entry = build_string_index(plan.names, plan.entry)
+    let id = if entry >= 0 { build_wasm_pick(plan, entry).id } else { "" }
+    buf_push_str(out, "{\"entry\":" ++ build_bmeta_quote(id) ++ ",\"imports\":{")
+    let names = build_wasm_sorted(plan.names)
+    let mut pass = 0
+    while pass < 4 {
+        if pass == 1 { buf_push_str(out, "},\"preload\":{") }
+        if pass == 2 { buf_push_str(out, "},\"integrity\":{") }
+        if pass == 3 { buf_push_str(out, "},\"prefetch\":{") }
+        let mut comma = false
+        let mut i = 0
+        while i < svec_len(names) {
+            let chunk = build_wasm_pick(plan, build_string_index(plan.names, svec_get(names, i)))
+            if pass == 0 || (pass == 1 && svec_len(chunk.preload) > 0) ||
+                (pass == 2 && chunk.external) || (pass == 3 && svec_len(chunk.pkg.lazy_imports) > 0) {
+                if comma { buf_push_byte(out, 44) }
+                comma = true
+                buf_push_str(out, build_bmeta_quote(chunk.id) ++ ":")
+                if pass == 0 { buf_push_str(out, build_bmeta_quote(chunk.url)) }
+                if pass == 1 { build_wasm_json_vector(out, chunk.preload) }
+                if pass == 2 { buf_push_str(out, build_bmeta_quote(chunk.integrity)) }
+                if pass == 3 {
+                    let route_ids = svec_new()
+                    let routes = build_wasm_sorted(chunk.pkg.lazy_imports)
+                    let mut j = 0
+                    while j < svec_len(routes) {
+                        let route = build_wasm_pick(plan, build_string_index(plan.names, svec_get(routes, j)))
+                        let _id = svec_push(route_ids, route.id)
+                        j += 1
+                    }
+                    build_wasm_json_vector(out, route_ids)
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    buf_push_str(out, "}}\n")
+    return buf_as_str(out)
+}
+
+fn build_wasm_binary(path: String, component: bool) -> bool {
+    let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+    if data == 0 { return false }
+    let version = if component { 65549 } else { 1 }
+    let ok = build_bytes_len(data) >= 8 && build_byte(data, 0) == 0 &&
+        str_eq(build_byte_text(data, 1, 4), "asm") && build_pack_uint(data, 4, 4) == version
+    build_bytes_drop(data)
+    return ok
+}
+
+fn build_wasm_component(tool: String, core: String, output: String, adapter: String) -> String {
+    if !build_wasm_binary(core, false) { return "WASIp2 component requires a valid core Wasm module" }
+    if !str_eq(adapter, "") && !build_wasm_binary(adapter, false) { return "invalid WASI adapter module" }
+    let suffix = build_random_suffix()
+    if str_eq(suffix, "") { return "cannot allocate component staging path" }
+    let temp = output ++ "." ++ suffix ++ ".tmp"
+    let parent = build_parent(output)
+    if !str_eq(parent, "") && unsafe { keel_host_mkdir_p(parent) } != 0 { return "cannot create component output directory" }
+    let args = svec_new()
+    let executable = if str_eq(tool, "") { "wasm-tools" } else { tool }
+    let _tool = svec_push(args, executable)
+    build_link_flags(args, "component new")
+    let _core = svec_push(args, core)
+    if !str_eq(adapter, "") { build_link_pair(args, "--adapt", "wasi_snapshot_preview1=" ++ adapter) }
+    build_link_pair(args, "-o", temp)
+    let mut error = ""
+    if build_run_tool(args, "", -1) != 0 || !build_wasm_binary(temp, true) {
+        error = "wasm-tools component new failed"
+    } else {
+        let check = svec_new()
+        let _tool = svec_push(check, executable)
+        build_link_pair(check, "validate", temp)
+        if build_run_tool(check, "", -1) != 0 { error = "wasm-tools rejected the WASIp2 component" }
+    }
+    if str_eq(error, "") && unsafe { keel_host_rename(temp, output) } != 0 { error = build_host_error("cannot publish " ++ output) }
+    if !str_eq(error, "") { let _removed = unsafe { keel_host_unlink(temp) } }
+    return error
+}
+
+fn build_wasm_runtime_args(config: BuildLinkConfig, pic: bool) -> i64 {
+    let dirs = config.runtime_dirs
+    let args = svec_new()
+    let tail = "_" ++ config.options.target.arch ++ (if pic { "_pic.a" } else { ".a" })
+    if str_eq(config.options.target.os, "wasip2") && !pic {
+        build_link_optional(args, build_runtime_find(dirs, "libkovar_rt_wasip2.a", "libkeel_rt_wasip2.a"))
+    }
+    let micro = build_runtime_find(dirs, "libkovar_rt_micro" ++ tail, "libkeel_rt_micro" ++ tail)
+    if str_eq(micro, "") {
+        build_link_optional(args, build_runtime_find(dirs, "libkovar_rt_core" ++ tail, "libkeel_rt_core" ++ tail))
+    } else {
+        let packs = build_strings("gc collections bytes err json debug", 32)
+        let mut i = 0
+        while i < svec_len(packs) {
+            let name = svec_get(packs, i)
+            build_link_optional(args, build_runtime_find(dirs, "libkovar_rt_" ++ name ++ tail, "libkeel_rt_" ++ name ++ tail))
+            i += 1
+        }
+        build_link_optional(args, micro)
+    }
+    return args
+}
+
+fn build_wasm_chunk_recipe(config: BuildLinkConfig, chunk: BuildWasmChunk, output: String, libraries: i64) -> BuildLinkRecipe {
+    let old = config.options
+    let options = BuildOptions { target: old.target, opt: if chunk.layer <= 1 { 5 } else { old.opt }, release: old.release,
+        release_symbols: old.release_symbols, linkage: old.linkage, linker: old.linker, lto: old.lto, sanitize_mem: old.sanitize_mem,
+        quarantine: old.quarantine, portable_seed: old.portable_seed, cold_start: old.cold_start, offline: old.offline,
+        debug_fast_link: false, split_dwarf: false, jobs: old.jobs, error: old.error }
+    return build_link_recipe(BuildLinkConfig { options: options, objects: config.objects, libraries: libraries,
+        runtime_dirs: config.runtime_dirs, rpaths: config.rpaths, library_dirs: config.library_dirs,
+        output: output, sdk: config.sdk, minimum_os: config.minimum_os, install_name: config.install_name,
+        shared: true, merge_archives: false, self_link: false, debug_crt: false, libdl: false,
+        wasm_debug: config.wasm_debug, wasm_trace: config.wasm_trace, wasm_exports: false, bridge_abi: config.bridge_abi })
+}
+
+fn build_wasm_package(plan: BuildWasmPlan, configs: Vec[BuildLinkConfig], output: String, importmap: String) -> String {
+    if !str_eq(plan.error, "") { return plan.error }
+    if configs.len() != svec_len(plan.names) { return "Wasm object inputs do not match package graph" }
+    if unsafe { keel_host_mkdir_p(output) } != 0 { return build_host_error("cannot create Wasm output directory") }
+    let mut i = 0
+    while i < ivec_len(plan.order) {
+        let id = ivec_get(plan.order, i)
+        let chunk = build_wasm_pick(plan, id)
+        if !chunk.external {
+            let config = configs.get(id) orelse { return "missing Wasm linker inputs" }
+            if !build_wasm_target(config.options.target) { return "Wasm chunk " ++ chunk.pkg.name ++ " requires a Wasm target" }
+            let path = build_path(output, chunk.url)
+            let suffix = build_random_suffix()
+            if str_eq(suffix, "") { return "cannot allocate Wasm staging path" }
+            let temp = path ++ "." ++ suffix ++ ".tmp"
+            let libraries = svec_new()
+            build_link_add(libraries, config.libraries)
+            if str_eq(chunk.pkg.name, "kovar_rt_core") { build_link_add(libraries, build_wasm_runtime_args(config, true)) }
+            let mut error = build_link(build_wasm_chunk_recipe(config, chunk, temp, libraries))
+            if str_eq(error, "") && !build_wasm_binary(temp, false) { error = "linker returned an invalid Wasm chunk" }
+            if str_eq(error, "") && unsafe { keel_host_rename(temp, path) } != 0 { error = build_host_error("cannot publish " ++ path) }
+            if !str_eq(error, "") {
+                let _removed = unsafe { keel_host_unlink(temp) }
+                return error
+            }
+        }
+        i += 1
+    }
+    return build_publish_text(importmap, build_wasm_importmap(plan), false)
+}
