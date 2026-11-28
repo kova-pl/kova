@@ -105,6 +105,35 @@ void run_passes(llvm::Module& module, llvm::TargetMachine& machine, int32_t opt_
 
 }  // namespace
 
+extern "C" const char* keel_llvm_executable_dir(void) {
+    static const auto directory = [] {
+        const auto executable = llvm::sys::fs::getMainExecutable(
+            "keelc", reinterpret_cast<void*>(&keel_llvm_executable_dir));
+        return llvm::sys::path::convert_to_slash(llvm::sys::path::parent_path(executable));
+    }();
+    return directory.c_str();
+}
+
+extern "C" const char* keel_llvm_configured_source_root(void) { return KEEL_SOURCE_ROOT; }
+
+extern "C" const char* keel_llvm_configured_runtime_dir(void) { return KEEL_RT_BUILD_DIR; }
+
+extern "C" const char* keel_llvm_configured_macos_sdk(void) {
+#ifdef KEEL_MACOS_SDK_PATH
+    return KEEL_MACOS_SDK_PATH;
+#else
+    return "";
+#endif
+}
+
+extern "C" int64_t keel_llvm_uses_debug_crt(void) {
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int keel::shim::compile_llvm_ir(llvm::MemoryBufferRef input, const KeelLlvmCompileConfig& cfg,
                                const char* out_obj_path, llvm::raw_ostream& diagnostic_out) {
     auto fail = [&](const llvm::Twine& message) {
@@ -176,9 +205,9 @@ namespace {
 #endif
 
 std::string compile_worker_path() {
-    const auto executable = llvm::sys::fs::getMainExecutable(nullptr, nullptr);
-    if (!executable.empty()) {
-        llvm::SmallString<256> sibling(llvm::sys::path::parent_path(executable));
+    const auto* directory = keel_llvm_executable_dir();
+    if (*directory) {
+        llvm::SmallString<256> sibling(directory);
         llvm::sys::path::append(sibling, llvm::sys::path::filename(KEEL_LLVM_COMPILE_WORKER));
         if (llvm::sys::fs::can_execute(sibling)) return std::string(sibling);
     }
