@@ -1347,6 +1347,82 @@ fn check_flush_snapshot_failure() -> void {
     assert_eq(file_text(after, "added", 16), "new")
 }
 
+fn setup_durability_log_boundary(arena: ArenaMgr, records: i64) -> (SimFs, File) {
+    with (mem: arena) {
+        let fs = expect_sim(SimFs.create_with_issuer(8148, FsCapabilities.read_write(), 45))
+        let file = expect_file(fs.open(PathView.posix("data"), OpenOptions.create_new()))
+        assert_eq(expect_i64(fs.write_at(file, 0, text_bytes("old"))), 3)
+        expect_void(fs.flush())
+        assert_eq(expect_i64(fs.write_at(file, 0, text_bytes("new"))), 3)
+        expect_void(fs.create_dir(PathView.posix("added")))
+        while fs.operation_count() < records {
+            let _ = expect_metadata(fs.metadata(PathView.posix("."), false))
+        }
+        return (fs, file)
+    }
+}
+
+fn run_durability_log_boundary(operation: SimOp, budget: i64, records: i64, fits: bool) -> i64 {
+    let arena = ArenaMgr.create(budget)
+    defer arena.destroy()
+    let (fs, file) = setup_durability_log_boundary(arena, records)
+    let step = fs.current_step()
+    let used = arena.used()
+    let log_hash = fs.log_hash()
+
+    let caller = ArenaMgr.create(65536)
+    with (mem: arena) {
+        with (mem: caller) {
+            let result = if operation == SimOp.Flush { fs.flush() } else { fs.sync_file(file) }
+            if fits {
+                expect_void(move result)
+            } else {
+                expect_error(move result, FsError.LimitExceeded)
+            }
+        }
+    }
+    caller.destroy()
+
+    if fits {
+        assert_eq(fs.current_step(), step + 1)
+        assert_eq(fs.operation_count(), records + 1)
+        let record = fs.operation_at(records) orelse failed_record()
+        assert_eq(record.operation, operation)
+        assert_eq(record.step, step + 1)
+        assert_eq(record.succeeded(), true)
+        assert_eq(fs.pending_write_count(), 0)
+        assert_eq(fs.pending_sector_count(), 0)
+    } else {
+        assert_eq(arena.used(), used)
+        assert_eq(fs.current_step(), step)
+        assert_eq(fs.operation_count(), records)
+        assert_eq(fs.log_hash(), log_hash)
+        assert_eq(fs.pending_write_count(), 1)
+        assert_eq(fs.pending_sector_count(), 1)
+    }
+
+    let replay = expect_sim(fs.crash_and_replay(8148, fs.current_step(), 0))
+    defer replay.destroy()
+    assert_eq(file_text(replay, "data", 16), if fits { "new" } else { "old" })
+    if fits && operation == SimOp.Flush {
+        assert_eq(fs.pending_metadata_count(), 0)
+        expect_void(replay.close_dir(expect_dir(replay.open_dir(PathView.posix("added")))))
+    } else {
+        assert_eq(fs.pending_metadata_count(), 1)
+        expect_error(replay.open_dir(PathView.posix("added")), FsError.NotFound)
+    }
+    return arena.used()
+}
+
+fn check_durability_log_boundary(operation: SimOp) -> void {
+    let full_log = 128
+    // Use the last free slot to measure the durable copies without log growth.
+    // One more metadata record fills the log without changing the arena usage.
+    let budget = run_durability_log_boundary(operation, 65536, full_log - 1, true)
+    let _ = run_durability_log_boundary(operation, budget, full_log, false)
+    let _ = run_durability_log_boundary(operation, 65536, full_log, true)
+}
+
 fn main() -> i64 {
     check_arena_snapshot_cleanup()
     check_mixed_scope_snapshot_cleanup()
@@ -1355,6 +1431,8 @@ fn main() -> i64 {
     check_sync_dir_snapshot_failure()
     check_sync_dir_scratch_boundary()
     check_flush_snapshot_failure()
+    check_durability_log_boundary(SimOp.Flush)
+    check_durability_log_boundary(SimOp.SyncFile)
     check_capabilities_and_prng()
     check_crud()
     check_confinement()
