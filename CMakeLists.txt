@@ -392,6 +392,8 @@ target_compile_definitions(keel_codegen PRIVATE
     KEEL_HAS_LLD_WASM=1
     KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
+    KEEL_RT_SHARED_PATH="$<TARGET_FILE:keel_rt_shared>"
+    KEEL_RT_SHARED_LINK_PATH="$<TARGET_LINKER_FILE:keel_rt_shared>"
     KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
     KEEL_CRYPTO_RT_LIB_PATH="$<TARGET_FILE:keel_crypto_rt>"
 )
@@ -527,7 +529,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
     endif()
 endif()
-add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
+add_dependencies(keel_codegen keel_rt keel_rt_shared keel_rt_compact keel_crypto_rt)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 

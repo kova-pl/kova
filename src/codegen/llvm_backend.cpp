@@ -25,6 +25,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -1053,6 +1054,7 @@ private:
             const uint64_t type_id = keel_semantic_type_id_64(fingerprint, tp_.mangle(tid));
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
             uint64_t al = std::max<uint64_t>(sem->alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
+            // The i64 TypeId is the identity. Metadata addresses are local to an image.
             auto* init = llvm::ConstantStruct::get(
                 meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
                           llvm::ConstantInt::get(i64_ty(), al),
@@ -1891,6 +1893,11 @@ private:
         }
         builder_.CreateCall(fn_map_["keel_rt_set_args"], {main_fn->getArg(0), main_fn->getArg(1)});
         builder_.CreateCall(fn_map_["keel_rt_domain_boot"], {});
+        if (const auto dispatch = fn_map_.find("keel_vthread_entry"); dispatch != fn_map_.end()) {
+            const auto setter = llvm_mod_->getOrInsertFunction("keel_vthread_set_dispatch",
+                llvm::FunctionType::get(void_ty(), {ptr_ty()}, false));
+            builder_.CreateCall(setter, {dispatch->second});
+        }
         if (main_ret == tp_.i64_type()) {
             llvm::Value* r = builder_.CreateCall(keel_main, {});
             builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
@@ -5189,8 +5196,32 @@ std::string LlvmBackend::executable_directory() {
     return std::filesystem::path(executable).parent_path().string();
 }
 
+static int execute_native_program(llvm::StringRef path, llvm::ArrayRef<llvm::StringRef> arguments,
+                                  std::string& error) {
+#if defined(_WIN32)
+    std::ifstream sidecar(path.str() + ".keel-dll-paths");
+    if (sidecar) {
+        std::string search = "PATH=";
+        for (std::string directory; std::getline(sidecar, directory);) search += directory + ";";
+        std::vector<std::string> entries;
+        if (auto* environment = GetEnvironmentStringsA()) {
+            for (const char* entry = environment; *entry; entry += std::strlen(entry) + 1) {
+                const llvm::StringRef value(entry);
+                if (value.starts_with_insensitive("PATH=")) search += value.drop_front(5).str();
+                else entries.emplace_back(entry);
+            }
+            FreeEnvironmentStringsA(environment);
+        }
+        entries.push_back(std::move(search));
+        const std::vector<llvm::StringRef> environment(entries.begin(), entries.end());
+        return llvm::sys::ExecuteAndWait(path, arguments, environment, {}, 0, 0, &error);
+    }
+#endif
+    return llvm::sys::ExecuteAndWait(path, arguments, std::nullopt, {}, 0, 0, &error);
+}
+
 int LlvmBackend::run_executable(const std::string& path, std::string& error_out) {
-    return llvm::sys::ExecuteAndWait(path, {path}, std::nullopt, {}, 0, 0, &error_out);
+    return execute_native_program(path, {path}, error_out);
 }
 
 bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
@@ -5296,6 +5327,150 @@ static std::vector<std::string> native_runtime_libraries() {
     return {native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a"),
             native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
 }
+
+std::string LlvmBackend::shared_library_suffix() {
+#if defined(__APPLE__)
+    return ".dylib";
+#elif defined(_WIN32)
+    return ".dll";
+#else
+    return ".so";
+#endif
+}
+
+std::string LlvmBackend::shared_runtime_library() {
+    namespace fs = std::filesystem;
+    const auto executable = fs::path(executable_directory());
+    const auto filename = fs::path(KEEL_RT_SHARED_PATH).filename();
+    const auto cache = build::GlobalCacheLayout(build::resolve_global_cache_root());
+    for (const auto& directory : {executable, executable.parent_path() / "lib",
+                                 cache.runtime_path(llvm::sys::getDefaultTargetTriple()),
+                                 cache.root() / "rt", fs::path(KEEL_RT_SHARED_PATH).parent_path()}) {
+        std::error_code error;
+        const auto candidate = directory / filename;
+        if (!directory.empty() && fs::is_regular_file(candidate, error)) {
+#if defined(_WIN32)
+            const auto import = directory / fs::path(KEEL_RT_SHARED_LINK_PATH).filename();
+            if (!fs::is_regular_file(import, error)) continue;
+#endif
+            return fs::absolute(candidate).string();
+        }
+    }
+    return {};
+}
+
+bool LlvmBackend::wants_dynamic_runtime(const CodegenOptions& opts) noexcept {
+    return opts.linkage != LinkageMode::Static && !opts.release_opt && opts.opt_level <= 0;
+}
+
+namespace {
+
+bool validate_dynamic_inputs(const std::vector<std::string>& inputs, std::string& error) {
+    namespace fs = std::filesystem;
+    for (const auto& input : inputs) {
+        const auto filename = fs::path(input).filename().string();
+        const bool runtime_name = filename.starts_with("libkeel_rt.") ||
+            filename.starts_with("keel_rt.") || filename.starts_with("libkeel_rt_core.") ||
+            filename.starts_with("libkeel_rt_sys.") || filename.starts_with("libkeel_rt_compact.") ||
+            input == "-lkeel_rt";
+        if (!runtime_name && filename == std::filesystem::path(KEEL_RT_SHARED_LINK_PATH).filename()) {
+            std::error_code error;
+            if (fs::equivalent(input, (fs::path(LlvmBackend::shared_runtime_library()).parent_path() /
+                                     filename), error)) continue;
+        }
+        // Also reject copied/renamed archives by their defined runtime ABI.
+        bool contains_runtime = false;
+        if (!runtime_name) {
+            const auto buffer = llvm::MemoryBuffer::getFile(input, false, false);
+            if (!buffer) continue;
+            if (llvm::identify_magic((*buffer)->getBuffer()) != llvm::file_magic::archive) continue;
+            auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
+            if (!archive) {
+                error = llvm::toString(archive.takeError());
+                return false;
+            }
+            for (const auto& symbol : (*archive)->symbols()) {
+                const auto name = symbol.getName();
+                if (name == "keel_rt_domain_boot" || name == "_keel_rt_domain_boot" ||
+                    name == "keel_chunk_mgr_create" || name == "_keel_chunk_mgr_create") {
+                    contains_runtime = true;
+                    break;
+                }
+            }
+        }
+        if (runtime_name || contains_runtime) {
+            error = "dynamic link cannot embed the static Keel runtime: " + input +
+                    " (use libkeel_rt_shared to share runtime state and TLS)";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::string> native_rpaths(const CodegenOptions& opts, const std::string& shared_runtime,
+                                       const std::vector<std::string>& libraries) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> paths;
+    const auto add = [&](std::string path) {
+        if (!path.empty() && std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
+    };
+    if (!shared_runtime.empty()) {
+#if defined(__APPLE__)
+        add("@loader_path");
+#elif !defined(_WIN32)
+        add("$ORIGIN");
+#endif
+        add(fs::path(shared_runtime).parent_path().string());
+        const auto executable = fs::path(LlvmBackend::executable_directory());
+        if (!executable.empty()) add((executable.parent_path() / "lib").string());
+        const auto cache = build::resolve_global_cache_root();
+        add(fs::absolute(cache / "rt").string());
+        add(fs::absolute(cache / "cas").string());
+        for (const auto& library : libraries) {
+            const auto path = fs::path(library);
+            const auto extension = path.extension().string();
+            if (extension == LlvmBackend::shared_library_suffix() || extension == ".lib" ||
+                path.filename().string().find(".so.") != std::string::npos) {
+                std::error_code error;
+                if (fs::is_regular_file(path, error)) add(fs::absolute(path).parent_path().string());
+            }
+        }
+    }
+    for (const auto& path : opts.rpaths) add(path);
+    return paths;
+}
+
+[[maybe_unused]] void append_native_rpaths(std::vector<std::string>& args, const std::vector<std::string>& paths) {
+    for (const auto& path : paths) args.insert(args.end(), {"-rpath", path});
+}
+
+std::vector<std::string> dynamic_runtime_libraries(const std::string& shared_runtime) {
+#if defined(_WIN32)
+    const auto runtime = (std::filesystem::path(shared_runtime).parent_path() /
+                          std::filesystem::path(KEEL_RT_SHARED_LINK_PATH).filename()).string();
+#else
+    const auto& runtime = shared_runtime;
+#endif
+    return {runtime, native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
+}
+
+#if defined(_WIN32)
+bool write_native_dll_paths(const std::string& executable, const std::vector<std::string>& paths,
+                            std::string& error) {
+    const auto sidecar = executable + ".keel-dll-paths";
+    std::error_code ignored;
+    std::filesystem::remove(sidecar, ignored);
+    if (paths.empty()) return true;
+    std::ofstream file(sidecar);
+    for (const auto& path : paths) file << path << '\n';
+    file.close();
+    if (file) return true;
+    error = "cannot write DLL search paths for " + executable;
+    return false;
+}
+#endif
+
+}  // namespace
 
 static std::string find_wasm_archive(std::string_view name) {
     namespace fs = std::filesystem;
@@ -5507,11 +5682,31 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
+    const auto shared_runtime = wants_dynamic_runtime(opts) ? shared_runtime_library() : std::string{};
+    if (wants_dynamic_runtime(opts) && shared_runtime.empty() && opts.linkage == LinkageMode::Dynamic) {
+        error_out = "dynamic link requires libkeel_rt_shared";
+        return false;
+    }
+    if (!shared_runtime.empty() &&
+        (!validate_dynamic_inputs(obj_paths, error_out) || !validate_dynamic_inputs(extra_libs, error_out)))
+        return false;
+    if (shared_runtime.empty()) {
+        for (const auto& library : extra_libs) {
+            const auto name = std::filesystem::path(library).filename().string();
+            if (name.starts_with("libkeel_rt_shared.") || name.starts_with("keel_rt_shared.") ||
+                name.starts_with("libkeel_deps_")) {
+                error_out = "static link requires static Keel libraries: " + library;
+                return false;
+            }
+        }
+    }
+    const auto runtime = shared_runtime.empty() ? native_runtime_libraries()
+                                                : dynamic_runtime_libraries(shared_runtime);
+    const auto rpaths = native_rpaths(opts, shared_runtime, extra_libs);
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
     std::string compact_runtime;
-    if (optimized && !release_sidecar) {
+    if (shared_runtime.empty() && optimized && !release_sidecar) {
         const char* crash_output = std::getenv("KEEL_CRASH_OUT");
         const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
         if ((!crash_output || !*crash_output) && (!collect_counters || std::string_view(collect_counters) != "1")) {
@@ -5557,6 +5752,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         }
     }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5626,7 +5822,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "embedded lld (COFF) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
-    return true;
+    return write_native_dll_paths(exe_path, rpaths, error_out);
 #else
     const std::string scrt1 = find_first_existing({
         "/usr/lib/x86_64-linux-gnu/Scrt1.o",
@@ -5659,6 +5855,24 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     });
 
     std::vector<std::string> arg_storage;
+    if (opts.use_mold) {
+        const auto clang = llvm::sys::findProgramByName("clang", {KEEL_LLVM_TOOLS_DIR});
+        if (!clang) {
+            error_out = "mold linking requires clang";
+            return false;
+        }
+        arg_storage = {*clang, "-fuse-ld=mold", "-pie", "-Wl,--gc-sections", "-o", exe_path};
+        if (release_sidecar) arg_storage.push_back("-Wl,--build-id=sha1");
+        arg_storage.insert(arg_storage.end(), obj_paths.begin(), obj_paths.end());
+        if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+        arg_storage.insert(arg_storage.end(), extra_libs.begin(), extra_libs.end());
+        arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+        for (const auto& path : rpaths) arg_storage.push_back("-Wl,-rpath," + path);
+        arg_storage.insert(arg_storage.end(), {"-pthread", "-ldl"});
+        std::vector<llvm::StringRef> args(arg_storage.begin(), arg_storage.end());
+        return llvm::sys::ExecuteAndWait(*clang, args, std::nullopt, {}, 0, 0, &error_out) == 0 &&
+               (!release_sidecar || write_release_sidecar(exe_path, error_out));
+    }
     arg_storage.push_back("ld.lld");
     arg_storage.push_back("-pie");
     arg_storage.push_back("--eh-frame-hdr");
@@ -5674,8 +5888,12 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
-    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    for (const auto& lib : extra_libs) {
+        if (lib.starts_with("-Wl,-rpath,")) arg_storage.insert(arg_storage.end(), {"-rpath", lib.substr(11)});
+        else arg_storage.push_back(lib);
+    }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
@@ -5711,12 +5929,37 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
                                       const std::string& lib_path,
                                       std::string& error_out,
                                       const std::vector<std::string>& extra_libs) {
+    return link_shared_library(obj_paths, lib_path, error_out, extra_libs, {});
+}
+
+bool LlvmBackend::link_shared_library(const std::string& obj_path,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs,
+                                      const CodegenOptions& opts) {
+    return link_shared_library(std::vector<std::string>{obj_path}, lib_path, error_out, extra_libs, opts);
+}
+
+bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs,
+                                      const CodegenOptions& opts) {
     if (obj_paths.empty()) {
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
-    const std::string basename = std::filesystem::path(lib_path).filename().string();
+    if (!validate_dynamic_inputs(obj_paths, error_out) || !validate_dynamic_inputs(extra_libs, error_out))
+        return false;
+    const auto shared_runtime = shared_runtime_library();
+    if (shared_runtime.empty()) {
+        error_out = "shared library link requires libkeel_rt_shared";
+        return false;
+    }
+    const auto runtime = dynamic_runtime_libraries(shared_runtime);
+    const auto rpaths = native_rpaths(opts, shared_runtime, extra_libs);
+    const std::string install_name = opts.shared_install_name.empty()
+        ? std::filesystem::path(lib_path).filename().string() : opts.shared_install_name;
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -5744,11 +5987,16 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         arg_storage.push_back(sdk_path);
     }
     arg_storage.push_back("-install_name");
-    arg_storage.push_back("@rpath/" + basename);
+    arg_storage.push_back(install_name.starts_with('@') ? install_name : "@rpath/" + install_name);
     arg_storage.push_back("-dead_strip");
     arg_storage.push_back("-o");
     arg_storage.push_back(lib_path);
-    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& obj : obj_paths) {
+        if (opts.merge_package_archives)
+            arg_storage.insert(arg_storage.end(), {"-force_load", obj});
+        else
+            arg_storage.push_back(obj);
+    }
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -5758,6 +6006,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         }
     }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5794,7 +6043,9 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
             start = sep + 1;
         }
     }
-    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& obj : obj_paths) {
+        arg_storage.push_back(opts.merge_package_archives ? "/WHOLEARCHIVE:" + obj : obj);
+    }
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
@@ -5850,14 +6101,22 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-shared");
     arg_storage.push_back("--eh-frame-hdr");
     arg_storage.push_back("--gc-sections");
-    arg_storage.push_back("--exclude-libs=ALL");
+    if (!opts.merge_package_archives) arg_storage.push_back("--exclude-libs=ALL");
     arg_storage.push_back("-soname");
-    arg_storage.push_back(basename);
+    arg_storage.push_back(install_name);
     arg_storage.push_back("-o");
     arg_storage.push_back(lib_path);
     if (!crti.empty()) arg_storage.push_back(crti);
+    if (opts.merge_package_archives) arg_storage.push_back("--whole-archive");
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    if (opts.merge_package_archives) arg_storage.push_back("--no-whole-archive");
+    for (const auto& lib : extra_libs) {
+        if (lib.starts_with("-Wl,-rpath,")) arg_storage.insert(arg_storage.end(), {"-rpath", lib.substr(11)});
+        else arg_storage.push_back(lib);
+    }
+    append_native_rpaths(arg_storage, rpaths);
+    arg_storage.push_back("-z");
+    arg_storage.push_back("defs");
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
@@ -9327,6 +9586,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     const bool keep_object = keep_obj_path && *keep_obj_path;
     CodegenOptions opts;
     opts.opt_level = static_cast<int>(opt_level);
+    if (link_self_backend) opts.linkage = LinkageMode::Static;
     opts.verify_llvm = verify_llvm != 0;
     opts.shared_library = shared_library;
     opts.target_triple = target_triple;
@@ -9341,7 +9601,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         const bool ok = archive ? LlvmBackend::archive_objects(members, out_exe_path, err)
             : wasm ? LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs)
             : shared_library
-            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
+            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs, opts)
             : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs, opts);
         g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
         return ok;
@@ -9656,7 +9916,7 @@ extern "C" int64_t keel_backend_run(const char* executable, const char* const* a
     std::vector<llvm::StringRef> arguments{executable};
     for (int64_t i = 0; i < argc; ++i) arguments.emplace_back(args[i]);
     std::string error;
-    const auto code = llvm::sys::ExecuteAndWait(executable, arguments, std::nullopt, {}, 0, 0, &error);
+    const auto code = execute_native_program(executable, arguments, error);
     if (code < 0 && !error.empty()) std::cerr << "error: " << error << '\n';
     return code < 0 ? 1 : code;
 }

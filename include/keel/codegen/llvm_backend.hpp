@@ -74,6 +74,8 @@ struct EphemeralProbeOptions {
     std::unordered_map<std::string, ProbeArgument> arguments;
 };
 
+enum class LinkageMode { Auto, Dynamic, Static };
+
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
 
@@ -106,6 +108,11 @@ struct CodegenOptions {
     bool instrument_wasm_trace = false;
     std::vector<CoroFrameEvidence>* coro_frame_evidence = nullptr;
     const EphemeralProbeOptions* ephemeral_probe = nullptr;
+    LinkageMode linkage = LinkageMode::Auto;
+    std::vector<std::string> rpaths{};
+    std::string shared_install_name{};
+    bool use_mold = false;
+    bool merge_package_archives = false;
 };
 
 struct CodegenTimings {
@@ -186,6 +193,9 @@ public:
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();
+    [[nodiscard]] static std::string shared_runtime_library();
+    [[nodiscard]] static std::string shared_library_suffix();
+    [[nodiscard]] static bool wants_dynamic_runtime(const CodegenOptions& opts) noexcept;
     [[nodiscard]] static int run_executable(const std::string& path, std::string& error_out);
 
     // Optimized executables link automatic crash capture when line tables
@@ -210,6 +220,17 @@ public:
                                                   const std::string& lib_path,
                                                   std::string& error_out,
                                                   const std::vector<std::string>& extra_libs = {});
+
+    [[nodiscard]] static bool link_shared_library(const std::string& obj_path,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs,
+                                                  const CodegenOptions& opts);
+    [[nodiscard]] static bool link_shared_library(const std::vector<std::string>& obj_paths,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs,
+                                                  const CodegenOptions& opts);
 
     [[nodiscard]] static bool link_wasm(const std::vector<std::string>& obj_paths,
                                         const std::string& out_path, std::string& error_out,
