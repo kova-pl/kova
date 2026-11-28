@@ -66,30 +66,11 @@ fn ui_external_place(st: CompilerState, id: i64, projected: bool) -> bool {
     return projected && (pointee_type(st, ty) != ty || slice_is_mutable(st, ty))
 }
 
-fn ui_is_signal_setter(st: CompilerState, id: i64) -> bool {
-    if !has_receiver(st, id) { return false }
-    let receiver = pointee_type(st, ivec_get(fn_param_types(st, id), 0))
-    if !declaration_in_package(st, receiver, "x.ui", "ReactiveGraph") { return false }
-    let pos = ivec_get(st.fn_positions, id)
-    if pos < 0 { return false }
-    let name = token_text(st, pos)
-    return str_eq(name, "set_i64") || str_eq(name, "set_str") ||
-        str_eq(name, "set_bool") || str_eq(name, "set_f64")
-}
-
 fn ui_check_write_call(st: CompilerState, pos: i64, id: i64, operands: i64) {
-    let setter = ui_is_signal_setter(st, id)
-    if setter { ui_note_signal_write(st, pos) }
     if str_eq(token_text(st, pos), "create_effect") && !has_receiver(st, id) {
         ui_check_compute_argument(st, svec_get(ivec_get(operands, 0), 0))
     }
-    if !ui_view_constructing(st) || (setter && has_decl_flag(read_state_cell(st.ui_closure_mode), UI_COMPUTE)) {
-        return
-    }
-    if setter {
-        ui_subset_error(st, pos, "a write to external mutable state")
-        return
-    }
+    if !ui_view_constructing(st) { return }
     let values = ivec_get(operands, 0)
     let mutations = ivec_get(st.fn_param_mut, id)
     let params = fn_param_types(st, id)
@@ -113,13 +94,14 @@ fn ui_mark_call_closure(st: CompilerState, call: i64, owner: i64) {
     let compute = owner < 0 && str_eq(name, "create_effect")
     if !compute && !(ui_in_view(st) && (bind || (owner < 0 && str_eq(name, "memo")))) { return }
     let mut pos = cur_pos(st)
-    // Rx.bind takes the assigned slot before the snapshot closure.
-    if bind && ivec_get(st.tok_kinds, pos) != 16 && ivec_get(st.tok_kinds, pos) != 124 {
+    // Rx.bind takes the slot and tracking context before the snapshot closure.
+    if bind {
+        let mut remaining = 2
         let mut depth = 0
-        while ivec_get(st.tok_kinds, pos) != 0 {
+        while remaining > 0 && ivec_get(st.tok_kinds, pos) != 0 {
             let kind = ivec_get(st.tok_kinds, pos)
             if depth == 0 && kind == 41 { return }
-            if depth == 0 && kind == 44 { pos += 1; break }
+            if depth == 0 && kind == 44 { remaining -= 1 }
             if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
             if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
             pos += 1

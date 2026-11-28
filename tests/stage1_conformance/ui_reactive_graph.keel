@@ -1,7 +1,7 @@
 import std.mem.{MutIsland}
 import x.ui.{
     AsyncSignal, BindingHandle, BindingSlot, BindingSource, DIRTY_LAYOUT, DIRTY_PAINT,
-    EffectHandle, MemoHandle, OwnerHandle, ReactiveGraph, ReadCtx, SignalHandle, TrackCtx, WriteCtx,
+    EffectHandle, MemoHandle, OwnerHandle, ReactiveGraph, ReadCtx, Rx, SignalHandle, TrackCtx, WriteCtx,
 }
 
 @no_alloc @no_suspend
@@ -173,7 +173,7 @@ struct EffectProbe {
 
 @no_suspend fn compute_effect(graph: TrackCtx, ctx: i64) -> i64 {
     let mut p = unsafe { ptr_load[EffectProbe](ctx, 0) }
-    assert(graph.is_in_compute_phase())
+    graph.with_read(|read: ReadCtx| { assert(read.is_in_compute_phase()) })
     let previous = graph.get_i64(p.input) orelse - 1
     p.computes += 1
     unsafe { ptr_store[EffectProbe](ctx, 0, p) }
@@ -249,12 +249,14 @@ fn check_effect(mut graph: WriteCtx) {
     assert_eq(equal.writes, 2)
 
     assert(graph.set_i64(input, 200))
+    let allocs = unsafe { keel_rt_audit_alloc_total() }
     assert(graph.flush_frame())
     let changed = unsafe { ptr_load[EffectProbe](ctx, 0) }
     assert_eq(changed.computes, 3)
     assert_eq(changed.applies, 2)
     assert_eq(changed.writes, 2)
     assert(graph.flush_frame())
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs)
     assert_eq(unsafe { ptr_load[EffectProbe](ctx, 0) }.shown, 2)
     assert(graph.dispose_owner(owner))
     assert(!graph.effect_is_live(effect))
@@ -409,14 +411,8 @@ fn check_async(mut graph: WriteCtx) {
 fn join(left: String, right: String) -> String { return left ++ right }
 
 struct TextProbe {
-    source: SignalHandle,
     shown: String = "",
     writes: i64 = 0,
-}
-
-@no_suspend fn text_snapshot(graph: TrackCtx, ctx: i64) -> String {
-    let probe = unsafe { ptr_load[TextProbe](ctx, 0) }
-    return graph.get_str(probe.source) orelse ""
 }
 
 fn draw_text(slot: BindingSlot, value: String, ctx: i64) {
@@ -436,8 +432,11 @@ fn check_strings(mut graph: WriteCtx) {
     assert_eq(long.len, 26)
     let text = graph.create_str("")
     let ctx = keel_typed_alloc_raw[TextProbe](1)
-    unsafe { ptr_store[TextProbe](ctx, 0, TextProbe { source: text }) }
-    let memo = graph.create_memo_str(text_snapshot, ctx)
+    unsafe { ptr_store[TextProbe](ctx, 0, TextProbe {}) }
+    let snapshot: @no_suspend fn(TrackCtx) -> String = |cx: TrackCtx| cx.get_str(text) orelse ""
+    let memo = graph.create_memo_str(|cx: TrackCtx, _: i64| {
+        return Rx[String].bind(11, cx, snapshot).peek_once()
+    }, 0)
     assert(graph.bind_str(BindingSource.Memo(memo), 11, 2, DIRTY_LAYOUT, draw_text, ctx).is_some())
     assert(graph.peek_i64(text).is_none())
     assert(!graph.set_i64(text, 10))
@@ -456,9 +455,11 @@ fn check_strings(mut graph: WriteCtx) {
     let probe = unsafe { ptr_load[TextProbe](ctx, 0) }
     assert(probe.shown == long)
     assert_eq(probe.writes, 2)
+    let allocs = unsafe { keel_rt_audit_alloc_total() }
     assert(graph.set_str(text, short))
     assert(graph.flush_frame())
     assert((graph.refresh_memo_str(memo) orelse "") == short)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs)
     assert(graph.dispose_owner(owner))
     assert(graph.peek_str(text).is_none())
     println("24-byte String slab round-tripped short and long values")

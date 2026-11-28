@@ -90,6 +90,78 @@ def check_base_controls(temp):
     assert [d["code"] for d in diagnostics] == ["E0906"], diagnostics
 
 
+def check_reactive_capabilities(temp):
+    fixture = FIXTURES / "ui_reactive_graph.keel"
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    def rejects(name, body, code, message):
+        source = temp / f"rx_{name}.keel"
+        source.write_text("import x.ui\n" + body + "\n")
+        diagnostics = json.loads(compile_source(
+            "check", source, "--format=json", expected=1
+        ))["diagnostics"]
+        assert any(
+            d["code"] == code and message in d["message"] and d["file"] == source.name
+            for d in diagnostics
+        ), (name, diagnostics)
+
+    for token in ("TrackCtx", "ReadCtx", "WriteCtx"):
+        rejects(f"forge_{token}", f"fn probe() {{ let _ = {token} {{}} }}",
+                "E0212", f"cannot construct struct `{token}` with private field")
+
+    rejects("untracked", """
+fn probe(read: ReadCtx, signal: SignalHandle) -> Option[i64] {
+    return read.get_i64(signal)
+}
+""", "E0201", "unknown method `get_i64` on ReadCtx")
+
+    rejects("read_write", """
+fn probe(read: ReadCtx, signal: SignalHandle) {
+    let _ = read.set_i64(signal, 2)
+}
+""", "E0201", "unknown method `set_i64` on ReadCtx")
+
+    rejects("immutable_write", """
+fn probe(write: WriteCtx, signal: SignalHandle) {
+    let _ = write.set_i64(signal, 2)
+}
+""", "E0203", "requires a mutable receiver")
+
+    rejects("compute_write", """
+fn probe(mut write: WriteCtx, signal: SignalHandle) {
+    let _ = write.create_memo(|cx: TrackCtx, _: i64| {
+        let _ = cx.set_i64(signal, 2)
+        return 0
+    }, 0)
+}
+""", "E0201", "unknown method `set_i64` on TrackCtx")
+
+    rejects("alias_write", """
+fn probe(mut write: WriteCtx, signal: SignalHandle) {
+    let _ = write.create_effect(|_: TrackCtx, _: i64| {
+        let mut alias = write
+        let _ = alias.set_i64(signal, 2)
+        return 0
+    }, |_: WriteCtx, _: i64, _: i64| {}, 0)
+}
+""", "E0712", "a closure capturing an `@view` cannot escape its local scope")
+
+    rejects("copy_owner", """
+fn probe() {
+    let graph = ReactiveGraph.create()
+    let alias = graph
+    alias.destroy()
+    graph.destroy()
+}
+""", "E0713", "implicit copy of `@unique` value `graph`")
+
+    rejects("bind_without_track", """
+fn probe(read: ReadCtx) {
+    let _ = Rx[i64].bind(3, read, |_: TrackCtx| 2)
+}
+""", "E0202", "expected TrackCtx, found ReadCtx")
+
+
 def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.keel"
     source.write_text("""import x.ui
@@ -354,6 +426,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
     check_base_controls(temp)
+    check_reactive_capabilities(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
     check_call_spans(temp)
