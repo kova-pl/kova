@@ -58,7 +58,10 @@ class TraceIngestTests(unittest.TestCase):
         self.assertIsNone(events["task:101@1/0"]["peer"])
         self.assertIsNone(events["task:202@1/0"]["peer"])  # overlap, no synchronization
         self.assertIsNone(events["task:312@1/0"]["peer"])  # unmatched I/O sample
-        self.assertEqual(events["task:211@1/1"]["source"], "site:4")
+        self.assertEqual(events["task:211@1/1"]["source"],
+                         {"site_id": 4, "worker": 0, "order": "missing"})
+        self.assertTrue(all(event["source"]["order"] == "missing"
+                            for event in trace["events"]))
 
     def test_obsd_cursor_and_partial_line(self):
         sample = json.loads((FIXTURES / "obsd_trace.jsonl").read_bytes())
@@ -92,6 +95,33 @@ class TraceIngestTests(unittest.TestCase):
         report, = hunt_concurrency(trace)
         self.assertEqual(report["result"]["status"], "unknown")
         self.assertIn("capture_incomplete",
+                      {gap["code"] for gap in report["result"]["evidence"]["gaps"]})
+
+    def test_obsd_timestamps_do_not_create_task_sequence(self):
+        sample = json.loads((FIXTURES / "obsd_trace.jsonl").read_bytes())
+        sample["status"] = "ok"
+        sample["cursor"] = None
+        sample["coverage"].update(dropped=0, missing=[], shard_epochs=[])
+        sample["data"] = {
+            "history_gap": False,
+            "causal_edges": [],
+            "correlated": [
+                {"entity_id": 211, "generation": 1, "mono_ns": 100,
+                 "site_id": 4, "worker": 0, "event_kind": 258},
+                {"entity_id": 211, "generation": 1, "mono_ns": 200,
+                 "site_id": 4, "worker": 0, "event_kind": 259},
+            ],
+        }
+        first = normalize_obsd(json.dumps(sample).encode())
+        sample["data"]["correlated"][0]["mono_ns"] = 300
+        sample["data"]["correlated"][1]["mono_ns"] = 50
+        second = normalize_obsd(json.dumps(sample).encode())
+        self.assertEqual(second, first)
+        self.assertFalse(first["complete"])
+        self.assertTrue(all(event["source"]["order"] == "missing"
+                            for event in first["events"]))
+        report, = hunt_concurrency(first)
+        self.assertIn("missing_task_seq",
                       {gap["code"] for gap in report["result"]["evidence"]["gaps"]})
 
     def test_obsd_missing_lifetime_is_incomplete(self):
@@ -133,7 +163,8 @@ class TraceIngestTests(unittest.TestCase):
         events = trace["events"]
         self.assertEqual([(e["task"], e["seq"]) for e in events],
                          [("task:7@1", 0), ("task:7@1", 1), ("task:7@2", 0), ("task:7@2", 1)])
-        self.assertTrue(all(e["kind"] == "task_suspend" and e["source"] == "site:13"
+        self.assertTrue(all(e["kind"] == "task_suspend"
+                            and e["source"] == {"site_id": 13, "worker": 0, "order": "fifo"}
                             and e["object"] is None and e["peer"] is None for e in events))
         capture = path.read_bytes()
         self.assertEqual(normalize_flight_recorder(capture[:-1])["events"], events[:2])

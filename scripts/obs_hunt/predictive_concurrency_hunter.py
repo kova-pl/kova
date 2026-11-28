@@ -77,6 +77,11 @@ def _predecessors(edges, roots):
     return result
 
 
+def _order_evidenced(event):
+    source = event.get("source")
+    return not (isinstance(source, dict) and source.get("order") in {"missing", "unknown"})
+
+
 @dataclass(frozen=True)
 class Check:
     kind: str
@@ -118,6 +123,8 @@ class Schedule:
         for event_id, event in self.events.items():
             self.events_by_task[event["task"]].append(event_id)
             kind, obj, peer = event["kind"], event["object"], event["peer"]
+            if not _order_evidenced(event):
+                self.gap("missing_task_seq", event_id, "seq")
             if kind not in _SUPPORTED:
                 self.gap("unsupported_event", event_id, "kind")
             if kind in _RESOURCE and obj is None:
@@ -150,7 +157,8 @@ class Schedule:
             if len(events) > 1:
                 self.gap("channel_protocol_outside_bound", events[1], "object")
         for events in self.events_by_task.values():
-            self.edges.update(zip(events, events[1:]))
+            if all(_order_evidenced(self.events[event_id]) for event_id in events):
+                self.edges.update(zip(events, events[1:]))
             self._locks(events)
         cross_task_sources = {first for first, second in self.edges
                               if self.events[first]["task"] != self.events[second]["task"]}

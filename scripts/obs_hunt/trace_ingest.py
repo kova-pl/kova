@@ -32,6 +32,13 @@ _SEMANTIC = (
 )
 _WIRE_HEADER = struct.Struct("<IHHIIQII")
 _RING_RECORD = struct.Struct("<QQQIIIHHQQQ")
+_PRODUCER_RECORD_VERSION_MASK = 0xF000
+_PRODUCER_RECORD_VERSION_1 = 0x1000
+_SEMANTIC_DOMAIN = {
+    0x100: "task", 0x101: "task",
+    0x102: "lock", 0x103: "lock", 0x104: "lock", 0x105: "lock",
+    0x106: "io", 0x107: "io",
+}
 
 
 def _string(value):
@@ -71,6 +78,11 @@ def _trace(producer, version, build_id, complete, events):
 
 def _event(event_id, task, seq, kind, obj=None, peer=None, source=None):
     return dict(id=event_id, task=task, seq=seq, kind=kind, object=obj, peer=peer, source=source)
+
+
+def _source(site, worker, order):
+    """Preserve backend identity without claiming an unevidenced task order."""
+    return {"site_id": site, "worker": worker, "order": order}
 
 
 def _qualified(domain, identifier, generation):
@@ -119,7 +131,8 @@ def normalize_obsd(contents):
         raise ValueError("missing obsd causal-slice response")
     build_id = pages[0]["build_id"]
     window = pages[0]["coverage"]["window"]
-    samples, objects, peers = set(), {}, {}
+    samples, sample_index, objects, peers = set(), {}, {}, {}
+    producer_seqs, invalid_seqs = {}, set()
     seen_correlated = set()
 
     def retain(sample, obj=None):
@@ -127,7 +140,17 @@ def normalize_obsd(contents):
         # repeated as the endpoint of more than one rendered edge.
         key = tuple(sample[field] for field in (
             "entity_id", "generation", "mono_ns", "site_id", "worker", "event_kind"))
+        if key not in samples:
+            sample_index[key] = len(sample_index)
         samples.add(key)
+        if "seq" in sample:
+            seq = sample["seq"]
+            if type(seq) is not int or seq < 0:
+                invalid_seqs.add(key)
+            elif key in producer_seqs and producer_seqs[key] != seq:
+                invalid_seqs.add(key)
+            else:
+                producer_seqs[key] = seq
         if obj is not None:
             if key in objects and objects[key] != obj:
                 raise ValueError("conflicting object identities for obsd event")
@@ -187,15 +210,26 @@ def normalize_obsd(contents):
         by_task[task].append(key)
 
     for task, keys in sorted(by_task.items()):
-        ordered = sorted(keys, key=lambda key: key[2:])
-        # The JSON has no sequence or worker-ring position. Use the task's
-        # own monotonic clock samples, and report equal-time ties as a gap.
-        complete &= len({key[2] for key in ordered}) == len(ordered)
-        for seq, key in enumerate(ordered):
+        explicit = all(key in producer_seqs and key not in invalid_seqs for key in keys)
+        if explicit:
+            explicit = len({producer_seqs[key] for key in keys}) == len(keys)
+        if explicit:
+            ordered = sorted(keys, key=lambda key: (producer_seqs[key], sample_index[key]))
+            order = "producer"
+        else:
+            # CausalSlice v1 has no task sequence. A native timestamp locates
+            # an event but does not establish task-local order, so keep a
+            # deterministic presentation order only and mark the sequence as
+            # unresolved for the hunter.
+            ordered = sorted(keys, key=lambda key: (
+                key[3], key[4], key[5], key[0], key[1], sample_index[key]))
+            order = "missing"
+        for fallback_seq, key in enumerate(ordered):
+            seq = producer_seqs[key] if explicit else fallback_seq
             event_id = f"{task}/{seq}"
             ids[key] = event_id
             events[key] = _event(event_id, task, seq, _native_kind(key[5]),
-                                 objects.get(key), source=f"site:{key[3]}")
+                                 objects.get(key), source=_source(key[3], key[4], order))
     for after, before in peers.items():
         if after == before:
             complete = False
@@ -216,6 +250,7 @@ def normalize_flight_recorder(contents):
     offset = 0
     build_id = None
     records = defaultdict(list)
+    record_order = 0
     while offset < len(contents):
         if len(contents) - offset < _WIRE_HEADER.size:
             break
@@ -249,26 +284,37 @@ def normalize_flight_recorder(contents):
             for record in page:
                 _, entity, _, generation, *_ = record
                 task = _qualified("task", entity, generation)
-                records[task or f"unknown-task:{len(records)}"].append(record)
+                records[task or f"unknown-task:{len(records)}"].append((record_order, record))
+                record_order += 1
 
     if build_id is None:
         raise ValueError("missing flight recorder build manifest")
     events = []
     io_matches = defaultdict(lambda: ([], []))
     for task, task_records in sorted(records.items()):
-        if len({record[5] for record in task_records}) > 1:
-            # The ring is FIFO on each worker. Migrated tasks only have
-            # local monotonic samples for merging across worker rings.
-            task_records.sort(key=lambda record: record[0])
-        for seq, record in enumerate(task_records):
-            _, _, request, _, site, _, kind, _, obj_id, epoch, _ = record
-            domain = {0x100: "task", 0x101: "task",
-                      0x102: "lock", 0x103: "lock", 0x104: "lock", 0x105: "lock",
-                      0x106: "io", 0x107: "io"}.get(kind)
+        producer = [((raw[7] & _PRODUCER_RECORD_VERSION_MASK) == _PRODUCER_RECORD_VERSION_1)
+                    for _, raw in task_records]
+        if all(producer):
+            explicit = len({raw[10] for _, raw in task_records}) == len(task_records)
+            ordered = sorted(task_records, key=lambda item: item[1][10]) if explicit else task_records
+            order = "producer" if explicit else "missing"
+        else:
+            workers = {raw[5] for _, raw in task_records}
+            # A worker ring is FIFO. A migrated task spread across worker
+            # rings has no evidence for a total timestamp order.
+            ordered = task_records
+            explicit = not any(producer) and len(workers) == 1
+            order = "fifo" if explicit else "missing"
+        for fallback_seq, (_, record) in enumerate(ordered):
+            _, _, request, _, site, worker, kind, flags, obj_id, epoch, value = record
+            producer_record = (flags & _PRODUCER_RECORD_VERSION_MASK) == _PRODUCER_RECORD_VERSION_1
+            seq = value if producer_record and explicit else fallback_seq
+            domain = _SEMANTIC_DOMAIN.get(kind) if producer_record else None
             obj = _qualified(domain, obj_id, epoch) if domain else None
-            event = _event(f"{task}/{seq}", task, seq, _native_kind(kind), obj, source=f"site:{site}")
+            event = _event(f"{task}/{seq}", task, seq, _native_kind(kind), obj,
+                           source=_source(site, worker, order))
             events.append(event)
-            if kind in (0x106, 0x107) and obj is not None and request:
+            if producer_record and kind in (0x106, 0x107) and obj is not None and request:
                 io_matches[(obj, request)][kind - 0x106].append(event)
     for sends, receives in io_matches.values():
         if len(sends) == len(receives) == 1:
