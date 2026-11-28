@@ -194,10 +194,11 @@ void test_zones(const Commands& cmd) {
 
     // A fresh hot tier reuses frontend data and CGUs from the sealed base.
     const auto pack = cmd.folder / "base.kpk";
+    const auto hydrated_hot = cmd.folder / "fresh-hot";
     cmd.keel({"cache", "seal", pack.string(), "--project", project.string()});
     {
         const Environment base_pack("KEEL_BASE_CACHE_DIRS", pack);
-        const Environment fresh_hot("KEEL_HOT_CACHE_DIR", cmd.folder / "fresh-hot");
+        const Environment fresh_hot("KEEL_HOT_CACHE_DIR", hydrated_hot);
         const auto warm_json = build();
         const auto warm = keel::sema::JsonReader(warm_json).read();
         check(warm.at("frontend_whole_hits").number<uint64_t>().value_or(0) == 1 &&
@@ -206,14 +207,15 @@ void test_zones(const Commands& cmd) {
               "real compiler loads frontend and CGU hits from KPK1");
     }
 
-    fs::path cgu;
-    for (const auto& file : fs::recursive_directory_iterator(hot / "cas")) {
+    fs::path relative_cgu;
+    for (const auto& file : fs::recursive_directory_iterator(hydrated_hot / "cas")) {
         if (file.path().extension() == ".o" && file.path().filename().string().starts_with("cgu-")) {
-            cgu = file.path();
+            relative_cgu = file.path().lexically_relative(hydrated_hot);
             break;
         }
     }
-    check(!cgu.empty(), "cold build produced a CGU object");
+    check(!relative_cgu.empty(), "the main build hydrated a CGU object");
+    const auto cgu = hot / relative_cgu;
     const auto cgu_bytes = load(cgu);
     publish_cache_file(cgu, "truncated", false);
     const auto corrupt_pack = cmd.folder / "corrupt-cgu.kpk";
@@ -226,7 +228,7 @@ void test_zones(const Commands& cmd) {
         const auto repaired = keel::sema::JsonReader(build()).read();
         check(repaired.at("cgu_hits").number<uint64_t>().value_or(0) == 3 &&
               repaired.at("cgu_misses").number<uint64_t>().value_or(0) == 1 &&
-              load(repair_hot / cgu.lexically_relative(hot)) == cgu_bytes,
+              load(repair_hot / relative_cgu) == cgu_bytes,
               "sealing a truncated CGU does not turn it into a hit on a fresh hot tier");
     }
 
