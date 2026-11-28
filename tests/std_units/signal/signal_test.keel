@@ -2,7 +2,7 @@ package signal_unit
 
 import std.signal.{ShutdownSignal, Signal, SignalErr, signal_from_num, signal_name, signal_to_num}
 import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 
 @cfg(target_os: "macos")
 fn usr_numbers() -> (i64, i64) { return (30, 31) }
@@ -204,7 +204,7 @@ test "closing a subscription wakes its pending waiter" {
     let manager = TaskMgr.local(2)
     defer manager.destroy()
     manager.spawn(move || {
-        closed.set(match watcher.wait_timeout_ms(2000) {
+        closed.set(match watcher.wait() {
             Err(error) => error == SignalErr.Closed,
             Ok(_) => false,
         })
@@ -222,7 +222,7 @@ test "closing a subscription wakes its pending waiter" {
     assert_msg(closed.get(), "closing must wake the first waiter with Closed")
 }
 
-test "cancellation interrupts an untimed wait" {
+test "an already canceled task cannot wait for a signal" {
     let watcher = ShutdownSignal.watch() catch |_| {
         assert_msg(false, "could not subscribe for cancellation")
         return
@@ -246,6 +246,35 @@ test "cancellation interrupts an untimed wait" {
         Ok(_) => {},
         Err(_) => assert_msg(false, "wait must report Canceled"),
     }
+    trigger(watcher, Signal.SigTerm)
+    expect_delivery(watcher, Signal.SigTerm)
+}
+
+test "cancellation wakes a pending signal waiter" {
+    let watcher = ShutdownSignal.watch() catch |_| {
+        assert_msg(false, "could not subscribe for pending cancellation")
+        return
+    }
+    defer watcher.close()
+    let canceled = Mutex[bool].create(false)
+    defer canceled.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    scope.spawn(move || {
+        canceled.set(match watcher.wait() {
+            Err(error) => error == SignalErr.Canceled,
+            Ok(_) => false,
+        })
+    }) catch |_| { assert_msg(false, "could not spawn pending waiter") }
+    manager.spawn(move || {
+        // The first task parks on the local scheduler before this task runs.
+        expect_error(watcher.wait_timeout_ms(0), SignalErr.Busy, "wait must be pending before cancellation")
+        scope.cancel()
+    }) catch |_| { assert_msg(false, "could not spawn canceling task") }
+    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "pending wait did not finish after cancellation")
+    assert_msg(canceled.get(), "cancellation must wake the waiter with Canceled")
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
 }
