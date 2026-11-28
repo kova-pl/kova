@@ -11,9 +11,12 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -1157,6 +1160,156 @@ def test_cancellation_wins_during_check_computation() -> None:
     assert result["error"]["code"] == "E_CANCELLED"
     assert engine.published_revision is None
     assert engine.state()["head_snapshot_id"] == opened["snapshot_id"]
+
+
+@contextmanager
+def paused_computation(
+    engine: engine_module.CompilerQueryEngine,
+    call: dict[str, Any],
+    method: str,
+) -> Iterator[
+    tuple[engine_module.OperationRecord, Future[dict[str, Any]], ThreadPoolExecutor]
+]:
+    record = engine.submit(call).record
+    assert record is not None
+    started = threading.Event()
+    release = threading.Event()
+    compute = getattr(engine, method)
+
+    def pause_once(*args: Any, **kwargs: Any) -> Any:
+        if not started.is_set():
+            started.set()
+            assert release.wait(10), "test did not release the computation"
+        return compute(*args, **kwargs)
+
+    with (
+        patch.object(engine, method, pause_once),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        running = pool.submit(engine.run, record, delay_ms=0)
+        try:
+            assert started.wait(3), f"{call['op']} did not reach {method}"
+            assert record.state == "running"
+            yield record, running, pool
+        finally:
+            release.set()
+
+
+def assert_cancelled_during_computation(
+    engine: engine_module.CompilerQueryEngine,
+    call: dict[str, Any],
+    method: str,
+) -> None:
+    before = engine.state()
+    cancel = request(
+        "cancel",
+        "req:cancel-during-computation",
+        0x140,
+        {
+            "target_request_id": call["request_id"],
+            "target_cancellation_token": call["cancellation_token"],
+            "mode": "preemptive",
+        },
+    )
+    with paused_computation(engine, call, method) as (record, running, pool):
+        acknowledgement = pool.submit(engine.run_tool_call, cancel).result(timeout=3)
+        validate_result(acknowledgement)
+        assert acknowledgement["payload"]["state"] == "cancelled"
+        assert record.state == "cancelled"
+        assert not running.done()
+
+    result = running.result()
+    validate_result(result)
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "E_CANCELLED"
+    assert result["payload"] is None
+    assert record.state == "cancelled"
+    assert_equal(result, engine.run_tool_call(call))
+    assert engine.state() == before
+
+
+@test
+def test_cancellation_wins_during_open_snapshot_computation() -> None:
+    engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+    assert engine.run_tool_call(base_open_request())["status"] == "ok"
+    call = base_open_request("req:race-open", 0x141, workspace_revision=42)
+    assert_cancelled_during_computation(engine, call, "_make_snapshot")
+
+
+@test
+def test_cancellation_wins_during_update_overlay_computation() -> None:
+    engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+    opened, overlay, *_ = scenario_calls("seven_op_happy_path")
+    assert_equal(opened["expect"], engine.run_tool_call(opened["request"]))
+    assert_cancelled_during_computation(engine, overlay["request"], "_make_snapshot")
+
+
+@test
+def test_cancellation_wins_during_hover_or_symbols_computation() -> None:
+    steps = scenario_calls("seven_op_happy_path")
+    for query in steps[4:6]:
+        engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+        for step in steps[:2]:
+            assert_equal(step["expect"], engine.run_tool_call(step["request"]))
+        assert_cancelled_during_computation(
+            engine, query["request"], "_variant_for_text"
+        )
+
+
+@test
+def test_cancellation_wins_during_run_test_computation() -> None:
+    engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+    steps = scenario_calls("seven_op_happy_path")
+    for step in steps[:2]:
+        assert_equal(step["expect"], engine.run_tool_call(step["request"]))
+    assert_cancelled_during_computation(engine, steps[7]["request"], "_variant_for_text")
+
+
+@test
+def test_concurrent_open_rechecks_workspace_and_logical_revisions() -> None:
+    for competing_revision in (41, 42):
+        engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+        call = base_open_request("req:race-open", 0x141, workspace_revision=41)
+        competing = base_open_request("req:other-open", 0x142, competing_revision)
+        with paused_computation(engine, call, "_make_snapshot") as (_, running, pool):
+            first = pool.submit(engine.run_tool_call, competing).result(timeout=3)
+            assert first["status"] == "ok"
+            assert first["revision"] == competing_revision
+
+        result = running.result()
+        validate_result(result)
+        state = engine.state()
+        if competing_revision == 41:
+            assert result["status"] == "ok"
+            assert result["revision"] == 42
+            assert state["head_snapshot_id"] == result["snapshot_id"]
+            assert state["snapshot_count"] == 2
+        else:
+            assert result["error"]["code"] == "E_STALE_REVISION"
+            assert result["error"]["details"]["head_snapshot_id"] == first["snapshot_id"]
+            assert state["head_snapshot_id"] == first["snapshot_id"]
+            assert state["snapshot_count"] == 1
+        assert state["workspace_revision"] == competing_revision
+
+
+@test
+def test_concurrent_overlay_rechecks_head_before_commit() -> None:
+    engine = engine_module.CompilerQueryEngine(CONTRACT, cancel_window_ms=0)
+    opened, overlay, *_ = scenario_calls("seven_op_happy_path")
+    assert_equal(opened["expect"], engine.run_tool_call(opened["request"]))
+    call = overlay["request"]
+    competing = base_open_request("req:other-open", 0x142)
+    with paused_computation(engine, call, "_make_snapshot") as (_, running, pool):
+        head = pool.submit(engine.run_tool_call, competing).result(timeout=3)
+        assert head["status"] == "ok"
+        assert head["revision"] == 42
+
+    result = running.result()
+    validate_result(result)
+    assert result["error"]["code"] == "E_STALE_REVISION"
+    assert result["error"]["details"]["head_snapshot_id"] == head["snapshot_id"]
+    assert engine.state()["head_snapshot_id"] == head["snapshot_id"]
+    assert engine.state()["snapshot_count"] == 2
 
 
 @test
