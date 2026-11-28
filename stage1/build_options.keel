@@ -322,3 +322,170 @@ fn build_lower(text: String) -> String {
     }
     return buf_as_str(out)
 }
+
+fn build_word_byte(byte: i64) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || (byte >= 48 && byte <= 57)
+}
+
+fn build_package_name(value: String) -> bool {
+    return str_len(value) <= 128 && build_identifier(value) &&
+        !build_one_of(value, "_|as|break|case|catch|comptime|const|context|continue|defer|else|enum|errdefer|extern|false|fn|for|if|impl|import|island|lazy|let|match|mut|own|package|pub|return|struct|trait|true|type|unsafe|using|void|while")
+}
+
+fn build_version(text: String) -> bool {
+    let parts = build_strings(text, 46)
+    if svec_len(parts) != 3 || build_ends(text, ".") { return false }
+    let mut i = 0
+    while i < 3 {
+        let part = svec_get(parts, i)
+        if build_uint(part, 4294967295) < 0 || (str_len(part) > 1 && str_starts_with(part, "0")) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_compat_family(version: String) -> String {
+    let parts = build_strings(version, 46)
+    let major = svec_get(parts, 0)
+    if !str_eq(major, "0") { return major }
+    let minor = svec_get(parts, 1)
+    if !str_eq(minor, "0") { return "0." ++ minor }
+    return version
+}
+
+struct BuildOptionRegistry {
+    names: i64,
+    descriptions: i64,
+    types: i64,
+    defaults: i64,
+    current: i64,
+    tags: i64,
+    additive: i64,
+}
+
+fn build_option_registry() -> BuildOptionRegistry {
+    return BuildOptionRegistry { names: svec_new(), descriptions: svec_new(), types: svec_new(),
+        defaults: svec_new(), current: svec_new(), tags: ivec_new(), additive: ivec_new() }
+}
+
+fn build_option_normalize(kind: String, value: String, tags: i64) -> String {
+    if str_eq(kind, "String") { return build_quote(value) }
+    if str_eq(kind, "i64") { return build_signed_literal(value) }
+    if str_eq(kind, "bool") {
+        if build_one_of(value, "1|true") { return "true" }
+        if build_one_of(value, "0|false") { return "false" }
+        return ""
+    }
+    if str_eq(kind, "enum") {
+        let tag = if str_starts_with(value, ".") { build_tail(value, 1) } else { value }
+        if build_string_index(tags, tag) >= 0 { return "." ++ tag }
+    }
+    return ""
+}
+
+fn build_option_declare(registry: BuildOptionRegistry, name: String, description: String, kind: String,
+    initial: String, tags: i64, additive: bool) -> String {
+    if !build_package_name(name) || build_string_index(registry.names, name) >= 0 {
+        return "invalid or duplicate build option " ++ name
+    }
+    if additive && !str_eq(kind, "bool") { return "additive build options must be bool" }
+    if !str_eq(kind, "enum") && svec_len(tags) != 0 { return "enum tags require an enum option" }
+    let seen = svec_new()
+    let valid_tags = svec_new()
+    let mut i = 0
+    while i < svec_len(tags) {
+        let tag = svec_get(tags, i)
+        if !build_package_name(tag) || build_string_index(seen, tag) >= 0 {
+            return "invalid or duplicate enum tag " ++ tag
+        }
+        let _tag = svec_push(seen, tag)
+        let _valid = svec_push(valid_tags, tag)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(registry.names) {
+        let other = svec_get(registry.names, i)
+        if (str_eq(kind, "enum") && str_eq(other, "Option_" ++ name)) ||
+            (str_eq(svec_get(registry.types, i), "enum") && str_eq(name, "Option_" ++ other)) {
+            return "build option collides with a generated enum name"
+        }
+        i += 1
+    }
+    let value = build_option_normalize(kind, initial, valid_tags)
+    if str_eq(value, "") { return "invalid default for build option " ++ name }
+    let _name = svec_push(registry.names, name)
+    let _description = svec_push(registry.descriptions, description)
+    let _type = svec_push(registry.types, kind)
+    let _initial = svec_push(registry.defaults, value)
+    let _current = svec_push(registry.current, value)
+    let _tags = ivec_push(registry.tags, valid_tags)
+    let _additive = ivec_push(registry.additive, if additive { 1 } else { 0 })
+    return ""
+}
+
+fn build_option_apply(registry: BuildOptionRegistry, definition: String) -> String {
+    let equal = build_find_byte(definition, 61, 0)
+    let name = str_slice(definition, 0, equal)
+    let index = build_string_index(registry.names, name)
+    if index < 0 { return "unknown build option -D" ++ name }
+    let kind = svec_get(registry.types, index)
+    let raw = if equal == str_len(definition) { "true" } else { build_tail(definition, equal + 1) }
+    if equal == str_len(definition) && !str_eq(kind, "bool") { return "missing value for -D" ++ name }
+    let value = build_option_normalize(kind, raw, ivec_get(registry.tags, index))
+    if str_eq(value, "") { return "option " ++ name ++ " expects " ++ kind }
+    svec_set(registry.current, index, value)
+    return ""
+}
+
+fn build_option_names(registry: BuildOptionRegistry) -> i64 {
+    let ordered = svec_new()
+    let mut i = 0
+    while i < svec_len(registry.names) {
+        build_sorted_insert(ordered, svec_get(registry.names, i))
+        i += 1
+    }
+    return ordered
+}
+
+fn build_option_help(registry: BuildOptionRegistry) -> String {
+    let out = buf_new()
+    let sorted = build_option_names(registry)
+    let mut i = 0
+    while i < svec_len(sorted) {
+        let name = svec_get(sorted, i)
+        let index = build_string_index(registry.names, name)
+        let kind = svec_get(registry.types, index)
+        buf_push_str(out, "  -D" ++ name ++ "=<" ++ kind ++ ">  " ++ svec_get(registry.descriptions, index) ++
+            " (default: " ++ svec_get(registry.defaults, index) ++ ")\n")
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_option_module(registry: BuildOptionRegistry) -> String {
+    let out = buf_new()
+    buf_push_str(out, "package build_cfg\n")
+    let sorted = build_option_names(registry)
+    let mut i = 0
+    while i < svec_len(sorted) {
+        let name = svec_get(sorted, i)
+        let index = build_string_index(registry.names, name)
+        let mut kind = svec_get(registry.types, index)
+        let mut value = svec_get(registry.current, index)
+        if str_eq(kind, "enum") {
+            kind = "Option_" ++ name
+            value = kind ++ value
+            let tags = ivec_get(registry.tags, index)
+            buf_push_str(out, "pub enum " ++ kind ++ " {\n")
+            let mut j = 0
+            while j < svec_len(tags) {
+                buf_push_str(out, "    " ++ svec_get(tags, j) ++ ",\n")
+                j += 1
+            }
+            buf_push_str(out, "}\n")
+        }
+        buf_push_str(out, "pub fn " ++ name ++ "() -> " ++ kind ++ " { return " ++ value ++ " }\n")
+        i += 1
+    }
+    return buf_as_str(out)
+}
