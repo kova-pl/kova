@@ -24,10 +24,12 @@ import std.fs.sim.{
     SimOp,
     SimOpRecord,
 }
+import std.mem.{ArenaMgr}
 import std.path.components.{PathView}
 
 extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
 extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
 
 fn empty_bytes() -> ByteBuffer {
@@ -1101,6 +1103,32 @@ fn check_directory_handle_identity() -> void {
     expect_void(fs.close_dir(stale))
 }
 
+fn check_arena_snapshot_cleanup() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let arena = ArenaMgr.create(65536)
+    with (mem: arena) {
+        let fs = expect_sim(SimFs.create_with_issuer(8140, FsCapabilities.read_write(), 42))
+        let file = expect_file(fs.open(PathView.posix("data"), OpenOptions.create_new()))
+        let root = expect_dir(fs.open_dir(PathView.posix(".")))
+        assert_eq(expect_i64(fs.write_at(file, 0, filled_bytes(65, 128))), 128)
+        expect_void(fs.sync_file(file))
+        expect_void(fs.sync_dir(root))
+        expect_void(fs.flush())
+        expect_void(fs.close_file(file))
+        expect_void(fs.close_dir(root))
+    }
+    arena.destroy()
+    assert_msg(
+        unsafe { keel_rt_audit_live_handles() } == handles,
+        "dwu-069: arena snapshot leaked heap handles",
+    )
+    assert_msg(
+        unsafe { keel_rt_audit_live_bytes() } == bytes,
+        "dwu-069: arena snapshot leaked heap bytes",
+    )
+}
+
 fn check_create_snapshot_failure() -> void {
     let handles = unsafe { keel_rt_audit_live_handles() }
     // Allow the root and the filesystem and image vectors to allocate.
@@ -1217,6 +1245,7 @@ fn check_flush_snapshot_failure() -> void {
 }
 
 fn main() -> i64 {
+    check_arena_snapshot_cleanup()
     check_create_snapshot_failure()
     check_sync_file_snapshot_failure()
     check_sync_dir_snapshot_failure()
