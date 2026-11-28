@@ -56,6 +56,7 @@ _WORD = re.compile(IDENTIFIER)
 _LINTS = {"W0101", "W0102", "W0103"}
 _ASSIGNMENT = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 _ARITHMETIC = {"+", "-", "*", "/", "%"}
+_NEWLINE_CONTINUATIONS = {".", "catch", "orelse", "else"}
 
 
 def canonical_json(value):
@@ -262,22 +263,47 @@ class Actions:
         )
 
     def prior_locals(self, index):
-        tokens = self.document.tokens
+        document = self.document
+        tokens = document.tokens
         scope = tokens[index].scope
         locals_ = {}
-        # Stay in the immediate block. A pattern binding can shadow names
-        # that this lexical scan cannot recover.
-        first = self.document.token_at(scope) if scope >= 0 else None
+        first = document.token_at(scope) if scope >= 0 else None
         if first is None:
             return locals_
-        for i in range(first + 1, index):
-            if tokens[i].scope != scope or tokens[i].text != "let":
+
+        # A local becomes visible after its initializer. In the immediate
+        # block, a semicolon or a newline that ends the statement marks it.
+        pending = None
+        in_initializer = False
+        nesting = 0
+        for i in range(first + 1, index + 1):
+            token = tokens[i]
+            if token.scope != scope:
                 continue
-            name = i + 2 if tokens[i + 1].text == "mut" else i + 1
-            if name >= index or not self.is_local(name):
-                locals_.clear()
-            else:
-                locals_[tokens[name].text] = name
+            if pending is not None and in_initializer and nesting == 0:
+                previous = tokens[i - 1]
+                ends_value = previous.kind != "punct" or previous.text in (")", "]", "}")
+                ends_line = (ends_value and token.text not in _NEWLINE_CONTINUATIONS
+                             and document.line_at(previous.span.end) < document.line_at(token.span.start))
+                if token.text == ";" or ends_line:
+                    locals_[tokens[pending].text] = pending
+                    pending = None
+            if i == index:
+                break
+
+            if token.text in ("(", "["):
+                nesting += 1
+            elif token.text in (")", "]"):
+                nesting = max(0, nesting - 1)
+            elif token.text == "let" and nesting == 0:
+                name = i + 2 if tokens[i + 1].text == "mut" else i + 1
+                pending = name if name < index and self.is_local(name) else None
+                in_initializer = False
+                if pending is None:
+                    # A pattern can shadow locals this scan cannot recover.
+                    locals_.clear()
+            elif pending is not None and token.text == "=" and nesting == 0:
+                in_initializer = True
         return locals_
 
     def refactors(self, selection):
@@ -308,7 +334,7 @@ class Actions:
             if end != -1:
                 last = document.token_at(tokens[-1].span.start)
                 following = document.tokens[last + 1:last + 2]
-                if following and following[0].text in (".", "catch", "orelse", "else"):
+                if following and following[0].text in _NEWLINE_CONTINUATIONS:
                     continue
 
             value = Span(expression[0].span.start, expression[-1].span.end)
