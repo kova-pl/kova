@@ -6,6 +6,8 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +27,7 @@ SOLVER = {
     "version": "Z3 version 5.4.1 - 64 bit",
     "options": ["-smt2", "-in"],
 }
+Z3_BINARY = os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3")
 
 
 def program_vc() -> dict:
@@ -812,6 +815,86 @@ class BatchVerdictTests(unittest.TestCase):
         )
         self.assertEqual(batch.exit_code, 0)
         self.assertTrue(batch.ok)
+
+
+class DemoRunnerTests(unittest.TestCase):
+    def test_runner_has_no_python_z3_binding_import(self):
+        source = (
+            REPO_ROOT / "scripts" / "obs_hunt" / "run_all_demos.py"
+        ).read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"(?m)^\s*(?:import\s+z3|from\s+z3\b)", source)
+        )
+
+    @unittest.skipUnless(
+        Path(Z3_BINARY).is_file(),
+        f"real Z3 executable not found at {Z3_BINARY}",
+    )
+    def test_module_demo_passes_with_expected_verdicts(self):
+        env = os.environ.copy()
+        env["RFC12_Z3"] = Z3_BINARY
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.obs_hunt.run_all_demos",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(
+            process.returncode,
+            0,
+            msg=f"stdout:\n{process.stdout}\nstderr:\n{process.stderr}",
+        )
+        report = json.loads(process.stdout)
+        actual = {case["name"]: case["actual"] for case in report["cases"]}
+        self.assertEqual(
+            actual,
+            {
+                "guarded_slice": "proved",
+                "boundary_countermodel": "countermodel",
+                "bounded_no_witness": "no_witness_within_bound",
+                "bounded_witness": "witness",
+            },
+        )
+        self.assertEqual(report["batch"]["exit_code"], 1)
+        self.assertTrue(report["batch"]["ok"])
+        self.assertEqual(
+            {item["name"] for item in report["fail_closed_checks"]},
+            {"empty_vc_set", "unknown_result", "smt_error"},
+        )
+        self.assertEqual(len(report["integrations"]), 4)
+
+    @unittest.skipUnless(
+        Path(Z3_BINARY).is_file(),
+        f"real Z3 executable not found at {Z3_BINARY}",
+    )
+    def test_direct_script_entrypoint_passes(self):
+        env = os.environ.copy()
+        env["RFC12_Z3"] = Z3_BINARY
+        script = REPO_ROOT / "scripts" / "obs_hunt" / "run_all_demos.py"
+        process = subprocess.run(
+            [sys.executable, str(script), "--skip-integration"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(
+            process.returncode,
+            0,
+            msg=f"stdout:\n{process.stdout}\nstderr:\n{process.stderr}",
+        )
+        self.assertIn("PASS in", process.stdout)
+        self.assertIn("expected=countermodel", process.stdout)
 
 
 if __name__ == "__main__":
