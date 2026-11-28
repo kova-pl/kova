@@ -321,7 +321,7 @@ if(UNIX)
 endif()
 
 # 1. common: Source, Span, DiagEngine, Arena
-add_library(keel_common STATIC src/common/diag.cpp)
+add_library(keel_common STATIC src/common/diag.cpp src/common/token_kind.cpp)
 target_include_directories(keel_common PUBLIC include)
 keel_enable_warnings(keel_common)
 
@@ -350,8 +350,8 @@ if(KEEL_LEGACY_STAGE0)
     keel_enable_warnings(keel_ir)
 endif()
 
-# 4. ir: Typed Mid-level IR, LIFO defer/context lowering & error union widening
-add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
+# 4. Shared KIR analysis for codegen and the legacy lowerer
+add_library(keel_ir_analysis STATIC src/kir/analysis.cpp)
 target_link_libraries(keel_ir_analysis PUBLIC keel_common)
 keel_enable_warnings(keel_ir_analysis)
 
@@ -553,7 +553,10 @@ target_compile_definitions(keel_host_driver PRIVATE KEEL_HOST_ONLY=1)
 target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs)
 
 if(KEEL_LEGACY_STAGE0)
-    add_library(keel_driver STATIC ${_keel_host_driver_sources} src/driver/loader.cpp)
+    add_library(keel_driver STATIC ${_keel_host_driver_sources}
+        src/driver/c_interop_stage0.cpp
+        src/driver/loader.cpp
+    )
     target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_ir keel_comptime PRIVATE keel_obs)
 endif()
 

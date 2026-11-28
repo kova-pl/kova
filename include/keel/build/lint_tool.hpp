@@ -294,7 +294,7 @@ private:
     std::streambuf* original_;
 };
 
-inline void write_profiled_lint_text(std::ostream& out, const sema::Json& report) {
+inline void write_profiled_lint_text(std::ostream& out, const common::Json& report) {
     for (const auto key : {"errors", "warnings"}) {
         for (const auto& item : report.at(key).items()) {
             out << display_path(item.at("file").text()) << ':' << item.at("line").source << ':'
@@ -366,7 +366,7 @@ static inline int run_lint_cli(int argc, char** argv) {
         return status;
     }
 
-    const auto report = sema::JsonReader(text).read();
+    const auto report = common::JsonReader(text).read();
     std::vector<std::string> files;
     for (const auto& target : report.at("targets").items()) files.push_back(target.at("path").text());
     auto attribution = detail::load_profile_attribution(options, files);

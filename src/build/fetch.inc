@@ -324,7 +324,7 @@ Lockfile decode_fetch_lock(const std::string& text) {
     // Every other field is still checked by the v1 codec.
     std::string validation = text;
     std::map<std::string, std::string> originals;
-    const auto json = sema::JsonReader(text).read();
+    const auto json = common::JsonReader(text).read();
     const auto& entries = json.at("packages").items();
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
         const auto& field = it->at("url");

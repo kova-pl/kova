@@ -1,4 +1,4 @@
-    llvm::Value* evacuate_value(llvm::Value* value, sema::SemTypeId type) {
+    llvm::Value* evacuate_value(llvm::Value* value, kir::SemTypeId type) {
         if (!tp_.contains_island_buffer(type)) return value;
         auto found = evacuation_helpers_.find(type);
         if (found == evacuation_helpers_.end()) {
@@ -23,7 +23,7 @@
     }
 
     void evacuate_range(llvm::Value* source, llvm::Value* destination, llvm::Value* length,
-                        sema::SemTypeId element, uint64_t stride) {
+                        kir::SemTypeId element, uint64_t stride) {
         auto* type = llvm_type(element);
         if (type->isVoidTy() || llvm_mod_->getDataLayout().getTypeStoreSize(type).isZero()) return;
         const auto align = natural_alignment(type);
@@ -47,7 +47,7 @@
         builder_.SetInsertPoint(end);
     }
 
-    llvm::Value* evacuate_vec(llvm::Value* value, sema::SemTypeId element) {
+    llvm::Value* evacuate_vec(llvm::Value* value, kir::SemTypeId element) {
         auto* source = extract_field(value, 0);
         emit_trap_branch(builder_.CreateIsNull(source), "invalid source Vec");
         auto* length = island_runtime("keel_typed_buf_len", i64_ty(), {source});
@@ -71,7 +71,7 @@
         return builder_.CreateInsertValue(value, copied, {0});
     }
 
-    llvm::Value* evacuate_collection(llvm::Value* source, const sema::StructTypeSem& collection,
+    llvm::Value* evacuate_collection(llvm::Value* source, const kir::StructTypeSem& collection,
                                       std::string_view insert) {
         const auto method = [&](std::string_view name, llvm::ArrayRef<llvm::Value*> args) {
             return builder_.CreateCall(fn_map_.at(collection.name + "__" + std::string(name)), args);
@@ -105,13 +105,13 @@
         return destination;
     }
 
-    llvm::Value* evacuate_wrapped(llvm::Value* value, sema::SemTypeId yes, sema::SemTypeId no) {
+    llvm::Value* evacuate_wrapped(llvm::Value* value, kir::SemTypeId yes, kir::SemTypeId no) {
         auto* slot = create_entry_alloca(value->getType(), "copy.result");
         auto* yes_branch = llvm::BasicBlock::Create(ctx_, "copy.present", cur_llvm_fn_);
         auto* no_branch = llvm::BasicBlock::Create(ctx_, "copy.absent", cur_llvm_fn_);
         auto* end = llvm::BasicBlock::Create(ctx_, "copy.end", cur_llvm_fn_);
         builder_.CreateCondBr(builder_.CreateExtractValue(value, 0), yes_branch, no_branch);
-        const auto copy = [&](llvm::BasicBlock* block, sema::SemTypeId type, unsigned index) {
+        const auto copy = [&](llvm::BasicBlock* block, kir::SemTypeId type, unsigned index) {
             builder_.SetInsertPoint(block);
             llvm::Value* result = value;
             if (tp_.contains_island_buffer(type)) {
@@ -128,7 +128,7 @@
     }
 
     llvm::Value* evacuate_tagged(llvm::Value* value,
-                                 const std::vector<std::vector<sema::SemTypeId>>& variants) {
+                                 const std::vector<std::vector<kir::SemTypeId>>& variants) {
         auto* layout = value->getType();
         auto* slot = create_entry_alloca(layout, "copy.tagged");
         builder_.CreateStore(value, slot);
@@ -160,10 +160,10 @@
         return builder_.CreateLoad(layout, slot);
     }
 
-    llvm::Value* evacuate_layout(llvm::Value* value, sema::SemTypeId type) {
+    llvm::Value* evacuate_layout(llvm::Value* value, kir::SemTypeId type) {
         if (german_text(type)) return evacuate_text(value);
         const auto& kind = tp_.get(type).kind;
-        if (const auto* structure = std::get_if<sema::StructTypeSem>(&kind)) {
+        if (const auto* structure = std::get_if<kir::StructTypeSem>(&kind)) {
             if (structure->defining_pkg == "std.bytes" && structure->name == "Bytes") {
                 auto* source = extract_field(value, 0);
                 emit_trap_branch(builder_.CreateIsNull(source), "invalid source byte buffer");
@@ -174,7 +174,7 @@
             if (tp_.heap_collection(type)) {
                 if (structure->generic_name == "Vec")
                     return evacuate_vec(value, structure->type_arguments.front());
-                if (const auto insert = sema::evacuation_insert_method(structure->generic_name); !insert.empty())
+                if (const auto insert = kir::evacuation_insert_method(structure->generic_name); !insert.empty())
                     return evacuate_collection(value, *structure, insert);
             }
             auto* layout = value->getType();
@@ -189,7 +189,7 @@
             }
             return builder_.CreateLoad(layout, slot);
         }
-        if (const auto* array = std::get_if<sema::FixedArraySem>(&kind)) {
+        if (const auto* array = std::get_if<kir::FixedArraySem>(&kind)) {
             auto* layout = value->getType();
             auto* slot = create_entry_alloca(layout, "copy.array");
             builder_.CreateStore(value, slot);
@@ -197,14 +197,14 @@
             evacuate_range(slot, slot, builder_.getInt64(array->length), array->element, stride);
             return builder_.CreateLoad(layout, slot);
         }
-        if (const auto* option = std::get_if<sema::OptionTypeSem>(&kind))
-            return evacuate_wrapped(value, option->inner, sema::kInvalidType);
-        if (const auto* result = std::get_if<sema::ResultTypeSem>(&kind))
+        if (const auto* option = std::get_if<kir::OptionTypeSem>(&kind))
+            return evacuate_wrapped(value, option->inner, kir::kInvalidType);
+        if (const auto* result = std::get_if<kir::ResultTypeSem>(&kind))
             return evacuate_wrapped(value, result->ok, result->err);
-        std::vector<std::vector<sema::SemTypeId>> variants;
-        if (const auto* enumeration = std::get_if<sema::EnumTypeSem>(&kind)) {
+        std::vector<std::vector<kir::SemTypeId>> variants;
+        if (const auto* enumeration = std::get_if<kir::EnumTypeSem>(&kind)) {
             for (const auto& variant : enumeration->variants) variants.push_back(variant.payload_types);
-        } else if (const auto* error_union = std::get_if<sema::ErrorUnionTypeSem>(&kind)) {
+        } else if (const auto* error_union = std::get_if<kir::ErrorUnionTypeSem>(&kind)) {
             for (auto member : error_union->members) variants.push_back({member});
         }
         return evacuate_tagged(value, variants);

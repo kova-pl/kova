@@ -114,16 +114,16 @@ void render_json_string(std::string& out, std::string_view text) {
     out.push_back('"');
 }
 
-void render_json(std::string& out, const sema::Json& value) {
+void render_json(std::string& out, const common::Json& value) {
     if (std::holds_alternative<std::monostate>(value.value)) {
         out += "null";
     } else if (const auto* flag = std::get_if<bool>(&value.value)) {
         out += *flag ? "true" : "false";
-    } else if (const auto* number = std::get_if<sema::Json::Number>(&value.value)) {
+    } else if (const auto* number = std::get_if<common::Json::Number>(&value.value)) {
         out.append(number->text);
     } else if (const auto* text = std::get_if<std::string>(&value.value)) {
         render_json_string(out, *text);
-    } else if (const auto* array = std::get_if<sema::Json::Array>(&value.value)) {
+    } else if (const auto* array = std::get_if<common::Json::Array>(&value.value)) {
         out.push_back('[');
         bool first = true;
         for (const auto& item : *array) {
@@ -132,7 +132,7 @@ void render_json(std::string& out, const sema::Json& value) {
             render_json(out, item);
         }
         out.push_back(']');
-    } else if (const auto* object = std::get_if<sema::Json::Object>(&value.value)) {
+    } else if (const auto* object = std::get_if<common::Json::Object>(&value.value)) {
         out.push_back('{');
         bool first = true;
         for (const auto& [key, item] : *object) {
@@ -147,13 +147,13 @@ void render_json(std::string& out, const sema::Json& value) {
 }
 
 std::string canonicalize_json(std::string_view text) {
-    const auto root = sema::JsonReader(text).read();
+    const auto root = common::JsonReader(text).read();
     std::string out;
     render_json(out, root);
     return out;
 }
 
-std::string json_text(const sema::Json& value, std::string_view key) {
+std::string json_text(const common::Json& value, std::string_view key) {
     return value.at(key).text();
 }
 
@@ -166,7 +166,7 @@ std::string join_strings(const std::vector<std::string>& items, std::string_view
     return out;
 }
 
-std::vector<std::string> string_items(const sema::Json& array) {
+std::vector<std::string> string_items(const common::Json& array) {
     std::vector<std::string> out;
     for (const auto& item : array.items()) {
         if (const auto* text = std::get_if<std::string>(&item.value)) out.push_back(*text);
@@ -175,7 +175,7 @@ std::vector<std::string> string_items(const sema::Json& array) {
     return out;
 }
 
-std::string function_signature(const sema::Json& fn) {
+std::string function_signature(const common::Json& fn) {
     std::string signature = "pub fn " + json_text(fn, "name");
     const auto type_params = string_items(fn.at("type_params"));
     if (!type_params.empty()) signature += "[" + join_strings(type_params, ",") + "]";
@@ -185,16 +185,16 @@ std::string function_signature(const sema::Json& fn) {
     return signature;
 }
 
-std::string nominal_signature(std::string_view keyword, const sema::Json& nominal) {
+std::string nominal_signature(std::string_view keyword, const common::Json& nominal) {
     std::string signature = "pub " + std::string(keyword) + " " + json_text(nominal, "name");
     const auto type_params = string_items(nominal.at("type_params"));
     if (!type_params.empty()) signature += "[" + join_strings(type_params, ",") + "]";
     return signature;
 }
 
-std::string json_number_text(const sema::Json& value, std::string_view key) {
+std::string json_number_text(const common::Json& value, std::string_view key) {
     const auto& field = value.at(key);
-    if (const auto* number = std::get_if<sema::Json::Number>(&field.value))
+    if (const auto* number = std::get_if<common::Json::Number>(&field.value))
         return std::string(number->text);
     return {};
 }
@@ -203,7 +203,7 @@ std::string json_number_text(const sema::Json& value, std::string_view key) {
 // nominal declaration. Otherwise changing an exported struct field from i32 to
 // i64 leaves the symbol digest unchanged and a consumer can hit a stale
 // Level-2 Early Cutoff record.
-std::string type_layout_metadata(std::string_view collection, const sema::Json& item) {
+std::string type_layout_metadata(std::string_view collection, const common::Json& item) {
     std::string layout = "layout;collection=";
     layout += collection;
     layout += ";repr_c=";
@@ -219,7 +219,7 @@ std::string type_layout_metadata(std::string_view collection, const sema::Json& 
 
     layout += ";fields=[";
     const auto& layout_fields = item.at("layout");
-    const bool has_layout = std::holds_alternative<sema::Json::Array>(layout_fields.value) &&
+    const bool has_layout = std::holds_alternative<common::Json::Array>(layout_fields.value) &&
                             !layout_fields.items().empty();
     const auto& fields = has_layout ? layout_fields.items() : item.at("pub_fields").items();
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -269,7 +269,7 @@ std::string compute_symbol_digest_with_layout(ExportKind kind, std::string_view 
     return blake3_hex(framed);
 }
 
-void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymbol>& out) {
+void add_synthesized_symbols(const common::Json& summary, std::vector<ExportedSymbol>& out) {
     const auto add = [&](std::string_view key, ExportKind kind, std::string_view keyword) {
         for (const auto& item : summary.at(key).items()) {
             const auto name = json_text(item, "name");
@@ -469,8 +469,8 @@ HostBmeta finalize_bmeta(HostBmeta meta, std::string_view artifact_digest) {
 bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
     err.clear();
     try {
-        const auto root = sema::JsonReader(json).read();
-        if (!std::holds_alternative<sema::Json::Object>(root.value)) {
+        const auto root = common::JsonReader(json).read();
+        if (!std::holds_alternative<common::Json::Object>(root.value)) {
             err = "bmeta JSON root is not an object";
             return false;
         }
@@ -486,7 +486,7 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
         meta.link_fingerprint = json_text(root, "link_fingerprint");
         if (valid_hex_digest(meta.semantic_fingerprint, 16) &&
             root.at("version").number<unsigned>() == 1 &&
-            std::holds_alternative<sema::Json::Object>(summary.value)) {
+            std::holds_alternative<common::Json::Object>(summary.value)) {
             meta.semantic_fingerprint = blake3_hex(summary.source);
         }
         if (!meta.semantic_fingerprint.empty() && !valid_hex_digest(meta.semantic_fingerprint)) {
@@ -498,7 +498,7 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
             return false;
         }
         const auto& symbols = root.at("symbols");
-        if (std::holds_alternative<sema::Json::Array>(symbols.value)) {
+        if (std::holds_alternative<common::Json::Array>(symbols.value)) {
             for (const auto& item : symbols.items()) {
                 ExportedSymbol symbol;
                 symbol.kind = export_kind_from_name(json_text(item, "kind"));
@@ -523,7 +523,7 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
                 meta.symbols.push_back(std::move(symbol));
             }
         } else {
-            if (!std::holds_alternative<sema::Json::Object>(summary.value)) {
+            if (!std::holds_alternative<common::Json::Object>(summary.value)) {
                 err = "legacy bmeta is missing its summary object";
                 return false;
             }
@@ -660,9 +660,9 @@ bool encode_bmeta_bin(const HostBmeta& meta, std::string& out, std::string& err)
     } else {
         try {
             payload = canonicalize_json(meta.json_payload);
-            const auto root = sema::JsonReader(payload).read();
-            const bool legacy = std::holds_alternative<sema::Json::Object>(root.value) &&
-                                std::holds_alternative<sema::Json::Object>(root.at("summary").value);
+            const auto root = common::JsonReader(payload).read();
+            const bool legacy = std::holds_alternative<common::Json::Object>(root.value) &&
+                                std::holds_alternative<common::Json::Object>(root.at("summary").value);
             // Legacy envelopes keep their full summary losslessly; canonical v2
             // payloads are re-rendered so header and payload never disagree.
             if (!legacy) payload = render_bmeta_json(normalized);

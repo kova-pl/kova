@@ -1,5 +1,6 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/kir/ir.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/common/target.hpp"
 
@@ -167,7 +168,7 @@ LET a struct:$array.i64.2 (ARRAY_LIT $array.i64.2 (int 1))
 RET (int 0)
 ENDFN
 )KIR";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     std::string error;
     const bool parsed = keel::codegen::deserialize_kir_module(mismatch, types, module, error);
@@ -206,7 +207,7 @@ LET values struct:$array.i64.4 (ARRAY_LIT $array.i64.4 (int 4) (int 5) (int 6) (
 RET (ARRAY_GET (var values) (int 2))
 ENDFN
 )KIR";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     std::string error;
     if (!keel::codegen::deserialize_kir_module(folded, types, module, error)) {
@@ -236,7 +237,7 @@ RET (int 0)
 ENDFN
 )KIR";
 
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     std::string error;
     if (!keel::codegen::deserialize_kir_module(packed, types, module, error)) {
@@ -297,7 +298,7 @@ ATTR fn run may_suspend
     const CodegenOptions opts{.opt_level = 0, .target_triple = std::string(keel::wasm32_target_triple)};
     const auto compile = [&](std::string_view kir, const std::string& object, std::string& llvm,
                              const WasmChunkLinkage* chunk = nullptr) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         KirModuleContracts contracts;
         std::string error;
@@ -460,7 +461,7 @@ EXPR (call memcpy (var dst) (var src) (var n))
 RET (call memmove (var dst) (var src) (var n))
 ENDFN
 )KIR";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     std::string error;
     if (!keel::codegen::deserialize_kir_module(kir, types, module, error)) {

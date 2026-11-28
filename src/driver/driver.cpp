@@ -2759,7 +2759,7 @@ int run_test_program(const Options& opts, const std::string& executable) {
 using BenchCounter = std::variant<uint64_t, int64_t>;
 using BenchCounters = std::map<std::string, BenchCounter, std::less<>>;
 
-BenchCounters read_bench_counters(const sema::Json& json) {
+BenchCounters read_bench_counters(const common::Json& json) {
     BenchCounters result;
     const auto read = [&]<class T>(std::string_view name) {
         const auto value = json.at(name).number<T>();
@@ -2832,7 +2832,7 @@ int run_test_json(int argc, char** argv) {
             if (!records) throw std::runtime_error("cannot open test evidence");
             std::string line;
             const auto keep_record = [&] {
-                if (!std::holds_alternative<sema::Json::Object>(sema::JsonReader(line).read().value))
+                if (!std::holds_alternative<common::Json::Object>(common::JsonReader(line).read().value))
                     throw std::runtime_error("invalid test evidence record");
                 evidence.push_back(std::move(line));
                 line.clear();
@@ -2904,11 +2904,11 @@ struct BenchResult {
 
 std::string compare_bench_baseline(const Options& opts, BenchResult& result) {
     const auto text = read_binary_file(opts.bench_baseline, 1024 * 1024);
-    const auto baseline = sema::JsonReader(text).read();
+    const auto baseline = common::JsonReader(text).read();
     const auto& metadata = baseline.at("data");
-    const bool envelope = std::holds_alternative<sema::Json::Object>(metadata.value);
+    const bool envelope = std::holds_alternative<common::Json::Object>(metadata.value);
     const auto& limits = envelope ? metadata.at("logical_counters") : baseline.at("logical_counters");
-    const auto* fields = std::get_if<sema::Json::Object>(&limits.value);
+    const auto* fields = std::get_if<common::Json::Object>(&limits.value);
     if (!fields || fields->empty()) throw std::runtime_error("baseline requires a logical_counters object");
     if (envelope && (baseline.at("schema_version").number<int>() != 1 ||
                      metadata.at("fixture_digest").text() != result.fixture_digest ||
@@ -3073,7 +3073,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
             result.latency.push_back(static_cast<uint64_t>(elapsed));
             try {
                 const auto snapshot = read_binary_file(counters, 64 * 1024);
-                const auto json = sema::JsonReader(snapshot).read();
+                const auto json = common::JsonReader(snapshot).read();
                 auto sample = read_bench_counters(json.at("logical_counters"));
                 if (result.logical_samples++ == 0) result.counters = std::move(sample);
                 else {
@@ -3343,7 +3343,7 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
     return out;
 }
 
-std::vector<std::string> json_strings(const sema::Json& value) {
+std::vector<std::string> json_strings(const common::Json& value) {
     std::vector<std::string> out;
     for (const auto& item : value.items()) out.push_back(item.text());
     return out;
@@ -3351,7 +3351,7 @@ std::vector<std::string> json_strings(const sema::Json& value) {
 
 bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, std::string& error) {
     try {
-        const auto root = sema::JsonReader(bytes).read();
+        const auto root = common::JsonReader(bytes).read();
         if (root.at("format").text() != "keel.frontend.v1") {
             error = "unsupported frontend cache manifest";
             return false;
@@ -3359,7 +3359,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
         entry.key = root.at("key").text();
         entry.kir_digest = root.at("kir").text();
         const auto& shadowed_builtins = root.at("shadowed_builtins");
-        entry.patchable = std::holds_alternative<sema::Json::Array>(shadowed_builtins.value) &&
+        entry.patchable = std::holds_alternative<common::Json::Array>(shadowed_builtins.value) &&
             root.at("patchable").number<int64_t>().value_or(0) == 1;
         entry.shadowed_builtins = json_strings(shadowed_builtins);
         entry.loaded = json_strings(root.at("loaded"));
@@ -4287,7 +4287,7 @@ bool store_frontend_package(const char* name, const char* files_json,
     if (package.name.empty()) return false;
     try {
         std::unordered_set<std::string> seen_files;
-        for (const auto& item : sema::JsonReader(files_json).read().items()) {
+        for (const auto& item : common::JsonReader(files_json).read().items()) {
             auto file = canonical_package_file(*frontend_session, item.text());
             if (!file.empty() && seen_files.insert(file).second) {
                 const auto surface = frontend_session->surfaces_by_source.find(file);
@@ -4296,7 +4296,7 @@ bool store_frontend_package(const char* name, const char* files_json,
                 package.files.push_back(std::move(file));
             }
         }
-        for (const auto& item : sema::JsonReader(functions_json).read().items())
+        for (const auto& item : common::JsonReader(functions_json).read().items())
             package.functions.push_back(item.text());
     } catch (const std::exception&) {
         return false;
@@ -4336,7 +4336,7 @@ bool store_frontend_session(std::string_view kir, bool patchable, const char* sh
     FrontendCacheEntry entry;
     entry.patchable = patchable && !kir.contains("\n; @file ");
     try {
-        entry.shadowed_builtins = json_strings(sema::JsonReader(shadowed_builtins).read());
+        entry.shadowed_builtins = json_strings(common::JsonReader(shadowed_builtins).read());
     } catch (const std::exception&) {
         return false;
     }
@@ -5345,13 +5345,13 @@ const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const 
 
 namespace {
 
-const std::string& worker_string(const sema::Json& value, std::string_view field) {
+const std::string& worker_string(const common::Json& value, std::string_view field) {
     if (const auto* text = std::get_if<std::string>(&value.value);
         text && text->find('\0') == std::string::npos) return *text;
     throw std::runtime_error(std::string(field) + " must be a string without NUL bytes");
 }
 
-std::string worker_option(const sema::Json& request, std::string_view field) {
+std::string worker_option(const common::Json& request, std::string_view field) {
     const auto& value = request.at(field);
     return value.source.empty() ? std::string{} : worker_string(value, field);
 }
@@ -5376,7 +5376,7 @@ fs::path worker_project_root(const fs::path& entry, const std::string& requested
 
 class AnalysisWorker {
 public:
-    std::string check(const sema::Json& request) {
+    std::string check(const common::Json& request) {
         const auto started = std::chrono::steady_clock::now();
         const auto entry = fs::weakly_canonical(worker_path(worker_option(request, "entry"), "entry"));
         if (fs::is_directory(entry)) throw std::runtime_error("entry must be a source file");
@@ -5393,7 +5393,7 @@ public:
         SourceOverlay overlays;
         const auto& overlay_value = request.at("overlays");
         if (!overlay_value.source.empty()) {
-            const auto* files = std::get_if<sema::Json::Object>(&overlay_value.value);
+            const auto* files = std::get_if<common::Json::Object>(&overlay_value.value);
             if (!files) throw std::runtime_error("overlays must be an object");
             for (const auto& [path, text] : *files) {
                 if (path.find('\0') != std::string::npos) throw std::runtime_error("overlay path contains a NUL byte");
@@ -5405,7 +5405,7 @@ public:
         std::vector<std::string> changed;
         const auto& changed_value = request.at("changed");
         if (!changed_value.source.empty()) {
-            const auto* files = std::get_if<sema::Json::Array>(&changed_value.value);
+            const auto* files = std::get_if<common::Json::Array>(&changed_value.value);
             if (!files) throw std::runtime_error("changed must be an array");
             for (const auto& file : *files) {
                 const auto path = worker_path(worker_string(file, "changed path"), "changed path");
@@ -5440,7 +5440,7 @@ public:
         sources_.overlays.clear();
         if (!diagnostics.empty() || document.empty()) restore_graph();
         if (!diagnostics.empty()) {
-            const auto report = sema::JsonReader(diagnostics).read();
+            const auto report = common::JsonReader(diagnostics).read();
             const auto& items = report.at("diagnostics");
             std::string error = "analysis failed";
             for (const auto& item : items.items()) {
@@ -5531,8 +5531,8 @@ extern "C" int64_t keel_host_run_analysis_worker() {
         std::string response;
         bool shutdown = false;
         try {
-            const auto request = sema::JsonReader(line).read();
-            if (!std::holds_alternative<sema::Json::Object>(request.value))
+            const auto request = common::JsonReader(line).read();
+            if (!std::holds_alternative<common::Json::Object>(request.value))
                 throw std::runtime_error("request must be a JSON object");
             if (!request.at("id").source.empty()) id = request.at("id").source;
             const auto command = worker_option(request, "cmd");

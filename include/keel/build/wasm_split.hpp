@@ -346,7 +346,7 @@ struct WasmProfileReport : WasmSplitSavings {
 namespace wasm_split_detail {
 
 namespace fs = std::filesystem;
-using sema::Json;
+using common::Json;
 
 inline constexpr std::array<std::string_view, 4> layer_names{"L0", "L0Std", "L1", "L2"};
 
@@ -504,7 +504,7 @@ inline std::string serialize(const auto& value) {
 template<class T>
 T parse(std::string_view json) {
     try {
-        return decode<T>(sema::JsonReader(json).read());
+        return decode<T>(common::JsonReader(json).read());
     } catch (const std::runtime_error& error) {
         invalid(std::string("invalid WASM JSON: ") + error.what());
     }

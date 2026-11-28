@@ -23,8 +23,8 @@ namespace keel::build {
 
 namespace obs_detail {
 
-using sema::Json;
-using sema::JsonReader;
+using common::Json;
+using common::JsonReader;
 
 [[noreturn]] inline void invalid(std::string_view field) {
     throw std::runtime_error("invalid or missing " + std::string(field));

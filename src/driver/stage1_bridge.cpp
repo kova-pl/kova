@@ -11,8 +11,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using keel::sema::Json;
-using keel::sema::JsonReader;
+using keel::common::Json;
+using keel::common::JsonReader;
 
 std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 

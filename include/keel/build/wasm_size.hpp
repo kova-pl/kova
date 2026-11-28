@@ -488,8 +488,8 @@ struct WasmSizeReport {
 namespace wasm_size_detail {
 
 namespace fs = std::filesystem;
-using sema::Json;
-using sema::JsonReader;
+using common::Json;
+using common::JsonReader;
 using tidy_detail::quote;
 
 inline std::string read_file(const fs::path& path) {

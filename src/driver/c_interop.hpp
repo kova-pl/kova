@@ -2,16 +2,18 @@
 
 #include "c_bindgen.hpp"
 
-#include "keel/driver/loader.hpp"
-#include "keel/ir/ir.hpp"
+#include "keel/kir/ir.hpp"
 
-#include <bit>
+namespace keel { struct AstContext; struct FnDecl; }
+namespace keel::sema { struct FnSymbol; struct SemaResult; }
 
 namespace keel::driver {
 
+struct LoadedProgram;
+
 class CHeader {
 public:
-    explicit CHeader(const sema::TypePool& types) : types_(types) {}
+    explicit CHeader(const kir::TypePool& types) : types_(types) {}
 
     std::string emit(const ir::IrModule& module) {
         for (const auto type : module.struct_types) {
@@ -19,7 +21,7 @@ public:
         }
         for (const auto& fn : module.functions) {
             if (fn.export_symbol.empty()) continue;
-            std::vector<sema::SemTypeId> types;
+            std::vector<kir::SemTypeId> types;
             std::vector<std::string> names;
             for (const auto& param : fn.params) {
                 types.push_back(param.type);
@@ -31,32 +33,11 @@ public:
         return render();
     }
 
-    std::string emit(const LoadedProgram& program, const sema::SemaResult& sema) {
-        const auto package = package_name(program.merged_file);
-        for (const auto id : program.merged_file.decls) {
-            const auto& decl = program.ast.decls.get(id.index);
-            if (decl.package_name != package) continue;
-            if (!program.sources.empty() && program.locate(decl.span).source != program.sources.front().get()) continue;
-            if (const auto* record = std::get_if<StructDecl>(&decl.kind);
-                record && record->is_pub && sema::representation(program.ast, record->annotations) == "c") {
-                const auto qualified = package.empty() ? record->name : package + "." + record->name;
-                if (const auto type = sema.symbols.lookup_type(qualified)) add_record(*type);
-            } else if (const auto* fn = std::get_if<FnDecl>(&decl.kind)) {
-                add_export(program.ast, *fn, sema.symbols.lookup_fn(fn->name));
-            } else if (const auto* impl = std::get_if<ImplDecl>(&decl.kind)) {
-                for (const auto method : impl->methods) {
-                    const auto& fn = std::get<FnDecl>(program.ast.decls.get(method.index).kind);
-                    const auto binding = std::ranges::find(sema.mono_fns, &fn, &sema::MonoFnInstance::ast_fn);
-                    if (binding != sema.mono_fns.end())
-                        add_export(program.ast, fn, sema.symbols.lookup_fn(binding->mangled_name));
-                }
-            }
-        }
-
-        return render();
-    }
+    std::string emit(const LoadedProgram& program, const sema::SemaResult& sema);
 
 private:
+    void add_export(const AstContext& ast, const FnDecl& fn, const sema::FnSymbol* signature);
+
     std::string render() const {
         std::ostringstream out;
         out << "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n";
@@ -71,9 +52,9 @@ private:
         return out.str();
     }
 
-    const sema::TypePool& types_;
-    std::map<std::string, sema::SemTypeId> records_;
-    std::set<sema::SemTypeId> defined_;
+    const kir::TypePool& types_;
+    std::map<std::string, kir::SemTypeId> records_;
+    std::set<kir::SemTypeId> defined_;
     std::vector<std::string> definitions_;
     std::map<std::string, std::string> exports_;
 
@@ -81,11 +62,11 @@ private:
         if (!c_identifier(name)) throw std::runtime_error("invalid C identifier: " + std::string(name));
     }
 
-    const sema::StructTypeSem* record(sema::SemTypeId type) const {
-        return std::get_if<sema::StructTypeSem>(&types_.get(type).kind);
+    const kir::StructTypeSem* record(kir::SemTypeId type) const {
+        return std::get_if<kir::StructTypeSem>(&types_.get(type).kind);
     }
 
-    size_t natural_alignment(sema::SemTypeId type) const {
+    size_t natural_alignment(kir::SemTypeId type) const {
         const auto& types = types_;
         if (const auto* array = types.fixed_array(type)) return natural_alignment(array->element);
         if (const auto* layout = record(type)) {
@@ -109,14 +90,14 @@ private:
         }
     }
 
-    void declare_record(sema::SemTypeId type) {
+    void declare_record(kir::SemTypeId type) {
         const auto& name = record(type)->name;
         validate_name(name);
         const auto [entry, inserted] = records_.try_emplace(name, type);
         if (!inserted && entry->second != type) throw std::runtime_error("C type name collision: " + name);
     }
 
-    void add_record(sema::SemTypeId type) {
+    void add_record(kir::SemTypeId type) {
         declare_record(type);
         if (!defined_.insert(type).second) return;
         const auto& layout = *record(type);
@@ -136,7 +117,7 @@ private:
         definitions_.push_back(out.str());
     }
 
-    std::string declaration(sema::SemTypeId type, std::string name, bool read_only = false,
+    std::string declaration(kir::SemTypeId type, std::string name, bool read_only = false,
                             bool indirect = false) {
         const auto& types = types_;
         if (const auto* pointer = types.raw_pointer(type)) {
@@ -164,16 +145,8 @@ private:
         return (read_only ? "const " : "") + base + (name.empty() ? "" : " " + name);
     }
 
-    void add_export(const AstContext& ast, const FnDecl& fn, const sema::FnSymbol* signature) {
-        const auto name = sema::export_name(ast, fn);
-        if (name.empty() || !signature) return;
-        std::vector<std::string> names;
-        for (const auto& param : fn.params) names.push_back(param.name);
-        add_export(name, signature->ret_type, signature->param_types, names);
-    }
-
-    void add_export(const std::string& name, sema::SemTypeId result,
-                    const std::vector<sema::SemTypeId>& types,
+    void add_export(const std::string& name, kir::SemTypeId result,
+                    const std::vector<kir::SemTypeId>& types,
                     const std::vector<std::string>& names) {
         validate_name(name);
         for (const auto type : types) (void)declaration(type, {});

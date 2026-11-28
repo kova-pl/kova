@@ -377,17 +377,17 @@ inline std::string discover_compiler(const std::string& hint = {}) {
     return "keelc";
 }
 
-inline int64_t json_int(const sema::Json& value, std::string_view key, int64_t fallback = 0) {
+inline int64_t json_int(const common::Json& value, std::string_view key, int64_t fallback = 0) {
     return value.at(key).number<int64_t>().value_or(fallback);
 }
 
-inline bool json_bool(const sema::Json& value, std::string_view key, bool fallback = false) {
+inline bool json_bool(const common::Json& value, std::string_view key, bool fallback = false) {
     const auto& field = value.at(key);
     if (std::holds_alternative<bool>(field.value)) return field.flag();
     return fallback;
 }
 
-inline std::vector<std::string> json_strings(const sema::Json& value, std::string_view key) {
+inline std::vector<std::string> json_strings(const common::Json& value, std::string_view key) {
     std::vector<std::string> result;
     for (const auto& item : value.at(key).items()) result.push_back(item.text());
     return result;
@@ -397,7 +397,7 @@ inline Stage1Snapshot parse_stage1_snapshot(std::string_view text) {
     Stage1Snapshot snapshot;
     if (trim_view(text).empty()) return snapshot;
     try {
-        const auto root = sema::JsonReader(text).read();
+        const auto root = common::JsonReader(text).read();
         snapshot.schema_version = json_int(root, "schema_version");
         for (const auto& entry : root.at("files").items()) {
             Stage1File file;
@@ -897,7 +897,7 @@ inline std::string item_anchor(const DocItem& item, std::string_view parent = {}
 // ---------------------------------------------------------------------------
 
 #if !KEEL_HOST_ONLY
-inline DocItem parse_bdoc_item(const sema::Json& value) {
+inline DocItem parse_bdoc_item(const common::Json& value) {
     DocItem item;
     item.kind = value.at("kind").text();
     if (item.kind == "function") item.kind = "fn";
@@ -911,7 +911,7 @@ inline DocItem parse_bdoc_item(const sema::Json& value) {
     item.is_pub = json_bool(value, "public", true);
     item.effects = json_strings(value, "effects");
     const auto& deprecated = value.at("deprecated");
-    if (std::holds_alternative<sema::Json::Object>(deprecated.value)) {
+    if (std::holds_alternative<common::Json::Object>(deprecated.value)) {
         item.deprecated_since = deprecated.at("since").text();
         item.deprecated_note = deprecated.at("note").text();
         item.deprecated_replace = deprecated.at("replace_with").text();
@@ -941,7 +941,8 @@ inline std::optional<DocModule> analyze_stage0_module(const std::string& path) {
         std::ostringstream output;
         const auto* semantics = analysis.semantics ? &*analysis.semantics : nullptr;
         SemanticTooling(analysis.program, semantics, *primary).doc(output, true);
-        const auto root = sema::JsonReader(output.str()).read();
+        const std::string output_text = output.str();
+        const auto root = common::JsonReader(output_text).read();
         const auto& payload = root.at("payload");
         DocModule module;
         module.path = canonical_path(path);

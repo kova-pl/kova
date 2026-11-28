@@ -1,5 +1,6 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/kir/ir.hpp"
 
 #include <array>
 #include <charconv>
@@ -114,7 +115,7 @@ std::string make_kir(bool locations, std::string_view file = "src/alpha.keel") {
 }
 
 void test_llvm_metadata(const std::filesystem::path& work) {
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     keel::codegen::KirSourceLocationTable locations;
     std::string error;
@@ -149,7 +150,7 @@ void test_llvm_metadata(const std::filesystem::path& work) {
               ir.find("!DILocation(line: 12") != std::string::npos,
           "Debug IR attaches .kir statement lines as DILocations");
 
-    keel::sema::TypePool plain_types;
+    keel::kir::TypePool plain_types;
     keel::ir::IrModule plain_module;
     check(keel::codegen::deserialize_kir_module(make_kir(false), plain_types, plain_module, error),
           "KIR without source comments parses");
