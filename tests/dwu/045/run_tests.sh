@@ -51,6 +51,7 @@ export TMPDIR="$BUILD_TMP"
 "$KEELC" fmt --check \
     std/sync/rwlock/rwlock.keel \
     tests/dwu/045/admission_cancel.keel \
+    tests/dwu/045/admission_deadline_test.keel \
     tests/dwu/045/basic_guard_test.keel \
     tests/dwu/045/cancel_poison_test.keel \
     tests/dwu/045/fairness_test.keel \

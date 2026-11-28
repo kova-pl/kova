@@ -13,9 +13,15 @@ package std.sync.rwlock
 
 import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
+import std.internal.rt.{
+    keel_sync_completion_create,
+    keel_sync_completion_complete,
+    keel_sync_completion_destroy,
+}
+import std.internal.rt.{keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{Completion, SyncErr}
-import std.task.{is_canceled, monotonic_now_ns}
+import std.task.{is_canceled}
 
 const RW_READ: i64 = 1
 const RW_WRITE: i64 = 2
@@ -31,10 +37,16 @@ const MEM_ACQUIRE: i32 = 1
 const MEM_RELEASE: i32 = 2
 const MEM_ACQ_REL: i32 = 3
 
+// Native select kind from rt_sync.h.
+const SELECT_COMPLETION: i32 = 2
+
 // rt_coro.h accepts an address here; Kovar's native ABI word is the same
 // 64-bit register value on the supported targets.
 extern "c" fn keel_atomic_i64_load(value: i64, order: i32) -> i64
 extern "c" fn keel_atomic_i64_fetch_add(value: i64, delta: i64, order: i32) -> i64
+extern "c" fn keel_select_wait(arms: i64, count: u64, cancel: *mut void, deadline_ns: i64,
+    winner: i64,
+) -> i32
 
 pub enum RwLockErr {
     Poisoned,
@@ -68,6 +80,63 @@ struct WaitRecord {
 
 struct RwLockStateTag {}
 struct GateTag {}
+struct AdmissionProbeTag {}
+
+// keel_select_arm_t has a 32-bit kind and a two-word payload union.
+@repr(.c)
+struct SelectCompletionArm {
+    kind: i32,
+    completion: i64,
+    padding: i64,
+}
+
+struct AdmissionProbe {
+    address: OpaqueHandle[AdmissionProbeTag],
+}
+
+impl AdmissionProbe {
+    fn create() -> AdmissionProbe {
+        let address = __alloc_state(sizeof[SelectCompletionArm]())
+        assert_msg(address != 0, "std.sync.rwlock: out of memory")
+        let completion = unsafe { keel_sync_completion_create() }
+        assert_msg(completion != 0, "std.sync.rwlock: out of memory")
+        unsafe {
+            keel_sync_completion_complete(completion)
+            ptr_store[SelectCompletionArm](address, 0, SelectCompletionArm {
+                kind: SELECT_COMPLETION,
+                completion: completion,
+                padding: 0,
+            },
+            )
+        }
+        return AdmissionProbe { address: OpaqueHandle[AdmissionProbeTag].from_raw(address) }
+    }
+
+    fn check(self, deadline_ns: i64) -> Result[void, RwLockErr] {
+        // The completed arm needs no registration or parking. The runtime
+        // checks task cancellation and the explicit, inherited, and shield
+        // deadlines before it can select the arm.
+        let status = unsafe {
+            keel_select_wait(self.address.raw(), 1, keel_task_ambient_cancel(), deadline_ns, 0)
+        }
+        // KEEL_WAIT_* statuses from rt_sync.h.
+        return match status as i64 {
+            1 => Ok(void),
+            2 => Err(RwLockErr.Canceled),
+            3 => Err(RwLockErr.TimedOut),
+            _ => Err(RwLockErr.Other),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let address = self.address.raw()
+        unsafe {
+            let arm = ptr_load[SelectCompletionArm](address, 0)
+            keel_sync_completion_destroy(arm.completion)
+        }
+        __free_state(address)
+    }
+}
 
 @repr(.c)
 struct GatePair {
@@ -172,10 +241,6 @@ fn wait_queue_has_exclusive(waiters: Vec[i64]) -> bool {
         index += 1
     }
     return false
-}
-
-fn deadline_reached(deadline_ns: i64) -> bool {
-    return deadline_ns > 0 && monotonic_now_ns() >= deadline_ns
 }
 
 fn grant_record(address: i64) -> void {
@@ -338,9 +403,9 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
         lock.gate.unlock()
         return Err(RwLockErr.Poisoned)
     }
-    if deadline_reached(deadline_ns) {
+    lock.probe.check(deadline_ns) catch |error| {
         lock.gate.unlock()
-        return Err(RwLockErr.TimedOut)
+        return Err(error)
     }
 
     // Uncontended fast path, and the only barging opportunity: once a waiter
@@ -371,13 +436,12 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
     let address = enqueue_wait(lock, state, mode)
     let mut record = wait_load(address)
     if record.status == WAIT_GRANTED {
-        let canceled = is_canceled()
-        if canceled || deadline_reached(deadline_ns) {
+        lock.probe.check(deadline_ns) catch |error| {
             let released = release_mode(lock, state_load(lock.state.raw()), mode)
             state_store(lock.state.raw(), released)
             lock.gate.unlock()
             wait_free(address)
-            return Err(if canceled { RwLockErr.Canceled } else { RwLockErr.TimedOut })
+            return Err(error)
         }
         lock.gate.unlock()
         wait_free(address)
@@ -419,9 +483,11 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
 
     // The grant can race cancellation/deadline. If the waiter is already
     // interrupted, give the admission back before reporting the error.
-    if interrupted == 0 && is_canceled() {
-        interrupted = 1
-        interrupted_error = RwLockErr.Canceled
+    if interrupted == 0 {
+        lock.probe.check(deadline_ns) catch |error| {
+            interrupted = 1
+            interrupted_error = error
+        }
     }
     if interrupted != 0 {
         state = release_mode(lock, state, mode)
@@ -450,11 +516,11 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
         lock.gate.unlock()
         return Err(RwLockErr.Poisoned)
     }
-    if deadline_reached(deadline_ns) {
+    lock.probe.check(deadline_ns) catch |error| {
         state = release_mode(lock, state, RW_UPGRADABLE)
         state_store(lock.state.raw(), state)
         lock.gate.unlock()
-        return Err(RwLockErr.TimedOut)
+        return Err(error)
     }
 
     if state.writer == 0 && state.readers == 0 {
@@ -483,13 +549,12 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
 
     let mut record = wait_load(address)
     if record.status == WAIT_GRANTED {
-        let canceled = is_canceled()
-        if canceled || deadline_reached(deadline_ns) {
+        lock.probe.check(deadline_ns) catch |error| {
             let released = release_mode(lock, state_load(lock.state.raw()), RW_WRITE)
             state_store(lock.state.raw(), released)
             lock.gate.unlock()
             wait_free(address)
-            return Err(if canceled { RwLockErr.Canceled } else { RwLockErr.TimedOut })
+            return Err(error)
         }
         lock.gate.unlock()
         wait_free(address)
@@ -535,9 +600,11 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
         return Err(RwLockErr.Poisoned)
     }
 
-    if interrupted == 0 && is_canceled() {
-        interrupted = 1
-        interrupted_error = RwLockErr.Canceled
+    if interrupted == 0 {
+        lock.probe.check(deadline_ns) catch |error| {
+            interrupted = 1
+            interrupted_error = error
+        }
     }
     if interrupted != 0 {
         state = release_mode(lock, state, RW_WRITE)
@@ -555,6 +622,7 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
 // one copy only after every guard and every other copy is no longer in use.
 pub struct RwLock[T] {
     gate: SpinGate,
+    probe: AdmissionProbe,
     waiters: Vec[i64],
     state: OpaqueHandle[RwLockStateTag],
     cell: Vec[T],
@@ -575,18 +643,19 @@ impl[T] RwLock[T] {
         )
         return RwLock[T] {
             gate: SpinGate.create(),
+            probe: AdmissionProbe.create(),
             waiters: owned_vec[i64](8),
             state: OpaqueHandle[RwLockStateTag].from_raw(state_address),
             cell: cell_create[T](initial),
         }
     }
 
-    // Wait without a deadline. The wait reports cancellation and poisoning.
+    // Wait using the task's cancellation and inherited deadline.
     pub fn read(self) -> Result[ReadGuard[T], RwLockErr] {
         return self.read_until(0)
     }
 
-    // Absolute monotonic deadline in nanoseconds; zero means no deadline.
+    // Absolute monotonic deadline in nanoseconds. Zero adds no explicit deadline.
     pub fn read_until(self, deadline_ns: i64) -> Result[ReadGuard[T], RwLockErr] {
         try acquire_until(self, RW_READ, deadline_ns)
         return Ok(ReadGuard[T] { lock: self })
@@ -759,6 +828,7 @@ impl[T] RwLock[T] {
         let cell = self.cell
         self.gate.unlock()
         gate.destroy()
+        self.probe.destroy()
         waiters.destroy()
         cell.destroy()
         __free_state(state_address)
