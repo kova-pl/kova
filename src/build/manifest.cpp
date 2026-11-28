@@ -3,10 +3,8 @@
 #include "keel/build/resolver.hpp"
 #include "keel/build/wasm_chunks.hpp"
 
-#include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/literals.hpp"
+#include "keel/build/detail/build_lex.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +24,13 @@
 
 namespace keel::build {
 namespace {
+
+using detail::BuildLexer;
+using detail::Token;
+using detail::TokenKind;
+using detail::decode_string_literal;
+using detail::lookup_keyword;
+using detail::parse_integer_magnitude;
 
 uint32_t fnv1a_32(std::string_view sv) noexcept {
     uint32_t h = 2166136261u;
@@ -126,9 +131,9 @@ public:
                DataSyntax syntax = DataSyntax::Keel)
         : src_(std::move(filename), content), err_(error), json_(syntax == DataSyntax::Json) {
         err_.clear();
-        DiagEngine diag;
-        toks_ = Lexer(src_, diag).tokenize();
-        if (diag.has_errors()) fail("invalid token");
+        auto scanned = BuildLexer(src_.text()).scan();
+        toks_ = std::move(scanned.tokens);
+        if (scanned.invalid) fail("invalid token");
         if (syntax == DataSyntax::Lock) {
             // Writers historically used JSON. Accept Keel literals with or
             // without a leading dot, including their normal comment syntax.
@@ -247,7 +252,7 @@ public:
 
 private:
     void skip_trivia() {
-        while (kind() == TokenKind::DocComment || kind() == TokenKind::Newline ||
+        while (kind() == TokenKind::DocComment ||
                (kind() == TokenKind::Semi && toks_[pos_].is_synthetic_semi())) ++pos_;
     }
 
