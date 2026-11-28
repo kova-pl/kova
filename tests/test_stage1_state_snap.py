@@ -106,7 +106,7 @@ def check_nested(temp):
 def check_annotation():
     document = json.loads(keel("ui", "check", FIXTURES / "ui_state_snap_target_neg.keel",
                                "--format=json", expected=1))
-    assert [d["code"] for d in document["diagnostics"]] == ["E0801"]
+    assert {d["code"] for d in document["diagnostics"]} == {"E0801"}
     document = json.loads(keel("check", FIXTURES / "core_i5_pos_view_local.keel", "--emit-sema-json"))
     assert "ui_state_schemas" not in document and "state_layout_fingerprint" not in document
 

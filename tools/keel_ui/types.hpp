@@ -45,11 +45,9 @@ inline const Json& operand(const Json& term, size_t index) {
     return index < items.size() ? items[index] : empty;
 }
 
-inline const Json* annotation(const Json& declaration, std::string_view name,
-                              std::string_view qualified = {}) {
+inline const Json* annotation(const Json& declaration, std::string_view identity) {
     for (const auto& item : declaration.at("annotations").items()) {
-        const auto identity = item.at("qualified_name").text();
-        if (identity == name || (!qualified.empty() && identity == qualified)) return &item;
+        if (item.at("qualified_name").text() == identity) return &item;
     }
     return nullptr;
 }

@@ -17,9 +17,7 @@ namespace keel::ui_tool {
 namespace fs = std::filesystem;
 namespace {
 
-// Stage 1 matches this filter against both the legacy builtin and the x.ui schema.
-// The lowerer checks the resolved identity before treating a function as a view.
-constexpr std::string_view view_filter = "view";
+constexpr std::string_view view_filter = "x.ui.view";
 
 volatile std::sig_atomic_t stop_requested = 0;
 

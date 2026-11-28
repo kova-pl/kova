@@ -51,7 +51,7 @@ public:
         result_.target_abi_id = target_abi(document);
         for (const auto& record : document.at("structs").items()) {
             types_[record.at("type_ref").text()] = &record;
-            if (annotation(record, "state", "x.ui.state"))
+            if (annotation(record, "x.ui.state"))
                 roots_[record.at("qualified_name").text()] = &record;
         }
         for (const auto& record : document.at("enums").items()) {
@@ -145,7 +145,7 @@ private:
             const auto span = source_span(item.at("span"));
             if (!span.file.empty()) return span;
         }
-        if (auto* state = annotation(record, "state", "x.ui.state"))
+        if (auto* state = annotation(record, "x.ui.state"))
             return source_span(state->at("span"));
         return {record.at("file").text()};
     }

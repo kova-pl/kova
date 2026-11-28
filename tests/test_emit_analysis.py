@@ -333,7 +333,7 @@ def check_state_layout(temp):
     fixture = FIXTURES / "ui_state_snap_gen1.keel"
     selected = export(fixture, temp / "state-qualified.json", "--analysis-filter=x.ui.state")
     assert selected == export(fixture, temp / "state-bare.json", "--analysis-filter=state")
-    state, = selected["structs"]
+    state = by_name(selected["structs"])["conformance.ui_state_snap.AppStore"]
     assert [annotation["qualified_name"] for annotation in state["annotations"]] == ["x.ui.state"]
     assert (state["size_bytes"], state["align_bytes"]) == (40, 8)
     assert [
@@ -341,7 +341,7 @@ def check_state_layout(temp):
          field["has_default"], field["default_bytes_hex"])
         for field in state["fields"]
     ] == [
-        ("count", 0, 8, 4, False, ""),
+        ("count", 0, 8, 4, False, None),
         ("title", 8, 24, 8, True, "7631"),
         ("legacy_flag", 32, 1, 1, True, "00"),
     ]

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <set>
 
 namespace keel::ui_tool {
 namespace {
@@ -16,7 +17,7 @@ using namespace detail;
 using namespace view_backend;
 
 bool is_view(const Json& function) {
-    return annotation(function, "view", "x.ui.view");
+    return annotation(function, "x.ui.view");
 }
 
 std::string qualified(std::string_view package, std::string_view name) {
@@ -48,6 +49,10 @@ public:
                 if (!ref.empty()) types_[ref] = &type;
             }
         }
+        for (const auto& source : json.at("sources").items()) {
+            if (source.at("from_dependency").flag())
+                dependency_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
+        }
         for (const auto& package : json.at("packages").items()) {
             const auto hash = package.at("bmeta_contract_hash").text();
             uint64_t value{};
@@ -58,6 +63,13 @@ public:
 
     const Json& function(std::string_view link) const { return find(functions_, link); }
     const Json& type(std::string_view ref) const { return find(types_, ref); }
+
+    std::string ui_builder(const Json& function) const {
+        if (function.at("package").text() != "x.ui") return {};
+        const auto source = function.at("span").at("source_id").number<int64_t>();
+        if (source && dependency_sources_.contains(*source)) return {};
+        return function.at("name").text();
+    }
 
     uint64_t contract(std::string_view package) const {
         const auto it = contracts_.find(package);
@@ -94,6 +106,7 @@ private:
     }
 
     Index functions_, types_;
+    std::set<int64_t> dependency_sources_;
     std::map<std::string, uint64_t, std::less<>> contracts_;
 };
 
@@ -129,10 +142,6 @@ std::optional<PrimitiveKind> primitive(std::string_view builder) {
     if (builder == "Canvas") return Canvas;
     if (builder == "Overlay") return Overlay;
     return {};
-}
-
-std::string ui_builder(const Json& function) {
-    return function.at("package").text() == "x.ui" ? function.at("name").text() : "";
 }
 
 std::optional<uint64_t> integer(std::string_view text) {
@@ -644,7 +653,7 @@ private:
         auto items = resolve(field(props, "items"));
         if (items.op() == "call") {
             const auto& callee = analysis_.function(items.at(1).text());
-            if (ui_builder(callee) == "from_array") items = returned(callee, items, 2);
+            if (analysis_.ui_builder(callee) == "from_array") items = returned(callee, items, 2);
         }
         auto len = resolve(field(items, "len"));
         if (len.op() == "cast" && len.at(1).text() == "i64") len = resolve(len.at(2));
@@ -670,7 +679,7 @@ private:
         const auto call = resolve(term);
         if (call.op() == "call") {
             const auto& callee = analysis_.function(call.at(1).text());
-            const auto builder = ui_builder(callee);
+            const auto builder = analysis_.ui_builder(callee);
             const auto where = span(call);
             if (is_view(callee)) return invocation(call, callee, where);
             if (builder == "When") return when(call.at(2), where, depth);
@@ -693,7 +702,7 @@ private:
 
         const auto link = call.at(1).text();
         const auto& callee = analysis_.function(link);
-        const auto builder = ui_builder(callee);
+        const auto builder = analysis_.ui_builder(callee);
         const auto kind = primitive(builder);
         const bool child_view = is_view(callee);
         if (!kind && !child_view) {

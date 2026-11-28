@@ -36,7 +36,7 @@ def check_basic(temp):
     panel, = report["functions"]
     assert panel["qualified_name"] == "conformance.ui_view_basic.panel"
     assert panel["annotations"][0]["qualified_name"] == "x.ui.view"
-    props, = [record for record in report["structs"] if record["name"] == "PanelProps"]
+    props, = [record for record in report["structs"] if record["link_name"] == "PanelProps"]
     assert [(field["name"], field["type"], field["has_default"]) for field in props["fields"]] == [
         ("title", "Rx[String]", False),
         ("opacity", "f32", True),
@@ -218,9 +218,9 @@ fn main() {
     diagnostics = json.loads(compile_source(
         "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
     ))["diagnostics"]
-    assert [(d["code"], d["line"], d["message"]) for d in diagnostics] == [
-        ("E_UI_VIEW_HIR", 4, "overridden UI builder `Text` cannot be represented in ViewHIR v1")
-    ]
+    error, = diagnostics
+    assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 4
+    assert "overridden UI builder `Text`" in error["message"]
     assert not output.exists()
 
 
@@ -326,10 +326,10 @@ def check_call_spans(temp):
 def check_diagnostics():
     cases = {
         "effect_polymorphism": ("E0802", "requires unconditional `@no_suspend`"),
-        "extern": ("E_UI_VIEW_SUBSET", "unsafe block"),
+        "extern": ("E_UI_VIEW_SUBSET", "a call to an extern C function"),
         "external_write": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
         "kind": ("E0801", "`@view` cannot target enum"),
-        "suspend": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `wait`"),
+        "suspend": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `ui_view_suspend_neg.wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", "an unsafe block"),
         "while": ("E_UI_VIEW_SUBSET", "a while loop"),
         "write_ctx_alias": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),

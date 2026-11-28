@@ -43,7 +43,7 @@ public:
     }
 
     void check(const Json& view) {
-        const auto* marker = annotation(view, "view", "x.ui.view");
+        const auto* marker = annotation(view, "x.ui.view");
         if (!marker) return;
         span_ = source_span(view.at("span"));
         if (span_.file.empty()) span_ = source_span(marker->at("span"));
