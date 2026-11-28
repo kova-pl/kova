@@ -479,6 +479,10 @@ class _Function:
             "evidence": {"origin": origin, "missing_field": failure.field, "obligation": kind},
         })
 
+    def assume_bounds(self, branches, path, kind, check):
+        """Add a successful bounds check to the caller's normal continuation."""
+        branches.append(_premise("path", f"{self.operation_id(path)}:{kind}:normal", check))
+
     def bounds(self, term, env, branches, path):
         op = term[0]
         kind = _BOUNDS[op]
@@ -501,10 +505,14 @@ class _Function:
             span = self.find_span(pattern)
             if op == "SLICE_BYTE":
                 index, = operands
-                self.emit(kind, path, branches, in_bounds(index.expr, base.expr), span)
+                check = in_bounds(index.expr, base.expr)
+                self.emit(kind, path, branches, check, span)
+                self.assume_bounds(branches, path, kind, check)
                 return Value(base.type_ref.split(":", 1)[1])
             lo, hi = operands
-            self.emit(kind, path, branches, in_slice(lo.expr, hi.expr, base.expr), span)
+            check = in_slice(lo.expr, hi.expr, base.expr)
+            self.emit(kind, path, branches, check, span)
+            self.assume_bounds(branches, path, kind, check)
             return Value(base.type_ref, ["sub", hi.expr, lo.expr])
         except MissingFact as failure:
             self.unsupported(failure, path, kind)

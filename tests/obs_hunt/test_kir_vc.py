@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.obs_hunt.kir_vc import (
-    compare_analysis, integer, invoke_compiler, lower_analysis, read_capture, render_mlw, var,
+    compare_analysis, in_slice, integer, invoke_compiler, lower_analysis, read_capture,
+    render_mlw, var,
 )
 
 
@@ -339,6 +340,18 @@ class KirVCTest(unittest.TestCase):
                 self.assertEqual(issue["evidence"]["obligation"], "function.control_flow")
                 self.assertFalse(self.vcs(output, "loop_unsupported", "contract.return.ensures.0"))
                 self.assertFalse(self.vcs(output, "loop_unsupported", "contract.loop.preservation.0"))
+
+    def test_trapping_slice_range_requires_normal_path_check(self):
+        expected = in_slice(var("lo"), var("hi"), var("data_len"))
+        for evidence, output in [("live", self.live_output), ("capture", self.captured_output)]:
+            with self.subTest(evidence=evidence):
+                bounds = self.vc(output, "slice_return", "slice.bounds")
+                self.assertNotIn(expected, [premise["expr"] for premise in bounds["premises"]])
+                self.verdict(bounds, "countermodel")
+                postcondition = self.vc(output, "slice_return", "contract.return.ensures.0")
+                self.assertIn(expected, [premise["expr"] for premise in postcondition["premises"]
+                                         if premise["basis"] == "path"])
+                self.verdict(postcondition, "proved")
 
     def test_missing_ownership_and_defer_evidence(self):
         changed = copy.deepcopy(self.captured)
