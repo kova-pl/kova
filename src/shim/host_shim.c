@@ -489,6 +489,7 @@ int64_t keel_host_opendir(const char* path) {
         return -1;
     }
 #if defined(_WIN32)
+    dir->find = INVALID_HANDLE_VALUE;
     size_t length = strlen(path);
     char* pattern = malloc(length + 3);
     if (!pattern) {
@@ -584,7 +585,7 @@ int64_t keel_host_closedir(int64_t handle) {
     host_dir_t* dir = (host_dir_t*)(intptr_t)handle;
     int64_t result = 0;
 #if defined(_WIN32)
-    if (dir->active && !FindClose(dir->find)) {
+    if (dir->find != INVALID_HANDLE_VALUE && !FindClose(dir->find)) {
         set_windows_error("closedir");
         result = -1;
     }
@@ -622,6 +623,39 @@ static int path_is_directory(const char* path) {
 }
 
 static int path_separator(char c) { return c == '/' || c == '\\'; }
+
+static int ascii_letter(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static int ascii_equal_ignoring_case(char left, char right) {
+    if (left >= 'A' && left <= 'Z') left = (char)(left - 'A' + 'a');
+    if (right >= 'A' && right <= 'Z') right = (char)(right - 'A' + 'a');
+    return left == right;
+}
+
+static size_t windows_path_root_end(const char* path) {
+    size_t length = strlen(path);
+    if (length >= 2 && path_separator(path[0]) && path_separator(path[1])) {
+        size_t at = 2;
+        if (length >= 8 && (path[2] == '?' || path[2] == '.') && path_separator(path[3]) &&
+            ascii_equal_ignoring_case(path[4], 'U') &&
+            ascii_equal_ignoring_case(path[5], 'N') &&
+            ascii_equal_ignoring_case(path[6], 'C') && path_separator(path[7])) {
+            at = 8;
+        }
+        size_t server_start = at;
+        while (at < length && !path_separator(path[at])) ++at;
+        if (at == server_start || at == length) return 0;
+        while (at < length && path_separator(path[at])) ++at;
+        size_t share_start = at;
+        while (at < length && !path_separator(path[at])) ++at;
+        if (at == share_start) return 0;
+        return at;
+    }
+    if (length >= 2 && path[1] == ':' && ascii_letter(path[0])) return 2;
+    return 0;
+}
 #else
 static int make_one_dir(const char* path) {
     if (mkdir(path, 0777) == 0) return 0;
@@ -651,7 +685,18 @@ int64_t keel_host_mkdir_p(const char* path) {
     }
     memcpy(copy, path, length + 1);
     while (length > 1 && path_separator(copy[length - 1])) copy[--length] = '\0';
-    for (size_t end = 1; end <= length; ++end) {
+    size_t start = 1;
+#if defined(_WIN32)
+    size_t root_end = windows_path_root_end(copy);
+    start = root_end;
+    while (start < length && path_separator(copy[start])) ++start;
+    if (start == 0) start = 1;
+    if (root_end > 0 && start >= length) {
+        free(copy);
+        return 0;
+    }
+#endif
+    for (size_t end = start; end <= length; ++end) {
         if (end != length && !path_separator(copy[end])) continue;
         char saved = copy[end];
         copy[end] = '\0';

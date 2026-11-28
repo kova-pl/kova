@@ -245,6 +245,36 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
 }
 #else
+static void test_directory_handle_release(const char* root) {
+    DWORD before = 0;
+    check(GetProcessHandleCount(GetCurrentProcess(), &before) != 0,
+          "directory leak test counts process handles");
+    int walked = 1;
+    for (int iteration = 0; iteration < 64 && walked; ++iteration) {
+        int64_t directory = keel_host_opendir(root);
+        if (directory < 0) {
+            walked = 0;
+            break;
+        }
+        for (;;) {
+            char name[256];
+            uint64_t name_length = 0;
+            int64_t next = keel_host_readdir_next(directory, name, sizeof(name), &name_length);
+            if (next < 0) {
+                walked = 0;
+                break;
+            }
+            if (next == 0) break;
+        }
+        if (keel_host_closedir(directory) != 0) walked = 0;
+    }
+    check(walked, "directory leak test walks directories to EOF");
+    DWORD after = 0;
+    check(GetProcessHandleCount(GetCurrentProcess(), &after) != 0,
+          "directory leak test recounts process handles");
+    check(after <= before + 8, "closedir releases the search handle after EOF");
+}
+
 static void test_absent_inherited_stdin(const char* executable) {
     HANDLE previous_stdin = GetStdHandle(STD_INPUT_HANDLE);
     int64_t pipe_read = -1;
@@ -355,6 +385,9 @@ int main(int argc, char** argv) {
     }
     check(directory >= 0 && keel_host_closedir(directory) == 0, "closedir succeeds");
     check(saw_file && saw_directory, "directory walk finds files and directories");
+#if defined(_WIN32)
+    test_directory_handle_release(root);
+#endif
 
     char resolved[1024];
     uint64_t resolved_length = 0;
