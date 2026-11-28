@@ -25,6 +25,9 @@ import std.fs.capability.{
 }
 import std.path.components.{Component, PathStyle, PathView}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 struct FakeNode {
     path: String,
     kind: FileKind,
@@ -517,7 +520,7 @@ impl Fs for FakeFs {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
         }
-        let mut entries = try ReadDirBuilder.create()
+        let mut entries = try ReadDirBuilder.create(max_entries)
         let mut index = 0
         while index < self.nodes.len() {
             let node = match self.nodes.get(index) {
@@ -526,16 +529,15 @@ impl Fs for FakeFs {
             }
             if !node.removed && node.path != "." &&
             fake_parent_path(node.path) == directory.path {
-                entries.push(DirEntry {
+                if !entries.try_push(DirEntry {
                     name: fake_child_name(node.path),
                     kind: node.kind,
-                })
+                }) {
+                    entries.destroy()
+                    return Err(FsError.LimitExceeded)
+                }
             }
             index += 1
-        }
-        if entries.len() > max_entries {
-            entries.destroy()
-            return Err(FsError.LimitExceeded)
         }
         return Ok(entries.finish())
     }
@@ -1008,13 +1010,42 @@ fn check_object_safe_dispatch(mut last_issuer: i64) -> void {
     backend.destroy()
 }
 
+fn check_read_dir_builder() -> Result[void, FsError] {
+    let mut builder = try ReadDirBuilder.create(1)
+    assert_msg(
+        builder.try_push(DirEntry { name: "first", kind: FileKind.File }),
+        "snapshot rejected an entry within its bound",
+    )
+    assert_msg(
+        !builder.try_push(DirEntry { name: "overflow", kind: FileKind.File }),
+        "snapshot accepted an entry beyond its bound",
+    )
+    let mut snapshot = builder.finish()
+    defer snapshot.destroy()
+    assert_eq(snapshot.remaining(), 1)
+    expect_entry(snapshot.next(), "first")
+    return Ok(void)
+}
+
+fn check_read_dir_limit(backend: FakeFs, dir: Dir) -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    expect_error(backend.read_dir(dir, 0), FsError.LimitExceeded)
+    expect_error(backend.read_dir(dir, 2), FsError.LimitExceeded)
+    assert_msg(
+        unsafe { keel_rt_audit_live_bytes() } == bytes &&
+        unsafe { keel_rt_audit_live_handles() } == handles,
+        "oversized snapshots left live allocations",
+    )
+}
+
 fn check_read_dir(mut last_issuer: i64) -> Result[void, FsError] {
     let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     defer backend.destroy()
     let dir = expect_dir(backend.open_dir(PathView.posix("data")))
-    expect_error(backend.read_dir(dir, 2), FsError.LimitExceeded)
+    check_read_dir_limit(backend, dir)
     expect_error(backend.read_dir(dir, -1), FsError.InvalidOptions)
-    let snapshot = try backend.read_dir(dir, 16)
+    let snapshot = try backend.read_dir(dir, 4)
     let mut entries = move snapshot
     defer entries.destroy()
     expect_entry(entries.next(), "a.txt")
@@ -1352,6 +1383,7 @@ fn main() -> i64 {
     let mut last_issuer = 0
     check_capability_discovery()
     check_object_safe_dispatch(mut last_issuer)
+    expect_void(check_read_dir_builder())
     expect_void(check_read_dir(mut last_issuer))
     check_positional_io(mut last_issuer)
     check_handle_semantics(mut last_issuer)
