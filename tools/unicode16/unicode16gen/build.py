@@ -23,13 +23,13 @@ REQUIRED_V_MODE_STRING_PROPERTIES = (
     "RGI_Emoji_ZWJ_Sequence",
     "RGI_Emoji",
 )
-SHORT_CANONICAL_VALUE_PROPERTIES = {
-    "General_Category",
+SHORT_CANONICAL_VALUE_PROPERTIES = {"General_Category"}
+QUICK_CHECK_PROPERTIES = (
     "NFC_Quick_Check",
     "NFD_Quick_Check",
     "NFKC_Quick_Check",
     "NFKD_Quick_Check",
-}
+)
 HANGUL = {
     "s_base": 0xAC00,
     "l_base": 0x1100,
@@ -443,7 +443,7 @@ def _load_quick_checks(
     aliases: AliasCatalog,
 ) -> dict[str, tuple[RangeValue, ...]]:
     ranges: dict[str, list[RangeValue]] = {
-        name: [] for name in SHORT_CANONICAL_VALUE_PROPERTIES if name.endswith("_Quick_Check")
+        name: [] for name in QUICK_CHECK_PROPERTIES
     }
     for line_number, fields in _fields(data_root / "DerivedNormalizationProps.txt"):
         if len(fields) != 3:
