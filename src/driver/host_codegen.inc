@@ -479,7 +479,12 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
             package.sources.emplace("@frontend", "stage1.v2");
             if (opts.wasm_debug) package.sources.emplace("@wasm-debug", "1");
             package.eager_imports.insert(package.eager_imports.end(), packs.begin(), packs.end());
-            package.semantic_fingerprint = build::WasmChunkPlanner::chunk_key(base.abi, 0, package.sources, {});
+            if (const auto contract = effects.wasm_package_contracts.find(name);
+                contract != effects.wasm_package_contracts.end()) {
+                package.semantic_fingerprint = build::blake3_hex(base.abi + contract->second);
+            } else {
+                package.semantic_fingerprint = build::WasmChunkPlanner::chunk_key(base.abi, 0, package.sources, {});
+            }
         }
         inputs.push_back(std::move(package));
     }

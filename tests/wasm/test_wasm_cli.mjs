@@ -567,7 +567,8 @@ fn main() -> i64 {
     const bundle = await readBundle(output)
     const provider = logicalId(bundle, "widgets")
     assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-      .some(({module, name}) => module === `keel:lazy/${provider}` && name.endsWith(`__${method}`)))
+      .some(({module, name}) => module === `keel:lazy/${provider}` &&
+        (name.endsWith(`__${method}`) || name.endsWith(`.${method}`))))
     const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
     const requests = []
     const loader = await createLoader(bundle.map, {
@@ -584,7 +585,7 @@ fn main() -> i64 {
   }
 }
 
-async function genericHomes(compiler, work) {
+async function genericHomes(compiler, work, stage1) {
   const input = join(work, "homes.keel")
   await writeFile(join(work, "generic.keel"), `package generic
 pub fn identity[T](value: T) -> T { return value }
@@ -606,12 +607,14 @@ fn main() -> i64 {
   build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
   const bundle = await readBundle(output)
   const entryImports = WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-  for (const [owner, suffix] of [["generic", "i64"], ["orders", "Order"]]) {
+  const specializations = stage1
+    ? [["generic", "keel_fn_identity$i64$"], ["generic", "keel_fn_identity$N5$Order"]]
+    : [["generic", "keel_fn_identity__i64"], ["orders", "keel_fn_identity__Order"]]
+  for (const [owner, symbol] of specializations) {
     const id = logicalId(bundle, owner)
     const exports = WebAssembly.Module.exports(bundle.modules[id].module)
-    const symbol = exports.find(({name}) => name.startsWith("keel_fn_identity__") && name.endsWith(suffix))
-    assert.ok(symbol, `expected identity[${suffix}] in ${owner}`)
-    assert.ok(entryImports.some(({module, name}) => module === id && name === symbol.name))
+    assert.ok(exports.some(({name}) => name === symbol), `expected ${symbol} in ${owner}`)
+    assert.ok(entryImports.some(({module, name}) => module === id && name === symbol))
   }
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
@@ -773,7 +776,7 @@ for (const compiler of compilers) {
         if (stage1)
           await t.test("Stage-1 compile-time loop in a layered app", () => stage1ComptimeLoop(compiler, work))
         await selectiveLazyType(compiler, work)
-        await genericHomes(compiler, work)
+        await genericHomes(compiler, work, stage1)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
         await t.test("SQLite stub stays in its calling chunk", () => layeredSqliteStub(compiler, work))

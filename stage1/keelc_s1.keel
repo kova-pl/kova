@@ -728,6 +728,26 @@ fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, i
         "\n" ++ relative_entry
 }
 
+// Chunk IDs track public package contracts. Chunk object keys still include
+// the package sources so a private edit recompiles just its own chunk.
+fn wasm_package_contracts(st: CompilerState) -> String {
+    let seen = sym_index_new()
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(st.module_packages) {
+        let name = svec_get(st.module_packages, i)
+        if !str_eq(name, "") && !str_starts_with(name, "std.") && sym_index_find(seen, name) < 0 {
+            sym_index_insert(seen, name, i)
+            let metadata = canonical_bmeta_with(st, i, 0, false)
+            let prefix = str_len("{\"version\":1,\"fingerprint\":\"")
+            let hash = str_slice(metadata, prefix, prefix + 64)
+            buf_push_str(out, "; @wasm-package " ++ name ++ " " ++ hash ++ "\n")
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64) -> String {
     let st: CompilerState = st_new(testing)
@@ -805,6 +825,10 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         }
     }
     if opts.emit_bmeta && !opts.syntax_only { println(canonical_bmeta(st)) }
+    if !opts.syntax_only && !str_eq(kir, "") &&
+        (str_eq(opts.wasm_chunks, "layered") || opts.wasm_trace) {
+        kir = kir ++ wasm_package_contracts(st)
+    }
     return kir
 }
 

@@ -51,6 +51,8 @@ struct KirModuleContracts {
     const WasmChunkLinkage* wasm_chunk = nullptr;
     // Compiler-emitted canonical specialization names keyed by KIR symbol.
     std::unordered_map<std::string, std::string> generic_specializations;
+    // Public contract fingerprints for the frontend's layered WASM packages.
+    std::unordered_map<std::string, std::string> wasm_package_contracts;
 };
 
 struct CoroFrameEvidence {

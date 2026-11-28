@@ -6103,6 +6103,18 @@ private:
             trim_left(text);
             comment.is_pub = text == "pub";
             comments_.push_back(std::move(comment));
+        } else if (source_ && directive("@wasm-package")) {
+            text.remove_prefix(std::string_view("@wasm-package").size());
+            trim_left(text);
+            const auto separator = text.find_first_of(" \t");
+            if (separator == text.npos) return;
+            const std::string package(text.substr(0, separator));
+            text.remove_prefix(separator);
+            trim_left(text);
+            if (text.size() == 64 && std::ranges::all_of(text, [](char c) {
+                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                }))
+                source_->contracts.wasm_package_contracts.emplace(package, text);
         } else if (source_ && directive("@specialization")) {
             text.remove_prefix(std::string_view("@specialization").size());
             trim_left(text);
