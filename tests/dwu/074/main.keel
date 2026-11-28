@@ -880,6 +880,38 @@ fn test_any_error_disposal() -> void {
     scope_trap.destroy()
 }
 
+fn test_trapping_discard() -> void {
+    let baseline = AnyError.live_count()
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let calls = Mutex[i64].create(0)
+    let cleanups = Mutex[i64].create(0)
+    let outcome = scope.isolate_with(
+        token,
+        || -> AnyIntResult {
+            require("trapping discard cancels request", token.cancel(21))
+            return Err(bail("E_DISCARD", "discard this error before trapping"))
+        },
+        |error: AnyError| {
+            calls.set(calls.get() + 1)
+            defer { cleanups.set(cleanups.get() + 1) }
+            error.destroy()
+            assert_msg(false, "bounded disposal panic")
+        },
+    )
+    expect_canceled(outcome, 21)
+    require("discard called once", calls.get() == 1)
+    require("discard unwind cleanup ran", cleanups.get() == 1)
+    require("discard released error", AnyError.live_count() == baseline)
+    require("discard trap records cancellation once", scope.canceled_count() == 1)
+    require("discard trap stays inside disposal", scope.fault_count() == 0)
+    expect_zero_lifecycle(scope, token)
+    calls.destroy()
+    cleanups.destroy()
+    token.destroy()
+    scope.destroy()
+}
+
 fn test_race_matrix() -> void {
     let manager = TaskMgr.isolated(4, 64)
     let rounds = 48
@@ -1205,6 +1237,7 @@ fn main() -> i64 {
     test_nested_isolation_frames()
     test_method_spelling()
     test_any_error_disposal()
+    test_trapping_discard()
     test_race_matrix()
     test_trap_cancel_race()
     test_repeated_lifecycle()

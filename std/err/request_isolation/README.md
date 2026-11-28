@@ -77,7 +77,8 @@ Scalar and `String` errors have no-op implementations. A custom error type can
 implement the trait with an empty body. For `std.err.AnyError`, import
 `std.err.request_isolation.any_error` and call `request_isolate_any_error`.
 `request_isolate_with` accepts an explicit `fn(E) -> void` disposal callback
-for other owning error types.
+for other owning error types. Disposal runs inside its own trap boundary. If
+the callback traps, the request still records and returns `Canceled`.
 
 ## Lifecycle accounting
 
