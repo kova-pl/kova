@@ -328,10 +328,11 @@ fn enqueue_wait[T](lock: RwLock[T], mut state: RwLockState, mode: i64) -> i64 {
 }
 
 fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void, RwLockErr] {
+    lock.gate.lock()
     if is_canceled() {
+        lock.gate.unlock()
         return Err(RwLockErr.Canceled)
     }
-    lock.gate.lock()
     let mut state = state_load(lock.state.raw())
     if state.poisoned != 0 {
         lock.gate.unlock()
@@ -370,12 +371,13 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
     let address = enqueue_wait(lock, state, mode)
     let mut record = wait_load(address)
     if record.status == WAIT_GRANTED {
-        if deadline_reached(deadline_ns) {
+        let canceled = is_canceled()
+        if canceled || deadline_reached(deadline_ns) {
             let released = release_mode(lock, state_load(lock.state.raw()), mode)
             state_store(lock.state.raw(), released)
             lock.gate.unlock()
             wait_free(address)
-            return Err(RwLockErr.TimedOut)
+            return Err(if canceled { RwLockErr.Canceled } else { RwLockErr.TimedOut })
         }
         lock.gate.unlock()
         wait_free(address)
@@ -417,6 +419,10 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
 
     // The grant can race cancellation/deadline. If the waiter is already
     // interrupted, give the admission back before reporting the error.
+    if interrupted == 0 && is_canceled() {
+        interrupted = 1
+        interrupted_error = RwLockErr.Canceled
+    }
     if interrupted != 0 {
         state = release_mode(lock, state, mode)
         state_store(lock.state.raw(), state)
@@ -430,12 +436,14 @@ fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void
 }
 
 fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr] {
-    if is_canceled() {
-        lock.release_upgradable()
-        return Err(RwLockErr.Canceled)
-    }
     lock.gate.lock()
     let mut state = state_load(lock.state.raw())
+    if is_canceled() {
+        state = release_mode(lock, state, RW_UPGRADABLE)
+        state_store(lock.state.raw(), state)
+        lock.gate.unlock()
+        return Err(RwLockErr.Canceled)
+    }
     if state.poisoned != 0 {
         state = release_mode(lock, state, RW_UPGRADABLE)
         state_store(lock.state.raw(), state)
@@ -475,12 +483,13 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
 
     let mut record = wait_load(address)
     if record.status == WAIT_GRANTED {
-        if deadline_reached(deadline_ns) {
+        let canceled = is_canceled()
+        if canceled || deadline_reached(deadline_ns) {
             let released = release_mode(lock, state_load(lock.state.raw()), RW_WRITE)
             state_store(lock.state.raw(), released)
             lock.gate.unlock()
             wait_free(address)
-            return Err(RwLockErr.TimedOut)
+            return Err(if canceled { RwLockErr.Canceled } else { RwLockErr.TimedOut })
         }
         lock.gate.unlock()
         wait_free(address)
@@ -526,6 +535,10 @@ fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr
         return Err(RwLockErr.Poisoned)
     }
 
+    if interrupted == 0 && is_canceled() {
+        interrupted = 1
+        interrupted_error = RwLockErr.Canceled
+    }
     if interrupted != 0 {
         state = release_mode(lock, state, RW_WRITE)
         state_store(lock.state.raw(), state)

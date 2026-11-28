@@ -1,0 +1,50 @@
+//! Compiled with a cancellation hook at the state gate ahead of admission.
+
+package std.sync.rwlock
+
+import std.task.{TaskMgr, cancel_current}
+
+fn check_canceled[T](result: Result[T, RwLockErr]) -> void {
+    match result {
+        Err(RwLockErr.Canceled) => {},
+        _ => assert_msg(false, "cancellation at the state gate must win admission"),
+    }
+}
+
+fn cancel_at_gate(lock: RwLock[i64], mode: i64) -> void {
+    if mode == RW_READ {
+        check_canceled(lock.read())
+    } else if mode == RW_WRITE {
+        check_canceled(lock.write())
+    } else if mode == RW_UPGRADABLE {
+        check_canceled(lock.upgradable_read())
+    } else {
+        match lock.try_upgradable_read() {
+            Some(move guard) => check_canceled(guard.upgrade()),
+            None => assert_msg(false, "upgrade fixture could not reserve the lock"),
+        }
+    }
+}
+
+fn main() -> i64 {
+    let manager = TaskMgr.local(0)
+    let lock = RwLock[i64].create(0)
+    let mut mode = RW_READ
+    while mode <= RW_UPGRADE {
+        let requested = mode
+        match manager.spawn(move || { cancel_at_gate(lock, requested) }) {
+            Ok(_) => {},
+            Err(_) => { return 1 },
+        }
+        assert_msg(manager.join(monotonic_now_ns() + 2_000_000_000), "canceled task did not finish")
+        let state = lock.snapshot()
+        assert_msg(!state.writer && !state.upgrader && state.readers == 0 && state.waiting == 0,
+            "cancellation must leave no admission or reservation",
+        )
+        mode += 1
+    }
+    lock.destroy()
+    manager.destroy()
+    println("DWU 045 cancellation at admission PASS")
+    return 0
+}

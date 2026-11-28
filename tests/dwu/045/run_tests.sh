@@ -50,6 +50,7 @@ export TMPDIR="$BUILD_TMP"
 
 "$KEELC" fmt --check \
     std/sync/rwlock/rwlock.keel \
+    tests/dwu/045/admission_cancel.keel \
     tests/dwu/045/basic_guard_test.keel \
     tests/dwu/045/cancel_poison_test.keel \
     tests/dwu/045/fairness_test.keel \
@@ -59,13 +60,32 @@ export TMPDIR="$BUILD_TMP"
 
 "$KEELC" check std/sync/rwlock/rwlock.keel
 
-for fixture in tests/dwu/045/*_test.keel; do
+run_fixture() {
+    fixture=$1
     name=$(basename "$fixture" .keel)
-    printf '== %s\n' "$fixture"
+    printf '== %s\n' "$name"
     "$KEELC" check "$fixture"
     "$KEELC" build "$fixture" -o "$BUILD_TMP/$name"
     "$BUILD_TMP/$name"
+}
+
+for fixture in tests/dwu/045/*_test.keel; do
+    run_fixture "$fixture"
 done
+
+# Compile the same implementation with cancellation injected as the gate is
+# acquired. The fixture uses separate tasks because cancellation is sticky.
+{
+    printf 'package std.sync.rwlock\n\n'
+    sed -n '/^import /p' tests/dwu/045/admission_cancel.keel
+    awk '
+        /^package / { next }
+        { print }
+        /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
+    ' std/sync/rwlock/rwlock.keel
+    sed '/^package /d; /^import /d' tests/dwu/045/admission_cancel.keel
+} >"$BUILD_TMP/admission_cancel.keel"
+run_fixture "$BUILD_TMP/admission_cancel.keel"
 
 reject_log="$BUILD_TMP/noncopy_guard.log"
 if "$KEELC" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then
