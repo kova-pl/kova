@@ -1271,6 +1271,16 @@ def _why3_identifier_fragment(value: str, fallback: str) -> str:
     return fragment
 
 
+def _why3_comment_text(value: str) -> str:
+    printable = "".join(
+        char
+        if char not in "\r\n" and ord(char) >= 0x20 and ord(char) != 0x7F
+        else " "
+        for char in value
+    )
+    return printable.replace("(*", "( *").replace("*)", "* )")
+
+
 def emit_why3(
     vc: ValidatedVC | Mapping[str, Any],
     *,
@@ -1301,7 +1311,7 @@ def emit_why3(
         for premise in checked.premises
     ]
     goal_expr = _emit_why3_expr(checked.goal, symbol_map)
-    safe_vc_id = checked.id.replace("*)", "* )").replace("\n", " ")
+    safe_vc_id = _why3_comment_text(checked.id)
 
     lines = [
         f"(* RFC-0012 VCV1 Why3 goal: {safe_vc_id} *)",

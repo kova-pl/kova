@@ -343,6 +343,32 @@ class VCSchemaTests(unittest.TestCase):
         self.assertIn("(i < len)", text)
         self.assertTrue(text.rstrip().endswith("end"))
 
+    def test_why3_emitter_sanitizes_comment_delimiters(self):
+        vc = base_vc(
+            id="guard (* injected *) \nmodule Escape (* nested *)",
+        )
+        text = emit_why3(vc)
+        self.assertEqual(text.count("(*"), 1)
+        self.assertEqual(text.count("*)"), 1)
+        first_line = text.splitlines()[0]
+        self.assertTrue(first_line.startswith("(* RFC-0012"))
+        self.assertTrue(first_line.endswith("*)"))
+        self.assertIn("( * injected * )", first_line)
+        self.assertNotIn("\n", first_line)
+
+    def test_why3_emitter_quotes_unsafe_symbol_names(self):
+        vc = base_vc(
+            id="unsafe_symbols",
+            symbols={"i": "Int", "len": "Int", "evil (* name *)": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["v", "len"]],
+        )
+        text = emit_why3(vc)
+        self.assertNotIn("evil (*", text)
+        self.assertIn("rfc12_symbol_2: int", text)
+        self.assertEqual(text.count("(*"), 1)
+        self.assertEqual(text.count("*)"), 1)
+
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class Z3BackendTests(unittest.TestCase):
