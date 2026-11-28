@@ -546,6 +546,46 @@ class SiteModelAcceptance(unittest.TestCase):
             len(model.search_index.entries),
         )
 
+    def test_malformed_external_url_is_an_invalid_link(self) -> None:
+        document = {
+            "packages": [
+                {
+                    "name": "kovar.urls",
+                    "modules": [
+                        {
+                            "name": "main",
+                            "symbols": [
+                                {
+                                    "name": "Target",
+                                    "kind": "struct",
+                                    "links": [
+                                        "https://[broken",
+                                        "#struct.Target",
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        model = build_site_from_mapping(document)
+        self.assertEqual(
+            model.to_json(),
+            build_site_from_mapping(reordered(document, -1)).to_json(),
+        )
+        links = {link.target: link for link in model.links}
+        self.assertEqual(
+            links["https://[broken"].diagnostic,
+            "invalid-link",
+        )
+        self.assertEqual(links["https://[broken"].status, "broken")
+        self.assertEqual(links["#struct.Target"].status, "resolved")
+        self.assertEqual(
+            tuple(item.code for item in model.errors),
+            ("invalid-link",),
+        )
+
     def test_canonical_serialization_and_input_validation(self) -> None:
         text = self.multi.to_json()
         self.assertTrue(text.endswith("\n"))
