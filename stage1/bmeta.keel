@@ -1,14 +1,14 @@
 package keelc_stage1
 
 import runtime_abi
-import build_cache_zones
+import build_cache_file
 import state
 import aggregates
 import lexer
 import kinds
 
-extern "c" fn keel_host_bmeta_companion_path() -> String
-extern "c" fn keel_host_bmeta_write_companion(path: String, header: String, payload: String)
+extern "c" fn keel_host_stdout_fd() -> i64
+extern "c" fn keel_host_file_path(handle: i64, path: *mut u8, capacity: u64, length: *mut u64) -> i64
 
 fn bmeta_hex_digit(value: i64) -> i64 {
     if value < 10 {
@@ -1274,6 +1274,24 @@ fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implemen
     return bmeta_envelope(body, width)
 }
 
+fn bmeta_companion_path() -> String {
+    let path = unsafe { keel_bytes_create_owned(131072) }
+    let length = unsafe { keel_bytes_create_owned(8) }
+    defer build_bytes_drop(path)
+    defer build_bytes_drop(length)
+    if path == 0 || length == 0 { return "" }
+    let status = unsafe {
+        keel_host_file_path(keel_host_stdout_fd(), keel_bytes_data(path), 131072,
+                            keel_bytes_data(length) as *mut u64)
+    }
+    if status != 0 { return "" }
+    let size = unsafe { ptr_load[i64](build_bytes_address(length), 0) }
+    unsafe { keel_bytes_commit(path, size) }
+    let output = build_byte_text(path, 0, size)
+    if !build_ends(output, ".bmeta") { return "" }
+    return str_slice(output, 0, size - 6) ++ ".comptime"
+}
+
 fn canonical_bmeta(st: CompilerState) -> String {
     let header = canonical_bmeta_with(st, 0, 1, false)
     // Metadata-only imports execute comptime functions from a companion file.
@@ -1285,10 +1303,13 @@ fn canonical_bmeta(st: CompilerState) -> String {
         let pos = ivec_get(st.fn_positions, id)
         let flags = ivec_get(st.fn_flags, id)
         if has_decl_flag(flags, 1024) && bmeta_is_export(st, 0, pos, flags) {
-            let path = unsafe { keel_host_bmeta_companion_path() }
+            let path = bmeta_companion_path()
             if !str_eq(path, "") {
                 let payload = canonical_bmeta_with(st, 0, 1, true)
-                unsafe { keel_host_bmeta_write_companion(path, header, payload) }
+                let content = build_blake3_text(header) ++ "\n" ++ payload
+                if !str_eq(build_publish_text(path, content, false), "") {
+                    unsafe { keel_eprintln("error: cannot write comptime metadata companion `" ++ path ++ "`") }
+                }
             }
             return header
         }

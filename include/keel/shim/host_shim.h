@@ -39,6 +39,8 @@ int64_t keel_host_close(int64_t handle);
 int64_t keel_host_stat(const char* path, keel_host_stat_t* out);
 /* Writes the resolved path and length excluding the terminator. */
 int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* out_len);
+/* Resolves an open regular file handle to a path without consuming the handle. */
+int64_t keel_host_file_path(int64_t handle, char* buf, uint64_t cap, uint64_t* out_len);
 
 int64_t keel_host_opendir(const char* path);
 /* Returns 1 for an entry, 0 at EOF, and -1 on an error. Dot entries are skipped. */

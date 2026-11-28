@@ -558,6 +558,14 @@ int main(int argc, char** argv) {
                                               KEEL_HOST_OPEN_TRUNCATE,
                                     0644);
     check(handle >= 0, "open creates a file");
+    char open_path[4096];
+    char absolute_path[4096];
+    uint64_t open_path_length = 0;
+    uint64_t absolute_path_length = 0;
+    check(handle >= 0 && keel_host_file_path(handle, open_path, sizeof(open_path), &open_path_length) == 0 &&
+          keel_host_realpath(file, absolute_path, sizeof(absolute_path), &absolute_path_length) == 0 &&
+          open_path_length == absolute_path_length && strcmp(open_path, absolute_path) == 0,
+          "file path resolves an open write handle");
     check(handle >= 0 && keel_host_write(handle, "hello", 5) == 5, "write transfers all bytes");
     check(handle >= 0 && keel_host_close(handle) == 0, "close succeeds");
 

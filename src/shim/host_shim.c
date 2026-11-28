@@ -36,6 +36,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/param.h>
+#endif
 #endif
 
 #if defined(_MSC_VER)
@@ -501,6 +504,34 @@ static const wchar_t* windows_final_path(const wchar_t* extended, wchar_t ordina
     DWORD size = GetFullPathNameW(ordinary, MAX_PATH, normalized, NULL);
     return size && size < MAX_PATH && wcscmp(ordinary, normalized) == 0 ? ordinary : extended;
 }
+
+static int64_t windows_handle_path(HANDLE handle, char* buf, uint64_t cap, uint64_t* out_len,
+                                   const char* operation) {
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD capacity = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+    if (!capacity) {
+        set_windows_error(operation);
+        return -1;
+    }
+    wchar_t* resolved = malloc((size_t)capacity * sizeof(*resolved));
+    if (!resolved) {
+        set_error_detail(operation, "out of memory");
+        return -1;
+    }
+    DWORD length = GetFinalPathNameByHandleW(handle, resolved, capacity, flags);
+    if (!length || length >= capacity) {
+        if (!length) set_windows_error(operation);
+        else set_error_detail(operation, "path changed while resolving the handle");
+        free(resolved);
+        return -1;
+    }
+    wchar_t ordinary[MAX_PATH];
+    char* utf8 = narrow_utf8(windows_final_path(resolved, ordinary), operation);
+    int64_t result = utf8 ? copy_string_out(utf8, buf, cap, out_len, operation) : -1;
+    free(resolved);
+    free(utf8);
+    return result;
+}
 #endif
 
 int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* out_len) {
@@ -519,33 +550,8 @@ int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* 
         return -1;
     }
     free(wide);
-    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
-    DWORD capacity = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
-    if (!capacity) {
-        set_windows_error("realpath");
-        CloseHandle(handle);
-        return -1;
-    }
-    wchar_t* resolved = malloc((size_t)capacity * sizeof(*resolved));
-    if (!resolved) {
-        set_error_detail("realpath", "out of memory");
-        CloseHandle(handle);
-        return -1;
-    }
-    DWORD length = GetFinalPathNameByHandleW(handle, resolved, capacity, flags);
-    if (!length || length >= capacity) {
-        if (!length) set_windows_error("realpath");
-        else set_error_detail("realpath", "path changed while resolving the handle");
-        CloseHandle(handle);
-        free(resolved);
-        return -1;
-    }
+    int64_t result = windows_handle_path(handle, buf, cap, out_len, "realpath");
     CloseHandle(handle);
-    wchar_t ordinary[MAX_PATH];
-    char* utf8 = narrow_utf8(windows_final_path(resolved, ordinary), "realpath");
-    int64_t result = utf8 ? copy_string_out(utf8, buf, cap, out_len, "realpath") : -1;
-    free(resolved);
-    free(utf8);
     return result;
 #else
     char* resolved = realpath(path, NULL);
@@ -556,6 +562,56 @@ int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* 
     int64_t result = copy_string_out(resolved, buf, cap, out_len, "realpath");
     free(resolved);
     return result;
+#endif
+}
+
+int64_t keel_host_file_path(int64_t handle, char* buf, uint64_t cap, uint64_t* out_len) {
+#if defined(_WIN32)
+    HANDLE file = (HANDLE)(intptr_t)handle;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        set_error_detail("file path", "handle does not refer to a regular file");
+        return -1;
+    }
+    return windows_handle_path(file, buf, cap, out_len, "file path");
+#else
+    if (handle < 0 || handle > INT_MAX) {
+        set_error_detail("file path", "invalid file handle");
+        return -1;
+    }
+    struct stat status;
+    const int fd = (int)handle;
+    if (fstat(fd, &status) != 0) {
+        set_errno_error("file path");
+        return -1;
+    }
+    if (!S_ISREG(status.st_mode)) {
+        set_error_detail("file path", "handle does not refer to a regular file");
+        return -1;
+    }
+#if defined(__APPLE__)
+    char path[MAXPATHLEN];
+    if (fcntl(fd, F_GETPATH, path) != -1) return copy_string_out(path, buf, cap, out_len, "file path");
+    set_errno_error("file path");
+#elif defined(__linux__)
+    char link[64];
+    char path[PATH_MAX];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(link, path, sizeof(path));
+    if (length >= 0 && (size_t)length < sizeof(path)) {
+        path[length] = '\0';
+        return copy_string_out(path, buf, cap, out_len, "file path");
+    }
+    if (length < 0) set_errno_error("file path");
+    else set_error_detail("file path", "path is too long");
+#else
+    (void)buf;
+    (void)cap;
+    (void)out_len;
+    set_error_detail("file path", "unsupported platform");
+#endif
+    return -1;
 #endif
 }
 
