@@ -217,6 +217,51 @@ class Unicode16Acceptance(unittest.TestCase):
                 name,
             )
 
+    def test_git_attributes_preserve_byte_compared_files(self) -> None:
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is not available")
+
+        manifest = json.loads(INPUT_MANIFEST.read_text(encoding="utf-8"))
+        source_paths = [
+            (
+                Path("tools/unicode16/data/16.0.0") / source["path"]
+            ).as_posix()
+            for source in manifest["sources"]
+        ]
+        golden_paths = [
+            (Path("tests/dwu/002/golden") / name).as_posix()
+            for name in sorted(OUTPUT_NAMES)
+        ]
+        completed = subprocess.run(
+            [
+                git,
+                "-c",
+                "core.autocrlf=true",
+                "check-attr",
+                "text",
+                "eol",
+                "--",
+                *source_paths,
+                *golden_paths,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        attributes: dict[tuple[str, str], str] = {}
+        for line in completed.stdout.splitlines():
+            path, attribute, value = line.split(": ", 2)
+            attributes[(path, attribute)] = value
+
+        for path in source_paths:
+            self.assertEqual(attributes[(path, "text")], "unset", path)
+        for path in golden_paths:
+            self.assertEqual(attributes[(path, "text")], "set", path)
+            self.assertEqual(attributes[(path, "eol")], "lf", path)
+
     def test_outputs_are_read_only_and_leave_no_staging_files(self) -> None:
         for label, (output_dir, _) in self.generated.items():
             for path in output_dir.iterdir():

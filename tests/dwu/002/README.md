@@ -15,6 +15,7 @@ The suite verifies:
   different process hash seeds, and an in-place rerun of read-only outputs;
 - the exact stable dataset SHA-256 and its documented hash recipe;
 - single-read lookup verification and rejection of missing table-artifact pins;
+- Git attributes that keep vendored inputs verbatim and golden artifacts LF-only;
 - read-only artifact modes and absence of staging files;
 - byte-for-byte equality with `golden/unicode16_tables.h`,
   `golden/unicode16_tables.json`, and `golden/unicode16_manifest.json`;
