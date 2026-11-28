@@ -19,7 +19,9 @@ The suite runs the same Keel fixture in regular mode and with
 `.keel-atomic-*` staging file remains, checks that an external symlink target
 is untouched, executes `git diff --check`, and reports `dirty_files=0`.
 It also runs a native fixture that verifies process-exit cleanup with a live
-worker that attempts to close both resources.
+worker that attempts to close both resources. The native fixture covers
+commit and abort after a staging workspace is renamed and a real
+temporary-directory publication collision.
 
 Coverage includes:
 
@@ -50,7 +52,7 @@ permission in the test's namespace and an outside directory containing one
 sentinel file on the same filesystem as the test root.
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror -pthread \
+cc -std=c11 -Wall -Wextra -Werror -pthread -DKEEL_ATOMIC_TEMP_TEST_HOOKS \
     std/fs/atomic_temp/native.c tests/dwu/071/test_hooks.c \
     tests/dwu/071/native_test.c -o "$scratch/native_test"
 "$scratch/native_test" --bind-mount "$scratch/root" "$scratch/outside"

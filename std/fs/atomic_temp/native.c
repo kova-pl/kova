@@ -93,6 +93,11 @@ static int force_mkdir_collision;
 static int force_stage_error;
 static int force_file_sync_error;
 static int force_partial_write_error;
+static void (*before_temp_publish)(int, const char *);
+
+void keel_atomic_temp_test_before_temp_publish(void (*hook)(int, const char *)) {
+    __atomic_store_n(&before_temp_publish, hook, __ATOMIC_RELEASE);
+}
 
 void keel_atomic_temp_test_fail_partial_write(int32_t error) {
     __atomic_store_n(&force_partial_write_error, error, __ATOMIC_RELEASE);
@@ -823,52 +828,10 @@ void keel_atomic_temp_file_destroy(int64_t handle) {
     (void)keel_atomic_temp_file_abort(handle);
 }
 
-static int open_created_temp_directory(int parent, const char *name) {
-    // At this point mkdirat has succeeded in an owner-controlled namespace.
-    // Restore owner permissions before requiring a readable descriptor.
-    int fd = resolve_directory(parent, name, O_RDONLY);
-    if (fd >= 0) {
-        if (fchmod(fd, 0700) == 0) return fd;
-        int error = errno;
-        close(fd);
-        return fail_status(error);
-    }
-    if (errno != EACCES) return -1;
-#if defined(__linux__)
-    int pin = resolve_directory(parent, name, O_PATH);
-    if (pin < 0) return -1;
-    int status = -1;
-#if defined(SYS_fchmodat2)
-    status = (int)syscall(SYS_fchmodat2, pin, "", 0700, AT_EMPTY_PATH);
-    if (status < 0 && errno != ENOSYS && errno != EINVAL) {
-        int error = errno;
-        close(pin);
-        return fail_status(error);
-    }
-#endif
-    if (status < 0) {
-        // Older Linux kernels can address an O_PATH descriptor via procfs.
-        char fd_path[64];
-        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", pin);
-        status = chmod(fd_path, 0700);
-    }
-    fd = status == 0 ? resolve_directory(pin, ".", O_RDONLY) : -1;
-    int error = errno;
-    close(pin);
-    return fd >= 0 ? fd : fail_status(error);
-#elif defined(__APPLE__)
-    // Darwin has no path-only descriptor for an inode with mode 000.
-    // The protected parent makes this no-follow chmod safe before open.
-    if (fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) < 0) return -1;
-    return resolve_directory(parent, name, O_RDONLY);
-#else
-    (void)parent;
-    (void)name;
-    return fail_status(ENOTSUP);
-#endif
-}
+static const char stage_dir_name[] = "directory";
 
-static int make_temp_directory(struct temp_dir *directory, const char *prefix) {
+static int publish_temp_directory(struct temp_dir *directory, int staging_fd,
+                                  const char *prefix) {
     for (int attempt = 0; attempt < 64; ++attempt) {
         char suffix[33];
         if (!random_hex(suffix, sizeof(suffix) - 1)) return errno ? errno : EIO;
@@ -879,11 +842,61 @@ static int make_temp_directory(struct temp_dir *directory, const char *prefix) {
 #if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
         if (__atomic_exchange_n(&force_mkdir_collision, 0, __ATOMIC_ACQ_REL) != 0)
             continue;
+        void (*hook)(int, const char *) =
+            __atomic_exchange_n(&before_temp_publish, NULL, __ATOMIC_ACQ_REL);
+        if (hook) hook(directory->root_fd, directory->name);
 #endif
-        if (mkdirat(directory->root_fd, directory->name, 0700) == 0) return 0;
+        if (verify_private_directory(directory->root_fd) < 0 ||
+            verify_private_directory(staging_fd) < 0)
+            return errno;
+        struct stat current;
+        if (fstatat(staging_fd, stage_dir_name, &current, AT_SYMLINK_NOFOLLOW) < 0)
+            return errno;
+        if (!S_ISDIR(current.st_mode) || current.st_dev != directory->dev ||
+            current.st_ino != directory->ino)
+            return ESTALE;
+
+        // Publish the pinned directory only if the public name is vacant.
+        int status;
+#if defined(__linux__)
+        status = (int)syscall(SYS_renameat2, staging_fd, stage_dir_name,
+                              directory->root_fd, directory->name, RENAME_NOREPLACE);
+#elif defined(__APPLE__)
+        status = renameatx_np(staging_fd, stage_dir_name, directory->root_fd,
+                              directory->name, RENAME_EXCL | RENAME_NOFOLLOW_ANY |
+                                  RENAME_RESOLVE_BENEATH);
+#else
+        return ENOTSUP;
+#endif
+        if (status == 0) return 0;
+        if (errno == ENOSYS || errno == EINVAL) return ENOTSUP;
         if (errno != EEXIST) return errno;
     }
     return EEXIST;
+}
+
+static int make_temp_directory(struct temp_dir *directory, const char *prefix) {
+    struct staging_directory staging = {.fd = -1};
+    int error = make_staging_directory(directory->root_fd, NULL, &staging);
+    if (error != 0) return error;
+
+    struct stat info;
+    if (mkdirat(staging.fd, stage_dir_name, 0700) < 0) {
+        error = errno;
+    } else {
+        directory->dir_fd = open_created_directory(staging.fd, stage_dir_name);
+        if (directory->dir_fd < 0 || fstat(directory->dir_fd, &info) < 0) {
+            error = errno;
+        } else {
+            directory->dev = info.st_dev;
+            directory->ino = info.st_ino;
+            error = publish_temp_directory(directory, staging.fd, prefix);
+            if (error != 0 && verify_private_directory(staging.fd) == 0)
+                (void)unlink_same_directory(staging.fd, stage_dir_name, info.st_dev, info.st_ino);
+        }
+    }
+    (void)staging_directory_release(directory->root_fd, &staging);
+    return error;
 }
 
 static int64_t temp_dir_create(int64_t root_fd, const char *prefix, int64_t length) {
@@ -911,17 +924,8 @@ static int64_t temp_dir_create(int64_t root_fd, const char *prefix, int64_t leng
     else
         error = make_temp_directory(directory, prefix_copy);
     if (error == 0) {
-        directory->dir_fd = open_created_temp_directory(directory->root_fd, directory->name);
-        struct stat info;
-        if (directory->dir_fd >= 0 && fstat(directory->dir_fd, &info) == 0) {
-            directory->dev = info.st_dev;
-            directory->ino = info.st_ino;
-            cleanup_register(&directory->cleanup, CLEANUP_TEMP_DIR, directory);
-            return (int64_t)(intptr_t)directory;
-        }
-        error = errno;
-        // The new, empty entry is still in the protected parent.
-        (void)unlinkat(directory->root_fd, directory->name, AT_REMOVEDIR);
+        cleanup_register(&directory->cleanup, CLEANUP_TEMP_DIR, directory);
+        return (int64_t)(intptr_t)directory;
     }
     close_fd(&directory->dir_fd);
     close_fd(&directory->root_fd);

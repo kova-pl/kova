@@ -22,7 +22,9 @@ Linux requires `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and
 `RESOLVE_NO_XDEV`. If the umask masks owner read permission, the bridge uses
 `fchmodat2` on a path descriptor or the descriptor's procfs link on older
 systems.
-macOS uses `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY`.
+macOS uses `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY`. Publishing a temporary
+directory requires filesystem support for an exclusive rename
+(`RENAME_NOREPLACE` on Linux or `RENAME_EXCL` on macOS).
 
 ## RootDir
 
@@ -44,10 +46,11 @@ bridge checks the held directory descriptors and returns `PermissionDenied`
 for shared writable locations. To work under a shared location such as
 `/tmp`, pass a private subdirectory as the root.
 
-Keep those permissions in place while handles are live, and coordinate
-namespace changes by processes running under the same UID. POSIX rename and
-unlink operate on names, and filesystem permissions do not isolate processes
-with the same UID or privileged processes.
+Keep those permissions in place while handles are live. The bridge assumes
+that processes with the same effective UID and privileged processes cooperate.
+A same-UID process with filesystem access can enter a `0700` workspace or
+replace its entry during setup. Treat any untrusted process as a separate
+security principal or confine its filesystem access with an OS sandbox.
 
 ```keel
 let mut root = try RootDir.open("/srv/service")
@@ -129,10 +132,11 @@ destination, because the rename never ran.
 
 ## TempDir
 
-`TempDir.create(root)` allocates a cryptographically random, dot-prefixed name
-and creates it as a direct child of the protected root with mode `0700`,
-including under a restrictive umask. The handle retains a descriptor for the
-new directory. Collisions are retried with fresh names.
+`TempDir.create(root)` creates a mode `0700` directory inside a private
+workspace and opens it there, including under a restrictive umask. It
+atomically moves the directory to a cryptographically random, dot-prefixed
+name directly under the root and retains the original descriptor. If the
+public name is occupied, it retries with a fresh name.
 `create_with_prefix` validates the caller's prefix.
 
 `close` recursively removes the directory unless `keep` or `persist` was

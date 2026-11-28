@@ -27,6 +27,7 @@ int64_t keel_atomic_temp_dir_create(int64_t root, const char *prefix, int64_t le
 int64_t keel_atomic_temp_dir_read_name(int64_t handle, uint8_t *out, int64_t capacity);
 int32_t keel_atomic_temp_dir_close(int64_t handle);
 int64_t keel_atomic_temp_live_handles(void);
+void keel_atomic_temp_test_before_temp_publish(void (*hook)(int, const char *));
 int64_t dwu071_root_entry_count(const char *path);
 
 static int64_t staged_file;
@@ -34,6 +35,39 @@ static int64_t temporary_dir;
 static pthread_t worker;
 static int worker_pipe[2];
 static const char *exit_root;
+static char occupied_name[256];
+static int occupied_fd;
+
+static void occupy_temp_name(int root, const char *name) {
+    assert(strlen(name) < sizeof(occupied_name));
+    strcpy(occupied_name, name);
+    assert(mkdirat(root, name, 0700) == 0);
+    occupied_fd = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    assert(occupied_fd >= 0);
+}
+
+static void test_temp_publication_collision(const char *path) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    keel_atomic_temp_test_before_temp_publish(occupy_temp_name);
+    int64_t directory = keel_atomic_temp_dir_create(root, "collision", 9);
+    assert(directory > 0);
+
+    uint8_t name[256] = {0};
+    assert(keel_atomic_temp_dir_read_name(directory, name, sizeof(name) - 1) > 0);
+    assert(strcmp((const char *)name, occupied_name) != 0);
+    assert(keel_atomic_temp_dir_close(directory) == 0);
+
+    struct stat original;
+    struct stat current;
+    assert(fstat(occupied_fd, &original) == 0);
+    assert(fstatat((int)root, occupied_name, &current, AT_SYMLINK_NOFOLLOW) == 0);
+    assert(current.st_dev == original.st_dev && current.st_ino == original.st_ino);
+    assert(close(occupied_fd) == 0);
+    assert(unlinkat((int)root, occupied_name, AT_REMOVEDIR) == 0);
+    assert(dwu071_root_entry_count(path) == 0);
+    keel_atomic_temp_root_close(root);
+}
 
 static void test_staging_workspace(const char *path, int commit) {
     int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
@@ -161,6 +195,7 @@ int main(int argc, char **argv) {
     assert(atexit(verify_exit_cleanup) == 0);
     test_staging_workspace(argv[1], 1);
     test_staging_workspace(argv[1], 0);
+    test_temp_publication_collision(argv[1]);
     test_exit_cleanup(argv[1]);
     return 0;
 }
