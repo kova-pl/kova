@@ -164,17 +164,19 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
     return record
 }
 
-// Paths and completion marks are indexed together. A path without a
-// completion mark is on the active DFS stack.
+// Paths, completion marks, and module indices share an index. A path
+// without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
     let project = ivec_get(loader, 3)
     let path_index = ivec_get(loader, 4)
+    let modules = ivec_get(loader, 5)
     unsafe { keel_host_record_loaded_source(project, file) }
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
+    let _unregistered = ivec_push(modules, -1)
 
     let start = ivec_len(st.tok_kinds)
     let mut display = path_relative(root, file)
@@ -245,13 +247,10 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         }
         skip_semis(st)
     }
-    let _module = ivec_push(st.module_starts, start)
+    let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
-    if str_eq(package_name, "x.ui") && str_eq(path_basename(file), "base.keel") &&
-        str_eq(file, canonical_file(path_join(unsafe { keel_backend_source_root() }, "x/ui/base.keel"))) {
-        write_state_cell(st.bundled_ui_base_module, ivec_len(st.module_starts) - 1)
-    }
+    ivec_set(modules, id, module)
     if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
 
     let dir = path_dirname(file)
@@ -315,6 +314,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         let next = cur_pos(st)
 
         let mut resolved = ""
+        let mut bundled = false
         let x_package = str_eq(first, "x") && !str_eq(name, first)
         if str_eq(first, "std") || x_package {
             let mut project_root = ""
@@ -329,9 +329,10 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             }
             if str_eq(resolved, "") {
                 resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", project_root)
-            }
-            if str_eq(resolved, "") {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
+                if str_eq(resolved, "") {
+                    resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
+                }
+                bundled = !str_eq(resolved, "")
             }
         } else {
             resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
@@ -349,6 +350,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             }
         } else {
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
+            let path_id = if previous < 0 { svec_len(paths) } else { previous }
             if previous < 0 {
                 if !load_module(st, loader, root, resolved, name) {
                     return false
@@ -357,6 +359,15 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             } else if ivec_get(loaded, previous) == 0 {
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" ++ name ++ "` (" ++ path_relative(root, resolved) ++ ")")
                 return false
+            }
+            if bundled && (str_eq(name, "x.ui") || str_eq(name, "x.ui.base")) {
+                let module = ivec_get(modules, path_id)
+                let bundled_modules = if str_eq(name, "x.ui") { st.bundled_ui_builder_modules }
+                    else { st.bundled_ui_base_modules }
+                if module >= 0 && str_eq(svec_get(st.module_packages, module), "x.ui") &&
+                    !contains_number(bundled_modules, module) {
+                    let _bundled = ivec_push(bundled_modules, module)
+                }
             }
         }
         if snapshot != 0 {
@@ -400,6 +411,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     let _starts = ivec_push(loader, starts)
     let _project = ivec_push(loader, project)
     let _path_index = ivec_push(loader, sym_index_new())
+    let _modules = ivec_push(loader, ivec_new())
     let root = path_dirname(file)
     let leaf = path_relative(root, file)
     let mut logical_name = leaf
