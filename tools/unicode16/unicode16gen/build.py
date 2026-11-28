@@ -278,11 +278,13 @@ def _load_unicode_data(
     tuple[RangeValue, ...],
     tuple[RangeValue, ...],
     dict[int, tuple[int, ...]],
+    tuple[RangeSpan, ...],
 ]:
     categories: list[RangeValue] = []
     combining_classes: list[RangeValue] = []
     decompositions: dict[int, tuple[int, ...]] = {}
-    pending_range: tuple[int, str, int] | None = None
+    bidi_mirrored: list[RangeSpan] = []
+    pending_range: tuple[int, str, int, bool] | None = None
     path = data_root / "UnicodeData.txt"
 
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -304,6 +306,12 @@ def _load_unicode_data(
             raise Unicode16BuildError(
                 f"UnicodeData.txt:{line_number}: combining class out of range"
             )
+        mirrored_flag = fields[9]
+        if mirrored_flag not in {"N", "Y"}:
+            raise Unicode16BuildError(
+                f"UnicodeData.txt:{line_number}: invalid Bidi_Mirrored flag {mirrored_flag!r}"
+            )
+        is_mirrored = mirrored_flag == "Y"
         try:
             aliases.canonical_value("General_Category", category)
         except Unicode16BuildError as error:
@@ -314,15 +322,19 @@ def _load_unicode_data(
                 raise Unicode16BuildError(
                     f"UnicodeData.txt:{line_number}: nested First range"
                 )
-            pending_range = (code_point, category, combining_class)
+            pending_range = (code_point, category, combining_class, is_mirrored)
             continue
         if name.endswith(", Last>"):
             if pending_range is None:
                 raise Unicode16BuildError(
                     f"UnicodeData.txt:{line_number}: Last without First"
                 )
-            first, first_category, first_combining = pending_range
-            if first_category != category or first_combining != combining_class:
+            first, first_category, first_combining, first_mirrored = pending_range
+            if (
+                first_category != category
+                or first_combining != combining_class
+                or first_mirrored != is_mirrored
+            ):
                 raise Unicode16BuildError(
                     f"UnicodeData.txt:{line_number}: inconsistent First/Last range"
                 )
@@ -333,6 +345,8 @@ def _load_unicode_data(
             categories.append((first, code_point, category))
             if combining_class:
                 combining_classes.append((first, code_point, combining_class))
+            if is_mirrored:
+                bidi_mirrored.append((first, code_point))
             pending_range = None
             continue
 
@@ -343,6 +357,8 @@ def _load_unicode_data(
         categories.append((code_point, code_point, category))
         if combining_class:
             combining_classes.append((code_point, code_point, combining_class))
+        if is_mirrored:
+            bidi_mirrored.append((code_point, code_point))
         decomposition = fields[5]
         if decomposition and not decomposition.startswith("<"):
             try:
@@ -363,6 +379,7 @@ def _load_unicode_data(
         _merge_value_ranges(categories, "General_Category"),
         _merge_value_ranges(combining_classes, "Canonical_Combining_Class"),
         decompositions,
+        _merge_spans(bidi_mirrored, "Bidi_Mirrored"),
     )
 
 
@@ -466,6 +483,7 @@ def _load_binary_properties(
     data_root: Path,
     aliases: AliasCatalog,
     general_categories: Sequence[RangeValue],
+    bidi_mirrored: Sequence[RangeSpan],
 ) -> dict[str, tuple[RangeSpan, ...]]:
     raw: dict[str, list[RangeSpan]] = defaultdict(list)
     paths = (
@@ -486,6 +504,9 @@ def _load_binary_properties(
         name: _merge_spans(spans, name)
         for name, spans in sorted(raw.items())
     }
+    if "Bidi_Mirrored" in binary:
+        raise Unicode16BuildError("Bidi_Mirrored unexpectedly came from a range file")
+    binary["Bidi_Mirrored"] = _merge_spans(bidi_mirrored, "Bidi_Mirrored")
     binary["Any"] = ((0, CODE_POINT_MAX),)
     binary["ASCII"] = ((0, 0x7F),)
     assigned = _merge_spans(
@@ -603,15 +624,18 @@ def build_tables(input_manifest: InputManifest) -> BuildResult:
     """Parse all pinned inputs into canonical, sorted lookup tables."""
     data_root = input_manifest.data_root
     aliases = _load_aliases(data_root)
-    general_categories, combining_classes, decompositions = _load_unicode_data(
-        data_root, aliases
-    )
+    (
+        general_categories,
+        combining_classes,
+        decompositions,
+        bidi_mirrored,
+    ) = _load_unicode_data(data_root, aliases)
     scripts, script_extensions = _load_script_data(data_root, aliases)
     grapheme_breaks = _load_grapheme_breaks(data_root, aliases)
     indic_conjunct_breaks = _load_indic_conjunct_breaks(data_root, aliases)
     quick_checks = _load_quick_checks(data_root, aliases)
     binary_properties = _load_binary_properties(
-        data_root, aliases, general_categories
+        data_root, aliases, general_categories, bidi_mirrored
     )
     string_properties, v_mode_properties = _load_string_properties(data_root, aliases)
     compositions = _load_compositions(
@@ -620,6 +644,7 @@ def build_tables(input_manifest: InputManifest) -> BuildResult:
 
     for required in (
         "Alphabetic",
+        "Bidi_Mirrored",
         "Emoji",
         "Extended_Pictographic",
         "Full_Composition_Exclusion",
