@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from _thread import RLock
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import multiprocessing
 import os
 from pathlib import Path
+from queue import Queue
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -204,6 +208,57 @@ class CacheTests(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(self.cache.read(sha256_bytes(data.encode())), data.encode())
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "requires POSIX fork callbacks")
+    def test_fork_during_publication_descriptor_open(self) -> None:
+        self.cache.ensure()
+        target = self.cache.object_path(sha256_bytes(b"artifact opened during fork"))
+        lock_path = target.with_suffix(".lock")
+        real_open = os.open
+        opened = Queue()
+        finish_open = Event()
+        fork_finished = Event()
+
+        class ForkGuard(RLock):
+            def acquire(self) -> bool:
+                # The writer already holds the guard when the fork hook reaches it.
+                finish_open.set()
+                return super().acquire()
+
+        def open_sidecar(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if path == lock_path:
+                opened.put(fd)
+                if not finish_open.wait(5):
+                    os.close(fd)
+                    raise TimeoutError("fork did not reach the descriptor guard")
+            return fd
+
+        def hold_publication_lock() -> None:
+            with _publication_lock(target):
+                if not fork_finished.wait(5):
+                    raise TimeoutError("fork did not finish")
+
+        with patch.object(cache_module, "_publication_fds_guard", ForkGuard()):
+            with patch.object(cache_module.os, "open", open_sidecar):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    writer = executor.submit(hold_publication_lock)
+                    try:
+                        fd = opened.get(timeout=5)
+                        child_pid = os.fork()
+                        if child_pid == 0:
+                            try:
+                                os.fstat(fd)
+                            except OSError as error:
+                                os._exit(0 if error.errno == errno.EBADF else 2)
+                            os._exit(1)
+                        _, status = os.waitpid(child_pid, 0)
+                    finally:
+                        finish_open.set()
+                        fork_finished.set()
+                    writer.result()
+
+        self.assertEqual(status, 0, "child inherited the publication descriptor")
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:

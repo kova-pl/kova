@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from threading import Lock
+from threading import RLock
 from typing import Any
 
 from ..index_format import normalize_sha256
@@ -29,7 +29,15 @@ CACHE_LAYOUT = "sha256"
 _OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CHUNK_SIZE = 1024 * 1024
 _publication_fds: set[int] = set()
-_publication_fds_guard = Lock()
+_publication_fds_guard = RLock()
+
+
+def _close_publication_fd(fd: int) -> None:
+    with _publication_fds_guard:
+        try:
+            _publication_fds.discard(fd)
+        finally:
+            os.close(fd)
 
 
 def _close_inherited_publication_fds() -> None:
@@ -41,12 +49,17 @@ def _close_inherited_publication_fds() -> None:
         except OSError:
             pass
     _publication_fds.clear()
-    _publication_fds_guard = Lock()
+    _publication_fds_guard = RLock()
 
 
 if hasattr(os, "register_at_fork"):
-    # Other before-fork callbacks can publish to the cache.
-    os.register_at_fork(after_in_child=_close_inherited_publication_fds)
+    # Keep descriptor updates atomic with fork. The guard is reentrant so
+    # other before-fork callbacks can publish on the forking thread.
+    os.register_at_fork(
+        before=lambda: _publication_fds_guard.acquire(),
+        after_in_parent=lambda: _publication_fds_guard.release(),
+        after_in_child=_close_inherited_publication_fds,
+    )
 
 
 def _normalize_digest(
@@ -123,11 +136,14 @@ def _publication_lock(target: Path) -> Iterator[None]:
 
     owner_pid = os.getpid()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    fd = None
-    try:
-        with _publication_fds_guard:
-            fd = os.open(lock_path, flags, 0o666)
+    with _publication_fds_guard:
+        fd = os.open(lock_path, flags, 0o666)
+        try:
             _publication_fds.add(fd)
+        except BaseException:
+            _close_publication_fd(fd)
+            raise
+    try:
         os.set_inheritable(fd, False)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -137,12 +153,8 @@ def _publication_lock(target: Path) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         # The fork hook already closed this descriptor in the child.
-        if fd is not None and os.getpid() == owner_pid:
-            with _publication_fds_guard:
-                try:
-                    _publication_fds.discard(fd)
-                finally:
-                    os.close(fd)
+        if os.getpid() == owner_pid:
+            _close_publication_fd(fd)
 
 
 @dataclass(frozen=True, slots=True)
