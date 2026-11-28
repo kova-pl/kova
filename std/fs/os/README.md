@@ -15,8 +15,10 @@ object's volume and, for nested paths, its live path. Symlinks can be
 inspected with `metadata(path, false)`. Following one returns
 `FsError.SymlinkEscape`.
 
-File creation, directory creation, removal, and rename are supported for
-direct children of the root. Nested name changes return `FsError.Unsupported`
+File creation, directory creation and removal, and rename are supported for
+direct children of the root. On Linux and macOS, `remove_file` returns
+`FsError.Unsupported` for an existing regular file because neither platform
+provides an atomic regular-file-only unlink. Nested name changes return `FsError.Unsupported`
 when they would require acting through a movable parent descriptor. Existing
 nested files and directories support lookup and handle-based I/O. File
 truncation happens on the validated file descriptor. Rename uses an atomic

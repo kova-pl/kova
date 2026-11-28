@@ -310,8 +310,10 @@ int32_t keel_confined_fs_remove(int32_t root, const char *path, bool directory) 
     if (entry.kind == ENTRY_SYMLINK) return fail(ELOOP);
     if (entry.kind != (directory ? ENTRY_DIRECTORY : ENTRY_FILE))
         return fail(directory ? ENOTDIR : EISDIR);
-    if (nested(path)) return fail(ENOTSUP);
-    return unlinkat(root, path, directory ? AT_REMOVEDIR : 0);
+    // AT_REMOVEDIR checks the type at the mutation. There is no equivalent
+    // regular-file-only unlink flag on these targets.
+    if (!directory || nested(path)) return fail(ENOTSUP);
+    return unlinkat(root, path, AT_REMOVEDIR);
 }
 
 int32_t keel_confined_fs_rename(int32_t root, const char *from, const char *to) {

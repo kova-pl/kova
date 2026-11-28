@@ -13,7 +13,7 @@ formatting and compilation, runs with the native memory sanitizer, compares
 stdout with `main.stdout`, and reports `dirty_files=0` after removing the
 scratch tree.
 
-The suite opens a relative root. It covers direct-child CRUD and rename,
+The suite opens a relative root. It covers direct-child file creation, directory removal, and rename,
 nested lookup and positional I/O, directory snapshots and metadata, and
 traversal, absolute-path, NUL, symlink, type, and bounds errors. It checks
 that a write-only host file can be opened for writing and that a newly
