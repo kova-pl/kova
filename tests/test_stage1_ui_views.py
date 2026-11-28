@@ -408,6 +408,10 @@ import x.ui
     assert after["title"] != before["title"]
     assert after["page"] == before["page"]
 
+    child.unlink()
+    child.with_suffix(".bmeta").write_text(exports)
+    assert read_units() == {"page": before["page"]}
+
 
 def check_reactive_fields(temp):
     source = temp / "reactive.keel"
