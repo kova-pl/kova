@@ -8,6 +8,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
+#include "keel/common/literals.hpp"
 #include "keel/common/target.hpp"
 #include "../driver/c_interop.hpp"
 #include <filesystem>
@@ -17,7 +18,6 @@
 #include <sstream>
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/templates.hpp"
-#include "keel/frontend/literals.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
