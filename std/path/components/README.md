@@ -75,15 +75,19 @@ new `PathBuf` and leave the receiver value unchanged.
   Windows normal components and prefixes compare ASCII-case-insensitively.
 - `join` is a no-op for an empty child. A child with a Windows prefix replaces
   the receiver. A root-relative Windows child retains the receiver's drive or
-  UNC prefix while replacing its body. Only a drive-only prefix such as `C:`
-  attaches directly to a relative child.
+  UNC prefix while replacing its body. Only a bare `Prefix.Disk` such as `C:`
+  attaches directly to a relative child; a bare verbatim drive receives a
+  separator so it remains a verbatim drive.
 - `normalize_lexical` removes `.` and resolves `..` against preceding normal
   components. Relative paths preserve leading `..`; rooted paths clamp them at
   the root. A Windows drive-relative path may retain `..` after its prefix.
   Empty input stays empty, while a nonempty relative path that reduces to
   nothing becomes `.`.
 - Recomposed paths use the selected style's canonical separator. Trailing
-  separators are removed except for root-only output.
+  separators are removed except for root-only output. On Windows, an unrooted,
+  unprefixed result that would start with a drive-shaped normal component gains
+  a leading `.\` marker so reparsing preserves that component. Recomposition
+  preserves embedded NUL bytes, so such paths remain invalid.
 
 All joins and prefix comparisons expect both operands to use the same
 `PathStyle`. Call `with_style` when explicitly reinterpreting text.
