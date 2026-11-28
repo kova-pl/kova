@@ -1173,11 +1173,11 @@ impl H2Connection {
         block: Bytes,
         end_stream: bool,
     ) -> Result[void, H2Error] {
+        defer block.destroy()
         let frame_limit = self.peer_settings.max_frame_size
         let total = block.len()
         let first_count = connection_min(total, frame_limit)
         let first = block.slice(0, first_count) catch |_| {
-            block.destroy()
             return Err(h2_out_of_memory())
         }
         let mut flags = 0
@@ -1192,14 +1192,12 @@ impl H2Connection {
         while cursor < total {
             let next = connection_min(total, cursor + frame_limit)
             let part = block.slice(cursor, next) catch |_| {
-                block.destroy()
                 return Err(h2_out_of_memory())
             }
             let part_flags = if next == total { H2_FLAG_END_HEADERS } else { 0 }
             try self.queue_frame(H2_FRAME_CONTINUATION, part_flags, stream_id, part)
             cursor = next
         }
-        block.destroy()
         return Ok(void)
     }
 
@@ -1261,22 +1259,42 @@ impl H2Connection {
         let index = self.find_stream(stream_id) orelse {
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
         }
-        let stream = self.streams.get(index) orelse {
+        let mut stream = self.streams.get(index) orelse {
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
         }
-        if stream.state == H2StreamState.Closed || stream.local_closed() {
+        if stream.local_closed() || stream.queued_end_stream || stream.queued_trailers != None {
             return Err(h2_error(H2Err.StreamClosed, H2_STREAM_CLOSED, stream_id))
+        }
+        if end_stream && stream.queued_bytes > 0 &&
+        (self.role == H2Role.Client || stream.response_headers_sent) {
+            stream.queued_trailers = Some(try encode_queued_trailers(headers))
+            let _ = self.streams.set(index, stream)
+            return Ok(void)
         }
         let block = try self.codec.encode(headers)
         try self.append_header_block(stream_id, block, end_stream)
-        let mut updated = self.streams.get(index) orelse {
-            return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
-        }
-        updated.response_headers_sent = true
+        stream.response_headers_sent = true
         if end_stream {
-            updated.mark_local_end()
+            stream.mark_local_end()
         }
-        let _ = self.streams.set(index, updated)
+        let _ = self.streams.set(index, stream)
+        return Ok(void)
+    }
+
+    fn emit_queued_trailers(mut self, index: i64) -> Result[void, H2Error] {
+        let mut stream = self.streams.get(index) orelse { return Ok(void) }
+        let trailers = stream.queued_trailers orelse { return Ok(void) }
+        // Emit any pending HPACK table size updates before the trailer literals.
+        let block = try self.codec.encode([])
+        append_bytes(block, trailers) catch |error| {
+            block.destroy()
+            return Err(error)
+        }
+        try self.append_header_block(stream.id, block, true)
+        trailers.destroy()
+        stream.queued_trailers = None
+        stream.mark_local_end()
+        let _ = self.streams.set(index, stream)
         return Ok(void)
     }
 
@@ -1339,6 +1357,11 @@ impl H2Connection {
             let index = self.next_writable(self.rr_cursor) orelse { break }
             let mut stream = self.streams.get(index) orelse { break }
             let pending = stream.queued_bytes
+            if pending == 0 && stream.queued_trailers != None {
+                try self.emit_queued_trailers(index)
+                self.rr_cursor = (index + 1) % self.streams.len()
+                continue
+            }
             let available = connection_min(
                 stream.send_window.available(),
                 self.conn_send_window.available(),
@@ -1355,6 +1378,9 @@ impl H2Connection {
                 self.rr_cursor = (index + 1) % self.streams.len()
                 continue
             }
+            self.outbound.reserve(9 + allowed) catch |_| {
+                return Err(h2_out_of_memory())
+            }
             let chunk = stream.take_data(allowed) catch |error| {
                 return Err(error)
             }
@@ -1362,14 +1388,17 @@ impl H2Connection {
                 Some(value) => value,
                 None => Bytes.create() catch |_| { return Err(h2_out_of_memory()) },
             }
-            let end_stream = pending == payload.len() && stream.queued_end_stream
+            defer payload.destroy()
+            let length = payload.len()
+            let end_stream = pending == length && stream.queued_end_stream
             let flags = if end_stream { H2_FLAG_END_STREAM } else { 0 }
-            try self.queue_frame(H2_FRAME_DATA, flags, stream.id, payload)
-            if allowed > 0 {
-                stream.send_window.consume(allowed) catch |error| {
+            try append_frame_header(self.outbound, length, H2_FRAME_DATA, flags, stream.id)
+            try append_bytes(self.outbound, payload)
+            if length > 0 {
+                stream.send_window.consume(length) catch |error| {
                     return Err(error)
                 }
-                self.conn_send_window.consume(allowed) catch |error| {
+                self.conn_send_window.consume(length) catch |error| {
                     return Err(error)
                 }
             }
@@ -1378,7 +1407,10 @@ impl H2Connection {
                 stream.mark_local_end()
             }
             let _ = self.streams.set(index, stream)
-            sent += allowed
+            if stream.queued_bytes == 0 && stream.queued_trailers != None {
+                try self.emit_queued_trailers(index)
+            }
+            sent += length
             self.rr_cursor = (index + 1) % self.streams.len()
         }
         return Ok(sent)

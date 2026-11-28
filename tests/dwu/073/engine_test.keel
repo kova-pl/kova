@@ -29,6 +29,7 @@ import std.http.h2_connection.{
     H2_PROTOCOL_ERROR,
     H2Connection,
     H2ConnectionConfig,
+    H2Error,
     H2Event,
     H2ResetConfig,
     H2Role,
@@ -935,6 +936,71 @@ fn test_fair_scheduling() -> void {
     data_two.destroy()
 }
 
+fn test_queued_trailers() -> Result[void, H2Error] {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_initial_window_size(5)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    let id = try client.open_stream(request_headers("/trailers"))
+    let headers = try client.take_output()
+    defer headers.destroy()
+    destroy_events(try server.feed(headers))
+    try client.queue_text(id, "", false)
+    try client.queue_text(id, "a", false)
+    try client.queue_text(id, "bcdef", false)
+    try client.send_headers(id, [HeaderField.new("digest", "complete")], true)
+    require_eq("trailers wait behind DATA", client.output_len(), 0)
+    require(
+        "queued trailers leave stream open",
+        client.stream_state(id) == Some(H2StreamState.Open),
+    )
+    match client.queue_text(id, "extra", false) {
+        Err(_) => {},
+        Ok(_) => require("DATA after queued trailers rejected", false),
+    }
+
+    let other = try client.open_stream_ends(request_headers("/overtakes-trailers"))
+    let other_headers = try client.take_output()
+    defer other_headers.destroy()
+    let other_events = try server.feed(other_headers)
+    require_eq("overtaking headers decode", headers_event_fields(other_events, other), 4)
+    destroy_events(other_events)
+
+    require_eq("pump reports serialized DATA", try client.pump(20), 5)
+    require_eq("connection charges five DATA bytes", client.connection_send_window(), 65530)
+    require_eq("one DATA byte remains queued", client.stream_queued_bytes(id) orelse - 1, 1)
+    let body = try client.take_output()
+    defer body.destroy()
+    let body_events = try server.feed(body)
+    require("blocked trailers absent", !events_have_headers(body_events))
+    destroy_events(body_events)
+
+    try server.acknowledge_data(id, 5)
+    let credit = try server.take_output()
+    defer credit.destroy()
+    destroy_events(try client.feed(credit))
+    require_eq("pump sends the last DATA byte", try client.pump(1), 1)
+    let ending = try client.take_output()
+    defer ending.destroy()
+    let ending_events = try server.feed(ending)
+    defer destroy_events(ending_events)
+    require_eq("DATA then trailers", ending_events.len(), 2)
+    if let H2Event.Data(data) = ending_events.get(0) orelse H2Event.SettingsAck {
+        require_eq("last DATA byte", data.data.len(), 1)
+        require("last DATA leaves stream open for trailers", !data.end_stream)
+    } else {
+        require("DATA precedes trailers", false)
+    }
+    if let H2Event.Headers(trailers) = ending_events.get(1) orelse H2Event.SettingsAck {
+        require("trailers end the stream", trailers.trailers && trailers.end_stream)
+    } else {
+        require("trailing HEADERS emitted", false)
+    }
+    return Ok(void)
+}
+
 fn test_initial_window_delta() -> void {
     let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
     defer client.destroy()
@@ -1720,6 +1786,7 @@ fn main() -> void {
     test_valid_continuation()
     test_window_update_limits()
     test_fair_scheduling()
+    test_queued_trailers() catch |_| { require("queued trailers exchange", false) }
     test_initial_window_delta()
     test_partial_settings_preserve_values()
     test_frame_and_stream_id_errors()
