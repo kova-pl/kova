@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit Stage-2 linker inputs and defined symbols for legacy Stage-0 code."""
+"""Audit Stage-2 linker inputs, Stage-0 symbols, and optional native objects."""
 
 import argparse
 import os
@@ -21,6 +21,8 @@ PRODUCTION_LIBRARIES = {
     "keel_host_shim", "keel_llvm_lld_shim",
     "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
+NATIVE_LIBRARIES = {"keel_host_shim", "keel_llvm_lld_shim", "keel_rt"}
+NATIVE_FOREIGN = re.compile(r"^(?:__imp_)?_?keel_(?:host|backend)_")
 STAGE0_OBJECT = re.compile(
     r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader|c_interop_stage0)\.cpp\.(?:o|obj)$",
     re.IGNORECASE,
@@ -94,18 +96,21 @@ def expand_response(path, build_dir, active=()):
         raise AuditError(f"{path}: {error}") from error
 
 
-def audit_library_name(name, source, build_owned=False):
+def audit_library_name(name, source, build_owned=False, native=False):
     normalized = name.lower().removeprefix("lib")
     target = LIBRARY_FILE.sub("", normalized)
     # Dylib version suffixes precede the extension.
     target = re.sub(r"(?:\.\d+)+$", "", target)
     if target in STAGE0_LIBRARIES:
         raise AuditError(f"{source}: forbidden Stage-0 library {name!r}")
-    if (build_owned or target.startswith("keel_")) and target not in PRODUCTION_LIBRARIES:
-        raise AuditError(f"{source}: library {name!r} is outside the production allowlist")
+    owned_prefixes = ("keel_", "kovar_") if native else ("keel_",)
+    allowlist = NATIVE_LIBRARIES if native else PRODUCTION_LIBRARIES
+    if (build_owned or target.startswith(owned_prefixes)) and target not in allowlist:
+        mode = "native closure" if native else "production"
+        raise AuditError(f"{source}: library {name!r} is outside the {mode} allowlist")
 
 
-def audit_link_input(name, source, build_dir, search_dirs=()):
+def audit_link_input(name, source, build_dir, search_dirs=(), native=False):
     paths = input_paths(name, source, build_dir)
     if "/" not in name and "\\" not in name and LIBRARY_FILE.search(name):
         paths.extend(directory / name for directory in search_dirs)
@@ -116,7 +121,8 @@ def audit_link_input(name, source, build_dir, search_dirs=()):
             if STAGE0_OBJECT.fullmatch(candidate.name):
                 raise AuditError(f"{source}: forbidden Stage-0 object {candidate}")
             if LIBRARY_FILE.search(candidate.name):
-                audit_library_name(candidate.name, source, build_owned and candidate.suffix.lower() in {".a", ".lib"})
+                audit_library_name(candidate.name, source,
+                                   build_owned and candidate.suffix.lower() in {".a", ".lib"}, native)
             elif candidate.suffix.lower() in {".ld", ".lds", ".rsp"}:
                 raise AuditError(f"{source}: unaudited linker input {candidate}")
 
@@ -128,7 +134,7 @@ def take_argument(arguments, flag, source):
     return arg[0]
 
 
-def audit_response(rsp, build_dir):
+def audit_response(rsp, build_dir, native=False):
     # Collect all search paths first because linkers may apply -L to earlier -l flags.
     search_dirs = []
     if sys.platform == "win32":
@@ -162,17 +168,17 @@ def audit_response(rsp, build_dir):
     for name, source in libraries:
         if not name.removeprefix(":"):
             raise AuditError(f"{source}: missing library name")
-        audit_library_name(Path(name.removeprefix(":").replace("\\", "/")).name, source)
+        audit_library_name(Path(name.removeprefix(":").replace("\\", "/")).name, source, native=native)
         if name.startswith(":"):
-            audit_link_input(name[1:], source, build_dir, search_dirs)
+            audit_link_input(name[1:], source, build_dir, search_dirs, native)
         else:
             for directory in search_dirs:
                 for suffix in (".a", ".so", ".dylib", ".lib", ".dll.a"):
                     candidate = directory / f"lib{name}{suffix}"
                     if candidate.is_file():
-                        audit_link_input(str(candidate), source, build_dir)
+                        audit_link_input(str(candidate), source, build_dir, native=native)
     for name, source in inputs:
-        audit_link_input(name, source, build_dir, search_dirs)
+        audit_link_input(name, source, build_dir, search_dirs, native)
 
 
 def audit_symbols(stdout, executable):
@@ -198,18 +204,32 @@ def audit_symbols(stdout, executable):
         raise AuditError(f"{architecture or executable}: no defined symbols (empty or stripped symbol table)")
 
 
-def audit_executable(executable, nm):
+def read_nm(path, nm, *flags):
     try:
         result = subprocess.run(
-            [nm, "-C", str(executable.resolve(strict=True))],
+            [nm, *flags, str(path.resolve(strict=True))],
             check=True, capture_output=True, text=True, errors="replace",
             env={**os.environ, "LC_ALL": "C"},
         )
     except subprocess.CalledProcessError as error:
-        raise AuditError(f"{executable}: {nm} failed: {error.stderr.strip() or error.returncode}") from error
+        raise AuditError(f"{path}: {nm} failed: {error.stderr.strip() or error.returncode}") from error
     if result.stderr.strip():
-        raise AuditError(f"{executable}: {nm}: {result.stderr.strip()}")
-    audit_symbols(result.stdout, executable)
+        raise AuditError(f"{path}: {nm}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def audit_executable(executable, nm):
+    audit_symbols(read_nm(executable, nm, "-C"), executable)
+
+
+def audit_native_imports(stdout, object_path):
+    imports = set()
+    for line in stdout.splitlines():
+        fields = line.split(maxsplit=1)
+        if fields and NATIVE_FOREIGN.match(fields[0]):
+            imports.add(fields[0])
+    if imports:
+        raise AuditError(f"{object_path}: forbidden native imports\n" + "\n".join(sorted(imports)))
 
 
 class SelfTests(unittest.TestCase):
@@ -240,6 +260,21 @@ class SelfTests(unittest.TestCase):
         (self.build_dir / "libkeel_frontend.a").write_bytes(b"!<arch>\n")
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
             self.audit("libkeel_codegen.a -Wl,--start-group,libkeel_frontend.a,--end-group")
+
+    def test_native_closure_libraries(self):
+        self.rsp.write_text("libkeel_host_shim.a -lkeel_rt /DEFAULTLIB:keel_llvm_lld_shim.lib -lc++",
+                            encoding="utf-8")
+        audit_response(self.rsp, self.build_dir, native=True)
+        for name in ("-lkeel_codegen", "/DEFAULTLIB:keel_host_driver.lib", "/tmp/libkovar_build.a"):
+            self.rsp.write_text(name, encoding="utf-8")
+            with self.subTest(name=name), self.assertRaisesRegex(AuditError, "native closure allowlist"):
+                audit_response(self.rsp, self.build_dir, native=True)
+
+    def test_native_closure_symbols(self):
+        audit_native_imports("_keel_llvm_describe_target U 0 0\nkeel_rt_domain_boot U", "stage2.o")
+        symbols = "_keel_host_run U 0 0\nkeel_backend_archive_kir U\n__imp_keel_host_close U"
+        with self.assertRaisesRegex(AuditError, "(?s)forbidden native imports.*_keel_host_run.*keel_backend_archive"):
+            audit_native_imports(symbols, "stage2.o")
 
     def test_bare_coff_library_names(self):
         self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")
@@ -305,6 +340,8 @@ def main():
     parser.add_argument("--nm", help="path or name of nm or llvm-nm")
     parser.add_argument("--allowlist-check", action="store_true",
                         help="allow checking the RSP without executable arguments")
+    parser.add_argument("--native-object", type=Path, action="append", default=[],
+                        help="require native closure for this object and the link response file")
     parser.add_argument("--self-test", action="store_true", help="run the built-in audit tests")
     parser.add_argument("executables", type=Path, nargs="*")
     args = parser.parse_args()
@@ -312,14 +349,14 @@ def main():
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelfTests)
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
-    if not args.rsp or not args.build_dir or not (args.executables or args.allowlist_check):
-        parser.error("--rsp, --build-dir and at least one executable are required (or use --allowlist-check)")
+    if not args.rsp or not args.build_dir or not (args.executables or args.native_object or args.allowlist_check):
+        parser.error("--rsp, --build-dir and at least one executable or --native-object are required "
+                     "(or use --allowlist-check)")
     try:
         build_dir = args.build_dir.resolve(strict=True)
         if not build_dir.is_dir():
             raise AuditError(f"{build_dir}: expected a build directory")
-        audit_response(args.rsp, build_dir)
-        if args.executables:
+        if args.executables or args.native_object:
             nm = args.nm
             if not nm:
                 tools = ("llvm-nm", "nm") if sys.platform == "win32" else ("nm", "llvm-nm")
@@ -328,9 +365,14 @@ def main():
                     raise AuditError("could not find nm or llvm-nm; specify --nm")
             for executable in args.executables:
                 audit_executable(executable, nm)
+            for object_path in args.native_object:
+                audit_native_imports(read_nm(object_path, nm, "-P", "-u"), object_path)
+        audit_response(args.rsp, build_dir, native=bool(args.native_object))
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"verify_stage2_no_stage0: {error}\n")
     print(f"Stage-0 audit passed for {args.rsp} and {len(args.executables)} executable(s)")
+    if args.native_object:
+        print(f"Native closure verified for {len(args.native_object)} object(s)")
     return 0
 
 
