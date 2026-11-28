@@ -321,7 +321,7 @@ if(UNIX)
 endif()
 
 # 1. common: Source, Span, DiagEngine, Arena
-add_library(keel_common STATIC src/common/diag.cpp)
+add_library(keel_common STATIC src/common/diag.cpp src/common/token_kind.cpp)
 target_include_directories(keel_common PUBLIC include)
 keel_enable_warnings(keel_common)
 

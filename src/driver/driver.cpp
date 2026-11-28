@@ -31,7 +31,7 @@
 #include "keel/driver/stage1_bridge.hpp"
 
 #if !KEEL_HOST_ONLY
-#include "c_interop.hpp"
+#include "c_interop_stage0.hpp"
 #include "keel/build/ephemeral_probe.hpp"
 #include "keel/codegen/llvm_backend.hpp"
 #include "semantic_tooling.hpp"
