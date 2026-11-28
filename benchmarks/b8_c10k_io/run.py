@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, measure, and verify native macOS arm64 C10K benchmarks."""
+"""Build, measure, and verify native macOS and Linux C10K benchmarks."""
 
 import argparse
 from contextlib import contextmanager
@@ -30,7 +30,11 @@ WARMUP = 1
 FD_TARGET = 32768
 FD_RESERVE = 64
 SPAWN_WORKERS = 4
-DARWIN_TIME = "/usr/bin/time"
+TIME_COMMANDS = {
+    "Darwin": ("/usr/bin/time", "-l"),
+    "Linux": ("/usr/bin/time", "-f", "b8_peak_rss_kib %M"),
+}
+GO_ARCHITECTURES = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64"}
 HTTP_MEASURES = (
     "server_peak_rss_bytes", "rss_kib_per_connection", "qps", "active_qps",
     "p50_us", "p99_us", "p999_us", "max_us", "heartbeats", "missed_heartbeat_ticks",
@@ -173,6 +177,7 @@ def compiler_artifacts(explicit):
     candidates = [explicit] if explicit is not None else [
         ROOT / "build/keelc",
         ROOT / "build/macos-arm64-release/keelc",
+        ROOT / "build/linux-x64-release/keelc",
         Path("/Users/jihuayu/code/keel/build/keelc"),
     ]
     for candidate in candidates:
@@ -211,10 +216,14 @@ def extract_stdlib(work, env, head, toolchain):
     require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
 
-def descriptor_budget():
+def descriptor_budget(system=None):
+    system = system or platform.system()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    kernel_max = int(value("sysctl", "-n", "kern.maxfilesperproc"))
-    target = min(FD_TARGET, hard, kernel_max)
+    if system == "Darwin":
+        kernel_max = int(value("sysctl", "-n", "kern.maxfilesperproc"))
+    else:
+        kernel_max = int(Path("/proc/sys/fs/nr_open").read_text())
+    target = min(FD_TARGET, kernel_max, kernel_max if hard == resource.RLIM_INFINITY else hard)
     note = ""
     if soft < target:
         try:
@@ -235,7 +244,7 @@ def descriptor_budget():
     }
 
 
-def environment(work, cores):
+def environment(work, cores, system):
     return {
         **os.environ,
         "LC_ALL": "C",
@@ -247,8 +256,8 @@ def environment(work, cores):
         "GOTOOLCHAIN": "local",
         "GO111MODULE": "off",
         "GOWORK": "off",
-        "GOOS": "darwin",
-        "GOARCH": "arm64",
+        "GOOS": system.lower(),
+        "GOARCH": GO_ARCHITECTURES[platform.machine()],
         "GOFLAGS": "",
         "CGO_ENABLED": "0",
         "GOGC": "100",
@@ -261,7 +270,7 @@ def environment(work, cores):
 
 
 def provenance(args, source_compiler, source_runtime, source_compact, compiler, runtime, compact,
-               toolchain, cores, work, env):
+               toolchain, cores, work, env, system):
     # Older compilers identify themselves through the binary digest.
     keel_version = subprocess.run(
         [compiler, "--version"], cwd=work, env=env, capture_output=True, text=True, timeout=10,
@@ -270,6 +279,17 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
     repo_stdlib_tree = value("git", "-C", ROOT, "rev-parse", f"{head}:std")
     stdlib = toolchain / "std"
     installed_stdlib = source_compiler.parent.parent / "std"
+    if system == "Darwin":
+        cpu = value("sysctl", "-n", "machdep.cpu.brand_string")
+        memory = int(value("sysctl", "-n", "hw.memsize"))
+        host_build = {"macos_build": value("sw_vers", "-buildVersion")}
+    else:
+        # Linux aarch64 need not expose a model name.
+        cpu = next((line.split(":", 1)[1].strip()
+                    for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), platform.machine())
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        host_build = {"linux_kernel": platform.release()}
     return {
         "git_head_sha": head,
         "git_dirty": bool(value("git", "-C", ROOT, "status", "--porcelain")),
@@ -287,9 +307,9 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
             ),
         },
         "platform": platform.platform(),
-        "cpu": value("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cpu": cpu,
         "logical_cpus": cores,
-        "memory_bytes": int(value("sysctl", "-n", "hw.memsize")),
+        "memory_bytes": memory,
         "rounds": args.rounds,
         "warmup": WARMUP,
         "smoke": args.smoke,
@@ -308,19 +328,22 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
             "go": value("go", "version", cwd=work, env=env),
             "rustc": value("rustc", "-vV", cwd=work, env=env),
             "clang": value("clang", "--version", cwd=work, env=env),
-            "macos_build": value("sw_vers", "-buildVersion"),
+            **host_build,
         },
     }
 
 
-def build(work, env, compiler):
+def build(work, env, compiler, system):
     loadgen = work / "loadgen"
     command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], cwd=work, env=env)
 
     binaries = {}
     for profile, extension in PROFILES.items():
         print(f"build {profile}", file=sys.stderr, flush=True)
-        for workload in ("server", "spawn"):
+        workloads = ("server", "spawn")
+        if system == "Linux" and profile in ("rust-release", "clang-o3"):
+            workloads = ("spawn",)
+        for workload in workloads:
             output = work / f"{profile}-{workload}"
             if profile == "keel-o3":
                 stage = work / workload
@@ -337,18 +360,25 @@ def build(work, env, compiler):
                 ]
             else:
                 args = [
-                    "clang", "-std=c17", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra", "-Werror",
+                    "clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror",
                     "-pthread", SUITE / f"c/{workload}.{extension}", "-o", output,
                 ]
+                if system == "Darwin":
+                    args.insert(2, "-D_DARWIN_C_SOURCE")
             command(args, cwd=work, env=env)
             binaries[profile, workload] = output
     return binaries, loadgen
 
 
-def rss_bytes(stderr):
-    match = re.search(r"^\s*(\d+)\s+maximum resident set size$", stderr, re.MULTILINE)
-    require(match and int(match[1]) > 0, f"missing Darwin time(1) peak RSS\n{stderr[-4000:]}")
-    return int(match[1])
+def rss_bytes(stderr, system):
+    if system == "Darwin":
+        match = re.search(r"^\s*(\d+)\s+maximum resident set size$", stderr, re.MULTILINE)
+        scale = 1
+    else:
+        match = re.search(r"^b8_peak_rss_kib (\d+)$", stderr, re.MULTILINE)
+        scale = 1024
+    require(match and int(match[1]) > 0, f"missing {system} time(1) peak RSS\n{stderr[-4000:]}")
+    return int(match[1]) * scale
 
 
 def stop_server(timer, pidfile):
@@ -371,13 +401,13 @@ def http_checksum(active):
     return active * (REQUESTS_PER_ACTIVE // 8) * checksum_cycle
 
 
-def measure_connections(binary, loadgen, width, work, env):
+def measure_connections(binary, loadgen, width, work, env, system):
     pidfile, trace = work / "server.pid", work / "server.time"
     pidfile.unlink(missing_ok=True)
     # The shell writes its PID then execs the server. time(1) only accounts
     # for that child. The client runs in a separate process group.
     cmd = [
-        DARWIN_TIME, "-l", "/bin/sh", "-c",
+        *TIME_COMMANDS[system], "/bin/sh", "-c",
         'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "b8-server", pidfile, binary,
     ]
     with trace.open("w", encoding="utf-8") as stderr:
@@ -405,7 +435,8 @@ def measure_connections(binary, loadgen, width, work, env):
         finally:
             timer.stdout.close()
             unregister_process(timer)
-    require(timer.returncode == -signal.SIGTERM, f"unexpected server exit {timer.returncode}")
+    expected_exit = -signal.SIGTERM if system == "Darwin" else 128 + signal.SIGTERM
+    require(timer.returncode == expected_exit, f"unexpected server exit {timer.returncode}")
 
     active = (width + 4) // 5
     idle = width - active
@@ -419,14 +450,14 @@ def measure_connections(binary, loadgen, width, work, env):
             and 0 < result["active_qps"] <= result["qps"]
             and 5000 <= result["p50_us"] <= result["p99_us"] <= result["p999_us"] <= result["max_us"],
             f"invalid HTTP timing: {result}")
-    rss = rss_bytes(trace.read_text(errors="replace"))
+    rss = rss_bytes(trace.read_text(errors="replace"), system)
     result.update(server_peak_rss_bytes=rss, rss_kib_per_connection=rss / (1024 * width))
     return result
 
 
-def measure_spawn(binary, tasks, work, env):
+def measure_spawn(binary, tasks, work, env, system):
     stdout, stderr = command(
-        [DARWIN_TIME, "-l", binary], cwd=work, env={
+        [*TIME_COMMANDS[system], binary], cwd=work, env={
             **env, "B8_TASKS": str(tasks), "GOMAXPROCS": str(SPAWN_WORKERS),
         }, timeout=45,
     )
@@ -437,7 +468,7 @@ def measure_spawn(binary, tasks, work, env):
     require(elapsed > 0 and count == tasks and checksum == expected,
             f"spawn count or checksum mismatch: {stdout.strip()!r}")
     return {"tasks": count, "checksum": checksum, "wall_ms": elapsed / 1e6,
-            "peak_rss_bytes": rss_bytes(stderr)}
+            "peak_rss_bytes": rss_bytes(stderr, system)}
 
 
 def summarize(rows, names):
@@ -451,9 +482,10 @@ def summarize(rows, names):
     }
 
 
-def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env):
+def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env, system):
     profiles = list(PROFILES)
-    network = {profile: {str(width): [] for width in widths} for profile in profiles}
+    network = {profile: {str(width): [] for width in widths}
+               for profile in profiles if (profile, "server") in binaries}
     spawn = {profile: [] for profile in profiles}
     for index in range(-WARMUP, rounds):
         offset = max(0, index) % len(profiles)
@@ -461,13 +493,15 @@ def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env):
         label = "warmup" if index < 0 else f"round {index + 1}/{rounds}"
         for width in widths:
             for profile in order:
+                if profile not in network:
+                    continue
                 print(f"A {width} {profile} {label}", file=sys.stderr, flush=True)
-                row = measure_connections(binaries[profile, "server"], loadgen, width, work, env)
+                row = measure_connections(binaries[profile, "server"], loadgen, width, work, env, system)
                 if index >= 0:
                     network[profile][str(width)].append(row)
         for profile in order:
             print(f"B {tasks} {profile} {label}", file=sys.stderr, flush=True)
-            row = measure_spawn(binaries[profile, "spawn"], tasks, work, env)
+            row = measure_spawn(binaries[profile, "spawn"], tasks, work, env, system)
             if index >= 0:
                 spawn[profile].append(row)
     return {
@@ -507,6 +541,8 @@ def render_markdown(report, digest):
         skipped = ", ".join(map(str, config["skipped_connection_counts"]))
         maximum = config["nofile"]["max_supported_connections"]
         lines.extend(["", f"Skipped widths {skipped} because the per-process fd budget supports at most {maximum} connections."])
+    for profile, reason in config.get("skipped_http_profiles", {}).items():
+        lines.extend(["", f"Skipped HTTP profile `{profile}`. {reason}"])
     lines.extend([
         "",
         "## Task spawn, barrier and teardown",
@@ -587,10 +623,11 @@ def verify_sync(directory):
 
 
 def run(args):
-    require(platform.system() == "Darwin" and platform.machine() == "arm64",
-            "measurements require native macOS arm64")
+    system = platform.system()
+    require(system in TIME_COMMANDS and platform.machine() in GO_ARCHITECTURES,
+            "measurements require native macOS or Linux on arm64 or x86_64")
     source_compiler, source_runtime, source_compact = compiler_artifacts(args.keelc)
-    nofile = descriptor_budget()
+    nofile = descriptor_budget(system)
     requested = SMOKE_WIDTHS if args.smoke else WIDTHS
     widths = [width for width in requested if width <= nofile["max_supported_connections"]]
     skipped = [width for width in requested if width not in widths]
@@ -602,7 +639,7 @@ def run(args):
     cores = os.cpu_count() or 1
     with tempfile.TemporaryDirectory(prefix="b8-c10k-") as temp:
         work = Path(temp)
-        env = environment(work, cores)
+        env = environment(work, cores, system)
         toolchain, compiler, runtime, compact = isolate_toolchain(
             work, source_compiler, source_runtime, source_compact,
         )
@@ -610,10 +647,10 @@ def run(args):
         extract_stdlib(work, env, head, toolchain)
         meta = provenance(
             args, source_compiler, source_runtime, source_compact,
-            compiler, runtime, compact, toolchain, cores, work, env,
+            compiler, runtime, compact, toolchain, cores, work, env, system,
         )
-        binaries, loadgen = build(work, env, compiler)
-        metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env)
+        binaries, loadgen = build(work, env, compiler, system)
+        metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env, system)
     report = {
         "schema_version": "1.0", "suite": SUITE.name,
         "provenance": meta,
@@ -621,6 +658,10 @@ def run(args):
             "requested_connection_counts": requested,
             "measured_connection_counts": widths,
             "skipped_connection_counts": skipped,
+            "skipped_http_profiles": {
+                profile: "The HTTP baseline uses Darwin kqueue."
+                for profile in PROFILES if (profile, "server") not in binaries
+            },
             "requests_per_active_connection": REQUESTS_PER_ACTIVE,
             "heartbeat_period_ms": 100,
             "upstream_delay_ms": 5,

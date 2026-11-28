@@ -38,6 +38,7 @@ class CliTest(unittest.TestCase):
 
     def test_lower_kernel_fd_cap(self):
         with (
+            patch.object(run.platform, "system", return_value="Darwin"),
             patch.object(run, "value", return_value="2048"),
             patch.object(run.resource, "getrlimit", side_effect=[(256, 50000), (2048, 50000)]),
             patch.object(run.resource, "setrlimit") as set_limit,
@@ -47,6 +48,44 @@ class CliTest(unittest.TestCase):
         set_limit.assert_called_once_with(run.resource.RLIMIT_NOFILE, (2048, 50000))
         self.assertEqual(budget["max_supported_connections"], 2048 - run.FD_RESERVE)
         self.assertIn("2048", stderr.getvalue())
+
+    def test_linux_unlimited_hard_cap(self):
+        unlimited = run.resource.RLIM_INFINITY
+        with (
+            patch.object(Path, "read_text", return_value="1048576"),
+            patch.object(run.resource, "getrlimit", side_effect=[(256, unlimited), (32768, unlimited)]),
+            patch.object(run.resource, "setrlimit") as set_limit,
+        ):
+            budget = run.descriptor_budget("Linux")
+        set_limit.assert_called_once_with(run.resource.RLIMIT_NOFILE, (32768, unlimited))
+        self.assertIsNone(budget["hard"])
+        self.assertEqual(budget["max_supported_connections"], 32768 - run.FD_RESERVE)
+
+
+class PortabilityTest(unittest.TestCase):
+    def test_go_targets_and_rss_units(self):
+        for system, machine, go_arch, time_output, expected_rss in (
+            ("Darwin", "arm64", "arm64", "   4096 maximum resident set size\n", 4096),
+            ("Linux", "x86_64", "amd64", "b8_peak_rss_kib 4096\n", 4096 * 1024),
+            ("Linux", "aarch64", "arm64", "b8_peak_rss_kib 1\n", 1024),
+        ):
+            with self.subTest(system=system, machine=machine), patch.object(
+                run.platform, "machine", return_value=machine,
+            ):
+                env = run.environment(Path("/tmp"), 1, system)
+                self.assertEqual((env["GOOS"], env["GOARCH"]), (system.lower(), go_arch))
+                self.assertEqual(run.rss_bytes(time_output, system), expected_rss)
+
+    def test_linux_build_uses_portable_spawn_and_http_baselines(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(run, "command") as command:
+            work = Path(temporary)
+            binaries, loadgen = run.build(work, {}, Path("/tmp/keelc"), "Linux")
+        self.assertEqual(loadgen.name, "loadgen")
+        self.assertCountEqual(
+            binaries,
+            [(profile, "spawn") for profile in run.PROFILES] + [("keel-o3", "server"), ("go", "server")],
+        )
+        self.assertFalse(any("-D_DARWIN_C_SOURCE" in call.args[0] for call in command.call_args_list))
 
 
 class ProvenanceTest(unittest.TestCase):
