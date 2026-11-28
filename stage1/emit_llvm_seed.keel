@@ -188,10 +188,40 @@ fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, ope
     return llvm_call(body, llvm_global(name), sig, args)
 }
 
+fn llvm_kir_function_address(function: LlvmKirFunction, operand: KirOperand) -> Option[KirDecl] {
+    if operand.kind != KIR_OPERAND_VALUE { return None }
+    let cfg = function.cfg
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        let mut j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            if inst.opcode == KIR_OP_FN_ADDR && inst.result.slot == operand.value.slot {
+                return Some(llvm_kir_lookup(function.module, inst.symbol))
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return None
+}
+
 fn llvm_kir_runtime(function: LlvmKirFunction, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue]) -> String {
     let decl = llvm_kir_lookup(function.module, inst.symbol)
+    let name = llvm_kir_symbol(decl)
+    if inst.opcode == KIR_OP_FIBER_SPAWN && name == "kovar_vthread_spawn_native" && args.len() == 3 {
+        if let Some(callback) = llvm_kir_function_address(function, inst.operands.index_get(1)) {
+            if callback.kind == KIR_DECL_FUNCTION && callback.signature.coroutine == KIR_CORO_STACKLESS {
+                let sig = llvm_kir_signature(function.module.types, callback)
+                if sig.parameters.len() == 1 && sig.result.kind == LLVM_TY_VOID {
+                    let entry = llvm_stackless_spawn_entry(body.out, llvm_kir_ramp(callback), sig)
+                    return llvm_spawn_call(body, args.index_get(0), entry, args.index_get(2).value, false, true)
+                }
+            }
+        }
+    }
     if let Some(frame) = function.frame {
-        let name = llvm_kir_symbol(decl)
         if name == "kovar_coro_yield" || name == "kovar_fiber_yield" {
             llvm_stackless_yield(body, frame, llvm_cancel_target(body, frame.cleanup))
             return ""
