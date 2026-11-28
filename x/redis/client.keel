@@ -6,8 +6,9 @@ import resp
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.fmt.{fmt_i64}
-import std.mem.{UnsafeCell}
+import std.encoding.{ByteString}
+import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate}
+import std.mem.{ArenaMgr, UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream}
 
@@ -20,11 +21,12 @@ pub struct RedisPipeline {
 struct RedisBatch {
     bytes: Option[ByteBuffer],
     count: i64,
+    changes_session: bool,
 }
 
 impl RedisPipeline {
     pub fn create() -> RedisPipeline {
-        let empty = RedisBatch { bytes: None, count: 0 }
+        let empty = RedisBatch { bytes: None, count: 0, changes_session: false }
         return RedisPipeline { state: UnsafeCell[RedisBatch].create(empty) }
     }
 
@@ -44,6 +46,7 @@ impl RedisPipeline {
             batch.bytes = Some(frame)
         }
         batch.count += 1
+        batch.changes_session = batch.changes_session || changes_session(args)
         self.state.set(batch)
         return Ok(void)
     }
@@ -52,7 +55,7 @@ impl RedisPipeline {
 
     fn take(self) -> RedisBatch {
         let batch = self.state.get()
-        self.state.set(RedisBatch { bytes: None, count: 0 })
+        self.state.set(RedisBatch { bytes: None, count: 0, changes_session: false })
         return batch
     }
 
@@ -78,10 +81,14 @@ impl RedisReplies {
 
 // Use one owner and one in-flight exchange. Transport and framing failures
 // close the connection. A complete server error leaves it synchronized.
-// Deliberately not `@unique`: the wire and push buffers live behind a shared
-// `UnsafeCell[RedisClientState]`, so the client is a borrowable handle by
-// design. `close()` stays the caller's obligation.
+// Copies borrow the same connection. Close releases its storage and
+// invalidates all copies.
+extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
+extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
+
 pub struct RedisClient {
+    reference: ManagedRef,
+    arena: ArenaMgr,
     reader: RedisReader,
     state: UnsafeCell[RedisClientState],
 }
@@ -91,17 +98,41 @@ struct RedisClientState {
     pushes: Option[Vec[RedisValue]],
     push_bytes: i64,
     push_aggregates: i64,
+    changes_session: bool,
 }
 
 impl RedisClient {
-    fn from_wire(wire: RedisWire) -> RedisClient {
-        let initial = RedisClientState { wire: Some(wire), pushes: None, push_bytes: 0, push_aggregates: 0 }
-        return RedisClient { reader: RedisReader.create(), state: UnsafeCell[RedisClientState].create(initial) }
+    fn from_wire(wire: RedisWire) -> Result[RedisClient, RedisErr] {
+        let handle = unsafe { keel_chunk_mgr_create(4096) }
+        if handle == 0 {
+            wire.close()
+            return Err(RedisErr.OutOfMemory)
+        }
+        let reference = unsafe { keel_chunk_mgr_alloc(handle, sizeof[usize]() as usize) }
+        if reference.address == 0 {
+            unsafe { keel_chunk_mgr_dispose(handle) }
+            wire.close()
+            return Err(RedisErr.OutOfMemory)
+        }
+        let address = reference.address as i64
+        let arena = unsafe {
+            ptr_store[usize](address, 0, handle)
+            ptr_load[ArenaMgr](address, 0)
+        }
+        let initial = RedisClientState {
+            wire: Some(wire), pushes: None, push_bytes: 0, push_aggregates: 0, changes_session: false,
+        }
+        with (mem: arena) {
+            return Ok(RedisClient {
+                reference: reference, arena: arena, reader: RedisReader.create(),
+                state: UnsafeCell[RedisClientState].create(initial),
+            })
+        }
     }
 
     pub fn connect(host: String, port: i64) -> Result[RedisClient, RedisErr] {
         let tcp = TcpStream.connect(host, port) catch |error| { return Err(RedisErr.Network(error)) }
-        return Ok(RedisClient.from_wire(RedisWire.Tcp(tcp)))
+        return RedisClient.from_wire(RedisWire.Tcp(tcp))
     }
 
     pub fn connect_tls(host: String, port: i64, tls_cfg: TlsClientConfig) -> Result[RedisClient, RedisErr] {
@@ -110,34 +141,36 @@ impl RedisClient {
             tcp.close()
             return Err(RedisErr.Tls(error))
         }
-        return Ok(RedisClient.from_wire(RedisWire.Tls(tls)))
+        return RedisClient.from_wire(RedisWire.Tls(tls))
+    }
+
+    pub fn is_open(self) -> bool { return unsafe { keel_chunk_validate(self.reference) } }
+
+    fn reusable(self) -> bool {
+        if !self.is_open() { return false }
+        let state = self.state.get()
+        return !state.changes_session && state.pushes == None
+    }
+
+    fn mark_session_changed(self) -> void {
+        let mut state = self.state.get()
+        state.changes_session = true
+        self.state.set(state)
     }
 
     pub fn close(self) -> void {
-        let mut state = self.state.get()
-        if let Some(wire) = state.wire {
-            state.wire = None
-            self.state.set(state)
-            wire.close()
-        }
+        if !self.is_open() { return }
+        let state = self.state.get()
         self.reader.clear()
-        self.drain_pushes()
-    }
-
-    // Closing frees buffered pushes in place: moving a `@unique`
-    // `RedisReplies` out of an `if let` payload would be a borrow.
-    fn drain_pushes(self) -> void {
-        let mut state = self.state.get()
         if let Some(items) = state.pushes { destroy_values(items) }
-        state.pushes = None
-        state.push_bytes = 0
-        state.push_aggregates = 0
-        self.state.set(state)
+        self.arena.destroy()
+        if let Some(wire) = state.wire { wire.close() }
     }
 
     // Pushes encountered while reading replies are delivered separately,
     // in wire order, so they cannot take a position in a pipeline.
     pub fn take_pushes(self) -> Option[RedisReplies] {
+        if !self.is_open() { return None }
         let mut state = self.state.get()
         let pending = state.pushes
         state.pushes = None
@@ -186,6 +219,7 @@ impl RedisClient {
     }
 
     fn exchange(self, request: ByteBuffer) -> Result[RedisValue, RedisErr] {
+        if !self.is_open() { return Err(RedisErr.Closed) }
         let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
         try self.write(wire, request)
         let reply = self.read_reply(wire) catch |error| {
@@ -202,8 +236,10 @@ impl RedisClient {
     // Send the batch in one write when the transport accepts the whole buffer.
     // Once a write starts, the batch is drained even if the exchange fails.
     pub fn flush(self, pipeline: RedisPipeline) -> Result[RedisReplies, RedisErr] {
+        if !self.is_open() { return Err(RedisErr.Closed) }
         let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
         let batch = pipeline.take()
+        if batch.changes_session { self.mark_session_changed() }
         if let Some(bytes) = batch.bytes {
             defer bytes.destroy()
             try self.write(wire, bytes)
@@ -221,22 +257,26 @@ impl RedisClient {
     }
 
     pub fn command(self, args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
+        if !self.is_open() { return Err(RedisErr.Closed) }
         let request = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
         defer request.destroy()
         try encode_args(request, args)
+        if changes_session(args) { self.mark_session_changed() }
         return self.exchange(request)
     }
 
     fn request(self, name: String, args: [3]RedisArg, count: i64) -> Result[RedisValue, RedisErr] {
         let request = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
         defer request.destroy()
-        try write_text(request, "*" ++ fmt_i64(count + 1) ++ "\r\n")
+        if !self.is_open() { return Err(RedisErr.Closed) }
+        try write_count(request, "*", count + 1)
         try write_arg(request, RedisArg.Text(name))
         let mut i = 0
         while i < count {
             try write_arg(request, args[i])
             i += 1
         }
+        if name == "AUTH" { self.mark_session_changed() }
         return self.exchange(request)
     }
 
@@ -325,6 +365,34 @@ impl RedisClient {
     pub fn rpop(self, key: String) -> Result[Option[String], RedisErr] {
         return text_reply(try self.request("RPOP", text_args(key, "", ""), 1))
     }
+}
+
+// Any attempt to change connection-local state retires the connection at
+// release, including commands queued in a pipeline whose replies may differ.
+fn changes_session(args: Vec[RedisArg]) -> bool {
+    let command = args.get(0) orelse { return false }
+    let name = match command {
+        RedisArg.Text(text) => ByteString.from_str(text),
+        RedisArg.Binary(bytes) => ByteString.from_bytes(bytes),
+    }
+    return redis_command_is(name, "MULTI") || redis_command_is(name, "WATCH") ||
+        redis_command_is(name, "SUBSCRIBE") || redis_command_is(name, "PSUBSCRIBE") ||
+        redis_command_is(name, "SSUBSCRIBE") || redis_command_is(name, "MONITOR") ||
+        redis_command_is(name, "HELLO") || redis_command_is(name, "AUTH") ||
+        redis_command_is(name, "SELECT") || redis_command_is(name, "CLIENT") ||
+        redis_command_is(name, "READONLY") || redis_command_is(name, "READWRITE") ||
+        redis_command_is(name, "ASKING") || redis_command_is(name, "QUIT")
+}
+
+fn redis_command_is(name: ByteString, upper: String) -> bool {
+    let expected = ByteString.from_str(upper)
+    if name.len() != expected.len() { return false }
+    for i in 0..name.len() {
+        let byte = name.at(i) orelse { return false }
+        let folded = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
+        if expected.at(i) != Some(folded) { return false }
+    }
+    return true
 }
 
 fn text_args(first: String, second: String, third: String) -> [3]RedisArg {

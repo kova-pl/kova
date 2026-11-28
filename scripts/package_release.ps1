@@ -84,6 +84,7 @@ try {
         @'
 package smoke
 import std.sync
+import x.sql
 import x.pg
 import x.redis
 import x.sqlite
@@ -106,7 +107,7 @@ pub fn main() -> i64 {
             throw 'Package smoke semantic check failed.'
         }
         foreach ($path in @('/std/sync/sync.keel', '/x/pg/pg.keel', '/x/redis/redis.keel',
-                            '/x/sqlite/sqlite.keel', '/x/mysql/mysql.keel', '/x/kafka/kafka.keel')) {
+                            '/x/sqlite/sqlite.keel', '/x/mysql/mysql.keel', '/x/kafka/kafka.keel', '/x/sql/sql.keel')) {
             if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
                 throw "Package smoke expected bundled $path in the semantic snapshot."
             }

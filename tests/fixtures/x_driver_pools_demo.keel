@@ -1,0 +1,458 @@
+//! Exercise the typed production pools against loopback peers and a WAL database.
+
+import x.sql.{PoolConfig, PoolErr}
+import x.pg
+import x.mysql
+import x.sqlite
+import x.redis
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_decode}
+import std.internal.rt.{keel_bytes_data, keel_sqlite_backend_status, keel_sqlite_text_view}
+import std.io.{Reactor}
+import std.mem.{ArenaMgr}
+import std.net.{TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn fcntl(fd: i32, op: i32) -> i32
+extern "c" fn mkdtemp(template: *mut u8) -> i64
+extern "c" fn unlink(path: String) -> i32
+extern "c" fn rmdir(path: String) -> i32
+
+fn fail_fixture[T](label: String) -> T {
+    assert_msg(false, label)
+    return fail_fixture[T](label)
+}
+
+fn checked[T, E](value: Result[T, E], label: String) -> T {
+    return value catch |_| { fail_fixture[T](label) }
+}
+
+fn checked_mysql[T](value: Result[T, MysqlError], label: String) -> T {
+    return value catch |error| {
+        println(error.message)
+        error.destroy()
+        fail_fixture[T](label)
+    }
+}
+
+fn checked_mysql_pool[T](value: Result[T, PoolErr[MysqlError]], label: String) -> T {
+    return value catch |error| {
+        if let PoolErr[MysqlError].Driver(driver) = error {
+            println(driver.message)
+            driver.destroy()
+        }
+        fail_fixture[T](label)
+    }
+}
+
+fn fd_count() -> i64 {
+    let mut open = 0
+    for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
+    return open
+}
+
+fn read_into(peer: TcpStream, out: ByteBuffer, size: i64) -> void {
+    out.clear()
+    while out.len() < size {
+        let chunk = checked(peer.recv_owned_bytes(size - out.len()), "read peer bytes")
+        defer chunk.destroy()
+        assert_msg(chunk.len() > 0, "peer closed before a complete request")
+        checked(out.append_bytes(chunk), "buffer peer bytes")
+    }
+}
+
+fn byte_at(bytes: ByteBuffer, index: i64) -> i64 {
+    return (bytes.at(index) orelse 0) as i64
+}
+
+fn expect_text(bytes: ByteBuffer, offset: i64, expected: String) -> void {
+    let text = ByteString.from_str(expected)
+    for i in 0..text.len() { assert_eq(bytes.at(offset + i), text.at(i)) }
+}
+
+fn send_hex(peer: TcpStream, raw: String) -> void {
+    let input = checked(hex_decode(raw), "decode peer packet")
+    let out = checked(Bytes.owned_with_capacity(input.len()), "peer packet buffer")
+    defer out.destroy()
+    for i in 0..input.len() { checked(out.push_byte(input.at(i) orelse 0), "peer packet byte") }
+    assert_eq(checked(peer.send_bytes(out), "send peer packet"), out.len())
+}
+
+fn pg_recv(peer: TcpStream, data: ByteBuffer, tag: i64) -> void {
+    if tag != 0 {
+        read_into(peer, data, 1)
+        assert_eq(byte_at(data, 0), tag)
+    }
+    read_into(peer, data, 4)
+    let size = byte_at(data, 0) * 16777216 + byte_at(data, 1) * 65536 +
+        byte_at(data, 2) * 256 + byte_at(data, 3)
+    assert_msg(size >= 4 && size <= 1024, "PostgreSQL request bounds")
+    read_into(peer, data, size - 4)
+}
+
+fn serve_pg(listener: TcpListener) -> void {
+    for session in 0..2 {
+        let mut peer = checked(listener.accept(), "accept PostgreSQL client")
+        defer peer.close()
+        let data = checked(Bytes.owned_with_capacity(128), "PostgreSQL receive buffer")
+        defer data.destroy()
+        pg_recv(peer, data, 0)
+        // AuthenticationOk followed by ReadyForQuery (idle).
+        send_hex(peer, "5200000008000000005a0000000549")
+        pg_recv(peer, data, 81)
+        expect_text(data, 0, "BEGIN")
+        send_hex(peer, "430000000a424547494e005a0000000554")
+        pg_recv(peer, data, 81)
+        expect_text(data, 0, "ROLLBACK")
+        if session == 0 {
+            send_hex(peer, "430000000d524f4c4c4241434b005a0000000549")
+            pg_recv(peer, data, 81)
+            expect_text(data, 0, "DISCARD ALL")
+            send_hex(peer, "43000000104449534341524420414c4c005a0000000549")
+            pg_recv(peer, data, 88)
+        }
+        // The second session closes during reset, forcing discard.
+    }
+}
+
+fn checked_out_pg(pool: PgPool, lease: PgLease) -> void {
+    checked(checked(pool.with_conn[Result[void, PgError]](lease, |client| client.begin_tx(PgTxOptions.create())),
+        "borrow PostgreSQL client"), "begin PostgreSQL transaction")
+}
+
+fn exercise_pg(port: i64, config: PoolConfig, scope: TaskScope) -> void {
+    let pool = checked(PgPool.open("127.0.0.1", port, PgConfig.create("demo", "demo", ""), config), "open PostgreSQL pool")
+    defer { checked(pool.destroy(), "destroy PostgreSQL pool") }
+    assert_arena_stable(|| {
+        let lease = checked(pool.acquire(), "reuse PostgreSQL client")
+        checked(pool.release(lease), "return PostgreSQL client")
+    })
+    let first = checked(pool.acquire(), "acquire PostgreSQL client")
+    checked_out_pg(pool, first)
+    let done = Channel.create(1)
+    defer done.destroy()
+    checked(scope.spawn(move || {
+        let lease = checked(pool.acquire(), "queued PostgreSQL acquire")
+        let status = checked(pool.with_conn[PgTxStatus](lease, |client| client.transaction_status()), "check PostgreSQL status")
+        assert_eq(status, PgTxStatus.Idle)
+        checked(pool.discard(lease), "discard reused PostgreSQL client")
+        checked(done.send(1), "signal PostgreSQL waiter")
+    }), "spawn PostgreSQL waiter")
+    wait_for_waiter(|| pool.stats().waiting)
+    checked(pool.release(first), "recycle dirty PostgreSQL client")
+    assert_eq(checked(done.recv(), "join PostgreSQL waiter"), 1)
+    let second = checked(pool.acquire(), "connect replacement PostgreSQL client")
+    checked_out_pg(pool, second)
+    checked(pool.release(second), "discard failed PostgreSQL reset")
+    assert_eq(pool.stats().idle, 0)
+    checked(pool.close(), "close PostgreSQL pool")
+}
+
+fn mysql_recv(peer: TcpStream, data: ByteBuffer, sequence: i64) -> void {
+    read_into(peer, data, 4)
+    assert_eq(byte_at(data, 3), sequence)
+    let size = byte_at(data, 0) + byte_at(data, 1) * 256 + byte_at(data, 2) * 65536
+    assert_msg(size > 0 && size <= 1024, "MySQL packet bounds")
+    read_into(peer, data, size)
+}
+
+fn serve_mysql(listener: TcpListener) -> void {
+    for session in 0..2 {
+        let mut peer = checked(listener.accept(), "accept MySQL client")
+        defer peer.close()
+        let data = checked(Bytes.owned_with_capacity(128), "MySQL receive buffer")
+        defer data.destroy()
+        // MySQL 8.4 greeting using mysql_native_password.
+        send_hex(peer, "490000000a382e342e300001000000313233343536373800098a2d02002f0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")
+        mysql_recv(peer, data, 1)
+        send_hex(peer, "0700000200000002000000")
+        mysql_recv(peer, data, 0)
+        assert_eq(byte_at(data, 0), 3)
+        expect_text(data, 1, "START TRANSACTION")
+        send_hex(peer, "0700000100000003000000")
+        mysql_recv(peer, data, 0)
+        assert_eq(byte_at(data, 0), 31)
+        if session == 0 {
+            send_hex(peer, "0700000100000002000000")
+        } else {
+            // ER_UNKNOWN_COM_ERROR with an owned server diagnostic.
+            send_hex(peer, "10000001ff170423485930303072656675736564")
+            // On a server error in a transaction, the client checks status.
+            mysql_recv(peer, data, 0)
+            assert_eq(byte_at(data, 0), 14)
+            send_hex(peer, "0700000100000003000000")
+        }
+        let end = checked(peer.recv_owned_bytes(1), "read MySQL EOF")
+        defer end.destroy()
+        assert_eq(end.len(), 0)
+    }
+}
+
+fn checked_out_mysql(pool: MysqlPool, lease: MysqlLease) -> void {
+    let result = checked_mysql_pool(pool.with_conn[Result[void, MysqlError]](lease,
+        |client| client.begin_tx(MysqlTxOptions.create())), "borrow MySQL client")
+    checked_mysql(move result, "begin MySQL transaction")
+}
+
+fn exercise_mysql(port: i64, config: PoolConfig, scope: TaskScope) -> void {
+    let pool = checked_mysql_pool(MysqlPool.open("127.0.0.1", port, MysqlConfig.create("demo", "", ""), config), "open MySQL pool")
+    defer { checked_mysql_pool(pool.destroy(), "destroy MySQL pool") }
+    assert_arena_stable(|| {
+        let lease = checked_mysql_pool(pool.acquire(), "reuse MySQL client")
+        checked_mysql_pool(pool.release(lease), "return MySQL client")
+    })
+    let first = checked_mysql_pool(pool.acquire(), "acquire MySQL client")
+    checked_out_mysql(pool, first)
+    let done = Channel.create(1)
+    defer done.destroy()
+    checked(scope.spawn(move || {
+        let lease = checked_mysql_pool(pool.acquire(), "queued MySQL acquire")
+        let status = checked_mysql_pool(pool.with_conn[MysqlTxStatus](lease, |client| client.transaction_status()), "check MySQL status")
+        assert_eq(status, MysqlTxStatus.Idle)
+        checked_mysql_pool(pool.discard(lease), "discard reused MySQL client")
+        checked(done.send(1), "signal MySQL waiter")
+    }), "spawn MySQL waiter")
+    wait_for_waiter(|| pool.stats().waiting)
+    checked_mysql_pool(pool.release(first), "recycle dirty MySQL client")
+    assert_eq(checked(done.recv(), "join MySQL waiter"), 1)
+    let second = checked_mysql_pool(pool.acquire(), "connect replacement MySQL client")
+    checked_out_mysql(pool, second)
+    checked_mysql_pool(pool.release(second), "discard rejected MySQL reset")
+    assert_eq(pool.stats().idle, 0)
+    checked_mysql_pool(pool.close(), "close MySQL pool")
+}
+
+fn resp_exchange(peer: TcpStream, request: String, response: String) -> void {
+    let bytes = checked(Bytes.owned_with_capacity(request.len), "Redis receive buffer")
+    defer bytes.destroy()
+    read_into(peer, bytes, request.len)
+    expect_text(bytes, 0, request)
+    assert_eq(checked(peer.send(response), "send Redis reply"), response.len)
+}
+
+fn serve_redis(listener: TcpListener) -> void {
+    for session in 0..3 {
+        let mut peer = checked(listener.accept(), "accept Redis client")
+        defer peer.close()
+        if session == 0 {
+            resp_exchange(peer, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
+            resp_exchange(peer, "*1\r\n$5\r\nmUlTi\r\n", "+OK\r\n")
+        } else if session == 1 {
+            resp_exchange(peer, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\ndemo\r\n", "*3\r\n$9\r\nsubscribe\r\n$4\r\ndemo\r\n:1\r\n")
+        }
+        let end = checked(peer.recv_owned_bytes(1), "read Redis EOF")
+        defer end.destroy()
+        assert_eq(end.len(), 0)
+    }
+}
+
+fn redis_multi(client: RedisClient) -> void {
+    let args = Vec[RedisArg].with_capacity(1)
+    defer args.destroy()
+    let words = checked(Bytes.owned_from_str("mUlTi"), "build binary command")
+    defer words.destroy()
+    args.push(RedisArg.Binary(words))
+    let pipeline = RedisPipeline.create()
+    defer pipeline.destroy()
+    checked(pipeline.queue(args), "queue mixed-case binary MULTI")
+    let replies = checked(client.flush(pipeline), "send pipelined MULTI")
+    defer replies.destroy()
+    assert_eq(replies.len(), 1)
+}
+
+fn redis_subscribe(client: RedisClient) -> void {
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("SUBSCRIBE"))
+    args.push(RedisArg.Text("demo"))
+    let reply = checked(client.command(args), "send Redis SUBSCRIBE")
+    defer reply.destroy()
+    assert_msg(match reply { RedisValue.Array(_) => true, _ => false }, "Redis subscription acknowledged")
+}
+
+fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
+    let pool = checked(RedisPool.open("127.0.0.1", port, config), "open Redis pool")
+    defer { checked(pool.destroy(), "destroy Redis pool") }
+    assert_arena_stable(|| {
+        let lease = checked(pool.acquire(), "reuse Redis client")
+        checked(pool.release(lease), "return Redis client")
+    })
+    let first = checked(pool.acquire(), "acquire Redis client")
+    let done = Channel.create(1)
+    defer done.destroy()
+    checked(scope.spawn(move || {
+        let lease = checked(pool.acquire(), "queued Redis acquire")
+        assert_eq(checked(checked(pool.with_conn[Result[String, RedisErr]](lease, |client| client.ping()), "borrow Redis client"), "Redis PING"), "PONG")
+        checked(pool.with_conn[void](lease, redis_multi), "dirty Redis client")
+        checked(pool.release(lease), "discard Redis transaction")
+        checked(done.send(1), "signal Redis waiter")
+    }), "spawn Redis waiter")
+    wait_for_waiter(|| pool.stats().waiting)
+    checked(pool.release(first), "recycle clean Redis client")
+    assert_eq(checked(done.recv(), "join Redis waiter"), 1)
+    assert_eq(pool.stats().idle, 0)
+    let second = checked(pool.acquire(), "replace Redis transaction")
+    checked(pool.with_conn[void](second, redis_subscribe), "subscribe with Redis client")
+    checked(pool.release(second), "discard Redis pubsub session")
+    assert_eq(pool.stats().idle, 0)
+    let third = checked(pool.acquire(), "replace Redis pubsub session")
+    checked(pool.with_conn[void](third, |client| client.close()), "close borrowed Redis client")
+    checked(pool.release(third), "discard closed Redis client")
+    assert_eq(pool.stats().idle, 0)
+    checked(pool.close(), "close Redis pool")
+}
+
+fn assert_arena_stable(cycle: fn() -> void) -> void {
+    cycle()
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let used = arena.used()
+    with (mem: arena) {
+        for _ in 0..2048 { cycle() }
+    }
+    assert_eq(arena.used(), used)
+}
+
+fn wait_for_waiter(waiting: fn() -> i64) -> void {
+    let deadline = monotonic_now_ns() + 3000000000
+    let timer = Reactor.create()
+    defer timer.destroy()
+    while waiting() == 0 && monotonic_now_ns() < deadline {
+        checked(timer.sleep_ns(1000000), "wait for pool contention")
+    }
+    assert_eq(waiting(), 1)
+}
+
+fn sqlite_count(db: SqliteDb) -> i64 {
+    let rows = checked(db.query("SELECT count(*) FROM events"), "SQLite count query")
+    defer rows.destroy()
+    return rows.get_i64(0, 0) orelse { assert_msg(false, "missing SQLite count"); return -1 }
+}
+
+fn sqlite_reader(pool: SqlitePool, ready: Channel, check: Channel) -> void {
+    let lease = checked(pool.acquire_reader(), "acquire WAL reader")
+    checked(pool.with_reader[void](lease, |db| {
+        let _ = checked(db.exec("BEGIN"), "begin SQLite reader transaction")
+        assert_eq(sqlite_count(db), 1)
+    }), "bind reader snapshot")
+    checked(ready.send(1), "signal reader snapshot")
+    assert_eq(checked(check.recv(), "wait for SQLite writer commit"), 1)
+    checked(pool.with_reader[void](lease, |db| {
+        assert_eq(sqlite_count(db), 1)
+        db.exec("INSERT INTO events VALUES (99)") catch |error| {
+            assert_eq(error.code, 8)
+            return
+        }
+        assert_msg(false, "SQLite reader accepted a write")
+    }), "check WAL snapshot and read-only access")
+    checked(pool.release_reader(lease), "recycle SQLite reader transaction")
+}
+
+fn exercise_sqlite(tasks: TaskMgr) -> void {
+    let template = checked(Bytes.owned_from_str("./.keel-driver-pools-XXXXXX"), "SQLite temp directory")
+    defer template.destroy()
+    checked(template.push_byte(0), "terminate SQLite directory name")
+    assert_msg(unsafe { mkdtemp(keel_bytes_data(template.runtime_handle())) } != 0, "create SQLite temp directory")
+    let dir = unsafe { keel_sqlite_text_view(template.runtime_handle()) }
+    defer { assert_eq(unsafe { rmdir(dir) }, 0) }
+    let path = dir ++ "/pool.db"
+    let wal = path ++ "-wal"
+    let shm = path ++ "-shm"
+    defer {
+        let _ = unsafe { unlink(wal) }
+        let _ = unsafe { unlink(shm) }
+        assert_eq(unsafe { unlink(path) }, 0)
+    }
+    let mut options = SqliteConfig.create(path)
+    options.busy_timeout_ms = 1000
+    let pool = SqlitePool.open(options, 2) catch |error| {
+        if let PoolErr[SqliteError].Driver(driver) = error { assert_msg(false, driver.message) }
+        return fail_fixture[void]("open split SQLite pool")
+    }
+    defer { checked(pool.destroy(), "destroy split SQLite pool") }
+    let writer = checked(pool.acquire_writer(), "acquire SQLite writer")
+    assert_msg(match pool.acquire_writer() {
+        Err(PoolErr[SqliteError].PoolExhausted) => true,
+        _ => false,
+    }, "only one WAL writer")
+    checked(pool.with_writer[void](writer, |db| {
+        let _ = checked(db.exec("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES (1)"), "initialize WAL database")
+    }), "initialize with SQLite writer")
+
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let ready = Channel.create(2)
+    defer ready.destroy()
+    let check = Channel.create(2)
+    defer check.destroy()
+    for _ in 0..2 {
+        checked(scope.spawn(move || sqlite_reader(pool, ready, check)), "spawn WAL reader")
+    }
+    for _ in 0..2 { assert_eq(checked(ready.recv(), "wait for WAL reader"), 1) }
+    assert_eq(pool.stats().readers.active, 2)
+    checked(pool.with_writer[void](writer, |db| {
+        let _ = checked(db.exec("INSERT INTO events VALUES (2); BEGIN; INSERT INTO events VALUES (3)"), "commit amid WAL readers, then dirty writer")
+    }), "write amid reader snapshots")
+    checked(pool.release_writer(writer), "rollback SQLite writer on release")
+    for _ in 0..2 { checked(check.send(1), "wake WAL reader") }
+    assert_eq(scope.join(), 0)
+
+    assert_arena_stable(|| {
+        let read = checked(pool.acquire_reader(), "reuse WAL reader")
+        let write = checked(pool.acquire_writer(), "reuse WAL writer")
+        checked(pool.release_reader(read), "return WAL reader")
+        checked(pool.release_writer(write), "return WAL writer")
+    })
+    let first = checked(pool.acquire_reader(), "read after reset")
+    let second = checked(pool.acquire_reader(), "read after second reset")
+    assert_eq(checked(pool.with_reader[i64](first, sqlite_count), "first new WAL snapshot"), 2)
+    assert_eq(checked(pool.with_reader[i64](second, sqlite_count), "second new WAL snapshot"), 2)
+    checked(pool.release_reader(first), "return first WAL reader")
+    checked(pool.discard_reader(second), "discard second WAL reader")
+    let last = checked(pool.acquire_writer(), "writer after reset")
+    assert_eq(checked(pool.with_writer[i64](last, sqlite_count), "verify rolled-back write"), 2)
+    checked(pool.discard_writer(last), "discard SQLite writer")
+    checked(pool.close(), "close split SQLite pool")
+}
+
+fn exercise() -> void {
+    let tasks = TaskMgr.isolated(8, 64)
+    defer tasks.destroy()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 20000000000)
+    defer scope.destroy()
+    let mut pg = checked(TcpListener.bind("127.0.0.1", 0), "listen for PostgreSQL")
+    defer pg.close()
+    let mut mysql = checked(TcpListener.bind("127.0.0.1", 0), "listen for MySQL")
+    defer mysql.close()
+    let mut redis = checked(TcpListener.bind("127.0.0.1", 0), "listen for Redis")
+    defer redis.close()
+    checked(scope.spawn(move || serve_pg(pg)), "spawn PostgreSQL peer")
+    checked(scope.spawn(move || serve_mysql(mysql)), "spawn MySQL peer")
+    checked(scope.spawn(move || serve_redis(redis)), "spawn Redis peer")
+    let mut config = PoolConfig.create(1)
+    config.acquire_timeout_ms = 3000
+    exercise_pg(pg.port, config, scope)
+    exercise_mysql(mysql.port, config, scope)
+    exercise_redis(redis.port, config, scope)
+    exercise_sqlite(tasks)
+    assert_eq(scope.join(), 0)
+}
+
+fn main() -> i64 {
+    if unsafe { keel_sqlite_backend_status() } != 0 { return 77 }
+    let _reactor = unsafe { keel_default_reactor() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let fds = fd_count()
+    exercise()
+    assert_msg(unsafe { keel_rt_audit_live_bytes() } == bytes, "live_bytes_delta == 0")
+    assert_msg(unsafe { keel_rt_audit_live_handles() } == handles, "live_handles_delta == 0")
+    assert_msg(fd_count() == fds, "fd_delta == 0")
+    println("x driver pools PASS. live_bytes_delta=0 live_handles_delta=0 fd_delta=0 arena_growth=0")
+    return 0
+}

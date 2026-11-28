@@ -5,7 +5,6 @@ package x.redis
 import std.bytes.{Bytes, ByteBuffer, BytesErr}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.fmt.{fmt_i64}
 import std.mem.{UnsafeCell}
 import std.net.{NetErr, TcpStream}
 import std.tls.{TlsErr, TlsStream}
@@ -428,12 +427,25 @@ fn write_text(output: ByteBuffer, text: String) -> Result[void, RedisErr] {
     return Ok(void)
 }
 
+fn write_count(output: ByteBuffer, prefix: String, count: i64) -> Result[void, RedisErr] {
+    let mut scale = 1
+    while count / scale >= 10 { scale *= 10 }
+    try write_text(output, prefix)
+    while scale > 0 {
+        if output.len() == max_wire_bytes() { return Err(RedisErr.FrameTooLarge) }
+        let digit = ((count / scale) % 10 + 48) as u8
+        output.push_byte(digit) catch |error| { return Err(redis_memory(error)) }
+        scale /= 10
+    }
+    return write_text(output, "\r\n")
+}
+
 fn write_arg(output: ByteBuffer, arg: RedisArg) -> Result[void, RedisErr] {
     let size = match arg {
         RedisArg.Text(text) => ByteString.from_str(text).len(),
         RedisArg.Binary(bytes) => bytes.len(),
     }
-    try write_text(output, "$" ++ fmt_i64(size) ++ "\r\n")
+    try write_count(output, "$", size)
     if size > max_wire_bytes() - output.len() - 2 { return Err(RedisErr.FrameTooLarge) }
     match arg {
         RedisArg.Text(text) => { try write_text(output, text) },
@@ -447,7 +459,7 @@ fn write_arg(output: ByteBuffer, arg: RedisArg) -> Result[void, RedisErr] {
 fn encode_args(output: ByteBuffer, args: Vec[RedisArg]) -> Result[void, RedisErr] {
     if args.is_empty() { return Err(RedisErr.Protocol) }
     if args.len() > max_nodes() { return Err(RedisErr.FrameTooLarge) }
-    try write_text(output, "*" ++ fmt_i64(args.len()) ++ "\r\n")
+    try write_count(output, "*", args.len())
     let mut i = 0
     while i < args.len() {
         let arg = args.get(i) orelse { return Err(RedisErr.Protocol) }

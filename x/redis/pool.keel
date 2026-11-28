@@ -1,0 +1,71 @@
+//! Bounded Redis connection pools.
+
+package x.redis
+
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+import std.tls.{TlsClientConfig}
+
+// Cross-package trait specialization requires public manager methods.
+pub struct RedisPoolManager {
+    host: String,
+    port: i64,
+    tls: Option[TlsClientConfig],
+}
+
+impl ConnManager for RedisPoolManager {
+    type Connection = RedisClient
+    type Error = RedisError
+
+    pub fn connect(self) -> Result[RedisClient, RedisError] {
+        if let Some(tls) = self.tls { return RedisClient.connect_tls(self.host, self.port, tls) }
+        return RedisClient.connect(self.host, self.port)
+    }
+
+    pub fn is_broken(self, client: RedisClient) -> bool { return !client.is_open() }
+
+    pub fn recycle(self, client: RedisClient) -> RecycleAction {
+        return if client.reusable() { RecycleAction.Keep } else { RecycleAction.Discard }
+    }
+
+    pub fn close(self, client: RedisClient) -> void { client.close() }
+}
+
+pub type RedisLease = Pooled[RedisClient, RedisError]
+
+pub struct RedisPool {
+    pool: SqlConnPool[RedisClient, RedisError],
+}
+
+impl RedisPool {
+    // Keep the host and TLS configuration valid until destroy.
+    pub fn open(host: String, port: i64, pool_config: PoolConfig) -> Result[RedisPool, PoolErr[RedisError]] {
+        return RedisPool.open_with_tls(host, port, pool_config, None)
+    }
+
+    pub fn open_tls(host: String, port: i64, pool_config: PoolConfig,
+                    tls: TlsClientConfig) -> Result[RedisPool, PoolErr[RedisError]] {
+        return RedisPool.open_with_tls(host, port, pool_config, Some(tls))
+    }
+
+    fn open_with_tls(host: String, port: i64, pool_config: PoolConfig,
+                     tls: Option[TlsClientConfig]) -> Result[RedisPool, PoolErr[RedisError]] {
+        let manager = RedisPoolManager { host: host, port: port, tls: tls }
+        let pool = try SqlConnPool[RedisClient, RedisError].open[RedisPoolManager](manager, pool_config)
+        return Ok(RedisPool { pool: pool })
+    }
+
+    pub fn acquire(self) -> Result[RedisLease, PoolErr[RedisError]] { return self.pool.acquire() }
+
+    // Use the client only within the callback. Raw commands that change
+    // connection state retire the connection when the lease is released.
+    pub fn with_conn[R](self, lease: RedisLease, use_conn: fn(RedisClient) -> R) -> Result[R, PoolErr[RedisError]] {
+        return self.pool.with_conn[R](lease, use_conn)
+    }
+
+    pub fn release(self, lease: RedisLease) -> Result[void, PoolErr[RedisError]] { return self.pool.release(lease) }
+    pub fn discard(self, lease: RedisLease) -> Result[void, PoolErr[RedisError]] { return self.pool.discard(lease) }
+    pub fn stats(self) -> PoolStats { return self.pool.stats() }
+    pub fn evict_idle(self) -> Result[i64, PoolErr[RedisError]] { return self.pool.evict_idle() }
+    pub fn close(self) -> Result[void, PoolErr[RedisError]] { return self.pool.close() }
+    pub fn destroy(self) -> Result[void, PoolErr[RedisError]] { return self.pool.destroy() }
+}

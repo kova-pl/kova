@@ -1,0 +1,87 @@
+//! Bounded MySQL connection pools.
+
+package x.mysql
+
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+import std.tls.{TlsClientConfig}
+
+// Cross-package trait specialization requires public manager methods.
+pub struct MysqlPoolManager {
+    host: String,
+    port: i64,
+    config: MysqlConfig,
+    tls: Option[TlsClientConfig],
+}
+
+impl ConnManager for MysqlPoolManager {
+    type Connection = MysqlClient
+    type Error = MysqlError
+
+    pub fn connect(self) -> Result[MysqlClient, MysqlError] {
+        if let Some(tls) = self.tls { return MysqlClient.connect_tls(self.host, self.port, self.config, tls) }
+        return MysqlClient.connect(self.host, self.port, self.config)
+    }
+
+    pub fn is_broken(self, client: MysqlClient) -> bool { return !client.is_open() }
+
+    pub fn recycle(self, client: MysqlClient) -> RecycleAction {
+        if !client.is_open() { return RecycleAction.Discard }
+        if client.transaction_status() != MysqlTxStatus.Idle {
+            client.reset_connection() catch |error| {
+                error.destroy()
+                return RecycleAction.Discard
+            }
+        }
+        return RecycleAction.Keep
+    }
+
+    pub fn close(self, client: MysqlClient) -> void {
+        let slot = client.slot orelse { return }
+        // An abandoned stream makes protocol-level close unsafe.
+        let conn = slot.borrow() catch |error| {
+            error.destroy()
+            return
+        }
+        defer slot.release()
+        conn.disconnect(conn.session.get().stream == None)
+    }
+}
+
+pub type MysqlLease = Pooled[MysqlClient, MysqlError]
+
+pub struct MysqlPool {
+    pool: SqlConnPool[MysqlClient, MysqlError],
+}
+
+impl MysqlPool {
+    // Keep the connection options and TLS configuration valid until destroy.
+    pub fn open(host: String, port: i64, config: MysqlConfig, pool_config: PoolConfig) -> Result[MysqlPool, PoolErr[MysqlError]] {
+        return MysqlPool.open_with_tls(host, port, config, pool_config, None)
+    }
+
+    pub fn open_tls(host: String, port: i64, config: MysqlConfig, pool_config: PoolConfig,
+                    tls: TlsClientConfig) -> Result[MysqlPool, PoolErr[MysqlError]] {
+        return MysqlPool.open_with_tls(host, port, config, pool_config, Some(tls))
+    }
+
+    fn open_with_tls(host: String, port: i64, config: MysqlConfig, pool_config: PoolConfig,
+                     tls: Option[TlsClientConfig]) -> Result[MysqlPool, PoolErr[MysqlError]] {
+        let manager = MysqlPoolManager { host: host, port: port, config: config, tls: tls }
+        let pool = try SqlConnPool[MysqlClient, MysqlError].open[MysqlPoolManager](manager, pool_config)
+        return Ok(MysqlPool { pool: pool })
+    }
+
+    pub fn acquire(self) -> Result[MysqlLease, PoolErr[MysqlError]] { return self.pool.acquire() }
+
+    // Use the client only within the callback. Close any stream before releasing the lease.
+    pub fn with_conn[R](self, lease: MysqlLease, use_conn: fn(MysqlClient) -> R) -> Result[R, PoolErr[MysqlError]] {
+        return self.pool.with_conn[R](lease, use_conn)
+    }
+
+    pub fn release(self, lease: MysqlLease) -> Result[void, PoolErr[MysqlError]] { return self.pool.release(lease) }
+    pub fn discard(self, lease: MysqlLease) -> Result[void, PoolErr[MysqlError]] { return self.pool.discard(lease) }
+    pub fn stats(self) -> PoolStats { return self.pool.stats() }
+    pub fn evict_idle(self) -> Result[i64, PoolErr[MysqlError]] { return self.pool.evict_idle() }
+    pub fn close(self) -> Result[void, PoolErr[MysqlError]] { return self.pool.close() }
+    pub fn destroy(self) -> Result[void, PoolErr[MysqlError]] { return self.pool.destroy() }
+}

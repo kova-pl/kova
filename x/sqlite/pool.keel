@@ -1,0 +1,132 @@
+//! One WAL writer and a separate pool of read-only connections.
+
+package x.sqlite
+
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+
+// Cross-package trait specialization requires public manager methods.
+pub struct SqlitePoolManager {
+    config: SqliteConfig,
+}
+
+impl ConnManager for SqlitePoolManager {
+    type Connection = SqliteDb
+    type Error = SqliteError
+
+    pub fn connect(self) -> Result[SqliteDb, SqliteError] {
+        let db = try SqliteDb.open_with_config(self.config)
+        if !self.config.read_only {
+            // A WAL read transaction initializes the sidecars on systems
+            // where a read-only handle cannot create them.
+            db.command("PRAGMA schema_version") catch |error| {
+                db.close() catch |_| {}
+                return Err(error)
+            }
+        }
+        return Ok(db)
+    }
+
+    pub fn is_broken(self, db: SqliteDb) -> bool { return !db.is_open() }
+
+    pub fn recycle(self, db: SqliteDb) -> RecycleAction {
+        if !db.is_open() { return RecycleAction.Discard }
+        let autocommit = db.autocommit() catch |_| { return RecycleAction.Discard }
+        if !autocommit {
+            db.reset_session() catch |_| { return RecycleAction.Discard }
+        }
+        return RecycleAction.Keep
+    }
+
+    pub fn close(self, db: SqliteDb) -> void { db.close() catch |_| {} }
+}
+
+pub type SqliteLease = Pooled[SqliteDb, SqliteError]
+
+pub struct SqlitePoolStats {
+    pub writer: PoolStats,
+    pub readers: PoolStats,
+}
+
+pub struct SqlitePool {
+    writer: SqlConnPool[SqliteDb, SqliteError],
+    readers: SqlConnPool[SqliteDb, SqliteError],
+}
+
+impl SqlitePool {
+    // Use a file-backed path valid in both access modes and keep it alive until destroy.
+    pub fn open(config: SqliteConfig, reader_max: i64) -> Result[SqlitePool, PoolErr[SqliteError]] {
+        return SqlitePool.open_with_timeout(config, reader_max, 0)
+    }
+
+    pub fn open_with_timeout(config: SqliteConfig, reader_max: i64,
+                             acquire_timeout_ms: i64) -> Result[SqlitePool, PoolErr[SqliteError]] {
+        if reader_max <= 0 || acquire_timeout_ms < 0 { return Err(PoolErr[SqliteError].InvalidConfig) }
+        let mut writer_options = config
+        writer_options.read_only = false
+        writer_options.wal = true
+        let mut reader_options = writer_options
+        reader_options.read_only = true
+        reader_options.create = false
+        reader_options.wal_autocheckpoint = None
+
+        let mut writer_config = PoolConfig.create(1)
+        writer_config.min_idle = 1
+        writer_config.acquire_timeout_ms = acquire_timeout_ms
+        let mut reader_config = PoolConfig.create(reader_max)
+        reader_config.min_idle = 1
+        reader_config.acquire_timeout_ms = acquire_timeout_ms
+
+        // Enable WAL before opening the first read-only handle.
+        let writer = try SqlConnPool[SqliteDb, SqliteError].open[SqlitePoolManager](
+            SqlitePoolManager { config: writer_options }, writer_config)
+        let readers = SqlConnPool[SqliteDb, SqliteError].open[SqlitePoolManager](
+            SqlitePoolManager { config: reader_options }, reader_config) catch |error| {
+                writer.destroy() catch |_| {}
+                return Err(error)
+            }
+        return Ok(SqlitePool { writer: writer, readers: readers })
+    }
+
+    pub fn acquire_writer(self) -> Result[SqliteLease, PoolErr[SqliteError]] { return self.writer.acquire() }
+
+    // Finish statements and close BLOBs before returning a lease.
+    pub fn with_writer[R](self, lease: SqliteLease, use_db: fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
+        return self.writer.with_conn[R](lease, use_db)
+    }
+
+    pub fn release_writer(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] { return self.writer.release(lease) }
+    pub fn discard_writer(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] { return self.writer.discard(lease) }
+    pub fn acquire_reader(self) -> Result[SqliteLease, PoolErr[SqliteError]] { return self.readers.acquire() }
+
+    pub fn with_reader[R](self, lease: SqliteLease, use_db: fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
+        return self.readers.with_conn[R](lease, use_db)
+    }
+
+    pub fn release_reader(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] { return self.readers.release(lease) }
+    pub fn discard_reader(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] { return self.readers.discard(lease) }
+
+    pub fn stats(self) -> SqlitePoolStats {
+        return SqlitePoolStats { writer: self.writer.stats(), readers: self.readers.stats() }
+    }
+
+    // Each side can close independently. Release outstanding leases before retrying Busy.
+    pub fn close(self) -> Result[void, PoolErr[SqliteError]] {
+        let writer = self.writer
+        let readers = self.readers
+        readers.close() catch |error| {
+            writer.close() catch |_| {}
+            return Err(error)
+        }
+        return writer.close()
+    }
+
+    pub fn destroy(self) -> Result[void, PoolErr[SqliteError]] {
+        let writer = self.writer
+        let readers = self.readers
+        readers.destroy() catch |error| {
+            writer.destroy() catch |_| {}
+            return Err(error)
+        }
+        return writer.destroy()
+    }
+}

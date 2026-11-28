@@ -1,0 +1,75 @@
+//! Bounded PostgreSQL connection pools.
+
+package x.pg
+
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+import std.tls.{TlsClientConfig}
+
+// Cross-package trait specialization requires public manager methods.
+pub struct PgPoolManager {
+    host: String,
+    port: i64,
+    config: PgConfig,
+    tls: Option[TlsClientConfig],
+}
+
+impl ConnManager for PgPoolManager {
+    type Connection = PgClient
+    type Error = PgError
+
+    pub fn connect(self) -> Result[PgClient, PgError] {
+        if let Some(tls) = self.tls { return PgClient.connect_tls(self.host, self.port, self.config, tls) }
+        return PgClient.connect(self.host, self.port, self.config)
+    }
+
+    pub fn is_broken(self, client: PgClient) -> bool { return !client.is_open() }
+
+    pub fn recycle(self, client: PgClient) -> RecycleAction {
+        if !client.is_open() { return RecycleAction.Discard }
+        if client.transaction_status() != PgTxStatus.Idle {
+            client.reset_session() catch |_| { return RecycleAction.Discard }
+        }
+        return RecycleAction.Keep
+    }
+
+    pub fn close(self, client: PgClient) -> void { client.close() catch |_| {} }
+}
+
+pub type PgLease = Pooled[PgClient, PgError]
+
+pub struct PgPool {
+    pool: SqlConnPool[PgClient, PgError],
+}
+
+impl PgPool {
+    // Keep the connection options and TLS configuration valid until destroy.
+    pub fn open(host: String, port: i64, config: PgConfig, pool_config: PoolConfig) -> Result[PgPool, PoolErr[PgError]] {
+        return PgPool.open_with_tls(host, port, config, pool_config, None)
+    }
+
+    pub fn open_tls(host: String, port: i64, config: PgConfig, pool_config: PoolConfig,
+                    tls: TlsClientConfig) -> Result[PgPool, PoolErr[PgError]] {
+        return PgPool.open_with_tls(host, port, config, pool_config, Some(tls))
+    }
+
+    fn open_with_tls(host: String, port: i64, config: PgConfig, pool_config: PoolConfig,
+                     tls: Option[TlsClientConfig]) -> Result[PgPool, PoolErr[PgError]] {
+        let manager = PgPoolManager { host: host, port: port, config: config, tls: tls }
+        let pool = try SqlConnPool[PgClient, PgError].open[PgPoolManager](manager, pool_config)
+        return Ok(PgPool { pool: pool })
+    }
+
+    pub fn acquire(self) -> Result[PgLease, PoolErr[PgError]] { return self.pool.acquire() }
+
+    // Use the client only within the callback.
+    pub fn with_conn[R](self, lease: PgLease, use_conn: fn(PgClient) -> R) -> Result[R, PoolErr[PgError]] {
+        return self.pool.with_conn[R](lease, use_conn)
+    }
+
+    pub fn release(self, lease: PgLease) -> Result[void, PoolErr[PgError]] { return self.pool.release(lease) }
+    pub fn discard(self, lease: PgLease) -> Result[void, PoolErr[PgError]] { return self.pool.discard(lease) }
+    pub fn stats(self) -> PoolStats { return self.pool.stats() }
+    pub fn evict_idle(self) -> Result[i64, PoolErr[PgError]] { return self.pool.evict_idle() }
+    pub fn close(self) -> Result[void, PoolErr[PgError]] { return self.pool.close() }
+    pub fn destroy(self) -> Result[void, PoolErr[PgError]] { return self.pool.destroy() }
+}

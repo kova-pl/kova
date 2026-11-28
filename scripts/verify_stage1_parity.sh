@@ -815,6 +815,11 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/x_sqlite_demo.keel" 0 '' '' 77
     verify_stage1 run "$root_dir/tests/fixtures/x_mysql_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/x_kafka_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_sql_pool_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_pg_prod_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_mysql_prod_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/x_sqlite_prod_demo.keel" 0 '' '' 77
+    verify_stage1 run "$root_dir/tests/fixtures/x_driver_pools_demo.keel" 0 '' '' 77
     verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0

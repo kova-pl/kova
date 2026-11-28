@@ -114,6 +114,7 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
 import std.sync
+import x.sql
 import x.pg
 import x.redis
 import x.sqlite
@@ -134,7 +135,7 @@ import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
 for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel",
-             "/x/sqlite/sqlite.keel", "/x/mysql/mysql.keel", "/x/kafka/kafka.keel"):
+             "/x/sqlite/sqlite.keel", "/x/mysql/mysql.keel", "/x/kafka/kafka.keel", "/x/sql/sql.keel"):
     assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
                for file in snapshot["files"]), f"expected bundled {path}"
 '
