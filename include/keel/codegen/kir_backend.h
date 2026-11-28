@@ -24,6 +24,14 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
                                  int64_t link_self_backend, const char* link_libraries,
                                  int64_t verify_llvm, int64_t retain_debug_obj);
 
+// Bridge object lowering uses legacy KIR while the Stage-1 linker owns the
+// link recipe. The object uses the host target and the static runtime ABI.
+int64_t keel_backend_bridge_object(const char* kir_text, const char* object, int64_t opt_level,
+                                  int64_t verify_llvm, int64_t release, int64_t line_tables);
+const char* keel_backend_bridge_runtime_dir(void);
+const char* keel_backend_bridge_sdk(void);
+int64_t keel_backend_bridge_debug_crt(void);
+
 // Bypass the whole-module index for the next KIR link on this thread.
 void keel_backend_require_kir_materialization(void);
 int64_t keel_backend_last_timing_us(int64_t which);

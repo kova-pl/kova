@@ -637,7 +637,7 @@ else()
 endif()
 
 add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
+target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver keel_host_shim keel_llvm_lld_shim)
 keel_enable_warnings(keelc-seed-boot)
 keel_apply_rpath(keelc-seed-boot)
 
@@ -733,7 +733,6 @@ add_custom_command(
     OUTPUT "${_kovar_exe}"
     COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}"
             build stage1/driver_cli.keel -o "${_kovar_exe}" --self-link
-            "--link-lib=$<TARGET_FILE:keel_host_shim>"
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_sources} "${_keel_stage1_exe}" "${_keel_backend_rsp}" keel_host_shim
@@ -769,7 +768,7 @@ foreach(archive IN LISTS _keel_wasm_archives)
     keel_bridge_runtime_archive("${archive}" "${name}")
 endforeach()
 add_custom_target(kovar_bridge_runtime ALL DEPENDS ${_kovar_runtime_archives})
-add_dependencies(kovar kovar_bridge_runtime)
+add_dependencies(keelc kovar_bridge_runtime)
 install(FILES ${_kovar_runtime_archives} DESTINATION lib)
 install(TARGETS keel-llvm-compile-worker RUNTIME DESTINATION bin)
 
@@ -822,6 +821,10 @@ add_test(NAME keelc_stage1_catch_match
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_stage1_parity.sh"
             "${CMAKE_CURRENT_BINARY_DIR}" --gate=s1-catch-match)
 set_tests_properties(keelc_stage1_catch_match PROPERTIES TIMEOUT 120)
+add_test(NAME keelc_bridge_catch_match_link
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_catch_link.py"
+            "${_keel_public_exe}")
+set_tests_properties(keelc_bridge_catch_match_link PROPERTIES TIMEOUT 120)
 add_test(NAME kovar_bridge_driver_build
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_driver.py"
             "${_kovar_public_exe}")

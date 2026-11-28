@@ -27,6 +27,7 @@ import sema_json
 import analysis_export
 import syntax
 import fmt_layout
+import bridge_link
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
@@ -420,7 +421,7 @@ fn print_usage() {
     println("Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].")
     println("Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.")
     println("WASM profiling: --wasm-trace, wasm analyze-trace, --wasm-split-plan=<path> [--apply-plan] [--dry-run].")
-    println("Native builds: --linkage=auto|dynamic|static, --linker=lld|mold (mold requires a Linux static link).")
+    println("Native builds: --linkage=auto|dynamic|static, --linker=lld|mold|stage1 (stage1 links native static executables).")
     println("Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --release.")
     println("Build telemetry: --timings [--timings-chrome <out.json>] [--json].")
 }
@@ -601,7 +602,7 @@ fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
             opts.valid = str_eq(opts.linkage, "auto") || str_eq(opts.linkage, "dynamic") || str_eq(opts.linkage, "static")
         } else if str_starts_with(arg, "--linker=") {
             opts.linker = option_value(arg, 9)
-            opts.valid = str_eq(opts.linker, "lld") || str_eq(opts.linker, "mold")
+            opts.valid = str_eq(opts.linker, "lld") || str_eq(opts.linker, "mold") || str_eq(opts.linker, "stage1")
         } else if str_eq(arg, "--release") {
             release = true
         } else if str_eq(arg, "--probe") && i + 1 < argc && (str_eq(command, "run") || str_eq(command, "test")) {
@@ -893,12 +894,16 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let input: String = unsafe { keel_host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
     let library_output: i64 = unsafe { keel_host_project_library_output(project) }
+    if str_eq(opts.linker, "stage1") && library_output != 0 {
+        cli_error("--linker=stage1 requires an executable target")
+        return 2
+    }
     if wasm_target(opts.target) && library_output != 0 {
         cli_error("WebAssembly targets require an executable build")
         return 2
     }
     unsafe { keel_host_reset_loaded_sources(project) }
-    let native_deps = !wasm_target(opts.target) && !opts.release && opts.opt_level == 0 &&
+    let native_deps = !str_eq(opts.linker, "stage1") && !wasm_target(opts.target) && !opts.release && opts.opt_level == 0 &&
         !str_eq(opts.linkage, "static") && unsafe { keel_host_has_native_dependencies(project) } != 0
     if native_deps || (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
         str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
@@ -980,7 +985,12 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
             retain = 1
         }
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let rc: i64 = if archive {
+        let rc: i64 = if str_eq(opts.linker, "stage1") {
+            let line_tables = str_eq(opts.release_symbols, "line-tables")
+            let error = bridge_native_link(kir, output, object_path, libraries, opts.opt_level, opts.release,
+                line_tables, opts.verify_llvm)
+            if !str_eq(error, "") { cli_error(error); 1 } else { 0 }
+        } else if archive {
             unsafe { keel_backend_archive_kir(kir, output, object_path, opts.opt_level, libraries, flag(opts.verify_llvm)) }
         } else if opts.wasm_trace {
             unsafe { keel_host_wasm_trace(project, input, opts.target, opts.opt_level,
@@ -1129,6 +1139,19 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     if !opts.valid {
         print_usage()
         return 2
+    }
+    if str_eq(opts.linker, "stage1") {
+        if !str_eq(command, "build") || wasm_target(opts.target) || opts.shared || opts.self_link ||
+            str_eq(opts.linkage, "dynamic") || opts.wasm_trace || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") ||
+            !str_eq(opts.probe, "") || str_eq(opts.wasm_chunks, "layered") || opts.timings {
+            cli_error("--linker=stage1 requires a native static executable build without instrumentation")
+            return 2
+        }
+        if str_eq(opts.release_symbols, "line-tables") && (!opts.release || (opts.opt_level != 2 && opts.opt_level != 3)) {
+            cli_error("Stage-1 linker line tables require a release build at -O2 or -O3")
+            return 2
+        }
+        opts.linkage = "static"
     }
     if !str_eq(opts.target, "") && !wasm_target(opts.target) {
         if unsafe { keel_backend_is_host_target(opts.target) } == 0 {

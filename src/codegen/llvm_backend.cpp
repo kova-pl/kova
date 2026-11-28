@@ -9949,6 +9949,54 @@ extern "C" int64_t keel_backend_is_host_target(const char* triple) {
         object_format_matches;
 }
 
+extern "C" const char* keel_backend_bridge_runtime_dir() {
+    static const auto directory = std::filesystem::path(
+        native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a")).parent_path().string();
+    return directory.c_str();
+}
+
+extern "C" const char* keel_backend_bridge_sdk() {
+#ifdef KEEL_MACOS_SDK_PATH
+    return KEEL_MACOS_SDK_PATH;
+#else
+    return "";
+#endif
+}
+
+extern "C" int64_t keel_backend_bridge_debug_crt() {
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int64_t keel_backend_bridge_object(const char* kir_text, const char* object,
+                                              int64_t opt_level, int64_t verify_llvm,
+                                              int64_t release, int64_t line_tables) {
+    kir::TypePool types;
+    ir::IrModule module;
+    KirModuleSource source;
+    std::string error;
+    if (!kir_text || !object || !build::valid_opt_level(opt_level)) return 2;
+    if (!deserialize_kir_module_impl(kir_text, types, module, error, nullptr, &source)) {
+        std::cerr << "kir deserialize error: " << error << '\n';
+        return 1;
+    }
+    const CodegenOptions options{
+        .release_opt = release != 0,
+        .opt_level = static_cast<int>(opt_level),
+        .verify_llvm = verify_llvm != 0,
+        .contracts = &source.contracts,
+        .release_symbols = line_tables ? CodegenOptions::ReleaseSymbols::LineTables
+                                      : CodegenOptions::ReleaseSymbols::None,
+        .linkage = LinkageMode::Static,
+    };
+    if (LlvmBackend().compile_object(module, object, error, options, &source.locations)) return 0;
+    std::cerr << "error[E0300]: " << error << '\n';
+    return 1;
+}
+
 extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {
     const auto* target = layout_target(triple);
     if (!target) return 0;
