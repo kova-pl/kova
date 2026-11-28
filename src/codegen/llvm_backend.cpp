@@ -8985,6 +8985,12 @@ extern "C" const char* keel_backend_layout_target(const char* triple) {
     return result.c_str();
 }
 
+extern "C" int64_t keel_backend_is_host_target(const char* triple) {
+    const auto requested = normalized_target(triple).str();
+    return requested == normalized_target({}).str() ||
+        requested == llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple());
+}
+
 extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {
     const auto* target = layout_target(triple);
     if (!target) return 0;

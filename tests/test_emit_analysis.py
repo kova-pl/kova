@@ -180,8 +180,24 @@ struct Packed {
     @align(4)
     three: i16,
 }
-fn main() {}
+fn main() {
+    print_i64(std.meta.size_of[* const u8]())
+}
 """)
+    native = export(source, temp / "native.json")
+    host_flag = f"--target={native['target_triple']}"
+    binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
+    built = temp / "native-build.json"
+    run("build", source, host_flag, f"--emit-analysis={built}", "-o", binary)
+    assert json.loads(built.read_bytes()) == native
+    assert int(subprocess.check_output([binary])) == native["pointer_bytes"] == struct.calcsize("P")
+
+    for target in ("i386-unknown-linux-gnu", "wasm32-unknown-unsupported"):
+        rejected = temp / "rejected.json"
+        output = temp / "rejected-bin"
+        run("build", source, f"--target={target}", f"--emit-analysis={rejected}", "-o", output, expected=2)
+        assert not rejected.exists() and not output.exists()
+
     wasm32 = export(source, temp / "wasm32.json", "--target=wasm32-unknown-unknown")
     assert wasm32["pointer_bytes"] == 4 and wasm32["target_triple"] == "wasm32-unknown-unknown"
     wasm64 = export(source, temp / "wasm64.json", "--target=wasm64-unknown-unknown")
