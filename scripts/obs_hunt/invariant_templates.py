@@ -569,16 +569,14 @@ class DynamicInvariantMiner:
         replay_source = _select_replay_source(fields, ok_samples)
         if replay_source is not None:
             replay_applicability, replay_guard_field, replay_key = replay_source
-            replay_samples = [
-                sample for sample in ok_samples
-                if _is_live(sample["in"].get(replay_guard_field))
-            ]
+
+            def replay_applies(sample):
+                return _is_live(sample.get("in", {}).get(replay_guard_field))
+
+            replay_samples = [sample for sample in ok_samples if replay_applies(sample)]
             guard = _replay_condition(replay_guard_field)
             guard_keel = f"{replay_guard_field} != 0"
             guard_why = f"Int64.to_int {replay_guard_field} <> 0"
-
-            def replay_applies(sample, field=replay_guard_field):
-                return _is_live(sample.get("in", {}).get(field))
 
             in_dims = {
                 f.name: f.dim for f in fields
@@ -600,10 +598,8 @@ class DynamicInvariantMiner:
                 if len(rows) != len(replay_samples) or not all(source == result for source, result in rows):
                     continue
 
-                def check_replay(inp, out, field=name, guard_field=replay_guard_field):
-                    if guard_field not in inp:
-                        return out[field] == inp[field]
-                    return not _is_live(inp.get(guard_field)) or out[field] == inp[field]
+                def check_replay(inp, out, field=name):
+                    return not replay_applies({"in": inp}) or out[field] == inp[field]
 
                 discovered.append(MinedInvariant(
                     template_id="T7_IdempotentReplay",

@@ -129,11 +129,14 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         self.assertEqual(t7.keel_expr, "__replay != 0 => res.state == state")
         self.assertEqual(t7.replay_applicability, "matched_key")
         self.assertEqual(t7.replay_key, "request_id")
-        self.assertTrue(t7.check_fn({"state": 1, "__replay": 1}, {"state": 1}))
-        self.assertFalse(t7.check_fn({"state": 1, "__replay": 1}, {"state": 2}))
-        self.assertTrue(t7.check_fn({"state": 0, "__replay": 0}, {"state": 1}))
-        self.assertTrue(t7.check_fn({"state": 1}, {"state": 1}))
-        self.assertFalse(t7.check_fn({"state": 1}, {"state": 2}))
+        fresh = samples[0]
+        self.assertFalse(t7.applies_fn(fresh))
+        self.assertTrue(t7.check_fn(fresh["in"], fresh["out"]))
+        self.assertTrue(t7.check_fn(dict(fresh["in"], __replay=0), fresh["out"]))
+        replay = dict(samples[1]["in"], __replay=1)
+        self.assertTrue(t7.applies_fn({"in": replay}))
+        self.assertTrue(t7.check_fn(replay, samples[1]["out"]))
+        self.assertFalse(t7.check_fn(replay, {"state": 2}))
         self.assertNotIn("request_id", t7.keel_expr)
 
     def test_t7_candidate_only_binds_replay_rows(self):
