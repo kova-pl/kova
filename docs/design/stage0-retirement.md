@@ -245,6 +245,12 @@ Requirements:
 - Pin the bootstrap archive used by CI by version and SHA256, not by a moving
   "latest" URL.
 
+Set the GitHub Actions repository variables `KEEL_BOOTSTRAP_VERSION` to the
+published tag and `KEEL_BOOTSTRAP_LINUX_X64_SHA256` to the Linux x86_64 archive's
+digest from that release's `SHA256SUMS`. Update both variables together when
+rotating the pin. Release CI verifies the freshly packaged Linux and macOS
+archives before publishing the merged checksum manifest.
+
 ### Milestone 5 - Archive And Delete The Stage-0 Frontend
 
 Do not delete source until all gates are green:
