@@ -1,0 +1,579 @@
+//! Version-pinned IANA zone identifiers and zoned civil date-times for Kovar.
+//!
+//! This package is a policy layer over `std.time.tzdb`: it never discovers
+//! host zones or reads the process `TZ`. A `ZoneId` carries the tzdb version
+//! and digests it was resolved against, and every operation taking both a
+//! database and a zone rejects a mismatched database.
+
+package std.time.zoned
+
+import std.fmt.{fmt_i64}
+import std.time.tzdb.{
+    CivilDateTime,
+    FoldInfo,
+    GapInfo,
+    LocalResolution,
+    OffsetInfo,
+    ResolvedLocal,
+    Tzdb,
+    TzdbErr,
+}
+
+pub enum ZonedErr {
+    InvalidZoneName,
+    UnknownZone,
+    InvalidLocalDateTime,
+    NonexistentLocalTime,
+    DatabaseMismatch,
+    TimeOverflow,
+    Tzdb(TzdbErr),
+}
+
+pub enum GapPolicy {
+    Reject,
+    ShiftForward,
+}
+
+pub enum FoldChoice {
+    Earlier,
+    Later,
+}
+
+pub struct TzdbMetadata {
+    pub version: String,
+    pub tzdb_version: String,
+    pub digest: String,
+    pub source_digest: String,
+}
+
+impl TzdbMetadata {
+    pub fn matches(self, other: TzdbMetadata) -> bool {
+        return self.version == other.version &&
+        self.tzdb_version == other.tzdb_version &&
+        self.digest == other.digest &&
+        self.source_digest == other.source_digest
+    }
+}
+
+pub fn tzdb_metadata(db: Tzdb) -> TzdbMetadata {
+    return TzdbMetadata {
+        version: db.version,
+        tzdb_version: db.tzdb_version,
+        digest: db.digest,
+        source_digest: db.source_digest,
+    }
+}
+
+pub struct ZoneId {
+    pub name: String,
+    pub requested_name: String,
+    pub tzdb_version: String,
+    pub tzdb_digest: String,
+    pub tzdb_source_digest: String,
+}
+
+fn zoned_zone_name_byte(name: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(name, index) }
+}
+
+fn zoned_valid_zone_name(name: String) -> bool {
+    let size = unsafe { keel_str_byte_len(name) }
+    if size == 0 || size > 255 || zoned_zone_name_byte(name, 0) == 47 {
+        return false
+    }
+    let mut index = 0
+    let mut previous_slash = true
+    while index < size {
+        let ch = zoned_zone_name_byte(name, index)
+        let allowed = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+        (ch >= 48 && ch <= 57) || ch == 47 || ch == 95 || ch == 45 ||
+        ch == 43
+        if !allowed {
+            return false
+        }
+        if ch == 47 {
+            if previous_slash {
+                return false
+            }
+            previous_slash = true
+        } else {
+            previous_slash = false
+        }
+        index += 1
+    }
+    return !previous_slash
+}
+
+fn zoned_resolve_canonical_name(db: Tzdb, name: String) -> Result[String, ZonedErr] {
+    if !zoned_valid_zone_name(name) {
+        return Err(ZonedErr.InvalidZoneName)
+    }
+    return match db.canonical_zone(name) {
+        Some(canonical) => Ok(canonical),
+        None => Err(ZonedErr.UnknownZone),
+    }
+}
+
+impl ZoneId {
+    pub fn lookup(db: Tzdb, name: String) -> Result[ZoneId, ZonedErr] {
+        let canonical = try zoned_resolve_canonical_name(db, name)
+        return Ok(ZoneId {
+            name: canonical,
+            requested_name: name,
+            tzdb_version: db.tzdb_version,
+            tzdb_digest: db.digest,
+            tzdb_source_digest: db.source_digest,
+        })
+    }
+
+    pub fn parse(db: Tzdb, name: String) -> Result[ZoneId, ZonedErr] {
+        return ZoneId.lookup(db, name)
+    }
+
+    pub fn canonical(db: Tzdb, name: String) -> Result[String, ZonedErr] {
+        return zoned_resolve_canonical_name(db, name)
+    }
+
+    pub fn as_str(self) -> String {
+        return self.name
+    }
+
+    pub fn is_alias(self) -> bool {
+        return self.name != self.requested_name
+    }
+
+    pub fn metadata(self) -> TzdbMetadata {
+        return TzdbMetadata {
+            version: self.tzdb_version,
+            tzdb_version: self.tzdb_version,
+            digest: self.tzdb_digest,
+            source_digest: self.tzdb_source_digest,
+        }
+    }
+
+    pub fn resolve_local(self, db: Tzdb, local: CivilDateTime, gap: GapPolicy,
+        fold: FoldChoice,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        return resolve_local_with(db, self, local, gap, fold)
+    }
+
+    pub fn at_instant(self, db: Tzdb,
+        instant: Instant,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        return at_instant(db, self, instant)
+    }
+}
+
+pub fn zone_id(db: Tzdb, name: String) -> Result[ZoneId, ZonedErr] {
+    return ZoneId.lookup(db, name)
+}
+
+pub fn canonical_zone_name(db: Tzdb, name: String) -> Result[String, ZonedErr] {
+    return ZoneId.canonical(db, name)
+}
+
+pub struct Instant {
+    pub unix_secs: i64,
+}
+
+impl Instant {
+    pub fn from_unix_secs(seconds: i64) -> Instant {
+        return Instant { unix_secs: seconds }
+    }
+
+    pub fn unix_secs(self) -> i64 {
+        return self.unix_secs
+    }
+
+    pub fn checked_add_seconds(self, seconds: i64) -> Option[Instant] {
+        return match self.unix_secs.checked_add(seconds) {
+            Some(value) => Some(Instant { unix_secs: value }),
+            None => None,
+        }
+    }
+
+    pub fn checked_sub_seconds(self, seconds: i64) -> Option[Instant] {
+        return match self.unix_secs.checked_sub(seconds) {
+            Some(value) => Some(Instant { unix_secs: value }),
+            None => None,
+        }
+    }
+
+    pub fn plus_seconds(self, seconds: i64) -> Result[Instant, ZonedErr] {
+        return match self.checked_add_seconds(seconds) {
+            Some(value) => Ok(value),
+            None => Err(ZonedErr.TimeOverflow),
+        }
+    }
+
+    pub fn minus_seconds(self, seconds: i64) -> Result[Instant, ZonedErr] {
+        return match self.checked_sub_seconds(seconds) {
+            Some(value) => Ok(value),
+            None => Err(ZonedErr.TimeOverflow),
+        }
+    }
+
+    pub fn seconds_until(self, other: Instant) -> Result[i64, ZonedErr] {
+        return match other.unix_secs.checked_sub(self.unix_secs) {
+            Some(value) => Ok(value),
+            None => Err(ZonedErr.TimeOverflow),
+        }
+    }
+
+    pub fn at_zone(self, db: Tzdb, zone: ZoneId) -> Result[ZonedDateTime, ZonedErr] {
+        return at_instant(db, zone, self)
+    }
+}
+
+pub struct ZonedDateTime {
+    pub zone: ZoneId,
+    pub local: CivilDateTime,
+    pub instant: Instant,
+    pub offset_seconds: i64,
+    pub abbreviation: String,
+    pub is_dst: bool,
+}
+
+pub struct Ambiguity {
+    pub earlier: ZonedDateTime,
+    pub later: ZonedDateTime,
+}
+
+pub enum ZonedResolution {
+    Unique(ZonedDateTime),
+    Gap(GapInfo),
+    Ambiguous(Ambiguity),
+}
+
+fn zoned_map_tzdb_error(error: TzdbErr) -> ZonedErr {
+    return match error {
+        TzdbErr.UnknownZone => ZonedErr.UnknownZone,
+        TzdbErr.InvalidCivilTime => ZonedErr.InvalidLocalDateTime,
+        TzdbErr.TimeOverflow => ZonedErr.TimeOverflow,
+        _ => ZonedErr.Tzdb(error),
+    }
+}
+
+fn zoned_ensure_database(zone: ZoneId, db: Tzdb) -> Result[void, ZonedErr] {
+    if zone.tzdb_digest != db.digest || zone.tzdb_source_digest != db.source_digest {
+        return Err(ZonedErr.DatabaseMismatch)
+    }
+    return Ok(void)
+}
+
+fn zoned_floor_div(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+fn zoned_month_days(year: i64, month: i64) -> i64 {
+    return match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+fn zoned_valid_civil(local: CivilDateTime) -> bool {
+    if local.year < -9999 || local.year > 9999 {
+        return false
+    }
+    if local.month < 1 || local.month > 12 {
+        return false
+    }
+    if local.day < 1 || local.day > zoned_month_days(local.year, local.month) {
+        return false
+    }
+    return local.hour >= 0 && local.hour <= 23 &&
+    local.minute >= 0 && local.minute <= 59 &&
+    local.second >= 0 && local.second <= 59
+}
+
+fn zoned_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year }
+    let era = zoned_floor_div(adjusted_year, 400)
+    let year_of_era = adjusted_year - era * 400
+    let march_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+fn zoned_civil_from_days(days: i64) -> CivilDateTime {
+    let shifted = days + 719468
+    let era = zoned_floor_div(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 -
+        day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    return CivilDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    }
+}
+
+fn zoned_civil_from_seconds(seconds: i64) -> CivilDateTime {
+    let days = zoned_floor_div(seconds, 86400)
+    let remainder = seconds % 86400
+    let day_seconds = if remainder < 0 { remainder + 86400 } else { remainder }
+    let civil = zoned_civil_from_days(days)
+    return CivilDateTime {
+        year: civil.year,
+        month: civil.month,
+        day: civil.day,
+        hour: day_seconds / 3600,
+        minute: day_seconds / 60 % 60,
+        second: day_seconds % 60,
+    }
+}
+
+fn zoned_civil_nominal_seconds(local: CivilDateTime) -> Result[i64, ZonedErr] {
+    if !zoned_valid_civil(local) {
+        return Err(ZonedErr.InvalidLocalDateTime)
+    }
+    let days = zoned_days_from_civil(local.year, local.month, local.day)
+    let base = match days.checked_mul(86400) {
+        Some(value) => value,
+        None => { return Err(ZonedErr.TimeOverflow) },
+    }
+    let clock = local.hour * 3600 + local.minute * 60 + local.second
+    return match base.checked_add(clock) {
+        Some(value) => Ok(value),
+        None => Err(ZonedErr.TimeOverflow),
+    }
+}
+
+fn zoned_make(zone: ZoneId, unix_secs: i64,
+    offset: OffsetInfo,
+) -> Result[ZonedDateTime, ZonedErr] {
+    let local_seconds = match unix_secs.checked_add(offset.utc_offset) {
+        Some(value) => value,
+        None => { return Err(ZonedErr.TimeOverflow) },
+    }
+    return Ok(ZonedDateTime {
+        zone: zone,
+        local: zoned_civil_from_seconds(local_seconds),
+        instant: Instant { unix_secs: unix_secs },
+        offset_seconds: offset.utc_offset,
+        abbreviation: offset.abbreviation,
+        is_dst: offset.is_dst,
+    })
+}
+
+fn zoned_make_resolved(zone: ZoneId,
+    resolved: ResolvedLocal,
+) -> Result[ZonedDateTime, ZonedErr] {
+    return zoned_make(zone, resolved.unix_secs, resolved.offset)
+}
+
+fn zoned_make_fold(zone: ZoneId, fold: FoldInfo,
+) -> Result[Ambiguity, ZonedErr] {
+    let earlier = try zoned_make_resolved(zone, fold.earlier)
+    let later = try zoned_make_resolved(zone, fold.later)
+    return Ok(Ambiguity { earlier: earlier, later: later })
+}
+
+pub fn resolve_zone_local(db: Tzdb, zone: ZoneId,
+    local: CivilDateTime,
+) -> Result[ZonedResolution, ZonedErr] {
+    try zoned_ensure_database(zone, db)
+    let resolved = db.resolve_local(zone.name, local) catch |error| {
+        return Err(zoned_map_tzdb_error(error))
+    }
+    return match resolved {
+        LocalResolution.Unique(value) => {
+            Ok(ZonedResolution.Unique(try zoned_make_resolved(zone, value)))
+        },
+        LocalResolution.Gap(value) => Ok(ZonedResolution.Gap(value)),
+        LocalResolution.Fold(value) => {
+            Ok(ZonedResolution.Ambiguous(try zoned_make_fold(zone, value)))
+        },
+    }
+}
+
+pub fn resolve_local_with(db: Tzdb, zone: ZoneId, local: CivilDateTime,
+    gap_policy: GapPolicy, fold_choice: FoldChoice,
+) -> Result[ZonedDateTime, ZonedErr] {
+    return match try resolve_zone_local(db, zone, local) {
+        ZonedResolution.Unique(value) => Ok(value),
+        ZonedResolution.Gap(value) => {
+            match gap_policy {
+                GapPolicy.Reject => Err(ZonedErr.NonexistentLocalTime),
+                GapPolicy.ShiftForward => {
+                    let nominal = try zoned_civil_nominal_seconds(local)
+                    let adjustment = match nominal.checked_sub(value.local_start_unix_secs) {
+                        Some(adjustment) => adjustment,
+                        None => { return Err(ZonedErr.TimeOverflow) },
+                    }
+                    let instant = match value.transition_unix_secs.checked_add(adjustment) {
+                        Some(instant) => instant,
+                        None => { return Err(ZonedErr.TimeOverflow) },
+                    }
+                    return zoned_make(zone, instant, value.after)
+                },
+            }
+        },
+        ZonedResolution.Ambiguous(value) => {
+            match fold_choice {
+                FoldChoice.Earlier => Ok(value.earlier),
+                FoldChoice.Later => Ok(value.later),
+            }
+        },
+    }
+}
+
+pub fn resolve(db: Tzdb, zone: ZoneId,
+    local: CivilDateTime,
+) -> Result[ZonedResolution, ZonedErr] {
+    return resolve_zone_local(db, zone, local)
+}
+
+pub fn at_instant(db: Tzdb, zone: ZoneId,
+    instant: Instant,
+) -> Result[ZonedDateTime, ZonedErr] {
+    try zoned_ensure_database(zone, db)
+    let offset = db.offset_at(zone.name, instant.unix_secs) catch |error| {
+        return Err(zoned_map_tzdb_error(error))
+    }
+    return zoned_make(zone, instant.unix_secs, offset)
+}
+
+pub fn at_unix_secs(db: Tzdb, zone: ZoneId,
+    unix_secs: i64,
+) -> Result[ZonedDateTime, ZonedErr] {
+    return at_instant(db, zone, Instant { unix_secs: unix_secs })
+}
+
+pub fn from_unix_secs(db: Tzdb, zone: ZoneId,
+    unix_secs: i64,
+) -> Result[ZonedDateTime, ZonedErr] {
+    return at_unix_secs(db, zone, unix_secs)
+}
+
+fn zoned_pad_number(value: i64, digits: i64) -> String {
+    let mut text = fmt_i64(value)
+    let mut size = unsafe { keel_str_byte_len(text) }
+    while size < digits {
+        text = "0" ++ text
+        size += 1
+    }
+    return text
+}
+
+fn zoned_format_year(year: i64) -> String {
+    if year < 0 {
+        return "-" ++ zoned_pad_number(-year, 4)
+    }
+    if year > 9999 {
+        return "+" ++ fmt_i64(year)
+    }
+    return zoned_pad_number(year, 4)
+}
+
+fn zoned_format_offset(seconds: i64) -> String {
+    if seconds == 0 {
+        return "Z"
+    }
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let absolute = if seconds < 0 { -seconds } else { seconds }
+    let mut text = sign ++ zoned_pad_number(absolute / 3600, 2) ++ ":" ++
+    zoned_pad_number(absolute % 3600 / 60, 2)
+    if absolute % 60 != 0 {
+        text = text ++ ":" ++ zoned_pad_number(absolute % 60, 2)
+    }
+    return text
+}
+
+impl ZonedDateTime {
+    pub fn from_instant(db: Tzdb, zone: ZoneId,
+        instant: Instant,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        return at_instant(db, zone, instant)
+    }
+
+    pub fn zone_name(self) -> String {
+        return self.zone.name
+    }
+
+    pub fn unix_secs(self) -> i64 {
+        return self.instant.unix_secs
+    }
+
+    pub fn to_instant(self) -> Instant {
+        return self.instant
+    }
+
+    pub fn offset_minutes(self) -> i64 {
+        return self.offset_seconds / 60
+    }
+
+    pub fn to_utc(self) -> CivilDateTime {
+        return zoned_civil_from_seconds(self.instant.unix_secs)
+    }
+
+    pub fn to_string(self) -> String {
+        let date = zoned_format_year(self.local.year) ++ "-" ++
+        zoned_pad_number(self.local.month, 2) ++ "-" ++
+        zoned_pad_number(self.local.day, 2)
+        let clock = zoned_pad_number(self.local.hour, 2) ++ ":" ++
+        zoned_pad_number(self.local.minute, 2) ++ ":" ++
+        zoned_pad_number(self.local.second, 2)
+        return date ++ "T" ++ clock ++ zoned_format_offset(self.offset_seconds)
+    }
+
+    pub fn format_rfc3339(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn with_zone(self, db: Tzdb,
+        zone: ZoneId,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        return at_instant(db, zone, self.instant)
+    }
+
+    pub fn plus_seconds(self, db: Tzdb,
+        seconds: i64,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        let instant = try self.instant.plus_seconds(seconds)
+        return at_instant(db, self.zone, instant)
+    }
+
+    pub fn minus_seconds(self, db: Tzdb,
+        seconds: i64,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        let instant = try self.instant.minus_seconds(seconds)
+        return at_instant(db, self.zone, instant)
+    }
+
+    pub fn plus_days(self, db: Tzdb, days: i64, gap_policy: GapPolicy,
+        fold_choice: FoldChoice,
+    ) -> Result[ZonedDateTime, ZonedErr] {
+        let day_seconds = match days.checked_mul(86400) {
+            Some(value) => value,
+            None => { return Err(ZonedErr.TimeOverflow) },
+        }
+        let nominal = try zoned_civil_nominal_seconds(self.local)
+        let target = match nominal.checked_add(day_seconds) {
+            Some(value) => value,
+            None => { return Err(ZonedErr.TimeOverflow) },
+        }
+        return resolve_local_with(
+            db,
+            self.zone,
+            zoned_civil_from_seconds(target),
+            gap_policy,
+            fold_choice,
+        )
+    }
+}

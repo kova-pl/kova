@@ -1,0 +1,587 @@
+//! Kovar DWU w3-040 acceptance gate for version-pinned zoned date-times.
+//!
+//! Compilable sources use the `.keel` bridge suffix; package documentation
+//! uses the Kovar `.kova` naming.
+
+package dwu.w3_040
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.time.tzdb.{
+    CivilDateTime,
+    Tzdb,
+    TzifInput,
+    ZoneLink,
+    compile_tzdb,
+}
+import std.time.zoned.{
+    FoldChoice,
+    GapPolicy,
+    Instant,
+    ZonedDateTime,
+    ZonedErr,
+    ZonedResolution,
+    ZoneId,
+    at_instant,
+    resolve,
+    resolve_local_with,
+    tzdb_metadata,
+}
+
+const VERSION: String = "2026e-rearguard"
+const SOURCE_DIGEST: String = "6d4f805fa53ede971b88ca3e0347ebe7248b2239cd0e89c0d2dc8438870f3550"
+const MODEL_DIGEST: String = "e053e41e727db050489d8b7c24e1e22328c64e2850c552d01051fa73b2a43e40"
+
+const HASH_UTC: String = "8b85846791ab2c8a5463c83a5be3c043e2570d7448434d41398969ed47e3e6f2"
+const HASH_GMT_PLUS5: String = "a1199e0b8d5d8185d3fb3cf264844a5cdf48bdd2f60dae674eec261b6fe9ac80"
+const HASH_NEW_YORK: String = "e9ed07d7bee0c76a9d442d091ef1f01668fee7c4f26014c0a868b19fe6c18a95"
+const HASH_BERLIN: String = "5ee475f71a0fc1a32faeb849f8c39c6e7aa66d6d41ec742b97b3a7436b3b0701"
+const HASH_LORD_HOWE: String = "a323c5433991a963eb497b7da4d1d09848bf3ef5f5d64d9c9649f388e4bab9df"
+
+struct Fixtures {
+    utc: Bytes,
+    gmt_plus5: Bytes,
+    new_york: Bytes,
+    berlin: Bytes,
+    lord_howe: Bytes,
+}
+
+fn fail(label: String) -> void {
+    println("FAIL: " ++ label)
+    assert_eq(0, 1)
+}
+
+fn expect_bool(actual: bool, expected: bool, label: String) -> void {
+    if actual != expected {
+        println("FAIL: " ++ label ++ " expected=" ++ (if expected { "true" } else { "false" }) ++
+            " actual=" ++ (if actual { "true" } else { "false" }))
+        assert_eq(0, 1)
+    }
+}
+
+fn expect_i64(actual: i64, expected: i64, label: String) -> void {
+    if actual != expected {
+        println("FAIL: " ++ label ++ " expected=" ++ fmt_i64(expected) ++
+            " actual=" ++ fmt_i64(actual))
+        assert_eq(0, 1)
+    }
+}
+
+fn expect_str(actual: String, expected: String, label: String) -> void {
+    if actual != expected {
+        println("FAIL: " ++ label)
+        println("expected: " ++ expected)
+        println("actual:   " ++ actual)
+        assert_eq(0, 1)
+    }
+}
+
+fn local(year: i64, month: i64, day: i64, hour: i64, minute: i64,
+    second: i64,
+) -> CivilDateTime {
+    return CivilDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+    }
+}
+
+fn read_fixture(fs: OsFs, name: String,
+    expected_hash: String,
+) -> Result[Bytes, void] {
+    let path = "tests/dwu/040/fixtures/" ++ name
+    let data = fs.read_bytes(path, 1048576) catch |_| {
+        return Err(void)
+    }
+    expect_str(sha256_hex_bytes_buf(data), expected_hash, "fixture hash " ++ name)
+    return Ok(data)
+}
+
+fn load_fixtures(fs: OsFs) -> Result[Fixtures, void] {
+    return Ok(Fixtures {
+        utc: try read_fixture(fs, "UTC.tzif", HASH_UTC),
+        gmt_plus5: try read_fixture(fs, "Etc_GMT_plus5.tzif", HASH_GMT_PLUS5),
+        new_york: try read_fixture(fs, "America_New_York.tzif", HASH_NEW_YORK),
+        berlin: try read_fixture(fs, "Europe_Berlin.tzif", HASH_BERLIN),
+        lord_howe: try read_fixture(fs, "Australia_Lord_Howe.tzif", HASH_LORD_HOWE),
+    })
+}
+
+fn push_input(inputs: Vec[TzifInput], zone: String, data: Bytes) -> void {
+    inputs.push(TzifInput { zone: zone, data: data })
+}
+
+fn make_inputs(fixtures: Fixtures, reverse: bool) -> Vec[TzifInput] {
+    let inputs = Vec[TzifInput].with_capacity(5)
+    if reverse {
+        push_input(inputs, "Australia/Lord_Howe", fixtures.lord_howe)
+        push_input(inputs, "Europe/Berlin", fixtures.berlin)
+        push_input(inputs, "America/New_York", fixtures.new_york)
+        push_input(inputs, "Etc/GMT+5", fixtures.gmt_plus5)
+        push_input(inputs, "UTC", fixtures.utc)
+    } else {
+        push_input(inputs, "UTC", fixtures.utc)
+        push_input(inputs, "Etc/GMT+5", fixtures.gmt_plus5)
+        push_input(inputs, "America/New_York", fixtures.new_york)
+        push_input(inputs, "Europe/Berlin", fixtures.berlin)
+        push_input(inputs, "Australia/Lord_Howe", fixtures.lord_howe)
+    }
+    return inputs
+}
+
+fn make_links(reverse: bool) -> Vec[ZoneLink] {
+    let links = Vec[ZoneLink].with_capacity(3)
+    if reverse {
+        links.push(ZoneLink { alias: "Etc/UTC", target: "UTC" })
+        links.push(ZoneLink { alias: "Eastern", target: "US/Eastern" })
+        links.push(ZoneLink { alias: "US/Eastern", target: "America/New_York" })
+    } else {
+        links.push(ZoneLink { alias: "US/Eastern", target: "America/New_York" })
+        links.push(ZoneLink { alias: "Eastern", target: "US/Eastern" })
+        links.push(ZoneLink { alias: "Etc/UTC", target: "UTC" })
+    }
+    return links
+}
+
+fn expect_civil(actual: CivilDateTime, year: i64, month: i64, day: i64,
+    hour: i64, minute: i64, second: i64, label: String,
+) -> void {
+    expect_i64(actual.year, year, label ++ " year")
+    expect_i64(actual.month, month, label ++ " month")
+    expect_i64(actual.day, day, label ++ " day")
+    expect_i64(actual.hour, hour, label ++ " hour")
+    expect_i64(actual.minute, minute, label ++ " minute")
+    expect_i64(actual.second, second, label ++ " second")
+}
+
+fn require_unique(db: Tzdb, zone: ZoneId, civil: CivilDateTime,
+    label: String,
+) -> Option[ZonedDateTime] {
+    let resolved = resolve(db, zone, civil) catch |_| {
+        fail(label ++ " returned an error")
+        return None
+    }
+    return match resolved {
+        ZonedResolution.Unique(value) => Some(value),
+        ZonedResolution.Gap(_) => {
+            fail(label ++ " unexpectedly a gap")
+            None
+        },
+        ZonedResolution.Ambiguous(_) => {
+            fail(label ++ " unexpectedly ambiguous")
+            None
+        },
+    }
+}
+
+fn expect_unique(db: Tzdb, zone: ZoneId, civil: CivilDateTime, unix_secs: i64,
+    offset: i64, abbreviation: String, text: String, label: String,
+) -> void {
+    let value = require_unique(db, zone, civil, label) orelse { return }
+    expect_i64(value.unix_secs(), unix_secs, label ++ " instant")
+    expect_i64(value.offset_seconds, offset, label ++ " offset")
+    expect_str(value.abbreviation, abbreviation, label ++ " abbreviation")
+    expect_str(value.to_string(), text, label ++ " format")
+}
+
+fn check_zone_ids(db: Tzdb) -> void {
+    let new_york = ZoneId.lookup(db, "America/New_York") catch |_| {
+        fail("canonical zone lookup failed")
+        return
+    }
+    expect_str(new_york.name, "America/New_York", "canonical zone name")
+    expect_str(new_york.requested_name, "America/New_York", "canonical requested name")
+    expect_bool(new_york.is_alias(), false, "canonical is not alias")
+
+    let direct_alias = ZoneId.lookup(db, "US/Eastern") catch |_| {
+        fail("direct alias lookup failed")
+        return
+    }
+    expect_str(direct_alias.name, "America/New_York", "direct alias canonicalized")
+    expect_str(direct_alias.requested_name, "US/Eastern", "direct alias retained")
+    expect_bool(direct_alias.is_alias(), true, "direct alias flag")
+
+    let chained_alias = ZoneId.parse(db, "Eastern") catch |_| {
+        fail("chained alias lookup failed")
+        return
+    }
+    expect_str(chained_alias.name, "America/New_York", "chained alias canonicalized")
+    expect_str(chained_alias.requested_name, "Eastern", "chained alias retained")
+
+    let utc_alias = ZoneId.canonical(db, "Etc/UTC") catch |_| {
+        fail("UTC alias canonicalization failed")
+        return
+    }
+    expect_str(utc_alias, "UTC", "UTC alias canonical name")
+
+    match ZoneId.lookup(db, "America New_York") {
+        Err(error) => { expect_bool(error == ZonedErr.InvalidZoneName, true, "space rejected") },
+        Ok(_) => { fail("invalid name with space accepted") },
+    }
+    match ZoneId.lookup(db, "America//New_York") {
+        Err(error) => { expect_bool(
+            error == ZonedErr.InvalidZoneName,
+            true,
+            "double slash rejected",
+        ) },
+        Ok(_) => { fail("invalid name with double slash accepted") },
+    }
+    match ZoneId.lookup(db, "/UTC") {
+        Err(error) => { expect_bool(
+            error == ZonedErr.InvalidZoneName,
+            true,
+            "leading slash rejected",
+        ) },
+        Ok(_) => { fail("invalid name with leading slash accepted") },
+    }
+    match ZoneId.lookup(db, "Mars/Olympus") {
+        Err(error) => { expect_bool(error == ZonedErr.UnknownZone, true, "unknown zone rejected") },
+        Ok(_) => { fail("unknown zone accepted") },
+    }
+}
+
+fn check_gap(db: Tzdb, zone: ZoneId) -> void {
+    let missing = local(2024, 3, 10, 2, 30, 0)
+    let resolved = resolve(db, zone, missing) catch |_| {
+        fail("spring gap returned an error")
+        return
+    }
+    match resolved {
+        ZonedResolution.Gap(value) => {
+            expect_i64(value.transition_unix_secs, 1710054000, "gap transition")
+            expect_i64(value.local_start_unix_secs, 1710036000, "gap local start")
+            expect_i64(value.local_end_unix_secs, 1710039600, "gap local end")
+            expect_i64(value.before.utc_offset, -18000, "gap before offset")
+            expect_i64(value.after.utc_offset, -14400, "gap after offset")
+        },
+        ZonedResolution.Unique(_) => { fail("spring gap unexpectedly unique") },
+        ZonedResolution.Ambiguous(_) => { fail("spring gap unexpectedly ambiguous") },
+    }
+
+    match resolve_local_with(db, zone, missing, GapPolicy.Reject, FoldChoice.Earlier) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.NonexistentLocalTime, true, "gap reject variant")
+        },
+        Ok(_) => { fail("gap reject policy accepted missing local time") },
+    }
+
+    let shifted = resolve_local_with(
+        db,
+        zone,
+        missing,
+        GapPolicy.ShiftForward,
+        FoldChoice.Later,
+    ) catch |_| {
+        fail("gap shift-forward failed")
+        return
+    }
+    expect_i64(shifted.unix_secs(), 1710055800, "shifted instant")
+    expect_i64(shifted.offset_seconds, -14400, "shifted offset")
+    expect_civil(shifted.local, 2024, 3, 10, 3, 30, 0, "shifted local")
+    expect_str(shifted.to_string(), "2024-03-10T03:30:00-04:00", "shifted format")
+}
+
+fn check_fold(db: Tzdb, zone: ZoneId) -> void {
+    let repeated = local(2024, 11, 3, 1, 30, 0)
+    let resolved = resolve(db, zone, repeated) catch |_| {
+        fail("fall fold returned an error")
+        return
+    }
+    match resolved {
+        ZonedResolution.Ambiguous(value) => {
+            expect_i64(value.earlier.unix_secs(), 1730611800, "fold earlier instant")
+            expect_i64(value.earlier.offset_seconds, -14400, "fold earlier offset")
+            expect_str(value.earlier.abbreviation, "EDT", "fold earlier abbreviation")
+            expect_str(
+                value.earlier.to_string(),
+                "2024-11-03T01:30:00-04:00",
+                "fold earlier format",
+            )
+            expect_i64(value.later.unix_secs(), 1730615400, "fold later instant")
+            expect_i64(value.later.offset_seconds, -18000, "fold later offset")
+            expect_str(value.later.abbreviation, "EST", "fold later abbreviation")
+            expect_str(
+                value.later.to_string(),
+                "2024-11-03T01:30:00-05:00",
+                "fold later format",
+            )
+        },
+        ZonedResolution.Unique(_) => { fail("fall fold unexpectedly unique") },
+        ZonedResolution.Gap(_) => { fail("fall fold unexpectedly a gap") },
+    }
+
+    let earlier = resolve_local_with(
+        db,
+        zone,
+        repeated,
+        GapPolicy.Reject,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("earlier fold choice failed")
+        return
+    }
+    expect_i64(earlier.unix_secs(), 1730611800, "earlier fold choice instant")
+    let later = resolve_local_with(
+        db,
+        zone,
+        repeated,
+        GapPolicy.Reject,
+        FoldChoice.Later,
+    ) catch |_| {
+        fail("later fold choice failed")
+        return
+    }
+    expect_i64(later.unix_secs(), 1730615400, "later fold choice instant")
+
+    let earlier_instant = at_instant(db, zone, Instant.from_unix_secs(1730611800)) catch |_| {
+        fail("earlier fold instant conversion failed")
+        return
+    }
+    expect_i64(earlier_instant.offset_seconds, -14400, "earlier instant offset")
+    expect_civil(earlier_instant.local, 2024, 11, 3, 1, 30, 0, "earlier instant local")
+    let later_instant = at_instant(db, zone, Instant.from_unix_secs(1730615400)) catch |_| {
+        fail("later fold instant conversion failed")
+        return
+    }
+    expect_i64(later_instant.offset_seconds, -18000, "later instant offset")
+    expect_civil(later_instant.local, 2024, 11, 3, 1, 30, 0, "later instant local")
+}
+
+fn check_round_trips(db: Tzdb, new_york: ZoneId, utc: ZoneId) -> void {
+    let summer = require_unique(
+        db,
+        new_york,
+        local(2024, 7, 1, 12, 0, 0),
+        "summer noon",
+    ) orelse { return }
+    expect_i64(summer.unix_secs(), 1719849600, "summer noon instant")
+    expect_i64(summer.offset_minutes(), -240, "summer noon offset minutes")
+    expect_bool(summer.is_dst, true, "summer noon DST")
+    expect_str(summer.zone_name(), "America/New_York", "summer noon zone")
+    expect_str(summer.to_string(), "2024-07-01T12:00:00-04:00", "summer noon format")
+
+    let from_instant = Instant.from_unix_secs(1719849600).at_zone(db, new_york) catch |_| {
+        fail("instant to zoned failed")
+        return
+    }
+    expect_civil(from_instant.local, 2024, 7, 1, 12, 0, 0, "instant round trip")
+    expect_i64(from_instant.instant.seconds_until(summer.instant) catch |_| { -1 }, 0,
+        "instant identity",
+    )
+
+    let utc_noon = from_instant.with_zone(db, utc) catch |_| {
+        fail("zone conversion failed")
+        return
+    }
+    expect_str(utc_noon.to_string(), "2024-07-01T16:00:00Z", "zone conversion format")
+    expect_civil(utc_noon.to_utc(), 2024, 7, 1, 16, 0, 0, "zone conversion UTC civil")
+}
+
+fn check_arithmetic(db: Tzdb, zone: ZoneId) -> void {
+    let start = require_unique(
+        db,
+        zone,
+        local(2024, 3, 9, 12, 0, 0),
+        "arithmetic start",
+    ) orelse { return }
+    expect_i64(start.unix_secs(), 1710003600, "arithmetic start instant")
+
+    let elapsed_day = start.plus_seconds(db, 86400) catch |_| {
+        fail("elapsed-day arithmetic failed")
+        return
+    }
+    expect_i64(elapsed_day.unix_secs(), 1710090000, "elapsed-day instant")
+    expect_civil(elapsed_day.local, 2024, 3, 10, 13, 0, 0, "elapsed-day local")
+    expect_str(elapsed_day.to_string(), "2024-03-10T13:00:00-04:00", "elapsed-day format")
+
+    let calendar_day = start.plus_days(
+        db,
+        1,
+        GapPolicy.Reject,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("calendar-day arithmetic failed")
+        return
+    }
+    expect_i64(calendar_day.unix_secs(), 1710086400, "calendar-day instant")
+    expect_civil(calendar_day.local, 2024, 3, 10, 12, 0, 0, "calendar-day local")
+    expect_str(
+        calendar_day.to_string(),
+        "2024-03-10T12:00:00-04:00",
+        "calendar-day format",
+    )
+
+    let one_later = start.to_instant().plus_seconds(1) catch |_| {
+        fail("instant arithmetic failed")
+        return
+    }
+    let next_second = at_instant(db, zone, one_later) catch |_| {
+        fail("instant arithmetic conversion failed")
+        return
+    }
+    expect_civil(next_second.local, 2024, 3, 9, 12, 0, 1, "instant arithmetic local")
+
+    match Instant.from_unix_secs(9223372036854775807).plus_seconds(1) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.TimeOverflow, true, "instant overflow variant")
+        },
+        Ok(_) => { fail("instant overflow accepted") },
+    }
+}
+
+fn check_boundaries(db: Tzdb, utc: ZoneId, new_york: ZoneId) -> void {
+    expect_unique(
+        db,
+        utc,
+        local(2000, 2, 29, 23, 59, 59),
+        951868799,
+        0,
+        "UTC",
+        "2000-02-29T23:59:59Z",
+        "leap day boundary",
+    )
+    expect_unique(
+        db,
+        new_york,
+        local(2024, 2, 29, 23, 30, 0),
+        1709267400,
+        -18000,
+        "EST",
+        "2024-02-29T23:30:00-05:00",
+        "zoned leap day",
+    )
+    expect_unique(
+        db,
+        utc,
+        local(1969, 12, 31, 23, 59, 59),
+        -1,
+        0,
+        "UTC",
+        "1969-12-31T23:59:59Z",
+        "pre-epoch boundary",
+    )
+    expect_unique(
+        db,
+        utc,
+        local(1970, 1, 1, 0, 0, 0),
+        0,
+        0,
+        "UTC",
+        "1970-01-01T00:00:00Z",
+        "epoch boundary",
+    )
+
+    let before_epoch = at_instant(db, utc, Instant.from_unix_secs(-1)) catch |_| {
+        fail("negative instant conversion failed")
+        return
+    }
+    expect_str(
+        before_epoch.to_string(),
+        "1969-12-31T23:59:59Z",
+        "negative instant formatting",
+    )
+
+    match resolve(db, utc, local(2023, 2, 29, 0, 0, 0)) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.InvalidLocalDateTime, true, "invalid leap day variant")
+        },
+        Ok(_) => { fail("invalid leap day accepted") },
+    }
+    match resolve(db, new_york, local(2024, 4, 31, 0, 0, 0)) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.InvalidLocalDateTime, true, "invalid month day variant")
+        },
+        Ok(_) => { fail("invalid month day accepted") },
+    }
+}
+
+fn check_metadata(db: Tzdb, reverse_db: Tzdb, alternate_db: Tzdb,
+    zone: ZoneId,
+) -> void {
+    let metadata = tzdb_metadata(db)
+    let reverse_metadata = tzdb_metadata(reverse_db)
+    let alternate_metadata = tzdb_metadata(alternate_db)
+
+    expect_str(metadata.version, VERSION, "metadata version")
+    expect_str(metadata.tzdb_version, VERSION, "metadata tzdb version")
+    expect_str(metadata.source_digest, SOURCE_DIGEST, "metadata source digest")
+    expect_str(metadata.digest, MODEL_DIGEST, "metadata model digest")
+    expect_bool(metadata.matches(reverse_metadata), true, "input-order reproducibility")
+    expect_bool(metadata.matches(alternate_metadata), false, "version changes digest")
+    expect_bool(zone.metadata().matches(metadata), true, "zone carries metadata")
+    expect_str(zone.tzdb_digest, MODEL_DIGEST, "zone model digest")
+    expect_str(zone.tzdb_source_digest, SOURCE_DIGEST, "zone source digest")
+
+    let cross_db = at_instant(reverse_db, zone, Instant.from_unix_secs(0)) catch |_| {
+        fail("same-content database reuse failed")
+        return
+    }
+    expect_str(cross_db.to_string(), "1969-12-31T19:00:00-05:00", "same-content reuse")
+
+    match at_instant(alternate_db, zone, Instant.from_unix_secs(0)) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.DatabaseMismatch, true, "database mismatch variant")
+        },
+        Ok(_) => { fail("database mismatch accepted") },
+    }
+}
+
+fn main() -> void {
+    let fs = OsFs.open(".") catch |_| {
+        fail("could not open repository root")
+        return
+    }
+    let fixtures = load_fixtures(fs) catch |_| {
+        fail("could not load timezone fixtures")
+        return
+    }
+    let db = compile_tzdb(VERSION, make_inputs(fixtures, false), make_links(false)) catch |_| {
+        fail("forward tzdb compilation failed")
+        return
+    }
+    let reverse_db = compile_tzdb(
+        VERSION,
+        make_inputs(fixtures, true),
+        make_links(true),
+    ) catch |_| {
+        fail("reverse tzdb compilation failed")
+        return
+    }
+    let alternate_db = compile_tzdb(
+        "2026e-rearguard-alt",
+        make_inputs(fixtures, false),
+        make_links(false),
+    ) catch |_| {
+        fail("alternate-version tzdb compilation failed")
+        return
+    }
+
+    let new_york = ZoneId.lookup(db, "America/New_York") catch |_| {
+        fail("New York lookup failed")
+        return
+    }
+    let utc = ZoneId.lookup(db, "UTC") catch |_| {
+        fail("UTC lookup failed")
+        return
+    }
+
+    check_zone_ids(db)
+    check_gap(db, new_york)
+    check_fold(db, new_york)
+    check_round_trips(db, new_york, utc)
+    check_arithmetic(db, new_york)
+    check_boundaries(db, utc, new_york)
+    check_metadata(db, reverse_db, alternate_db, new_york)
+
+    alternate_db.destroy()
+    reverse_db.destroy()
+    db.destroy()
+    fs.destroy()
+    println("dwu-040 zoned date-time PASS")
+}
