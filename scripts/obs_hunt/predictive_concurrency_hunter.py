@@ -19,8 +19,10 @@ import re
 import subprocess
 
 if __package__:
+    from .proof_artifacts import ContractValidationError, predictive_vc_id, validate_capture_infeasibility
     from .trace_ingest import validate_trace
 else:
+    from proof_artifacts import ContractValidationError, predictive_vc_id, validate_capture_infeasibility
     from trace_ingest import validate_trace
 
 
@@ -332,7 +334,7 @@ class Schedule:
         vc = {"version": 1, "scope": "trace", "profile": "QF_LIA",
               "origin": origin, "symbols": {value[1]: "Int" for value in pos.values()},
               "premises": premises, "goal": goal, "bound": {**bound, "max_steps": len(events)}}
-        return dict(vc, id=f"{check.kind}:{_digest(vc)}")
+        return dict(vc, id=predictive_vc_id(check.kind, vc))
 
     def replay(self, schedule, check):
         """Check progress and recover the causal dependencies of this schedule."""
@@ -633,6 +635,7 @@ def _report(schedule, check, bound, *, solve=True):
                 if feasibility == "sat":
                     status, reason = _solve(vc, evidence)
                 elif feasibility == "unsat":
+                    validate_capture_infeasibility(vc, capture)
                     status, reason = "unknown", "infeasible_capture_premises"
                 else:
                     status, reason = _inconclusive_feasibility(feasibility)
@@ -646,6 +649,8 @@ def _report(schedule, check, bound, *, solve=True):
                           "channel_close": "close_before_send"}[check.kind]
             elif status == "no_witness_within_bound" and check.kind == "schedule":
                 reason = "no_conflicting_operations"
+        except ContractValidationError as failure:
+            status, reason = "error", str(failure)
         except SolverFailure as failure:
             status, reason = failure.status, str(failure)
     return {"vc": vc, "result": {"version": 1, "vc_id": vc["id"], "scope": "trace",

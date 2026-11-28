@@ -1624,6 +1624,41 @@ def is_cacheable_result(
     return True
 
 
+def predictive_vc_id(kind: str, vc: Mapping[str, Any]) -> str:
+    """Compute the hunter's content-addressed schedule or candidate ID."""
+    payload = {key: value for key, value in vc.items() if key != "id"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return f"{kind}:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def validate_capture_infeasibility(vc: Mapping[str, Any], capture: Any) -> None:
+    """Bind infeasible full-schedule evidence to a predictive trace obligation."""
+    path = "ResultV1.evidence.capture_feasibility"
+    capture = _require_object(capture, path)
+    full = _require_object(capture.get("vc"), f"{path}.vc")
+    validate_vc_v1(full)
+    if vc["scope"] != "trace" or full["scope"] != "trace":
+        _fail(path, "capture infeasibility requires trace obligations")
+    if full["id"] != predictive_vc_id("schedule", full) or full["id"] == vc["id"]:
+        _fail(f"{path}.vc.id", "expected the full-capture schedule ID")
+    if full["goal"] != ["bool", True] or full["origin"].get("focus_event_ids") != []:
+        _fail(f"{path}.vc", "expected an unfocused full-capture schedule")
+    origin = vc["origin"]
+    if origin.get("complete") is not True or not origin.get("event_ids"):
+        _fail(path, "expected a complete capture with event IDs")
+    if full["origin"] != {**origin, "focus_event_ids": []}:
+        _fail(f"{path}.vc.origin", "full schedule belongs to a different capture")
+    for field in ("profile", "symbols", "bound"):
+        if canonical_json(full[field]) != canonical_json(vc[field]):
+            _fail(f"{path}.vc.{field}", "does not match the predictive obligation")
+
+    full_result = {
+        "version": 1, "vc_id": full["id"], "scope": "trace", "status": "infeasible",
+        "reason": "infeasible_capture_premises", "evidence": capture,
+    }
+    validate_result_evidence(full_result, full)
+
+
 def validate_result_evidence(
     result: Mapping[str, Any],
     vc: Mapping[str, Any],
@@ -1645,6 +1680,8 @@ def validate_result_evidence(
     }
     if result["status"] in conclusive:
         _validate_conclusive_evidence(result, vc)
+    elif result["status"] == "unknown" and result["reason"] == "infeasible_capture_premises":
+        validate_capture_infeasibility(vc, result["evidence"].get("capture_feasibility"))
 
 
 def build_proof_artifact(

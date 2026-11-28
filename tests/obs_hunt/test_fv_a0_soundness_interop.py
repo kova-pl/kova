@@ -572,6 +572,27 @@ class FrozenFormatInteropTests(unittest.TestCase):
             }
             proof_artifacts.validate_result_evidence(full_result, full_vc)
 
+        # Exercise the public validator on the outer report after a JSON round trip.
+        outer = json.loads(json.dumps(reports[0]))
+        vc, result = outer["vc"], outer["result"]
+        capture = result["evidence"]["capture_feasibility"]
+        other, *_ = hunt_concurrency(dict(trace(*records), build_id="other-build"))
+        other_input, *_ = hunt_concurrency(trace(*records), input_digest="0" * 64)
+        other_bound, *_ = hunt_concurrency(trace(*records), max_events=65)
+        wrong_core = {**capture["unsat_core"], "premise_ids": ["not-a-premise"]}
+        for invalid in (
+            {},
+            {"capture_feasibility": other["result"]["evidence"]["capture_feasibility"]},
+            {"capture_feasibility": other_input["result"]["evidence"]["capture_feasibility"]},
+            {"capture_feasibility": other_bound["result"]["evidence"]["capture_feasibility"]},
+            {"capture_feasibility": {**capture, "vc": vc}},
+            {"capture_feasibility": {**capture, "feasibility": {"status": "sat"}}},
+            {"capture_feasibility": {**capture, "unsat_core": wrong_core}},
+            {"capture_feasibility": {**capture, "solver": {}}},
+        ):
+            with self.subTest(evidence=invalid), self.assertRaises(proof_artifacts.ContractValidationError):
+                proof_artifacts.validate_result_evidence({**result, "evidence": invalid}, vc)
+
     def test_hunt_no_witness_core_validates_and_round_trips_json(self):
         channel = "channel:7@1"
         send = event("send", "sender", 0, "channel_send", channel)
