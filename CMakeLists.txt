@@ -828,6 +828,11 @@ add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel")
 add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")
 
+add_executable(keelc_obs_agent_stream_tests tests/test_obs_agent_stream.cpp)
+target_link_libraries(keelc_obs_agent_stream_tests PRIVATE keel_obs)
+keel_enable_warnings(keelc_obs_agent_stream_tests)
+add_test(NAME keelc_obs_agent_stream_tests COMMAND keelc_obs_agent_stream_tests)
+
 if(UNIX)
     add_executable(keelc_obsd_mtls_tests tests/test_obsd_mtls.cpp)
     target_link_libraries(keelc_obsd_mtls_tests PRIVATE keel_obs keel_rt_obs_stub Threads::Threads)
