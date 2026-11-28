@@ -836,7 +836,7 @@ add_test(NAME keelc_bridge_catch_match_link
 set_tests_properties(keelc_bridge_catch_match_link PROPERTIES TIMEOUT 120)
 add_test(NAME kovar_bridge_driver_build
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_driver.py"
-            "${_kovar_public_exe}")
+            "${_kovar_public_exe}" "${_keel_backend_rsp}")
 set_tests_properties(kovar_bridge_driver_build PROPERTIES TIMEOUT 120)
 if(UNIX)
     add_test(NAME kovar_bridge_installer COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_install.sh")

@@ -1,0 +1,76 @@
+package keelc_stage1
+
+import build_cache_bundle
+import build_fetch
+import build_wasm_split
+
+fn verify_bridge_cache(zones: BuildCacheZones, root: String) {
+    let files = build_shareable_files(zones.hot_exec)
+    assert_eq(files.error, "")
+    let mut index = 0
+    while index < svec_len(files.names) && !build_bundle_cas(svec_get(files.names, index)) { index += 1 }
+    assert_eq(index < svec_len(files.names), true)
+    let name = svec_get(files.names, index)
+    let before = build_read_file(build_path(zones.hot_exec, name), BUILD_CACHE_MAX_FILE)
+    assert_eq(before != 0, true)
+    let digest = build_blake3(before)
+    build_bytes_drop(before)
+
+    let pack = build_path(root, "cache.kpk")
+    assert_eq(build_seal_pack(zones, pack, ""), "")
+    let bases = svec_new()
+    let _base = svec_push(bases, pack)
+    let read_only = BuildCacheZones { ..zones, bases: bases }
+    let packs = build_base_packs(read_only)
+    defer build_close_base_packs(packs)
+    let after = build_base_lookup(packs, name)
+    assert_eq(after != 0, true)
+    assert_eq(build_blake3(after), digest)
+    build_bytes_drop(after)
+
+    let ref = BuildCacheRef { workspace: "bridge", branch: "test", client: "worker" }
+    let push = build_bundle_push(zones, ref)
+    assert_eq(push.error, "")
+    let client = BuildCacheZones { ..zones, hot_exec: build_path(root, "other-client") }
+    let pull = build_bundle_pull(client, ref)
+    assert_eq(pull.error, "")
+    assert_eq(pull.name, push.name)
+    let restored = build_read_file(build_path(client.hot_exec, name), BUILD_CACHE_MAX_FILE)
+    assert_eq(restored != 0, true)
+    assert_eq(build_blake3(restored), digest)
+    build_bytes_drop(restored)
+}
+
+fn verify_bridge_wasm_plan() {
+    let packages = Vec[BuildWasmPackage].new()
+    let fingerprint = "0123456789abcdef"
+    let names = build_strings("kovar_rt_core std_core app route", 32)
+    let mut i = 0
+    while i < svec_len(names) {
+        let name = svec_get(names, i)
+        let lazy_imports = svec_new()
+        if str_eq(name, "app") { let _route = svec_push(lazy_imports, "route") }
+        packages.push(BuildWasmPackage { name: name, semantic: fingerprint, source_paths: svec_new(),
+            source_text: svec_new(), eager: svec_new(), lazy_imports: lazy_imports })
+        i += 1
+    }
+    let plan = build_wasm_plan("app", fingerprint, 2, packages)
+    assert_eq(plan.error, "")
+    let map = build_wasm_importmap(plan)
+    assert_eq(build_contains(map, "\"entry\":\"kovar:app@0123456789abcdef\""), true)
+    assert_eq(build_contains(map, "\"prefetch\":{\"kovar:app@0123456789abcdef\":[\"kovar:route@0123456789abcdef\"]}"), true)
+}
+
+fn main() -> i64 {
+    let cwd = unsafe { keel_path_realpath(".") }
+    let zones = build_cache_zones(".", cwd, cwd, unsafe { keel_host_os() }, "", "", "", "")
+    assert_eq(zones.error, "")
+    verify_bridge_cache(zones, cwd)
+    let policy = BuildFetchPolicy { offline: true, cold_start: false, update: false }
+    assert_eq(build_fetch(build_path(cwd, "dependency"), zones, policy), "")
+    let tidy = build_tidy(build_path(cwd, "dependency"), true)
+    assert_eq(tidy.error, "")
+    assert_eq(tidy.changed, false)
+    verify_bridge_wasm_plan()
+    return 0
+}
