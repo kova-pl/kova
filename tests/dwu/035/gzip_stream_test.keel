@@ -1,0 +1,339 @@
+//! Bounded gzip streaming round trips, member policy, and trailer checks.
+
+package tests.dwu.d035_gzip
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.bounded_stream.gzip_stream.{BoundedError, BoundedLimits,
+    GzipMemberPolicy, GzipReader, GzipWriter,
+}
+import std.encoding.{ByteString, hex_encode_bytes}
+
+fn gcd_buffer() -> ByteBuffer {
+    return match Bytes.owned_with_capacity(0) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "test buffer allocation failed")
+            gcd_buffer()
+        },
+    }
+}
+
+fn gcd_hex(input: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(input))
+}
+
+fn gcd_write_chunks(
+    mut writer: GzipWriter,
+    data: ByteString,
+    chunk_bytes: i64,
+) -> Result[void, BoundedError] {
+    let all = match data.to_bytes() {
+        Ok(value) => value,
+        Err(_) => { return Err(BoundedError.AllocationFailed) },
+    }
+    defer all.destroy()
+    let mut offset = 0
+    while offset < all.len() {
+        let count = if all.len() - offset < chunk_bytes {
+            all.len() - offset
+        } else {
+            chunk_bytes
+        }
+        let chunk = all.slice(offset, offset + count) catch |_| {
+            return Err(BoundedError.InvalidArgument)
+        }
+        let written = writer.write(ByteString.from_bytes(chunk))
+        chunk.destroy()
+        try written
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn gcd_feed_chunks(
+    mut reader: GzipReader,
+    data: ByteBuffer,
+    chunk_bytes: i64,
+) -> Result[void, BoundedError] {
+    let mut offset = 0
+    while offset < data.len() {
+        let count = if data.len() - offset < chunk_bytes {
+            data.len() - offset
+        } else {
+            chunk_bytes
+        }
+        let chunk = data.slice(offset, offset + count) catch |_| {
+            return Err(BoundedError.InvalidArgument)
+        }
+        let fed = reader.feed(ByteString.from_bytes(chunk))
+        chunk.destroy()
+        try fed
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn gcd_drain_writer(mut writer: GzipWriter) -> Result[ByteBuffer, BoundedError] {
+    let output = gcd_buffer()
+    while true {
+        match writer.read(output, 3) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(error) => {
+                output.destroy()
+                return Err(error)
+            },
+        }
+    }
+    return Ok(output)
+}
+
+fn gcd_drain_reader(mut reader: GzipReader) -> Result[ByteBuffer, BoundedError] {
+    let output = gcd_buffer()
+    while true {
+        match reader.read(output, 5) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(error) => {
+                output.destroy()
+                return Err(error)
+            },
+        }
+    }
+    return Ok(output)
+}
+
+fn gcd_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
+-> Result[ByteBuffer, BoundedError] {
+    let mut writer = try GzipWriter.create(limits)
+    try gcd_write_chunks(writer, input, chunk_bytes)
+    try writer.finish()
+    return gcd_drain_writer(writer)
+}
+
+fn gcd_decompress(
+    input: ByteBuffer,
+    limits: BoundedLimits,
+    policy: GzipMemberPolicy,
+    chunk_bytes: i64,
+) -> Result[ByteBuffer, BoundedError] {
+    let mut reader = try GzipReader.create_with_policy(limits, policy)
+    try gcd_feed_chunks(reader, input, chunk_bytes)
+    try reader.finish_input()
+    return gcd_drain_reader(reader)
+}
+
+fn gcd_roundtrip(input: ByteString, write_chunk: i64, read_chunk: i64) -> bool {
+    let limits = BoundedLimits.new()
+    let wire = gcd_compress(input, limits, write_chunk) catch |_| { return false }
+    defer wire.destroy()
+    let expanded = gcd_decompress(
+        wire,
+        limits,
+        GzipMemberPolicy.SingleMember,
+        read_chunk,
+    ) catch |_| { return false }
+    defer expanded.destroy()
+    return gcd_hex(expanded) == hex_encode_bytes(input)
+}
+
+test "gzip chunked round trip and multi-block input" {
+    assert_msg(gcd_roundtrip(ByteString.from_str(""), 1, 1), "empty failed")
+    assert_msg(gcd_roundtrip(ByteString.from_str("gzip"), 1, 1), "gzip failed")
+    assert_msg(gcd_roundtrip(ByteString.from_str("bounded gzip stream"), 3, 2), "bounded failed")
+    let mut input = ""
+    let mut index = 0
+    while index < 2500 {
+        input = input ++ "gzip stored multi-block payload "
+        index += 1
+    }
+    assert_msg(gcd_roundtrip(ByteString.from_str(input), 257, 7), "multi failed")
+}
+
+test "gzip concatenated members and trailing data policy" {
+    let limits = BoundedLimits.new()
+    let first = gcd_compress(ByteString.from_str("hello "), limits, 2) catch |_| {
+        assert_msg(false, "first member failed")
+        return
+    }
+    defer first.destroy()
+    let second = gcd_compress(ByteString.from_str("world"), limits, 2) catch |_| {
+        assert_msg(false, "second member failed")
+        return
+    }
+    defer second.destroy()
+    let joined = gcd_buffer()
+    defer joined.destroy()
+    joined.append_bytes(first) catch |_| {}
+    joined.append_bytes(second) catch |_| {}
+
+    let mut single = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(single, joined, 1) catch |_| {}
+    assert(match single.finish_input() {
+        Err(BoundedError.MultiMemberUnsupported) => true,
+        _ => false,
+    })
+    single.close()
+
+    let mut concat_limits = BoundedLimits.new()
+    concat_limits.max_members = 2
+    let mut concatenated = GzipReader.create_with_policy(
+        concat_limits,
+        GzipMemberPolicy.Concatenated,
+    ) catch |_| {
+        assert_msg(false, "concatenated reader create failed")
+        return
+    }
+    gcd_feed_chunks(concatenated, joined, 2) catch |_| {}
+    assert(match concatenated.finish_input() {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(concatenated.member_count() == 2)
+    let combined = gcd_drain_reader(concatenated) catch |_| {
+        assert_msg(false, "concatenated drain failed")
+        return
+    }
+    defer combined.destroy()
+    assert_eq(gcd_hex(combined), hex_encode_bytes(ByteString.from_str("hello world")))
+
+    let mut one_member = BoundedLimits.new()
+    one_member.max_members = 1
+    let mut limited = GzipReader.create_with_policy(
+        one_member,
+        GzipMemberPolicy.Concatenated,
+    ) catch |_| { return }
+    gcd_feed_chunks(limited, joined, 7) catch |_| {}
+    assert(match limited.finish_input() {
+        Err(BoundedError.MemberLimitExceeded) => true,
+        _ => false,
+    })
+    limited.close()
+
+    let trailing = gcd_buffer()
+    defer trailing.destroy()
+    trailing.append_bytes(first) catch |_| {}
+    trailing.push_byte(0) catch |_| {}
+    let mut garbage = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(garbage, trailing, 2) catch |_| {}
+    assert(match garbage.finish_input() {
+        Err(BoundedError.TrailingData) => true,
+        _ => false,
+    })
+    garbage.close()
+}
+
+test "gzip truncation and trailer corruption" {
+    let limits = BoundedLimits.new()
+    let wire = gcd_compress(ByteString.from_str("trailer check"), limits, 1) catch |_| {
+        assert_msg(false, "gzip compress failed")
+        return
+    }
+    defer wire.destroy()
+    assert(wire.len() > 20)
+
+    let empty = gcd_buffer()
+    defer empty.destroy()
+    let mut empty_reader = GzipReader.create(limits) catch |_| { return }
+    assert(match empty_reader.finish_input() {
+        Err(BoundedError.Truncated) => true,
+        _ => false,
+    })
+    empty_reader.close()
+
+    let header_only = wire.slice(0, 11) catch |_| { return }
+    defer header_only.destroy()
+    let mut body_reader = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(body_reader, header_only, 1) catch |_| {}
+    assert(match body_reader.finish_input() {
+        Err(BoundedError.Truncated) => true,
+        _ => false,
+    })
+    body_reader.close()
+
+    let truncated = wire.slice(0, wire.len() - 1) catch |_| { return }
+    defer truncated.destroy()
+    let mut reading = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(reading, truncated, 1) catch |_| {}
+    assert(match reading.finish_input() {
+        Err(BoundedError.Truncated) => true,
+        _ => false,
+    })
+    reading.close()
+
+    let bad_crc = wire.slice(0, wire.len()) catch |_| { return }
+    defer bad_crc.destroy()
+    let crc_index = bad_crc.len() - 8
+    let crc_value = (bad_crc.at(crc_index) orelse 0) ^ 1
+    bad_crc.set(crc_index, crc_value) catch |_| {}
+    let mut crc_reader = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(crc_reader, bad_crc, 2) catch |_| {}
+    assert(match crc_reader.finish_input() {
+        Err(BoundedError.Crc32Mismatch) => true,
+        _ => false,
+    })
+    crc_reader.close()
+
+    let bad_size = wire.slice(0, wire.len()) catch |_| { return }
+    defer bad_size.destroy()
+    let size_index = bad_size.len() - 4
+    let size_value = (bad_size.at(size_index) orelse 0) ^ 1
+    bad_size.set(size_index, size_value) catch |_| {}
+    let mut size_reader = GzipReader.create(limits) catch |_| { return }
+    gcd_feed_chunks(size_reader, bad_size, 2) catch |_| {}
+    assert(match size_reader.finish_input() {
+        Err(BoundedError.IsizeMismatch) => true,
+        _ => false,
+    })
+    size_reader.close()
+}
+
+test "gzip independent quotas" {
+    let limits = BoundedLimits.new()
+    let wire = gcd_compress(ByteString.from_str("quota payload"), limits, 2) catch |_| {
+        assert_msg(false, "gzip compress failed")
+        return
+    }
+    defer wire.destroy()
+
+    let mut compressed_limits = BoundedLimits.new()
+    compressed_limits.max_compressed_bytes = 5
+    let mut too_small = GzipReader.create(compressed_limits) catch |_| { return }
+    assert(match too_small.feed(ByteString.from_bytes(wire)) {
+        Err(BoundedError.CompressedLimitExceeded) => true,
+        _ => false,
+    })
+    assert(match too_small.feed(ByteString.from_str("x")) {
+        Err(BoundedError.CompressedLimitExceeded) => true,
+        _ => false,
+    })
+    too_small.close()
+
+    let mut chunk_limits = BoundedLimits.new()
+    chunk_limits.max_chunk_bytes = 2
+    let mut chunk_reader = GzipReader.create(chunk_limits) catch |_| { return }
+    assert(match chunk_reader.feed(ByteString.from_bytes(wire)) {
+        Err(BoundedError.ChunkLimitExceeded) => true,
+        _ => false,
+    })
+    chunk_reader.close()
+
+    let mut expanded_limits = BoundedLimits.new()
+    expanded_limits.max_expanded_bytes = 3
+    expanded_limits.max_expansion_ratio = 0
+    let mut expanded_reader = GzipReader.create(expanded_limits) catch |_| { return }
+    gcd_feed_chunks(expanded_reader, wire, 1) catch |_| {}
+    assert(match expanded_reader.finish_input() {
+        Err(BoundedError.ExpandedLimitExceeded) => true,
+        _ => false,
+    })
+    expanded_reader.close()
+
+    let mut invalid = BoundedLimits.new()
+    invalid.max_window_bytes = 32769
+    assert(match GzipReader.create(invalid) {
+        Err(BoundedError.InvalidLimit) => true,
+        _ => false,
+    })
+
+}
