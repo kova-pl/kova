@@ -1,0 +1,350 @@
+//! Concurrent keyed initialization with one successful publication per key.
+
+package std.sync.once_map
+
+import std.collections.{HashKey, HashMap, Vec}
+import std.sync.{CoMutex, Semaphore}
+
+fn entry_value_word() -> i64 { return 0 }
+fn entry_waiters_word() -> i64 { return 1 }
+fn entry_active_word() -> i64 { return 2 }
+fn entry_done_word() -> i64 { return 3 }
+fn entry_failed_word() -> i64 { return 4 }
+fn entry_words_per_slot() -> i64 { return 5 }
+
+fn claim_published() -> i64 { return 0 }
+fn claim_waiting() -> i64 { return 1 }
+fn claim_leader() -> i64 { return 2 }
+
+struct OnceClaim[V] {
+    kind: i64,
+    entry: i64,
+    signal: Option[Semaphore],
+    value: Option[V],
+}
+
+struct WaitOutcome[V] {
+    published: bool,
+    value: Option[V],
+}
+
+// Published values and the in-flight index have independent storage. The gate
+// is never held while an initializer runs or while a caller waits.
+pub struct OnceMap[K, V] {
+    gate: CoMutex,
+    published: HashMap[K, i64],
+    inflight: HashMap[K, i64],
+    entries: Vec[i64],
+    free: Vec[i64],
+    signals: Vec[Option[Semaphore]],
+    values: Vec[V],
+}
+
+impl[K: HashKey, V] OnceMap[K, V] {
+    pub fn new() -> OnceMap[K, V] {
+        return OnceMap[K, V].create()
+    }
+
+    pub fn create() -> OnceMap[K, V] {
+        return OnceMap[K, V] {
+            gate: CoMutex.create(),
+            published: HashMap[K, i64].create(),
+            inflight: HashMap[K, i64].create(),
+            entries: Vec[i64].create(),
+            free: Vec[i64].create(),
+            signals: Vec[Option[Semaphore]].create(),
+            values: Vec[V].create(),
+        }
+    }
+
+    fn entry_index(self, slot: i64, offset: i64) -> i64 {
+        return slot * entry_words_per_slot() + offset
+    }
+
+    fn entry_word(self, slot: i64, offset: i64) -> i64 {
+        return self.entries.index_get(self.entry_index(slot, offset))
+    }
+
+    fn set_entry_word(self, slot: i64, offset: i64, value: i64) -> void {
+        let _ = self.entries.set(self.entry_index(slot, offset), value)
+    }
+
+    fn alloc_entry(self) -> i64 {
+        let slot = self.free.pop() orelse {
+            let next = self.signals.len()
+            self.signals.push(None)
+            let mut word = 0
+            while word < entry_words_per_slot() {
+                self.entries.push(0)
+                word += 1
+            }
+            return next
+        }
+        return slot
+    }
+
+    fn start_entry(self, slot: i64) -> void {
+        let signal = Semaphore.create(0)
+        let _ = self.signals.set(slot, Some(signal))
+        self.set_entry_word(slot, entry_value_word(), -1)
+        self.set_entry_word(slot, entry_waiters_word(), 0)
+        self.set_entry_word(slot, entry_active_word(), 1)
+        self.set_entry_word(slot, entry_done_word(), 0)
+        self.set_entry_word(slot, entry_failed_word(), 0)
+    }
+
+    fn release_entry(self, slot: i64) -> void {
+        match self.signals.index_get(slot) {
+            Some(signal) => signal.destroy(),
+            None => {},
+        }
+        let _ = self.signals.set(slot, None)
+        self.set_entry_word(slot, entry_value_word(), -1)
+        self.set_entry_word(slot, entry_waiters_word(), 0)
+        self.set_entry_word(slot, entry_active_word(), 0)
+        self.set_entry_word(slot, entry_done_word(), 0)
+        self.set_entry_word(slot, entry_failed_word(), 0)
+        self.free.push(slot)
+    }
+
+    fn signal_waiters(self, slot: i64, count: i64) -> void {
+        let signal = self.signals.index_get(slot) orelse { return }
+        let mut released = 0
+        while released < count {
+            signal.release()
+            released += 1
+        }
+    }
+
+    fn claim(self, key: K) -> OnceClaim[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(value_index) = self.published.get(key) {
+            let value = self.values.index_get(value_index)
+            return OnceClaim[V] {
+                kind: claim_published(),
+                entry: -1,
+                signal: None,
+                value: Some(value),
+            }
+        }
+        if let Some(slot) = self.inflight.get(key) {
+            let waiters = self.entry_word(slot, entry_waiters_word()) + 1
+            self.set_entry_word(slot, entry_waiters_word(), waiters)
+            let signal = self.signals.index_get(slot)
+            return OnceClaim[V] {
+                kind: claim_waiting(),
+                entry: slot,
+                signal: signal,
+                value: None,
+            }
+        }
+        let slot = self.alloc_entry()
+        self.start_entry(slot)
+        let _ = self.inflight.insert(key, slot)
+        return OnceClaim[V] {
+            kind: claim_leader(),
+            entry: slot,
+            signal: None,
+            value: None,
+        }
+    }
+
+    fn wait_outcome(self, slot: i64) -> WaitOutcome[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let failed = self.entry_word(slot, entry_failed_word()) != 0
+        let value_index = self.entry_word(slot, entry_value_word())
+        let waiters = self.entry_word(slot, entry_waiters_word()) - 1
+        self.set_entry_word(slot, entry_waiters_word(), waiters)
+        let done = self.entry_word(slot, entry_done_word()) != 0
+        let active = self.entry_word(slot, entry_active_word()) != 0
+        let published = !failed && value_index >= 0
+        let value: Option[V] = if published {
+            Some(self.values.index_get(value_index))
+        } else {
+            None
+        }
+        if waiters == 0 && done && !active {
+            self.release_entry(slot)
+        }
+        return WaitOutcome[V] { published: published, value: value }
+    }
+
+    fn finish_success(self, key: K, slot: i64, value: V) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let value_index = self.values.len()
+        self.values.push(value)
+        self.set_entry_word(slot, entry_value_word(), value_index)
+        self.set_entry_word(slot, entry_done_word(), 1)
+        self.set_entry_word(slot, entry_active_word(), 0)
+        let _ = self.inflight.remove(key)
+        let _ = self.published.insert(key, value_index)
+        let waiters = self.entry_word(slot, entry_waiters_word())
+        if waiters == 0 {
+            self.release_entry(slot)
+        } else {
+            self.signal_waiters(slot, waiters)
+        }
+    }
+
+    fn finish_failure(self, key: K, slot: i64) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        self.set_entry_word(slot, entry_failed_word(), 1)
+        self.set_entry_word(slot, entry_done_word(), 1)
+        self.set_entry_word(slot, entry_active_word(), 0)
+        let _ = self.inflight.remove(key)
+        let waiters = self.entry_word(slot, entry_waiters_word())
+        if waiters == 0 {
+            self.release_entry(slot)
+        } else {
+            self.signal_waiters(slot, waiters)
+        }
+    }
+
+    fn lead_try[E](
+        self,
+        key: K,
+        slot: i64,
+        init_fn: fn() -> Result[V, E],
+    ) -> Result[V, E] {
+        let mut settled = false
+        defer {
+            if !settled {
+                self.finish_failure(key, slot)
+            }
+        }
+        match init_fn() {
+            Ok(value) => {
+                self.finish_success(key, slot, value)
+                settled = true
+                return Ok(value)
+            },
+            Err(error) => {
+                self.finish_failure(key, slot)
+                settled = true
+                return Err(error)
+            },
+        }
+    }
+
+    pub fn get_or_try_init[E](
+        self,
+        key: K,
+        init_fn: fn() -> Result[V, E],
+    ) -> Result[V, E] {
+        let claimed = self.claim(key)
+        if claimed.kind == claim_published() {
+            return Ok(claimed.value orelse {
+                assert_msg(false, "published OnceMap value is missing")
+                return match init_fn() {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error),
+                }
+            })
+        }
+        if claimed.kind == claim_leader() {
+            return self.lead_try[E](key, claimed.entry, init_fn)
+        }
+        let signal = claimed.signal orelse {
+            return self.get_or_try_init[E](key, init_fn)
+        }
+        signal.acquire()
+        let outcome = self.wait_outcome(claimed.entry)
+        if outcome.published {
+            return Ok(outcome.value orelse {
+                assert_msg(false, "published OnceMap waiter value is missing")
+                return match init_fn() {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error),
+                }
+            })
+        }
+        return self.get_or_try_init[E](key, init_fn)
+    }
+
+    pub fn get_or_init(self, key: K, init_fn: fn() -> V) -> V {
+        let result = self.get_or_try_init[OnceMapInfallible](key, move || {
+            return Ok(init_fn())
+        },
+        )
+        return match result {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "infallible OnceMap initializer failed")
+                return init_fn()
+            },
+        }
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let value_index = self.published.get(key) orelse { return None }
+        return Some(self.values.index_get(value_index))
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.published.contains(key)
+    }
+
+    pub fn len(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.published.len()
+    }
+
+    pub fn in_flight_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.inflight.len()
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let total = self.signals.len()
+        let mut slot = 0
+        let mut count = 0
+        while slot < total {
+            count += self.entry_word(slot, entry_waiters_word())
+            slot += 1
+        }
+        return count
+    }
+
+    // Destroy only after every caller has returned.
+    pub fn destroy(self) -> void {
+        self.gate.lock()
+        let total = self.signals.len()
+        let mut slot = 0
+        while slot < total {
+            match self.signals.index_get(slot) {
+                Some(signal) => signal.destroy(),
+                None => {},
+            }
+            slot += 1
+        }
+        self.gate.unlock()
+        let gate = self.gate
+        let published = self.published
+        let inflight = self.inflight
+        let entries = self.entries
+        let free = self.free
+        let signals = self.signals
+        let values = self.values
+        gate.destroy()
+        published.destroy()
+        inflight.destroy()
+        entries.destroy()
+        free.destroy()
+        signals.destroy()
+        values.destroy()
+    }
+}
+
+struct OnceMapInfallible {}

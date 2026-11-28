@@ -1,0 +1,337 @@
+//! DWU w3-047 acceptance corpus for concurrent keyed initialization.
+
+package dwu.w3_047
+
+import std.err.{isolate}
+import std.sync.once_map.{OnceMap}
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn wait_completion(completion: Completion, label: String) -> void {
+    let deadline = monotonic_now_ns() + 5000000000
+    completion.wait_until(deadline) catch |_| {
+        require(label, false)
+    }
+}
+
+fn test_single_publication() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let manager = TaskMgr.isolated(4, 128)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    let callers = 32
+    let mut spawned = 0
+    while spawned < callers {
+        match scope.spawn(move || {
+            let value = map.get_or_init("shared", || {
+                let _ = calls.update(|count| { return count + 1 })
+                release.wait() catch |_| {}
+                return 41
+            },
+            )
+            if value != 41 {
+                let _ = errors.update(|count| { return count + 1 })
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("single publication spawn", false) },
+        }
+        spawned += 1
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
+    let observed_waiters = map.waiter_count()
+    release.complete()
+    require("same-key callers park outside the map gate", observed_waiters == callers - 1)
+    require("single publication scope join", scope.join() == 0)
+    require("single publication task results", errors.get() == 0)
+    require("same-key initializer executes exactly once", calls.get() == 1)
+    require("single publication length", map.len() == 1)
+    require("single publication contains", map.contains("shared"))
+    require("single publication value", map.get("shared") == Some(41))
+
+    let cached = map.get_or_init("shared", || {
+        let _ = calls.update(|count| { return count + 100 })
+        return 99
+    },
+    )
+    require("published key skips initializer", cached == 41 && calls.get() == 1)
+    require("single publication drained", map.in_flight_count() == 0)
+}
+
+fn test_independent_keys() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let slow_started = Completion.create()
+    defer slow_started.destroy()
+    let release_slow = Completion.create()
+    defer release_slow.destroy()
+    let fast_done = Completion.create()
+    defer fast_done.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+    let fast_calls = Mutex[i64].create(0)
+    defer fast_calls.destroy()
+    let manager = TaskMgr.isolated(4, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    match scope.spawn(move || {
+        let value = map.get_or_init("slow", || {
+            slow_started.complete()
+            release_slow.wait() catch |_| {}
+            return 10
+        },
+        )
+        if value != 10 {
+            let _ = errors.update(|count| { return count + 1 })
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("slow key spawn", false) },
+    }
+    wait_completion(slow_started, "slow key starts")
+
+    match scope.spawn(move || {
+        let value = map.get_or_init("fast", || {
+            let _ = fast_calls.update(|count| { return count + 1 })
+            return 20
+        },
+        )
+        if value != 20 {
+            let _ = errors.update(|count| { return count + 10 })
+        }
+        fast_done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("fast key spawn", false) },
+    }
+
+    let fast_completed = match fast_done.wait_until(monotonic_now_ns() + 5000000000) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fast_visible = map.get("fast") == Some(20)
+    let slow_pending = map.get("slow") == None
+    release_slow.complete()
+    require("independent key completes while another initializer is parked", fast_completed)
+    require("independent key publishes before slow key", fast_visible && slow_pending)
+    require("independent key scope join", scope.join() == 0)
+    require("independent key task results", errors.get() == 0)
+    require("independent key initializers", fast_calls.get() == 1)
+    require("independent key slow value", map.get("slow") == Some(10))
+    require("independent keys drained", map.in_flight_count() == 0)
+}
+
+fn test_generic_key_and_value() -> void {
+    let map = OnceMap[i64, String].new()
+    defer map.destroy()
+    let value = map.get_or_init(7, || {
+        return "seven"
+    },
+    )
+    require("generic key and value", value == "seven" && map.get(7) == Some("seven"))
+    require("generic key length", map.len() == 1 && map.contains(7) && !map.contains(8))
+}
+
+fn test_failure_and_retry() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+
+    let failed = map.get_or_try_init("retry", || -> Result[i64, String] {
+        let attempt = calls.update(|count| { return count + 1 })
+        if attempt == 1 {
+            return Err("first attempt failed")
+        }
+        return Ok(55)
+    },
+    )
+    let failed_as_expected = match failed {
+        Err(_) => true,
+        Ok(_) => false,
+    }
+    require("failed attempt returns error", failed_as_expected)
+    require("failed key is not published", !map.contains("retry") && map.get("retry") == None)
+    require("failed key does not affect length", map.len() == 0)
+    require("failed attempt clears in-flight state", map.in_flight_count() == 0)
+
+    let retried = map.get_or_init("retry", || {
+        let attempt = calls.update(|count| { return count + 1 })
+        if attempt != 2 {
+            return -1
+        }
+        return 55
+    },
+    )
+    require("retry publishes", retried == 55)
+    require("retry runs exactly one additional attempt", calls.get() == 2)
+    require("retry remains published", map.get("retry") == Some(55))
+
+    let cached = map.get_or_try_init("retry", || -> Result[i64, String] {
+        let _ = calls.update(|count| { return count + 100 })
+        return Ok(99)
+    },
+    )
+    let cached_published = match cached {
+        Ok(value) => value == 55 && calls.get() == 2,
+        Err(_) => false,
+    }
+    require("published failure-retry key skips initializer", cached_published)
+}
+
+fn test_waiters_wake_after_failure() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let successes = Mutex[i64].create(0)
+    defer successes.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let manager = TaskMgr.isolated(4, 128)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    let callers = 24
+    let mut spawned = 0
+    while spawned < callers {
+        match scope.spawn(move || {
+            let result = map.get_or_try_init("wake", || -> Result[i64, String] {
+                let attempt = calls.update(|count| { return count + 1 })
+                if attempt == 1 {
+                    release.wait() catch |_| {}
+                    return Err("leader failed")
+                }
+                return Ok(77)
+            },
+            )
+            match result {
+                Ok(value) => {
+                    if value != 77 {
+                        let _ = failures.update(|count| { return count + 100 })
+                    } else {
+                        let _ = successes.update(|count| { return count + 1 })
+                    }
+                },
+                Err(_) => {
+                    let _ = failures.update(|count| { return count + 1 })
+                },
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("failure wake spawn", false) },
+        }
+        spawned += 1
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
+    let observed_waiters = map.waiter_count()
+    release.complete()
+    require("failure wake registers waiters", observed_waiters == callers - 1)
+    require("failure wake scope join", scope.join() == 0)
+    require("waiters retry exactly once", calls.get() == 2)
+    require("one caller observes the leader error", failures.get() == 1)
+    require("all followers receive the retry value", successes.get() == callers - 1)
+    require("retry publishes after wake", map.get("wake") == Some(77) && map.len() == 1)
+    require("failure wake drained", map.in_flight_count() == 0)
+}
+
+fn test_waiters_wake_after_trap() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let successes = Mutex[i64].create(0)
+    defer successes.destroy()
+    let traps = Mutex[i64].create(0)
+    defer traps.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let manager = TaskMgr.isolated(4, 128)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    let callers = 16
+    let mut spawned = 0
+    while spawned < callers {
+        match scope.spawn(move || {
+            let isolated = isolate[Result[i64, String]](|| {
+                return map.get_or_try_init("trap", || -> Result[i64, String] {
+                    let attempt = calls.update(|count| { return count + 1 })
+                    if attempt == 1 {
+                        release.wait() catch |_| {}
+                        assert_msg(false, "intentional OnceMap initializer trap")
+                        return Err("unreachable")
+                    }
+                    return Ok(91)
+                },
+                )
+            })
+            match isolated {
+                Ok(Ok(value)) => {
+                    if value == 91 {
+                        let _ = successes.update(|count| { return count + 1 })
+                    }
+                },
+                Ok(Err(_)) => {
+                    let _ = traps.update(|count| { return count + 100 })
+                },
+                Err(_) => {
+                    let _ = traps.update(|count| { return count + 1 })
+                },
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("trap wake spawn", false) },
+        }
+        spawned += 1
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
+    let observed_waiters = map.waiter_count()
+    release.complete()
+    require("trap wake registers waiters", observed_waiters == callers - 1)
+    require("trap wake scope join", scope.join() == 0)
+    require("trapped leader is isolated once", traps.get() == 1)
+    require("trapped leader wakes followers to retry", calls.get() == 2)
+    require("trapped followers receive retry value", successes.get() == callers - 1)
+    require("trap does not publish the aborted value", map.get("trap") == Some(91))
+    require("trap wake drained", map.in_flight_count() == 0)
+}
+
+pub fn main() -> i64 {
+    test_single_publication()
+    test_independent_keys()
+    test_generic_key_and_value()
+    test_failure_and_retry()
+    test_waiters_wake_after_failure()
+    test_waiters_wake_after_trap()
+    println("DWU 047 OnceMap PASS")
+    return 0
+}
