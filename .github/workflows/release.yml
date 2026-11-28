@@ -174,6 +174,9 @@ jobs:
       LLVM_VERSION: '23.1.6'
       LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     defaults:
       run:
         shell: pwsh
@@ -185,6 +188,10 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Restore the LLVM and LLD SDK
         id: llvm-cache
@@ -261,9 +268,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # Use the imported lldCOFF target to keep its transitive LLVM dependencies.
           cmake --preset windows-x64-release -B $env:BUILD_DIR `
+            -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKEEL_LEGACY_STAGE0=OFF `
             "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
             "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
-            -DKEEL_LLD_DRIVER_STATIC=OFF
+            -DKEEL_LLD_DRIVER_STATIC=OFF -DKEEL_ENABLE_UI_SIM=ON
           cmake --build $env:BUILD_DIR
 
       - name: Test the public Stage-1 compiler and native libraries
@@ -271,6 +279,16 @@ jobs:
 
       - name: Verify public compiler bootstrap fixed point
         run: pwsh -File scripts/verify_bootstrap.ps1 -BuildDir $env:BUILD_DIR
+
+      - name: Build Stage-0 for compiler parity checks
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --preset windows-x64-release -B $env:BUILD_DIR -DKEEL_LEGACY_STAGE0=ON
+          cmake --build $env:BUILD_DIR --target keelc-bootstrap
+
+      - name: Verify public Stage-1 conformance and Stage-0 parity
+        shell: bash
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - name: Package and smoke test the relocated public compiler
         run: |
@@ -280,12 +298,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = Get-ChildItem -LiteralPath $env:KEEL_DIST_DIR -Filter 'keel-v*-windows-x86_64.zip' |
-            Select-Object -First 1
-          if (-not $archive) { throw 'Windows release archive is missing.' }
+          $version = $env:RELEASE_VERSION -creplace '^v', ''
+          $archive = Get-Item -LiteralPath (Join-Path $env:KEEL_DIST_DIR "keel-v$version-windows-x86_64.zip")
           $entries = [System.IO.Compression.ZipFile]::OpenRead($archive.FullName)
           try {
-            $names = $entries.Entries | ForEach-Object { $_.FullName }
+            $names = $entries.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
             if (-not ($names -match '/bin/keelc\.exe$')) { throw 'keelc.exe is missing.' }
             if (-not ($names -match '/lib/libkeel_rt\.a$')) { throw 'libkeel_rt.a is missing.' }
             if (-not ($names -match '/std/[^/]+$')) { throw 'std/ payload is missing.' }
@@ -294,7 +311,7 @@ jobs:
             $entries.Dispose()
           }
           $record = Get-Content -LiteralPath (Join-Path $env:KEEL_DIST_DIR 'SHA256SUMS.txt') -Raw
-          if ($record -notmatch '^[a-f0-9]{64}  keel-v[^ ]+-windows-x86_64\.zip\s*$') {
+          if ($record -cnotmatch "^[a-f0-9]{64}  $([regex]::Escape($archive.Name))\s*$") {
             throw 'Windows SHA256SUMS.txt is malformed.'
           }
           $expected = $record.Split(' ')[0]
