@@ -3,7 +3,6 @@
 package std.schema.json2020
 
 import std.collections.{Vec}
-import std.regex.{RxRegex}
 import std.text.scan.{byte_at, byte_len, byte_slice}
 
 struct ActiveFrame {
@@ -549,18 +548,11 @@ fn apply_assertions(ctx: ValidationContext, schema: JsonDocument, doc_index: i64
                 return Err(SchemaError.InvalidSchema("pattern must be a string"))
             }
             let pattern = schema.text_at(pattern_node)
-            if pattern != "" {
-                let regex = RxRegex.compile(pattern) catch |_| {
-                    return Err(SchemaError.InvalidPattern(pattern))
-                }
-                let matched = regex.is_match(value)
-                regex.destroy()
-                if !matched {
-                    result.valid = false
-                    fail_keyword(ctx, doc_index, schema_node, "pattern", instance_path,
-                        "string does not match the declared pattern",
-                    )
-                }
+            if !try json_pattern_matches(pattern, value) {
+                result.valid = false
+                fail_keyword(ctx, doc_index, schema_node, "pattern", instance_path,
+                    "string does not match the declared pattern",
+                )
             }
         }
     }
@@ -868,16 +860,7 @@ fn pattern_property_match(schema: JsonDocument, schema_node: i64, name: String,
     let mut index = 0
     while index < schema.object_len(patterns) {
         let pattern = schema.object_key_at(patterns, index) orelse { break }
-        if pattern != "" {
-            let regex = RxRegex.compile(pattern) catch |_| {
-                return Err(SchemaError.InvalidPattern(pattern))
-            }
-            let matched = regex.is_match(name)
-            regex.destroy()
-            if matched {
-                return Ok(true)
-            }
-        } else {
+        if try json_pattern_matches(pattern, name) {
             return Ok(true)
         }
         index += 1
@@ -902,14 +885,7 @@ fn apply_pattern_properties(ctx: ValidationContext, schema: JsonDocument, doc_in
         while property_index < ctx.instance.object_len(instance) {
             let name = ctx.instance.object_key_at(instance, property_index) orelse { break }
             let value = ctx.instance.object_value_at(instance, property_index) orelse { break }
-            let mut matched = pattern == ""
-            if !matched {
-                let regex = RxRegex.compile(pattern) catch |_| {
-                    return Err(SchemaError.InvalidPattern(pattern))
-                }
-                matched = regex.is_match(name)
-                regex.destroy()
-            }
+            let matched = try json_pattern_matches(pattern, name)
             if matched {
                 eval_mark_prop(result, name)
                 let child_path = pointer_child(instance_path, name)
@@ -1225,4 +1201,20 @@ pub fn validate(schema_json: String, instance_json: String,
 pub fn validate_json(schema_json: String, instance_json: String,
 ) -> Result[ValidationReport, SchemaError] {
     return validate(schema_json, instance_json)
+}
+
+pub fn validate_with_limits(schema_json: String, instance_json: String,
+    limits: ValidationLimits,
+) -> Result[ValidationReport, SchemaError] {
+    let mut registry = SchemaRegistry.create()
+    let uri = registry.add(schema_json) catch |error| {
+        registry.destroy()
+        return Err(error)
+    }
+    let report = validate_instance_limited(registry, uri, instance_json, limits) catch |error| {
+        registry.destroy()
+        return Err(error)
+    }
+    registry.destroy()
+    return Ok(report)
 }
