@@ -67,6 +67,13 @@ private:
 [[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
 
+// Merged native dependencies carry a stable loader name and, on Windows,
+// ship with an import archive. Publish the complete directory in one rename.
+using NativeDylibBuilder = std::function<bool(const std::filesystem::path&, std::string&)>;
+[[nodiscard]] bool cache_native_dylib(const GlobalCacheLayout& layout, std::string_view key,
+                                      std::string_view suffix, const NativeDylibBuilder& link,
+                                      std::filesystem::path& library, std::string& error);
+
 struct CacheRoots {
     std::filesystem::path global;
     std::filesystem::path local;

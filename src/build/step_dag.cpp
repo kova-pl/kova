@@ -1952,6 +1952,26 @@ bool ActionCache::run_wasm_chunk(const WasmChunk& chunk, const WasmChunkCompiler
     return true;
 }
 
+bool ActionCache::run_native_package(const std::string& key, const Executor& compile,
+                                     CachedActionResult& result, std::string& error) {
+    if (!valid_digest(key)) {
+        error = "invalid native package action key";
+        return false;
+    }
+    BuildStep step;
+    step.name = "native PIC package";
+    step.kind = StepKind::CompileLib;
+    step.outputs = {"package.a"};
+    return run_keyed(step, {}, {}, key, [&](ActionOutputs& outputs, std::string& failure) {
+        if (!compile(outputs, failure)) return false;
+        if (!outputs.public_bmeta || outputs.public_bmeta->empty()) {
+            failure = "native PIC package is missing binary interface metadata";
+            return false;
+        }
+        return true;
+    }, result, error);
+}
+
 bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
                              const PathVirtualizer& virtualizer, const std::string& key,
                              const Executor& execute, CachedActionResult& out, std::string& err) {
@@ -2226,6 +2246,54 @@ std::filesystem::path GlobalCacheLayout::runtime_path(std::string_view target) c
 
 std::filesystem::path GlobalCacheLayout::lock_path(std::string_view key) const {
     return root_ / "locks" / shard_slot(key) / (std::string(key) + ".lock");
+}
+
+bool cache_native_dylib(const GlobalCacheLayout& layout, std::string_view key, std::string_view suffix,
+                        const NativeDylibBuilder& link, fs::path& library, std::string& error) {
+    if (!valid_digest(key) || (suffix != ".so" && suffix != ".dylib" && suffix != ".dll")) {
+        error = "invalid merged native dependency key or library suffix";
+        return false;
+    }
+    const auto name = "libkeel_deps_" + std::string(key) + std::string(suffix);
+    const auto directory = layout.runtime_path("native-deps") / key;
+    const auto ready = [&](const fs::path& candidate) {
+        std::error_code ec;
+        const auto nonempty = [&](const fs::path& path) {
+            return fs::is_regular_file(fs::symlink_status(path, ec)) && fs::file_size(path, ec) > 0 && !ec;
+        };
+        return nonempty(candidate) && (suffix != ".dll" || nonempty(fs::path(candidate).replace_extension(".lib")));
+    };
+    library = directory / name;
+    if (ready(library)) return true;
+
+    try {
+        SingleflightLock flight(layout.lock_path(key));
+        if (ready(library)) return true;
+        const auto staging = directory.parent_path() /
+            (std::string(key) + "." + std::to_string(process_id()) + "." +
+             std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
+        fs::create_directories(directory.parent_path());
+        if (!fs::create_directory(staging)) throw std::runtime_error("cannot stage merged native library");
+        struct RemoveStaging {
+            const fs::path& path;
+            ~RemoveStaging() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        } cleanup{staging};
+        const auto candidate = staging / name;
+        if (!link(candidate, error)) return false;
+        if (!ready(candidate)) {
+            error = "native linker did not produce the merged dependency library";
+            return false;
+        }
+        fs::remove_all(directory);  // Discard an incomplete entry under the writer lock.
+        fs::rename(staging, directory);
+        return true;
+    } catch (const std::exception& failure) {
+        error = "cannot cache merged native library: " + std::string(failure.what());
+        return false;
+    }
 }
 
 std::filesystem::path resolve_global_cache_root(std::optional<std::filesystem::path> override) {
