@@ -47,7 +47,8 @@ struct FakeDirHandle {
 const FAKE_HANDLE_STRIDE: i64 = 1 << 32
 
 struct FakeFs {
-    issuer: i64,
+    file_token_base: i64,
+    dir_token_base: i64,
     caps: FsCapabilities,
     fail_close_after_release: bool,
     nodes: Vec[FakeNode],
@@ -99,7 +100,8 @@ fn fake_fs(mut last_issuer: i64, caps: FsCapabilities) -> FakeFs {
     let nodes = Vec[FakeNode].create()
     nodes.push(fake_dir_node("."))
     return FakeFs {
-        issuer: last_issuer,
+        file_token_base: last_issuer * FAKE_HANDLE_STRIDE,
+        dir_token_base: last_issuer * FAKE_HANDLE_STRIDE,
         caps: caps,
         fail_close_after_release: false,
         nodes: nodes,
@@ -259,19 +261,15 @@ fn fake_walk(fs: FakeFs, path: String) -> Result[i64, FsError] {
     return Err(FsError.NotFound)
 }
 
-fn fake_handle_index(fs: FakeFs, token: i64) -> Result[i64, FsError] {
-    if token <= 0 || token / FAKE_HANDLE_STRIDE != fs.issuer {
+fn fake_handle_index(token: i64, base: i64) -> Result[i64, FsError] {
+    if token <= base || token > base + (FAKE_HANDLE_STRIDE - 1) {
         return Err(FsError.InvalidHandle)
     }
-    let slot = token % FAKE_HANDLE_STRIDE
-    if slot == 0 {
-        return Err(FsError.InvalidHandle)
-    }
-    return Ok(slot - 1)
+    return Ok(token - base - 1)
 }
 
 fn fake_file_handle_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
-    let index = try fake_handle_index(fs, file.token())
+    let index = try fake_handle_index(file.token(), fs.file_token_base)
     let handle = match fs.file_handles.get(index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
@@ -310,7 +308,7 @@ fn fake_file_node_index(
 }
 
 fn fake_dir_handle_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
-    let index = try fake_handle_index(fs, dir.token())
+    let index = try fake_handle_index(dir.token(), fs.dir_token_base)
     let handle = match fs.dir_handles.get(index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
@@ -430,9 +428,7 @@ impl Fs for FakeFs {
             writable: options.write,
             close_attempts: 0,
         })
-        return Ok(File.from_token(
-            self.issuer * FAKE_HANDLE_STRIDE + self.file_handles.len(),
-        ))
+        return Ok(File.from_token(self.file_token_base + self.file_handles.len()))
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
@@ -455,9 +451,7 @@ impl Fs for FakeFs {
             node_index: index,
             close_attempts: 0,
         })
-        return Ok(Dir.from_token(
-            self.issuer * FAKE_HANDLE_STRIDE + self.dir_handles.len(),
-        ))
+        return Ok(Dir.from_token(self.dir_token_base + self.dir_handles.len()))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
@@ -753,7 +747,7 @@ impl Fs for FakeFs {
     }
 
     pub fn close_file(self, file: File) -> Result[void, FsError] {
-        let index = try fake_handle_index(self, file.token())
+        let index = try fake_handle_index(file.token(), self.file_token_base)
         let mut handle = match self.file_handles.get(index) {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
@@ -770,7 +764,7 @@ impl Fs for FakeFs {
     }
 
     pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
-        let index = try fake_handle_index(self, dir.token())
+        let index = try fake_handle_index(dir.token(), self.dir_token_base)
         let mut handle = match self.dir_handles.get(index) {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
@@ -1240,12 +1234,10 @@ fn check_destroy_closes_child_handles(mut last_issuer: i64) -> void {
 
     router.destroy()
 
-    let failing_token = failing.issuer * FAKE_HANDLE_STRIDE + 1
-    let healthy_token = healthy.issuer * FAKE_HANDLE_STRIDE + 1
-    expect_error(failing.sync_file(File.from_token(failing_token)), FsError.Closed)
-    expect_error(failing.sync_dir(Dir.from_token(failing_token)), FsError.Closed)
-    expect_error(healthy.sync_file(File.from_token(healthy_token)), FsError.Closed)
-    expect_error(healthy.sync_dir(Dir.from_token(healthy_token)), FsError.Closed)
+    expect_error(failing.sync_file(File.from_token(failing.file_token_base + 1)), FsError.Closed)
+    expect_error(failing.sync_dir(Dir.from_token(failing.dir_token_base + 1)), FsError.Closed)
+    expect_error(healthy.sync_file(File.from_token(healthy.file_token_base + 1)), FsError.Closed)
+    expect_error(healthy.sync_dir(Dir.from_token(healthy.dir_token_base + 1)), FsError.Closed)
     failing.destroy()
     healthy.destroy()
 }
@@ -1330,8 +1322,8 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
         dir_one.token() < 0 && dir_two.token() < 0,
         "router dirs must use the wrapper domain",
     )
-    expect_error(router.close_file(File.from_token(dir_one.token())), FsError.InvalidHandle)
-    expect_error(router.close_dir(Dir.from_token(two.token())), FsError.InvalidHandle)
+    expect_error(router.close_file(File.from_routed_token(dir_one.token())), FsError.InvalidHandle)
+    expect_error(router.close_dir(Dir.from_routed_token(two.token())), FsError.InvalidHandle)
     expect_error(other.read_dir(dir_one, 4), FsError.InvalidHandle)
     expect_void(router.close_dir(dir_one))
     expect_error(router.read_dir(dir_one, 4), FsError.Closed)
@@ -1355,6 +1347,40 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
     other.destroy()
     first.destroy()
     second.destroy()
+}
+
+fn check_raw_handle_collisions(mut last_issuer: i64) -> void {
+    let root = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    root.add_file("file.txt", "root")
+    let router = expect_mount(MountFs.create(727))
+    expect_void(router.mount_root(root, false))
+    let file_path = PathView.posix("file.txt")
+    let file = expect_file(router.open(file_path, OpenOptions.read_only()))
+    let dir = expect_dir(router.open_dir(PathView.posix(".")))
+
+    let mut child = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    child.file_token_base = file.token() - 1
+    child.dir_token_base = dir.token() - 1
+    child.add_file("file.txt", "negative child token")
+    expect_void(router.mount(PathView.posix("child"), child))
+    let raw_file = expect_file(child.open(file_path, OpenOptions.read_only()))
+    let raw_dir = expect_dir(child.open_dir(PathView.posix(".")))
+    assert_eq(raw_file.token(), file.token())
+    assert_eq(raw_dir.token(), dir.token())
+    expect_error(router.sync_file(raw_file), FsError.InvalidHandle)
+    expect_error(router.sync_dir(raw_dir), FsError.InvalidHandle)
+    expect_error(router.close_file(raw_file), FsError.InvalidHandle)
+    expect_error(router.close_dir(raw_dir), FsError.InvalidHandle)
+    expect_void(router.sync_file(file))
+    expect_void(router.sync_dir(dir))
+    expect_void(child.close_file(raw_file))
+    expect_void(child.close_dir(raw_dir))
+
+    expect_file_text(router, "child/file.txt", "negative child token")
+    expect_entry_summary(router, "child", 1, "file.txt:f")
+    router.destroy()
+    child.destroy()
+    root.destroy()
 }
 
 fn check_child_error_mapping(mut last_issuer: i64) -> void {
@@ -1511,6 +1537,7 @@ fn main() -> i64 {
     check_destroy_closes_child_handles(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)
     check_handle_issuers(mut last_issuer)
+    check_raw_handle_collisions(mut last_issuer)
     check_child_error_mapping(mut last_issuer)
     check_nested_mount_handles(mut last_issuer)
     check_self_mount_handles(mut last_issuer)
