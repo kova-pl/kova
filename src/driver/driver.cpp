@@ -5229,6 +5229,32 @@ struct AnalysisWorkerSources {
 
 }  // namespace
 
+extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
+    if (handle) {
+        const auto& project = host_project(handle);
+        const auto key = fs::path(path).make_preferred().string();
+        if (project.analysis_sources && project.analysis_sources->overlays.contains(key)) return 0;
+        if (project.overlay.contains(key)) return 1;
+    }
+    static const auto bundled_root = [] {
+        std::error_code error;
+        return fs::canonical(keel_backend_source_root(), error).generic_string();
+    }();
+    if (bundled_root.empty()) return 0;
+    static const auto standard = bundled_root + "/std/";
+    static const auto extensions = bundled_root + "/x/";
+    const auto bundled = [](std::string_view file) {
+        return file.starts_with(standard) || file.starts_with(extensions);
+    };
+    if (!bundled(path)) return 0;
+#if defined(_WIN32)
+    // Stage-1's Windows realpath implementation leaves symlinks unresolved.
+    std::error_code error;
+    if (!bundled(fs::canonical(path, error).generic_string())) return 0;
+#endif
+    return 2;
+}
+
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
     if (!handle) return "";
     thread_local std::string path;

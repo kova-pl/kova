@@ -633,9 +633,26 @@ def check_view_inputs(temp):
     assert "ColumnProps" in {record["link_name"] for record in report["structs"]}
 
 
+def check_project_layout_validation(temp):
+    project = temp / "layout-validation"
+    (project / "x").mkdir(parents=True)
+    entry = project / "main.keel"
+    entry.write_text("import x.example\nfn main() {}\n")
+    module = project / "x/example.keel"
+    module.write_text("package x.example\npub struct Window { items: i64 }\n")
+    report = export(entry, project / "analysis.json")
+    source, = [source for source in report["sources"] if source["package"] == "x.example"]
+    assert source["path"] == "x/example.keel" and not source.get("from_bundled"), source
+
+    module.write_text("package x.example\npub struct Window { items: []i64 }\n")
+    diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0906", "x/example.keel")]
+
+
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     temp = Path(temporary)
     check_schema(temp)
+    check_project_layout_validation(temp)
     check_type_package(temp)
     check_target(temp)
     check_effects(temp)

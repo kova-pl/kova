@@ -50,8 +50,8 @@ public:
             }
         }
         for (const auto& source : json.at("sources").items()) {
-            if (source.at("from_dependency").flag())
-                dependency_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
+            if (source.at("from_bundled").flag())
+                bundled_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
         }
         for (const auto& package : json.at("packages").items()) {
             const auto hash = package.at("bmeta_contract_hash").text();
@@ -67,7 +67,7 @@ public:
     std::string ui_builder(const Json& function) const {
         if (function.at("package").text() != "x.ui") return {};
         const auto source = function.at("span").at("source_id").number<int64_t>();
-        if (source && dependency_sources_.contains(*source)) return {};
+        if (!source || !bundled_sources_.contains(*source)) return {};
         return function.at("name").text();
     }
 
@@ -106,7 +106,7 @@ private:
     }
 
     Index functions_, types_;
-    std::set<int64_t> dependency_sources_;
+    std::set<int64_t> bundled_sources_;
     std::map<std::string, uint64_t, std::less<>> contracts_;
 };
 

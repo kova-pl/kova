@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -84,28 +83,6 @@ def check_base_controls(temp):
     fixture = FIXTURES / "ui_base_controls.keel"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
-    checkout = temp / "checkout"
-    ui = checkout / "x/ui"
-    shutil.copytree(FIXTURES.parents[1] / "x/ui", ui)
-    entry = checkout / fixture.name
-    shutil.copy2(fixture, entry)
-    compiler = COMPILER
-    if (compiler.parent.parent / "std").is_dir():
-        # Exercise ancestor resolution even when the compiler has an installed root.
-        compiler = temp / "bin" / compiler.name
-        compiler.parent.mkdir()
-        shutil.copy2(COMPILER, compiler)
-    snapshot = json.loads(compile_source("check", entry, "--emit-sema-json", compiler=compiler))
-    imports = {decl["path"]: Path(decl["resolved_path"]) for decl in snapshot["files"][0]["import_decls"]}
-    assert imports["x.ui"] == ui.resolve() / "ui.keel", imports
-    assert imports["x.ui.base"] == ui.resolve() / "base.keel", imports
-
-    view = checkout / "ui_view_basic.keel"
-    shutil.copy2(FIXTURES / view.name, view)
-    output = checkout / "view.jsonl"
-    compile_source("ui", "check", view, f"--emit-view-hir={output}")
-    assert json.loads(output.read_text())["fn_name"] == "panel"
-
     source = temp / "base.keel"
     source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
     diagnostics = json.loads(compile_source(
@@ -188,40 +165,51 @@ fn probe(read: ReadCtx) {
 
 def check_dependency_ui_override(temp):
     dependency = temp / "dependency"
-    ui = dependency / "src/ui"
-    shutil.copytree(FIXTURES.parents[1] / "x/ui", ui)
-    builders = ui / "ui.keel"
-    builders.write_text(builders.read_text().replace(
-        "text: Some(props.text),", 'text: Some(Rx.const("dependency label")),'
-    ))
-    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
-    app = temp / "override"
-    source = app / "src/main.keel"
-    source.parent.mkdir(parents=True)
-    (app / "keel.mod").write_text(
-        '{name: "app", deps: {x: {package: "custom_ui", path: "../dependency"}}}\n'
-    )
-    source.write_text("""import x.ui
+    ui = dependency / "src/ui.keel"
+    ui.parent.mkdir(parents=True)
+    ui.write_text("""package x.ui
 
-@x.ui.view fn screen() -> UiNode {
-    return Text(TextProps { text: Rx.const("call-site label") })
-}
+@annotation(targets: [.fn])
+pub struct view {}
 
-fn main() {
-    let text = screen().text orelse Rx.const("missing")
-    println(text.peek_once())
+pub struct UiNode { pub text: String }
+pub struct TextProps { pub text: String }
+pub fn Text(props: TextProps) -> UiNode {
+    return UiNode { text: "dependency label" }
 }
 """)
-    compile_source("fetch", app)
-    assert compile_source("run", source) == "dependency label\n"
-    output = app / "view.jsonl"
-    diagnostics = json.loads(compile_source(
-        "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
-    ))["diagnostics"]
-    error, = diagnostics
-    assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 4
-    assert "overridden UI builder `Text`" in error["message"]
-    assert not output.exists()
+    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    for alias in ("x", "vendor"):
+        app = temp / f"override-{alias}"
+        source = app / "src/main.keel"
+        source.parent.mkdir(parents=True)
+        (app / "keel.mod").write_text(
+            f'{{name: "app", deps: {{{alias}: {{package: "custom_ui", path: "../dependency"}}}}}}\n'
+        )
+        source.write_text(f"""import {alias}.ui
+
+@x.ui.view fn screen() -> UiNode {{
+    return Text(TextProps {{ text: "call-site label" }})
+}}
+
+fn main() {{
+    println(screen().text)
+}}
+""")
+        compile_source("fetch", app)
+        assert compile_source("run", source) == "dependency label\n"
+        analysis = app / "analysis.json"
+        compile_source("check", source, f"--emit-analysis={analysis}", "--analysis-filter=x.ui.view")
+        ui_source, = [item for item in json.loads(analysis.read_text())["sources"] if item["package"] == "x.ui"]
+        assert ui_source.get("from_dependency") and not ui_source.get("from_bundled"), ui_source
+        output = app / "view.jsonl"
+        diagnostics = json.loads(compile_source(
+            "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
+        ))["diagnostics"]
+        error, = diagnostics
+        assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 4
+        assert "overridden UI builder `Text`" in error["message"]
+        assert not output.exists()
 
 
 def check_flex_boundaries(temp):
