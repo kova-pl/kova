@@ -37,18 +37,13 @@ try {
         Copy-Item -LiteralPath $obsd -Destination $bin
     }
 
-    $runtime = Join-Path $build 'keel_rt.lib'
-    if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
-        $runtime = Join-Path $build 'libkeel_rt.a'
-    }
     # The compiler's relocatable runtime lookup uses this name on every platform.
-    Copy-Item -LiteralPath $runtime -Destination (Join-Path $lib 'libkeel_rt.a')
-    foreach ($runtimeName in @('keel_rt_compact', 'keel_rt_obs_stub')) {
+    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
         }
-        if (Test-Path -LiteralPath $runtimeArchive -PathType Leaf) {
+        if ($runtimeName -in @('keel_rt', 'keel_crypto_rt') -or (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }

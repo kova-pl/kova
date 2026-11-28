@@ -37,9 +37,11 @@ install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
 if [[ -f "$build/keel-obsd$suffix" ]]; then
     install -m 755 "$build/keel-obsd$suffix" "$package/bin/keel-obsd$suffix"
 fi
-runtime="$build/libkeel_rt.a"
-if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
-install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
+for runtime_name in keel_rt keel_crypto_rt; do
+    runtime="$build/lib$runtime_name.a"
+    if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
+    install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
+done
 # Include all WASM packs, including the standalone and PIC math archives.
 for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
     if [[ -f "$archive" ]]; then

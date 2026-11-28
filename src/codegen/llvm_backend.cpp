@@ -32,6 +32,7 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
+#include <llvm/Object/ObjectFile.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -5112,8 +5113,36 @@ static std::string native_runtime_archive(const char* built_path, const char* in
     return built_path;
 }
 
-static std::string runtime_library() {
-    return native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a");
+static bool references_ed25519(const std::string& path) {
+    auto object = llvm::object::ObjectFile::createObjectFile(path);
+    if (!object) {
+        // LLD will diagnose invalid or unreadable inputs.
+        llvm::consumeError(object.takeError());
+        return false;
+    }
+    for (const auto& symbol : object->getBinary()->symbols()) {
+        auto flags = symbol.getFlags();
+        if (!flags) {
+            llvm::consumeError(flags.takeError());
+            continue;
+        }
+        if (!(*flags & llvm::object::SymbolRef::SF_Undefined)) continue;
+        auto name = symbol.getName();
+        if (!name) {
+            llvm::consumeError(name.takeError());
+            continue;
+        }
+        if (name->starts_with("keel_ed25519_") || name->starts_with("_keel_ed25519_")) return true;
+    }
+    return false;
+}
+
+static std::vector<std::string> native_runtime_libraries(const std::vector<std::string>& objects) {
+    std::vector<std::string> libraries{native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a")};
+    if (std::ranges::any_of(objects, references_ed25519)) {
+        libraries.push_back(native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a"));
+    }
+    return libraries;
 }
 
 static std::string find_wasm_archive(std::string_view name) {
@@ -5279,6 +5308,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
+    const auto runtime = native_runtime_libraries(obj_paths);
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
     std::string compact_runtime;
@@ -5327,7 +5357,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5370,7 +5400,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5446,7 +5476,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
@@ -5486,6 +5516,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
+    const auto runtime = native_runtime_libraries(obj_paths);
     const std::string basename = std::filesystem::path(lib_path).filename().string();
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
@@ -5527,7 +5558,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5566,7 +5597,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5628,7 +5659,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(runtime_library());
+    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
 #if defined(KEEL_LINK_LIBDL)
