@@ -180,6 +180,25 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn(b"missing_signing_key", completed.stderr)
         self.assertFalse(output.exists())
 
+    def test_lock_rejects_allow_cycles_flag(self) -> None:
+        output = self.root / "cycles.lock"
+        completed = self.run_cli(
+            "lock",
+            str(self.index_path),
+            "--require",
+            "http_client=^1.4",
+            "--signing-key",
+            str(self.key_path),
+            "--key-id",
+            support.KEY_ID,
+            "--allow-cycles",
+            "-o",
+            str(output),
+        )
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn(b"unrecognized arguments: --allow-cycles", completed.stderr)
+        self.assertFalse(output.exists())
+
     def test_verify_reports_json_and_checks_index_and_cache(self) -> None:
         completed = self.run_cli(
             "verify",

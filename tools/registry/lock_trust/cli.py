@@ -216,7 +216,6 @@ def _run_lock(arguments: argparse.Namespace) -> int:
         pinned=pinned,
         allow_yanked=arguments.allow_yanked,
         requested_features=requested_features,
-        allow_cycles=arguments.allow_cycles,
     )
     _write(
         arguments.output,
@@ -385,11 +384,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default="normal",
         metavar="GROUP[,GROUP...]",
         help="dependency groups to lock (default: normal)",
-    )
-    lock_parser.add_argument(
-        "--allow-cycles",
-        action="store_true",
-        help="permit a consistent dependency cycle while resolving",
     )
     lock_parser.add_argument(
         "--signing-key",

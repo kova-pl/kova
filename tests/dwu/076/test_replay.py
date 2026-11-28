@@ -83,6 +83,18 @@ class LockConstructionTests(unittest.TestCase):
             record.source.artifact_digest,
         )
 
+    def test_lock_snapshot_backtracks_from_a_cyclic_version(self) -> None:
+        snapshot = support.snapshot(
+            support.package("app", "2.0.0", normal=(support.dependency("lib", "*"),)),
+            support.package("app", "1.0.0"),
+            support.package("lib", "1.0.0", normal=(support.dependency("app", "*"),)),
+        )
+        lockfile = lock_snapshot(snapshot, {"app": "*"}, signer=support.SIGNER)
+        self.assertEqual(lockfile.versions, {"app": "1.0.0"})
+        with self.assertRaises(LockTrustError) as raised:
+            lock_snapshot(snapshot, {"app": "*"}, signer=support.SIGNER, allow_cycles=True)
+        self.assertEqual(raised.exception.code, "invalid_option")
+
     def test_lock_is_independent_of_snapshot_input_order(self) -> None:
         snapshot = support.ecosystem_snapshot()
         reversed_snapshot = Snapshot(

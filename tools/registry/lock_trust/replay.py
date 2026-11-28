@@ -350,10 +350,16 @@ def lock_snapshot(
     dependency_groups: Iterable[str] | str = ("normal",),
     **solver_options: Any,
 ) -> Lockfile:
-    """Resolve requirements against a snapshot and return a signed lockfile."""
+    """Resolve requirements to an acyclic graph and return a signed lockfile."""
 
     from ..solver import solve
 
+    if solver_options.get("allow_cycles") is True:
+        raise _fail(
+            "lock creation requires an acyclic resolution",
+            "allow_cycles",
+            "invalid_option",
+        )
     groups = _normalize_groups(
         dependency_groups,
         include_dev=bool(solver_options.get("include_dev", False)),
