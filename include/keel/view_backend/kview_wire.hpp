@@ -12,28 +12,32 @@ namespace keel::view_backend {
 
 inline constexpr uint32_t kKviewMagic = 0x3157564b;
 inline constexpr uint16_t kKviewMajor = 1;
-inline constexpr uint16_t kKviewMinor = 0;
+inline constexpr uint16_t kKviewMinMinor = 0;
+inline constexpr uint16_t kKviewMinor = 1;
 inline constexpr uint32_t kKviewHeaderSize = 32;
 inline constexpr uint32_t kKviewDirectoryEntrySize = 16;
 inline constexpr uint32_t kKviewSectionAlignment = 4;
 inline constexpr uint32_t kKviewImportSize = 24;
 inline constexpr uint32_t kKviewProgramEntrySize = 12;
 inline constexpr uint32_t kKviewSourceMapEntrySize = 16;
+inline constexpr uint32_t kKviewAgentRecordSize = 32;
 
 enum RequiredFeature : uint32_t {
     FEAT_SSR_SECTION = 1u << 0,
     FEAT_SANDBOX_PKG = 1u << 1,
     FEAT_ED25519_SIGNED = 1u << 2,
     FEAT_EXPR_BYTECODE = 1u << 3,
+    FEAT_AGENT_SCHEMA = 1u << 4,
 };
 
 // The package envelope owns signature verification. KVW1 has no signature payload.
 inline constexpr uint32_t kSupportedKviewFeatures =
-    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE;
+    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE | FEAT_AGENT_SCHEMA;
 
 enum class SectionTag : uint32_t {
     STRP = 0x50525453, STYL = 0x4c595453, FIMP = 0x504d4946, CIMP = 0x504d4943,
     CHLD = 0x444c4843, PROG = 0x474f5250, HTML = 0x4c4d5448, SMAP = 0x50414d53,
+    AGNT = 0x544e4741,
 };
 
 struct KviewHeader {
@@ -96,6 +100,7 @@ struct KviewEncodeOptions {
     uint32_t required_features = 0;
     std::optional<KviewHtml> html;
     bool include_source_map = false;
+    bool require_agent_schema = false;
 };
 
 [[nodiscard]] constexpr uint32_t target_abi_id(uint8_t ptr_bytes) noexcept {
@@ -150,7 +155,7 @@ public:
 private:
     KviewModuleView() = default;
     KviewHeader header_{};
-    std::array<KviewSection, 8> sections_{};
+    std::array<KviewSection, 9> sections_{};
 };
 
 struct KviewProgram {
@@ -180,5 +185,92 @@ struct KviewChildRecord {
 [[nodiscard]] FieldImport read_kview_field(KviewCursor& cursor);
 [[nodiscard]] KviewCallbackRecord read_kview_callback(KviewCursor& cursor);
 [[nodiscard]] KviewChildRecord read_kview_child(KviewCursor& cursor);
+
+// AGNT starts with count fixed records, followed by one packed block per
+// record, in record order. The two offsets are relative to AGNT. Each block:
+//   section_list_idx -> {count:u32, STRP indices:u32[count]}
+//   {confirm:u32, shown:u32, domain:u8, reserved:u8, capabilities:u16,
+//    policies:u16, reserved:u16, file:u32, line:u32, col:u32, end_line:u32, end_col:u32}
+//   domain payload (NumericRange: 3 binary64s, ClosedItems: counted STRP list)
+//   extra policies {kind:u8, reserved:u8, reserved:u16, confirm:u32}[]
+//   capabilities {name:u32, flags:u16, policy_idx:u16}[]
+//   action_table_offset -> {name:u32, callback:u32, capability_idx:u16,
+//       policy_idx:u16, parameter_count:u16, reserved:u16, codecs:u16[]}[]
+// Reserved fields are zero. Binding refs pack the kind in bits 31:30 and a
+// STRP or FIMP index in bits 29:0. kNoIndex denotes absent optional bindings,
+// row text or source file. Absent source positions are zero. Policy index 0
+// denotes the node policy, extra policies are one-based. Capabilities are
+// zero-based with UINT16_MAX as the absent capability. There is no padding.
+struct KviewAgentRecord {
+    uint32_t template_id;
+    uint32_t structural_slot_id;
+    uint32_t kind_str_idx;
+    uint32_t label_prog_or_str;
+    uint32_t section_list_idx;
+    uint32_t row_slot_id;
+    uint16_t policy_and_flags; // Policy kind in low byte, agent flags in high byte.
+    uint16_t action_count;
+    uint32_t action_table_offset;
+};
+
+struct KviewAgentBinding {
+    AgentBindingKind kind;
+    uint32_t index;
+};
+
+struct KviewAgentPolicy {
+    AgentPolicyKind kind;
+    uint32_t confirm_ref;
+};
+
+struct KviewAgentCapability {
+    uint32_t name_str_idx;
+    uint16_t flags;
+    uint16_t policy_idx;
+};
+
+struct KviewAgentAction {
+    uint32_t name_str_idx;
+    uint32_t callback_idx;
+    uint16_t capability_idx;
+    uint16_t policy_idx;
+    std::vector<CodecId> parameters;
+};
+
+struct KviewAgentSourceSpan {
+    uint32_t file_str_idx;
+    uint32_t line, col, end_line, end_col;
+};
+
+struct KviewAgentNode {
+    KviewAgentRecord record;
+    std::vector<uint32_t> section_chain;
+    KviewAgentPolicy policy;
+    uint32_t shown_ref;
+    AgentValueDomainKind domain;
+    std::optional<AgentNumericRange> numeric_range;
+    std::vector<uint32_t> closed_items;
+    KviewAgentSourceSpan source_span;
+    std::vector<KviewAgentPolicy> policies;
+    std::vector<KviewAgentCapability> capabilities;
+    std::vector<KviewAgentAction> actions;
+};
+
+[[nodiscard]] KviewAgentRecord read_kview_agent_record(KviewCursor& cursor);
+[[nodiscard]] KviewAgentBinding read_kview_agent_binding(uint32_t ref);
+
+// Validates table boundaries and framing as each node is decoded. The
+// verifier additionally checks all referenced indices and contracts.
+class KviewAgentReader {
+public:
+    explicit KviewAgentReader(const KviewSection& section);
+    [[nodiscard]] KviewAgentNode read();
+    void finish() const;
+
+private:
+    size_t length_;
+    KviewCursor records_;
+    KviewCursor body_;
+};
 
 } // namespace keel::view_backend

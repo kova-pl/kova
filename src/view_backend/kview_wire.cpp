@@ -6,15 +6,18 @@
 #include <algorithm>
 #include <map>
 #include <tuple>
+#include <utility>
 
 namespace keel::view_backend {
 namespace {
 
 constexpr std::array kTags{
     SectionTag::STRP, SectionTag::STYL, SectionTag::FIMP, SectionTag::CIMP,
-    SectionTag::CHLD, SectionTag::PROG, SectionTag::HTML, SectionTag::SMAP,
+    SectionTag::CHLD, SectionTag::PROG, SectionTag::HTML, SectionTag::SMAP, SectionTag::AGNT,
 };
 constexpr size_t kRequiredSectionCount = 6;
+constexpr uint32_t kAgentBindingMask = (1u << 30) - 1;
+constexpr uint32_t kAgentTableHeaderSize = 36;
 using Bytes = std::vector<uint8_t>;
 
 uint32_t wire_size(uint64_t size) {
@@ -286,6 +289,106 @@ SectionData encode_html(StringPool& strings, const KviewHtml& html) {
     return data;
 }
 
+uint16_t agent_count(size_t count) {
+    if (count > UINT16_MAX) throw std::runtime_error("KVW1 AGNT table count exceeds u16");
+    return static_cast<uint16_t>(count);
+}
+
+uint32_t encode_agent_binding(StringPool& strings, const AgentBinding& binding) {
+    uint32_t index;
+    switch (binding.kind) {
+        case AgentBindingKind::StaticString:
+            if (binding.field_idx != kNoIndex) throw std::runtime_error("AGNT static binding has a field");
+            index = strings.intern(binding.text);
+            break;
+        case AgentBindingKind::Field: case AgentBindingKind::Signal:
+            if (!binding.text.empty()) throw std::runtime_error("AGNT dynamic binding has static text");
+            index = binding.field_idx;
+            break;
+        default: throw std::runtime_error("invalid AGNT binding kind");
+    }
+    if (index > kAgentBindingMask) throw std::runtime_error("KVW1 AGNT binding index exceeds 30 bits");
+    return (static_cast<uint32_t>(binding.kind) << 30) | index;
+}
+
+SectionData encode_agents(StringPool& strings, const std::vector<AgentNodeDescriptor>& nodes,
+                          bool include_source_map) {
+    SectionData data;
+    data.count = wire_size(nodes.size());
+    Bytes records;
+    const auto table_size = wire_size(uint64_t{data.count} * kKviewAgentRecordSize);
+    records.reserve(table_size);
+    auto& body = data.bytes;
+    body.resize(table_size);
+    const auto binding = [&](const std::optional<AgentBinding>& value) {
+        return value ? encode_agent_binding(strings, *value) : kNoIndex;
+    };
+    const auto string_list = [&](const std::vector<std::string>& list) {
+        write(body, wire_size(list.size()));
+        for (const auto& item : list) write(body, strings.intern(item));
+    };
+    for (const auto& node : nodes) {
+        write(records, node.template_id);
+        write(records, node.structural_slot_id);
+        write(records, strings.intern(node.component_kind));
+        write(records, encode_agent_binding(strings, node.label_expr));
+        write(records, wire_size(body.size()));
+        write(records, node.row_text_slot);
+        write(records, static_cast<uint8_t>(node.policy_kind));
+        write(records, node.agent_flags);
+        write(records, agent_count(node.actions.size()));
+
+        string_list(node.section_chain);
+        write(body, binding(node.confirm_expr));
+        write(body, binding(node.shown_predicate));
+        write(body, static_cast<uint8_t>(node.value_domain.kind));
+        write(body, uint8_t{0});
+        write(body, agent_count(node.capabilities.size()));
+        write(body, agent_count(node.policies.size()));
+        write(body, uint16_t{0});
+        const auto* span = include_source_map && node.source_span ? &*node.source_span : nullptr;
+        write(body, span ? strings.intern(span->file) : kNoIndex);
+        write(body, span ? span->line : 0u);
+        write(body, span ? span->col : 0u);
+        write(body, span ? span->end_line : 0u);
+        write(body, span ? span->end_col : 0u);
+
+        const auto& domain = node.value_domain;
+        if (domain.numeric_range.has_value() != (domain.kind == AgentValueDomainKind::NumericRange) ||
+            (!domain.closed_items.empty() && domain.kind != AgentValueDomainKind::ClosedItems))
+            throw std::runtime_error("KVW1 AGNT domain and payload disagree");
+        if (domain.numeric_range) {
+            write(body, domain.numeric_range->min_bits);
+            write(body, domain.numeric_range->max_bits);
+            write(body, domain.numeric_range->step_bits);
+        }
+        if (domain.kind == AgentValueDomainKind::ClosedItems) string_list(domain.closed_items);
+        for (const auto& policy : node.policies) {
+            write(body, static_cast<uint8_t>(policy.kind));
+            write(body, uint8_t{0});
+            write(body, uint16_t{0});
+            write(body, binding(policy.confirm_expr));
+        }
+        for (const auto& capability : node.capabilities) {
+            write(body, strings.intern(capability.name));
+            write(body, capability.flags);
+            write(body, capability.policy_idx);
+        }
+        write(records, wire_size(body.size()));
+        for (const auto& action : node.actions) {
+            write(body, strings.intern(action.name));
+            write(body, action.callback_idx);
+            write(body, action.capability_idx);
+            write(body, action.policy_idx);
+            write(body, agent_count(action.parameters.size()));
+            write(body, uint16_t{0});
+            for (const auto parameter : action.parameters) write(body, static_cast<uint16_t>(parameter));
+        }
+    }
+    std::ranges::copy(records, body.begin());
+    return data;
+}
+
 } // namespace
 
 uint64_t compute_state_layout_fingerprint(uint32_t abi, std::span<const FieldImport> fields) {
@@ -313,6 +416,17 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
         throw std::runtime_error("unsupported KVW1 required features");
     if (!options.html && (features & FEAT_SSR_SECTION))
         throw std::runtime_error("missing KVW1 HTML section");
+    const bool has_agents = !unit.agent_descriptors.empty();
+    if ((features & FEAT_AGENT_SCHEMA) && !options.require_agent_schema)
+        throw std::runtime_error("use require_agent_schema to require KVW1 AGNT");
+    if (options.require_agent_schema) {
+        if (!has_agents) throw std::runtime_error("missing KVW1 AGNT section");
+        features |= FEAT_AGENT_SCHEMA;
+    }
+    // Keep the original encoding for modules that use only v1.0 constructs.
+    const bool uses_new_roles = std::ranges::any_of(unit.callback_imports, [](const auto& callback) {
+        return callback.role >= CallbackRole::PureChangeValidator;
+    });
 
     StringPool strings;
     std::array<SectionData, kTags.size()> sections;
@@ -349,14 +463,15 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
         features |= FEAT_SSR_SECTION;
         sections[6] = encode_html(strings, *options.html);
     }
+    if (has_agents) sections[8] = encode_agents(strings, unit.agent_descriptors, options.include_source_map);
     sections[0] = strings.release();
 
     const auto count = static_cast<uint16_t>(
-        kRequiredSectionCount + options.html.has_value() + options.include_source_map);
+        kRequiredSectionCount + options.html.has_value() + options.include_source_map + has_agents);
     Bytes out;
     write(out, kKviewMagic);
     write(out, kKviewMajor);
-    write(out, kKviewMinor);
+    write(out, (has_agents || uses_new_roles) ? kKviewMinor : kKviewMinMinor);
     write(out, features);
     write(out, unit.target_abi_id);
     write(out, uint32_t{0}); // Patched total_byte_len.
@@ -367,7 +482,8 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
     size_t directory_offset = kKviewHeaderSize;
     for (size_t i = 0; i < sections.size(); ++i) {
         if ((kTags[i] == SectionTag::HTML && !options.html) ||
-            (kTags[i] == SectionTag::SMAP && !options.include_source_map)) continue;
+            (kTags[i] == SectionTag::SMAP && !options.include_source_map) ||
+            (kTags[i] == SectionTag::AGNT && !has_agents)) continue;
         const auto& section = sections[i];
         const auto offset = pad_section(out);
         patch_u32(out, directory_offset, static_cast<uint32_t>(kTags[i]));
@@ -401,42 +517,53 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
               cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
               cursor.read<uint64_t>(), cursor.read<uint16_t>(), cursor.read<uint16_t>()};
     if (header.magic != kKviewMagic || header.wire_major != kKviewMajor ||
-        header.wire_minor != kKviewMinor || header.reserved != 0)
+        header.wire_minor > kKviewMinor || header.reserved != 0)
         throw std::runtime_error("invalid KVW1 magic, version or reserved bits");
     if ((header.required_features & ~kSupportedKviewFeatures) != 0)
         throw std::runtime_error("unsupported KVW1 required features");
     if (!valid_target_abi_id(header.target_abi_id))
         throw std::runtime_error("invalid KVW1 target ABI");
     if (header.total_byte_len != bytes.size()) throw std::runtime_error("invalid KVW1 total length");
-    if (header.section_count < kRequiredSectionCount || header.section_count > kTags.size())
+    if (header.section_count < kRequiredSectionCount)
         throw std::runtime_error("invalid KVW1 section count");
     const auto directory_end = kKviewHeaderSize + header.section_count * kKviewDirectoryEntrySize;
     if (directory_end > bytes.size()) throw std::runtime_error("truncated KVW1 directory");
 
+    std::vector<KviewSection> directory;
+    directory.reserve(header.section_count);
     for (size_t i = 0; i < header.section_count; ++i) {
         const auto tag = static_cast<SectionTag>(cursor.read<uint32_t>());
         const auto offset = cursor.read<uint32_t>();
         const auto length = cursor.read<uint32_t>();
         const auto count = cursor.read<uint32_t>();
-        const auto it = std::ranges::find(kTags, tag);
-        if (it == kTags.end()) throw std::runtime_error("unknown KVW1 section tag");
-        auto& section = module.sections_[static_cast<size_t>(it - kTags.begin())];
-        if (section.offset != 0) throw std::runtime_error("duplicate KVW1 section");
         if (offset % kKviewSectionAlignment != 0 || offset < directory_end ||
             offset > bytes.size() || length > bytes.size() - offset)
             throw std::runtime_error("misaligned or out-of-bounds KVW1 section");
-        for (const auto& other : module.sections_) {
-            if (length != 0 && other.length != 0 && offset < other.offset + other.length &&
-                other.offset < offset + length)
-                throw std::runtime_error("overlapping KVW1 sections");
+        directory.push_back({tag, offset, length, count, bytes.subspan(offset, length)});
+    }
+    std::ranges::sort(directory, {}, &KviewSection::tag);
+    if (std::ranges::adjacent_find(directory, {}, &KviewSection::tag) != directory.end())
+        throw std::runtime_error("duplicate KVW1 section");
+    std::ranges::sort(directory, {}, &KviewSection::offset);
+    uint32_t previous_end = directory_end;
+    for (const auto& section : directory) {
+        if (section.length != 0) {
+            if (section.offset < previous_end) throw std::runtime_error("overlapping KVW1 sections");
+            previous_end = section.offset + section.length;
         }
-        section = {tag, offset, length, count, bytes.subspan(offset, length)};
+        const auto it = std::ranges::find(kTags, section.tag);
+        if (it != kTags.end()) module.sections_[static_cast<size_t>(it - kTags.begin())] = section;
     }
     for (size_t i = 0; i < kRequiredSectionCount; ++i) {
         if (module.sections_[i].offset == 0) throw std::runtime_error("missing KVW1 section");
     }
     if (module.section(SectionTag::HTML).has_value() != bool(header.required_features & FEAT_SSR_SECTION))
         throw std::runtime_error("KVW1 HTML feature and section disagree");
+    const bool has_agents = module.section(SectionTag::AGNT).has_value();
+    if ((header.required_features & FEAT_AGENT_SCHEMA) && !has_agents)
+        throw std::runtime_error("required KVW1 AGNT section is missing");
+    if (has_agents && header.wire_minor == kKviewMinMinor)
+        throw std::runtime_error("KVW1 AGNT requires wire version 1.1");
     return module;
 }
 
@@ -482,6 +609,112 @@ KviewChildRecord read_kview_child(KviewCursor& cursor) {
     const KviewChildRecord child{cursor.read<uint64_t>(), cursor.read<uint64_t>(), cursor.read<uint32_t>()};
     if (cursor.read<uint32_t>() != 0) throw std::runtime_error("nonzero KVW1 child reserved bits");
     return child;
+}
+
+KviewAgentRecord read_kview_agent_record(KviewCursor& cursor) {
+    return {cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
+            cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
+            cursor.read<uint16_t>(), cursor.read<uint16_t>(), cursor.read<uint32_t>()};
+}
+
+KviewAgentBinding read_kview_agent_binding(uint32_t ref) {
+    const auto kind = static_cast<AgentBindingKind>(ref >> 30);
+    if (kind > AgentBindingKind::Signal) throw std::runtime_error("invalid KVW1 AGNT binding kind");
+    return {kind, ref & kAgentBindingMask};
+}
+
+namespace {
+
+size_t agent_records_length(const KviewSection& section) {
+    constexpr auto min_node_size = kKviewAgentRecordSize + sizeof(uint32_t) + kAgentTableHeaderSize;
+    if (section.tag != SectionTag::AGNT || !section.count ||
+        section.count > section.bytes.size() / min_node_size)
+        throw std::runtime_error("invalid KVW1 AGNT record count or length");
+    return size_t{section.count} * kKviewAgentRecordSize;
+}
+
+void check_agent_count(const KviewCursor& cursor, uint32_t count, size_t width) {
+    if (count > cursor.remaining() / width) throw std::runtime_error("truncated KVW1 AGNT table");
+}
+
+std::vector<uint32_t> read_agent_string_list(KviewCursor& cursor) {
+    const auto count = cursor.read<uint32_t>();
+    check_agent_count(cursor, count, sizeof(uint32_t));
+    std::vector<uint32_t> values;
+    values.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) values.push_back(cursor.read<uint32_t>());
+    return values;
+}
+
+} // namespace
+
+KviewAgentReader::KviewAgentReader(const KviewSection& section)
+    : length_(section.bytes.size()), records_(section.bytes.first(agent_records_length(section))),
+      body_(section.bytes.subspan(records_.remaining())) {}
+
+KviewAgentNode KviewAgentReader::read() {
+    KviewAgentNode node{};
+    auto& record = node.record;
+    record = read_kview_agent_record(records_);
+    if (record.section_list_idx != length_ - body_.remaining())
+        throw std::runtime_error("invalid KVW1 AGNT section list offset");
+    node.section_chain = read_agent_string_list(body_);
+    node.policy = {static_cast<AgentPolicyKind>(record.policy_and_flags & 0xff), body_.read<uint32_t>()};
+    node.shown_ref = body_.read<uint32_t>();
+    node.domain = static_cast<AgentValueDomainKind>(body_.read<uint8_t>());
+    if (body_.read<uint8_t>() != 0) throw std::runtime_error("nonzero KVW1 AGNT domain reserved bits");
+    const auto capabilities = body_.read<uint16_t>();
+    const auto policies = body_.read<uint16_t>();
+    if (body_.read<uint16_t>() != 0) throw std::runtime_error("nonzero KVW1 AGNT header reserved bits");
+    node.source_span = {body_.read<uint32_t>(), body_.read<uint32_t>(), body_.read<uint32_t>(),
+                        body_.read<uint32_t>(), body_.read<uint32_t>()};
+    switch (node.domain) {
+        case AgentValueDomainKind::None: case AgentValueDomainKind::Bool: case AgentValueDomainKind::Text:
+            break;
+        case AgentValueDomainKind::NumericRange:
+            node.numeric_range = AgentNumericRange{body_.read<uint64_t>(), body_.read<uint64_t>(),
+                                                   body_.read<uint64_t>()};
+            break;
+        case AgentValueDomainKind::ClosedItems:
+            node.closed_items = read_agent_string_list(body_);
+            break;
+        default: throw std::runtime_error("invalid KVW1 AGNT value domain");
+    }
+
+    check_agent_count(body_, policies, 8);
+    node.policies.reserve(policies);
+    for (uint16_t i = 0; i < policies; ++i) {
+        const auto kind = static_cast<AgentPolicyKind>(body_.read<uint8_t>());
+        if (body_.read<uint8_t>() != 0 || body_.read<uint16_t>() != 0)
+            throw std::runtime_error("nonzero KVW1 AGNT policy reserved bits");
+        node.policies.push_back({kind, body_.read<uint32_t>()});
+    }
+    check_agent_count(body_, capabilities, 8);
+    node.capabilities.reserve(capabilities);
+    for (uint16_t i = 0; i < capabilities; ++i)
+        node.capabilities.push_back({body_.read<uint32_t>(), body_.read<uint16_t>(), body_.read<uint16_t>()});
+
+    if (record.action_table_offset != length_ - body_.remaining())
+        throw std::runtime_error("invalid KVW1 AGNT action table offset");
+    check_agent_count(body_, record.action_count, 16);
+    node.actions.reserve(record.action_count);
+    for (uint16_t i = 0; i < record.action_count; ++i) {
+        KviewAgentAction action{body_.read<uint32_t>(), body_.read<uint32_t>(),
+                                body_.read<uint16_t>(), body_.read<uint16_t>(), {}};
+        const auto parameters = body_.read<uint16_t>();
+        if (body_.read<uint16_t>() != 0) throw std::runtime_error("nonzero KVW1 AGNT action reserved bits");
+        check_agent_count(body_, parameters, sizeof(uint16_t));
+        action.parameters.reserve(parameters);
+        for (uint16_t j = 0; j < parameters; ++j)
+            action.parameters.push_back(static_cast<CodecId>(body_.read<uint16_t>()));
+        node.actions.push_back(std::move(action));
+    }
+    return node;
+}
+
+void KviewAgentReader::finish() const {
+    if (records_.remaining() != 0 || body_.remaining() != 0)
+        throw std::runtime_error("unclaimed KVW1 AGNT records or trailing bytes");
 }
 
 } // namespace keel::view_backend

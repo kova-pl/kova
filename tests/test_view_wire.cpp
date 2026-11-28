@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <source_location>
+#include <tuple>
 
 using namespace keel::view_backend;
 
@@ -312,6 +313,262 @@ void test_agent_hir_json() {
     check(serialize_view_hir_json(sample.unit) == original);
 }
 
+Fixture agent_fixture() {
+    auto sample = fixture();
+    auto& hir = sample.unit;
+    hir.field_imports.push_back({900, 5, GermanString24, 8, 40, 24});
+    hir.field_imports.push_back({900, 6, SignalHandle8, 8, 64, 8});
+    hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, hir.field_imports);
+    sample.registry.field_imports = hir.field_imports;
+    sample.registry.state_layout_fingerprint = hir.state_layout_fingerprint;
+    sample.registry.signal_value_codecs.emplace(std::pair{900, 6}, GermanString24);
+    hir.callback_imports.push_back({401, 402, CallbackRole::AgentActionEntry, true, "set_item"});
+    sample.registry.callback_imports.push_back({hir.callback_imports.back(), {GermanString24, Bool}, Bool});
+    hir.callback_imports.push_back({501, 502, CallbackRole::PureChangeValidator, true, "validate"});
+    sample.registry.callback_imports.push_back({hir.callback_imports.back(), {Bool}, Bool});
+
+    auto& select = hir.agent_descriptors.emplace_back();
+    select.template_id = 203;
+    select.structural_slot_id = 10;
+    select.component_kind = "select";
+    select.label_expr = {AgentBindingKind::Signal, {}, 5};
+    select.section_chain = {"通知设置", "邮件"};
+    select.row_text_slot = 11;
+    select.policy_kind = AgentPolicyKind::Confirm;
+    select.confirm_expr = AgentBinding{AgentBindingKind::Field, {}, 4};
+    select.agent_flags = FLAG_CLOSED_DOMAIN | FLAG_REVEALS_CHILDREN | FLAG_SHOWN_PREDICATE;
+    select.shown_predicate = AgentBinding{AgentBindingKind::Field, {}, 2};
+    select.value_domain = {AgentValueDomainKind::ClosedItems, std::nullopt, {"select", "off"}};
+    select.policies = {{AgentPolicyKind::Confirm, AgentBinding{AgentBindingKind::StaticString, "Apply?"}}};
+    select.capabilities = {{"preferences.write", 0, 1}};
+    select.actions = {{"select", 3, {GermanString24, Bool}, 0, 1},
+                      {"reset", 3, {GermanString24, Bool}, UINT16_MAX, 0}};
+    select.source_span = SourceSpan{"/keel-ws/ui/panel.keel", 12, 4, 98, 5};
+
+    auto& range = hir.agent_descriptors.emplace_back();
+    range.template_id = 203;
+    range.structural_slot_id = 11;
+    range.component_kind = "slider";
+    range.label_expr.text = "Volume";
+    range.value_domain = {AgentValueDomainKind::NumericRange,
+        AgentNumericRange{std::bit_cast<uint64_t>(0.0), std::bit_cast<uint64_t>(1.0),
+                          std::bit_cast<uint64_t>(0.125)}, {}};
+
+    for (const auto& [id, slot, policy, domain] : {
+             std::tuple{203u, 51u, AgentPolicyKind::Hidden, AgentValueDomainKind::None},
+             std::tuple{204u, 15u, AgentPolicyKind::Secret, AgentValueDomainKind::Text},
+             std::tuple{205u, 16u, AgentPolicyKind::Allow, AgentValueDomainKind::Bool}}) {
+        auto& node_desc = hir.agent_descriptors.emplace_back();
+        node_desc.template_id = id;
+        node_desc.structural_slot_id = slot;
+        node_desc.component_kind = "input";
+        node_desc.policy_kind = policy;
+        node_desc.value_domain.kind = domain;
+    }
+    hir.agent_descriptors[2].agent_flags = FLAG_VIRTUAL_SOURCE;
+    return sample;
+}
+
+// Simulate a v1.0 consumer whose directory parser tolerates newer minors and
+// skips unfamiliar optional tags. Its feature mask is still the v1.0 mask.
+std::span<const uint8_t> legacy_programs(std::span<const uint8_t> bytes) {
+    KviewCursor header(bytes);
+    if (header.read<uint32_t>() != kKviewMagic || header.read<uint16_t>() != 1) return {};
+    (void)header.read<uint16_t>();
+    constexpr uint32_t supported = FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE;
+    if (header.read<uint32_t>() & ~supported) return {};
+    (void)header.take(16);
+    const auto count = header.read<uint16_t>();
+    (void)header.read<uint16_t>();
+    std::span<const uint8_t> programs;
+    for (uint16_t i = 0; i < count; ++i) {
+        const auto tag = static_cast<SectionTag>(header.read<uint32_t>());
+        const auto offset = header.read<uint32_t>();
+        const auto size = header.read<uint32_t>();
+        (void)header.read<uint32_t>();
+        check(offset <= bytes.size() && size <= bytes.size() - offset);
+        if (tag == SectionTag::PROG) programs = bytes.subspan(offset, size);
+    }
+    return programs;
+}
+
+void test_agent_round_trip() {
+    const auto sample = agent_fixture();
+    KviewEncodeOptions options;
+    options.include_source_map = true;
+    options.html = KviewHtml{{"hello"}, {}};
+    const auto bytes = encode_kview_module(sample.unit, options);
+    const auto verified = verify_kview_module(bytes, sample.registry, true);
+    check(bool(verified), verified.diagnostic);
+    const auto& module = *verified.module;
+    check(module.header().wire_minor == 1 && module.header().section_count == 9);
+    check((module.header().required_features & FEAT_AGENT_SCHEMA) == 0);
+    const auto agnt = *module.section(SectionTag::AGNT);
+    check(agnt.count == sample.unit.agent_descriptors.size());
+    const auto pool = strings(bytes);
+    KviewAgentReader reader(agnt);
+    const auto select = reader.read();
+    check(select.record.template_id == 203 && select.record.structural_slot_id == 10);
+    check(select.record.section_list_idx == kKviewAgentRecordSize * agnt.count);
+    check(select.record.row_slot_id == 11 && select.record.action_count == 2);
+    check(select.record.policy_and_flags >> 8 ==
+          (FLAG_CLOSED_DOMAIN | FLAG_REVEALS_CHILDREN | FLAG_SHOWN_PREDICATE));
+    check(pool.at(select.record.kind_str_idx) == "select");
+    const auto label = read_kview_agent_binding(select.record.label_prog_or_str);
+    check(label.kind == AgentBindingKind::Signal && label.index == 5);
+    const auto confirm = read_kview_agent_binding(select.policy.confirm_ref);
+    check(select.policy.kind == AgentPolicyKind::Confirm &&
+          confirm.kind == AgentBindingKind::Field && confirm.index == 4);
+    const auto shown = read_kview_agent_binding(select.shown_ref);
+    check(shown.kind == AgentBindingKind::Field && shown.index == 2);
+    check(select.section_chain.size() == 2 && pool.at(select.section_chain[0]) == "通知设置" &&
+          pool.at(select.section_chain[1]) == "邮件");
+    check(select.domain == AgentValueDomainKind::ClosedItems && select.closed_items.size() == 2);
+    check(select.closed_items[0] == select.record.kind_str_idx && pool.at(select.closed_items[1]) == "off");
+    check(select.policies.size() == 1 && select.policies[0].kind == AgentPolicyKind::Confirm &&
+          pool.at(read_kview_agent_binding(select.policies[0].confirm_ref).index) == "Apply?");
+    check(select.capabilities.size() == 1 && select.capabilities[0].policy_idx == 1 &&
+          pool.at(select.capabilities[0].name_str_idx) == "preferences.write");
+    check(select.actions[0].name_str_idx == select.record.kind_str_idx &&
+          select.actions[0].callback_idx == 3 && select.actions[0].parameters == std::vector{GermanString24, Bool});
+    check(select.actions[0].capability_idx == 0 && select.actions[0].policy_idx == 1 &&
+          select.actions[1].capability_idx == UINT16_MAX && select.actions[1].policy_idx == 0);
+    check(pool.at(select.source_span.file_str_idx) == "/keel-ws/ui/panel.keel" &&
+          select.source_span.line == 12 && select.source_span.col == 4 &&
+          select.source_span.end_line == 98 && select.source_span.end_col == 5);
+    const auto range = reader.read();
+    check(range.domain == AgentValueDomainKind::NumericRange &&
+          range.numeric_range == sample.unit.agent_descriptors[1].value_domain.numeric_range);
+    check(pool.at(read_kview_agent_binding(range.record.label_prog_or_str).index) == "Volume");
+    check(range.policy.kind == AgentPolicyKind::Allow && range.policy.confirm_ref == kNoIndex);
+    for (size_t i = 2; i < sample.unit.agent_descriptors.size(); ++i) {
+        const auto node_desc = reader.read();
+        check(node_desc.policy.kind == sample.unit.agent_descriptors[i].policy_kind);
+        check(node_desc.domain == sample.unit.agent_descriptors[i].value_domain.kind);
+    }
+    reader.finish();
+
+    const auto old = fixture();
+    const auto v10 = encode_kview_module(old.unit);
+    check(KviewModuleView::read(v10).header().wire_minor == 0);
+    accepts(v10, old.registry);
+    check(std::ranges::equal(legacy_programs(bytes), module.section(SectionTag::PROG)->bytes));
+    auto v11 = old.unit;
+    v11.agent_descriptors.push_back(sample.unit.agent_descriptors[1]);
+    const auto optional = encode_kview_module(v11);
+    accepts(optional, old.registry);
+    check(std::ranges::equal(legacy_programs(v10), legacy_programs(optional)));
+    for (const auto tag : {SectionTag::PROG, SectionTag::CIMP})
+        check(std::ranges::equal(section(v10, tag).bytes, section(optional, tag).bytes));
+    const auto no_source_map = encode_kview_module(sample.unit);
+    KviewAgentReader stripped(section(no_source_map, SectionTag::AGNT));
+    check(stripped.read().source_span.file_str_idx == kNoIndex);
+    options.require_agent_schema = true;
+    const auto required = encode_kview_module(sample.unit, options);
+    check(KviewModuleView::read(required).header().required_features & FEAT_AGENT_SCHEMA);
+    check(legacy_programs(required).empty());
+    accepts(required, sample.registry, true);
+    throws([&] { (void)encode_kview_module(old.unit, options); });
+
+    auto unfamiliar = optional;
+    patch32(unfamiliar, directory_entry(optional, SectionTag::AGNT), 0x12345678);
+    accepts(unfamiliar, old.registry);
+}
+
+void test_agent_validation() {
+    auto sample = agent_fixture();
+    const auto bytes = encode_kview_module(sample.unit);
+    const auto agnt = section(bytes, SectionTag::AGNT);
+    const auto entry = directory_entry(bytes, SectionTag::AGNT);
+    KviewAgentReader reader(agnt);
+    const auto first = reader.read().record;
+    const size_t record = agnt.offset;
+    const size_t list = record + first.section_list_idx;
+    const size_t policy = list + 12;
+    const size_t capability = record + first.action_table_offset - 8;
+    const size_t action = record + first.action_table_offset;
+    const auto& registry = sample.registry;
+    const auto check_word = [&](size_t offset, uint32_t value, std::string_view diagnostic) {
+        auto bad = bytes;
+        patch32(bad, offset, value);
+        rejects(bad, registry, diagnostic);
+    };
+    const auto check_byte = [&](size_t offset, uint8_t value, std::string_view diagnostic) {
+        auto bad = bytes;
+        bad.at(offset) = value;
+        rejects(bad, registry, diagnostic);
+    };
+    check_byte(6, 0, "requires wire version 1.1");
+    check_word(entry + 12, UINT32_MAX, "AGNT record count");
+    check_word(record, UINT32_MAX, "unknown KVW1 AGNT template");
+    check_word(record + 4, 15, "unknown KVW1 AGNT template or structural slot");
+    check_word(record + kKviewAgentRecordSize + 4, 10, "duplicate KVW1 AGNT descriptor");
+    check_word(record + 8, UINT32_MAX, "AGNT string index");
+    check_word(record + 12, 0x3fffffff, "binding string index");
+    check_word(record + 12, 0x40000000, "binding codec mismatch");
+    check_word(record + 12, 0xbfffffff, "binding field index");
+    check_word(record + 12, 0xc0000000, "binding kind");
+    check_word(record + 16, UINT32_MAX, "section list offset");
+    check_word(record + 20, 12, "AGNT row slot");
+    check_byte(record + 24, 4, "policy kind");
+    check_byte(record + 25, 0x80, "node flags");
+    check_byte(record + 25, 0, "shown binding and flag disagree");
+    check_word(record + 28, UINT32_MAX, "action table offset");
+    check_word(list, UINT32_MAX, "truncated KVW1 AGNT table");
+    check_word(list + 4, UINT32_MAX, "AGNT string index");
+    check_word(policy, kNoIndex, "confirm binding disagree");
+    check_word(policy, 0x40000002, "binding codec mismatch");
+    check_word(policy + 4, 0x40000004, "binding codec mismatch");
+    check_byte(policy + 8, 0xff, "value domain");
+    check_byte(policy + 9, 1, "domain reserved bits");
+    check_word(capability, UINT32_MAX, "AGNT string index");
+    check_byte(capability + 4, 1, "capability flags");
+    check_byte(capability + 6, 2, "capability policy index");
+    check_word(action, UINT32_MAX, "AGNT string index");
+    check_word(action + 4, UINT32_MAX, "AGNT callback index");
+    check_word(action + 4, 2, "unauthorized KVW1 AGNT action role");
+    check_word(action + 4, 4, "unauthorized KVW1 AGNT action role");
+    check_byte(action + 8, 1, "action capability index");
+    check_byte(action + 10, 2, "action policy index");
+    check_byte(action + 14, 1, "action reserved bits");
+    check_byte(action + 16, static_cast<uint8_t>(I64), "action parameter codecs mismatch");
+
+    auto bad = bytes;
+    bad.push_back(0);
+    patch32(bad, 16, static_cast<uint32_t>(bad.size()));
+    patch32(bad, entry + 8, agnt.length + 1);
+    rejects(bad, registry, "trailing bytes");
+    for (uint32_t length = 0; length < agnt.length; ++length) {
+        bad = bytes;
+        bad.resize(agnt.offset + length);
+        patch32(bad, 16, static_cast<uint32_t>(bad.size()));
+        patch32(bad, entry + 8, length);
+        rejects(bad, registry, "");
+    }
+    auto no_agent_authority = registry;
+    no_agent_authority.callback_imports[3].import.package_callable = false;
+    rejects(bytes, no_agent_authority, "private to the host", true);
+    no_agent_authority.callback_imports.erase(no_agent_authority.callback_imports.begin() + 3);
+    rejects(bytes, no_agent_authority, "unauthorized KVW1 callback import");
+    const auto base = fixture();
+    bad = encode_kview_module(base.unit);
+    patch32(bad, 8, FEAT_EXPR_BYTECODE | FEAT_AGENT_SCHEMA);
+    rejects(bad, base.registry, "required KVW1 AGNT section is missing");
+    auto& hir = sample.unit;
+    hir.templates[0].nodes[1].rx_bindings[0].expression = {
+        constant(GermanString24), constant(Bool), op(ExprOp::DispatchThunk, 3), op(ExprOp::ToString),
+    };
+    rejects(encode_kview_module(hir), registry, "agent callback dispatched as a thunk");
+    hir.agent_descriptors.clear();
+    hir.templates[0].nodes[1].rx_bindings.clear();
+    const auto roles_only = encode_kview_module(hir);
+    check(KviewModuleView::read(roles_only).header().wire_minor == 1);
+    accepts(roles_only, registry);
+    bad = roles_only;
+    bad[6] = 0;
+    rejects(bad, registry, "invalid KVW1 callback role");
+}
+
 void test_json_and_digests() {
     check(compute_view_hir_digest(ViewHirUnit{}) ==
           "a632333d94b52a32ec8a00334ba95cf7772bf6023cd78445697e69707cb27462");
@@ -378,7 +635,7 @@ void test_header_and_directory() {
     bad[4] = 2;
     rejects(bad, registry, "version");
     bad = original;
-    bad[6] = 1;
+    bad[6] = 2;
     rejects(bad, registry, "version");
     bad = original;
     bad[31] = 1;
@@ -405,7 +662,7 @@ void test_header_and_directory() {
     rejects(bad, registry, "duplicate KVW1 section");
     bad = original;
     patch32(bad, entry, 0xdeadbeef);
-    rejects(bad, registry, "unknown KVW1 section");
+    rejects(bad, registry, "missing KVW1 section");
     bad = original;
     patch32(bad, entry + 4, section(original, SectionTag::STRP).offset);
     rejects(bad, registry, "overlapping");
@@ -694,6 +951,8 @@ int main(int argc, char** argv) {
     check(argc == 1, "expected --round-trip <file>");
     test_round_trip();
     test_agent_hir_json();
+    test_agent_round_trip();
+    test_agent_validation();
     test_json_and_digests();
     test_header_and_directory();
     test_authority();

@@ -33,6 +33,8 @@ struct KviewVerificationResult {
 
 // Success returns a view borrowing bytes. A mixed-module host must also apply
 // its runtime depth budget when linking and invoking imported child views.
+// AGNT is verified whenever present, including at native loads. Action
+// signatures come from the host registry, alongside the other CIMP contracts.
 [[nodiscard]] KviewVerificationResult verify_kview_module(
     std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode);
 

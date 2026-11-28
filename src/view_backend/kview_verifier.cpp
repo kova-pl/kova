@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <set>
 #include <tuple>
 
@@ -128,7 +129,8 @@ std::vector<ResolvedField> verify_fields(const KviewSection& section, const View
 }
 
 std::vector<const CallbackContract*> verify_callbacks(
-    const KviewSection& section, const ViewHostRegistry& registry, uint32_t string_count, bool sandbox) {
+    const KviewSection& section, const ViewHostRegistry& registry, uint32_t string_count, bool sandbox,
+    uint16_t wire_minor) {
     check_record_size(section, kKviewImportSize);
     std::map<CallbackKey, const CallbackContract*> allowed;
     for (const auto& callback : registry.callback_imports) {
@@ -144,7 +146,9 @@ std::vector<const CallbackContract*> verify_callbacks(
     for (uint32_t i = 0; i < section.count; ++i) {
         const auto callback = read_kview_callback(cursor);
         check_index(callback.name_str_idx, string_count, "KVW1 callback name index out of bounds");
-        require(callback.role <= CallbackRole::PackageHostFn, "invalid KVW1 callback role");
+        const auto max_role = wire_minor == kKviewMinMinor ? CallbackRole::PackageHostFn
+                                                          : CallbackRole::AgentActionEntry;
+        require(callback.role <= max_role, "invalid KVW1 callback role");
         const auto host = allowed.find({callback.callback_id, callback.signature_id, callback.role});
         require(host != allowed.end(), "unauthorized KVW1 callback import");
         const auto& contract = *host->second;
@@ -231,6 +235,17 @@ struct TemplateInfo {
     std::vector<TemplateEdge> calls;
 };
 
+enum class SlotUse : uint8_t { Structural, Text, Descriptor, RowText };
+
+struct AgentSlot {
+    uint64_t key;
+    SlotUse use;
+};
+
+uint64_t slot_key(uint32_t template_id, uint32_t slot) {
+    return (uint64_t{template_id} << 32) | slot;
+}
+
 struct ProgramContext {
     uint32_t strings;
     uint32_t styles;
@@ -243,8 +258,8 @@ struct ProgramContext {
 class ProgramVerifier {
 public:
     ProgramVerifier(const ProgramContext& context, const std::map<uint32_t, size_t>& ids,
-                    SourceMapVerifier& source_map)
-        : context_(context), ids_(ids), source_map_(source_map) {}
+                    SourceMapVerifier& source_map, std::vector<AgentSlot>* agent_slots)
+        : context_(context), ids_(ids), source_map_(source_map), agent_slots_(agent_slots) {}
 
     void verify(TemplateInfo& view) {
         KviewCursor cursor(view.program.bytes);
@@ -255,7 +270,7 @@ public:
             if (opcode != OpenNode) require(depth_ != 0, "KVW1 instruction outside a node");
             switch (opcode) {
                 case OpenNode:
-                    open_node(cursor);
+                    open_node(cursor, view.program.template_id);
                     view.depth = std::max(view.depth, depth_);
                     break;
                 case CloseNode:
@@ -302,6 +317,7 @@ private:
     const ProgramContext& context_;
     const std::map<uint32_t, size_t>& ids_;
     SourceMapVerifier& source_map_;
+    std::vector<AgentSlot>* agent_slots_;
     uint32_t depth_ = 0;
     std::vector<CodecId> stack_;
     std::set<uint32_t> slots_;
@@ -324,19 +340,21 @@ private:
         require(stack_.empty(), "unbalanced KVW1 expression stack");
     }
 
-    void slot(KviewCursor& cursor) {
-        require(slots_.insert(cursor.read<uint32_t>()).second, "duplicate KVW1 structural slot");
+    void slot(KviewCursor& cursor, uint32_t template_id, SlotUse use) {
+        const auto id = cursor.read<uint32_t>();
+        require(slots_.insert(id).second, "duplicate KVW1 structural slot");
+        if (agent_slots_) agent_slots_->push_back({slot_key(template_id, id), use});
     }
 
-    void open_node(KviewCursor& cursor) {
+    void open_node(KviewCursor& cursor, uint32_t template_id) {
         require_empty_stack();
         require(++depth_ <= kMaxViewDepth, "KVW1 nesting depth exceeds 1024");
-        require(cursor.read<uint8_t>() <= static_cast<uint8_t>(PrimitiveKind::Overlay),
-                "unknown KVW1 primitive");
+        const auto primitive = static_cast<PrimitiveKind>(cursor.read<uint8_t>());
+        require(primitive <= PrimitiveKind::Overlay, "unknown KVW1 primitive");
         require(cursor.read<uint8_t>() <= static_cast<uint8_t>(DirtyTier::DIRTY_TREE),
                 "unknown KVW1 node dirty tier");
         require((cursor.read<uint8_t>() & ~kBoundaryMask) == 0, "invalid KVW1 boundary flags");
-        slot(cursor);
+        slot(cursor, template_id, primitive == PrimitiveKind::Text ? SlotUse::Text : SlotUse::Structural);
         const auto style = cursor.read<uint32_t>();
         if (style != kNoIndex) check_index(style, context_.styles, "KVW1 style index out of bounds");
     }
@@ -353,7 +371,7 @@ private:
         require_empty_stack();
         require(cursor.read<uint8_t>() == static_cast<uint8_t>(DirtyTier::DIRTY_TREE),
                 "incorrect KVW1 structural dirty tier");
-        slot(cursor);
+        slot(cursor, view.program.template_id, SlotUse::Structural);
         const auto target = cursor.read<uint32_t>();
         if (opcode == InvokeChild) {
             check_index(target, context_.children, "KVW1 child view index out of bounds");
@@ -397,6 +415,8 @@ private:
                 const auto& contract = callback(cursor);
                 require(contract.import.role != CallbackRole::EventVoid,
                         "KVW1 event callback dispatched as a thunk");
+                require(contract.import.role <= CallbackRole::PackageHostFn,
+                        "KVW1 agent callback dispatched as a thunk");
                 for (auto it = contract.parameters.rbegin(); it != contract.parameters.rend(); ++it)
                     pop(*it);
                 if (contract.result) push(*contract.result);
@@ -468,7 +488,7 @@ void verify_template_graph(std::vector<TemplateInfo>& templates) {
 }
 
 void verify_programs(const KviewSection& section, const ProgramContext& context,
-                     SourceMapVerifier& source_map) {
+                     SourceMapVerifier& source_map, std::vector<AgentSlot>* agent_slots) {
     require(section.count != 0 && section.count <= section.length / kKviewProgramEntrySize,
             "invalid KVW1 program table size");
     std::vector<TemplateInfo> templates;
@@ -485,9 +505,123 @@ void verify_programs(const KviewSection& section, const ProgramContext& context,
         next_offset += program.bytes.size();
     }
     require(next_offset == section.length, "unclaimed KVW1 program bytes");
-    for (auto& view : templates) ProgramVerifier(context, ids, source_map).verify(view);
+    for (auto& view : templates) ProgramVerifier(context, ids, source_map, agent_slots).verify(view);
     source_map.finish();
     verify_template_graph(templates);
+}
+
+// Join AGNT references to verified structural slots in linear time. Eight
+// radix passes over fixed-width keys also bound work for hostile slot IDs.
+void verify_agent_slots(std::vector<AgentSlot>& slots) {
+    std::vector<AgentSlot> scratch(slots.size());
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        std::array<size_t, 256> offsets{};
+        const auto digit = [shift](const AgentSlot& slot) { return (slot.key >> shift) & 0xff; };
+        for (const auto& slot : slots) ++offsets[digit(slot)];
+        size_t start = 0;
+        for (auto& offset : offsets) {
+            const auto count = offset;
+            offset = start;
+            start += count;
+        }
+        for (const auto& slot : slots) scratch[offsets[digit(slot)]++] = slot;
+        slots.swap(scratch);
+    }
+    for (size_t i = 0; i < slots.size();) {
+        const auto key = slots[i].key;
+        bool structural = false, text = false, descriptor = false, row_text = false;
+        do {
+            switch (slots[i].use) {
+                case SlotUse::Structural: structural = true; break;
+                case SlotUse::Text: structural = text = true; break;
+                case SlotUse::Descriptor:
+                    require(!descriptor, "duplicate KVW1 AGNT descriptor");
+                    descriptor = true;
+                    break;
+                case SlotUse::RowText: row_text = true; break;
+            }
+            ++i;
+        } while (i < slots.size() && slots[i].key == key);
+        require(!descriptor || structural, "unknown KVW1 AGNT template or structural slot");
+        require(!row_text || text, "unknown or non-Text KVW1 AGNT row slot");
+    }
+}
+
+void verify_agent_binding(uint32_t ref, CodecId expected, const ProgramContext& context) {
+    const auto binding = read_kview_agent_binding(ref);
+    if (binding.kind == AgentBindingKind::StaticString) {
+        require(expected == GermanString24, "KVW1 AGNT binding codec mismatch");
+        check_index(binding.index, context.strings, "KVW1 AGNT binding string index out of bounds");
+        return;
+    }
+    check_index(binding.index, context.fields.size(), "KVW1 AGNT binding field index out of bounds");
+    const auto& field = context.fields[binding.index];
+    const bool matches = binding.kind == AgentBindingKind::Field ? field.codec == expected
+        : field.codec == SignalHandle8 && field.signal_codec == expected;
+    require(matches, "KVW1 AGNT binding codec mismatch");
+}
+
+void verify_agent_policy(const KviewAgentPolicy& policy, const ProgramContext& context) {
+    require(policy.kind <= AgentPolicyKind::Hidden, "invalid KVW1 AGNT policy kind");
+    const bool confirm = policy.kind == AgentPolicyKind::Confirm;
+    require(confirm == (policy.confirm_ref != kNoIndex), "KVW1 AGNT policy and confirm binding disagree");
+    if (confirm) verify_agent_binding(policy.confirm_ref, GermanString24, context);
+}
+
+void verify_agents(const KviewSection& section, const ProgramContext& context,
+                   std::vector<AgentSlot>& slots) {
+    constexpr uint8_t known_flags = FLAG_CLOSED_DOMAIN | FLAG_REVEALS_CHILDREN |
+                                    FLAG_SHOWN_PREDICATE | FLAG_VIRTUAL_SOURCE;
+    const auto string_index = [&](uint32_t index) {
+        check_index(index, context.strings, "KVW1 AGNT string index out of bounds");
+    };
+    KviewAgentReader reader(section);
+    for (uint32_t i = 0; i < section.count; ++i) {
+        const auto node = reader.read();
+        const auto& record = node.record;
+        slots.push_back({slot_key(record.template_id, record.structural_slot_id), SlotUse::Descriptor});
+        if (record.row_slot_id != kNoIndex)
+            slots.push_back({slot_key(record.template_id, record.row_slot_id), SlotUse::RowText});
+        const auto flags = record.policy_and_flags >> 8;
+        require((flags & ~known_flags) == 0, "invalid KVW1 AGNT node flags");
+        string_index(record.kind_str_idx);
+        verify_agent_binding(record.label_prog_or_str, GermanString24, context);
+        for (const auto index : node.section_chain) string_index(index);
+        verify_agent_policy(node.policy, context);
+        const bool has_shown = node.shown_ref != kNoIndex;
+        require(has_shown == bool(flags & FLAG_SHOWN_PREDICATE), "KVW1 AGNT shown binding and flag disagree");
+        if (has_shown) verify_agent_binding(node.shown_ref, Bool, context);
+        if (const auto& range = node.numeric_range) {
+            const auto min = std::bit_cast<double>(range->min_bits);
+            const auto max = std::bit_cast<double>(range->max_bits);
+            const auto step = std::bit_cast<double>(range->step_bits);
+            require(std::isfinite(min) && std::isfinite(max) && std::isfinite(step) &&
+                    min <= max && step > 0, "invalid KVW1 AGNT numeric range");
+        }
+        for (const auto index : node.closed_items) string_index(index);
+        const auto& span = node.source_span;
+        if (span.file_str_idx != kNoIndex) string_index(span.file_str_idx);
+        else require(!(span.line || span.col || span.end_line || span.end_col),
+                     "invalid KVW1 AGNT absent source span");
+        for (const auto& policy : node.policies) verify_agent_policy(policy, context);
+        for (const auto& capability : node.capabilities) {
+            string_index(capability.name_str_idx);
+            require(capability.flags == 0, "invalid KVW1 AGNT capability flags");
+            require(capability.policy_idx <= node.policies.size(), "invalid KVW1 AGNT capability policy index");
+        }
+        for (const auto& action : node.actions) {
+            string_index(action.name_str_idx);
+            check_index(action.callback_idx, context.callbacks.size(), "KVW1 AGNT callback index out of bounds");
+            const auto& callback = *context.callbacks[action.callback_idx];
+            require(callback.import.role == CallbackRole::AgentActionEntry, "unauthorized KVW1 AGNT action role");
+            require(callback.parameters == action.parameters, "KVW1 AGNT action parameter codecs mismatch");
+            require(action.capability_idx == UINT16_MAX || action.capability_idx < node.capabilities.size(),
+                    "invalid KVW1 AGNT action capability index");
+            require(action.policy_idx <= node.policies.size(), "invalid KVW1 AGNT action policy index");
+        }
+    }
+    reader.finish();
+    verify_agent_slots(slots);
 }
 
 } // namespace
@@ -508,13 +642,16 @@ KviewVerificationResult verify_kview_module(
         verify_styles(styles, strings.count);
         const auto fields = verify_fields(*module.section(SectionTag::FIMP), registry);
         const auto callbacks = verify_callbacks(
-            *module.section(SectionTag::CIMP), registry, strings.count, sandbox);
+            *module.section(SectionTag::CIMP), registry, strings.count, sandbox, header.wire_minor);
         verify_children(children, registry, strings.count);
         if (const auto html = module.section(SectionTag::HTML)) verify_html(*html, strings.count);
         SourceMapVerifier source_map(module.section(SectionTag::SMAP), strings.count);
-        verify_programs(*module.section(SectionTag::PROG),
-                        {strings.count, styles.count, children.count, fields, callbacks,
-                         bool(header.required_features & FEAT_EXPR_BYTECODE)}, source_map);
+        const ProgramContext context{strings.count, styles.count, children.count, fields, callbacks,
+                                     bool(header.required_features & FEAT_EXPR_BYTECODE)};
+        const auto agents = module.section(SectionTag::AGNT);
+        std::vector<AgentSlot> agent_slots;
+        verify_programs(*module.section(SectionTag::PROG), context, source_map, agents ? &agent_slots : nullptr);
+        if (agents) verify_agents(*agents, context, agent_slots);
         return {module, {}};
     } catch (const std::runtime_error& error) {
         return {std::nullopt, error.what()};
