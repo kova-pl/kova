@@ -1,0 +1,335 @@
+package keelc_stage1
+
+import std.collections
+import kir_cgu
+import kir_text
+
+fn kir_test_expect(condition: bool) {
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn kir_test_module() -> KirModule {
+    return kir_module("kir_test", KirTarget {
+        triple: "aarch64-apple-darwin", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "test",
+    })
+}
+
+fn kir_test_symbol(name: String, namespace: i64) -> SymbolId {
+    return SymbolId { package_name: "kir_test", path: name, namespace: namespace }
+}
+
+fn kir_test_int(types: KirTypeTable) -> TypeId {
+    let mut ty = kir_type(KIR_T_INT)
+    ty.signed = true
+    ty.bits = 64
+    return kir_intern_type(types, ty)
+}
+
+fn kir_test_decl(name: String, kind: i64, result: TypeId) -> KirDecl {
+    let mut decl = kir_decl(kir_test_symbol(name, KIR_SYMBOL_VALUE), name, kind)
+    decl.signature.result = result
+    if kind == KIR_DECL_EXTERN { decl.linkage = KIR_LINK_EXTERNAL }
+    return decl
+}
+
+fn kir_test_unary(cfg: KirCfg, block: KirBlockId, opcode: i64, ty: TypeId, input: KirOperand) -> KirOperand {
+    let inst = kir_instruction(opcode)
+    inst.operands.push(input)
+    return kir_emit_value(cfg, block, inst, KirValue { ty: ty })
+}
+
+fn kir_test_return(cfg: KirCfg, block: KirBlockId, value: KirOperand) {
+    let exit = KirExit { reason: KIR_EXIT_RETURN }
+    kir_test_expect(kir_terminate(cfg, block, kir_exit_term(exit, value, KirSpan {})))
+}
+
+fn kir_test_program(mod: KirModule, decl: KirDecl, cfg: KirCfg) -> KirProgram {
+    let program = kir_program(mod)
+    kir_test_expect(kir_add_decl(mod, decl))
+    kir_test_expect(kir_add_body(program, KirBody { symbol: decl.symbol, cfg: cfg }))
+    return program
+}
+
+test "record and enum layouts bound and align their storage" {
+    let types = kir_type_table()
+    let int = kir_test_int(types)
+    let mut record = kir_type(KIR_T_RECORD)
+    record.symbol = kir_test_symbol("Pair", KIR_SYMBOL_TYPE)
+    record.fields.push(KirField { name: "first", ty: int })
+    record.fields.push(KirField { name: "second", ty: int })
+    let pair = kir_intern_type(types, record)
+    let mut layout = kir_layout()
+    layout.size = 8
+    layout.align = 8
+    layout.offsets.push(0)
+    layout.offsets.push(8)
+    kir_test_expect(!kir_set_layout(types, pair, layout))
+    layout.size = 16
+    kir_test_expect(kir_set_layout(types, pair, layout))
+
+    layout = kir_layout()
+    layout.size = 24
+    layout.align = 8
+    layout.offsets.push(0)
+    layout.offsets.push(4)
+    kir_test_expect(!kir_set_layout(types, pair, layout))
+    kir_test_expect(layout.offsets.set(1, 9))
+    kir_test_expect(!kir_set_layout(types, pair, layout))
+    layout.repr = KIR_REPR_PACKED
+    layout.align = 1
+    kir_test_expect(kir_set_layout(types, pair, layout))
+
+    let mut en = kir_type(KIR_T_ENUM)
+    en.symbol = kir_test_symbol("Tagged", KIR_SYMBOL_TYPE)
+    let fields = Vec[KirField].new()
+    fields.push(KirField { name: "value", ty: int })
+    en.variants.push(KirVariant { name: "Value", fields: fields })
+    let tagged = kir_intern_type(types, en)
+    layout = kir_layout()
+    layout.size = 16
+    layout.align = 8
+    let arm = Vec[i64].new()
+    arm.push(0)
+    layout.variants.push(arm)
+    kir_test_expect(!kir_set_layout(types, tagged, layout))
+    kir_test_expect(arm.set(0, 8))
+    layout.size = 8
+    kir_test_expect(!kir_set_layout(types, tagged, layout))
+    layout.size = 16
+    kir_test_expect(kir_set_layout(types, tagged, layout))
+}
+
+test "opaque and dyn types preserve lifetime capabilities" {
+    let types = kir_type_table()
+    let str = kir_intern_type(types, kir_type(KIR_T_STRING))
+    let mut opaque = kir_type(KIR_T_OPAQUE)
+    opaque.symbol = kir_test_symbol("Opaque", KIR_SYMBOL_TYPE)
+    opaque.representation = str
+    let id = kir_intern_type(types, opaque)
+    assert_eq(kir_type_facts(types, id), KIR_CAP_BUFFER)
+    let mut dyn_ty = kir_type(KIR_T_DYN)
+    dyn_ty.symbol = kir_test_symbol("Trait", KIR_SYMBOL_TRAIT)
+    let local = kir_intern_type(types, dyn_ty)
+    dyn_ty.capabilities = KIR_CAP_MODE_CROSSING
+    let crossing = kir_intern_type(types, dyn_ty)
+    kir_test_expect(!kir_type_eq(local, crossing))
+    kir_test_expect(!kir_evacuable(kir_type_facts(types, local)))
+    kir_test_expect(kir_evacuable(kir_type_facts(types, crossing)))
+}
+
+fn kir_test_evacuate(in_active_region: bool) -> bool {
+    let mod = kir_test_module()
+    let cfg = kir_cfg()
+    let mem = kir_intern_type(mod.types, kir_type(KIR_T_MEM))
+    let str = kir_intern_type(mod.types, kir_type(KIR_T_STRING))
+    let manager = kir_add_parameter(cfg, cfg.entry, KirValue { ty: mem })
+    let region = kir_add_region(cfg, KirRegion { manager: manager, kind: KIR_REGION_LOCAL_MUT })
+    let source_region = if in_active_region { region } else { KirRegionId {} }
+    let source = kir_new_value(cfg, KirValue { ty: str, region: source_region })
+    let mut evac = kir_instruction(KIR_OP_EVACUATE)
+    evac.manager = manager
+    evac.region = region
+    evac.copies_buffers = true
+    evac.operands.push(kir_operand(source, str))
+    evac.result = kir_new_value(cfg, KirValue { ty: str })
+    evac.ty = str
+    let ctx = KirUses {
+        mod: mod, cfg: cfg, dominators: kir_fill_i64(1, 0), predecessors: kir_cfg_predecessors(cfg),
+        defs: KirDefinitions { block: kir_fill_i64(3, 0), position: kir_fill_i64(3, -1) },
+    }
+    return kir_op_region_valid(ctx, evac, region, cfg.entry.slot, 0)
+}
+
+test "evacuation requires a source owned by the active region" {
+    kir_test_expect(kir_test_evacuate(true))
+    kir_test_expect(!kir_test_evacuate(false))
+}
+
+fn kir_test_cleanup_return(tag: i64, unknown: bool, reason: i64) -> KirVerification {
+    let mod = kir_test_module()
+    let int = kir_test_int(mod.types)
+    let boolean = kir_intern_type(mod.types, kir_type(KIR_T_BOOL))
+    let void_ty = kir_intern_type(mod.types, kir_type(KIR_T_VOID))
+    let result_ty = kir_type(KIR_T_RESULT)
+    result_ty.args.push(int)
+    result_ty.args.push(int)
+    let result = kir_intern_type(mod.types, result_ty)
+    let cleanup = kir_test_decl("cleanup", KIR_DECL_EXTERN, void_ty)
+    kir_test_expect(kir_add_decl(mod, cleanup))
+    let decl = kir_test_decl("return_result", KIR_DECL_FUNCTION, result)
+    decl.signature.params.push(result)
+    let cfg = kir_cfg()
+    let root = KirScopeId { slot: 0 }
+    let scope = kir_add_scope(cfg, KirScope { parent: root })
+    let with_cleanup = kir_add_block(cfg, scope, KirCleanupId {}, KirSpan {})
+    let sibling = kir_add_block(cfg, root, KirCleanupId {}, KirSpan {})
+    let input = kir_operand(kir_add_parameter(cfg, cfg.entry, KirValue { ty: result }), result)
+    let mut branch = kir_term(KIR_TERM_BRANCH, KirSpan {})
+    branch.value = kir_literal(boolean, KirConstant { kind: KIR_CONST_BOOL, lo: 1 })
+    branch.first.push(kir_edge(with_cleanup))
+    branch.first.push(kir_edge(sibling))
+    kir_test_expect(kir_terminate(cfg, cfg.entry, branch))
+    kir_test_return(cfg, sibling, kir_test_unary(cfg, sibling, KIR_OP_COPY, result, input))
+    let stack = kir_register_cleanup(cfg, with_cleanup, KirCleanup {
+        kind: KIR_CLEANUP_ERRDEFER, scope: scope, callee: cleanup.symbol, captures: Vec[KirOperand].new(),
+    })
+    let mut wrap = kir_instruction(KIR_OP_WRAP)
+    wrap.index = tag
+    wrap.operands.push(kir_literal(int, KirConstant { kind: KIR_CONST_INT, lo: 7 }))
+    let wrapped = kir_emit_value(cfg, with_cleanup, wrap, KirValue { ty: result })
+    let copied = kir_test_unary(cfg, with_cleanup, KIR_OP_COPY, result, if unknown { input } else { wrapped })
+    let join = kir_add_block(cfg, scope, stack, KirSpan {})
+    let phi = kir_operand(kir_add_parameter(cfg, join, KirValue { ty: result }), result)
+    let edge = kir_edge(join)
+    edge.arguments.push(copied)
+    kir_test_expect(kir_terminate(cfg, with_cleanup, kir_jump_term(edge, KirSpan {})))
+    let exit = KirExit { reason: reason }
+    let unwind = kir_plan_exit(cfg, join, exit, Vec[KirOperand].new(), phi, KirSpan {})
+    kir_test_expect(kir_terminate(cfg, join, kir_jump_term(unwind, KirSpan {})))
+    return kir_verify_program(kir_test_program(mod, decl, cfg))
+}
+
+test "return tags follow copied phis and only require proof on active cleanup routes" {
+    assert_eq(kir_test_cleanup_return(0, false, KIR_EXIT_RETURN).diagnostics.len(), 0)
+    assert_eq(kir_test_cleanup_return(1, false, KIR_EXIT_ERROR).diagnostics.len(), 0)
+    let wrong_tag = kir_test_cleanup_return(1, false, KIR_EXIT_RETURN).diagnostics
+    assert_eq(wrong_tag.len(), 1)
+    kir_test_expect(str_eq(wrong_tag.index_get(0).code, "KIR_TERMINATOR_VALUE"))
+    let unknown = kir_test_cleanup_return(0, true, KIR_EXIT_RETURN).diagnostics
+    assert_eq(unknown.len(), 1)
+    kir_test_expect(str_eq(unknown.index_get(0).code, "KIR_TERMINATOR_VALUE"))
+}
+
+fn kir_test_payload(guard_all_inputs: bool) -> KirVerification {
+    let mod = kir_test_module()
+    let int = kir_test_int(mod.types)
+    let boolean = kir_intern_type(mod.types, kir_type(KIR_T_BOOL))
+    let option_ty = kir_type(KIR_T_OPTION)
+    option_ty.args.push(int)
+    let option = kir_intern_type(mod.types, option_ty)
+    let decl = kir_test_decl("project", KIR_DECL_FUNCTION, int)
+    decl.signature.params.push(option)
+    let cfg = kir_cfg()
+    let entry = cfg.entry
+    let input = kir_operand(kir_add_parameter(cfg, entry, KirValue { ty: option }), option)
+    let tag = kir_test_unary(cfg, entry, KIR_OP_TAG, int, input)
+    let one = kir_literal(int, KirConstant { kind: KIR_CONST_INT, lo: 1 })
+    let mut eq = kir_instruction(KIR_OP_BINARY)
+    eq.operator = "=="
+    eq.operands.push(tag)
+    eq.operands.push(one)
+    let matched = kir_emit_value(cfg, entry, eq, KirValue { ty: boolean })
+    let mut wrap = kir_instruction(KIR_OP_WRAP)
+    wrap.index = 1
+    wrap.operands.push(one)
+    let wrapped = kir_emit_value(cfg, entry, wrap, KirValue { ty: option })
+    let copied = kir_test_unary(cfg, entry, KIR_OP_COPY, option, wrapped)
+    let join = kir_add_block(cfg, KirScopeId { slot: 0 }, KirCleanupId {}, KirSpan {})
+    let phi = kir_operand(kir_add_parameter(cfg, join, KirValue { ty: option }), option)
+    let yes = kir_edge(join)
+    yes.arguments.push(input)
+    let no = kir_edge(join)
+    no.arguments.push(if guard_all_inputs { copied } else { input })
+    let mut branch = kir_term(KIR_TERM_BRANCH, KirSpan {})
+    branch.value = matched
+    branch.first.push(yes)
+    branch.first.push(no)
+    kir_test_expect(kir_terminate(cfg, entry, branch))
+    let cast = kir_test_unary(cfg, join, KIR_OP_CAST, option, phi)
+    let mut payload = kir_instruction(KIR_OP_PAYLOAD)
+    payload.index = 1
+    payload.operands.push(cast)
+    let value = kir_emit_value(cfg, join, payload, KirValue { ty: int })
+    kir_test_return(cfg, join, value)
+    return kir_verify_program(kir_test_program(mod, decl, cfg))
+}
+
+test "payload proof checks each phi edge through copies and casts" {
+    assert_eq(kir_test_payload(true).diagnostics.len(), 0)
+    let invalid = kir_test_payload(false).diagnostics
+    assert_eq(invalid.len(), 1)
+    kir_test_expect(str_eq(invalid.index_get(0).code, "KIR_PAYLOAD_WITHOUT_TAG_PROOF"))
+}
+
+fn kir_test_address_program(use_alternate: bool, link_name: String) -> KirProgram {
+    let mod = kir_test_module()
+    let int = kir_test_int(mod.types)
+    let pointer_ty = kir_type(KIR_T_PTR)
+    pointer_ty.args.push(int)
+    let pointer = kir_intern_type(mod.types, pointer_ty)
+    let mut primary = kir_test_decl("primary_address", KIR_DECL_EXTERN, pointer)
+    primary.link_name = link_name
+    let alternate = kir_test_decl("alternate_address", KIR_DECL_EXTERN, pointer)
+    kir_test_expect(kir_add_decl(mod, primary))
+    kir_test_expect(kir_add_decl(mod, alternate))
+    let mut global = kir_test_decl("storage", KIR_DECL_GLOBAL, TypeId {})
+    global.ty = int
+    global.linkage = KIR_LINK_EXTERNAL
+    global.bridge_address = if use_alternate { alternate.symbol } else { primary.symbol }
+    kir_test_expect(kir_add_decl(mod, global))
+    let mut array_ty = kir_type(KIR_T_ARRAY)
+    array_ty.args.push(int)
+    array_ty.count = 1
+    let array = kir_intern_type(mod.types, array_ty)
+    array_ty.count = 0
+    let empty_array = kir_intern_type(mod.types, array_ty)
+    let cfg = kir_cfg()
+    let literal = kir_instruction(KIR_OP_ARRAY)
+    literal.operands.push(kir_literal(int, KirConstant { kind: KIR_CONST_INT, lo: 5 }))
+    let _array = kir_emit_value(cfg, cfg.entry, literal, KirValue { ty: array })
+    let _zero = kir_test_unary(cfg, cfg.entry, KIR_OP_COPY, array,
+        kir_literal(array, KirConstant { kind: KIR_CONST_ZERO }))
+    let _empty = kir_test_unary(cfg, cfg.entry, KIR_OP_COPY, empty_array,
+        kir_literal(empty_array, KirConstant { kind: KIR_CONST_ZERO }))
+    let mut addr = kir_instruction(KIR_OP_GLOBAL_ADDR)
+    addr.symbol = global.symbol
+    let address = kir_emit_value(cfg, cfg.entry, addr, KirValue { ty: pointer })
+    kir_test_return(cfg, cfg.entry, address)
+    return kir_test_program(mod, kir_test_decl("address", KIR_DECL_FUNCTION, pointer), cfg)
+}
+
+fn kir_test_import_fingerprint(alternate: bool, link_name: String) -> String {
+    let verification = kir_verify_program(kir_test_address_program(alternate, link_name))
+    assert_eq(verification.diagnostics.len(), 0)
+    let verified = verification.verified orelse { return "" }
+    let symbol = kir_test_symbol("address", KIR_SYMBOL_VALUE)
+    let imported = kir_imported_body(verified, symbol, false, "") catch |_| { return "" }
+    return imported.body_fingerprint
+}
+
+test "import fingerprints include global accessor identity and linkage" {
+    let primary = kir_test_import_fingerprint(false, "physical_address")
+    let alternate = kir_test_import_fingerprint(true, "physical_address")
+    let renamed = kir_test_import_fingerprint(false, "renamed_address")
+    assert_eq(str_len(primary), 64)
+    assert_eq(str_len(alternate), 64)
+    assert_eq(str_len(renamed), 64)
+    kir_test_expect(!str_eq(primary, alternate))
+    kir_test_expect(!str_eq(primary, renamed))
+}
+
+fn kir_test_contains(text: String, needle: String) -> bool {
+    let width = str_len(needle)
+    let end = str_len(text) - width
+    let mut i = 0
+    while i <= end {
+        if str_eq(str_slice(text, i, i + width), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+test "Bridge uses bare array expressions and physical extern names" {
+    let verification = kir_verify_program(kir_test_address_program(false, "physical_address"))
+    assert_eq(verification.diagnostics.len(), 0)
+    let verified = verification.verified orelse { kir_test_expect(false) return }
+    let projection = kir_project_text(verified)
+    assert_eq(projection.diagnostics.len(), 0)
+    kir_test_expect(kir_test_contains(projection.text, "struct:$kovar.array."))
+    kir_test_expect(kir_test_contains(projection.text, "(ARRAY_LIT $kovar.array."))
+    kir_test_expect(kir_test_contains(projection.text, "(ARRAY_REPEAT $kovar.array."))
+    kir_test_expect(!kir_test_contains(projection.text, "(ARRAY_LIT struct:"))
+    kir_test_expect(kir_test_contains(projection.text, "EXT physical_address "))
+    kir_test_expect(kir_test_contains(projection.text, "(call physical_address)"))
+    kir_test_expect(!kir_test_contains(projection.text, "primary_address"))
+}
