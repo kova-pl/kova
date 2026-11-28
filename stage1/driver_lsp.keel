@@ -471,6 +471,11 @@ fn lsp_completion(module: DriverDocModule, symbols: i64, prefix: String, seen: i
     }
 }
 
+fn lsp_bridge_open(input: i64, uri: String, text: String, version: i64) {
+    buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" ++
+        driver_quote(uri) ++ ",\"version\":" ++ i64_text(version) ++ ",\"text\":" ++ driver_quote(text) ++ "}}}"))
+}
+
 fn lsp_bridge_request(server: DriverLsp, method: String, params: String, id: String) -> bool {
     // The companion server keeps the compiler's symbol identities and the
     // editor's text in the same snapshot. Replay full text after applying any
@@ -481,24 +486,43 @@ fn lsp_bridge_request(server: DriverLsp, method: String, params: String, id: Str
         else { workspace }
     let root_uri = driver_quote(lsp_uri(root))
     buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":" ++ root_uri ++ "}}"))
+    let opened = svec_new()
     let mut slot = 0
     while slot < ivec_len(server.documents) {
         let stored = ivec_get(server.documents, slot)
         if stored != 0 {
             let uri = driver_buffer_text(stored, ivec_get(server.documents, slot + 2))
             let text = driver_buffer_text(ivec_get(server.documents, slot + 1), ivec_get(server.documents, slot + 3))
-            buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" ++
-                driver_quote(uri) ++ ",\"version\":" ++ i64_text(ivec_get(server.documents, slot + 4)) ++
-                ",\"text\":" ++ driver_quote(text) ++ "}}}"))
+            lsp_bridge_open(input, uri, text, ivec_get(server.documents, slot + 4))
+            let _path = svec_push(opened, lsp_path(uri))
         }
         slot += 5
+    }
+    if str_eq(method, "textDocument/rename") {
+        // The companion enumerates .keel files on disk and includes every
+        // open document. Supply the workspace's .kova files through that API.
+        let files = svec_new()
+        let _found = driver_collect_sources(root, files)
+        let mut i = 0
+        while i < svec_len(files) {
+            let path = svec_get(files, i)
+            i += 1
+            if driver_suffix(path, ".kova") && cb_find(opened, path) < 0 {
+                lsp_bridge_open(input, lsp_uri(path), unsafe { keel_read_file(path) }, 0)
+            }
+        }
     }
     buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":" ++ driver_quote(method) ++ ",\"params\":" ++ params ++ "}"))
     buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"))
     buf_push_str(input, lsp_packet("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
     let args = svec_new()
     let _command = svec_push(args, "lsp")
-    let report = driver_capture(driver_legacy_compiler(), args, "", buf_as_str(input))
+    let compiler = driver_legacy_compiler()
+    let self = canonical_file(unsafe { keel_argv(0) })
+    if !str_eq(self, "") && str_eq(canonical_file(compiler), self) {
+        return lsp_error(server.output, id, -32603, "Bridge language server requires a separate compiler")
+    }
+    let report = driver_capture(compiler, args, "", buf_as_str(input))
     let mut at = 0
     let size = str_len(report.out)
     let header = "Content-Length:"
