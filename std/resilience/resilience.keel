@@ -1,9 +1,9 @@
-//! Deterministic rate limiting, circuit breaking, and retry delays.
+//! Deterministic rate limiting, circuit breaking, and explicit context-aware retry/fallback combinators.
 
 package std.resilience
 
 import std.cache
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 
 // Starts full. One owner uses the bucket serially and calls destroy once.
 pub struct TokenBucket {
@@ -126,6 +126,7 @@ impl CircuitBreaker {
 }
 
 // Attempt zero returns the base. Double each time and cap before overflow.
+@pure @no_alloc @no_suspend
 pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
     if base_ms <= 0 || max_ms <= 0 { return 0 }
     let mut delay = base_ms
@@ -138,6 +139,7 @@ pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
     return if delay < max_ms { delay } else { max_ms }
 }
 
+@pure @no_alloc @no_suspend
 fn splitmix64(mut value: u64) -> u64 {
     value = value.wrapping_add(0x9E3779B97F4A7C15)
     let mut mixed = value
@@ -148,6 +150,7 @@ fn splitmix64(mut value: u64) -> u64 {
 
 // Full jitter is deterministic for a given seed but spreads attempts over
 // [0, backoff_delay_ms(...)], avoiding synchronized retry waves.
+@pure @no_alloc @no_suspend
 pub fn jitter_backoff_ms(attempt: i64, base_ms: i64, max_ms: i64, seed: u64) -> i64 {
     let ceiling = backoff_delay_ms(attempt, base_ms, max_ms)
     if ceiling <= 0 {
@@ -165,6 +168,7 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
+    @pure @no_alloc @no_suspend
     pub fn create(max_attempts: i64, base_ms: i64, max_ms: i64) -> RetryPolicy {
         return RetryPolicy {
             max_attempts: max_attempts,
@@ -173,16 +177,94 @@ impl RetryPolicy {
         }
     }
 
+    @pure @no_alloc @no_suspend
+    pub fn none() -> RetryPolicy {
+        return RetryPolicy { max_attempts: 1, base_ms: 0, max_ms: 0 }
+    }
+
+    @pure @no_alloc @no_suspend
     pub fn delay_for_attempt(self, attempt: i64) -> i64 {
         return backoff_delay_ms(attempt, self.base_ms, self.max_ms)
     }
 
+    @pure @no_alloc @no_suspend
     pub fn jitter_delay_for_attempt(self, attempt: i64, seed: u64) -> i64 {
         return jitter_backoff_ms(attempt, self.base_ms, self.max_ms, seed)
     }
 }
 
+// Read-only context posture for separating caller policy (e.g. Payment vs
+// Recommendation) from local execution mechanisms without implicit continuations.
+pub enum FallbackMode {
+    FailFast,
+    RetryOnly,
+    AllowFallback,
+}
+
+pub struct ResiliencePolicy {
+    pub mode: FallbackMode,
+    pub retry: RetryPolicy,
+}
+
+impl ResiliencePolicy {
+    @pure @no_alloc @no_suspend
+    pub fn fail_fast() -> ResiliencePolicy {
+        return ResiliencePolicy {
+            mode: FallbackMode.FailFast,
+            retry: RetryPolicy.none(),
+        }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn retry_transient(max_attempts: i64, base_ms: i64, max_ms: i64) -> ResiliencePolicy {
+        return ResiliencePolicy {
+            mode: FallbackMode.RetryOnly,
+            retry: RetryPolicy.create(max_attempts, base_ms, max_ms),
+        }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn degrade_with_retry(max_attempts: i64, base_ms: i64, max_ms: i64) -> ResiliencePolicy {
+        return ResiliencePolicy {
+            mode: FallbackMode.AllowFallback,
+            retry: RetryPolicy.create(max_attempts, base_ms, max_ms),
+        }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn degrade_immediately() -> ResiliencePolicy {
+        return ResiliencePolicy {
+            mode: FallbackMode.AllowFallback,
+            retry: RetryPolicy.none(),
+        }
+    }
+}
+
+pub const RESILIENCE_POLICY: Key[ResiliencePolicy] = Key[ResiliencePolicy] {}
+
+@no_alloc @no_suspend
+pub fn current_policy() -> ResiliencePolicy {
+    return context.get(RESILIENCE_POLICY) orelse ResiliencePolicy.fail_fast()
+}
+
+// Short-circuits retries immediately when sticky cancellation is set or the
+// remaining context deadline cannot accommodate the next backoff interval.
+@no_alloc @no_suspend
+pub fn budget_allows_delay_ms(delay_ms: i64) -> bool {
+    if is_canceled() {
+        return false
+    }
+    let deadline_ns = context.deadline orelse 0
+    if deadline_ns <= 0 {
+        return true
+    }
+    let wait_ns = if delay_ms > 0 { delay_ms.saturating_mul(1000000) } else { 0 }
+    let now_ns = monotonic_now_ns()
+    return now_ns < deadline_ns && (deadline_ns - now_ns) >= wait_ns
+}
+
 // Attempts are zero-based. A non-positive max_attempts still runs once.
+@pure @no_alloc @no_suspend @effects_of(op)
 pub fn retry_sync[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
     let limit = if policy.max_attempts > 0 { policy.max_attempts } else { 1 }
     let mut attempt = 0
@@ -196,5 +278,100 @@ pub fn retry_sync[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Res
                 }
             },
         }
+    }
+}
+
+// Selective retry: only retries transient errors matching `should_retry`.
+@pure @no_alloc @no_suspend @effects_of(op)
+pub fn retry_when[T, E](policy: RetryPolicy,
+    should_retry: @pure @no_alloc @no_suspend fn(E) -> bool,
+    op: fn(i64) -> Result[T, E],
+) -> Result[T, E] {
+    let limit = if policy.max_attempts > 0 { policy.max_attempts } else { 1 }
+    let mut attempt = 0
+    while true {
+        match op(attempt) {
+            Ok(value) => { return Ok(value) },
+            Err(err) => {
+                if !should_retry(err) {
+                    return Err(err)
+                }
+                attempt += 1
+                if attempt >= limit {
+                    return Err(err)
+                }
+            },
+        }
+    }
+}
+
+@no_alloc @no_suspend @effects_of(op)
+fn run_context_retry[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+    op: fn(i64) -> Result[T, E],
+    fallback: Option[T],
+) -> Result[T, E] {
+    let policy = current_policy()
+    if policy.mode == FallbackMode.FailFast {
+        return op(0)
+    }
+    let limit = if policy.retry.max_attempts > 0 { policy.retry.max_attempts } else { 1 }
+    let mut attempt = 0
+    while true {
+        match op(attempt) {
+            Ok(value) => { return Ok(value) },
+            Err(err) => {
+                if !should_retry(err) {
+                    return Err(err)
+                }
+                let next_delay = policy.retry.delay_for_attempt(attempt)
+                attempt += 1
+                if attempt >= limit || !budget_allows_delay_ms(next_delay) {
+                    if let Some(value) = fallback {
+                        if policy.mode == FallbackMode.AllowFallback && !is_canceled() {
+                            return Ok(value)
+                        }
+                    }
+                    return Err(err)
+                }
+            },
+        }
+    }
+}
+
+// Context-governed selective retry: reads `RESILIENCE_POLICY`, sticky cancel,
+// and `context.deadline` without hiding the retry boundary from callers.
+@no_alloc @no_suspend @effects_of(op)
+pub fn retry_in_context[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+    op: fn(i64) -> Result[T, E],
+) -> Result[T, E] {
+    return run_context_retry[T, E](should_retry, op, None)
+}
+
+// Value-fallback combinator with full `@effects_of(op)` forwarding.
+@no_alloc @no_suspend @effects_of(op)
+pub fn execute_with_fallback[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+    fallback_value: T,
+    op: fn(i64) -> Result[T, E],
+) -> Result[T, E] {
+    return run_context_retry[T, E](should_retry, op, Some(fallback_value))
+}
+
+// Explicit mechanism + context policy combinator: runs `op` under the scoped
+// `RESILIENCE_POLICY` and invokes `fallback` only when `AllowFallback` is
+// active in context and the task has not been canceled.
+pub fn execute_with_policy[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+    op: fn(i64) -> Result[T, E],
+    fallback: fn(E) -> Result[T, E],
+) -> Result[T, E] {
+    let mode = current_policy().mode
+    return match retry_in_context[T, E](should_retry, op) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if mode == FallbackMode.AllowFallback && !is_canceled() {
+                fallback(err)
+            } else {
+                Err(err)
+            }
+        },
     }
 }
