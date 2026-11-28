@@ -18,8 +18,8 @@ on exit, and expects:
 dwu-003 path components PASS
 ```
 
-The compiler defaults to `/Users/jihuayu/code/keel/build/keelc` and can be
-overridden with `KOVAR_BIN`.
+The compiler defaults to the repository-relative `build/keelc`, falls back to
+`keelc` on `PATH`, and can be overridden with `KOVAR_BIN`.
 
 ## Vector Coverage
 

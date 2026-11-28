@@ -3,7 +3,10 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-compiler="${KOVAR_BIN:-/Users/jihuayu/code/keel/build/keelc}"
+compiler="${KOVAR_BIN:-$root/build/keelc}"
+if [[ ! -x "$compiler" && -z "${KOVAR_BIN:-}" ]]; then
+    compiler="$(command -v keelc || true)"
+fi
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kovar-dwu-003.XXXXXX")"
 
 cleanup() {
@@ -11,8 +14,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$compiler" ]]; then
-    printf 'compiler not executable: %s\n' "$compiler" >&2
+if [[ -z "$compiler" || ! -x "$compiler" ]]; then
+    printf 'compiler not executable: %s\n' "${compiler:-keelc}" >&2
     exit 1
 fi
 
