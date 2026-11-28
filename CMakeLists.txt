@@ -601,6 +601,8 @@ if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
     target_link_libraries(keel_kview_rt PRIVATE keel_crypto_rt)
     set_target_properties(keel_kview_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
     keel_enable_warnings(keel_kview_rt)
+    install(FILES "$<TARGET_FILE:keel_kview_rt>" DESTINATION lib RENAME libkeel_kview_rt.a)
+
     add_test(NAME keelc_kview_runtime_link COMMAND "${_keel_public_exe}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/kview_runtime_link.keel"
         "--link-lib=$<TARGET_FILE:keel_kview_rt>")
