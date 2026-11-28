@@ -117,6 +117,17 @@ Exit when public `keelc` built via `-DKEELC_BOOTSTRAP` links without
 `keel_frontend`, `keel_sema`, `keel_ir`, or `keel_comptime`, and the private
 source seed still passes the sentinel corpus and bootstrap fixed point.
 
+Run the production audit on the backend response file and each self-hosted
+artifact after the host and build libraries are decoupled. The response-file
+audit catches legacy archives even when the linker extracts no members.
+Run the symbol audit on executables with their symbol tables intact.
+
+```bash
+python3 scripts/verify_stage2_no_stage0.py \
+  --rsp build/seed-release/keel_backend_libs.rsp --build-dir build/seed-release \
+  build/seed-release/keelc-stage2 build/seed-release/keelc-stage3
+```
+
 Audit commands:
 
 ```bash
