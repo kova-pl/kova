@@ -16,8 +16,8 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-#include "keel/ir/analysis.hpp"
-#include "keel/ir/templates.hpp"
+#include "keel/kir/analysis.hpp"
+#include "keel/kir/template_ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
@@ -300,7 +300,7 @@ public:
         declare_functions();
         emit_vtables();
         bool has_main = false;
-        sema::SemTypeId main_ret = tp_.void_type();
+        kir::SemTypeId main_ret = tp_.void_type();
         for (const auto& fn : mod_.functions) {
             if (fn.name == "main") {
                 has_main = true;
@@ -329,14 +329,14 @@ public:
 
     // Layout follows the same physical types and logical field paths as codegen.
     // The result is size/alignment followed by offset/size/alignment per field.
-    std::string type_layout(sema::SemTypeId id) {
+    std::string type_layout(kir::SemTypeId id) {
         auto* type = llvm_type(id);
         const auto& layout = llvm_mod_->getDataLayout();
         if (type->isVoidTy()) return "0 1";
         std::string result = std::to_string(layout.getTypeAllocSize(type).getFixedValue()) +
             " " + std::to_string(layout.getABITypeAlign(type).value());
         if (auto* structure = llvm::dyn_cast<llvm::StructType>(type)) {
-            const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind);
+            const auto* record = std::get_if<kir::StructTypeSem>(&tp_.get(id).kind);
             const auto paths = field_paths_.find(type);
             const auto count = record ? record->fields.size() : structure->getNumElements();
             for (unsigned i = 0; i < count; ++i) {
@@ -369,7 +369,7 @@ private:
     }
 
     const ir::IrModule& mod_;
-    const sema::TypePool& tp_;
+    const kir::TypePool& tp_;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     std::string_view current_package_;
@@ -401,7 +401,7 @@ private:
     };
     std::vector<ArrayInitialization> read_only_arrays_;
 
-    std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
+    std::unordered_map<kir::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
@@ -410,7 +410,7 @@ private:
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
-    std::unordered_map<llvm::Function*, std::vector<sema::SemTypeId>> borrowed_functions_;
+    std::unordered_map<llvm::Function*, std::vector<kir::SemTypeId>> borrowed_functions_;
     std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -431,19 +431,19 @@ private:
     std::unordered_map<std::string, llvm::Value*> cleanup_nodes_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
-    using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
+    using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, kir::SemTypeId>>;
     std::vector<LocalScope> scopes_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
 
     llvm::Function* cur_llvm_fn_ = nullptr;
-    sema::SemTypeId cur_fn_ret_ = sema::kInvalidType;
+    kir::SemTypeId cur_fn_ret_ = kir::kInvalidType;
     struct ActivationReturn {
         llvm::BasicBlock* exit;
         llvm::Value* value;
     };
     std::optional<ActivationReturn> activation_return_;
     std::vector<llvm::Value*> evacuation_destinations_;
-    std::unordered_map<sema::SemTypeId, llvm::Function*> evacuation_helpers_;
+    std::unordered_map<kir::SemTypeId, llvm::Function*> evacuation_helpers_;
 
     llvm::PointerType* ptr_ty() { return llvm::PointerType::get(ctx_, 0); }
     llvm::IntegerType* i1_ty() { return llvm::Type::getInt1Ty(ctx_); }
@@ -470,7 +470,7 @@ private:
         return german_text_ty_;
     }
 
-    bool german_text(sema::SemTypeId type) {
+    bool german_text(kir::SemTypeId type) {
         return type == tp_.string_type() || type == tp_.bytes_type();
     }
 
@@ -684,8 +684,8 @@ private:
         return file;
     }
 
-    llvm::DIType* debug_type(sema::SemTypeId type) {
-        if (!dib_ || type == sema::kInvalidType) return nullptr;
+    llvm::DIType* debug_type(kir::SemTypeId type) {
+        if (!dib_ || type == kir::kInvalidType) return nullptr;
         auto* llvm_type_id = llvm_type(type);
         if (!llvm_type_id || llvm_type_id->isVoidTy()) return nullptr;
         if (!llvm_type_id->isIntegerTy() && !llvm_type_id->isFloatingPointTy()) return nullptr;
@@ -780,7 +780,7 @@ private:
         return slot;
     }
 
-    std::pair<llvm::Value*, sema::SemTypeId>* lookup_var(const std::string& name) {
+    std::pair<llvm::Value*, kir::SemTypeId>* lookup_var(const std::string& name) {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             if (auto f = it->find(name); f != it->end()) return &f->second;
         }
@@ -796,13 +796,13 @@ private:
         if (alignment > 1) fields.push_back(llvm::ArrayType::get(llvm::FixedVectorType::get(i8_ty(), alignment), 0));
     }
 
-    void define_struct_layout(llvm::StructType* type, const sema::StructTypeSem& st) {
+    void define_struct_layout(llvm::StructType* type, const kir::StructTypeSem& st) {
         const auto& layout = llvm_mod_->getDataLayout();
         // These two records mirror the runtime's keel_trap_info_t.
         const bool native_trap = st.is_repr_c && (st.name == "$isolate.native_trap" ||
             (st.name == "NativeTrapInfo" && st.defining_pkg == "std.err"));
         if (native_trap) native_trap_layouts_.insert(type);
-        const auto field_layout = [&](const sema::StructFieldSem& field) -> llvm::Type* {
+        const auto field_layout = [&](const kir::StructFieldSem& field) -> llvm::Type* {
             if (native_trap && field.name == "message") return ptr_ty();
             return llvm_type(field.type);
         };
@@ -890,52 +890,52 @@ private:
         builder_.CreateCondBr(condition, yes, no, weights);
     }
 
-    llvm::Type* llvm_type(sema::SemTypeId id) {
+    llvm::Type* llvm_type(kir::SemTypeId id) {
         if (id >= tp_.size()) return i64_ty();
         if (auto it = type_cache_.find(id); it != type_cache_.end()) return it->second;
 
         llvm::Type* t = std::visit(
             [&](const auto& v) -> llvm::Type* {
                 using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, sema::PrimType>) {
+                if constexpr (std::is_same_v<T, kir::PrimType>) {
                     switch (v.kind) {
-                        case sema::PrimType::Kind::Void: return void_ty();
-                        case sema::PrimType::Kind::Bool: return i1_ty();
-                        case sema::PrimType::Kind::I8:
-                        case sema::PrimType::Kind::U8: return i8_ty();
-                        case sema::PrimType::Kind::I16:
-                        case sema::PrimType::Kind::U16: return llvm::Type::getInt16Ty(ctx_);
-                        case sema::PrimType::Kind::I32:
-                        case sema::PrimType::Kind::U32:
-                        case sema::PrimType::Kind::Char: return i32_ty();
-                        case sema::PrimType::Kind::I64:
-                        case sema::PrimType::Kind::U64: return i64_ty();
-                        case sema::PrimType::Kind::ISize:
-                        case sema::PrimType::Kind::USize:
+                        case kir::PrimType::Kind::Void: return void_ty();
+                        case kir::PrimType::Kind::Bool: return i1_ty();
+                        case kir::PrimType::Kind::I8:
+                        case kir::PrimType::Kind::U8: return i8_ty();
+                        case kir::PrimType::Kind::I16:
+                        case kir::PrimType::Kind::U16: return llvm::Type::getInt16Ty(ctx_);
+                        case kir::PrimType::Kind::I32:
+                        case kir::PrimType::Kind::U32:
+                        case kir::PrimType::Kind::Char: return i32_ty();
+                        case kir::PrimType::Kind::I64:
+                        case kir::PrimType::Kind::U64: return i64_ty();
+                        case kir::PrimType::Kind::ISize:
+                        case kir::PrimType::Kind::USize:
                             return intptr_ty();
-                        case sema::PrimType::Kind::I128:
-                        case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
-                        case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
-                        case sema::PrimType::Kind::F64: return f64_ty();
-                        case sema::PrimType::Kind::String:
-                        case sema::PrimType::Kind::Bytes: return german_text_type();
-                        case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
+                        case kir::PrimType::Kind::I128:
+                        case kir::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
+                        case kir::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
+                        case kir::PrimType::Kind::F64: return f64_ty();
+                        case kir::PrimType::Kind::String:
+                        case kir::PrimType::Kind::Bytes: return german_text_type();
+                        case kir::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
-                } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::SliceTypeSem>) {
                     return llvm::StructType::get(ctx_, {ptr_ty(), intptr_ty()});
-                } else if constexpr (std::is_same_v<T, sema::FixedArraySem>) {
+                } else if constexpr (std::is_same_v<T, kir::FixedArraySem>) {
                     return llvm::ArrayType::get(llvm_type(v.element), v.length);
-                } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
+                } else if constexpr (std::is_same_v<T, kir::HeapRefSem>) {
                     return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
+                } else if constexpr (std::is_same_v<T, kir::RawPointerSem>) {
                     return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::StructTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "struct." + v.name);
                     type_cache_[id] = st;
                     define_struct_layout(st, v);
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::EnumTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
                     type_cache_[id] = st;
                     uint64_t max_payload = v.explicit_repr ? 0 : 32;
@@ -953,7 +953,7 @@ private:
                     if (v.alignment) explicit_alignment_[st] = v.alignment;
                     st->setBody(fields);
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::ErrorUnionTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
                     type_cache_[id] = st;
                     uint64_t max_payload = 40;
@@ -964,23 +964,23 @@ private:
                     }
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::KeyTypeSem> ||
-                                     std::is_same_v<T, sema::FnTypeSem>) {
-                    if constexpr (std::is_same_v<T, sema::KeyTypeSem>) return i64_ty();
+                } else if constexpr (std::is_same_v<T, kir::KeyTypeSem> ||
+                                     std::is_same_v<T, kir::FnTypeSem>) {
+                    if constexpr (std::is_same_v<T, kir::KeyTypeSem>) return i64_ty();
                     else return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::OptionTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::OptionTypeSem>) {
                     if (tp_.is_heap_ref(v.inner)) return ptr_ty();
                     if (tp_.is_dyn_trait(v.inner)) return llvm_type(v.inner);
                     llvm::Type* inner = (tp_.is_unknown(v.inner) || tp_.is_error(v.inner) || v.inner == tp_.void_type())
                                             ? static_cast<llvm::Type*>(i8_ty())
                                             : llvm_type(v.inner);
                     return llvm::StructType::get(ctx_, {i1_ty(), inner});
-                } else if constexpr (std::is_same_v<T, sema::DynTraitSem>) {
+                } else if constexpr (std::is_same_v<T, kir::DynTraitSem>) {
                     if (!dyn_trait_ty_) {
                         dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
                     }
                     return dyn_trait_ty_;
-                } else if constexpr (std::is_same_v<T, sema::ResultTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::ResultTypeSem>) {
                     llvm::Type* ok = (tp_.is_unknown(v.ok) || tp_.is_error(v.ok) || v.ok == tp_.void_type())
                                          ? static_cast<llvm::Type*>(i8_ty())
                                          : llvm_type(v.ok);
@@ -1045,7 +1045,7 @@ private:
         const auto& dl = llvm_mod_->getDataLayout();
         for (auto tid : mod_.struct_types) {
             llvm::Type* st = llvm_type(tid);
-            const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
+            const auto* sem = std::get_if<kir::StructTypeSem>(&tp_.get(tid).kind);
             if (!sem) continue;
             const auto fingerprint = sem->package_fingerprint.empty()
                 ? build::package_fingerprint(sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg)
@@ -1074,8 +1074,8 @@ private:
         if (expr.type == tp_.arena_mgr_type()) return value;
         if (expr.type == tp_.i64_type()) return builder_.CreateIntToPtr(value, ptr_ty());
         if (tp_.island(expr.type)) return island_manager(extract_field(value, 0));
-        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
-        const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
+        const auto& fields = std::get<kir::StructTypeSem>(tp_.get(expr.type).kind).fields;
+        const auto handle = std::ranges::find(fields, "handle", &kir::StructFieldSem::name);
         return builder_.CreateIntToPtr(
             extract_field(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
     }
@@ -1234,11 +1234,11 @@ private:
         return llvm::StructType::get(ctx_, {i32_ty(), ptr_ty(), llvm::ArrayType::get(word, 8), i32_ty(), i8_ty()});
     }
 
-    llvm::Value* trap_kind(llvm::Value* kind, sema::SemTypeId type) {
+    llvm::Value* trap_kind(llvm::Value* kind, kir::SemTypeId type) {
         if (tp_.is_int(type)) return builder_.CreateZExtOrTrunc(kind, llvm_type(type));
         constexpr std::string_view names[] = {"RuntimeTrap", "QuotaExceeded", "BoundsOutOfRange",
             "ArithmeticOverflow", "DivByZero", "PoisonedLock", "ReentrantIter", "IslandViolation", "ExplicitPanic"};
-        const auto& enumeration = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+        const auto& enumeration = std::get<kir::EnumTypeSem>(tp_.get(type).kind);
         auto* layout = llvm::cast<llvm::StructType>(llvm_type(type));
         auto* tag_type = llvm::cast<llvm::IntegerType>(layout->getElementType(0));
         llvm::Value* tag = llvm::ConstantInt::get(tag_type, 0);
@@ -1253,10 +1253,10 @@ private:
         return builder_.CreateInsertValue(llvm::Constant::getNullValue(layout), tag, 0);
     }
 
-    llvm::Value* materialize_trap_info(llvm::Value* raw, sema::SemTypeId type, bool copy_message) {
+    llvm::Value* materialize_trap_info(llvm::Value* raw, kir::SemTypeId type, bool copy_message) {
         auto* abi = trap_info_layout();
         auto* layout = llvm_type(type);
-        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(type).kind).fields;
+        const auto& fields = std::get<kir::StructTypeSem>(tp_.get(type).kind).fields;
         const auto load = [&](unsigned index) {
             return builder_.CreateLoad(abi->getElementType(index), builder_.CreateStructGEP(abi, raw, index));
         };
@@ -1304,7 +1304,7 @@ private:
             return string_from_c(builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1)));
         };
         llvm::CallInst* action;
-        if (policy.trap_info == sema::kInvalidType) {
+        if (policy.trap_info == kir::kInvalidType) {
             action = builder_.CreateCall(method, {receiver, load_message()});
         } else {
             if (!policy.trap_observer.empty())
@@ -1313,7 +1313,7 @@ private:
             action = builder_.CreateCall(method, {receiver, info, thunk->getArg(2)});
         }
         auto* tag = builder_.CreateExtractValue(action, 0);
-        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(policy.decision_type).kind).variants;
+        const auto& variants = std::get<kir::EnumTypeSem>(tp_.get(policy.decision_type).kind).variants;
         llvm::Value* decision = builder_.getInt32(KEEL_TRAP_DECISION_POISON_AND_ABORT);
         for (size_t i = 0; i < variants.size(); ++i) {
             const auto& name = variants[i].name;
@@ -1372,8 +1372,8 @@ private:
         legacy_error_evidence_.push_back(push_evidence(0, "err", manager));
     }
 
-    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, sema::SemTypeId type) {
-        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, kir::SemTypeId type) {
+        const auto& result = std::get<kir::ResultTypeSem>(tp_.get(type).kind);
         auto* body = fn_map_.at(isolate.target);
         std::vector<llvm::Type*> elements;
         auto* value_type = llvm_type(result.ok);
@@ -1535,7 +1535,7 @@ private:
             return german_text(param.type) && !param.borrowed;
         });
         const bool path_view = fn.name == "keel_osfs_read_at" && fn.params.size() == 6 &&
-            std::holds_alternative<sema::StructTypeSem>(tp_.get(fn.params[1].type).kind);
+            std::holds_alternative<kir::StructTypeSem>(tp_.get(fn.params[1].type).kind);
         if (!wasm && !text_result && !text_param && !path_view) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
@@ -1647,14 +1647,14 @@ private:
         return adapter;
     }
 
-    bool can_compact_result_return(sema::SemTypeId type) const {
+    bool can_compact_result_return(kir::SemTypeId type) const {
         const auto& triple = llvm_mod_->getTargetTriple();
         if (!release_opt_ || shard_count_ > 1 ||
             (triple.getArch() != llvm::Triple::aarch64 &&
              (triple.getArch() != llvm::Triple::x86_64 || triple.isOSWindows()))) return false;
-        const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind);
+        const auto* result = std::get_if<kir::ResultTypeSem>(&tp_.get(type).kind);
         if (!result || !tp_.is_int_type(result->ok)) return false;
-        const auto* enumeration = std::get_if<sema::EnumTypeSem>(&tp_.get(result->err).kind);
+        const auto* enumeration = std::get_if<kir::EnumTypeSem>(&tp_.get(result->err).kind);
         return enumeration && enumeration->tag_width <= 32 &&
             std::ranges::all_of(enumeration->variants, [](const auto& variant) {
                 return variant.payload_types.empty();
@@ -1728,7 +1728,7 @@ private:
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
-            std::vector<sema::SemTypeId> borrowed(fn.params.size(), sema::kInvalidType);
+            std::vector<kir::SemTypeId> borrowed(fn.params.size(), kir::kInvalidType);
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 const auto& p = fn.params[i];
                 if (p.borrowed || (i == 0 && fn.borrow_mut_self)) {
@@ -1762,7 +1762,7 @@ private:
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
             const bool has_borrowed_params = std::ranges::any_of(borrowed, [](auto type) {
-                return type != sema::kInvalidType;
+                return type != kir::kInvalidType;
             });
             const auto string_type = tp_.string_type();
             const auto i64_type = tp_.i64_type();
@@ -1871,7 +1871,7 @@ private:
         }
     }
 
-    void emit_c_main_wrapper(sema::SemTypeId main_ret) {
+    void emit_c_main_wrapper(kir::SemTypeId main_ret) {
         auto* ft = llvm::FunctionType::get(i32_ty(), {i32_ty(), ptr_ty()}, false);
         auto* main_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "main", llvm_mod_.get());
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
@@ -1914,8 +1914,8 @@ private:
         }
     }
 
-    void emit_function_error(llvm::Value* error, sema::SemTypeId type) {
-        const auto target = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
+    void emit_function_error(llvm::Value* error, kir::SemTypeId type) {
+        const auto target = std::get<kir::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
         auto* widened = coerce_value(error, type, target);
         auto* layout = llvm_type(cur_fn_ret_);
         auto* result = llvm::Constant::getNullValue(layout);
@@ -1997,7 +1997,7 @@ private:
             return slice_element_address(*index);
         } else if (auto* f = std::get_if<ir::IrField>(&e.kind)) {
             if (tp_.is_heap_ref(f->base->type)) {
-                sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(f->base->type).kind).inner;
+                kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(f->base->type).kind).inner;
                 llvm::Value* heap_ptr = emit_expr(*f->base);
                 return field_address(llvm_type(inner), heap_ptr, f->field_index, f->field + "_hptr");
             }
@@ -2009,7 +2009,7 @@ private:
         return nullptr;
     }
 
-    llvm::LoadInst* managed_load(sema::SemTypeId type, llvm::Value* address, llvm::Align alignment,
+    llvm::LoadInst* managed_load(kir::SemTypeId type, llvm::Value* address, llvm::Align alignment,
                                  const llvm::Twine& name = "") {
         auto* load = builder_.CreateAlignedLoad(llvm_type(type), address, alignment, name);
         if (tp_.is_heap_ref(type))
@@ -2017,9 +2017,9 @@ private:
         return load;
     }
 
-    llvm::Value* reusable_struct_slot(const ir::IrExpr& source, sema::SemTypeId type) {
+    llvm::Value* reusable_struct_slot(const ir::IrExpr& source, kir::SemTypeId type) {
         if (source.type != type || !last_uses_.contains(&source)) return nullptr;
-        const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+        const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind);
         if (!structure || structure->is_unique || structure->is_view || tp_.is_mem_manager(type)) return nullptr;
         auto* slot = emit_lvalue_ptr(source);
         if (slot && borrowed_array_slots_.contains(llvm::getUnderlyingObject(slot))) return nullptr;
@@ -2275,7 +2275,7 @@ private:
             stmt.kind);
     }
 
-    llvm::Value* coerce_value(llvm::Value* v, sema::SemTypeId from_ty, sema::SemTypeId to_ty) {
+    llvm::Value* coerce_value(llvm::Value* v, kir::SemTypeId from_ty, kir::SemTypeId to_ty) {
         if (!v || from_ty == to_ty) return v;
         llvm::Type* dst_t = llvm_type(to_ty);
         if (v->getType() == dst_t) return v;
@@ -2283,7 +2283,7 @@ private:
             int idx = tp_.error_union_member_index(to_ty, from_ty);
             if (idx >= 0) return pack_error_union(to_ty, idx, v);
             if (tp_.is_error_union(from_ty) && tp_.compatible(to_ty, from_ty)) {
-                const auto& members = std::get<sema::ErrorUnionTypeSem>(tp_.get(from_ty).kind).members;
+                const auto& members = std::get<kir::ErrorUnionTypeSem>(tp_.get(from_ty).kind).members;
                 auto* slot = create_entry_alloca(dst_t, "err_union.widen");
                 builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
                 auto* source_tag = builder_.CreateExtractValue(v, 0);
@@ -2300,8 +2300,8 @@ private:
             }
         }
         if (tp_.is_option(to_ty) && tp_.is_option(from_ty)) {
-            const auto source = std::get<sema::OptionTypeSem>(tp_.get(from_ty).kind).inner;
-            const auto destination = std::get<sema::OptionTypeSem>(tp_.get(to_ty).kind).inner;
+            const auto source = std::get<kir::OptionTypeSem>(tp_.get(from_ty).kind).inner;
+            const auto destination = std::get<kir::OptionTypeSem>(tp_.get(to_ty).kind).inner;
             auto* zero = llvm::Constant::getNullValue(dst_t);
             if (tp_.is_unknown(source)) return zero;
             auto* payload = coerce_value(option_payload(v), source, destination);
@@ -2310,8 +2310,8 @@ private:
             return builder_.CreateInsertValue(wrapped, payload, 1);
         }
         if (tp_.is_result(to_ty) && tp_.is_result(from_ty)) {
-            const auto& r_from = std::get<sema::ResultTypeSem>(tp_.get(from_ty).kind);
-            const auto& r_to = std::get<sema::ResultTypeSem>(tp_.get(to_ty).kind);
+            const auto& r_from = std::get<kir::ResultTypeSem>(tp_.get(from_ty).kind);
+            const auto& r_to = std::get<kir::ResultTypeSem>(tp_.get(to_ty).kind);
             auto* slot = create_entry_alloca(dst_t, "res_coerce");
             builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
             llvm::Value* is_ok = builder_.CreateExtractValue(v, 0);
@@ -2344,7 +2344,7 @@ private:
         return v;
     }
 
-    llvm::Value* pack_error_union(sema::SemTypeId union_ty, int32_t member_idx, llvm::Value* inner_val) {
+    llvm::Value* pack_error_union(kir::SemTypeId union_ty, int32_t member_idx, llvm::Value* inner_val) {
         llvm::Type* ut = llvm_type(union_ty);
         auto* slot = create_entry_alloca(ut, "err_union");
         builder_.CreateStore(llvm::Constant::getNullValue(ut), slot);
@@ -2362,7 +2362,7 @@ private:
     }
 
     llvm::Value* tagged_equal(llvm::Value* lhs, llvm::Value* rhs,
-                              const std::vector<std::vector<sema::SemTypeId>>& variants) {
+                              const std::vector<std::vector<kir::SemTypeId>>& variants) {
         auto* type = lhs->getType();
         auto* left = create_entry_alloca(type, "eq.left");
         auto* right = create_entry_alloca(type, "eq.right");
@@ -2404,7 +2404,7 @@ private:
     }
 
     llvm::Value* tagged_wrappers_equal(llvm::Value* lhs, llvm::Value* rhs,
-                                       sema::SemTypeId yes, sema::SemTypeId no, bool has_no_payload) {
+                                       kir::SemTypeId yes, kir::SemTypeId no, bool has_no_payload) {
         auto* yes_block = llvm::BasicBlock::Create(ctx_, "eq.some", cur_llvm_fn_);
         auto* no_block = llvm::BasicBlock::Create(ctx_, "eq.none", cur_llvm_fn_);
         auto* end = llvm::BasicBlock::Create(ctx_, "eq.end", cur_llvm_fn_);
@@ -2414,7 +2414,7 @@ private:
         builder_.CreateCondBr(builder_.CreateICmpEQ(tag, builder_.CreateExtractValue(rhs, 0)), same, end);
         builder_.SetInsertPoint(same);
         builder_.CreateCondBr(tag, yes_block, no_block);
-        const auto compare = [&](llvm::BasicBlock* block, sema::SemTypeId payload, unsigned field) {
+        const auto compare = [&](llvm::BasicBlock* block, kir::SemTypeId payload, unsigned field) {
             builder_.SetInsertPoint(block);
             llvm::Value* equal = builder_.getTrue();
             if (payload != tp_.void_type() && !tp_.is_unknown(payload)) {
@@ -2435,11 +2435,11 @@ private:
         return result;
     }
 
-    llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, sema::SemTypeId type) {
+    llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, kir::SemTypeId type) {
         if (german_text(type)) {
             return equal_strings(lhs, rhs);
         }
-        if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+        if (const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) {
             llvm::Value* equal = builder_.getTrue();
             for (size_t i = 0; i < structure->fields.size(); ++i) {
                 const auto field_type = structure->fields[i].type;
@@ -2450,21 +2450,21 @@ private:
             }
             return equal;
         }
-        if (const auto* en = std::get_if<sema::EnumTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
+        if (const auto* en = std::get_if<kir::EnumTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<kir::SemTypeId>> variants;
             for (const auto& variant : en->variants) variants.push_back(variant.payload_types);
             return tagged_equal(lhs, rhs, variants);
         }
-        if (const auto* error_union = std::get_if<sema::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
+        if (const auto* error_union = std::get_if<kir::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<kir::SemTypeId>> variants;
             for (auto member : error_union->members) variants.push_back({member});
             return tagged_equal(lhs, rhs, variants);
         }
-        if (const auto* option = std::get_if<sema::OptionTypeSem>(&tp_.get(type).kind);
+        if (const auto* option = std::get_if<kir::OptionTypeSem>(&tp_.get(type).kind);
             option && !tp_.is_niche_option(type)) {
             return tagged_wrappers_equal(lhs, rhs, option->inner, tp_.void_type(), true);
         }
-        if (const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind)) {
+        if (const auto* result = std::get_if<kir::ResultTypeSem>(&tp_.get(type).kind)) {
             return tagged_wrappers_equal(lhs, rhs, result->ok, result->err, false);
         }
         if (tp_.is_float_type(type)) return builder_.CreateFCmpOEQ(lhs, rhs);
@@ -2512,7 +2512,7 @@ private:
         return phi;
     }
 
-    llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
+    llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, kir::SemTypeId ty) {
         const bool is_fp = tp_.is_float_type(ty);
         const bool signed_int = tp_.is_signed_int(ty);
         auto* operand_ty = l->getType();
@@ -2587,7 +2587,7 @@ private:
         }
     }
 
-    llvm::Value* emit_intop(const ir::IrIntOp& op, sema::SemTypeId result_type) {
+    llvm::Value* emit_intop(const ir::IrIntOp& op, kir::SemTypeId result_type) {
         auto* l = emit_expr(*op.lhs);
         auto* r = emit_expr(*op.rhs);
         auto* ty = l->getType();
@@ -2727,7 +2727,7 @@ private:
                          "slice range is not on UTF-8 character boundary");
     }
 
-    llvm::Value* emit_typed_storage(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_typed_storage(const ir::IrCall& call, kir::SemTypeId result) {
         const auto& layout = llvm_mod_->getDataLayout();
         if (call.callee == "$kir.storage.align" || call.callee == "$kir.storage.alloc") {
             auto* subject = llvm_type(std::get<ir::IrSizeOf>(call.args[0]->kind).subject);
@@ -2777,7 +2777,7 @@ private:
         return wrapper;
     }
 
-    llvm::Value* emit_closure(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_closure(const ir::IrCall& call, kir::SemTypeId result) {
         auto* entry = llvm::cast<llvm::Function>(emit_expr(*call.args.front()));
         llvm::Value* env = llvm::ConstantPointerNull::get(ptr_ty());
         if (call.args.size() == 2) {
@@ -2789,7 +2789,7 @@ private:
         return slice_pair(llvm_type(result), entry, env);
     }
 
-    llvm::Value* invoke_closure(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* invoke_closure(const ir::IrCall& call, kir::SemTypeId result) {
         auto* closure = emit_expr(*call.args.front());
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         auto* entry = builder_.CreateExtractValue(closure, 0);
@@ -2807,7 +2807,7 @@ private:
         return signature->getReturnType()->isVoidTy() ? nullptr : value;
     }
 
-    llvm::Value* emit_range(const ir::IrCall& range, sema::SemTypeId result) {
+    llvm::Value* emit_range(const ir::IrCall& range, kir::SemTypeId result) {
         const auto& base = *range.args[0];
         const bool string = result == tp_.string_type();
         llvm::Value* data = string ? emit_expr(base) : emit_lvalue_ptr(base);
@@ -2849,19 +2849,19 @@ private:
         }
         if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
             auto base = field->base->type;
-            if (tp_.is_heap_ref(base)) base = std::get<sema::HeapRefSem>(tp_.get(base).kind).inner;
-            if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(base).kind); structure && structure->packed)
+            if (tp_.is_heap_ref(base)) base = std::get<kir::HeapRefSem>(tp_.get(base).kind).inner;
+            if (const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(base).kind); structure && structure->packed)
                 return true;
             return packed_place(*field->base);
         }
         if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
             if (packed_place(*index->base)) return true;
             if (const auto* array = tp_.fixed_array(index->base->type)) {
-                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(array->element).kind);
+                const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(array->element).kind);
                 return structure && structure->packed;
             }
             if (const auto* slice = tp_.slice(index->base->type)) {
-                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(slice->element).kind);
+                const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(slice->element).kind);
                 return structure && structure->packed;
             }
         }
@@ -2895,7 +2895,7 @@ private:
             {builder_.getInt64(0), index}, "array.element");
     }
 
-    llvm::Value* emit_array_lit(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_lit(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != array->length) return nullptr;
         auto* array_type = llvm_type(type);
@@ -2927,7 +2927,7 @@ private:
         return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
     }
 
-    llvm::Value* emit_array_repeat(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_repeat(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != 1) return nullptr;
         auto* array_type = llvm_type(type);
@@ -2965,7 +2965,7 @@ private:
         return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
     }
 
-    llvm::Value* emit_array_get(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_array_get(const ir::IrCall& call, kir::SemTypeId result) {
         if (call.args.size() != 2) return nullptr;
         const auto* array = tp_.fixed_array(call.args[0]->type);
         if (!array) return nullptr;
@@ -2979,7 +2979,7 @@ private:
             place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
-    llvm::Value* emit_array_with(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_with(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != 3) return nullptr;
         auto* array_type = llvm_type(type);
@@ -3016,7 +3016,7 @@ private:
             place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
-    llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
+    llvm::Value* emit_heap_box(const ir::IrHeapBox& box, kir::SemTypeId type) {
         using Operation = ir::IrHeapBox::Operation;
         auto* value = emit_expr(*box.operand);
         if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -3182,7 +3182,7 @@ private:
         return nullptr;
     }
 
-    llvm::Value* select_delay_ns(llvm::Value* delay, sema::SemTypeId type) {
+    llvm::Value* select_delay_ns(llvm::Value* delay, kir::SemTypeId type) {
         constexpr int64_t ns_per_ms = 1'000'000;
         auto* wide = llvm::Type::getInt128Ty(ctx_);
         const bool signed_delay = tp_.is_signed_int(type);
@@ -3197,8 +3197,8 @@ private:
     }
 
     void emit_select_recv_impl(llvm::Value* selection, llvm::Value* received, llvm::Value* status,
-                               const std::string& name, sema::SemTypeId type) {
-        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+                               const std::string& name, kir::SemTypeId type) {
+        const auto& result = std::get<kir::ResultTypeSem>(tp_.get(type).kind);
         const auto error_type = result.err;
         auto* result_layout = llvm_type(type);
         auto* error_layout = llvm::cast<llvm::StructType>(llvm_type(error_type));
@@ -3220,9 +3220,9 @@ private:
         builder_.CreateBr(done);
 
         builder_.SetInsertPoint(failure);
-        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(error_type).kind).variants;
+        const auto& variants = std::get<kir::EnumTypeSem>(tp_.get(error_type).kind).variants;
         const auto tag = [&](std::string_view name) {
-            const auto found = std::ranges::find(variants, name, &sema::EnumVariantSem::name);
+            const auto found = std::ranges::find(variants, name, &kir::EnumVariantSem::name);
             return llvm::ConstantInt::get(error_layout->getElementType(0), found - variants.begin());
         };
         llvm::Value* error = tag("Other");
@@ -3235,11 +3235,11 @@ private:
         builder_.SetInsertPoint(done);
     }
 
-    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, sema::SemTypeId type) {
+    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, kir::SemTypeId type) {
         emit_select_recv_impl(selection, nullptr, status, name, type);
     }
 
-    llvm::Value* emit_select_inline(const ir::IrSelect& select, sema::SemTypeId type) {
+    llvm::Value* emit_select_inline(const ir::IrSelect& select, kir::SemTypeId type) {
         using Kind = ir::IrSelectArm::Kind;
         const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
             return builder_.CreateCall(fn_map_.at(name), args);
@@ -3347,7 +3347,7 @@ private:
         return slot ? builder_.CreateLoad(layout, slot) : nullptr;
     }
 
-    llvm::Value* emit_select(const ir::IrSelect& select, sema::SemTypeId type) {
+    llvm::Value* emit_select(const ir::IrSelect& select, kir::SemTypeId type) {
         if (!select.arms.empty() && select.arms.size() <= 16) return emit_select_inline(select, type);
         using Kind = ir::IrSelectArm::Kind;
         const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
@@ -3436,7 +3436,7 @@ private:
 
 #include "llvm_evacuate.inc"
 
-    llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, sema::SemTypeId type) {
+    llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, kir::SemTypeId type) {
         const auto& island = expression.island;
         auto* handle = emit_expr(*expression.island_handle);
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -3686,7 +3686,7 @@ private:
                     for (size_t i = 0; i < e.args.size(); ++i) {
                         const auto& operand = *e.args[i];
                         if (borrowed != borrowed_functions_.end() && i < borrowed->second.size() &&
-                            borrowed->second[i] != sema::kInvalidType) {
+                            borrowed->second[i] != kir::kInvalidType) {
                             const auto parameter = borrowed->second[i];
                             const bool borrow = e.borrow_args.empty() || (i < e.borrow_args.size() && e.borrow_args[i]);
                             const auto* ref = tp_.heap_ref(operand.type);
@@ -3710,7 +3710,7 @@ private:
                         // Auto-deref HeapRefSem if method takes value `self`
                         if (i == 0 && tp_.is_heap_ref(e.args[i]->type) &&
                             callee->arg_size() > 0 && !callee->getArg(0)->getType()->isPointerTy()) {
-                            sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
+                            kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
                             av = builder_.CreateLoad(llvm_type(inner), av);
                         }
                         if (arena_ffi_name(target) && callee->getArg(i)->getType()->isPointerTy() &&
@@ -3757,7 +3757,7 @@ private:
                     return callee->getReturnType()->isVoidTy() ? nullptr : static_cast<llvm::Value*>(ci);
                 } else if constexpr (std::is_same_v<T, ir::IrField>) {
                     if (tp_.is_heap_ref(e.base->type)) {
-                        sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
+                        kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
                         llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
                         return managed_load(expr.type, gep, place_alignment(expr, llvm_type(expr.type)));
@@ -3774,10 +3774,10 @@ private:
                         builder_.CreateStore(e.spread_base ? emit_expr(*e.spread_base)
                                                            : llvm::Constant::getNullValue(st), slot);
                     }
-                    const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
+                    const auto& st_sem = std::get<kir::StructTypeSem>(tp_.get(expr.type).kind);
                     for (const auto& f : e.fields) {
                         uint32_t fidx = 0;
-                        sema::SemTypeId fty = tp_.i64_type();
+                        kir::SemTypeId fty = tp_.i64_type();
                         for (size_t i = 0; i < st_sem.fields.size(); ++i) {
                             if (st_sem.fields[i].name == f.first) {
                                 fidx = static_cast<uint32_t>(i);
@@ -3805,7 +3805,7 @@ private:
                     if (e.kind == ir::IrWrap::Kind::Ok) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
+                            const auto& rs = std::get<kir::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(rs.ok) && rs.ok != tp_.void_type()) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, rs.ok),
@@ -3815,7 +3815,7 @@ private:
                     } else if (e.kind == ir::IrWrap::Kind::Err) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
+                            const auto& rs = std::get<kir::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(rs.err) && rs.err != tp_.void_type()) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, rs.err),
@@ -3825,7 +3825,7 @@ private:
                     } else if (e.kind == ir::IrWrap::Kind::Some) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& os = std::get<sema::OptionTypeSem>(tp_.get(expr.type).kind);
+                            const auto& os = std::get<kir::OptionTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(os.inner)) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, os.inner),
@@ -3847,7 +3847,7 @@ private:
 
                     builder_.SetInsertPoint(err_bb);
                     emit_stmts(e.cleanup_on_err);
-                    const auto& in_r = std::get<sema::ResultTypeSem>(tp_.get(e.expr->type).kind);
+                    const auto& in_r = std::get<kir::ResultTypeSem>(tp_.get(e.expr->type).kind);
                     if (!builder_.GetInsertBlock()->hasTerminator())
                         emit_function_error(builder_.CreateExtractValue(rv, 2, "try.err_val"), in_r.err);
 
@@ -3887,7 +3887,7 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrCatch>) {
                     llvm::Value* rv = emit_expr(*e.lhs);
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "catch.is_ok");
-                    const auto& res_sem = std::get<sema::ResultTypeSem>(tp_.get(e.lhs->type).kind);
+                    const auto& res_sem = std::get<kir::ResultTypeSem>(tp_.get(e.lhs->type).kind);
                     llvm::Type* ok_t = llvm_type(expr.type);
                     llvm::Value* res_slot = ok_t->isVoidTy() ? nullptr : create_entry_alloca(ok_t, "catch.res");
 
@@ -5965,7 +5965,7 @@ private:
 };
 
 class KirDeserializer {
-    using Type = sema::SemTypeId;
+    using Type = kir::SemTypeId;
     using Body = std::vector<ir::IrStmtPtr>;
     using PatKind = ir::IrMatchArm::PatKind;
 
@@ -6019,7 +6019,7 @@ class KirDeserializer {
     };
 
 public:
-    KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+    KirDeserializer(std::string_view text, kir::TypePool& types, ir::IrModule& module,
                     KirModuleSource* source)
         : tp_(types), mod_(module), source_(source) {
         for (size_t number = 1; !text.empty(); ++number) {
@@ -6164,12 +6164,12 @@ public:
         // Only flat declarations become native [N]T values. The legacy tree
         // keeps its recursive struct layout for Stage-0/Stage-1 compatibility.
         for (const auto& [type, array] : c_arrays_) {
-            auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+            auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind);
             if (structure && structure->fields.empty()) tp_.get(type).kind = array;
         }
     }
 
-    sema::TypePool c_layout_types() const {
+    kir::TypePool c_layout_types() const {
         auto types = tp_;
         for (const auto& [id, array] : c_arrays_) types.get(id).kind = array;
         return types;
@@ -6338,7 +6338,7 @@ private:
         }
     }
 
-    sema::TypePool& tp_;
+    kir::TypePool& tp_;
     ir::IrModule& mod_;
     KirModuleSource* source_;
     std::vector<Line> lines_;
@@ -6356,11 +6356,11 @@ private:
     std::unordered_map<std::string, bool> trait_visibility_;
     std::unordered_map<std::string, bool> suspension_contracts_;
     bool has_package_ = false;
-    std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
+    std::unordered_map<Type, kir::FixedArraySem> c_arrays_;
     bool legacy_ = false;
     bool cleanup_push_compatibility_ = false;
-    Type return_type_ = sema::kInvalidType;
-    sema::TemplateTypes template_types_{};
+    Type return_type_ = kir::kInvalidType;
+    kir::TemplateTypes template_types_{};
     std::vector<Type> parameter_types_;
     size_t next_binding_ = 0;
     std::vector<std::string> assignments_;
@@ -6445,10 +6445,10 @@ private:
                 if (sig.ret == result && sig.params == params) return type;
             }
             const auto ptr = tp_.make_raw_pointer(tp_.void_type(), false);
-            auto shape = sema::StructTypeSem{};
+            auto shape = kir::StructTypeSem{};
             shape.name = "$kir.closure." + std::to_string(tp_.size());
             shape.fields = {{"entry", ptr}, {"env", ptr}};
-            const auto type = tp_.add(sema::SemType{std::move(shape)});
+            const auto type = tp_.add(kir::SemType{std::move(shape)});
             closures_.emplace(type, Signature{result, std::move(params)});
             return type;
         }
@@ -6492,7 +6492,7 @@ private:
                 return tp_.make_result(inner, parse_ty(line));
             }
             if (line.take(':')) return tp_.make_result(inner, parse_error_union(line, parse_error_member(line)));
-            if (!as<sema::EnumTypeSem>(inner)) line.fail("expected error enum members");
+            if (!as<kir::EnumTypeSem>(inner)) line.fail("expected error enum members");
             return parse_error_union(line, inner);
         }
         if (const auto it = structs_.find(name); it != structs_.end()) return it->second;
@@ -6529,8 +6529,8 @@ private:
     bool assignable(Type expected, Type actual) const {
         if (expected == actual || tp_.error_union_member_index(expected, actual) >= 0) return true;
         if (tp_.is_error_union(expected) && tp_.is_error_union(actual)) return tp_.compatible(expected, actual);
-        if (const auto* dst = as<sema::ResultTypeSem>(expected)) {
-            if (const auto* src = as<sema::ResultTypeSem>(actual)) {
+        if (const auto* dst = as<kir::ResultTypeSem>(expected)) {
+            if (const auto* src = as<kir::ResultTypeSem>(actual)) {
                 return assignable(dst->ok, src->ok) && assignable(dst->err, src->err);
             }
         }
@@ -6551,7 +6551,7 @@ private:
         auto type = parse_ty(line);
         if (tp_.is_error_union(expected)) {
             // An error binding can use the error component of a Result descriptor.
-            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+            if (const auto* result = as<kir::ResultTypeSem>(type)) type = result->err;
         }
         check_type(expected, type, line);
         return type;
@@ -6586,14 +6586,14 @@ private:
         }
         if (structs_.contains(name) || enums_.contains(name)) line.fail("duplicate aggregate " + name);
         if (key == "ENUM") {
-            const auto type = tp_.add(sema::SemType{sema::EnumTypeSem{.name = name}});
+            const auto type = tp_.add(kir::SemType{kir::EnumTypeSem{.name = name}});
             enums_.emplace(name, type);
             mod_.enum_types.push_back(type);
         } else {
-            sema::StructTypeSem type;
+            kir::StructTypeSem type;
             type.name = name;
             type.is_repr_c = key == "STRUCT_C";
-            const auto id = tp_.add(sema::SemType{std::move(type)});
+            const auto id = tp_.add(kir::SemType{std::move(type)});
             structs_.emplace(name, id);
             mod_.struct_types.push_back(id);
         }
@@ -6602,7 +6602,7 @@ private:
     void define_type(const std::string& key, KirLine& line) {
         const auto name = line.word(":,");
         if (key == "ENUM") {
-            std::vector<sema::EnumVariantSem> variants;
+            std::vector<kir::EnumVariantSem> variants;
             declaration_list(line, [&] {
                 auto variant = line.word();
                 if (std::ranges::any_of(variants, [&](const auto& v) { return v.name == variant; })) {
@@ -6611,7 +6611,7 @@ private:
                 auto payload = line.peek() == '(' ? parameter_types(line) : std::vector<Type>{};
                 variants.push_back({std::move(variant), std::move(payload)});
             });
-            std::get<sema::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
+            std::get<kir::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
         } else if (key == "TRAIT") {
             auto& methods = traits_.at(name);
             declaration_list(line, [&] {
@@ -6626,7 +6626,7 @@ private:
                 methods.emplace_back(std::move(method), Signature{parse_ty(line), std::move(params)});
             });
         } else {
-            std::vector<sema::StructFieldSem> fields;
+            std::vector<kir::StructFieldSem> fields;
             declaration_list(line, [&] {
                 auto field = line.word(":");
                 line.expect(':');
@@ -6637,7 +6637,7 @@ private:
                 require_value(type, line);
                 fields.push_back({std::move(field), type});
             });
-            std::get<sema::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
+            std::get<kir::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
         }
     }
 
@@ -6649,7 +6649,7 @@ private:
             template_types_ = {param->second, query->second, command->second};
             return;
         }
-        template_types_ = sema::register_template_types(tp_);
+        template_types_ = kir::register_template_types(tp_);
         // Legacy KIR can carry arbitrary user-defined aggregate names. Template opcodes
         // check the intrinsic shapes before operating on an explicitly declared name.
         template_types_.sql_param = enums_.try_emplace("SqlParam", template_types_.sql_param).first->second;
@@ -6658,7 +6658,7 @@ private:
     }
 
     void require_template_shape(bool sql, KirLine& line) {
-        const auto* aggregate = as<sema::StructTypeSem>(sql ? template_types_.sql_query : template_types_.command);
+        const auto* aggregate = as<kir::StructTypeSem>(sql ? template_types_.sql_query : template_types_.command);
         const auto& fields = aggregate->fields;
         if (fields.size() != 2 || fields[0].type != tp_.string_type() ||
             fields[0].name != (sql ? "sql" : "program") || fields[1].name != (sql ? "params" : "argv")) {
@@ -6672,7 +6672,7 @@ private:
             {"Signed", tp_.i64_type()}, {"Unsigned", tp_.u64_type()}, {"Real", tp_.f64_type()},
             {"Bool", tp_.bool_type()}, {"Text", tp_.string_type()}, {"Character", tp_.char_type()},
         };
-        const auto* parameter = as<sema::EnumTypeSem>(template_types_.sql_param);
+        const auto* parameter = as<kir::EnumTypeSem>(template_types_.sql_param);
         if (parameter->variants.size() != std::size(expected)) line.fail("incompatible SqlParam variants");
         for (size_t i = 0; i < std::size(expected); ++i) {
             const auto& variant = parameter->variants[i];
@@ -6703,7 +6703,7 @@ private:
                     line.fail("duplicate suspension contract " + name);
             } else if (attribute == "borrow_mut_self") {
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
-                    !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
+                    !as<kir::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
             } else if (attribute == "wasm_math_intrinsic") {
                 if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
@@ -6715,8 +6715,8 @@ private:
                         return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
                     })) line.fail("invalid or duplicate export symbol");
                 const auto c_types = c_layout_types();
-                if (!sema::c_abi_type(c_types, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
-                        return sema::c_abi_type(c_types, param.type);
+                if (!kir::c_abi_type(c_types, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
+                        return kir::c_abi_type(c_types, param.type);
                     })) line.fail("export signature does not use C ABI types");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
@@ -6727,8 +6727,8 @@ private:
                 line.fail("invalid or duplicate trait visibility " + name);
             if (attribute == "private" && source_) source_->contracts.private_traits.insert(name);
         } else if (subject == "field") {
-            auto& aggregate = std::get<sema::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
-            const auto field = std::ranges::find(aggregate.fields, attribute, &sema::StructFieldSem::name);
+            auto& aggregate = std::get<kir::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
+            const auto field = std::ranges::find(aggregate.fields, attribute, &kir::StructFieldSem::name);
             if (field == aggregate.fields.end() || line.word() != "align") line.fail("invalid field attribute");
             const auto alignment = unsigned_int(line, line.word());
             if (!std::has_single_bit(alignment) || alignment > 4096 || field->alignment)
@@ -6738,7 +6738,7 @@ private:
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");
             if (attribute == "package_fingerprint" && subject == "struct") {
-                auto& structure = std::get<sema::StructTypeSem>(tp_.get(type).kind);
+                auto& structure = std::get<kir::StructTypeSem>(tp_.get(type).kind);
                 if (!structure.package_fingerprint.empty()) line.fail("duplicate type package fingerprint");
                 structure.package_fingerprint = line.quoted();
                 if (structure.package_fingerprint.empty()) line.fail("empty type package fingerprint");
@@ -6750,17 +6750,17 @@ private:
             } else if (attribute == "align") {
                 auto alignment = unsigned_int(line, line.word());
                 if (!std::has_single_bit(alignment) || alignment > 4096) line.fail("invalid alignment");
-                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
-                else std::get<sema::EnumTypeSem>(tp_.get(type).kind).alignment = alignment;
+                if (auto* st = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
+                else std::get<kir::EnumTypeSem>(tp_.get(type).kind).alignment = alignment;
             } else if (attribute == "repr") {
                 const auto mode = line.word();
-                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+                if (auto* st = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) {
                     if (mode != "c" && mode != "packed" && mode != "transparent") line.fail("invalid representation");
                     st->is_repr_c = mode == "c";
                     st->packed = mode == "packed";
                     st->transparent = mode == "transparent";
                 } else {
-                    auto& en = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+                    auto& en = std::get<kir::EnumTypeSem>(tp_.get(type).kind);
                     en.explicit_repr = true;
                     if (mode == "u8") en.tag_width = 8;
                     else if (mode == "u16") en.tag_width = 16;
@@ -6775,7 +6775,7 @@ private:
     }
 
     void register_c_array(Type type, Type element, uint64_t count, KirLine& line) {
-        const auto& record = *as<sema::StructTypeSem>(type);
+        const auto& record = *as<kir::StructTypeSem>(type);
         const auto& fields = record.fields;
         const auto branch = [&](const auto& field, std::string_view name, uint64_t size) {
             const auto found = c_arrays_.find(field.type);
@@ -6790,7 +6790,7 @@ private:
              fields.size() == 2 && branch(fields[0], "left", count / 2) &&
                  branch(fields[1], "right", count - count / 2));
         if (!valid || record.is_repr_c || type == element ||
-            !c_arrays_.emplace(type, sema::FixedArraySem{element, count}).second)
+            !c_arrays_.emplace(type, kir::FixedArraySem{element, count}).second)
             line.fail("invalid or duplicate C array layout");
     }
 
@@ -6798,18 +6798,18 @@ private:
         if (done[id]) return;
         if (active[id]) throw KirError{"recursive by-value type " + tp_.to_string(id)};
         active[id] = true;
-        if (const auto* st = as<sema::StructTypeSem>(id)) {
+        if (const auto* st = as<kir::StructTypeSem>(id)) {
             for (const auto& field : st->fields) validate_layout(field.type, active, done);
-        } else if (const auto* en = as<sema::EnumTypeSem>(id)) {
+        } else if (const auto* en = as<kir::EnumTypeSem>(id)) {
             for (const auto& variant : en->variants) {
                 for (const auto type : variant.payload_types) validate_layout(type, active, done);
             }
-        } else if (const auto* opt = as<sema::OptionTypeSem>(id)) {
+        } else if (const auto* opt = as<kir::OptionTypeSem>(id)) {
             validate_layout(opt->inner, active, done);
-        } else if (const auto* res = as<sema::ResultTypeSem>(id)) {
+        } else if (const auto* res = as<kir::ResultTypeSem>(id)) {
             validate_layout(res->ok, active, done);
             validate_layout(res->err, active, done);
-        } else if (const auto* error_union = as<sema::ErrorUnionTypeSem>(id)) {
+        } else if (const auto* error_union = as<kir::ErrorUnionTypeSem>(id)) {
             for (const auto member : error_union->members) validate_layout(member, active, done);
         }
         active[id] = false;
@@ -6818,7 +6818,7 @@ private:
 
     void validate_aggregate_layouts() const {
         for (const auto& [type, _] : c_arrays_) {
-            const auto& record = *as<sema::StructTypeSem>(type);
+            const auto& record = *as<kir::StructTypeSem>(type);
             if (record.alignment || record.is_repr_c || record.packed || record.transparent ||
                 std::ranges::any_of(record.fields, [](const auto& field) { return field.alignment != 0; }))
                 throw KirError{"C array layout cannot have representation or alignment overrides"};
@@ -6964,7 +6964,7 @@ private:
     }
 
     Type unwrap_ref(Type type) const {
-        if (const auto* ref = as<sema::HeapRefSem>(type)) return ref->inner;
+        if (const auto* ref = as<kir::HeapRefSem>(type)) return ref->inner;
         return type;
     }
 
@@ -7290,8 +7290,8 @@ private:
             auto field = line.word("=");
             line.expect('=');
             auto value = parse_expr(line, scope);
-            const auto& fields = as<sema::StructTypeSem>(type)->fields;
-            const auto it = std::ranges::find(fields, field, &sema::StructFieldSem::name);
+            const auto& fields = as<kir::StructTypeSem>(type)->fields;
+            const auto it = std::ranges::find(fields, field, &kir::StructFieldSem::name);
             if (it == fields.end()) line.fail("unknown field " + field + " on " + literal.struct_name);
             if (std::ranges::any_of(literal.fields, [&](const auto& f) { return f.first == field; })) {
                 line.fail("duplicate initializer for field " + field);
@@ -7302,35 +7302,35 @@ private:
         return expr(type, std::move(literal));
     }
 
-    const sema::EnumVariantSem& variant(Type type, uint64_t tag, KirLine& line) const {
-        const auto& en = *as<sema::EnumTypeSem>(type);
+    const kir::EnumVariantSem& variant(Type type, uint64_t tag, KirLine& line) const {
+        const auto& en = *as<kir::EnumTypeSem>(type);
         if (tag >= en.variants.size() || tag > INT32_MAX) {
             line.fail("invalid variant index " + std::to_string(tag) + " on " + en.name);
         }
         return en.variants[tag];
     }
 
-    const sema::ResultTypeSem& result_type(Type type, KirLine& line) const {
-        if (const auto* result = as<sema::ResultTypeSem>(type)) return *result;
+    const kir::ResultTypeSem& result_type(Type type, KirLine& line) const {
+        if (const auto* result = as<kir::ResultTypeSem>(type)) return *result;
         line.fail("expected a Result, got " + tp_.to_string(type));
     }
 
-    const sema::OptionTypeSem& option_type(Type type, KirLine& line) const {
-        if (const auto* opt = as<sema::OptionTypeSem>(type)) return *opt;
+    const kir::OptionTypeSem& option_type(Type type, KirLine& line) const {
+        if (const auto* opt = as<kir::OptionTypeSem>(type)) return *opt;
         line.fail("expected an Option, got " + tp_.to_string(type));
     }
 
     Type error_member(Type type, uint64_t index, KirLine& line) const {
-        const auto* error_union = as<sema::ErrorUnionTypeSem>(type);
+        const auto* error_union = as<kir::ErrorUnionTypeSem>(type);
         if (!error_union || index >= error_union->members.size() || index > INT32_MAX) {
             line.fail("invalid error union member index " + std::to_string(index));
         }
         return error_union->members[index];
     }
 
-    const sema::FixedArraySem& native_array(Type type, KirLine& line) const {
+    const kir::FixedArraySem& native_array(Type type, KirLine& line) const {
         const auto found = c_arrays_.find(type);
-        const auto* structure = as<sema::StructTypeSem>(type);
+        const auto* structure = as<kir::StructTypeSem>(type);
         if (found == c_arrays_.end() || !structure || !structure->fields.empty())
             line.fail("expected a flat native fixed-array struct");
         return found->second;
@@ -7460,7 +7460,7 @@ private:
             while (line.peek() != ')') {
                 const auto spec = line.quoted();
                 auto value = parse_expr(line, scope);
-                if ((!spec.empty() && !valid_format_spec(spec)) || !sema::template_accepts(tp_, value->type, spec))
+                if ((!spec.empty() && !valid_format_spec(spec)) || !kir::template_accepts(tp_, value->type, spec))
                     line.fail("invalid format specification or value type");
                 format.specs.push_back(spec);
                 format.values.push_back(std::move(value));
@@ -7475,7 +7475,7 @@ private:
             auto values = arguments(line, scope);
             if (text.empty()) line.fail("expected a SQL template or command program");
             for (const auto& value : values) {
-                if (sql ? !sema::template_accepts(tp_, value->type, "") : value->type != tp_.string_type())
+                if (sql ? !kir::template_accepts(tp_, value->type, "") : value->type != tp_.string_type())
                     line.fail("invalid SQL parameter or command argument type");
             }
             if (sql) return ir::sql_query(tp_, template_types_, std::move(text), std::move(values));
@@ -7606,7 +7606,7 @@ private:
             auto base = parse_expr(line, scope);
             auto name = line.word();
             const auto index = unsigned_int(line, line.word());
-            const auto* st = as<sema::StructTypeSem>(unwrap_ref(base->type));
+            const auto* st = as<kir::StructTypeSem>(unwrap_ref(base->type));
             if (!st) line.fail("field base must be a struct or struct reference");
             if (index >= st->fields.size() || index > UINT32_MAX || st->fields[index].name != name) {
                 line.fail("invalid field index " + std::to_string(index) + " for " + st->name + "." + name);
@@ -7645,7 +7645,7 @@ private:
         if (head == "wrap") return wrap(line, scope);
         if (head == "widen") {
             auto type = parse_ty(line);
-            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+            if (const auto* result = as<kir::ResultTypeSem>(type)) type = result->err;
             const auto member = unsigned_int(line, line.word());
             const auto expected = error_member(type, member, line);
             auto inner = parse_expr(line, scope);
@@ -7859,17 +7859,17 @@ private:
         };
         const auto type = match.scrutinee->type;
         if (type == tp_.bool_type()) return covers(PatKind::Bool, 0) && covers(PatKind::Bool, 1);
-        if (as<sema::OptionTypeSem>(type)) return covers(PatKind::Some) && covers(PatKind::None);
-        if (as<sema::ResultTypeSem>(type)) return covers(PatKind::Ok) && covers(PatKind::Err);
-        if (const auto* en = as<sema::EnumTypeSem>(type)) {
+        if (as<kir::OptionTypeSem>(type)) return covers(PatKind::Some) && covers(PatKind::None);
+        if (as<kir::ResultTypeSem>(type)) return covers(PatKind::Ok) && covers(PatKind::Err);
+        if (const auto* en = as<kir::EnumTypeSem>(type)) {
             for (size_t tag = 0; tag < en->variants.size(); ++tag) {
                 if (!covers(PatKind::EnumVariant, tag)) return false;
             }
             return true;
         }
-        if (const auto* eu = as<sema::ErrorUnionTypeSem>(type)) {
+        if (const auto* eu = as<kir::ErrorUnionTypeSem>(type)) {
             for (size_t member = 0; member < eu->members.size(); ++member) {
-                const auto* en = as<sema::EnumTypeSem>(eu->members[member]);
+                const auto* en = as<kir::EnumTypeSem>(eu->members[member]);
                 for (size_t tag = 0; tag < en->variants.size(); ++tag) {
                     if (!covers(PatKind::ErrorUnionVariant, tag, member)) return false;
                 }
@@ -7944,7 +7944,7 @@ private:
         if (tp_.is_mem_manager(operand.type)) return true;
         if (operand.type != tp_.i64_type()) return false;
         const auto* field = std::get_if<ir::IrField>(&operand.kind);
-        const auto* structure = field ? as<sema::StructTypeSem>(unwrap_ref(field->base->type)) : nullptr;
+        const auto* structure = field ? as<kir::StructTypeSem>(unwrap_ref(field->base->type)) : nullptr;
         return structure && field->field == "handle" &&
             (structure->name == "ArenaMgr" || structure->name == "std.mem.ArenaMgr");
     }
@@ -8331,8 +8331,8 @@ private:
     }
 };
 
-bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::IrModule& mod,
-                                 std::string& err, sema::TypePool* c_types,
+bool deserialize_kir_module_impl(std::string_view text, kir::TypePool& tp, ir::IrModule& mod,
+                                 std::string& err, kir::TypePool* c_types,
                                  KirModuleSource* source) {
     try {
         KirDeserializer parser(text, tp, mod, source);
@@ -8346,7 +8346,7 @@ bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::
 }
 
 struct KirLayoutQuery {
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule module;
     llvm::LLVMContext context;
     KirDeserializer parser;
@@ -8689,7 +8689,7 @@ ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool de
     return copy;
 }
 
-std::string function_abi_signature(const ir::IrFunction& fn, const sema::TypePool& types) {
+std::string function_abi_signature(const ir::IrFunction& fn, const kir::TypePool& types) {
     std::string text = fn.name;
     text.push_back(' ');
     text += types.to_string(fn.ret_type);
@@ -9150,7 +9150,7 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
 
 }  // namespace
 
-bool deserialize_kir_module(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+bool deserialize_kir_module(std::string_view text, kir::TypePool& types, ir::IrModule& module,
                             std::string& error, KirSourceLocationTable* locations, KirModuleContracts* contracts) {
     KirModuleSource source;
     if (!deserialize_kir_module_impl(text, types, module, error, nullptr, &source)) return false;
@@ -9400,7 +9400,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
 
     const int64_t deserialize_start = monotonic_now_ns();
-    sema::TypePool tp;
+    kir::TypePool tp;
     ir::IrModule mod;
     KirModuleSource source;
     std::optional<KirDeserializer> pending;
@@ -9606,8 +9606,8 @@ extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt
 extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                                    const char* graph_format, const char* header_path, int64_t dump_ir,
                                                    const char* target_triple, int64_t wasm_debug) {
-    sema::TypePool types;
-    std::optional<sema::TypePool> c_types;
+    kir::TypePool types;
+    std::optional<kir::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
     ir::IrModule module;
     KirModuleSource source;

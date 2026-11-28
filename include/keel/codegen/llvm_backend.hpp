@@ -1,7 +1,5 @@
 #pragma once
 
-#include "keel/ir/ir.hpp"
-
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -11,6 +9,8 @@
 #include <vector>
 
 namespace keel::build { class EphemeralProbeSpec; class PathVirtualizer; struct WasmTraceSymbols; }
+namespace keel::ir { struct IrModule; }
+namespace keel::kir { class TypePool; }
 
 namespace keel::codegen {
 
@@ -155,7 +155,7 @@ struct KirSourceLocationTable {
 
 // Parses a KIR module. `locations` optionally receives the `@file` / `@loc`
 // metadata emitted by Stage-1 under KEEL_KIR_LOCS=1.
-[[nodiscard]] bool deserialize_kir_module(std::string_view text, sema::TypePool& types,
+[[nodiscard]] bool deserialize_kir_module(std::string_view text, kir::TypePool& types,
                                           ir::IrModule& module, std::string& error,
                                           KirSourceLocationTable* locations = nullptr,
                                           KirModuleContracts* contracts = nullptr);

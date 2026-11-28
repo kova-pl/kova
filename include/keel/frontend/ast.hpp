@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/common/arena.hpp"
+#include "keel/common/language_types.hpp"
 #include "keel/common/source.hpp"
 #include "keel/frontend/token.hpp"
 
@@ -14,13 +15,11 @@
 namespace keel {
 
 struct TypeTag {};
-struct ExprTag {};
 struct StmtTag {};
 struct DeclTag {};
 struct PatternTag {};
 
 using TypeId = Handle<TypeTag>;
-using ExprId = Handle<ExprTag>;
 using StmtId = Handle<StmtTag>;
 using DeclId = Handle<DeclTag>;
 using PatternId = Handle<PatternTag>;
@@ -69,15 +68,6 @@ struct DynType {
     TypeId trait_type{};
     bool is_own = false;
 };
-enum class RefCap : uint8_t { Any, Mut, Frozen, TempRo };
-
-inline std::string_view ref_prefix(RefCap cap) {
-    switch (cap) {
-        case RefCap::Mut: return "ref mut ";
-        case RefCap::Frozen: return "ref frozen ";
-        default: return "ref ";
-    }
-}
 
 struct RefType {
     TypeId inner{};
@@ -123,7 +113,6 @@ struct TypeNode {
 struct WildcardPat {};
 struct IntPat { std::string literal; bool negative = false; bool character = false; };
 struct BoolPat { bool value = false; };
-enum class BindingMode { Read, Mut, Move };
 struct BindPat { std::string name; BindingMode mode = BindingMode::Read; };
 struct VariantPat {
     std::string enum_name;

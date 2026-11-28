@@ -176,14 +176,14 @@
 
     struct SliceValue { llvm::Value* data; llvm::Value* length; };
 
-    SliceValue slice_value(llvm::Value* value, sema::SemTypeId type) {
+    SliceValue slice_value(llvm::Value* value, kir::SemTypeId type) {
         if (type == tp_.string_type() || type == tp_.bytes_type()) {
             return {string_data(value), string_length(value)};
         }
         return {builder_.CreateExtractValue(value, 0), builder_.CreateExtractValue(value, 1)};
     }
 
-    llvm::Type* slice_element(sema::SemTypeId type) {
+    llvm::Type* slice_element(kir::SemTypeId type) {
         const auto* slice = tp_.slice(type);
         return slice ? llvm_type(slice->element) : i8_ty();
     }
@@ -224,7 +224,7 @@
         return builder_.CreateInsertValue(pair, length, 1);
     }
 
-    llvm::Value* emit_slice(const ir::IrSliceLit& expr, sema::SemTypeId type) {
+    llvm::Value* emit_slice(const ir::IrSliceLit& expr, kir::SemTypeId type) {
         if (tp_.fixed_array(type)) {
             llvm::Value* array = llvm::PoisonValue::get(llvm_type(type));
             for (unsigned i = 0; i < expr.elements.size(); ++i) {

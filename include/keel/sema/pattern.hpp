@@ -1,38 +1,13 @@
 #pragma once
 
-#include "keel/frontend/ast.hpp"
 #include "keel/sema/type.hpp"
-
-#include <map>
+#include "keel/kir/pattern.hpp"
 
 namespace keel::sema {
 
-struct PatternBinding {
-    SemTypeId type;
-    BindingMode mode;
-    bool operator==(const PatternBinding&) const = default;
-};
-
-using PatternBindings = std::map<std::string, PatternBinding>;
-
-struct CheckedPattern {
-    enum class Kind { Any, Bind, Literal, Variant, Struct, Slice, Or };
-    Kind kind = Kind::Any;
-    SemTypeId type = kInvalidType;
-    uint64_t value = 0;
-    SemTypeId owner = kInvalidType;
-    std::string binding{};
-    BindingMode mode = BindingMode::Read;
-    std::vector<CheckedPattern> children{};
-    std::vector<uint64_t> widths{};
-    std::optional<size_t> rest{};
-
-    [[nodiscard]] bool unconstrained() const { return kind == Kind::Any || kind == Kind::Bind; }
-};
-
-struct PatternPlan {
-    CheckedPattern pattern;
-    PatternBindings bindings;
-};
+using kir::PatternBinding;
+using kir::PatternBindings;
+using kir::CheckedPattern;
+using kir::PatternPlan;
 
 }  // namespace keel::sema

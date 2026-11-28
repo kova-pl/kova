@@ -4,15 +4,15 @@
         builder_.SetInsertPoint(next);
     }
 
-    void pattern_bindings(const sema::PatternBindings& bindings) {
+    void pattern_bindings(const kir::PatternBindings& bindings) {
         for (const auto& [name, binding] : bindings) {
             auto* type = llvm_type(binding.type);
             if (!type->isVoidTy()) scopes_.back()[name] = {create_entry_alloca(type, name), binding.type};
         }
     }
 
-    void match_pattern(const sema::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
-        using Kind = sema::CheckedPattern::Kind;
+    void match_pattern(const kir::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
+        using Kind = kir::CheckedPattern::Kind;
         switch (pattern.kind) {
             case Kind::Any: return;
             case Kind::Bind:
@@ -55,8 +55,8 @@
         }
     }
 
-    void match_variant(const sema::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
-        using Kind = sema::CheckedPattern::Kind;
+    void match_variant(const kir::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
+        using Kind = kir::CheckedPattern::Kind;
         if (tp_.is_option(pattern.type) || tp_.is_result(pattern.type)) {
             auto* present = option_present(value);
             pattern_test(pattern.value ? present : builder_.CreateNot(present), failure);
@@ -98,8 +98,8 @@
         }
     }
 
-    void match_slice(const sema::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
-        using Kind = sema::CheckedPattern::Kind;
+    void match_slice(const kir::CheckedPattern& pattern, llvm::Value* value, llvm::BasicBlock* failure) {
+        using Kind = kir::CheckedPattern::Kind;
         const auto slice = slice_value(value, pattern.type);
         auto* length_type = llvm::cast<llvm::IntegerType>(slice.length->getType());
         auto* minimum = llvm::ConstantInt::get(length_type, pattern.value);

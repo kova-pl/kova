@@ -350,8 +350,8 @@ if(KEEL_LEGACY_STAGE0)
     keel_enable_warnings(keel_ir)
 endif()
 
-# 4. ir: Typed Mid-level IR, LIFO defer/context lowering & error union widening
-add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
+# 4. Shared KIR analysis for codegen and the legacy lowerer
+add_library(keel_ir_analysis STATIC src/kir/analysis.cpp)
 target_link_libraries(keel_ir_analysis PUBLIC keel_common)
 keel_enable_warnings(keel_ir_analysis)
 

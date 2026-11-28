@@ -11,6 +11,7 @@
 #include "keel/common/target.hpp"
 #include "keel/runtime/rt_test.h"
 #include "keel/common/json.hpp"
+#include "keel/kir/ir.hpp"
 
 #include <algorithm>
 #include <charconv>

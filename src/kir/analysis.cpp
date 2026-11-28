@@ -1,4 +1,4 @@
-#include "keel/ir/analysis.hpp"
+#include "keel/kir/analysis.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -375,16 +375,16 @@ private:
     ManagerValue returned_;
     std::unordered_set<std::string> reported_;
 
-    bool is_manager(sema::SemTypeId type) const {
+    bool is_manager(kir::SemTypeId type) const {
         return module_.types->is_mem_manager(type);
     }
 
-    bool may_contain_ref(sema::SemTypeId type) const {
+    bool may_contain_ref(kir::SemTypeId type) const {
         if (type >= module_.types->size()) return false;
         if (module_.types->is_heap_ref(type) || module_.types->is_dyn_trait(type)) return true;
         const auto& kind = module_.types->get(type).kind;
-        if (const auto* option = std::get_if<sema::OptionTypeSem>(&kind)) return may_contain_ref(option->inner);
-        if (const auto* result = std::get_if<sema::ResultTypeSem>(&kind))
+        if (const auto* option = std::get_if<kir::OptionTypeSem>(&kind)) return may_contain_ref(option->inner);
+        if (const auto* result = std::get_if<kir::ResultTypeSem>(&kind))
             return may_contain_ref(result->ok) || may_contain_ref(result->err);
         return false;
     }
@@ -657,16 +657,16 @@ private:
         return unknown(node, call.callee + "()");
     }
 
-    void bind_pattern(const sema::CheckedPattern& pattern, const ManagerValue& incoming) {
-        using Kind = sema::CheckedPattern::Kind;
+    void bind_pattern(const kir::CheckedPattern& pattern, const ManagerValue& incoming) {
+        using Kind = kir::CheckedPattern::Kind;
         if (pattern.kind == Kind::Bind) {
             if (may_contain_ref(pattern.type) || is_manager(pattern.type) ||
                 (pattern.type < module_.types->size() &&
-                 std::holds_alternative<sema::StructTypeSem>(module_.types->get(pattern.type).kind)))
+                 std::holds_alternative<kir::StructTypeSem>(module_.types->get(pattern.type).kind)))
                 bind(pattern.binding, incoming);
             else bind(pattern.binding, {});
         } else if (pattern.kind == Kind::Struct) {
-            const auto& structure = std::get<sema::StructTypeSem>(module_.types->get(pattern.type).kind);
+            const auto& structure = std::get<kir::StructTypeSem>(module_.types->get(pattern.type).kind);
             for (size_t i = 0; i < pattern.children.size(); ++i) {
                 const auto field = incoming.fields.find(structure.fields[i].name);
                 bind_pattern(pattern.children[i], field == incoming.fields.end() ? ManagerValue{} : field->second);
@@ -772,7 +772,7 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
     return result;
 }
 
-std::optional<uint64_t> context_slot_id(const IrContextGet& get, const sema::TypePool& types) {
+std::optional<uint64_t> context_slot_id(const IrContextGet& get, const kir::TypePool& types) {
     if (!get.key) return get.context_type_id;
     if (const auto* constant = std::get_if<IrIntLit>(&get.key->kind))
         return static_cast<uint64_t>(constant->value);
@@ -784,7 +784,7 @@ namespace {
 
 struct ContextFacts : TirVisitor {
     struct Read { const IrExpr* expr; uint64_t slot; };
-    const sema::TypePool& types;
+    const kir::TypePool& types;
     std::unordered_map<std::string, const IrExpr*> initializers;
     std::unordered_set<std::string> writes;
     std::unordered_set<std::string> callees;
@@ -796,7 +796,7 @@ struct ContextFacts : TirVisitor {
     std::vector<const IrMakeDyn*> coercions;
     bool mem_override = false;
 
-    ContextFacts(const IrFunction& fn, const sema::TypePool& types) : types(types) {
+    ContextFacts(const IrFunction& fn, const kir::TypePool& types) : types(types) {
         for (const auto& param : fn.params) bind(param.name);
         stmts(fn.body);
         for (const auto& name : writes) initializers.erase(name);
@@ -856,8 +856,8 @@ struct ContextFacts : TirVisitor {
         TirVisitor::expression(node);
     }
 
-    void bind_pattern(const sema::CheckedPattern& pattern, const IrExpr* source) {
-        using Kind = sema::CheckedPattern::Kind;
+    void bind_pattern(const kir::CheckedPattern& pattern, const IrExpr* source) {
+        using Kind = kir::CheckedPattern::Kind;
         if (pattern.kind == Kind::Bind) bind(pattern.binding, source);
         const auto nested = pattern.kind == Kind::Variant && types.is_option(pattern.type) ? source : nullptr;
         for (const auto& child : pattern.children) bind_pattern(child, nested);
@@ -918,17 +918,17 @@ DynSources trace_dyn_sources(const IrExpr* node, const ContextFacts& facts) {
     return trace_dyn_sources(node, facts, active);
 }
 
-bool external_dyn_signature(const IrFunction& fn, const sema::TypePool& types) {
-    std::unordered_set<sema::SemTypeId> visited;
-    const auto includes_dyn = [&](auto&& self, sema::SemTypeId id) -> bool {
+bool external_dyn_signature(const IrFunction& fn, const kir::TypePool& types) {
+    std::unordered_set<kir::SemTypeId> visited;
+    const auto includes_dyn = [&](auto&& self, kir::SemTypeId id) -> bool {
         if (id >= types.size() || !visited.insert(id).second) return false;
         if (types.is_dyn_trait(id)) return true;
         const auto& type = types.get(id).kind;
-        if (const auto* option = std::get_if<sema::OptionTypeSem>(&type)) return self(self, option->inner);
-        if (const auto* result = std::get_if<sema::ResultTypeSem>(&type))
+        if (const auto* option = std::get_if<kir::OptionTypeSem>(&type)) return self(self, option->inner);
+        if (const auto* result = std::get_if<kir::ResultTypeSem>(&type))
             return self(self, result->ok) || self(self, result->err);
-        if (const auto* ref = std::get_if<sema::HeapRefSem>(&type)) return self(self, ref->inner);
-        if (const auto* structure = std::get_if<sema::StructTypeSem>(&type))
+        if (const auto* ref = std::get_if<kir::HeapRefSem>(&type)) return self(self, ref->inner);
+        if (const auto* structure = std::get_if<kir::StructTypeSem>(&type))
             return std::ranges::any_of(structure->fields, [&](const auto& field) { return self(self, field.type); });
         return false;
     };

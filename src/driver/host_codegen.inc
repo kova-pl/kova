@@ -220,7 +220,7 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, [[maybe_unused]] const bui
             error = "cannot compile bundled `" + name + "` with the Stage-1 frontend";
             return false;
         }
-        sema::TypePool types;
+        kir::TypePool types;
         ir::IrModule module;
         codegen::KirSourceLocationTable locations;
         if (!codegen::deserialize_kir_module(read_wasm_input(kir_path), types, module, error, &locations))
@@ -476,7 +476,7 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
         }
     }
 
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule program;
     codegen::KirModuleContracts effects;
     codegen::KirSourceLocationTable locations;
@@ -673,11 +673,11 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     return passed ? 0 : 1;
 }
 
-build::ProbeScalar probe_scalar(const sema::TypePool& types, sema::SemTypeId id, bool& is_signed) {
-    if (id == sema::kInvalidType) return build::ProbeScalar::unsupported;
-    const auto* primitive = std::get_if<sema::PrimType>(&types.get(id).kind);
+build::ProbeScalar probe_scalar(const kir::TypePool& types, kir::SemTypeId id, bool& is_signed) {
+    if (id == kir::kInvalidType) return build::ProbeScalar::unsupported;
+    const auto* primitive = std::get_if<kir::PrimType>(&types.get(id).kind);
     if (!primitive) return build::ProbeScalar::unsupported;
-    using Kind = sema::PrimType::Kind;
+    using Kind = kir::PrimType::Kind;
     switch (primitive->kind) {
     case Kind::Bool: return build::ProbeScalar::boolean;
     case Kind::U8: case Kind::U16: case Kind::U32: return build::ProbeScalar::integer;
@@ -693,11 +693,11 @@ struct BoundProbeSymbol {
     std::unordered_map<std::string, codegen::ProbeArgument> arguments;
 };
 
-BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePool& types,
+BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const kir::TypePool& types,
                                    std::string target, const std::string& key,
                                    const sema::Json::Array& declarations) {
     BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
-    const auto field = [&](std::string name, sema::SemTypeId type, unsigned argument,
+    const auto field = [&](std::string name, kir::SemTypeId type, unsigned argument,
                            std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
         bool is_signed = false;
         const auto scalar = probe_scalar(types, type, is_signed);
@@ -707,12 +707,12 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
     };
     for (unsigned argument = 0; argument < fn.params.size(); ++argument) {
         const auto& parameter = fn.params[argument];
-        if (parameter.type == sema::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
+        if (parameter.type == kir::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
         auto name = std::string_view(parameter.name);
         if (const auto suffix = name.rfind('.'); suffix != name.npos &&
             build::parse_cli_uint(name.substr(suffix + 1))) name = name.substr(0, suffix);
         field(std::string(name), parameter.type, argument, std::nullopt);
-        const auto* structure = std::get_if<sema::StructTypeSem>(&types.get(parameter.type).kind);
+        const auto* structure = std::get_if<kir::StructTypeSem>(&types.get(parameter.type).kind);
         if (!structure || structure->transparent || structure->is_unique || structure->is_view) continue;
         const auto type = std::string_view(structure->name);
         const auto base = type.substr(0, type.find('$'));
@@ -743,7 +743,7 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
                       bool self_link, bool release_symbols) {
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule module;
     codegen::KirModuleContracts contracts;
     codegen::KirSourceLocationTable locations;
@@ -793,7 +793,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
         const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
             return item.at("kind").text() == "fn" && item.at("qualified_name").text() == spec->target();
         });
-        sema::TypePool types;
+        kir::TypePool types;
         ir::IrModule module;
         codegen::KirSourceLocationTable locations;
         codegen::KirModuleContracts contracts;
