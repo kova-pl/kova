@@ -2,6 +2,7 @@
 
 package dwu.w3_045
 
+import std.mem.{ArenaMgr}
 import std.sync.rwlock.{RwLock, RwLockErr}
 import std.task.{monotonic_now_ns}
 
@@ -103,6 +104,38 @@ fn exercise() -> Result[void, RwLockErr] {
         lock.snapshot().readers == 0,
     )
 
+    let expired_deadline = monotonic_now_ns() - 1
+    let read_expired = match lock.read_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    let write_expired = match lock.write_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    let upgradable_expired = match lock.upgradable_read_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    require("expired read deadline is rejected", read_expired)
+    require("expired write deadline is rejected", write_expired)
+    require("expired upgradable-read deadline is rejected", upgradable_expired)
+    require("expired fast paths leave no counts", lock.snapshot().readers == 0 &&
+        !lock.snapshot().writer && !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
+    )
+
     let held = try lock.read()
     let expired = match lock.write_until(monotonic_now_ns() + 1_000_000) {
         Err(RwLockErr.TimedOut) => true,
@@ -119,6 +152,25 @@ fn exercise() -> Result[void, RwLockErr] {
     held.destroy()
     require("timeout did not steal the reader", lock.snapshot().readers == 0)
     lock.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    let arena_lock = with (mem: arena) {
+        RwLock[i64].create(31)
+    }
+    arena.destroy()
+    let arena_reader = arena_lock.read() catch |error| { return Err(error) }
+    require("arena-created lock retains its cell", arena_reader.get() == 31)
+    arena_reader.destroy()
+    let arena_writer = arena_lock.write() catch |error| { return Err(error) }
+    arena_writer.set(32)
+    arena_writer.destroy()
+    let arena_upgradable = arena_lock.upgradable_read() catch |error| { return Err(error) }
+    let arena_after = arena_lock.snapshot()
+    require("arena-created lock retains its queue", arena_after.upgrader &&
+        arena_after.readers == 0 && arena_after.waiting == 0,
+    )
+    arena_upgradable.destroy()
+    arena_lock.destroy()
 
     let poisoned = RwLock[i64].create(1)
     let read = try poisoned.read()
