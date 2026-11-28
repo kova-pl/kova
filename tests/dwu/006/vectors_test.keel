@@ -1,0 +1,126 @@
+//! Independent RFC 1952 flag vectors and a mixed-header multi-member stream.
+
+package dwu006_vectors
+
+import std.bytes.{ByteBuffer}
+import std.compress.gzip.{GzipHeader, GzipLimits, decode, encode_stored, read_header}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+
+fn bytes(hex: String) -> ByteString {
+    return match hex_decode(hex) {
+        Ok(value) => value,
+        Err(_) => ByteString.from_str(""),
+    }
+}
+
+fn hex(buffer: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(buffer))
+}
+
+fn expect_payload(stream: String, payload: String) -> void {
+    let decoded = decode(bytes(stream), GzipLimits.new()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    defer decoded.destroy()
+    assert_eq(decoded.to_str() catch |_| { "" }, payload)
+}
+
+fn expect_roundtrip(stream: String) -> void {
+    let parsed = read_header(bytes(stream), 0, GzipLimits.new()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let encoded = encode_stored(
+        ByteString.from_str("payload"),
+        parsed.header,
+        GzipLimits.new(),
+    ) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    defer encoded.destroy()
+    assert_eq(hex(encoded), stream)
+}
+
+fn expect_header(
+    stream: String,
+    flags: u8,
+    next_offset: i64,
+    extra: String,
+    name: String,
+    comment: String,
+) -> void {
+    let parsed = read_header(bytes(stream), 0, GzipLimits.new()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(parsed.header.flags, flags)
+    assert_eq(parsed.next_offset, next_offset)
+    assert_eq(parsed.header.mtime as i64, 305419896)
+    assert_eq(parsed.header.xfl as i64, 2)
+    assert_eq(parsed.header.os as i64, 3)
+    assert_eq(hex_encode_bytes(parsed.header.extra), extra)
+    assert_eq(hex_encode_bytes(parsed.header.name), name)
+    assert_eq(hex_encode_bytes(parsed.header.comment), comment)
+}
+
+fn main() -> i64 {
+    let minimal = "1f8b0800785634120203010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(minimal, 0, 10, "", "", "")
+    expect_payload(minimal, "payload")
+    expect_roundtrip(minimal)
+
+    let with_extra = "1f8b0804785634120203070041420300000102010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(with_extra, 4, 19, "41420300000102", "", "")
+    expect_payload(with_extra, "payload")
+    expect_roundtrip(with_extra)
+
+    let with_name = "1f8b08087856341202036e616d652e62696e00010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(with_name, 8, 19, "", "6e616d652e62696e", "")
+    expect_payload(with_name, "payload")
+    expect_roundtrip(with_name)
+
+    let with_comment = "1f8b0810785634120203636f6d6d656e7400010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(with_comment, 16, 18, "", "", "636f6d6d656e74")
+    expect_payload(with_comment, "payload")
+    expect_roundtrip(with_comment)
+
+    let with_header_crc = "1f8b08027856341202030ab8010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(with_header_crc, 2, 12, "", "", "")
+    let crc_header = read_header(bytes(with_header_crc), 0, GzipLimits.new()) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    assert_eq(crc_header.header.header_crc as i64, 47114)
+    expect_payload(with_header_crc, "payload")
+    expect_roundtrip(with_header_crc)
+
+    let text_hint = "1f8b0801785634120203010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(text_hint, 1, 10, "", "", "")
+    expect_payload(text_hint, "payload")
+    expect_roundtrip(text_hint)
+
+    let all_fields = "1f8b081f7856341202030700414203000001026e616d652e62696e00636f6d6d656e7400dd9c010700f8ff7061796c6f6164156a2c4207000000"
+    expect_header(
+        all_fields,
+        31,
+        38,
+        "41420300000102",
+        "6e616d652e62696e",
+        "636f6d6d656e74",
+    )
+    let all_header = read_header(bytes(all_fields), 0, GzipLimits.new()) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    assert_eq(all_header.header.header_crc as i64, 40157)
+    expect_payload(all_fields, "payload")
+    expect_roundtrip(all_fields)
+
+    let mixed = minimal ++ with_extra ++ with_name ++ with_comment ++ with_header_crc ++ text_hint ++ all_fields
+    expect_payload(mixed, "payloadpayloadpayloadpayloadpayloadpayloadpayload")
+
+    println("gzip RFC vectors PASS")
+    return 0
+}
