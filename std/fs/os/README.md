@@ -25,10 +25,14 @@ truncation happens on the validated file descriptor. Rename uses an atomic
 no-replace operation and returns `FsError.AlreadyExists` for an occupied
 destination.
 
-`create_file_atomic` stages the contents in an exclusively created temporary
-file under the root, syncs it, then publishes it with the same atomic
-no-replace rename. It removes the staging entry on failure and supports direct
-children of the root.
+`create_file_atomic` writes and syncs the file before publishing it atomically
+as a direct child of the root. Linux links an unnamed `O_TMPFILE` inode from
+its descriptor, using procfs when the caller lacks `CAP_DAC_READ_SEARCH`.
+macOS stages the file in a private system-provided per-user
+directory on the same volume and publishes it with an exclusive rename.
+If staging or publication fails, Linux releases the unnamed inode and macOS
+cleans up in the private directory. Filesystems without the required staging
+support return `FsError.Unsupported`.
 
 Path keys reflect the destination directory's filename rules. On macOS,
 `OsFs` supplies ASCII keys for APFS and HFS volumes using the volume's case

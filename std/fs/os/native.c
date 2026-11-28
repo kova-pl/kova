@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #elif defined(__APPLE__)
+#include <sys/acl.h>
 #include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/vnode.h>
@@ -472,11 +472,12 @@ int32_t keel_confined_fs_remove(int32_t root, const char *path, bool directory) 
     return unlinkat(root, path, AT_REMOVEDIR);
 }
 
-static int rename_no_replace(int root, const char *from, const char *to) {
+static int rename_no_replace(int source, const char *from, int target, const char *to) {
 #if defined(__linux__)
-    int status = (int)syscall(SYS_renameat2, root, from, root, to, RENAME_NOREPLACE);
+    int status = (int)syscall(SYS_renameat2, source, from, target, to, RENAME_NOREPLACE);
 #elif defined(__APPLE__)
-    int status = renameatx_np(root, from, root, to, RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH);
+    int status = renameatx_np(source, from, target, to,
+                              RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH);
 #endif
     return status < 0 && errno == EINVAL ? fail(ENOTSUP) : status;
 }
@@ -489,53 +490,116 @@ int32_t keel_confined_fs_rename(int32_t root, const char *from, const char *to) 
     if (path_info(root, to, &entry) == 0) return fail(entry.kind == ENTRY_SYMLINK ? ELOOP : EEXIST);
     if (errno != ENOENT) return -1;
     if (nested(from) || nested(to)) return fail(ENOTSUP);
-    return rename_no_replace(root, from, to);
+    return rename_no_replace(root, from, root, to);
 }
 
-static bool staging_entry_matches(int root, const char *name, int file) {
-    struct stat opened, named;
-    return fstat(file, &opened) == 0 &&
-        fstatat(root, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-        opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+static int write_and_sync(int file, const uint8_t *data, int64_t count) {
+    if (keel_confined_fs_write_at(file, data, count, 0) < 0) return -1;
+    int status;
+    do { status = fsync(file); } while (status < 0 && errno == EINTR);
+    return status;
 }
+
+#if defined(__linux__)
+static int link_staged_file(int file, int root, const char *path) {
+    int status = linkat(file, "", root, path, AT_EMPTY_PATH);
+    if (status == 0 || errno != ENOENT) return status;
+
+    // Without CAP_DAC_READ_SEARCH, use the kernel's procfs link to the fd.
+    int proc = open("/proc/self/fd", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (proc < 0) return errno == ENOENT ? fail(ENOTSUP) : -1;
+    struct statfs fs;
+    if (fstatfs(proc, &fs) < 0) return close_failed(proc, errno);
+    if (fs.f_type != PROC_SUPER_MAGIC) return close_failed(proc, ENOTSUP);
+    char descriptor[32];
+    snprintf(descriptor, sizeof(descriptor), "%d", file);
+    status = linkat(proc, descriptor, root, path, AT_SYMLINK_FOLLOW);
+    if (status < 0) return close_failed(proc, errno);
+    close(proc);
+    return 0;
+}
+
+static int publish_file(int root, const char *path, const uint8_t *data, int64_t count) {
+    int file;
+    do { file = openat(root, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600); }
+    while (file < 0 && errno == EINTR);
+    if (file < 0) return errno == EINVAL || errno == EISDIR ? fail(ENOTSUP) : -1;
+
+    if (write_and_sync(file, data, count) < 0) return close_failed(file, errno);
+    // The first directory entry for this inode is the final name.
+    if (link_staged_file(file, root, path) < 0) return close_failed(file, errno);
+    close(file);
+    return 0;
+}
+#elif defined(__APPLE__)
+static int open_staging_dir(int root, int location) {
+    char path[MAXPATHLEN];
+    size_t size = confstr(location, path, sizeof(path));
+    if (size < 2 || size > sizeof(path)) return fail(ENOTSUP);
+    if (path[size - 2] == '/') path[size - 2] = '\0';
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return -1;
+
+    struct stat root_info, dir_info;
+    struct statfs fs;
+    if (fstat(root, &root_info) < 0 || fstat(dir, &dir_info) < 0 || fstatfs(dir, &fs) < 0)
+        return close_failed(dir, errno);
+    if (dir_info.st_dev != root_info.st_dev || dir_info.st_ino == root_info.st_ino ||
+        dir_info.st_uid != geteuid() || (dir_info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+        (fs.f_flags & MNT_IGNORE_OWNERSHIP) != 0)
+        return close_failed(dir, ENOTSUP);
+
+    // An extended ACL can grant access even when the mode is private.
+    acl_t acl = acl_get_fd_np(dir, ACL_TYPE_EXTENDED);
+    if (acl) {
+        acl_free(acl);
+        return close_failed(dir, ENOTSUP);
+    }
+    if (errno != ENOENT) return close_failed(dir, errno);
+    return dir;
+}
+
+static int create_staging_file(int dir, char *name, size_t size) {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t nonce;
+        arc4random_buf(&nonce, sizeof(nonce));
+        snprintf(name, size, ".keel-stage-%016" PRIx64, nonce);
+        int file;
+        do { file = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); }
+        while (file < 0 && errno == EINTR);
+        if (file >= 0) return file;
+        if (errno != EEXIST) return -1;
+    }
+    return fail(EBUSY);
+}
+
+static int publish_file(int root, const char *path, const uint8_t *data, int64_t count) {
+    // Keep the source entry outside the destination writer's directory.
+    int dir = open_staging_dir(root, _CS_DARWIN_USER_TEMP_DIR);
+    if (dir < 0 && errno == ENOTSUP)
+        dir = open_staging_dir(root, _CS_DARWIN_USER_CACHE_DIR);
+    if (dir < 0) return -1;
+    char staging[sizeof(".keel-stage-") + 16];
+    int file = create_staging_file(dir, staging, sizeof(staging));
+    if (file < 0) return close_failed(dir, errno);
+
+    int status = write_and_sync(file, data, count);
+    if (status == 0) status = rename_no_replace(dir, staging, root, path);
+    int error = errno;
+    if (status < 0) {
+        int removed;
+        do { removed = unlinkat(dir, staging, 0); } while (removed < 0 && errno == EINTR);
+    }
+    close(file);
+    close(dir);
+    return status < 0 ? fail(error) : 0;
+}
+#endif
 
 int32_t keel_confined_fs_create_file_atomic(int32_t root, const char *path,
                                            const uint8_t *data, int64_t count) {
     if (nested(path)) return fail(ENOTSUP);
-    char staging[sizeof(".keel-stage-") + 16];
-    int file = -1;
-    for (int attempt = 0; attempt < 32; ++attempt) {
-        uint64_t nonce;
-#if defined(__linux__)
-        if (getentropy(&nonce, sizeof(nonce)) < 0) return -1;
-#elif defined(__APPLE__)
-        arc4random_buf(&nonce, sizeof(nonce));
-#endif
-        snprintf(staging, sizeof(staging), ".keel-stage-%016" PRIx64, nonce);
-        if (strcasecmp(staging, path) == 0) continue;
-        do {
-            file = openat(root, staging, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        } while (file < 0 && errno == EINTR);
-        if (file >= 0) break;
-        if (errno != EEXIST) return -1;
-    }
-    if (file < 0) return fail(EBUSY);
-
-    int status = -1;
-    if (keel_confined_fs_write_at(file, data, count, 0) >= 0) {
-        do { status = fsync(file); } while (status < 0 && errno == EINTR);
-        if (status == 0) {
-            status = staging_entry_matches(root, staging, file)
-                ? rename_no_replace(root, staging, path) : fail(EPERM);
-        }
-    }
-    int error = errno;
-    if (status < 0 && staging_entry_matches(root, staging, file)) {
-        int removed;
-        do { removed = unlinkat(root, staging, 0); } while (removed < 0 && errno == EINTR);
-    }
-    close(file);
-    return status < 0 ? fail(error) : 0;
+    return publish_file(root, path, data, count);
 }
 
 int32_t keel_confined_fs_sync_dir(int32_t fd) {

@@ -100,11 +100,11 @@ with their own atomic rename.
 
 Extracting nested entries requires a backend that can create directories and
 atomically publish files through the capability at nested paths.
-`std.fs.os.OsFs` currently supports mutation for direct children of its root,
-so it handles flat archives and returns `DestinationUnsupported` for a
-nested name change. The DWU-072 suite
-uses a deterministic capability backend for nested coverage and `OsFs` for
-real host confinement checks.
+`std.fs.os.OsFs` handles flat archives on filesystems with the platform's
+atomic staging support. It returns `DestinationUnsupported` for nested name
+changes or unavailable staging. The DWU-072 suite uses a deterministic
+capability backend for nested coverage and `OsFs` for real host confinement
+checks.
 
 ## Example
 
