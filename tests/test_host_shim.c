@@ -45,6 +45,25 @@ static void check(int condition, const char* message) {
     ++failures;
 }
 
+static const char* find_overlay(const void* context, const char* path) {
+    if (strcmp(path, "source.keel") == 0) return context;
+    if (strcmp(path, "empty.keel") == 0) return "";
+    return NULL;
+}
+
+static void test_overlay(void) {
+    const char source[] = "fn main() {}";
+    const keel_host_overlay_t view = {source, find_overlay};
+    const int64_t handle = (int64_t)(uintptr_t)&view;
+    check(keel_host_overlay_read(handle, "source.keel") == source, "overlay borrows the source text");
+    check(keel_host_overlay_has(handle, "empty.keel") && *keel_host_overlay_read(handle, "empty.keel") == '\0',
+          "overlay preserves an empty file");
+    check(!keel_host_overlay_has(handle, "missing.keel") && *keel_host_overlay_read(handle, "missing.keel") == '\0',
+          "overlay reports a missing file");
+    check(!keel_host_overlay_has(0, "source.keel") && !keel_host_overlay_has(handle, NULL),
+          "overlay accepts an absent view or path");
+}
+
 static int64_t write_all(int64_t handle, const char* text) {
     size_t length = strlen(text);
     while (length) {
@@ -495,6 +514,7 @@ int main(int argc, char** argv) {
         return child_mode(argc, argv);
     }
 
+    test_overlay();
     check(keel_host_os()[0] != '\0', "host OS is available");
     check(keel_host_arch()[0] != '\0', "host architecture is available");
 #if defined(_WIN32)

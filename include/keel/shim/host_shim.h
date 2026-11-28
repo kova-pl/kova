@@ -100,6 +100,18 @@ const char* keel_host_arch(void);
 int64_t keel_host_pointer_width(void);
 int64_t keel_host_set_pointer_width(int64_t width);
 
+/* A caller-owned lookup view borrowed for the duration of Stage-1 analysis.
+ * The callback returns NULL for a missing source or a borrowed UTF-8 string
+ * for a present source, including an empty file. */
+typedef const char* (*keel_host_overlay_find_fn)(const void* context, const char* path);
+typedef struct {
+    const void* context;
+    keel_host_overlay_find_fn find;
+} keel_host_overlay_t;
+
+int64_t keel_host_overlay_has(int64_t handle, const char* path);
+const char* keel_host_overlay_read(int64_t handle, const char* path);
+
 #ifdef __cplusplus
 }
 #endif

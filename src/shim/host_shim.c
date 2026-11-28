@@ -83,6 +83,21 @@ int64_t keel_host_set_pointer_width(int64_t width) {
     return previous;
 }
 
+static const char* overlay_find(int64_t handle, const char* path) {
+    if (!handle || !path || !*path) return NULL;
+    const keel_host_overlay_t* overlay = (const keel_host_overlay_t*)(uintptr_t)handle;
+    return overlay->find(overlay->context, path);
+}
+
+int64_t keel_host_overlay_has(int64_t handle, const char* path) {
+    return overlay_find(handle, path) != NULL;
+}
+
+const char* keel_host_overlay_read(int64_t handle, const char* path) {
+    const char* text = overlay_find(handle, path);
+    return text ? text : "";
+}
+
 static KEEL_HOST_TLS char host_error[512];
 
 static void set_error_detail(const char* context, const char* detail) {

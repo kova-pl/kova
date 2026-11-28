@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/shim/host_shim.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,8 +17,6 @@ using keel_stage1_analyze_fn = const char* (*)(const char* entry_path,
 using keel_stage1_format_fn = const char* (*)(const char* path, const char* content);
 
 void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn);
-int64_t keel_host_overlay_has(int64_t overlay_handle, const char* path);
-const char* keel_host_overlay_read(int64_t overlay_handle, const char* path);
 const char* keel_host_analyze_with_stage1_json(const char* entry_path,
                                                int64_t overlay_handle,
                                                int64_t include_lints);

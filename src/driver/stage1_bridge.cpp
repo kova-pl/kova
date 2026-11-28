@@ -69,6 +69,7 @@ keel_stage1_analyze_fn effective_analyzer() {
 
 struct OverlayView {
     keel::driver::SourceOverlay files;
+    keel_host_overlay_t lookup{this, &find};
 
     explicit OverlayView(const keel::driver::SourceOverlay& source) {
         files.reserve(source.size());
@@ -86,16 +87,16 @@ struct OverlayView {
         return canonical.generic_string();
     }
 
-    [[nodiscard]] const std::string* find(std::string_view path) const {
-        if (path.empty()) return nullptr;
+    static const char* find(const void* context, const char* path) noexcept {
+        const auto& files = static_cast<const OverlayView*>(context)->files;
         const auto found = files.find(normalize(path));
-        return found == files.end() ? nullptr : &found->second;
+        return found == files.end() ? nullptr : found->second.c_str();
+    }
+
+    [[nodiscard]] int64_t handle() const {
+        return static_cast<int64_t>(reinterpret_cast<uintptr_t>(&lookup));
     }
 };
-
-OverlayView* overlay(int64_t handle) {
-    return reinterpret_cast<OverlayView*>(static_cast<uintptr_t>(handle));
-}
 
 int64_t integer(const Json& value, std::string_view key, int64_t fallback = 0) {
     return value.at(key).number<int64_t>().value_or(fallback);
@@ -307,19 +308,6 @@ extern "C" void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn) {
     stage1_analyzer.store(fn, std::memory_order_release);
 }
 
-extern "C" int64_t keel_host_overlay_has(int64_t overlay_handle, const char* path) {
-    auto* view = overlay(overlay_handle);
-    if (!view || !path) return 0;
-    return view->find(path) ? 1 : 0;
-}
-
-extern "C" const char* keel_host_overlay_read(int64_t overlay_handle, const char* path) {
-    auto* view = overlay(overlay_handle);
-    if (!view || !path) return "";
-    const auto* text = view->find(path);
-    return text ? text->c_str() : "";
-}
-
 extern "C" const char* keel_host_analyze_with_stage1_json(const char* entry_path,
                                                           int64_t overlay_handle,
                                                           int64_t include_lints) {
@@ -398,11 +386,8 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
     std::optional<OverlayView> view;
-    int64_t handle = 0;
-    if (source && !source->empty()) {
-        view.emplace(*source);
-        handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view));
-    }
+    if (source && !source->empty()) view.emplace(*source);
+    const auto handle = view ? view->handle() : 0;
     const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
     return parse_snapshot(json ? json : "");
 }
@@ -413,7 +398,7 @@ std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverl
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
-    const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;
+    const auto handle = view ? view->handle() : 0;
     const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
     std::string result = json ? json : "";
     (void)parse_snapshot(result);
