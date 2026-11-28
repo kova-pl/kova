@@ -291,6 +291,35 @@ struct ParsedTzif {
     footer: String,
 }
 
+struct LeapRecord {
+    at_unix_secs: i64,
+    correction: i64,
+}
+
+fn leap_correction_at(leaps: Vec[LeapRecord], instant: i64) -> Result[i64, TzdbErr] {
+    if leaps.is_empty() {
+        return Ok(0)
+    }
+    let first = leaps.first() orelse { return Ok(0) }
+    if instant < first.at_unix_secs {
+        if first.correction == 1 || first.correction == -1 {
+            return Ok(0)
+        }
+        return Err(TzdbErr.MalformedTzif)
+    }
+    let mut correction = 0
+    let mut index = 0
+    while index < leaps.len() {
+        let leap = leaps.get(index) orelse { return Err(TzdbErr.MalformedTzif) }
+        if leap.at_unix_secs > instant {
+            break
+        }
+        correction = leap.correction
+        index += 1
+    }
+    return Ok(correction)
+}
+
 fn parse_tzif_block(data: Bytes, block_start: i64, header: TzifHeader,
     wide: bool,
 ) -> Result[ParsedTzif, TzdbErr] {
@@ -353,21 +382,49 @@ fn parse_tzif_block(data: Bytes, block_start: i64, header: TzifHeader,
     cursor = chars_start + header.charcnt
 
     let leap_start = cursor
+    let leaps = Vec[LeapRecord].with_capacity(header.leapcnt)
+    defer leaps.destroy()
     index = 0
     previous = 0
     first = true
+    let mut previous_correction = 0
     while index < header.leapcnt {
         let at = leap_start + index * (time_size + 4)
         let occurrence = if wide { try read_i64_be(
             data,
             at,
         ) } else { try read_i32_be(data, at) }
+        if occurrence < 0 {
+            return Err(TzdbErr.MalformedTzif)
+        }
         if !first && occurrence <= previous {
             return Err(TzdbErr.MalformedTzif)
         }
+        let correction = try read_i32_be(data, at + time_size)
+        if first {
+            if correction == 0 {
+                return Err(TzdbErr.MalformedTzif)
+            }
+            if header.version != 52 && correction != 1 && correction != -1 {
+                return Err(TzdbErr.MalformedTzif)
+            }
+        } else {
+            let difference = correction - previous_correction
+            if difference == 0 {
+                if header.version != 52 || index != header.leapcnt - 1 {
+                    return Err(TzdbErr.MalformedTzif)
+                }
+            } else if difference != 1 && difference != -1 {
+                return Err(TzdbErr.MalformedTzif)
+            }
+        }
+        leaps.push(LeapRecord {
+            at_unix_secs: occurrence,
+            correction: correction,
+        })
         previous = occurrence
+        previous_correction = correction
         first = false
-        let _correction = try read_i32_be(data, at + time_size)
         index += 1
     }
     cursor = leap_start + header.leapcnt * (time_size + 4)
@@ -395,8 +452,12 @@ fn parse_tzif_block(data: Bytes, block_start: i64, header: TzifHeader,
     while index < transition_count {
         let at = times_start + index * time_size
         let instant = if wide { try read_i64_be(data, at) } else { try read_i32_be(data, at) }
+        let correction = try leap_correction_at(leaps, instant)
+        let posix_instant = instant.checked_sub(correction) orelse {
+            return Err(TzdbErr.TimeOverflow)
+        }
         transitions.push(Transition {
-            at_unix_secs: instant,
+            at_unix_secs: posix_instant,
             type_index: tzdb_byte(data, indices_start + index),
         })
         index += 1

@@ -32,7 +32,8 @@ dwu-010 tzdb transitions PASS
 - New York spring gaps and fall folds in 2024
 - POSIX-footer gaps and folds in 2040, beyond the stored 64-bit table
 - Berlin DST and Lord Howe's thirty-minute adjustment
-- Leap-day civil resolution, a synthetic v1 leap record, and local
+- Leap-day civil resolution, POSIX-scale conversion for synthetic v1/v4
+  leap records, truncation and expiration validation, and local
   gap-boundary reporting
 - Zone links, chained links, alias lookup, and sorted alias metadata
 - Duplicate zones, malformed TZif, invalid names/versions, link cycles,

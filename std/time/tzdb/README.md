@@ -9,8 +9,11 @@ occurs.
 
 `TzifInput` binds a canonical zone name to a raw TZif file. `ZoneLink`
 adds an IANA alias. `compile_tzdb(tzdb_version, inputs, links)` validates both
-32-bit and 64-bit TZif headers, leap-record extents, transition ordering,
-type indices, abbreviations, and the newline-delimited POSIX footer.
+32-bit and 64-bit TZif headers, leap-record extents and corrections,
+transition ordering, type indices, abbreviations, and the newline-delimited
+POSIX footer. Leap-aware transition instants are converted from UNIX leap
+time to the POSIX time scale, including version 4 truncation and expiration
+tables.
 
 The explicit `Tzdb.tzdb_version` is retained alongside the matching
 `Tzdb.version` field. Zones and links are canonicalized before hashing,
