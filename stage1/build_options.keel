@@ -1,0 +1,313 @@
+package keelc_stage1
+
+import runtime_abi
+
+struct BuildTarget {
+    arch: String,
+    os: String,
+    abi: String,
+    triple: String,
+    system_libs: bool,
+}
+
+fn build_find_byte(text: String, byte: i64, start: i64) -> i64 {
+    let mut i = start
+    while i < str_len(text) {
+        if str_at(text, i) == byte { return i }
+        i += 1
+    }
+    return str_len(text)
+}
+
+fn build_tail(text: String, start: i64) -> String {
+    return str_slice(text, start, str_len(text))
+}
+
+fn build_one_of(value: String, choices: String) -> bool {
+    let mut start = 0
+    while start <= str_len(choices) {
+        let end = build_find_byte(choices, 124, start)
+        if str_eq(value, str_slice(choices, start, end)) { return true }
+        start = end + 1
+    }
+    return false
+}
+
+fn build_string_index(items: i64, value: String) -> i64 {
+    let mut i = 0
+    while i < svec_len(items) {
+        if str_eq(svec_get(items, i), value) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn build_strings(text: String, separator: i64) -> i64 {
+    let items = svec_new()
+    let mut start = 0
+    while start < str_len(text) {
+        let end = build_find_byte(text, separator, start)
+        let _item = svec_push(items, str_slice(text, start, end))
+        start = end + 1
+    }
+    return items
+}
+
+fn build_order(left: String, right: String) -> bool {
+    let mut i = 0
+    while i < str_len(left) && i < str_len(right) {
+        if str_at(left, i) != str_at(right, i) { return str_at(left, i) < str_at(right, i) }
+        i += 1
+    }
+    return str_len(left) < str_len(right)
+}
+
+fn build_sorted_insert(items: i64, value: String) {
+    let mut i = svec_push(items, value)
+    while i > 0 && build_order(value, svec_get(items, i - 1)) {
+        svec_set(items, i, svec_get(items, i - 1))
+        i -= 1
+    }
+    svec_set(items, i, value)
+}
+
+fn build_uint(text: String, limit: i64) -> i64 {
+    if str_len(text) == 0 { return -1 }
+    let mut result = 0
+    let mut i = 0
+    while i < str_len(text) {
+        let digit = str_at(text, i) - 48
+        if digit < 0 || digit > 9 || digit > limit || result > (limit - digit) / 10 { return -1 }
+        result = result * 10 + digit
+        i += 1
+    }
+    return result
+}
+
+fn build_signed_literal(text: String) -> String {
+    if str_eq(text, "-9223372036854775808") { return "(-9223372036854775807 - 1)" }
+    let negative = str_starts_with(text, "-")
+    let mut digits = text
+    if negative { digits = build_tail(text, 1) }
+    let value = build_uint(digits, 9223372036854775807)
+    if value < 0 { return "" }
+    if negative && value != 0 { return "-" ++ i64_text(value) }
+    return i64_text(value)
+}
+
+fn build_quote(text: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+            buf_push_byte(out, byte)
+        } else if byte == 10 {
+            buf_push_str(out, "\\n")
+        } else if byte == 13 {
+            buf_push_str(out, "\\r")
+        } else if byte == 9 {
+            buf_push_str(out, "\\t")
+        } else {
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn build_identifier(name: String) -> bool {
+    let mut i = 0
+    while i < str_len(name) {
+        let byte = str_at(name, i)
+        if !((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            byte == 95 || (i > 0 && byte >= 48 && byte <= 57)) { return false }
+        i += 1
+    }
+    return i > 0
+}
+
+fn build_parse_target(triple: String, system_libs: bool) -> BuildTarget {
+    let first = build_find_byte(triple, 45, 0)
+    let arch = str_slice(triple, 0, first)
+    let mut os = ""
+    let mut abi = "gnu"
+    if first < str_len(triple) {
+        let mut start = first + 1
+        let mut end = build_find_byte(triple, 45, start)
+        os = str_slice(triple, start, end)
+        if end < str_len(triple) && build_one_of(os, "unknown|pc|apple") {
+            start = end + 1
+            end = build_find_byte(triple, 45, start)
+            os = str_slice(triple, start, end)
+        }
+        if end < str_len(triple) { abi = build_tail(triple, end + 1) }
+    }
+    return BuildTarget { arch: arch, os: os, abi: abi, triple: triple, system_libs: system_libs }
+}
+
+fn build_wasm_target(target: BuildTarget) -> bool {
+    return build_one_of(target.arch, "wasm32|wasm64")
+}
+
+fn build_host_target(arch: String, os: String) -> String {
+    if str_eq(os, "macos") { return arch ++ "-apple-darwin" }
+    if str_eq(os, "windows") { return arch ++ "-pc-windows-msvc" }
+    return arch ++ "-unknown-" ++ os ++ "-gnu"
+}
+
+fn build_env(name: String) -> String {
+    return unsafe { keel_env_get(name) }
+}
+
+fn build_env_enabled(value: String) -> bool {
+    return !build_one_of(value, "|0|false")
+}
+
+fn build_opt_level(flag: String) -> i64 {
+    let mut value = flag
+    if str_starts_with(flag, "-O") { value = build_tail(flag, 2) }
+    if str_starts_with(flag, "--opt=") { value = build_tail(flag, 6) }
+    if str_eq(value, "s") { return 4 }
+    if str_eq(value, "z") { return 5 }
+    if !build_one_of(value, "0|2|3") { return -1 }
+    return str_at(value, 0) - 48
+}
+
+struct BuildOptions {
+    target: BuildTarget,
+    opt: i64,
+    release: bool,
+    release_symbols: String,
+    linkage: String,
+    linker: String,
+    lto: String,
+    sanitize_mem: bool,
+    quarantine: bool,
+    portable_seed: bool,
+    cold_start: bool,
+    offline: bool,
+    debug_fast_link: bool,
+    split_dwarf: bool,
+    jobs: i64,
+    error: String,
+}
+
+fn build_resolve_options(command: String, flags: i64, host: String, cold: bool) -> BuildOptions {
+    let env_opt = build_env("KOVAR_OPT_LEVEL")
+    let env_jobs = build_env("KOVAR_JOBS")
+    let mut triple = build_env("KOVAR_TARGET")
+    let mut opt = build_opt_level(env_opt)
+    let mut jobs = build_uint(env_jobs, 2147483647)
+    let mut linkage = "auto"
+    let mut linker = "lld"
+    let mut symbols = "none"
+    let mut lto = "none"
+    let mut release = false
+    let mut memory = false
+    let mut quarantine = false
+    let mut seed = build_env_enabled(build_env("KOVAR_PORTABLE_SEED"))
+    let mut offline = cold || build_env_enabled(build_env("KOVAR_OFFLINE"))
+    let mut fast = !str_eq(build_env("KOVAR_DEBUG_FAST_LINK"), "0")
+    let mut system = false
+    let mut error = ""
+    if !str_eq(env_opt, "") && opt < 0 { error = "invalid KOVAR_OPT_LEVEL" }
+    if !str_eq(env_jobs, "") && jobs <= 0 { error = "invalid KOVAR_JOBS" }
+    let mut i = 0
+    while str_eq(error, "") && i < svec_len(flags) {
+        let flag = svec_get(flags, i)
+        if str_starts_with(flag, "-O") || str_starts_with(flag, "--opt=") {
+            opt = build_opt_level(flag)
+            if opt < 0 { error = "invalid optimization level " ++ flag }
+        } else if str_starts_with(flag, "--target=") {
+            triple = build_tail(flag, 9)
+            if str_eq(triple, "") { error = "empty target triple" }
+        } else if str_eq(flag, "--system-libs") { system = true
+        } else if str_eq(flag, "--release") { release = true
+        } else if str_starts_with(flag, "--release-symbols=") {
+            symbols = build_tail(flag, 18)
+            if !build_one_of(symbols, "none|line-tables") { error = "invalid release symbols" }
+        } else if str_starts_with(flag, "--linkage=") {
+            linkage = build_tail(flag, 10)
+            if !build_one_of(linkage, "auto|dynamic|static") { error = "invalid linkage mode" }
+        } else if str_starts_with(flag, "--linker=") {
+            linker = build_tail(flag, 9)
+            if !build_one_of(linker, "lld|mold") { error = "invalid native linker" }
+        } else if str_eq(flag, "--lto") { lto = "full"
+        } else if str_starts_with(flag, "--lto=") {
+            lto = build_tail(flag, 6)
+            if !build_one_of(lto, "none|thin|full") { error = "invalid LTO mode" }
+        } else if str_eq(flag, "--sanitize=mem") && build_one_of(command, "run|test") { memory = true
+        } else if str_eq(flag, "--sanitize=mem,quarantine") && str_eq(command, "test") {
+            memory = true
+            quarantine = true
+        } else if str_eq(flag, "--portable-seed") { seed = true
+        } else if str_eq(flag, "--offline") { offline = true
+        } else if str_eq(flag, "--debug-fast-link") { fast = true
+        } else if str_eq(flag, "--no-debug-fast-link") { fast = false
+        } else if str_starts_with(flag, "--jobs=") {
+            jobs = build_uint(build_tail(flag, 7), 2147483647)
+            if jobs <= 0 { error = "invalid job count" }
+        } else {
+            error = "unknown build option " ++ flag
+        }
+        i += 1
+    }
+    if str_eq(triple, "") { triple = host }
+    let target = build_parse_target(triple, system)
+    if str_eq(error, "") && (str_eq(target.arch, "") || str_eq(target.os, "")) {
+        error = "invalid target triple " ++ triple
+    }
+    if str_eq(error, "") && seed && (!build_one_of(target.arch, "aarch64|x86_64") || system) {
+        error = "portable seed requires the native 64-bit ABI with no system libraries"
+    }
+    if opt < 0 {
+        opt = 0
+        if release { opt = 3 }
+    }
+    if jobs <= 0 { jobs = 1 }
+    fast = fast && !release && opt == 0 && !seed && !build_wasm_target(target) && str_eq(lto, "none")
+    let host_target = build_parse_target(host, false)
+    return BuildOptions {
+        target: target, opt: opt, release: release, release_symbols: symbols, linkage: linkage, linker: linker, lto: lto,
+        sanitize_mem: memory, quarantine: quarantine, portable_seed: seed, cold_start: cold, offline: offline,
+        debug_fast_link: fast, split_dwarf: fast && str_eq(host_target.os, "linux") &&
+            !str_eq(build_env("KOVAR_LOW_IO"), "1"), jobs: jobs, error: error,
+    }
+}
+
+fn build_dynamic_runtime(options: BuildOptions, self_link: bool) -> bool {
+    if self_link || build_wasm_target(options.target) || str_eq(options.linkage, "static") { return false }
+    if str_eq(options.linkage, "dynamic") { return true }
+    return options.debug_fast_link
+}
+
+fn build_option_frame(out: i64, value: String) {
+    buf_push_str(out, i64_text(str_len(value)) ++ ":")
+    buf_push_str(out, value)
+}
+
+fn build_option_fingerprint(options: BuildOptions) -> String {
+    let out = buf_new()
+    buf_push_str(out, "kovar.build.options.v1\n")
+    if options.portable_seed {
+        build_option_frame(out, "portable-seed")
+    } else {
+        build_option_frame(out, options.target.triple)
+    }
+    build_option_frame(out, i64_text(options.opt))
+    build_option_frame(out, options.release_symbols)
+    build_option_frame(out, options.linkage)
+    build_option_frame(out, options.linker)
+    build_option_frame(out, options.lto)
+    if options.target.system_libs { buf_push_str(out, "system-libs\n") }
+    if options.sanitize_mem { buf_push_str(out, "sanitize=mem\n") }
+    if options.quarantine { buf_push_str(out, "quarantine\n") }
+    if options.release { buf_push_str(out, "release\n") }
+    if options.debug_fast_link { buf_push_str(out, "debug-fast-link\n") }
+    if options.split_dwarf { buf_push_str(out, "split-dwarf\n") }
+    return buf_as_str(out)
+}
