@@ -31,12 +31,14 @@ __attribute__((constructor))
 static void configure_sigchld(void)
 {
     const char *mode = getenv("DWU041_SIGCHLD");
-    if (!mode || strcmp(mode, "default") == 0)
+    if (!mode)
         return;
 
     struct sigaction action = {0};
     sigemptyset(&action.sa_mask);
-    if (strcmp(mode, "ignore") == 0) {
+    if (strcmp(mode, "default") == 0) {
+        action.sa_handler = SIG_DFL;
+    } else if (strcmp(mode, "ignore") == 0) {
         action.sa_handler = SIG_IGN;
     } else if (strcmp(mode, "no-cld-wait") == 0) {
         action.sa_handler = SIG_DFL;
@@ -60,6 +62,7 @@ INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
     return CALL_REAL(mkdirat, parent, path, mode);
 }
 
+#ifdef __APPLE__
 static int rollback_pipe[2] = {-1, -1};
 static pid_t rollback_child;
 static pid_t inherited_child;
@@ -138,7 +141,6 @@ INTERPOSE(int, unsetenv, (const char *name))
     return CALL_REAL(unsetenv, name);
 }
 
-#ifdef __APPLE__
 INTERPOSE(int, pipe, (int descriptors[2]))
 {
     if (getenv("DWU041_RENAME_FROM")) {
@@ -147,28 +149,47 @@ INTERPOSE(int, pipe, (int descriptors[2]))
     }
     return CALL_REAL(pipe, descriptors);
 }
+#else
+INTERPOSE(pid_t, fork, (void))
+{
+    fputs("Linux staged bind attempted to fork\n", stderr);
+    abort();
+}
+
+INTERPOSE(pid_t, waitpid, (pid_t child, int *status, int options))
+{
+    (void)child;
+    (void)status;
+    (void)options;
+    errno = EPERM;
+    return -1;
+}
 #endif
 
 INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
 {
-    if (address->sa_family == AF_UNIX &&
-        length == offsetof(struct sockaddr_un, sun_path) + sizeof("s") &&
-        memcmp(((const struct sockaddr_un *)address)->sun_path, "s", sizeof("s")) == 0) {
-        if (getenv("DWU041_RELATIVE_EACCES")) {
-            errno = EACCES;
-            return -1;
-        }
-        if (getenv("DWU041_HELPER_DIES")) {
+    const char *path = ((const struct sockaddr_un *)address)->sun_path;
+    size_t path_offset = offsetof(struct sockaddr_un, sun_path);
 #ifdef __APPLE__
-            // Give the parent time to enter waitpid before the helper exits.
-            usleep(100000);
+    int staged = length == path_offset + sizeof("s") && memcmp(path, "s", sizeof("s")) == 0;
+#else
+    const char prefix[] = "/proc/thread-self/fd/";
+    int staged = length >= path_offset + sizeof(prefix) &&
+        memcmp(path, prefix, sizeof(prefix) - 1) == 0;
 #endif
-            if (CALL_REAL(bind, fd, address, length) != 0) {
-                perror("bind before aborting helper");
-                abort();
-            }
-            _exit(1);
+    if (address->sa_family == AF_UNIX && staged && getenv("DWU041_STAGE_EACCES")) {
+        errno = EACCES;
+        return -1;
+    }
+#ifdef __APPLE__
+    if (address->sa_family == AF_UNIX && staged && getenv("DWU041_HELPER_DIES")) {
+        // Give the parent time to enter waitpid before the helper exits.
+        usleep(100000);
+        if (CALL_REAL(bind, fd, address, length) != 0) {
+            perror("bind before aborting helper");
+            abort();
         }
+        _exit(1);
     }
     if (rollback_child == 0 && rollback_pipe[0] >= 0) {
         char unused;
@@ -182,6 +203,7 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
         }
         return 0;
     }
+#endif
     const char *from = getenv("DWU041_RENAME_FROM");
     const char *to = getenv("DWU041_RENAME_TO");
     int move_parent = address->sa_family == AF_UNIX && from && to;

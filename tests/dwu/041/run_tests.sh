@@ -59,10 +59,12 @@ for name in addr_test socket_test error_test; do
             DWU041_TMPDIR="$socket_work" "$work/error_test_opt"
             "${CC:-cc}" -dynamiclib tests/dwu/041/staging_faults.c -o "$work/faults.dylib"
             preload="DYLD_INSERT_LIBRARIES=$work/faults.dylib"
+            helper_faults=1
             ;;
         Linux)
             "${CC:-cc}" -shared -fPIC tests/dwu/041/staging_faults.c -ldl -o "$work/faults.so"
             preload="LD_PRELOAD=$work/faults.so"
+            helper_faults=0
             ;;
         *)
             DWU041_TMPDIR="$socket_work" "$work/$name"
@@ -72,7 +74,7 @@ for name in addr_test socket_test error_test; do
     for sigchld in default ignore no-cld-wait; do
         printf 'DWU 041 Unix errors (SIGCHLD %s)\n' "$sigchld"
         env "$preload" DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
-            DWU041_SIGCHLD="$sigchld" "$work/$name"
+            DWU041_HELPER_FAULTS="$helper_faults" DWU041_SIGCHLD="$sigchld" "$work/$name"
     done
 done
 
