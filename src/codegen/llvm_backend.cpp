@@ -22,6 +22,7 @@
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
@@ -402,6 +403,7 @@ private:
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_set<llvm::Function*> wasm_math_intrinsics_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
@@ -1458,6 +1460,56 @@ private:
         return target;
     }
 
+    llvm::Value* emit_wasm_math(llvm::Function* callee, llvm::ArrayRef<llvm::Value*> args) {
+        if (!callee->isDeclaration() || !llvm_mod_->getTargetTriple().isWasm() ||
+            !wasm_math_intrinsics_.contains(callee)) return nullptr;
+        auto* type = callee->getReturnType();
+        if (!type->isFloatTy() && !type->isDoubleTy()) return nullptr;
+        if (args.size() != callee->arg_size() ||
+            !std::ranges::all_of(callee->getFunctionType()->params(), [type](auto* param) {
+                return param == type;
+            })) return nullptr;
+
+        auto name = callee->getName();
+        if (type->isFloatTy() && !name.consume_back("f")) return nullptr;
+        if (args.size() == 1) {
+            const auto id = llvm::StringSwitch<llvm::Intrinsic::ID>(name)
+                .Case("sqrt", llvm::Intrinsic::sqrt)
+                .Case("fabs", llvm::Intrinsic::fabs)
+                .Case("floor", llvm::Intrinsic::floor)
+                .Case("ceil", llvm::Intrinsic::ceil)
+                .Case("trunc", llvm::Intrinsic::trunc)
+                .Case("roundeven", llvm::Intrinsic::roundeven)
+                .Case("rint", llvm::Intrinsic::roundeven)
+                .Case("nearbyint", llvm::Intrinsic::roundeven)
+                .Default(llvm::Intrinsic::not_intrinsic);
+            if (id != llvm::Intrinsic::not_intrinsic)
+                return builder_.CreateIntrinsic(id, {type}, args);
+            if (name == "round") {
+                // C round ties away from zero. WASM nearest ties to even.
+                auto* magnitude = builder_.CreateIntrinsic(llvm::Intrinsic::fabs, {type}, args);
+                auto* integer = builder_.CreateIntrinsic(llvm::Intrinsic::floor, {type}, {magnitude});
+                auto* fraction = builder_.CreateFSub(magnitude, integer);
+                auto* increment = builder_.CreateFCmpOGE(fraction, llvm::ConstantFP::get(type, 0.5));
+                auto* rounded = builder_.CreateFAdd(integer, builder_.CreateUIToFP(increment, type));
+                return builder_.CreateIntrinsic(llvm::Intrinsic::copysign, {type}, {rounded, args[0]});
+            }
+        }
+        if (args.size() != 2) return nullptr;
+        if (name == "copysign") return builder_.CreateIntrinsic(llvm::Intrinsic::copysign, {type}, args);
+        if (name == "fmin" || name == "fmax" || name == "fminimum" || name == "fmaximum") {
+            const auto id = name.starts_with("fmin") ? llvm::Intrinsic::minimum : llvm::Intrinsic::maximum;
+            auto* result = builder_.CreateIntrinsic(id, {type}, args);
+            // C fmin/fmax return the numeric argument if exactly one is NaN.
+            if (name == "fmin" || name == "fmax") {
+                result = builder_.CreateSelect(builder_.CreateFCmpUNO(args[0], args[0]), args[1], result);
+                result = builder_.CreateSelect(builder_.CreateFCmpUNO(args[1], args[1]), args[0], result);
+            }
+            return result;
+        }
+        return nullptr;
+    }
+
     llvm::Value* option_present(llvm::Value* value) {
         if (value->getType() == dyn_trait_ty_)
             return builder_.CreateIsNotNull(builder_.CreateExtractValue(value, 1));
@@ -1658,6 +1710,7 @@ private:
             if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
+            if (fn.wasm_math_intrinsic) wasm_math_intrinsics_.insert(lfn);
             if (contracts_) {
                 if (const auto effect = contracts_->may_suspend.find(fn.name); effect != contracts_->may_suspend.end()) {
                     if (effect->second) lfn->addFnAttr(kMaySuspend, fn.name);
@@ -3609,6 +3662,9 @@ private:
                             const auto require = llvm_mod_->getOrInsertFunction(kWasmRequireChunk, void_ty(), ptr_ty());
                             builder_.CreateCall(require, {builder_.CreateGlobalString(it->second)});
                         }
+                    }
+                    if (!e.must_tail) {
+                        if (auto* math = emit_wasm_math(callee, args)) return math;
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
                     if (e.must_tail) ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
@@ -6511,6 +6567,9 @@ private:
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
+            } else if (attribute == "wasm_math_intrinsic") {
+                if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
+                fn.wasm_math_intrinsic = true;
             } else if (attribute == "export") {
                 auto symbol = line.quoted();
                 if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern || fn.borrow_mut_self ||
@@ -8482,6 +8541,7 @@ ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool de
     copy.ret_type = source.ret_type;
     copy.is_extern = declaration;
     copy.from_metadata = source.from_metadata;
+    copy.wasm_math_intrinsic = source.wasm_math_intrinsic;
     copy.export_symbol = declaration ? std::string{} : source.export_symbol;
     copy.inline_mode = source.inline_mode;
     copy.cold = source.cold;
