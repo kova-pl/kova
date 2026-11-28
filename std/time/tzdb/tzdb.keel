@@ -909,6 +909,41 @@ fn append_posix_year(spec: PosixSpec, year: i64,
     return Ok(void)
 }
 
+fn coincident_dst_pair(left: PosixTransition, right: PosixTransition) -> bool {
+    if left.at_unix_secs != right.at_unix_secs || left.is_dst == right.is_dst {
+        return false
+    }
+    let dst_transition = if left.is_dst { left } else { right }
+    let std_transition = if left.is_dst { right } else { left }
+    return dst_transition.before_offset == std_transition.after_offset &&
+    dst_transition.after_offset == std_transition.before_offset
+}
+
+fn collapse_coincident_dst_transitions(transitions: Vec[PosixTransition]) -> void {
+    let mut index = 0
+    while index < transitions.len() {
+        let mut other = index + 1
+        let mut collapsed = false
+        while other < transitions.len() {
+            let left = transitions.get(index) orelse { return }
+            let right = transitions.get(other) orelse { return }
+            if left.at_unix_secs != right.at_unix_secs {
+                break
+            }
+            if coincident_dst_pair(left, right) {
+                let _ = transitions.remove(other)
+                let _ = transitions.remove(index)
+                collapsed = true
+                break
+            }
+            other += 1
+        }
+        if !collapsed {
+            index += 1
+        }
+    }
+}
+
 fn posix_transitions(spec: PosixSpec, year: i64) -> Result[Vec[PosixTransition], TzdbErr] {
     if year <= TZDB_RULE_MIN_YEAR || year >= TZDB_RULE_MAX_YEAR {
         return Err(TzdbErr.TimeOverflow)
@@ -919,6 +954,7 @@ fn posix_transitions(spec: PosixSpec, year: i64) -> Result[Vec[PosixTransition],
     try append_posix_year(spec, year, output)
     try append_posix_year(spec, year + 1, output)
     output.sort_by(less_posix_transition)
+    collapse_coincident_dst_transitions(output)
     return Ok(output)
 }
 
