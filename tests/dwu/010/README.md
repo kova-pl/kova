@@ -13,7 +13,8 @@ tests/dwu/010/run.sh
 The runner formats-checks the new sources, builds the test binary in a
 fresh temporary directory, runs it from the repository root, and removes
 the temporary directory on exit. Set `KEELC` or `KOVAR_BIN` to override
-the default compiler path.
+the compiler path. Otherwise the runner uses `build/keelc` when present,
+then falls back to `keelc` on `PATH`.
 
 Expected final line:
 
