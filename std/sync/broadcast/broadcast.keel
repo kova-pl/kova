@@ -2,7 +2,7 @@
 
 package std.sync.broadcast
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{ByteBuffer, BytesErr}
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{CoMutex, Completion, SyncErr}
@@ -33,7 +33,23 @@ struct CancelShieldState {
 @no_suspend extern "c" fn keel_task_restore_shield(state: *mut CancelShieldState) -> void
 
 @cfg(target_os: "linux")
-fn lock_broadcast_gate(gate: CoMutex) -> void {
+fn try_make_gate_scratch() -> Result[Option[ByteBuffer], BytesErr] { return Ok(None) }
+@cfg(target_os: "macos")
+fn try_make_gate_scratch() -> Result[Option[ByteBuffer], BytesErr] { return Ok(None) }
+@cfg(target_os: "windows", target_arch: "x86_64")
+fn try_make_gate_scratch() -> Result[Option[ByteBuffer], BytesErr] {
+    let scratch = try ByteBuffer.owned_with_capacity(sizeof[CancelShieldState]())
+    return Ok(Some(scratch))
+}
+
+fn free_gate_scratch(scratch: Option[ByteBuffer]) -> void {
+    if let Some(buffer) = scratch {
+        buffer.destroy()
+    }
+}
+
+@cfg(target_os: "linux")
+fn lock_broadcast_gate(gate: CoMutex, scratch: Option[ByteBuffer]) -> void {
     let previous = unsafe { keel_task_shield_state() }
     unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
     defer { unsafe { keel_task_restore_shield(previous) } }
@@ -41,7 +57,7 @@ fn lock_broadcast_gate(gate: CoMutex) -> void {
 }
 
 @cfg(target_os: "macos")
-fn lock_broadcast_gate(gate: CoMutex) -> void {
+fn lock_broadcast_gate(gate: CoMutex, scratch: Option[ByteBuffer]) -> void {
     let previous = unsafe { keel_task_shield_state() }
     unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
     defer { unsafe { keel_task_restore_shield(previous) } }
@@ -49,13 +65,12 @@ fn lock_broadcast_gate(gate: CoMutex) -> void {
 }
 
 @cfg(target_os: "windows", target_arch: "x86_64")
-fn lock_broadcast_gate(gate: CoMutex) -> void {
-    let scratch = ByteBuffer.owned_with_capacity(sizeof[CancelShieldState]()) catch |_| {
-        assert_msg(false, "cannot allocate broadcast shield state")
+fn lock_broadcast_gate(gate: CoMutex, scratch: Option[ByteBuffer]) -> void {
+    let buffer = scratch orelse {
+        assert_msg(false, "missing broadcast shield state")
         return
     }
-    defer scratch.destroy()
-    let state = unsafe { scratch.as_mut_ptr() as *mut CancelShieldState }
+    let state = unsafe { buffer.as_mut_ptr() as *mut CancelShieldState }
     unsafe { keel_task_shield_state(state) }
     let previous = unsafe { *state }
     unsafe {
@@ -153,9 +168,12 @@ impl[T] Broadcast[T] {
     }
 
     fn lock_gate(self) -> void {
-        // Bookkeeping must finish even when cancellation or a shield deadline
-        // interrupts a receive. Mask both only for the mutex acquisition.
-        lock_broadcast_gate(self.gate)
+        let scratch = try_make_gate_scratch() catch |_| {
+            assert_msg(false, "cannot allocate broadcast shield state")
+            return
+        }
+        defer free_gate_scratch(scratch)
+        lock_broadcast_gate(self.gate, scratch)
     }
 
     pub fn len(self) -> i64 {
@@ -399,8 +417,18 @@ impl[T] Receiver[T] {
         broadcast.retain()
         defer broadcast.release()
         let deadline_ns = if timed { Receiver[T].timeout_deadline(timeout_ms) } else { 0 }
-        broadcast.lock_gate()
-        defer broadcast.gate.unlock()
+        // Reserve the Windows ABI scratch before publishing a wait so gate
+        // reacquisition can clear the registration without allocating it.
+        let scratch = try_make_gate_scratch() catch |_| { return Err(BroadcastErr.Other) }
+        defer free_gate_scratch(scratch)
+        // Mask cancellation and shield deadlines only during gate acquisition.
+        lock_broadcast_gate(broadcast.gate, scratch)
+        let mut gate_held = true
+        defer {
+            if gate_held {
+                broadcast.gate.unlock()
+            }
+        }
         if is_canceled() {
             return Err(BroadcastErr.Canceled)
         }
@@ -424,10 +452,12 @@ impl[T] Receiver[T] {
             slot.waiting = 1
             self.store_slot(slot)
             let wake = slot.wake
+            gate_held = false
             broadcast.gate.unlock()
 
             let waited = if timed { wake.wait_until(deadline_ns) } else { wake.wait() }
-            broadcast.lock_gate()
+            lock_broadcast_gate(broadcast.gate, scratch)
+            gate_held = true
             slot = self.slot()
             if slot.active == -1 {
                 self.retire_locked(slot)
