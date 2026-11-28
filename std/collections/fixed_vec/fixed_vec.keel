@@ -2,6 +2,30 @@
 
 package std.collections.fixed_vec
 
+comptime fn is_inline_scalar(name: String) -> bool {
+    return name == "bool" || name == "char" || name == "f32" || name == "f64" ||
+        name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "i128" ||
+        name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128" ||
+        name == "isize" || name == "usize"
+}
+
+// Reflection outside the declaring package sees only public fields. Require
+// those scalar fields to account for the entire layout, since an unseen field
+// could hold arena storage. This also admits unique records of inline scalars.
+comptime fn check_inline_element[T]() -> Result[bool, String] {
+    let name = meta.type_name[T]()
+    if is_inline_scalar(name) { return Ok(true) }
+    let message = "FixedVec elements must be scalars or records fully covered by visible scalar fields"
+    if name == "String" { return Err(message) }
+    let mut visible_bytes = 0
+    for field in meta.fields[comptime T]() {
+        if !is_inline_scalar(field.type_name) { return Err(message) }
+        visible_bytes += field.size_bytes
+    }
+    if visible_bytes != meta.size_of[T]() { return Err(message) }
+    return Ok(true)
+}
+
 // Binding a copy of a borrowed slot makes Kovar check copyability at
 // specialization, including when a slot arrives through an array index.
 @no_alloc
@@ -23,6 +47,7 @@ impl[T, const N: usize] FixedVec[T, N] {
     // The callback consumes each element that the vector discards.
     @no_alloc
     pub fn new(move slots: [N]Option[T], drop_element: fn(T) -> void) -> FixedVec[T, N] {
+        let _inline = comptime check_inline_element[T]()
         let mut index = 0
         while index < (N as i64) {
             assert_msg(match slots[index] { None => true, Some(_) => false },
