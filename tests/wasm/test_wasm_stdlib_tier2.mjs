@@ -554,7 +554,8 @@ test("Tier 2 WebAssembly stdlib", async t => {
   for (const [compiler, label] of compilers) {
     await t.test(`${label} native f64 math instructions`, async () => {
       const targets = [wasmTarget, wasiTarget]
-      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a"))) targets.push("wasm64-unknown-unknown")
+      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(memory64Probe()))
+        targets.push("wasm64-unknown-unknown")
       await verifyNativeMath(work, compiler, targets, objdump)
     })
     await t.test(`${label} linked math FFI stays on the linker path`, async () => {
