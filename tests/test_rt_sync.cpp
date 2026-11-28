@@ -94,6 +94,9 @@ static void test_shutdown_poll_during_publication() {
     check(pause.sampled.try_acquire_for(std::chrono::seconds(5)),
           "trigger sampled the clock while holding the publication gate");
 
+    const auto deadline = pause.sampled_at_ns + 1;
+    while (after(0) < deadline) std::this_thread::yield();
+
     // The carrier must finish the poll before the trigger can resume.
     std::binary_semaphore polled{0};
     std::thread carrier([&] {
@@ -101,7 +104,7 @@ static void test_shutdown_poll_during_publication() {
         check(local, "create shutdown poll carrier");
         const auto poll = +[](void* arg) {
             auto* latch = static_cast<keel_shutdown_t*>(arg);
-            check(!keel_shutdown_is_triggered(latch, 0), "poll observes unpublished shutdown as open");
+            check(keel_shutdown_is_triggered(latch, 0), "poll can finish shutdown publication");
         };
         check(keel_local_sched_spawn(local, poll, &shutdown) == KEEL_SPAWN_OK, "spawn shutdown poll");
         check(keel_local_sched_wait_idle(local, after(5 * second)), "shutdown poll carrier drains");
@@ -110,14 +113,16 @@ static void test_shutdown_poll_during_publication() {
     });
     check(polled.try_acquire_for(std::chrono::seconds(5)), "shutdown poll completes during publication");
 
+    const auto later_deadline = after(1);
     pause.resume.release();
     trigger.join();
     carrier.join();
     check(keel_shutdown_is_triggered(&shutdown, 0), "poll observes published shutdown as closed");
-    check(keel_shutdown_wait(&shutdown, nullptr, pause.sampled_at_ns + 1) == KEEL_WAIT_OK,
-          "shutdown before the deadline wins even when published after expiry");
-    check(keel_shutdown_wait(&shutdown, nullptr, pause.sampled_at_ns) == KEEL_SYNC_WAIT_TIMED_OUT,
-          "shutdown at the deadline times out");
+    check(!keel_shutdown_is_triggered(&shutdown, deadline), "timed poll uses the published sample");
+    check(keel_shutdown_wait(&shutdown, nullptr, deadline) == KEEL_SYNC_WAIT_TIMED_OUT,
+          "the trigger's discarded sample cannot win an expired wait");
+    check(keel_shutdown_wait(&shutdown, nullptr, later_deadline) == KEEL_WAIT_OK,
+          "shutdown published by the poll wins a later deadline");
 }
 
 static void test_shutdown_deadline_order() {

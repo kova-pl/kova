@@ -436,11 +436,24 @@ static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
 _Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
                "shutdown polling requires a lock-free timestamp");
 
-/* The source gate serializes clock sampling and publication with expiry.
- * Polls read the publication directly, including the caller's shutdown data. */
+#define SHUTDOWN_OPEN UINT64_MAX
+#define SHUTDOWN_SAMPLING (UINT64_MAX - 1)
+
+/* Once sampling starts, polls help publish and report closed. Any poll
+ * reporting open precedes all candidate samples, and the sample that wins
+ * publication orders shutdown against every deadline. */
+static void shutdown_publish_time(_Atomic uint64_t* triggered_at_ns) {
+    uint64_t now = keel_monotonic_now_ns();
+    if (now >= SHUTDOWN_SAMPLING) now = SHUTDOWN_SAMPLING - 1;
+    uint64_t expected = SHUTDOWN_SAMPLING;
+    atomic_compare_exchange_strong_explicit(triggered_at_ns, &expected, now,
+                                            memory_order_release, memory_order_relaxed);
+}
+
+/* Timed readers hold the source gate until they decide against the timestamp. */
 static bool shutdown_ready(const keel_shutdown_t* shutdown, uint64_t deadline) {
     uint64_t triggered_at = atomic_load_explicit(&shutdown->triggered_at_ns, memory_order_acquire);
-    return triggered_at != UINT64_MAX && (!deadline || triggered_at < deadline);
+    return triggered_at != SHUTDOWN_OPEN && (!deadline || triggered_at < deadline);
 }
 
 static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool expired, bool* retired) {
@@ -1481,7 +1494,7 @@ keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_
 
 void keel_shutdown_init(keel_shutdown_t* shutdown) {
     keel_completion_init(&shutdown->completion);
-    atomic_init(&shutdown->triggered_at_ns, UINT64_MAX);
+    atomic_init(&shutdown->triggered_at_ns, SHUTDOWN_OPEN);
 }
 
 keel_shutdown_t* keel_shutdown_create(void) {
@@ -1501,16 +1514,23 @@ void keel_shutdown_trigger(keel_shutdown_t* shutdown) {
         keel_os_mutex_unlock(&source->gate);
         return;
     }
-    uint64_t now = keel_monotonic_now_ns();
     completion->completed = true;
-    /* Reserve UINT64_MAX for the open state. Deadlines are signed 64-bit. */
-    atomic_store_explicit(&shutdown->triggered_at_ns, now == UINT64_MAX ? UINT64_MAX - 1 : now,
+    atomic_store_explicit(&shutdown->triggered_at_ns, SHUTDOWN_SAMPLING,
                           memory_order_release);
+    shutdown_publish_time(&shutdown->triggered_at_ns);
     sync_publish_unlock(source, completion, &completion->waiters);
 }
 
 bool keel_shutdown_is_triggered(const keel_shutdown_t* shutdown, int64_t deadline_ns) {
-    if (deadline_ns <= 0) return shutdown_ready(shutdown, 0);
+    if (deadline_ns <= 0) {
+        uint64_t triggered_at = atomic_load_explicit(&shutdown->triggered_at_ns, memory_order_acquire);
+        if (triggered_at == SHUTDOWN_SAMPLING) {
+            /* The trigger has published caller data and the latch is mutable
+             * while publication is in progress. Complete its pending timestamp. */
+            shutdown_publish_time(&((keel_shutdown_t*)shutdown)->triggered_at_ns);
+        }
+        return triggered_at != SHUTDOWN_OPEN;
+    }
     uint64_t deadline = sync_limits(keel_task_ambient_cancel(), deadline_ns).deadline;
     sync_source_t* source = source_for(&shutdown->completion);
     keel_os_mutex_lock(&source->gate);
