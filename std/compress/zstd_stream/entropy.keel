@@ -1,0 +1,671 @@
+//! Bounded FSE and Huffman primitives for Zstandard compressed blocks.
+//!
+//! Kovar bitstreams are read from the end of a block. A backward field keeps
+//! bit zero at the lower file offset, matching the reference decoder's window.
+
+package std.compress.zstd_stream
+
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+
+const ZSTD_MAX_SYMBOLS: i64 = 256
+
+struct SliceBytes {
+    data: ByteString,
+    base: i64,
+    size: i64,
+}
+
+impl SliceBytes {
+    fn at(self, index: i64) -> i64 {
+        if index < 0 || index >= self.size {
+            return -1
+        }
+        return match self.data.at(self.base + index) {
+            Some(value) => value as i64,
+            None => -1,
+        }
+    }
+
+    fn sub(self, offset: i64, size: i64) -> Result[SliceBytes, ZstdErr] {
+        if offset < 0 || size < 0 || offset > self.size || size > self.size - offset {
+            return Err(ZstdErr.Truncated)
+        }
+        return Ok(SliceBytes { data: self.data, base: self.base + offset, size: size })
+    }
+}
+
+fn zstd_highbit(value: i64) -> i64 {
+    let mut remaining = value
+    let mut bit = -1
+    while remaining > 0 {
+        remaining >>= 1
+        bit += 1
+    }
+    return bit
+}
+
+struct ForwardBits {
+    data: SliceBytes,
+    bit_index: i64,
+}
+
+impl ForwardBits {
+    fn create(data: SliceBytes) -> ForwardBits {
+        return ForwardBits { data: data, bit_index: 0 }
+    }
+
+    fn peek(self, count: i64) -> Result[i64, ZstdErr] {
+        if count < 0 {
+            return Err(ZstdErr.Malformed)
+        }
+        let mut value = 0
+        let mut bit = 0
+        while bit < count {
+            let position = self.bit_index + bit
+            let byte = self.data.at(position / 8)
+            if byte < 0 {
+                return Err(ZstdErr.Truncated)
+            }
+            value |= ((byte >> (position % 8)) & 1) << bit
+            bit += 1
+        }
+        return Ok(value)
+    }
+
+    fn skip(mut self, count: i64) -> void {
+        self.bit_index += count
+    }
+
+    fn read(mut self, count: i64) -> Result[i64, ZstdErr] {
+        let value = try self.peek(count)
+        self.bit_index += count
+        return Ok(value)
+    }
+
+    fn consumed(self) -> i64 {
+        return (self.bit_index + 7) / 8
+    }
+}
+
+struct ReverseBits {
+    data: SliceBytes,
+    bit_index: i64,
+    overrun: bool,
+}
+
+impl ReverseBits {
+    fn create(data: SliceBytes) -> Result[ReverseBits, ZstdErr] {
+        if data.size < 1 {
+            return Err(ZstdErr.Truncated)
+        }
+        let last = data.at(data.size - 1)
+        if last <= 0 {
+            return Err(ZstdErr.Malformed)
+        }
+        return Ok(ReverseBits {
+            data: data,
+            bit_index: (data.size - 1) * 8 + zstd_highbit(last) - 1,
+            overrun: false,
+        })
+    }
+
+    fn peek(self, count: i64) -> i64 {
+        let mut value = 0
+        let mut bit = 0
+        while bit < count {
+            let position = self.bit_index - count + 1 + bit
+            if position >= 0 {
+                let byte = self.data.at(position / 8)
+                if byte >= 0 {
+                    value |= ((byte >> (position % 8)) & 1) << bit
+                }
+            }
+            bit += 1
+        }
+        return value
+    }
+
+    fn skip(mut self, count: i64) -> void {
+        self.bit_index -= count
+        if self.bit_index < -1 {
+            self.overrun = true
+        }
+    }
+
+    fn read(mut self, count: i64) -> i64 {
+        let value = self.peek(count)
+        self.skip(count)
+        return value
+    }
+
+    fn done(self) -> bool {
+        return !self.overrun && self.bit_index == -1
+    }
+}
+
+struct NCountResult {
+    normalized: [512]i64,
+    max_symbol: i64,
+    accuracy: i64,
+    consumed: i64,
+}
+
+fn zstd_read_ncount(data: SliceBytes, max_symbol: i64) -> Result[NCountResult, ZstdErr] {
+    if max_symbol < 0 || max_symbol >= ZSTD_MAX_SYMBOLS {
+        return Err(ZstdErr.Malformed)
+    }
+    let mut bits = ForwardBits.create(data)
+    let accuracy = try bits.read(4) + 5
+    if accuracy > 15 {
+        return Err(ZstdErr.Malformed)
+    }
+    let mut normalized: [512]i64 = [0; 512]
+    let mut remaining = (1 << accuracy) + 1
+    let mut threshold = 1 << accuracy
+    let mut width = accuracy + 1
+    let mut symbol = 0
+    let mut previous_zero = false
+    while true {
+        if previous_zero {
+            let mut repeats = 0
+            while true {
+                let part = try bits.read(2)
+                if part == 3 {
+                    repeats += 3
+                } else {
+                    repeats += part
+                    break
+                }
+            }
+            symbol += repeats
+            if symbol > max_symbol {
+                return Err(ZstdErr.Malformed)
+            }
+            previous_zero = false
+        }
+        let maximum = (2 * threshold - 1) - remaining
+        let low = try bits.peek(width - 1)
+        let mut count = 0
+        if low < maximum {
+            count = low
+            bits.skip(width - 1)
+        } else {
+            count = try bits.peek(width)
+            bits.skip(width)
+            if count >= threshold {
+                count -= maximum
+            }
+        }
+        count -= 1
+        if symbol < 0 || symbol > max_symbol {
+            return Err(ZstdErr.Malformed)
+        }
+        normalized[symbol] = count
+        if count >= 0 {
+            remaining -= count
+        } else {
+            remaining += count
+        }
+        previous_zero = count == 0
+        if remaining < threshold {
+            if remaining <= 1 {
+                break
+            }
+            width = zstd_highbit(remaining) + 1
+            threshold = 1 << (width - 1)
+        }
+        symbol += 1
+        if symbol > max_symbol {
+            return Err(ZstdErr.Malformed)
+        }
+    }
+    if remaining != 1 || symbol > max_symbol {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(NCountResult {
+        normalized: normalized,
+        max_symbol: symbol,
+        accuracy: accuracy,
+        consumed: bits.consumed(),
+    })
+}
+
+struct FseEntry {
+    symbol: i64,
+    nb_bits: i64,
+    baseline: i64,
+}
+
+struct FseTable {
+    accuracy: i64,
+    entries: Vec[FseEntry],
+}
+
+impl FseTable {
+    fn create() -> FseTable {
+        return FseTable { accuracy: 0, entries: Vec[FseEntry].create() }
+    }
+
+    fn reset(mut self) -> void {
+        self.accuracy = 0
+        self.entries.clear()
+    }
+
+    fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}
+
+fn zstd_fse_entry(table: FseTable, state: i64) -> Result[FseEntry, ZstdErr] {
+    if state < 0 || state >= table.entries.len() {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(table.entries.get(state) orelse FseEntry { symbol: 0, nb_bits: 0, baseline: 0 })
+}
+
+fn zstd_build_fse(mut table: FseTable, normalized: [512]i64, max_symbol: i64,
+    accuracy: i64,
+) -> Result[void, ZstdErr] {
+    if accuracy < 1 || accuracy > 9 {
+        return Err(ZstdErr.Malformed)
+    }
+    let table_size = 1 << accuracy
+    let mut spread: [512]i64 = [0; 512]
+    let mut symbol_next: [512]i64 = [0; 512]
+    let mut high = table_size - 1
+    let mut symbol_index = 0
+    while symbol_index <= max_symbol {
+        let count = normalized[symbol_index]
+        if count == -1 {
+            if high < 0 {
+                return Err(ZstdErr.Malformed)
+            }
+            spread[high] = symbol_index
+            high -= 1
+            symbol_next[symbol_index] = 1
+        } else if count >= 0 {
+            symbol_next[symbol_index] = count
+        } else {
+            return Err(ZstdErr.Malformed)
+        }
+        symbol_index += 1
+    }
+    let mask = table_size - 1
+    let step = (table_size >> 1) + (table_size >> 3) + 3
+    let mut position = 0
+    symbol_index = 0
+    while symbol_index <= max_symbol {
+        let count = normalized[symbol_index]
+        let mut placed = 0
+        while placed < count {
+            spread[position] = symbol_index
+            position = (position + step) & mask
+            while position > high {
+                position = (position + step) & mask
+            }
+            placed += 1
+        }
+        symbol_index += 1
+    }
+    if position != 0 {
+        return Err(ZstdErr.Malformed)
+    }
+    table.reset()
+    table.accuracy = accuracy
+    let mut state = 0
+    while state < table_size {
+        let symbol = spread[state]
+        let next_state = symbol_next[symbol]
+        symbol_next[symbol] = next_state + 1
+        if next_state <= 0 {
+            return Err(ZstdErr.Malformed)
+        }
+        let bits = accuracy - zstd_highbit(next_state)
+        table.entries.push(FseEntry {
+            symbol: symbol,
+            nb_bits: bits,
+            baseline: (next_state << bits) - table_size,
+        })
+        state += 1
+    }
+    return Ok(void)
+}
+
+fn zstd_default_ll() -> [512]i64 {
+    let mut value: [512]i64 = [0; 512]
+    value[0] = 4
+    value[1] = 3
+    value[2] = 2
+    value[3] = 2
+    value[4] = 2
+    value[5] = 2
+    value[6] = 2
+    value[7] = 2
+    value[8] = 2
+    value[9] = 2
+    value[10] = 2
+    value[11] = 2
+    value[12] = 2
+    value[13] = 1
+    value[14] = 1
+    value[15] = 1
+    value[16] = 2
+    value[17] = 2
+    value[18] = 2
+    value[19] = 2
+    value[20] = 2
+    value[21] = 2
+    value[22] = 2
+    value[23] = 2
+    value[24] = 2
+    value[25] = 3
+    value[26] = 2
+    value[27] = 1
+    value[28] = 1
+    value[29] = 1
+    value[30] = 1
+    value[31] = 1
+    value[32] = -1
+    value[33] = -1
+    value[34] = -1
+    value[35] = -1
+    return value
+}
+
+fn zstd_default_ml() -> [512]i64 {
+    let mut value: [512]i64 = [0; 512]
+    value[0] = 1
+    value[1] = 4
+    value[2] = 3
+    let mut index = 3
+    while index < 9 {
+        value[index] = 2
+        index += 1
+    }
+    while index < 46 {
+        value[index] = 1
+        index += 1
+    }
+    while index < 53 {
+        value[index] = -1
+        index += 1
+    }
+    return value
+}
+
+fn zstd_default_of() -> [512]i64 {
+    let mut value: [512]i64 = [0; 512]
+    let mut index = 0
+    while index < 6 {
+        value[index] = 1
+        index += 1
+    }
+    value[6] = 2
+    value[7] = 2
+    value[8] = 2
+    index = 9
+    while index < 24 {
+        value[index] = 1
+        index += 1
+    }
+    while index < 29 {
+        value[index] = -1
+        index += 1
+    }
+    return value
+}
+
+struct ZstdHufEntry {
+    symbol: i64,
+    nb_bits: i64,
+}
+
+struct HufTable {
+    max_bits: i64,
+    entries: Vec[ZstdHufEntry],
+}
+
+impl HufTable {
+    fn create() -> HufTable {
+        return HufTable { max_bits: 0, entries: Vec[ZstdHufEntry].create() }
+    }
+
+    fn reset(mut self) -> void {
+        self.max_bits = 0
+        self.entries.clear()
+    }
+
+    fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}
+
+fn zstd_huf_entry(table: HufTable, index: i64) -> Result[ZstdHufEntry, ZstdErr] {
+    if table.max_bits < 1 || index < 0 || index >= table.entries.len() {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(table.entries.get(index) orelse ZstdHufEntry { symbol: 0, nb_bits: 0 })
+}
+
+fn zstd_build_huf(mut table: HufTable, weights: [256]i64, weight_count: i64,
+    max_bits: i64, implied_weight: i64,
+) -> Result[void, ZstdErr] {
+    if max_bits < 1 || max_bits > 11 {
+        return Err(ZstdErr.Malformed)
+    }
+    let total_symbols = weight_count + 1
+    if total_symbols > 256 {
+        return Err(ZstdErr.Malformed)
+    }
+    let mut ranks: [12]i64 = [0; 12]
+    let mut index = 0
+    while index < weight_count {
+        let weight = weights[index]
+        if weight < 0 || weight > max_bits {
+            return Err(ZstdErr.Malformed)
+        }
+        ranks[weight] += 1
+        index += 1
+    }
+    ranks[implied_weight] += 1
+    if ranks[1] < 2 || ranks[1] % 2 != 0 {
+        return Err(ZstdErr.Malformed)
+    }
+    let mut ordered: [256]i64 = [0; 256]
+    let mut starts: [12]i64 = [0; 12]
+    let mut next = 0
+    index = 0
+    while index <= max_bits {
+        starts[index] = next
+        next += ranks[index]
+        index += 1
+    }
+    index = 0
+    while index < weight_count {
+        let weight = weights[index]
+        ordered[starts[weight]] = index
+        starts[weight] += 1
+        index += 1
+    }
+    ordered[starts[implied_weight]] = weight_count
+    table.reset()
+    table.max_bits = max_bits
+    let table_size = 1 << max_bits
+    let mut position = 0
+    let mut symbol_offset = ranks[0]
+    let mut weight = 1
+    while weight <= max_bits {
+        let count = ranks[weight]
+        let length = 1 << (weight - 1)
+        let bits = max_bits + 1 - weight
+        let mut symbol = 0
+        while symbol < count {
+            let value = ordered[symbol_offset + symbol]
+            let mut repeat = 0
+            while repeat < length {
+                table.entries.push(ZstdHufEntry { symbol: value, nb_bits: bits })
+                repeat += 1
+            }
+            position += length
+            symbol += 1
+        }
+        symbol_offset += count
+        weight += 1
+    }
+    if position != table_size || table.entries.len() != table_size {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(void)
+}
+
+struct ImpliedHuf {
+    weight: i64,
+    max_bits: i64,
+}
+
+fn zstd_implied_huf(weights: [256]i64, weight_count: i64) -> Result[ImpliedHuf, ZstdErr] {
+    let mut total = 0
+    let mut index = 0
+    while index < weight_count {
+        let weight = weights[index]
+        if weight < 0 || weight > 11 {
+            return Err(ZstdErr.Malformed)
+        }
+        if weight > 0 {
+            total += 1 << (weight - 1)
+        }
+        index += 1
+    }
+    if total == 0 {
+        return Err(ZstdErr.Malformed)
+    }
+    let max_bits = zstd_highbit(total) + 1
+    if max_bits > 11 {
+        return Err(ZstdErr.Malformed)
+    }
+    let rest = (1 << max_bits) - total
+    if rest == 0 || (rest & (rest - 1)) != 0 {
+        return Err(ZstdErr.Malformed)
+    }
+    let implied = zstd_highbit(rest) + 1
+    if implied > 11 {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(ImpliedHuf { weight: implied, max_bits: max_bits })
+}
+
+struct HufHeader {
+    consumed: i64,
+    max_bits: i64,
+    implied_weight: i64,
+    weight_count: i64,
+    weights: [256]i64,
+}
+
+fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
+    if data.size < 1 {
+        return Err(ZstdErr.Truncated)
+    }
+    let header = data.at(0)
+    let mut weights: [256]i64 = [0; 256]
+    let mut weight_count = 0
+    let mut consumed = 0
+    if header >= 128 {
+        weight_count = header - 127
+        let bytes = (weight_count + 1) / 2
+        if 1 + bytes > data.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let mut index = 0
+        while index < weight_count {
+            let packed = data.at(1 + index / 2)
+            weights[index] = if index % 2 == 0 { packed >> 4 } else { packed & 15 }
+            index += 1
+        }
+        consumed = 1 + bytes
+    } else {
+        let compressed = header
+        if compressed < 1 || 1 + compressed > data.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let payload = try data.sub(1, compressed)
+        let counts = try zstd_read_ncount(payload, 255)
+        if counts.accuracy > 6 {
+            return Err(ZstdErr.Malformed)
+        }
+        let table = FseTable.create()
+        defer table.destroy()
+        try zstd_build_fse(table, counts.normalized, counts.max_symbol, counts.accuracy)
+        if counts.consumed >= compressed {
+            return Err(ZstdErr.Truncated)
+        }
+        let stream = try payload.sub(counts.consumed, compressed - counts.consumed)
+        let mut bits = try ReverseBits.create(stream)
+        let mut state1 = bits.read(counts.accuracy)
+        let mut state2 = bits.read(counts.accuracy)
+        if bits.overrun {
+            return Err(ZstdErr.Truncated)
+        }
+        let mut use_first = true
+        while weight_count < 255 {
+            if use_first {
+                let entry = try zstd_fse_entry(table, state1)
+                weights[weight_count] = entry.symbol
+                weight_count += 1
+                state1 = entry.baseline + bits.read(entry.nb_bits)
+                if bits.overrun {
+                    if weight_count >= 255 {
+                        return Err(ZstdErr.Malformed)
+                    }
+                    let final_entry = try zstd_fse_entry(table, state2)
+                    weights[weight_count] = final_entry.symbol
+                    weight_count += 1
+                    break
+                }
+                use_first = false
+            } else {
+                let entry = try zstd_fse_entry(table, state2)
+                weights[weight_count] = entry.symbol
+                weight_count += 1
+                state2 = entry.baseline + bits.read(entry.nb_bits)
+                if bits.overrun {
+                    if weight_count >= 255 {
+                        return Err(ZstdErr.Malformed)
+                    }
+                    let final_entry = try zstd_fse_entry(table, state1)
+                    weights[weight_count] = final_entry.symbol
+                    weight_count += 1
+                    break
+                }
+                use_first = true
+            }
+        }
+        consumed = 1 + compressed
+    }
+    let implied = try zstd_implied_huf(weights, weight_count)
+    return Ok(HufHeader {
+        consumed: consumed,
+        max_bits: implied.max_bits,
+        implied_weight: implied.weight,
+        weight_count: weight_count,
+        weights: weights,
+    })
+}
+
+fn zstd_decode_huf_stream(data: SliceBytes, table: HufTable,
+    output: Vec[u8], count: i64,
+) -> Result[void, ZstdErr] {
+    let mut bits = try ReverseBits.create(data)
+    let start = output.len()
+    while output.len() - start < count {
+        let index = bits.peek(table.max_bits)
+        let entry = try zstd_huf_entry(table, index)
+        output.push(entry.symbol as u8)
+        bits.skip(entry.nb_bits)
+    }
+    if !bits.done() {
+        return Err(ZstdErr.Malformed)
+    }
+    return Ok(void)
+}
