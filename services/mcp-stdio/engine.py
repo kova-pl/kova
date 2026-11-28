@@ -619,6 +619,7 @@ class CompilerQueryEngine:
         self.logger = logger or (lambda _message: None)
         self.lock = threading.RLock()
         self.workspace_revision = self.corpus.workspace_revision
+        # Installed snapshots and their source maps are immutable.
         self.snapshots: dict[str, dict[str, Any]] = {}
         self.snapshot_texts: dict[str, dict[str, str]] = {}
         self.head_snapshot_id: str | None = None
@@ -670,7 +671,8 @@ class CompilerQueryEngine:
         """Execute one registered request, honoring cancellation before commit."""
 
         request = record.request
-        if record.op in CANCELLABLE_OPERATIONS:
+        cancellable = record.op in CANCELLABLE_OPERATIONS
+        if cancellable:
             wait_ms = self.cancel_window_ms if delay_ms is None else max(0, delay_ms)
             self._wait_cancel_window(record, wait_ms)
 
@@ -680,27 +682,30 @@ class CompilerQueryEngine:
                 record.result = copy.deepcopy(result)
                 return result
             record.state = "running"
+            if not cancellable:
+                result = self._execute_checked(request, record)
+                return copy.deepcopy(self._complete(record, result))
 
-        if record.op == "check":
-            result = self._execute_checked(request, record)
-            with self.lock:
-                if record.state == "cancelled":
-                    result = self._cancelled_result(request)
-                else:
-                    record.state = "completed"
-                record.result = copy.deepcopy(result)
-                return result
-
+        result = self._execute_checked(request, record)
         with self.lock:
-            if record.state == "cancelled":
-                result = self._cancelled_result(request)
-                record.result = copy.deepcopy(result)
-                return result
-            result = self._execute_checked(request, record)
-            if record.state != "cancelled":
-                record.state = "completed"
-            record.result = copy.deepcopy(result)
-            return result
+            result = self._complete(record, result)
+        return copy.deepcopy(result)
+
+    def _complete(
+        self,
+        record: OperationRecord,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Cache the terminal result under the lock, alongside any state changes."""
+
+        if record.result is not None:
+            return record.result
+        if record.state == "cancelled":
+            result = self._cancelled_result(record.request)
+        else:
+            record.state = "completed"
+        record.result = result
+        return result
 
     def run_tool_call(self, request: Any, *, delay_ms: int | None = None) -> dict[str, Any]:
         """Convenience path used for synchronous tools such as ``cancel``."""
@@ -853,15 +858,15 @@ class CompilerQueryEngine:
     def _cancelled_result(self, request: Any) -> dict[str, Any]:
         payload = request.get("payload", {}) if isinstance(request, dict) else {}
         snapshot_id = payload.get("snapshot_id") if isinstance(payload, dict) else None
-        revision = payload.get("revision") if isinstance(payload, dict) else None
-        if snapshot_id in self.snapshots:
-            revision = self.snapshots[snapshot_id]["revision"]
+        snapshot = (
+            self.snapshots.get(snapshot_id) if isinstance(snapshot_id, str) else None
+        )
         return self._error(
             request,
             "E_CANCELLED",
             details=None,
-            snapshot_id=snapshot_id if snapshot_id in self.snapshots else None,
-            revision=revision if snapshot_id in self.snapshots else None,
+            snapshot_id=snapshot_id if snapshot is not None else None,
+            revision=snapshot["revision"] if snapshot is not None else None,
         )
 
     def _execute_checked(
@@ -989,7 +994,7 @@ class CompilerQueryEngine:
             f"snapshot {snapshot_id!r} was already registered with different inputs",
         )
         self.snapshots[snapshot_id] = snapshot
-        self.snapshot_texts[snapshot_id] = dict(files)
+        self.snapshot_texts[snapshot_id] = files
 
     def _make_snapshot(
         self,
@@ -1190,15 +1195,7 @@ class CompilerQueryEngine:
 
     # -- operations -------------------------------------------------------
 
-    def _open_snapshot(
-        self,
-        request: dict[str, Any],
-        _record: OperationRecord,
-    ) -> dict[str, Any]:
-        payload = request["payload"]
-        if payload["workspace_id"] != self.corpus.workspace_id:
-            raise EngineError("E_SNAPSHOT_NOT_FOUND")
-        requested_revision = payload["workspace_revision"]
+    def _next_open_revision(self, requested_revision: int) -> int:
         if requested_revision < self.workspace_revision:
             raise EngineError(
                 "E_STALE_REVISION",
@@ -1208,6 +1205,26 @@ class CompilerQueryEngine:
                     "head_snapshot_id": self.head_snapshot_id,
                 },
             )
+        head = self._head()
+        if head is None:
+            return requested_revision
+        return max(requested_revision, head["revision"] + 1)
+
+    def _open_snapshot(
+        self,
+        request: dict[str, Any],
+        record: OperationRecord,
+    ) -> dict[str, Any]:
+        payload = request["payload"]
+        if payload["workspace_id"] != self.corpus.workspace_id:
+            raise EngineError("E_SNAPSHOT_NOT_FOUND")
+        requested_revision = payload["workspace_revision"]
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            head_id = self.head_snapshot_id
+            revision = self._next_open_revision(requested_revision)
+
         features = payload["options"]["features"]
         if features != sorted(features):
             raise EngineError(
@@ -1252,46 +1269,53 @@ class CompilerQueryEngine:
         else:
             files = dict(self.corpus.workspace_texts)
 
-        head = self._head()
-        revision = requested_revision
-        if head is not None:
-            revision = max(revision, head["revision"] + 1)
-        snapshot = self._make_snapshot(
-            workspace_revision=requested_revision,
-            overlay_revision=0,
-            revision=revision,
-            parent_snapshot_id=None,
-            target=payload["target"],
-            options=payload["options"],
-            files=files,
-            dependencies=payload.get("dependencies"),
-        )
-        self._install_snapshot(snapshot, files)
-        self.workspace_revision = requested_revision
-        self.head_snapshot_id = snapshot["snapshot_id"]
-        return self._ok(
-            request,
-            {"snapshot": copy.deepcopy(snapshot)},
-            snapshot=snapshot,
-        )
+        while True:
+            snapshot = self._make_snapshot(
+                workspace_revision=requested_revision,
+                overlay_revision=0,
+                revision=revision,
+                parent_snapshot_id=None,
+                target=payload["target"],
+                options=payload["options"],
+                files=files,
+                dependencies=dependencies,
+            )
+            result = self._ok(
+                request, {"snapshot": copy.deepcopy(snapshot)}, snapshot=snapshot
+            )
+            with self.lock:
+                if record.state == "cancelled":
+                    return self._cancelled_result(request)
+                if head_id == self.head_snapshot_id:
+                    self._install_snapshot(snapshot, files)
+                    self.workspace_revision = requested_revision
+                    self.head_snapshot_id = snapshot["snapshot_id"]
+                    return self._complete(record, result)
+                # The digest includes the logical revision. Rebuild against the new head.
+                head_id = self.head_snapshot_id
+                revision = self._next_open_revision(requested_revision)
 
     def _update_overlay(
         self,
         request: dict[str, Any],
-        _record: OperationRecord,
+        record: OperationRecord,
     ) -> dict[str, Any]:
         payload = request["payload"]
         snapshot_id = payload["snapshot_id"]
-        snapshot = self.snapshots.get(snapshot_id)
-        if snapshot is None:
-            raise EngineError("E_SNAPSHOT_NOT_FOUND")
-        if (
-            snapshot_id != self.head_snapshot_id
-            or payload["expected_revision"] != snapshot["revision"]
-        ):
-            self._stale_snapshot(snapshot, payload["expected_revision"])
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            snapshot = self.snapshots.get(snapshot_id)
+            if snapshot is None:
+                raise EngineError("E_SNAPSHOT_NOT_FOUND")
+            if (
+                snapshot_id != self.head_snapshot_id
+                or payload["expected_revision"] != snapshot["revision"]
+            ):
+                self._stale_snapshot(snapshot, payload["expected_revision"])
+            base_files = self.snapshot_texts[snapshot_id]
 
-        files = dict(self.snapshot_texts[snapshot_id])
+        files = dict(base_files)
         seen: set[str] = set()
         mutations = payload["mutations"]
         for mutation in mutations:
@@ -1339,8 +1363,6 @@ class CompilerQueryEngine:
             files=files,
             dependencies=snapshot["dependencies"],
         )
-        self._install_snapshot(new_snapshot, files)
-        self.head_snapshot_id = new_snapshot["snapshot_id"]
         applied = [
             {
                 "path": mutation["path"],
@@ -1349,7 +1371,7 @@ class CompilerQueryEngine:
             for mutation in mutations
         ]
         applied.sort(key=lambda item: (item["path"], item["action"]))
-        return self._ok(
+        result = self._ok(
             request,
             {
                 "snapshot": copy.deepcopy(new_snapshot),
@@ -1357,6 +1379,14 @@ class CompilerQueryEngine:
             },
             snapshot=new_snapshot,
         )
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            if snapshot_id != self.head_snapshot_id:
+                self._stale_snapshot(snapshot, payload["expected_revision"])
+            self._install_snapshot(new_snapshot, files)
+            self.head_snapshot_id = new_snapshot["snapshot_id"]
+            return self._complete(record, result)
 
     def _check(
         self,
@@ -1367,8 +1397,8 @@ class CompilerQueryEngine:
         with self.lock:
             if record.state == "cancelled":
                 return self._cancelled_result(request)
-            snapshot = copy.deepcopy(self._snapshot_for(payload))
-            files = dict(self.snapshot_texts[snapshot["snapshot_id"]])
+            snapshot = self._snapshot_for(payload)
+            files = self.snapshot_texts[snapshot["snapshot_id"]]
 
         diagnostics = self._diagnostics_for_files(
             snapshot,
@@ -1401,7 +1431,6 @@ class CompilerQueryEngine:
                     }
                     self.published_revision = snapshot["revision"]
                     self.published_snapshot_id = snapshot["snapshot_id"]
-            record.state = "completed"
             result = self._ok(
                 request,
                 {
@@ -1413,8 +1442,7 @@ class CompilerQueryEngine:
                 snapshot=snapshot,
                 published_revision=self.published_revision,
             )
-            record.result = copy.deepcopy(result)
-            return result
+            return self._complete(record, result)
 
     def _diagnostics(
         self,
@@ -1446,11 +1474,14 @@ class CompilerQueryEngine:
     def _hover_or_symbols(
         self,
         request: dict[str, Any],
-        _record: OperationRecord,
+        record: OperationRecord,
     ) -> dict[str, Any]:
         payload = request["payload"]
-        snapshot = self._snapshot_for(payload)
-        files = self.snapshot_texts[snapshot["snapshot_id"]]
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            snapshot = self._snapshot_for(payload)
+            files = self.snapshot_texts[snapshot["snapshot_id"]]
         query = payload["query"]
         if query["kind"] == "hover":
             position = query["position"]
@@ -1553,17 +1584,20 @@ class CompilerQueryEngine:
     def _run_test(
         self,
         request: dict[str, Any],
-        _record: OperationRecord,
+        record: OperationRecord,
     ) -> dict[str, Any]:
         payload = request["payload"]
-        snapshot = self._snapshot_for(payload)
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            snapshot = self._snapshot_for(payload)
+            files = self.snapshot_texts[snapshot["snapshot_id"]]
         test_id = payload["test_id"]
         if test_id not in self.corpus.tests:
             raise EngineError(
                 "E_TEST_NOT_FOUND",
                 details={"test_id": test_id},
             )
-        files = self.snapshot_texts[snapshot["snapshot_id"]]
         file, separator, test_name = test_id.partition("::")
         test_variant = (
             self._variant_for_text(files[file])
