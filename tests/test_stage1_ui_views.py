@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,8 +16,8 @@ else:
     WIRE_TEST, FIXTURES = map(Path, sys.argv[2:])
 
 
-def compile_source(*args, expected=0, env=None):
-    result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env)
+def compile_source(*args, expected=0, env=None, compiler=COMPILER):
+    result = subprocess.run([compiler, *args], capture_output=True, text=True, env=env)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 
@@ -81,6 +82,28 @@ def check_basic(temp):
 def check_base_controls(temp):
     fixture = FIXTURES / "ui_base_controls.keel"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    checkout = temp / "checkout"
+    ui = checkout / "x/ui"
+    shutil.copytree(FIXTURES.parents[1] / "x/ui", ui)
+    entry = checkout / fixture.name
+    shutil.copy2(fixture, entry)
+    compiler = COMPILER
+    if (compiler.parent.parent / "std").is_dir():
+        # Exercise ancestor resolution even when the compiler has an installed root.
+        compiler = temp / "bin" / compiler.name
+        compiler.parent.mkdir()
+        shutil.copy2(COMPILER, compiler)
+    snapshot = json.loads(compile_source("check", entry, "--emit-sema-json", compiler=compiler))
+    imports = {decl["path"]: Path(decl["resolved_path"]) for decl in snapshot["files"][0]["import_decls"]}
+    assert imports["x.ui"] == ui.resolve() / "ui.keel", imports
+    assert imports["x.ui.base"] == ui.resolve() / "base.keel", imports
+
+    view = checkout / "ui_view_basic.keel"
+    shutil.copy2(FIXTURES / view.name, view)
+    output = checkout / "view.jsonl"
+    compile_source("check", view, f"--emit-view-hir={output}", compiler=compiler)
+    assert json.loads(output.read_text())["fn_name"] == "panel"
 
     source = temp / "base.keel"
     source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
@@ -160,6 +183,44 @@ fn probe(read: ReadCtx) {
     let _ = Rx[i64].bind(3, read, |_: TrackCtx| 2)
 }
 """, "E0202", "expected TrackCtx, found ReadCtx")
+
+
+def check_dependency_ui_override(temp):
+    dependency = temp / "dependency"
+    ui = dependency / "src/ui"
+    shutil.copytree(FIXTURES.parents[1] / "x/ui", ui)
+    builders = ui / "ui.keel"
+    builders.write_text(builders.read_text().replace(
+        "text: Some(props.text),", 'text: Some(Rx.const("dependency label")),'
+    ))
+    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    app = temp / "override"
+    source = app / "src/main.keel"
+    source.parent.mkdir(parents=True)
+    (app / "keel.mod").write_text(
+        '{name: "app", deps: {x: {package: "custom_ui", path: "../dependency"}}}\n'
+    )
+    source.write_text("""import x.ui
+
+@view fn screen() -> UiNode {
+    return Text(TextProps { text: Rx.const("call-site label") })
+}
+
+fn main() {
+    let text = screen().text orelse Rx.const("missing")
+    println(text.peek_once())
+}
+""")
+    compile_source("fetch", app)
+    assert compile_source("run", source) == "dependency label\n"
+    output = app / "view.jsonl"
+    diagnostics = json.loads(compile_source(
+        "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
+    ))["diagnostics"]
+    assert [(d["code"], d["line"], d["message"]) for d in diagnostics] == [
+        ("E_UI_VIEW_HIR", 4, "overridden UI builder `Text` cannot be represented in ViewHIR v1")
+    ]
+    assert not output.exists()
 
 
 def check_flex_boundaries(temp):
@@ -426,6 +487,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_basic(temp)
     check_base_controls(temp)
     check_reactive_capabilities(temp)
+    check_dependency_ui_override(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
     check_call_spans(temp)
