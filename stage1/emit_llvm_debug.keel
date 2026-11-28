@@ -2,6 +2,8 @@ package keelc_stage1
 
 import std.collections
 import runtime_abi
+import state
+import kir_decls
 import emit_llvm_types
 import emit_llvm_ops
 
@@ -16,6 +18,7 @@ struct LlvmDebugSource {
 
 struct LlvmDebugFile {
     source: LlvmDebugSource,
+    normalized: String,
     line_starts: i64,
     node: String,
 }
@@ -24,7 +27,7 @@ struct LlvmDebug {
     out: LlvmOutput,
     mode: i64,
     files: Vec[LlvmDebugFile],
-    interned: Vec[String],
+    interned: i64,
     counter: i64,
     compile_unit: String,
     fallback: String,
@@ -107,15 +110,11 @@ fn llvm_debug_distinct(debug: LlvmDebug, text: String) -> String {
 }
 
 fn llvm_debug_node(debug: LlvmDebug, text: String) -> String {
-    // The vector pair stores the descriptor and the metadata reference.
-    let mut i = 0
-    while i < debug.interned.len() {
-        if debug.interned.index_get(i) == text { return debug.interned.index_get(i + 1) }
-        i += 2
-    }
+    let existing = sym_index_find(debug.interned, text)
+    if existing >= 0 { return "!" ++ i64_text(existing) }
+    let index = ivec_get(debug.counter, 0)
     let id = llvm_debug_id(debug)
-    debug.interned.push(text)
-    debug.interned.push(id)
+    sym_index_insert(debug.interned, text, index)
     llvm_line(debug.out.metadata, id ++ " = " ++ text)
     return id
 }
@@ -141,14 +140,13 @@ fn llvm_debug_lines(text: String) -> i64 {
     return lines
 }
 
-fn llvm_debug_add_file(debug: LlvmDebug, root: String, source: LlvmDebugSource) {
-    let path = llvm_debug_path(root, source.path)
+fn llvm_debug_add_file(debug: LlvmDebug, path: String, source: LlvmDebugSource) {
     if path == "" {
         llvm_error(debug.out, "debug source needs a stable workspace-relative path")
         return
     }
     let id = llvm_debug_di_file(debug, path)
-    debug.files.push(LlvmDebugFile { source: source, line_starts: llvm_debug_lines(source.text), node: id })
+    debug.files.push(LlvmDebugFile { source: source, normalized: path, line_starts: llvm_debug_lines(source.text), node: id })
 }
 
 fn llvm_debug_start(out: LlvmOutput, mode: i64, root: String, primary: String, sources: Vec[LlvmDebugSource],
@@ -156,7 +154,7 @@ fn llvm_debug_start(out: LlvmOutput, mode: i64, root: String, primary: String, s
     let counter = ivec_new()
     let _start = ivec_push(counter, 0)
     let seed = LlvmDebug {
-        out: out, mode: mode, files: Vec[LlvmDebugFile].new(), interned: Vec[String].new(), counter: counter,
+        out: out, mode: mode, files: Vec[LlvmDebugFile].new(), interned: sym_index_new(), counter: counter,
         compile_unit: "", fallback: "", optimized: optimized,
     }
     if mode == LLVM_DEBUG_NONE { return seed }
@@ -177,9 +175,17 @@ fn llvm_debug_start(out: LlvmOutput, mode: i64, root: String, primary: String, s
     if split_name != "" { flags = flags ++ ", " ++ llvm_debug_node(seed, "!{i32 1, !\"Split DWARF\", i32 1}") }
     llvm_line(out.metadata, "!llvm.dbg.cu = !{" ++ unit ++ "}")
     llvm_line(out.metadata, "!llvm.module.flags = !{" ++ flags ++ "}")
+    let paths = Vec[String].new()
     let mut i = 0
     while i < sources.len() {
-        llvm_debug_add_file(seed, root, sources.index_get(i))
+        paths.push(llvm_debug_path(root, sources.index_get(i).path))
+        i += 1
+    }
+    let order = kir_key_order(paths)
+    i = 0
+    while i < order.len() {
+        let index = order.index_get(i)
+        llvm_debug_add_file(seed, paths.index_get(index), sources.index_get(index))
         i += 1
     }
     return LlvmDebug { out: out, mode: mode, files: seed.files, interned: seed.interned,
@@ -187,32 +193,20 @@ fn llvm_debug_start(out: LlvmOutput, mode: i64, root: String, primary: String, s
 }
 
 fn llvm_debug_file_index(debug: LlvmDebug, path: String) -> i64 {
+    let normalized = llvm_debug_path("", path)
     let mut i = 0
     while i < debug.files.len() {
-        if debug.files.index_get(i).source.path == path { return i }
+        let file = debug.files.index_get(i)
+        if file.source.path == path || file.normalized == normalized { return i }
         i += 1
     }
     return -1
 }
 
-fn llvm_debug_location_pair(debug: LlvmDebug, file: i64, offset: i64) -> String {
-    if file < 0 { return "line: 1, column: 1" }
-    let info = debug.files.index_get(file)
-    let position = llvm_max(0, llvm_min(offset, str_len(info.source.text)))
-    let mut lo = 0
-    let mut hi = ivec_len(info.line_starts)
-    while lo + 1 < hi {
-        let middle = (lo + hi) / 2
-        if ivec_get(info.line_starts, middle) <= position { lo = middle } else { hi = middle }
-    }
-    let column = llvm_min(65535, position - ivec_get(info.line_starts, lo) + 1)
-    return "line: " ++ i64_text(lo + 1) ++ ", column: " ++ i64_text(column)
-}
-
 fn llvm_debug_line(debug: LlvmDebug, file: i64, offset: i64) -> i64 {
     if file < 0 { return 1 }
     let info = debug.files.index_get(file)
-    let position = llvm_max(0, llvm_min(offset, str_len(info.source.text)))
+    let position = llvm_max(0, llvm_min(offset, info.source.text.len()))
     let mut lo = 0
     let mut hi = ivec_len(info.line_starts)
     while lo + 1 < hi {
@@ -220,6 +214,15 @@ fn llvm_debug_line(debug: LlvmDebug, file: i64, offset: i64) -> i64 {
         if ivec_get(info.line_starts, middle) <= position { lo = middle } else { hi = middle }
     }
     return lo + 1
+}
+
+fn llvm_debug_location_pair(debug: LlvmDebug, file: i64, offset: i64) -> String {
+    if file < 0 { return "line: 1, column: 1" }
+    let line = llvm_debug_line(debug, file, offset)
+    let info = debug.files.index_get(file)
+    let position = llvm_max(0, llvm_min(offset, info.source.text.len()))
+    let column = llvm_min(65535, position - ivec_get(info.line_starts, line - 1) + 1)
+    return "line: " ++ i64_text(line) ++ ", column: " ++ i64_text(column)
 }
 
 fn llvm_debug_type(debug: LlvmDebug, name: String, ty: LlvmType) -> String {
