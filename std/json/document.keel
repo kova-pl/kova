@@ -138,6 +138,12 @@ fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
         }
         return JsonChar { code: code, end: pos + 2 }
     }
+    return json_utf8_char(source, pos, first)
+}
+
+fn json_utf8_char(source: JsonInput, pos: i64, first: i64) -> JsonChar {
+    let invalid = JsonChar { code: -1, end: pos }
+    if first < 0 { return invalid }
     if first < 128 { return JsonChar { code: first, end: pos + 1 } }
     if first < 194 || first > 244 { return invalid }
     let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
@@ -168,27 +174,30 @@ fn json_read_quoted(source: String, start: i64, path: []JsonPathStep) -> Result[
     return Err(json_error(path, pos, "unterminated string"))
 }
 
-// Names are compared as decoded scalars so different escape spellings agree.
-fn json_key_equal(left: String, a: JsonSpan, right: String, b: JsonSpan) -> bool {
-    let left_input = JsonInput.open(left)
-    let right_input = JsonInput.open(right)
+// Compare a JSON key with another quoted key or a decoded name.
+fn json_key_matches(left: JsonInput, a: JsonSpan, right: JsonInput, b: JsonSpan, quoted: bool) -> bool {
     let mut i = a.start + 1
-    let mut j = b.start + 1
-    while i < a.end - 1 && j < b.end - 1 {
-        let x = json_string_char(left_input, i)
-        let y = json_string_char(right_input, j)
-        if x.code != y.code { return false }
+    let mut j = b.start + (if quoted { 1 } else { 0 })
+    let end = b.end - (if quoted { 1 } else { 0 })
+    while i < a.end - 1 && j < end {
+        let x = json_string_char(left, i)
+        let y = if quoted { json_string_char(right, j) } else { json_utf8_char(right, j, right.byte(j)) }
+        if x.code < 0 || x.code != y.code { return false }
         i = x.end
         j = y.end
     }
-    return i == a.end - 1 && j == b.end - 1
+    return i == a.end - 1 && j == end
 }
 
 fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSpan) -> []mut JsonMember {
+    return json_find_member(JsonInput.open(source), list, JsonInput.open(name), key, true)
+}
+
+fn json_find_member(source: JsonInput, list: []mut JsonMember, name: JsonInput, key: JsonSpan, quoted: bool) -> []mut JsonMember {
     let mut entry = list
     while entry.len > 0 {
         let member = entry[0]
-        if json_key_equal(source, member.key, name, key) { return entry }
+        if json_key_matches(source, member.key, name, key, quoted) { return entry }
         entry = member.next
     }
     return entry
