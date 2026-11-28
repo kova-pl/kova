@@ -103,6 +103,7 @@ impl AdmissionProbe {
     fn create() -> AdmissionProbe {
         let address = __alloc_state(sizeof[SelectCompletionArm]())
         assert_msg(address != 0, "std.sync.rwlock: out of memory")
+        errdefer __free_state(address)
         let completion = unsafe { keel_sync_completion_create() }
         assert_msg(completion != 0, "std.sync.rwlock: out of memory")
         unsafe {
@@ -672,6 +673,7 @@ impl[T] RwLock[T] {
     pub fn create(initial: T) -> RwLock[T] {
         let state_address = __alloc_state(sizeof[RwLockState]())
         assert_eq(if state_address != 0 { 1 } else { 0 }, 1)
+        errdefer __free_state(state_address)
         state_store(state_address, RwLockState {
             readers: 0,
             writer: 0,
@@ -681,10 +683,16 @@ impl[T] RwLock[T] {
             poisoned: 0,
         },
         )
+        let gate = SpinGate.create()
+        errdefer gate.destroy()
+        let probe = AdmissionProbe.create()
+        errdefer probe.destroy()
+        let waiters = owned_vec[i64](8)
+        errdefer waiters.destroy()
         return RwLock[T] {
-            gate: SpinGate.create(),
-            probe: AdmissionProbe.create(),
-            waiters: owned_vec[i64](8),
+            gate: gate,
+            probe: probe,
+            waiters: waiters,
             state: OpaqueHandle[RwLockStateTag].from_raw(state_address),
             cell: cell_create[T](initial),
         }
