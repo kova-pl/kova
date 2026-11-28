@@ -4994,14 +4994,18 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
                                        const std::string& split_dwarf_output) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    std::string split = split_dwarf_file;
+    std::string split;
+    std::string split_out;
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (split.empty() && *level == llvm::OptimizationLevel::O0 &&
-        !normalized_target(opts.target_triple).isWasm()) split = obj_path + ".dwo";
+    if (*level == llvm::OptimizationLevel::O0 && !normalized_target(opts.target_triple).isWasm()) {
+        split = split_dwarf_file.empty() ? (obj_path + ".dwo") : split_dwarf_file;
+        split_out = split_dwarf_output.empty() ? split : split_dwarf_output;
+    }
 #else
     (void)split_dwarf_file;
+    (void)split_dwarf_output;
 #endif
     const auto tm = create_target_machine(opts.target_triple, *level, error_out, split, opts.shared_library);
     if (!tm) return false;
@@ -5017,23 +5021,24 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
         error_out = "cannot open object output `" + obj_path + "`: " + ec.message();
         return false;
     }
-
-    llvm::legacy::PassManager pass;
-    std::unique_ptr<llvm::raw_fd_ostream> dwo;
-    if (!split_dwarf_output.empty()) {
-        dwo = std::make_unique<llvm::raw_fd_ostream>(split_dwarf_output, ec, llvm::sys::fs::OF_None);
+    std::unique_ptr<llvm::raw_fd_ostream> dwo_dest;
+    if (!split_out.empty()) {
+        dwo_dest = std::make_unique<llvm::raw_fd_ostream>(split_out, ec, llvm::sys::fs::OF_None);
         if (ec) {
-            error_out = "cannot open split DWARF output `" + split_dwarf_output + "`: " + ec.message();
+            error_out = "cannot open split DWARF output `" + split_out + "`: " + ec.message();
             return false;
         }
     }
-    if (tm->addPassesToEmitFile(pass, dest, dwo.get(), llvm::CodeGenFileType::ObjectFile)) {
+
+    llvm::legacy::PassManager pass;
+    if (tm->addPassesToEmitFile(pass, dest, dwo_dest.get(), llvm::CodeGenFileType::ObjectFile)) {
         error_out = "LLVM TargetMachine cannot emit object file";
         return false;
     }
     const int64_t emit_start = monotonic_now_ns();
     pass.run(*llvm_mod);
     dest.flush();
+    if (dwo_dest) dwo_dest->flush();
     timings_.llvm_codegen_us += elapsed_us(emit_start);
     return true;
 }

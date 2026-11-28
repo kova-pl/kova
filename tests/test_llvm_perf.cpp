@@ -609,10 +609,10 @@ ENDFN
             std::istringstream fields(line.substr(marker + 15));
             fields >> value;
 #else
-            if (!line.empty() && line.front() >= '0' && line.front() <= '9') {
-                std::istringstream fields(line);
-                fields >> value;
-            }
+            const auto first = line.find_first_not_of(" \t\r");
+            if (first == std::string::npos || line[first] < '0' || line[first] > '9') continue;
+            std::istringstream fields(line.substr(first));
+            fields >> value;
 #endif
             break;
         }
