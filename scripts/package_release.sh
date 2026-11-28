@@ -19,36 +19,47 @@ case "$os-$arch" in
     *) preset="$os-$arch-release" ;;
 esac
 build=$(cd -- "${1:-$root/build/$preset}" && pwd)
-version=${2:-0.2.0}
+version=${2:-0.3.0}
 version=${version#v}
 if [[ $# -gt 2 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
     echo "Usage: $0 [build_dir] [version]" >&2
     exit 2
 fi
 
-name="keel-v$version-$os-$arch"
-work=$(mktemp -d "$build/keel-package.XXXXXXXX")
+name="kovar-v$version-$os-$arch"
+work=$(mktemp -d "$build/kovar-package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 package="$work/$name"
 mkdir -p "$package/bin" "$package/lib"
 suffix=
 [[ "$os" != windows ]] || suffix=.exe
-install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
-if [[ -f "$build/keel-obsd$suffix" ]]; then
-    install -m 755 "$build/keel-obsd$suffix" "$package/bin/keel-obsd$suffix"
-fi
-for runtime_name in keel_rt keel_crypto_rt; do
+install -m 755 "$build/kovar$suffix" "$package/bin/kovar$suffix"
+for companion in kovar-ui kovar-obsd kovar-seed-boot; do
+    if [[ -f "$build/$companion$suffix" ]]; then
+        install -m 755 "$build/$companion$suffix" "$package/bin/$companion$suffix"
+    fi
+done
+for runtime_name in kovar_rt kovar_crypto_rt kovar_rt_compact kovar_rt_obs_stub; do
     runtime="$build/lib$runtime_name.a"
     if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
-    install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
+    if [[ "$runtime_name" == kovar_rt || "$runtime_name" == kovar_crypto_rt || -f "$runtime" ]]; then
+        install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
+    fi
 done
 # Include all WASM packs, including the standalone and PIC math archives.
-for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
+for archive in "$build"/libkovar_rt_*_wasm*.a "$build"/libkovar_rt_wasip2.a; do
     if [[ -f "$archive" ]]; then
         install -m 644 "$archive" "$package/lib/${archive##*/}"
     fi
 done
 cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
+for seed in stage1_seed.ll stage1_seed.kir; do
+    if [[ -f "$root/bootstrap/$seed" ]]; then
+        mkdir -p "$package/bootstrap"
+        install -m 644 "$root/bootstrap/$seed" "$package/bootstrap/$seed"
+        break
+    fi
+done
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
 bundle_macho() {
@@ -92,12 +103,11 @@ bundle_macho() {
 }
 
 if [[ "$os" == macos ]]; then
-    bundle_macho "$package/bin/keelc" "$package/bin/keelc" '@loader_path/../lib'
-    if [[ -f "$package/bin/keel-obsd" ]]; then
-        bundle_macho "$package/bin/keel-obsd" "$package/bin/keel-obsd" '@loader_path/../lib'
-    fi
+    for executable in "$package/bin/"*; do
+        bundle_macho "$executable" "$executable" '@loader_path/../lib'
+    done
 fi
-install -m 755 "$package/bin/keelc$suffix" "$package/bin/keelc-stage1$suffix"
+install -m 755 "$package/bin/kovar$suffix" "$package/bin/kovar-stage1$suffix"
 
 archive="$name.tar.gz"
 tar -czf "$work/$archive" -C "$work" "$name"
@@ -106,11 +116,11 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
 (
     cd "$work/clean"
     export TMPDIR="$work/clean"
-    compiler="$work/unpacked/$name/bin/keelc$suffix"
-    "$compiler" --version | grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    compiler="$work/unpacked/$name/bin/kovar$suffix"
+    "$compiler" --version | grep -E '^kovar [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
     "$compiler" init smoke
     "$compiler" fetch smoke --offline
-    cat > smoke/src/main.keel <<'KEEL'
+    cat > smoke/src/main.kova <<'KOVAR'
 package smoke
 import std.sync
 
@@ -119,7 +129,7 @@ pub fn main() -> i64 {
     channel.destroy()
     return 0
 }
-KEEL
+KOVAR
     "$compiler" build smoke
     "$compiler" run smoke
     "$compiler" test smoke
@@ -127,22 +137,22 @@ KEEL
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.keel",):
+for path in ("/std/sync/sync.kova",):
     assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
                for file in snapshot["files"]), f"expected bundled {path}"
 '
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
-dist=${KEEL_DIST_DIR:-"$root/dist"}
+dist=${KOVAR_DIST_DIR:-"$root/dist"}
 mkdir -p "$dist"
 mv -- "$work/$archive" "$dist/$archive"
 (
     cd "$dist"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum keel-v*.tar.gz
+        sha256sum kovar-v*.tar.gz
     else
-        shasum -a 256 keel-v*.tar.gz
+        shasum -a 256 kovar-v*.tar.gz
     fi
 ) > "$work/SHA256SUMS.txt"
 mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"

@@ -4,7 +4,7 @@ param(
     [string]$BuildDir,
 
     [Parameter(Position = 1)]
-    [string]$Version = '0.2.0'
+    [string]$Version = '0.3.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,10 +18,10 @@ if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\z') {
     throw 'Usage: package_release.ps1 [build_dir] [version]'
 }
 
-$name = "keel-v$Version-windows-x86_64"
+$name = "kovar-v$Version-windows-x86_64"
 $archiveName = "$name.zip"
-$dist = if ($env:KEEL_DIST_DIR) { $env:KEEL_DIST_DIR } else { Join-Path $root 'dist' }
-$work = Join-Path $build ("keel-package-" + [guid]::NewGuid().ToString('N'))
+$dist = if ($env:KOVAR_DIST_DIR) { $env:KOVAR_DIST_DIR } else { Join-Path $root 'dist' }
+$work = Join-Path $build ("kovar-package-" + [guid]::NewGuid().ToString('N'))
 $package = Join-Path $work $name
 $archive = Join-Path $work $archiveName
 
@@ -30,33 +30,44 @@ try {
     $lib = Join-Path $package 'lib'
     New-Item -ItemType Directory -Path $bin, $lib | Out-Null
 
-    Copy-Item -LiteralPath (Join-Path $build 'keelc.exe') -Destination $bin
-    Copy-Item -LiteralPath (Join-Path $bin 'keelc.exe') -Destination (Join-Path $bin 'keelc-stage1.exe')
-    $obsd = Join-Path $build 'keel-obsd.exe'
-    if (Test-Path -LiteralPath $obsd -PathType Leaf) {
-        Copy-Item -LiteralPath $obsd -Destination $bin
+    Copy-Item -LiteralPath (Join-Path $build 'kovar.exe') -Destination $bin
+    Copy-Item -LiteralPath (Join-Path $bin 'kovar.exe') -Destination (Join-Path $bin 'kovar-stage1.exe')
+    foreach ($companion in @('kovar-ui.exe', 'kovar-obsd.exe', 'kovar-seed-boot.exe')) {
+        $executable = Join-Path $build $companion
+        if (Test-Path -LiteralPath $executable -PathType Leaf) {
+            Copy-Item -LiteralPath $executable -Destination $bin
+        }
     }
 
     # The compiler's relocatable runtime lookup uses this name on every platform.
-    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
+    foreach ($runtimeName in @('kovar_rt', 'kovar_crypto_rt', 'kovar_rt_compact', 'kovar_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
         }
-        if ($runtimeName -in @('keel_rt', 'keel_crypto_rt') -or (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
+        if ($runtimeName -in @('kovar_rt', 'kovar_crypto_rt') -or (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
     # Include all WASM packs, including the standalone and PIC math archives.
-    foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter 'libkeel_rt_*_wasm*.a' -File) {
+    foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter 'libkovar_rt_*_wasm*.a' -File) {
         Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
     }
-    $wasiArchive = Join-Path $build 'libkeel_rt_wasip2.a'
+    $wasiArchive = Join-Path $build 'libkovar_rt_wasip2.a'
     if (Test-Path -LiteralPath $wasiArchive -PathType Leaf) {
         Copy-Item -LiteralPath $wasiArchive -Destination $lib
     }
     foreach ($asset in @('std', 'include', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $package -Recurse
+    }
+    foreach ($seed in @('stage1_seed.ll', 'stage1_seed.kir')) {
+        $seedPath = Join-Path $root "bootstrap/$seed"
+        if (Test-Path -LiteralPath $seedPath -PathType Leaf) {
+            $bootstrap = Join-Path $package 'bootstrap'
+            New-Item -ItemType Directory -Path $bootstrap | Out-Null
+            Copy-Item -LiteralPath $seedPath -Destination $bootstrap
+            break
+        }
     }
 
     Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
@@ -65,7 +76,7 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     New-Item -ItemType Directory -Path $clean | Out-Null
 
-    $compiler = Join-Path $unpacked "$name/bin/keelc.exe"
+    $compiler = Join-Path $unpacked "$name/bin/kovar.exe"
     $priorTmp = $env:TMP
     $priorTemp = $env:TEMP
     $env:TMP = $clean
@@ -73,8 +84,8 @@ try {
     Push-Location -LiteralPath $clean
     try {
         $versionLine = & $compiler --version
-        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
-            throw "Package smoke expected Stage-1 keelc, got '$versionLine'."
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kovar [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+            throw "Package smoke expected Stage-1 kovar, got '$versionLine'."
         }
         Write-Host $versionLine
         & $compiler init smoke
@@ -90,7 +101,7 @@ pub fn main() -> i64 {
     channel.destroy()
     return 0
 }
-'@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
+'@ | Set-Content -LiteralPath 'smoke/src/main.kova' -Encoding ascii
 
         foreach ($command in @('build', 'run', 'test')) {
             & $compiler $command smoke
@@ -100,7 +111,7 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        foreach ($path in @('/std/sync/sync.keel')) {
+        foreach ($path in @('/std/sync/sync.kova')) {
             if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
                 throw "Package smoke expected bundled $path in the semantic snapshot."
             }
