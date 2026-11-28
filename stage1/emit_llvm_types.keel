@@ -111,6 +111,12 @@ struct LlvmType {
     signed_int: bool,
     size: i64,
     align: i64,
+    array_slot: i64 = -1,
+}
+
+struct LlvmArray {
+    element: LlvmType,
+    count: i64,
 }
 
 fn llvm_scalar(target: LlvmTarget, spelling: String) -> LlvmType {
@@ -345,25 +351,33 @@ fn llvm_abi_scalar(target: LlvmTarget, ty: LlvmType, result: bool, c_string: boo
     }
 }
 
-fn llvm_abi_leaves(record: LlvmRecord, records: Vec[LlvmRecord], offset: i64, leaves: Vec[LlvmAbiPiece]) {
-    let mut i = 0
-    while i < record.fields.len() {
-        let ty = record.fields.index_get(i).ty
-        let position = offset + ivec_get(record.offsets, i)
-        if ty.kind == LLVM_TY_RECORD {
-            let mut j = 0
-            while j < records.len() {
-                let nested = records.index_get(j)
-                if nested.ty.ir == ty.ir {
-                    llvm_abi_leaves(nested, records, position, leaves)
-                    break
+fn llvm_abi_leaves(ty: LlvmType, records: Vec[LlvmRecord], arrays: Vec[LlvmArray],
+    offset: i64, leaves: Vec[LlvmAbiPiece]) {
+    if ty.kind == LLVM_TY_VOID || ty.size == 0 { return }
+    if ty.kind == LLVM_TY_RECORD {
+        let mut i = 0
+        while i < records.len() {
+            let record = records.index_get(i)
+            if record.ty.ir == ty.ir {
+                let mut j = 0
+                while j < record.fields.len() {
+                    llvm_abi_leaves(record.fields.index_get(j).ty, records, arrays,
+                        offset + ivec_get(record.offsets, j), leaves)
+                    j += 1
                 }
-                j += 1
+                return
             }
-        } else if ty.kind != LLVM_TY_VOID && ty.size > 0 {
-            leaves.push(LlvmAbiPiece { ty: ty, offset: position })
+            i += 1
         }
-        i += 1
+    } else if ty.array_slot >= 0 && ty.size <= 16 {
+        let array = arrays.index_get(ty.array_slot)
+        let mut i = 0
+        while i < array.count {
+            llvm_abi_leaves(array.element, records, arrays, offset + i * array.element.size, leaves)
+            i += 1
+        }
+    } else {
+        leaves.push(LlvmAbiPiece { ty: ty, offset: offset })
     }
 }
 
@@ -374,14 +388,17 @@ fn llvm_abi_integer_piece(bits: i64) -> LlvmType {
 }
 
 fn llvm_abi_record(target: LlvmTarget, record: LlvmRecord, records: Vec[LlvmRecord],
-    result: bool, registers: i64) -> LlvmAbiValue {
+    arrays: Vec[LlvmArray], result: bool, registers: i64) -> LlvmAbiValue {
     let ty = record.ty
     if ty.size == 0 { return llvm_abi_value() }
+    if target.abi == LLVM_ABI_SYSV && ty.size > 16 && !record.transparent {
+        return llvm_abi_indirect(target, result, registers)
+    }
     let leaves = Vec[LlvmAbiPiece].new()
-    llvm_abi_leaves(record, records, 0, leaves)
+    llvm_abi_leaves(ty, records, arrays, 0, leaves)
     if record.transparent && leaves.len() == 1 {
         let leaf = leaves.index_get(0).ty
-        return llvm_abi_scalar(target, leaf, result, leaf.ir == "%kovar.text", registers)
+        if leaf.array_slot < 0 { return llvm_abi_scalar(target, leaf, result, leaf.ir == "%kovar.text", registers) }
     }
     if target.abi == LLVM_ABI_WASM {
         if leaves.len() == 1 {
