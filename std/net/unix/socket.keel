@@ -3,13 +3,15 @@
 //! The wrappers are linear resources: `close(move self)` is the only release
 //! path, so a live descriptor cannot be copied or silently dropped. Listener
 //! cleanup is opt-in and unlinks only when the pathname still has the
-//! device/inode identity recorded at bind time. A directory under exclusive
+//! device/inode identity recorded before publication. A directory under exclusive
 //! control is required when removal must be race-free.
 
 package std.net.unix
 
 import std.bytes.{Bytes, ByteBuffer, BytesErr}
-import std.internal.rt.{keel_bytes_commit, keel_bytes_data}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new,
+    keel_buf_push_i64, keel_bytes_commit, keel_bytes_data,
+}
 
 import addr
 
@@ -17,12 +19,15 @@ const AF_UNIX_DOMAIN: i32 = 1
 const SOCK_STREAM_KIND: i32 = 1
 const SOCK_CLOEXEC_FLAG: i32 = 524288
 const SOCK_NONBLOCK_FLAG: i32 = 2048
+const O_CLOEXEC_FLAG: i32 = 524288
+const O_PATH_FLAG: i32 = 2097152
 const FD_CLOEXEC: i32 = 1
 const F_GETFD: i32 = 1
 const F_SETFD: i32 = 2
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
 const O_NONBLOCK: i32 = 4
+const EEXIST: i64 = 17
 const S_IFMT_MASK: u32 = 61440
 const S_IFSOCK_MODE: u32 = 49152
 
@@ -37,6 +42,9 @@ extern "c" fn recv(fd: i32, data: *mut u8, length: usize, flags: i32) -> i64
 extern "c" fn shutdown(fd: i32, how: i32) -> i32
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn unlink(path: String) -> i32
+extern "c" fn mkdtemp(path: *mut u8) -> usize
+extern "c" fn remove(path: *mut u8) -> i32
+extern "c" fn link(source: String, destination: String) -> i32
 extern "c" fn malloc(size: i64) -> i64
 extern "c" fn free(address: i64) -> void
 extern "c" fn memset(address: i64, byte: i32, length: i64) -> i64
@@ -48,6 +56,8 @@ extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
 extern "c" fn __error() -> i64
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> i64
+@cfg(target_os: "linux")
+extern "c" fn open(path: *mut u8, flags: i32) -> i32
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -656,49 +666,162 @@ struct UnixSockaddr {
     length: i64,
 }
 
-fn unix_sockaddr_build(addr: UnixAddr) -> Result[UnixSockaddr, UnixError] {
-    if addr.is_unnamed() {
-        return Err(UnixError.InvalidAddr)
-    }
-    let storage = unsafe { malloc(112) }
+fn unix_sockaddr_text(text: String, offset: i64) -> Result[UnixSockaddr, UnixError] {
+    let length = 3 + text.len
+    let storage = unsafe { malloc(length) }
     if storage == 0 {
         return Err(UnixError.OutOfMemory)
     }
-    let _cleared = unsafe { memset(storage, 0, 112) }
+    let _cleared = unsafe { memset(storage, 0, length) }
     unix_sockaddr_set_family(storage)
-
-    if addr.is_abstract() {
-        if !unix_supports_abstract() {
-            unsafe { free(storage) }
-            return Err(UnixError.Unsupported)
-        }
-        let name = addr.as_abstract() orelse {
-            unsafe { free(storage) }
-            return Err(UnixError.InvalidAddr)
-        }
-        unsafe { ptr_store[u8](storage, 2, 0 as u8) }
-        let mut index = 0
-        while index < name.len {
-            unsafe { ptr_store[u8](storage, 3 + index, keel_str_byte_at(name, index) as u8) }
-            index += 1
-        }
-        let length = 3 + name.len
-        unix_sockaddr_finish(storage, length)
-        return Ok(UnixSockaddr { address: storage, length: length })
-    }
-
-    let path = addr.as_path() orelse {
-        unsafe { free(storage) }
-        return Err(UnixError.InvalidAddr)
-    }
     let mut index = 0
-    while index < path.len {
-        unsafe { ptr_store[u8](storage, 2 + index, keel_str_byte_at(path, index) as u8) }
+    while index < text.len {
+        unsafe { ptr_store[u8](storage, offset + index, keel_str_byte_at(text, index) as u8) }
         index += 1
     }
-    let length = 3 + path.len
     unix_sockaddr_finish(storage, length)
     return Ok(UnixSockaddr { address: storage, length: length })
+}
+
+fn unix_sockaddr_build(addr: UnixAddr) -> Result[UnixSockaddr, UnixError] {
+    match addr.as_path() {
+        Some(path) => { return unix_sockaddr_text(path, 2) },
+        None => {},
+    }
+    if addr.is_unnamed() {
+        return Err(UnixError.InvalidAddr)
+    }
+    if !unix_supports_abstract() {
+        return Err(UnixError.Unsupported)
+    }
+    let name = addr.as_abstract() orelse { return Err(UnixError.InvalidAddr) }
+    return unix_sockaddr_text(name, 3)
+}
+
+fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError] {
+    defer { unsafe { free(sockaddr.address) } }
+    if unix_os_bind(fd, sockaddr.address, sockaddr.length) != 0 {
+        return Err(unix_last_error())
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+    if path.len > unix_path_max() {
+        // Resolve a short name through the directory descriptor when the staging
+        // suffix would otherwise push the address past sun_path's limit.
+        let directory_fd = unsafe { open(directory, O_PATH_FLAG | O_CLOEXEC_FLAG) }
+        if directory_fd < 0 {
+            return Err(unix_last_error())
+        }
+        defer { unix_close_fd(directory_fd) }
+        let digits = unsafe { keel_buf_new() }
+        if digits == 0 {
+            return Err(UnixError.OutOfMemory)
+        }
+        defer { unsafe { keel_buf_free(digits) } }
+        unsafe { keel_buf_push_i64(digits, directory_fd as i64) }
+        let short_path = "/proc/thread-self/fd/" ++ unsafe { keel_buf_as_str(digits) } ++ "/s"
+        return unix_bind_address(fd, try unix_sockaddr_text(short_path, 2))
+    }
+    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
+}
+
+@cfg(target_os: "macos")
+fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+    // Darwin takes the pathname length from sun_len. The private suffix may
+    // extend beyond the public sockaddr_un.sun_path array.
+    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
+}
+
+@cfg(target_os: "windows")
+fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "wasip2")
+fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "unknown")
+fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+
+fn unix_bind_path_native(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    let mut parent_len = path.len
+    while parent_len > 0 && unsafe { keel_str_byte_at(path, parent_len - 1) } != 47 {
+        parent_len -= 1
+    }
+    let template = byte_slice_raw(path, 0, parent_len) ++ ".keel-XXXXXX"
+    let buffer = Bytes.owned_with_capacity(template.len + 1) catch |_| {
+        return Err(UnixError.OutOfMemory)
+    }
+    defer buffer.destroy()
+    buffer.append_str(template) catch |_| { return Err(UnixError.OutOfMemory) }
+
+    let directory = buffer.as_mut_ptr()
+    if unsafe { mkdtemp(directory) } == 0 {
+        return Err(unix_last_error())
+    }
+    defer { let _removed = unsafe { remove(directory) } }
+    let staging_dir = buffer.to_str() catch |_| { return Err(UnixError.OutOfMemory) }
+    let staged_path = staging_dir ++ "/s"
+
+    try unix_bind_staged(fd, directory, staged_path)
+    defer { let _removed = unix_os_unlink(staged_path) }
+    let identity = match try unix_path_state(staged_path) {
+        UnixPathState.SocketEntry(entry) => entry,
+        _ => { return Err(UnixError.IoFailed) },
+    }
+    try unix_start_listening(fd)
+    // Linking publishes the same inode atomically and fails if the name exists.
+    if unsafe { link(staged_path, path) } != 0 {
+        let errno = unix_os_errno()
+        if errno == EEXIST {
+            return Err(UnixError.AddrInUse)
+        }
+        return Err(unix_os_error(errno))
+    }
+    return Ok(identity)
+}
+
+@cfg(target_os: "macos")
+fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    return unix_bind_path_native(fd, path)
+}
+@cfg(target_os: "linux")
+fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    return unix_bind_path_native(fd, path)
+}
+@cfg(target_os: "windows")
+fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "wasip2")
+fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "unknown")
+fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+
+fn unix_start_listening(fd: i32) -> Result[void, UnixError] {
+    if unix_os_listen(fd, 128) != 0 {
+        return Err(unix_last_error())
+    }
+    return Ok(void)
+}
+
+fn unix_bind_listener(fd: i32, addr: UnixAddr) -> Result[Option[UnixPathId], UnixError] {
+    match addr.as_path() {
+        Some(path) => { return Ok(Some(try unix_bind_path(fd, path))) },
+        None => {},
+    }
+    try unix_bind_address(fd, try unix_sockaddr_build(addr))
+    try unix_start_listening(fd)
+    return Ok(None)
 }
 
 fn unix_path_socket_is_stale(addr: UnixAddr) -> Result[bool, UnixError] {
@@ -825,53 +948,8 @@ impl UnixListener {
         if fd < 0 {
             return Err(unix_last_error())
         }
-        let sockaddr = unix_sockaddr_build(addr) catch |error| {
+        let path_id = unix_bind_listener(fd, addr) catch |error| {
             unix_close_fd(fd)
-            return Err(error)
-        }
-        defer { unsafe { free(sockaddr.address) } }
-        if unix_os_bind(fd, sockaddr.address, sockaddr.length) != 0 {
-            let error = unix_last_error()
-            unix_close_fd(fd)
-            return Err(error)
-        }
-        let mut path_id: Option[UnixPathId] = None
-        if addr.is_path() {
-            let path = addr.as_path() orelse {
-                unix_close_fd(fd)
-                return Err(UnixError.InvalidAddr)
-            }
-            let state = unix_path_state(path) catch |error| {
-                unix_close_fd(fd)
-                return Err(error)
-            }
-            let entry_id = match state {
-                UnixPathState.SocketEntry(identity) => identity,
-                UnixPathState.Missing => {
-                    unix_close_fd(fd)
-                    return Err(UnixError.IoFailed)
-                },
-                UnixPathState.Other => {
-                    unix_close_fd(fd)
-                    return Err(UnixError.IoFailed)
-                },
-            }
-            path_id = Some(entry_id)
-        }
-        if unix_os_listen(fd, 128) != 0 {
-            let error = unix_last_error()
-            unix_close_fd(fd)
-            if addr.is_path() {
-                match path_id {
-                    Some(identity) => {
-                        let path = addr.as_path() orelse {
-                            return Err(error)
-                        }
-                        unix_unlink_matching(path, identity)
-                    },
-                    None => {},
-                }
-            }
             return Err(error)
         }
         return Ok(UnixListener {
