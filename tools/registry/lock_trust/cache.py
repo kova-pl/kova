@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+from io import FileIO
 import os
 from pathlib import Path
 import re
@@ -28,37 +29,29 @@ from .errors import (
 CACHE_LAYOUT = "sha256"
 _OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CHUNK_SIZE = 1024 * 1024
-_publication_fds: set[int] = set()
-_publication_fds_guard = RLock()
+_publication_files: set[FileIO] = set()
+_publication_files_guard = RLock()
 
 
-def _close_publication_fd(fd: int) -> None:
-    with _publication_fds_guard:
+def _close_inherited_publication_files() -> None:
+    global _publication_files_guard
+
+    for handle in _publication_files:
         try:
-            _publication_fds.discard(fd)
-        finally:
-            os.close(fd)
-
-
-def _close_inherited_publication_fds() -> None:
-    global _publication_fds_guard
-
-    for fd in _publication_fds:
-        try:
-            os.close(fd)
+            handle.close()
         except OSError:
             pass
-    _publication_fds.clear()
-    _publication_fds_guard = RLock()
+    _publication_files.clear()
+    _publication_files_guard = RLock()
 
 
 if hasattr(os, "register_at_fork"):
     # Keep descriptor updates atomic with fork. The guard is reentrant so
     # other before-fork callbacks can publish on the forking thread.
     os.register_at_fork(
-        before=lambda: _publication_fds_guard.acquire(),
-        after_in_parent=lambda: _publication_fds_guard.release(),
-        after_in_child=_close_inherited_publication_fds,
+        before=lambda: _publication_files_guard.acquire(),
+        after_in_parent=lambda: _publication_files_guard.release(),
+        after_in_child=_close_inherited_publication_files,
     )
 
 
@@ -135,30 +128,31 @@ def _publication_lock(target: Path) -> Iterator[None]:
     import fcntl
 
     owner_pid = os.getpid()
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    fd = None
+    # Register the unopened FileIO first. Its native initializer opens the file
+    # directly into the tracked object, so a reentrant fork can close it too.
+    handle = FileIO.__new__(FileIO)
     try:
-        with _publication_fds_guard:
-            fd = os.open(lock_path, flags, 0o666)
-            try:
-                _publication_fds.add(fd)
-            except BaseException:
-                try:
-                    _close_publication_fd(fd)
-                finally:
-                    fd = None
-                raise
-        os.set_inheritable(fd, False)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        with _publication_files_guard:
+            _publication_files.add(handle)
+            handle.__init__(lock_path, "a+b")
+        if os.getpid() != owner_pid:
+            raise CacheError(
+                "cache publication was interrupted by a fork",
+                path=str(target),
+                code="cache_write_error",
+            )
+        fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
         finally:
             if os.getpid() == owner_pid:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                fcntl.flock(handle, fcntl.LOCK_UN)
     finally:
-        # The fork hook already closed this descriptor in the child.
-        if fd is not None and os.getpid() == owner_pid:
-            _close_publication_fd(fd)
+        with _publication_files_guard:
+            try:
+                handle.close()
+            finally:
+                _publication_files.discard(handle)
 
 
 @dataclass(frozen=True, slots=True)
