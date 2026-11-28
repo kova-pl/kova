@@ -115,6 +115,39 @@ void CacheTempFile::write(std::string_view bytes) {
     }
 }
 
+bool install_cache_file(const fs::path& staged, const fs::path& destination, bool immutable) {
+    if (!destination.parent_path().empty()) fs::create_directories(destination.parent_path());
+#ifdef _WIN32
+    if (!immutable) {
+        // Windows treats the read-only attribute as a restriction on replacement.
+        const auto previous = GetFileAttributesW(destination.c_str());
+        if (previous != INVALID_FILE_ATTRIBUTES && (previous & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(destination.c_str(), previous & ~FILE_ATTRIBUTE_READONLY);
+    }
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (immutable ? 0 : MOVEFILE_REPLACE_EXISTING);
+    if (MoveFileExW(staged.c_str(), destination.c_str(), flags)) return true;
+#else
+    if (!immutable) {
+        if (::rename(staged.c_str(), destination.c_str()) == 0) return true;
+        file_error(destination, "replace cache file");
+    }
+    if (::link(staged.c_str(), destination.c_str()) == 0) return true;
+    // Some network filesystems support exclusive rename but reject hardlinks.
+    if (errno != EEXIST) {
+#if defined(__APPLE__)
+        if (::renamex_np(staged.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+#elif defined(__linux__) && defined(SYS_renameat2)
+        constexpr unsigned rename_noreplace = 1;
+        if (::syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, destination.c_str(),
+                      rename_noreplace) == 0) return true;
+#endif
+    }
+#endif
+    std::error_code error;
+    if (immutable && fs::is_regular_file(fs::symlink_status(destination, error))) return false;
+    file_error(destination, "publish cache file");
+}
+
 bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perms mode) {
 #ifdef _WIN32
     if (!FlushFileBuffers(handle_)) file_error(path_, "flush cache temporary file");
@@ -124,15 +157,6 @@ bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perm
         (mode & fs::perms::owner_write) == fs::perms::none);
     if (readonly && !SetFileAttributesW(path_.c_str(), FILE_ATTRIBUTE_READONLY))
         file_error(path_, "set cache file permissions");
-    if (!immutable) {
-        // Windows treats the read-only attribute as a restriction on replacement.
-        // Mutable records can still be exchanged atomically.
-        const auto previous = GetFileAttributesW(destination.c_str());
-        if (previous != INVALID_FILE_ATTRIBUTES && (previous & FILE_ATTRIBUTE_READONLY))
-            SetFileAttributesW(destination.c_str(), previous & ~FILE_ATTRIBUTE_READONLY);
-    }
-    const DWORD flags = MOVEFILE_WRITE_THROUGH | (immutable ? 0 : MOVEFILE_REPLACE_EXISTING);
-    if (MoveFileExW(path_.c_str(), destination.c_str(), flags)) return true;
 #else
     const auto permissions = mode == fs::perms::unknown ? (immutable ? 0444 : 0644)
         : static_cast<unsigned>(mode & fs::perms::all);
@@ -141,25 +165,8 @@ bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perm
         if (errno != EINTR) file_error(path_, "flush cache temporary file");
     }
     if (::close(std::exchange(fd_, -1)) != 0) file_error(path_, "close cache temporary file");
-    if (!immutable) {
-        if (::rename(path_.c_str(), destination.c_str()) == 0) return true;
-        file_error(destination, "replace cache file");
-    }
-    if (::link(path_.c_str(), destination.c_str()) == 0) return true;
-    // Some network filesystems support exclusive rename but reject hardlinks.
-    if (errno != EEXIST) {
-#if defined(__APPLE__)
-        if (::renamex_np(path_.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
-#elif defined(__linux__) && defined(SYS_renameat2)
-        constexpr unsigned rename_noreplace = 1;
-        if (::syscall(SYS_renameat2, AT_FDCWD, path_.c_str(), AT_FDCWD, destination.c_str(),
-                      rename_noreplace) == 0) return true;
 #endif
-    }
-#endif
-    std::error_code error;
-    if (immutable && fs::is_regular_file(fs::symlink_status(destination, error))) return false;
-    file_error(destination, "publish cache file");
+    return install_cache_file(path_, destination, immutable);
 }
 
 void publish_cache_file(const fs::path& path, std::string_view bytes, bool immutable, fs::perms mode) {

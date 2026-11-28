@@ -51,4 +51,13 @@ void seal_cache_pack(const CacheZones& zones, const std::filesystem::path& outpu
     const std::filesystem::path& hot);
 [[nodiscard]] bool is_shareable_cache_path(std::string_view relative);
 
+struct CacheRef {
+    std::string workspace, branch, client;
+};
+
+[[nodiscard]] std::string push_cache_bundle(const CacheZones& zones, const CacheRef& ref);
+[[nodiscard]] uint64_t pull_cache_bundle(const CacheZones& zones, const CacheRef& ref);
+[[nodiscard]] uint64_t gc_cache_bundles(const std::filesystem::path& archive,
+                                        uint64_t min_age_seconds);
+
 } // namespace keel::build

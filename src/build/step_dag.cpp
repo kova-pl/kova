@@ -2809,6 +2809,7 @@ struct CacheCliArguments {
     std::string command;
     bool json = false;
     fs::path output;
+    CacheRef ref;
     std::optional<fs::path> global;
     std::optional<fs::path> local;
     fs::path project{"."};
@@ -2840,7 +2841,8 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
         const std::string_view arg(argv[i]);
         if (arg == "cache") continue;
         std::string value;
-        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean" || arg == "seal") {
+        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean" || arg == "seal" ||
+            arg == "push" || arg == "pull") {
             if (!out.command.empty() && out.command != arg) {
                 error = "conflicting cache subcommands";
                 return false;
@@ -2863,6 +2865,12 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
                 error = "invalid --io-profile";
                 return false;
             }
+        } else if (take_value(arg, "--workspace", i, argc, argv, value)) {
+            out.ref.workspace = value;
+        } else if (take_value(arg, "--branch", i, argc, argv, value)) {
+            out.ref.branch = value;
+        } else if (take_value(arg, "--client", i, argc, argv, value)) {
+            out.ref.client = value;
         } else if (take_value(arg, "--max-size", i, argc, argv, value)) {
             out.max_size = parse_human_size(value);
             if (!out.max_size) {
@@ -2909,6 +2917,45 @@ int run_cache_cli(int argc, char** argv) {
         }
         try {
             seal_cache_pack(zones, args.output);
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << "keelc cache: " << failure.what() << '\n';
+            return 1;
+        }
+    }
+
+    if (args.command == "push" || args.command == "pull" ||
+        (args.command == "gc" && !zones.cold_shared.empty())) {
+        try {
+            if (args.command == "gc") {
+                const auto removed = gc_cache_bundles(zones.cold_shared, args.max_age.value_or(3600));
+                std::cout << "removed " << removed << " unreferenced cache bundles\n";
+                return 0;
+            }
+            if (args.ref.workspace.empty()) {
+                std::string manifest_text;
+                Manifest manifest;
+                if (load_cache_file(zones.workspace / "keel.mod", kActionRecordLimit, manifest_text) &&
+                    parse_keel_mod(manifest_text, manifest, error) && !manifest.name.empty())
+                    args.ref.workspace = blake3_hex(manifest.name);
+                else args.ref.workspace = zones.workspace_id;
+            }
+            if (args.ref.branch.empty()) args.ref.branch = "main";
+            if (args.command == "push") {
+                if (args.ref.client.empty()) {
+                    const auto slot = zones.local_cache / "archive-client";
+                    if (!load_cache_file(slot, 32, args.ref.client)) {
+                        publish_cache_file(slot, cache_random_suffix());
+                        if (!load_cache_file(slot, 32, args.ref.client))
+                            throw std::runtime_error("cannot load cache client ID");
+                    }
+                }
+                const auto id = push_cache_bundle(zones, args.ref);
+                std::cout << id << '\n';
+            } else {
+                const auto bytes = pull_cache_bundle(zones, args.ref);
+                std::cout << "pulled " << bytes << " bytes\n";
+            }
             return 0;
         } catch (const std::exception& failure) {
             std::cerr << "keelc cache: " << failure.what() << '\n';

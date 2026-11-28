@@ -374,7 +374,7 @@ void print_usage(std::ostream& out) {
         << "                [--ack <finding_id> --reason \"...\"] [--ack-all --reason \"...\"]\n"
         << "                [--update-baseline] [--show-acked]\n"
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
-        << "  keelc cache   [info|gc|verify|clean|seal] [--global-cache-dir <dir>] [--format=json]\n"
+        << "  keelc cache   [info|gc|verify|clean|seal|push|pull] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
