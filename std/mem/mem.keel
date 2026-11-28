@@ -1,6 +1,8 @@
 package std.mem
 
 import std.internal.opaque.{OpaqueHandle}
+import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate,
+    keel_borrow_write_begin_ref, keel_borrow_write_end}
 
 // Current modal lowering reads ArenaMgr.handle as a runtime ABI word.
 type ArenaWord = i64
@@ -10,6 +12,9 @@ extern "c" fn keel_arena_destroy(arena: ArenaWord) -> void
 extern "c" fn keel_arena_used(arena: ArenaWord) -> i64
 extern "c" fn keel_arena_live(arena: ArenaWord) -> i64
 extern "c" fn keel_arena_alloc(arena: ArenaWord, size: i64) -> i64
+extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
+extern "c" fn keel_borrow_read_begin_ref(reference: ManagedRef) -> bool
+extern "c" fn keel_borrow_read_end(address: usize) -> void
 
 pub extern "c" fn malloc(size: i64) -> i64
 pub extern "c" fn free(address: i64) -> void
@@ -47,6 +52,20 @@ impl ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget) } }
     }
 
+    pub fn try_create(budget: i64) -> Option[ArenaMgr] {
+        let handle = unsafe { keel_chunk_mgr_create(budget) }
+        if handle == 0 { return None }
+        return Some(ArenaMgr { handle: handle as i64 })
+    }
+
+    // Allocate raw storage with the arena's default alignment. The manager
+    // must stay alive during allocation. The caller initializes the storage.
+    pub fn try_alloc(self, size: usize) -> Option[ArenaRef] {
+        let reference = unsafe { keel_chunk_mgr_alloc(self.handle as usize, size) }
+        if reference.address == 0 { return None }
+        return Some(ArenaRef { reference: reference })
+    }
+
     pub fn destroy(self) -> void {
         unsafe { keel_arena_destroy(self.handle) }
     }
@@ -57,6 +76,39 @@ impl ArenaMgr {
 
     pub fn live(self) -> i64 {
         return unsafe { keel_arena_live(self.handle) }
+    }
+}
+
+// A copyable, generation-checked reference to an arena allocation. It does not
+// own the arena. A successful borrow pins the chunk and must be ended once.
+pub struct ArenaRef {
+    reference: ManagedRef,
+}
+
+impl ArenaRef {
+    // The address alone does not keep the storage alive. Access it only while
+    // the arena is exclusively owned or an appropriate borrow is held.
+    pub fn address(self) -> usize { return self.reference.address }
+
+    // A snapshot of liveness. Use a borrow to exclude concurrent invalidation.
+    pub fn is_valid(self) -> bool {
+        return unsafe { keel_chunk_validate(self.reference) }
+    }
+
+    pub fn try_borrow_read(self) -> bool {
+        return unsafe { keel_borrow_read_begin_ref(self.reference) }
+    }
+
+    pub fn end_borrow_read(self) -> void {
+        unsafe { keel_borrow_read_end(self.reference.address) }
+    }
+
+    pub fn try_borrow_write(self) -> bool {
+        return unsafe { keel_borrow_write_begin_ref(self.reference) }
+    }
+
+    pub fn end_borrow_write(self) -> void {
+        unsafe { keel_borrow_write_end(self.reference.address) }
     }
 }
 
