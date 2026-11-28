@@ -393,11 +393,53 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         return None
     }
 
+    fn find_entry(self, key: K) -> Option[BTreeEntryView[K, V]] {
+        let mut node_index = self.root()
+        while true {
+            let node = self.node_at(node_index)
+            let position = btree_lower_bound[K](node.keys, key)
+            if position < node.keys.len() && node.keys.index_get(position).compare(key) == 0 {
+                return Some(BTreeEntryView[K, V] {
+                    key: node.keys.index_get(position),
+                    value: node.values.index_get(position),
+                })
+            }
+            if node.leaf {
+                return None
+            }
+            node_index = node.children.index_get(position)
+        }
+        return None
+    }
+
     pub fn contains(self, key: K) -> bool {
         return match self.get(key) {
             Some(_) => true,
             None => false,
         }
+    }
+
+    pub fn get_or_insert(mut self, key: K, fallback: V) -> V {
+        match self.get(key) {
+            Some(value) => return value,
+            None => {},
+        }
+        let _ = self.insert(key, fallback)
+        return self.get(key) orelse fallback
+    }
+
+    pub fn index_get(self, key: K) -> V {
+        return match self.get(key) {
+            Some(value) => value,
+            None => {
+                assert_msg(false, "BTreeMap key not found")
+                self.node_at(self.root()).values.index_get(0)
+            },
+        }
+    }
+
+    pub fn index_set(mut self, key: K, value: V) -> void {
+        let _ = self.insert(key, value)
     }
 
     fn minimum_entry(self, node_index: i64) -> BTreeEntryView[K, V] {
@@ -543,6 +585,7 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         }
 
         if found {
+            let target_value = node.values.index_get(position)
             let left_index = node.children.index_get(position)
             let right_index = node.children.index_get(position + 1)
             if self.node_at(left_index).keys.len() > btree_min_keys() {
@@ -550,14 +593,16 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
                 node.keys.index_set(position, predecessor.key)
                 node.values.index_set(position, predecessor.value)
                 self.store_node(node_index, node)
-                return self.remove_from_node(left_index, predecessor.key)
+                let _ = self.remove_from_node(left_index, predecessor.key)
+                return Some(target_value)
             }
             if self.node_at(right_index).keys.len() > btree_min_keys() {
                 let successor = self.minimum_entry(right_index)
                 node.keys.index_set(position, successor.key)
                 node.values.index_set(position, successor.value)
                 self.store_node(node_index, node)
-                return self.remove_from_node(right_index, successor.key)
+                let _ = self.remove_from_node(right_index, successor.key)
+                return Some(target_value)
             }
             self.merge_children(node_index, position)
             return self.remove_from_node(left_index, key)
@@ -586,15 +631,34 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
 
     pub fn remove(mut self, key: K) -> Option[V] {
         let previous = self.remove_from_node(self.root(), key)
-        if match previous { Some(_) => true, None => false } {
-            let root = self.root()
-            let node = self.node_at(root)
-            if !node.leaf && node.keys.len() == 0 {
-                self.set_root(node.children.index_get(0))
-                self.release_node(root)
-            }
+        let root = self.root()
+        let node = self.node_at(root)
+        if !node.leaf && node.keys.len() == 0 {
+            self.set_root(node.children.index_get(0))
+            self.release_node(root)
         }
         return previous
+    }
+
+    pub fn remove_entry(mut self, key: K) -> Option[BTreeEntryView[K, V]] {
+        let found = match self.find_entry(key) {
+            Some(value) => value,
+            None => return None,
+        }
+        let _ = self.remove(key)
+        return Some(found)
+    }
+
+    // Removes an entry and runs key cleanup on the stored key before returning
+    // the value to the caller.
+    pub fn remove_with(mut self, key: K, on_key: fn(K) -> void) -> Option[V] {
+        return match self.remove_entry(key) {
+            Some(entry) => {
+                on_key(entry.key)
+                Some(entry.value)
+            },
+            None => None,
+        }
     }
 
     pub fn clear(mut self) -> void {
@@ -747,6 +811,12 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
             })
         }
         if node.leaf {
+            if position < node.keys.len() {
+                return Some(BTreeEntryView[K, V] {
+                    key: node.keys.index_get(position),
+                    value: node.values.index_get(position),
+                })
+            }
             return None
         }
         let lower = self.first_ge_from(node.children.index_get(position), key)
@@ -863,6 +933,36 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         return self.last_lt_from(self.root(), key)
     }
 
+    fn walk_values(self, node_index: i64, on_value: fn(V) -> void) -> void {
+        let node = self.node_at(node_index)
+        let mut index = 0
+        while index < node.keys.len() {
+            if !node.leaf {
+                self.walk_values(node.children.index_get(index), on_value)
+            }
+            on_value(node.values.index_get(index))
+            index += 1
+        }
+        if !node.leaf {
+            self.walk_values(node.children.index_get(node.keys.len()), on_value)
+        }
+    }
+
+    fn walk_keys(self, node_index: i64, on_key: fn(K) -> void) -> void {
+        let node = self.node_at(node_index)
+        let mut index = 0
+        while index < node.keys.len() {
+            if !node.leaf {
+                self.walk_keys(node.children.index_get(index), on_key)
+            }
+            on_key(node.keys.index_get(index))
+            index += 1
+        }
+        if !node.leaf {
+            self.walk_keys(node.children.index_get(node.keys.len()), on_key)
+        }
+    }
+
     fn walk_entries(self, node_index: i64, on_key: fn(K) -> void, on_value: fn(V) -> void) -> void {
         let node = self.node_at(node_index)
         let mut index = 0
@@ -909,7 +1009,10 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     // Structurally discard all entries. The caller remains responsible for
     // releasing any external resources owned by keys and values.
     pub fn clear_with(mut self, on_value: fn(V) -> void) -> void {
-        self.clear_with_keyed(btree_ignore_key[K], on_value)
+        if !self.is_empty() {
+            self.walk_values(self.root(), on_value)
+        }
+        self.reset_storage()
     }
 
     // Cleanup variant for maps whose keys also own external resources.
@@ -920,15 +1023,33 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         self.reset_storage()
     }
 
+    // Cleanup variant that visits only keys, used by BTreeSet.
+    pub fn clear_keys_with(mut self, on_key: fn(K) -> void) -> void {
+        if !self.is_empty() {
+            self.walk_keys(self.root(), on_key)
+        }
+        self.reset_storage()
+    }
+
     // Destroy storage after running value cleanup for every live entry.
     // Call exactly once after the last use of every map copy.
     pub fn dispose_with(mut self, on_value: fn(V) -> void) -> void {
-        self.dispose_with_keyed(btree_ignore_key[K], on_value)
+        if !self.is_empty() {
+            self.walk_values(self.root(), on_value)
+        }
+        self.dispose()
     }
 
     pub fn dispose_with_keyed(mut self, on_key: fn(K) -> void, on_value: fn(V) -> void) -> void {
         if !self.is_empty() {
             self.walk_entries(self.root(), on_key, on_value)
+        }
+        self.dispose()
+    }
+
+    pub fn dispose_keys_with(mut self, on_key: fn(K) -> void) -> void {
+        if !self.is_empty() {
+            self.walk_keys(self.root(), on_key)
         }
         self.dispose()
     }
@@ -1061,12 +1182,6 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     }
 }
 
-fn btree_ignore_key[K](key: K) -> void {
-}
-
-fn btree_ignore_bool(value: bool) -> void {
-}
-
 // Ordered set layered on BTreeMap with deterministic ascending iteration.
 pub struct BTreeSet[T] {
     map: BTreeMap[T, bool],
@@ -1114,7 +1229,7 @@ impl[T: BTreeKey] BTreeSet[T] {
     }
     pub fn clear_with(mut self, on_key: fn(T) -> void) -> void {
         let mut map = self.map
-        map.clear_with_keyed(on_key, btree_ignore_bool)
+        map.clear_keys_with(on_key)
     }
     pub fn dispose(mut self) -> void {
         let mut map = self.map
@@ -1122,7 +1237,7 @@ impl[T: BTreeKey] BTreeSet[T] {
     }
     pub fn dispose_with(mut self, on_key: fn(T) -> void) -> void {
         let mut map = self.map
-        map.dispose_with_keyed(on_key, btree_ignore_bool)
+        map.dispose_keys_with(on_key)
     }
 
     pub fn first(self) -> Option[T] { return self.map.first_key() }
