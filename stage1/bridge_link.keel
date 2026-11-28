@@ -2,6 +2,7 @@ package keelc_stage1
 
 import build_linker
 import bridge_codegen
+import bridge_kir
 import bridge_paths
 import process
 
@@ -14,13 +15,26 @@ fn bridge_native_link(kir: String, output: String, object_path: String, librarie
     if str_eq(temporary, "") { return "cannot create linker scratch directory" }
     defer { let _removed = build_remove_tree(temporary) }
     let object = if str_eq(object_path, "") { build_path(temporary, "program.o") } else { object_path }
-    let status = unsafe {
-        keel_backend_bridge_object(kir, object, opt, if verify { 1 } else { 0 },
-            if release { 1 } else { 0 }, if line_tables { 1 } else { 0 })
+    let native = bridge_codegen_target()
+    let mut status = -1
+    if opt == 0 && !release && !line_tables {
+        if let Some(verified) = bridge_verify_kir(kir, native) {
+            let error = bridge_compile_verified(verified, object)
+            if error != "" { return error }
+            let module = verified.program.module
+            let index = kir_decl_slot(module, bridge_kir_symbol(module, "main"))
+            let result = module.declarations.index_get(index).signature.result
+            status = if kir_type_kind(module.types, result) == KIR_T_VOID { 0 } else { 1 }
+        }
+    }
+    if status < 0 {
+        status = unsafe {
+            keel_backend_bridge_object(kir, object, opt, if verify { 1 } else { 0 },
+                if release { 1 } else { 0 }, if line_tables { 1 } else { 0 })
+        }
     }
     if status < 0 { return "Bridge object compilation failed" }
 
-    let native = bridge_codegen_target()
     let entry = build_path(temporary, "entry.o")
     let error = bridge_compile_entry(native, status, entry)
     if !str_eq(error, "") { return error }

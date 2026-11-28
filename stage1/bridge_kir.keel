@@ -1,0 +1,226 @@
+package keelc_stage1
+
+import snapshot_forms
+import kir_verify
+import build_options
+import std.collections
+
+// Translate the straight-line scalar forms still emitted by the frontend.
+// A form with unmodeled semantics leaves the entire module on the Bridge.
+fn bridge_kir_type(types: KirTypeTable, name: String) -> TypeId {
+    if name == "void" { return kir_intern_type(types, kir_type(KIR_T_VOID)) }
+    if name == "str" { return kir_intern_type(types, kir_type(KIR_T_STRING)) }
+    if name == "bool" { return kir_intern_type(types, kir_type(KIR_T_BOOL)) }
+    if name == "i64" {
+        return kir_intern_type(types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 })
+    }
+    return TypeId {}
+}
+
+fn bridge_kir_symbol(module: KirModule, name: String) -> SymbolId {
+    return SymbolId { package_name: module.package_name, path: name, namespace: KIR_SYMBOL_VALUE }
+}
+
+fn bridge_kir_lookup(module: KirModule, name: String) -> Option[KirDecl] {
+    let index = kir_decl_slot(module, bridge_kir_symbol(module, name))
+    return if index < 0 { None } else { Some(module.declarations.index_get(index)) }
+}
+
+fn bridge_kir_builtin(module: KirModule, name: String, param: String) -> bool {
+    let mut decl = kir_decl(bridge_kir_symbol(module, name), "keel_" ++ name, KIR_DECL_EXTERN)
+    decl.linkage = KIR_LINK_EXTERNAL
+    decl.signature.abi.convention = KIR_ABI_C
+    decl.signature.result = bridge_kir_type(module.types, "void")
+    decl.signature.params.push(bridge_kir_type(module.types, param))
+    return kir_add_decl(module, decl)
+}
+
+struct BridgeKirFunction {
+    decl: KirDecl,
+    parameters: i64,
+    first: i64,
+    end: i64,
+}
+
+fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64) -> Option[BridgeKirFunction] {
+    let header = snapshot_form(line)
+    let name = body_token(header, 1)
+    let result = bridge_kir_type(module.types, body_token(header, 2))
+    if !header.valid || result.key == "" { return None }
+    let mut decl = kir_decl(bridge_kir_symbol(module, name), "keel_fn_" ++ name, KIR_DECL_FUNCTION)
+    decl.signature.result = result
+    decl.linkage = KIR_LINK_PUBLIC
+    let parameters = svec_new()
+    let mut i = 3
+    while i < svec_len(header.tokens) {
+        let param = body_token(header, i)
+        let colon = build_find_byte(param, 58, 0)
+        let ty = bridge_kir_type(module.types, str_slice(param, colon + 1, str_len(param)))
+        let local = str_slice(param, 0, colon)
+        if ty.key == "" || local == "" { return None }
+        let _param = svec_push(parameters, local)
+        decl.signature.params.push(ty)
+        i += 1
+    }
+    if !kir_add_decl(module, decl) { return None }
+    return Some(BridgeKirFunction { decl: decl, parameters: parameters, first: first, end: end })
+}
+
+struct BridgeKirBody {
+    module: KirModule,
+    cfg: KirCfg,
+    locals: HashMap[String, KirOperand],
+}
+
+fn bridge_kir_int(types: KirTypeTable, literal: String) -> Option[KirOperand] {
+    let negative = str_starts_with(literal, "-")
+    let digits = if negative { str_slice(literal, 1, str_len(literal)) } else { literal }
+    let magnitude = build_uint(digits, 9223372036854775807)
+    if magnitude < 0 { return None }
+    let bits = (if negative { -magnitude } else { magnitude }) as u64
+    let hi = if negative && magnitude != 0 { ~(0 as u64) } else { 0 as u64 }
+    return Some(kir_literal(bridge_kir_type(types, "i64"), KirConstant { kind: KIR_CONST_INT, lo: bits, hi: hi }))
+}
+
+fn bridge_kir_string(token: String) -> Option[String] {
+    let end = str_len(token) - 1
+    if end < 1 || str_at(token, 0) != 34 || str_at(token, end) != 34 { return None }
+    let out = buf_new()
+    let mut i = 1
+    while i < end {
+        let mut byte = str_at(token, i)
+        i += 1
+        if byte == 92 {
+            if i == end { return None }
+            byte = str_at(token, i)
+            i += 1
+            if byte == 48 { return None }
+            if byte == 110 { byte = 10 }
+            else if byte == 116 { byte = 9 }
+            else if byte == 114 { byte = 13 }
+        }
+        buf_push_byte(out, byte)
+    }
+    return Some(buf_as_str(out))
+}
+
+fn bridge_kir_expr(body: BridgeKirBody, form: SnapshotForm, start: i64, depth: i64) -> Option[KirOperand] {
+    if depth == 128 || body_token(form, start) != "(" { return None }
+    let op = body_token(form, start + 1)
+    let first = start + 2
+    let end = body_next(form, start) - 1
+    let operand = body_token(form, first)
+    let types = body.module.types
+    if op == "var" && end == first + 1 { return body.locals.get(operand) }
+    if op == "scalar" && operand == "i64" && end == first + 2 {
+        return bridge_kir_int(types, body_token(form, first + 1))
+    }
+    if op == "str" && end == first + 1 {
+        let decoded = bridge_kir_string(operand) orelse { return None }
+        let ty = bridge_kir_type(types, "str")
+        return Some(kir_literal(ty, KirConstant { kind: KIR_CONST_STRING, bytes: decoded }))
+    }
+    if op == "bin" && build_one_of(operand, "+|-|*|&|^") {
+        let left = bridge_kir_expr(body, form, first + 1, depth + 1) orelse { return None }
+        let next = body_next(form, first + 1)
+        let right = bridge_kir_expr(body, form, next, depth + 1) orelse { return None }
+        let ty = bridge_kir_type(types, "i64")
+        if !kir_type_eq(left.ty, ty) || !kir_type_eq(right.ty, ty) || body_next(form, next) != end { return None }
+        let inst = KirInstruction { ..kir_instruction(KIR_OP_BINARY), operator: operand }
+        inst.operands.push(left)
+        inst.operands.push(right)
+        return Some(kir_emit_value(body.cfg, body.cfg.entry, inst, KirValue { ty: ty }))
+    }
+    if op != "call" { return None }
+    let decl = bridge_kir_lookup(body.module, operand) orelse { return None }
+    let inst = KirInstruction { ..kir_instruction(KIR_OP_CALL), symbol: decl.symbol }
+    let mut i = first + 1
+    while i < end {
+        let argument = bridge_kir_expr(body, form, i, depth + 1) orelse { return None }
+        inst.operands.push(argument)
+        i = body_next(form, i)
+    }
+    if i != end { return None }
+    if kir_type_kind(types, decl.signature.result) == KIR_T_VOID {
+        kir_emit(body.cfg, body.cfg.entry, inst)
+        return Some(KirOperand {})
+    }
+    return Some(kir_emit_value(body.cfg, body.cfg.entry, inst, KirValue { ty: decl.signature.result }))
+}
+
+fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64) -> bool {
+    let cfg = kir_cfg()
+    let body = BridgeKirBody { module: program.module, cfg: cfg, locals: HashMap[String, KirOperand].new() }
+    let decl = function.decl
+    let mut i = 0
+    while i < svec_len(function.parameters) {
+        let ty = decl.signature.params.index_get(i)
+        let id = kir_add_parameter(cfg, cfg.entry, KirValue { ty: ty })
+        let _param = body.locals.insert(svec_get(function.parameters, i), kir_operand(id, ty))
+        i += 1
+    }
+
+    let mut returned = false
+    let mut value = KirOperand {}
+    i = function.first
+    while i < function.end {
+        let line = svec_get(lines, i)
+        i += 1
+        if str_starts_with(line, ";") || line == "" { continue }
+        if returned { return false }
+        let form = snapshot_form(line)
+        let statement = body_token(form, 0)
+        if !form.valid || !build_one_of(statement, "LET|EXPR|RET") { return false }
+        let expression = if statement == "LET" { 3 } else { 1 }
+        let count = svec_len(form.tokens)
+        let mut operand = KirOperand {}
+        if statement != "RET" || count > 1 {
+            if expression >= count || body_next(form, expression) != count { return false }
+            operand = bridge_kir_expr(body, form, expression, 0) orelse { return false }
+        }
+        if statement == "LET" {
+            let binding = body_token(form, 1)
+            let ty = bridge_kir_type(program.module.types, body_token(form, 2))
+            if ty.key == "" || !kir_type_eq(ty, operand.ty) { return false }
+            let _bound = body.locals.insert(binding, operand)
+        } else if statement == "RET" {
+            returned = true
+            value = operand
+        }
+    }
+    let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, value, KirSpan {})
+    return kir_terminate(cfg, cfg.entry, exit) && kir_add_body(program, KirBody { symbol: decl.symbol, cfg: cfg })
+}
+
+fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
+    let lines = build_strings(kir, 10)
+    if svec_get(lines, 0) != "KIR 2" { return None }
+    let module = kir_module("bridge", target)
+    if !bridge_kir_builtin(module, "println", "str") || !bridge_kir_builtin(module, "print_str", "str") ||
+        !bridge_kir_builtin(module, "print_i64", "i64") { return None }
+    let functions = Vec[BridgeKirFunction].new()
+    let mut i = 1
+    while i < svec_len(lines) {
+        let line = svec_get(lines, i)
+        let first = i + 1
+        i += 1
+        if line == "" || str_starts_with(line, ";") || str_starts_with(line, "EXT ") { continue }
+        if !str_starts_with(line, "FN ") { return None }
+        while i < svec_len(lines) && svec_get(lines, i) != "ENDFN" { i += 1 }
+        if i == svec_len(lines) { return None }
+        let function = bridge_kir_declare(module, line, first, i) orelse { return None }
+        functions.push(function)
+        i += 1
+    }
+    let main = bridge_kir_lookup(module, "main") orelse { return None }
+    if main.signature.params.len() != 0 || kir_decl_slot(module, bridge_kir_symbol(module, "keel_vthread_entry")) >= 0 { return None }
+    let result = kir_type_kind(module.types, main.signature.result)
+    if result != KIR_T_VOID && result != KIR_T_INT { return None }
+    let program = kir_program(module)
+    i = 0
+    while i < functions.len() {
+        if !bridge_kir_body(program, functions.index_get(i), lines) { return None }
+        i += 1
+    }
+    return kir_verify_program(program).verified
+}

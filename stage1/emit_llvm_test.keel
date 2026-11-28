@@ -3,6 +3,7 @@ package keelc_stage1
 import std.text
 
 import emit_llvm_seed
+import bridge_kir
 import runtime_abi
 
 fn emit_llvm_callback_test_decl(name: String, kind: i64, result: TypeId) -> KirDecl {
@@ -97,4 +98,24 @@ test "a C callback receives the original C extern address" {
     assert_eq(contains(ir, "select i1 true, ptr @\"transform_pair\", ptr poison"), true)
     assert_eq(contains(ir, "call <2 x float> @\"invoke_callback\"(ptr %value."), true)
     assert_eq(contains(ir, ".kovar.cabi."), false)
+}
+
+test "verified Bridge bodies retain scalar call and overflow semantics" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nFN main i64\nEXPR (call print_i64 (call twice (scalar i64 21)))\n" ++
+        "RET (scalar i64 0)\nENDFN\nFN twice i64 x:i64\nLET y i64 (bin + (var x) (var x))\nRET (var y)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified scalar bodies")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "call i64 @\"keel_fn_twice\""), true)
+    assert_eq(contains(emitted.ir, "llvm.sadd.with.overflow.i64"), true)
+
+    if let Some(_unsupported) = bridge_verify_kir(source ++ "STRUCT Unsupported field:i64\n", target) {
+        assert_msg(false, "expected the unsupported module to stay on the Bridge")
+    }
 }
