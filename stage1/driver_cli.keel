@@ -577,8 +577,102 @@ fn cli_build_default(command: String, args: i64, root: String, scratch: String, 
     return cli_phase(trace, command, program, forwarded, cwd)
 }
 
+struct CliTidyGit {
+    keys: i64,
+    declarations: i64,
+    pins: i64,
+}
+
+fn cli_tidy_git_pin(state: CliTidyGit, alias: String, dep: String) -> String {
+    let package = driver_json_string(dep, "package")
+    let name = if str_eq(package, "") { alias } else { package }
+    let git = driver_json_string(dep, "git")
+    let url = if str_starts_with(git, "git+") { git } else if driver_find(git, "://", 0) >= 0 { "git+" ++ git }
+        else { "git+file://" ++ git }
+    let mut version = driver_json_string(dep, "version")
+    let mut i = 0
+    while str_eq(version, "") && i < svec_len(state.pins) {
+        let pin = svec_get(state.pins, i)
+        i += 1
+        if str_eq(driver_json_string(pin, "name"), name) && str_eq(driver_json_string(pin, "url"), url) {
+            version = driver_json_string(pin, "vers")
+        }
+    }
+    let fingerprint = gov_evidence_item(dep, "fingerprint")
+    return "{package: " ++ driver_quote(name) ++ ", version: " ++
+        driver_quote(if str_eq(version, "") { "0.0.0" } else { version }) ++
+        (if str_eq(fingerprint, "") { "" } else { ", fingerprint: " ++ fingerprint }) ++ "}"
+}
+
+fn cli_tidy_git_manifest(manifest: String, state: CliTidyGit, restore: bool) -> String {
+    let index = ivec_new()
+    let _start = ivec_push(index, 0)
+    let tokens = driver_tokens(manifest)
+    let cursor = GovDataCursor { tokens: tokens, index: index }
+    let _dot = gov_data_take(cursor, ".")
+    if !gov_data_take(cursor, "{") { return manifest }
+    let out = buf_new()
+    let mut copied = 0
+    while !gov_data_take(cursor, "}") {
+        let field = gov_data_peek(cursor)
+        if str_eq(field, "") { return manifest }
+        let _field = gov_data_take(cursor, field)
+        if !gov_data_take(cursor, ":") { return manifest }
+        if driver_word_in(" deps build_deps dev_deps ", field) {
+            let _dot = gov_data_take(cursor, ".")
+            if !gov_data_take(cursor, "{") { return manifest }
+            while !gov_data_take(cursor, "}") {
+                let alias = gov_data_peek(cursor)
+                if !gov_package_name(alias) { return manifest }
+                let _alias = gov_data_take(cursor, alias)
+                if !gov_data_take(cursor, ":") { return manifest }
+                let _next = gov_data_peek(cursor)
+                let first = ivec_get(tokens.starts, ivec_get(index, 0))
+                let value = gov_data_value(cursor, 0)
+                if str_eq(value, "") { return manifest }
+                let end = ivec_get(tokens.ends, ivec_get(index, 0) - 1)
+                let key = field ++ "/" ++ alias
+                let mut replacement = ""
+                if restore {
+                    let at = cb_find(state.keys, key)
+                    if at >= 0 { replacement = svec_get(state.declarations, at) }
+                } else if !str_eq(driver_json_string(value, "git"), "") {
+                    let _key = svec_push(state.keys, key)
+                    let _declaration = svec_push(state.declarations, str_slice(manifest, first, end))
+                    replacement = cli_tidy_git_pin(state, alias, value)
+                }
+                if !str_eq(replacement, "") {
+                    buf_push_str(out, str_slice(manifest, copied, first) ++ replacement)
+                    copied = end
+                }
+                if !gov_data_take(cursor, ",") && !str_eq(gov_data_peek(cursor), "}") { return manifest }
+            }
+        } else if str_eq(gov_data_value(cursor, 0), "") { return manifest }
+        if !gov_data_take(cursor, ",") && !str_eq(gov_data_peek(cursor), "}") { return manifest }
+    }
+    if copied == 0 { return manifest }
+    buf_push_str(out, str_slice(manifest, copied, str_len(manifest)))
+    return buf_as_str(out)
+}
+
 fn cli_tidy(args: i64, root: String, scratch: String, manifest: String, document: String, changes: i64,
             trace: DriverTrace, program: String) -> i64 {
+    // Legacy tidy can preserve Git pins but its manifest reader requires a
+    // complete HTTPS pin. Present the dependency identity to tidy, then put
+    // back the original source declaration for each dependency it retains.
+    let shadow = path_join(scratch, "keel.mod")
+    let original = cli_render_manifest(driver_json_string(document, "name"), document,
+        cli_dependency_fields(manifest, ""), true)
+    let staged = unsafe { keel_read_file(shadow) }
+    let lock = unsafe { keel_read_file(path_join(scratch, "keel.lock")) }
+    let pins = driver_json_array(driver_json_raw(lock, "packages"))
+    let git = CliTidyGit { keys: svec_new(), declarations: svec_new(), pins: pins }
+    let aliases = CliTidyGit { keys: svec_new(), declarations: svec_new(), pins: pins }
+    let _unmodified = cli_tidy_git_manifest(original, git, false)
+    let projected = cli_tidy_git_manifest(staged, aliases, false)
+    if !str_eq(staged, projected) && unsafe { keel_write_file(shadow, projected) } != 0 {
+        return driver_cli_error("cannot stage Git dependency pins for tidy", 1)
+    }
     let forwarded = svec_new()
     let _command = svec_push(forwarded, "tidy")
     let _json = svec_push(forwarded, "--json")
@@ -595,7 +689,7 @@ fn cli_tidy(args: i64, root: String, scratch: String, manifest: String, document
         if !str_eq(result.err, "") { unsafe { keel_eprintln(driver_trim(result.err)) } }
         return if result.status == 0 { 2 } else { result.status }
     }
-    let updated = unsafe { keel_read_file(path_join(scratch, "keel.mod")) }
+    let updated = cli_tidy_git_manifest(unsafe { keel_read_file(shadow) }, git, true)
     if str_eq(gov_data(updated), "") { return driver_cli_error("cannot read the tidied manifest", 1) }
     let canonical = cli_render_manifest(driver_json_string(document, "name"), document, cli_dependency_fields(updated, ""), false)
     let manifest_changed = !str_eq(manifest, canonical)
