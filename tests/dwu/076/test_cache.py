@@ -430,6 +430,49 @@ class CacheTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_fork_before_staging_registration_rolls_back_child_staging(self) -> None:
+        script = dedent("""\
+            import os
+            import sys
+            from unittest.mock import patch
+
+            from tools.registry.lock_trust import ContentAddressedCache, cache as cache_module
+
+            cache = ContentAddressedCache(sys.argv[1])
+            creation_type = cache_module._StagingCreation
+            child_pid = None
+
+            def fork_before_registration(*args, **kwargs):
+                global child_pid
+                # Constructor arguments have been evaluated, including any PID
+                # captured before the attempt is registered for fork tracking.
+                creation = creation_type(*args, **kwargs)
+                child_pid = os.fork()
+                if child_pid:
+                    _, status = os.waitpid(child_pid, 0)
+                    assert os.waitstatus_to_exitcode(status) == 0
+                return creation
+
+            with patch.object(cache_module, "_StagingCreation", fork_before_registration):
+                writer = cache.atomic_writer()
+            if child_pid == 0:
+                assert cache.staging_files() == (writer.temporary_path,)
+                writer.abort()
+                assert not writer.temporary_path.exists(), "child staging survived abort"
+                os._exit(0)
+
+            assert child_pid is not None and child_pid > 0
+            writer.abort()
+            assert not cache.staging_files()
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root)],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_fork_after_staging_open_preserves_parent_staging(self) -> None:
         # Audit hooks are permanent, so install the hook in a fresh interpreter.
         script = dedent("""\

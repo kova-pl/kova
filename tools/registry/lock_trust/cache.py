@@ -38,7 +38,6 @@ _staging_creation = local()
 @dataclass(slots=True)
 class _StagingCreation:
     prefix: str
-    pid: int
     path: str | None = None
     at_fork: tuple[int, tuple[int, int] | None] | None = None
 
@@ -56,7 +55,7 @@ class _StagingCreation:
             identity = None
         else:
             identity = (stat.st_dev, stat.st_ino)
-        self.at_fork = (self.pid, identity)
+        self.at_fork = (os.getpid(), identity)
 
 
 def _remember_staging_candidate(event: str, args: tuple[Any, ...]) -> None:
@@ -76,18 +75,10 @@ def _snapshot_staging_before_fork() -> None:
         creation.snapshot_before_fork()
 
 
-def _resume_staging_after_fork() -> None:
-    pid = os.getpid()
-    for creation in getattr(_staging_creation, "active", ()):
-        # Pending opens will run in the child. An inherited descriptor retains
-        # the PID in its matching snapshot.
-        creation.pid = pid
-
-
 def _create_staging_file(directory: Path) -> tuple[int, str, int]:
     # A per-call prefix scopes the audit event to this mkstemp, even if an
     # audit hook creates another temporary file in the same directory.
-    creation = _StagingCreation(prefix=f".fetch-{os.urandom(8).hex()}-", pid=os.getpid())
+    creation = _StagingCreation(prefix=f".fetch-{os.urandom(8).hex()}-")
     active = getattr(_staging_creation, "active", None)
     if active is None:
         active = _staging_creation.active = []
@@ -96,10 +87,12 @@ def _create_staging_file(directory: Path) -> tuple[int, str, int]:
         descriptor, path = tempfile.mkstemp(
             prefix=creation.prefix, suffix=".part", dir=directory,
         )
+        # Capture the default owner after the open and before unregistering,
+        # so a fork can still snapshot the creator until ownership is recorded.
+        owner_pid = os.getpid()
     finally:
         active.pop()
 
-    owner_pid = creation.pid
     if creation.at_fork is not None:
         fork_pid, identity = creation.at_fork
         if fork_pid != owner_pid:
@@ -133,10 +126,7 @@ def _close_inherited_publication_files() -> None:
 
 if hasattr(os, "register_at_fork"):
     sys.addaudithook(_remember_staging_candidate)
-    os.register_at_fork(
-        before=_snapshot_staging_before_fork,
-        after_in_child=_resume_staging_after_fork,
-    )
+    os.register_at_fork(before=_snapshot_staging_before_fork)
     # Keep descriptor updates atomic with fork. The guard is reentrant so
     # other before-fork callbacks can publish on the forking thread.
     os.register_at_fork(
