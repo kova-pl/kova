@@ -3,6 +3,8 @@ package keelc_stage1
 import runtime_abi
 import state
 import emit_llvm_types
+import kir_ops
+import scalar_literals
 
 struct LlvmOutput {
     target: LlvmTarget,
@@ -170,28 +172,28 @@ fn llvm_external_call(body: LlvmBody, name: String, result: String, arguments: V
 }
 
 fn llvm_cstr_global(out: LlvmOutput, contents: String) -> String {
-    let old = sym_index_find(out.literals, contents)
+    let quoted = llvm_quote(contents)
+    let old = sym_index_find(out.literals, quoted)
     if old >= 0 { return llvm_global(".text." ++ i64_text(old)) }
     let id = ivec_get(out.literal_count, 0)
     ivec_set(out.literal_count, 0, id + 1)
-    sym_index_insert(out.literals, contents, id)
+    sym_index_insert(out.literals, quoted, id)
     let name = llvm_global(".text." ++ i64_text(id))
-    let quoted = llvm_quote(contents)
     llvm_line(out.globals, name ++ " = private unnamed_addr constant " ++
-        llvm_array(str_len(contents) + 1, "i8") ++ " c" ++
+        llvm_array(contents.len() + 1, "i8") ++ " c" ++
         str_slice(quoted, 0, str_len(quoted) - 1) ++ "\\00\", align 1")
     return name
 }
 
 fn llvm_text_literal(out: LlvmOutput, contents: String) -> String {
     if contents == "" { return "zeroinitializer" }
-    if str_len(contents) > 4294967295 {
+    if contents.len() > 4294967295 {
         llvm_error(out, "text literal exceeds the runtime length field")
         return ""
     }
     let pointer = llvm_cstr_global(out, contents)
     let fields = if out.target.pointer_bytes == 4 { ", i32 0, ptr null, i32 0" } else { ", ptr null" }
-    return "{ ptr " ++ pointer ++ fields ++ ", i32 " ++ i64_text(str_len(contents)) ++
+    return "{ ptr " ++ pointer ++ fields ++ ", i32 " ++ i64_text(contents.len()) ++
         ", [4 x i8] [i8 0, i8 0, i8 0, i8 " ++ i64_text(LLVM_TEXT_TAG_STATIC) ++ "], [0 x i64] zeroinitializer }"
 }
 
@@ -443,4 +445,113 @@ fn llvm_tag_switch(body: LlvmBody, tag: LlvmValue, cases: i64, targets: i64, fal
         i += 1
     }
     llvm_inst(body, "switch " ++ llvm_typed(tag) ++ ", label %" ++ fallback ++ " [ " ++ llvm_join(rows, " ") ++ " ]")
+}
+
+fn llvm_u128_decimal(value: u128) -> String {
+    let mut remaining = value
+    let digits = ivec_new()
+    let mut more = true
+    while more {
+        let _digit = ivec_push(digits, 48 + ((remaining % (10 as u128)) as i64))
+        remaining = remaining / (10 as u128)
+        more = remaining != (0 as u128)
+    }
+    let out = buf_new()
+    let mut i = ivec_len(digits)
+    while i > 0 {
+        i -= 1
+        buf_push_byte(out, ivec_get(digits, i))
+    }
+    return buf_as_str(out)
+}
+
+fn llvm_constant(out: LlvmOutput, ty: LlvmType, literal: KirConstant) -> String {
+    let kind = literal.kind
+    if kind == KIR_CONST_STRING { return llvm_text_literal(out, literal.bytes) }
+    if kind == KIR_CONST_ZERO { return "zeroinitializer" }
+    if kind == KIR_CONST_BOOL { return if literal.lo == 0 { "false" } else { "true" } }
+    if kind == KIR_CONST_FLOAT {
+        return "bitcast (" ++ llvm_integer(ty.bits) ++ " " ++ unsigned_text(literal.lo) ++ " to " ++ ty.ir ++ ")"
+    }
+    if kind == KIR_CONST_INT {
+        if ty.bits == 128 {
+            let bits = ((literal.hi as u128) << (64 as u128)) | (literal.lo as u128)
+            return llvm_u128_decimal(bits)
+        }
+        if ty.signed_int { return i64_text(literal.lo as i64) }
+        return unsigned_text(literal.lo)
+    }
+    llvm_error(out, "expected a verified KIR constant")
+    return ""
+}
+
+fn llvm_binary_opcode(operator: String) -> String {
+    if operator == "+" { return "add" }
+    if operator == "-" { return "sub" }
+    if operator == "*" { return "mul" }
+    if operator == "/" { return "div" }
+    if operator == "%" { return "rem" }
+    if operator == "&" { return "and" }
+    if operator == "&&" { return "and" }
+    if operator == "|" { return "or" }
+    if operator == "||" { return "or" }
+    if operator == "^" { return "xor" }
+    if operator == "<<" { return "shl" }
+    if operator == ">>" { return "shr" }
+    if operator == "==" { return "eq" }
+    if operator == "!=" { return "ne" }
+    if operator == "<" { return "lt" }
+    if operator == "<=" { return "le" }
+    if operator == ">" { return "gt" }
+    if operator == ">=" { return "ge" }
+    return ""
+}
+
+fn llvm_atomic_order(order: i64) -> String {
+    if order == KIR_ATOMIC_RELAXED { return "monotonic" }
+    if order == KIR_ATOMIC_ACQUIRE { return "acquire" }
+    if order == KIR_ATOMIC_RELEASE { return "release" }
+    if order == KIR_ATOMIC_ACQ_REL { return "acq_rel" }
+    return "seq_cst"
+}
+
+fn llvm_atomic_value(body: LlvmBody, inst: KirInstruction, arguments: Vec[LlvmValue], element: LlvmType) -> String {
+    let ordering = llvm_atomic_order(inst.order)
+    if inst.opcode == KIR_OP_ATOMIC_FENCE {
+        llvm_inst(body, "fence " ++ ordering)
+        return ""
+    }
+    let pointer = arguments.index_get(0).value
+    let is_bool = element.kind == LLVM_TY_INT && element.bits == 1
+    let storage = if is_bool { llvm_scalar(body.out.target, "u8") } else { element }
+    let align = ", align " ++ i64_text(storage.align)
+    if inst.opcode == KIR_OP_ATOMIC_LOAD {
+        let value = llvm_assign(body, "load atomic " ++ storage.ir ++ ", ptr " ++ pointer ++ " " ++ ordering ++ align)
+        return llvm_cast(body, LlvmValue { ty: storage, value: value }, element)
+    }
+    let value = llvm_cast(body, arguments.index_get(1), storage)
+    let typed = storage.ir ++ " " ++ value
+    if inst.opcode == KIR_OP_ATOMIC_STORE {
+        llvm_inst(body, "store atomic " ++ typed ++ ", ptr " ++ pointer ++ " " ++ ordering ++ align)
+        return ""
+    }
+    if inst.opcode == KIR_OP_ATOMIC_RMW {
+        let operator = inst.operator
+        let operation = if operator == "exchange" { "xchg" }
+            else if !element.signed_int && (operator == "min" || operator == "max") { "u" ++ operator }
+            else { operator }
+        let old = llvm_assign(body, "atomicrmw " ++ operation ++ " ptr " ++ pointer ++ ", " ++ typed ++ " " ++ ordering ++ align)
+        return llvm_cast(body, LlvmValue { ty: storage, value: old }, element)
+    }
+    let replacement = llvm_cast(body, arguments.index_get(2), storage)
+    let failure = llvm_atomic_order(inst.failure_order)
+    let pair = llvm_assign(body, "cmpxchg ptr " ++ pointer ++ ", " ++ typed ++
+        ", " ++ storage.ir ++ " " ++ replacement ++ " " ++ ordering ++ " " ++ failure ++ align)
+    if !is_bool { return pair }
+    let old = llvm_extract(body, "{ i8, i1 }", pair, "0")
+    let stored = llvm_extract(body, "{ i8, i1 }", pair, "1")
+    let narrowed = llvm_cast(body, LlvmValue { ty: storage, value: old }, element)
+    let flag = llvm_scalar(body.out.target, "bool")
+    let first = llvm_insert(body, "{ i1, i1 }", "zeroinitializer", LlvmValue { ty: flag, value: narrowed }, "0")
+    return llvm_insert(body, "{ i1, i1 }", first, LlvmValue { ty: flag, value: stored }, "1")
 }
