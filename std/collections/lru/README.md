@@ -39,9 +39,8 @@ storage and must be called once per cache.
 ## Memory scope and evacuation
 
 The cache is a value handle whose index, node arena, free list, and recency
-metadata allocate from the active `context.mem`. Copies alias the same storage,
-including the recency endpoints and the replaceable index holder, so use the
-cache serially and destroy it once.
+metadata use `context.mem` at creation. Index resets reuse the backing buffers.
+Copies alias the same storage, so use the cache serially and destroy it once.
 
 Keys must be immutable value keys whose memory scope outlives the cache. A
 value allocated in a short-lived arena or `MutIsland` must be evacuated before
