@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.obs_hunt.kir_vc import (
-    compare_analysis, in_slice, integer, invoke_compiler, lower_analysis, read_capture,
-    render_mlw, var,
+    RFC12_BOUNDS_MODULE, compare_analysis, in_slice, integer, invoke_compiler, lower_analysis,
+    read_capture, render_mlw, var,
 )
 
 
@@ -175,6 +175,16 @@ class KirVCTest(unittest.TestCase):
         nonlinear = ["eq", ["mul_const", var("i"), var("data_len")], integer(0)]
         with self.assertRaisesRegex(ValueError, "mul_const"):
             render_mlw([{**vc, "goal": nonlinear}])
+
+    def test_why3_import_aligns_with_track_c_bounds_module(self):
+        vc = self.vc(self.live_output, "index_guarded", "index.bounds")
+        mlw = render_mlw([vc])
+        uses = [line for line in mlw.splitlines() if line.startswith("  use ")]
+        self.assertEqual(uses, ["  use int.Int", "  use bool.Bool",
+                                f"  use {RFC12_BOUNDS_MODULE}"])
+        self.assertEqual(RFC12_BOUNDS_MODULE, "keel_prelude.Rfc12Bounds")
+        self.assertIn("Rfc12Bounds.in_bounds", mlw)
+        self.assertNotIn("KeelPrelude", mlw)
 
     def test_checked_and_wrapping_arithmetic(self):
         for output in (self.live_output, self.captured_output):

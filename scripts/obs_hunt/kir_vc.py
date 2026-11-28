@@ -29,6 +29,7 @@ from tempfile import TemporaryDirectory
 
 DEFAULT_KEELC = "/Users/jihuayu/code/keel/build/keelc"
 ANALYSIS_SCHEMA = "keel.analysis.v1"
+RFC12_BOUNDS_MODULE = "keel_prelude.Rfc12Bounds"
 
 
 def _digest(data):
@@ -1165,7 +1166,8 @@ def _why3_goal(expr, names):
 
 def render_mlw(vcs):
     """Co-emit Why3 goals from the same expanded typed premises and goals."""
-    lines = ["module Rfc12Program", "  use int.Int", "  use bool.Bool", "  use keel_prelude.Rfc12Bounds"]
+    lines = ["module Rfc12Program", "  use int.Int", "  use bool.Bool",
+             f"  use {RFC12_BOUNDS_MODULE}"]
     for index, vc in enumerate(vcs):
         names = {name: f"v{i}" for i, name in enumerate(vc["symbols"])}
         bindings = ", ".join(f"{names[name]}: {sort.lower()}" for name, sort in vc["symbols"].items())
