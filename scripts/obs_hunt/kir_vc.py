@@ -465,6 +465,21 @@ class _Function:
             raise MissingFact("analysis.functions.calls.span.source_id")
         return span
 
+    def return_span(self, path):
+        span = self.function.get("span")
+        if not span or span["source_id"] != self.file["id"]:
+            raise MissingFact("analysis.functions.span")
+        first, last = span["offset"], span["end_offset"]
+        occurrences = [
+            at for node, at in _terms(self.function.get("kir_body"))
+            if isinstance(node, list) and node and node[0] in ("RET", "ret")
+        ]
+        hits = list(re.finditer(rb"\breturn\b", _mask_source(self.source[first:last])))
+        if len(hits) != len(occurrences) or path not in occurrences:
+            raise MissingFact("kir.operation.span")
+        hit = hits[occurrences.index(path)]
+        return _span(self.source, self.file, first + hit.start(), first + hit.end())
+
     def emit(self, kind, path, branches, goal, span, *, semantics=(), contracts=(), contract_ref=None):
         origin = self.origin(path, span)
         if contract_ref is not None:
@@ -917,7 +932,7 @@ class _Function:
         if not resources and not contracts:
             return
         if span is None:
-            span = self.find_span(rb"\breturn\b")
+            span = self.return_span(path)
         if value.resource is not None:
             raise MissingFact("kir.ownership.return.transfer", "ownership.exit_cleanup")
         if resources:

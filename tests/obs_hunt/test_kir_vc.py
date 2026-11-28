@@ -367,6 +367,22 @@ class KirVCTest(unittest.TestCase):
                 self.verdict(guarded, "proved")
                 self.verdict(unguarded, "countermodel", equal("data_len", 0), equal("i", 0))
 
+    def test_multiple_explicit_returns_emit_postconditions(self):
+        source = SOURCE.read_bytes()
+        lines = source.splitlines()
+        for evidence, output in [("live", self.live_output), ("capture", self.captured_output)]:
+            with self.subTest(evidence=evidence):
+                returns = sorted(
+                    self.vcs(output, "returns_two", "contract.return.ensures.0"),
+                    key=lambda vc: vc["origin"]["source"]["offset"],
+                )
+                self.assertEqual(len(returns), 2)
+                for vc, statement in zip(returns, (b"return 1", b"return 0")):
+                    span = vc["origin"]["source"]
+                    self.assertEqual(source[span["offset"]:span["end_offset"]], b"return")
+                    self.assertIn(statement, lines[span["line"] - 1])
+                    self.verdict(vc, "proved")
+
     def test_missing_ownership_and_defer_evidence(self):
         changed = copy.deepcopy(self.captured)
         owned = next(s for s in changed["structs"] if s["link_name"] == "OwnedTicket")
