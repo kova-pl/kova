@@ -61,7 +61,7 @@ the CLI/tool shells.
 | `keelc build` | `stage1/keelc_s1.keel` frontend to KIR | Project resolution (`keel.mod`), LLVM/LLD backend | Self-hosted frontend |
 | `keelc run` | Same KIR path as `build` | Host process launch | Self-hosted frontend |
 | `keelc test` | Same KIR path plus Stage-1 test synthesis | Host process launch; doctest dispatch remains in C++ tools | Self-hosted frontend |
-| `keelc emit-header` | Stage-1 KIR generation | C header emission in `keel_driver` | Self-hosted frontend |
+| `keelc emit-header` | Stage-1 KIR generation | Public C-header emission in `keel_codegen` | Self-hosted frontend |
 | LSP analysis | `stage1_analyze_snapshot` | JSON-RPC framing and protocol state in `src/driver/lsp.hpp` | Self-hosted analysis |
 | LSP formatting | `stage1_format_source` | LSP edit/range plumbing | Self-hosted formatter |
 | `keelc fmt` | `stage1/fmt.keel`, `fmt_layout.keel`, `fmt_rules.keel` | File walking, `--check`/`--stdin`, atomic replacement | Self-hosted formatter |
