@@ -224,12 +224,13 @@ class AtomicCacheWriter:
                 expected_digest,
                 path="expected_digest",
             )
-        self._owner_pid = os.getpid()
         descriptor, temporary = tempfile.mkstemp(
             prefix=".fetch-",
             suffix=".part",
             dir=cache.staging_dir,
         )
+        # An open audit hook can fork before mkstemp creates the staging file.
+        self._owner_pid = os.getpid()
         self._temporary = Path(temporary)
         self._handle = os.fdopen(descriptor, "wb")
         self._hasher = hashlib.sha256()
