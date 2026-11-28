@@ -73,4 +73,4 @@
 - [Keel 编译期注解体系与编译器提示生效机制深度规范](keel_v0.1_annotations_spec.md)
 - [Keel 编译器 ABI、内部调用约定与离线故障符号化规范](keel_v0.1_compiler_abi_spec.md)
 - [Keel 编译器包内增量与并行语义查询引擎规范](keel_v0.1_compiler_query_spec.md)
-- **[Keel 架构演进提案目录（RFC-0001/0002/0007：WASM 后端、确定性分块与 AI 轨迹拆分；RFC-0006：Agent-First Debug/Perf 与线上动态观测；RFC-0003/0004/0005/0008 及草案 RFC-0010/0011：零新语法显式 UI、无闭包信号、三路径热刷、双轨后端、无头行为语义桥与全平台 GPU 自绘引擎）](rfcs/README.md)**
+- **[Keel 架构演进提案目录（RFC-0001/0002/0007：WASM 后端、确定性分块与 AI 轨迹拆分；RFC-0006：Agent-First Debug/Perf 与线上动态观测；RFC-0003/0004/0005/0008 及草案 RFC-0010/0011：零新语法显式 UI、无闭包信号、三路径热刷、双轨后端、无头行为语义桥与原生优先全平台宿主及三级自绘体系）](rfcs/README.md)**

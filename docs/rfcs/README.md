@@ -7,7 +7,7 @@
 > - **WebAssembly 与分块链（Implemented）**：**[RFC-0001](0001-wasm-backend-and-core-runtime.md)**（WASM 后端、`keel_rt_core`、2,754 B gz `rt_wasm_math.o` 与 WASI Preview 2）、**[RFC-0002](0002-deterministic-wasm-chunking.md)**（确定性静态分块、`pack-base` 与 SRI）以及 **[RFC-0007](0007-ai-guided-wasm-code-splitting.md)**（真实交互轨迹与带净收益门禁的 `--apply-plan` 源码改写）。
 > - **全栈 Debug / Perf / 线上观测（Implemented）**：**[RFC-0006](0006-agent-first-debug-perf-observability.md)**（`keelc build --timings` Chrome Trace、Crash Packet v2 离线符号化与独立 mTLS TLS 1.3 `keel-obsd` 集群守护进程）。
 > - **双端 UI 与独立视图后端（Implemented · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）**：**[RFC-0003](0003-explicit-ui-model-and-agent-lints.md)**（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁与 Stage-1 `@view fn` 派发）、**[RFC-0004](0004-agent-first-ui-architecture.md)**（无闭包 Solid 2.0 `SlotMap` 信号、7 个 `std/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`）、**[RFC-0005](0005-stateful-fast-refresh.md)**（`keelc dev` 三路径热刷、Path 0 免 LLVM 50 包 P50 `1.95 ms` 与 Redbox `--agent-stream` JSONL）以及 **[RFC-0008](0008-split-view-backend-ssr-and-native-shell.md)**（`ViewHIR v1`、`.kview` `KVW1` 校验、流式 SSR、`keel-ui-resume.mjs`、`Ed25519` `.kviewpkg` 沙箱及 macOS / Win32 / Linux GTK4 原生宿主）。非 UI 工程零编译与零体积税。
-> - **Agent 双向闭环行为原语与全平台 120Hz GPU 自绘架构（Active Draft）**：**[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)**（`SelectorHandle` $O(1)$ 键值窄扇出、可寻址虚拟时钟 `UiClock`、`HumanFocus`/`AgentFocus` 非抢占双焦点、五大 `std.ui.behaviors` 状态机、`KVW1` `AGNT` 描述段、`AgentPolicy` 双盲防猜解以及跨全端 `snapshot`·`query`·`act`、`undo_source` 与 `keelc ui verify` 闭环）与 **[RFC-0011](0011-gpu-self-drawn-scene-and-all-platform-shells.md)**（6 类实例化 GPU 自绘场景图 `keel_ui_gpu`、原生字体栅格 `GlyphAtlas`、无头系统 IME 桥、虚拟无障碍树、Web 双模自选及 Tier 0 `Web/macOS/Win` $\to$ Tier 1 `Linux/Android/iOS` 极薄系统协议壳）。
+> - **Agent 双向闭环行为原语与「原生优先 + 三级自绘」全平台架构（Active Draft）**：**[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)**（`SelectorHandle` $O(1)$ 键值窄扇出、可寻址虚拟时钟 `UiClock`、`HumanFocus`/`AgentFocus` 非抢占双焦点、五大 `std.ui.behaviors` 状态机、`KVW1` `AGNT` 描述段、`AgentPolicy` 双盲防猜解以及跨全端 `snapshot`·`query`·`act`、`undo_source` 与 `keelc ui verify` 闭环）与 **[RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md)**（对齐 NSH 与 Expo Exact：`Author > Platform > CSS Default` 零破绽原生组件优先、引擎线程一次系统排版、`Canvas`·`Shader`·`GpuView` 三级按需自绘、`Hatch` 公开 API 舱口、后台免抢焦点验证与 Tier 0 `Web/macOS/Win` $\to$ Tier 1 `Linux/Android/iOS` 全平台宿主）。
 
 ---
 
@@ -24,7 +24,7 @@
 | **[RFC-0007](0007-ai-guided-wasm-code-splitting.md)** | 基于真实交互轨迹的 AI 辅助 WASM 分块与源码改写 | `stage1` · `keel_codegen` · `keel_driver` · WASM loader | **Implemented**（已实装） | RFC-0002 |
 | **[RFC-0008](0008-split-view-backend-ssr-and-native-shell.md)** | 同构 `Typed HIR` 双轨分流、独立视图后端（流式 SSR HTML 与本机原生控件 `.kview`）及模态沙箱 | `stage1/view_backend` · `keel_rt` · `ui.host_*` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) P0 · RFC-0002 · RFC-0003 · RFC-0004 |
 | **[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)** | 面向 Agent 双向闭环的无头行为原语、编译期 `AgentSchema`、可寻址时钟验证与跨端语义桥规范 | `std/ui` · `stage1/view_backend` · `lint` · `ui.sim` · `ui.agent` | **Active Draft**（待实装） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) §一.3 · RFC-0003 · RFC-0004 · RFC-0005 · RFC-0006 · RFC-0008 |
-| **[RFC-0011](0011-gpu-self-drawn-scene-and-all-platform-shells.md)** | 全平台 120Hz GPU 自绘场景图（`keel_ui_gpu`）、极薄系统协议壳（Tier 0/Tier 1）与 AI 视觉协同层规范 | `ui_gpu` · `ui_shell` · `std/ui` · `keel_driver` | **Active Draft**（待实装） | RFC-0003 · RFC-0004 · RFC-0005 · RFC-0008 · RFC-0010 |
+| **[RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md)** | 对齐 NSH 与 Expo Exact 的「原生优先 + 三级渐进自绘」全平台架构（Tier 0/Tier 1）规范 | `ui_host` · `std/ui` · `stage1` · `keel_driver` | **Active Draft**（待实装） | RFC-0003 · RFC-0004 · RFC-0005 · RFC-0008 · RFC-0010 |
 
 ---
 
@@ -37,13 +37,13 @@ flowchart LR
     RFC2 --> RFC7["RFC-0007 [Implemented]<br/>真实交互轨迹 + AI 辅助分块<br/>(--apply-plan + 净收益门禁)"]
     V1 --> RFC6["RFC-0006 [Implemented]<br/>Agent-First Debug/Perf<br/>+ --timings + mTLS keel-obsd"]
 
-    subgraph UI["全平台自绘 UI 与 Agent 双向闭环主线（零新语法 · Opt-in 独立模块）"]
+    subgraph UI["原生优先全平台 UI 与 Agent 双向闭环主线（零新语法 · Opt-in 独立模块）"]
         RFC3["RFC-0003 [Implemented]<br/>std/ui + 规范化 fmt<br/>+ 5 项 UI Lint 门禁"]
         RFC8["RFC-0008 [Implemented]<br/>ViewHIR v1 + .kview KVW1<br/>(流式 SSR + 视图字节码/沙箱)"]
         RFC4["RFC-0004 [Implemented]<br/>SlotMap 无闭包 Solid 2.0 信号<br/>+ 四级防重排管线 + SimWindow"]
         RFC5["RFC-0005 [Implemented]<br/>keelc dev 三路径保状态热刷<br/>(Path 0 P50 1.95ms + Redbox)"]
         RFC10["RFC-0010 [Active Draft]<br/>std.ui.behaviors + UiClock<br/>+ KVW1 AGNT + 跨端语义桥"]
-        RFC11["RFC-0011 [Active Draft]<br/>120Hz GPU 自绘场景图<br/>+ Tier 0/1 极薄系统协议壳"]
+        RFC11["RFC-0011 [Active Draft]<br/>原生组件优先 Tier 0/1 宿主<br/>+ Canvas/Shader/GpuView 自绘"]
     end
 
     V1 -->|"共享同一套 Typed HIR 与 .bmeta"| RFC3
@@ -63,5 +63,5 @@ flowchart LR
 
 1. **核心与 WASM / 观测底座（v1.0 内核 + RFC-0001 / 0002 / 0006 / 0007）**：
    - 世界分级模态 `MemManager` 内核、24B German `String` 统一值 ABI、裁剪微核 WASM（`keel_rt_core + std_core` L0 **`7,544 B` gz** `<= 8 KB` 预算）与 `pack-base` + SRI、Agent-First Debug/Perf/线上观测与 mTLS `keel-obsd`，以及带首载净收益门禁的 AI WASM `--apply-plan` 分块改写（真实冷包首载 gzip **-51.4%**）。
-2. **全平台自绘 UI 与 Agent 双向闭环主线（RFC-0003 / 0004 / 0005 / 0008 已实装 + RFC-0010 / 0011 待实装，Opt-in 按需启用）**：
-   - 零新语法显式视图模型与 `keelc lint` 门禁、无闭包 `SlotMap` Solid 2.0 信号与 `SimWindow`（10k 节点绘制 **`0.042 µs`**、布局 **`0.875 µs`**）、`ViewHIR v1` 流式 SSR（1,000 节点 **`31.17 µs` 无键 / `45.83 µs` 有键，0 堆分配**）+ `keel-ui-resume.mjs`（**`3,463 B` gz**）+ Ed25519 `.kviewpkg` 沙箱、`keelc dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**），以及面向 Agent 构建/自检与运行态人机共居的无头行为原语库、编译期 `AgentSchema` 语义桥（RFC-0010）与覆盖 Tier 0（Web 双模 / macOS `Metal` / Windows `D3D12`）至 Tier 1（Linux `Vulkan` / Android `Vulkan` / iOS `Metal`）的 120Hz GPU 自绘场景图和极薄系统协议壳（RFC-0011）。
+2. **原生优先全平台 UI 与 Agent 双向闭环主线（RFC-0003 / 0004 / 0005 / 0008 已实装 + RFC-0010 / 0011 待实装，Opt-in 按需启用）**：
+   - 零新语法显式视图模型与 `keelc lint` 门禁、无闭包 `SlotMap` Solid 2.0 信号与 `SimWindow`（10k 节点绘制 **`0.042 µs`**、布局 **`0.875 µs`**）、`ViewHIR v1` 流式 SSR（1,000 节点 **`31.17 µs` 无键 / `45.83 µs` 有键，0 堆分配**）+ `keel-ui-resume.mjs`（**`3,463 B` gz**）+ Ed25519 `.kviewpkg` 沙箱、`keelc dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**），以及面向 Agent 构建/自检与运行态人机共居的无头行为原语库、编译期 `AgentSchema` 语义桥（RFC-0010）与对齐 NSH 与 Expo Exact 覆盖 Tier 0（Web DOM/SSR / macOS `AppKit` / Windows `Win32+D2D+DComp`）至 Tier 1（Linux `GTK4` / Android 原生视图 / iOS `UIKit`）的原生优先宿主与 `Canvas`·`Shader`·`GpuView` 三级自绘体系（RFC-0011）。
