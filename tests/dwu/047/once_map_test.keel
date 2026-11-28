@@ -17,6 +17,7 @@ import std.task.{
 
 extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
 extern "c" fn keel_coro_yield() -> void
+extern "c" fn keel_rt_audit_alloc_total() -> i64
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
 extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
@@ -654,6 +655,36 @@ fn test_publication_insert_failure() -> void {
     require("retried publication installs one value", map.get(1) == Some(45) && map.len() == 1)
 }
 
+fn test_constructor_failures(label: String, construct_and_destroy: fn() -> void) -> void {
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    let allocations_before = unsafe { keel_rt_audit_alloc_total() }
+    construct_and_destroy()
+    let allocations = unsafe { keel_rt_audit_alloc_total() } - allocations_before
+    require("constructor exercises audited allocations", allocations > 0)
+
+    let mut after = 0
+    while after < allocations {
+        let fail_after = after
+        let failed = isolate[i64](|| {
+            unsafe { keel_rt_audit_oom_arm(fail_after) }
+            defer { unsafe { keel_rt_audit_oom_disarm() } }
+            construct_and_destroy()
+            return 0
+        })
+        require("constructor allocation traps once", match failed {
+            Err(_) => unsafe { keel_rt_audit_oom_hits() } == 1,
+            Ok(_) => false,
+        },
+        )
+        require(
+            label,
+            unsafe { keel_rt_audit_live_handles() } == live_handles && unsafe { keel_rt_audit_live_bytes() } == live_bytes,
+        )
+        after += 1
+    }
+}
+
 fn test_repeated_follower_retries() -> void {
     let map = OnceMap[String, i64].create()
     defer map.destroy()
@@ -720,6 +751,14 @@ pub fn main() -> i64 {
     test_entry_growth_failure()
     test_claim_insert_failure()
     test_publication_insert_failure()
+    test_constructor_failures("failed HashMap construction releases storage", || {
+        HashMap[i64, i64].create().destroy()
+    },
+    )
+    test_constructor_failures("failed OnceMap construction releases storage", || {
+        OnceMap[i64, i64].create().destroy()
+    },
+    )
     test_repeated_follower_retries()
     require(
         "suite releases audited collection storage",
