@@ -45,7 +45,7 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
-        auto lowered = lower_analysis_file(analysis);
+        auto lowered = lower_analysis_file(analysis, {.emit_view_hir_jsonl = false});
         if (!lowered.ok()) {
             std::string message = "could not lower ViewHIR for " + entry.string();
             for (const auto& diagnostic : lowered.diagnostics)

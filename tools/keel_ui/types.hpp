@@ -24,6 +24,7 @@ struct StateCatalogResult {
 struct LowerOptions {
     bool emit_state_schemas = true;
     bool check_policy = true;
+    bool emit_view_hir_jsonl = true;
 };
 
 struct LowerResult {

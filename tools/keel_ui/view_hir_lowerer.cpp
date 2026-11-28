@@ -859,9 +859,11 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
             result.views.clear();
             return result;
         }
-        for (const auto& unit : result.views)
-            result.view_hir_jsonl += legacy_json(unit, result.state_catalog) + '\n';
-        if (result.views.empty()) result.view_hir_jsonl = result.state_catalog.catalog_jsonl;
+        if (opts.emit_view_hir_jsonl) {
+            for (const auto& unit : result.views)
+                result.view_hir_jsonl += legacy_json(unit, result.state_catalog) + '\n';
+            if (result.views.empty()) result.view_hir_jsonl = result.state_catalog.catalog_jsonl;
+        }
         return result;
     } catch (const std::runtime_error& error) {
         return invalid_analysis("invalid analysis JSON: " + std::string(error.what()));
