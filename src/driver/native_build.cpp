@@ -328,8 +328,7 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
             const auto reachable = dag.prune_and_schedule(evaluation.default_target);
             if (std::ranges::find(reachable, id) != reachable.end()) requested = evaluation.default_target;
         }
-    }
-    if (id == build::kInvalidStep || dag.steps()[id].native_sources.empty()) {
+    } else {
         std::vector<fs::path> paths;
         if (fs::is_directory(root / "native")) {
             for (const auto& file : fs::directory_iterator(root / "native")) {
@@ -338,11 +337,9 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
             }
         }
         if (!paths.empty()) {
-            if (id == build::kInvalidStep) {
-                build::BuildStep step;
-                step.target = domain.target_triple;
-                id = dag.add_step(std::move(step));
-            }
+            build::BuildStep step;
+            step.target = domain.target_triple;
+            id = dag.add_step(std::move(step));
             std::ranges::sort(paths);
             for (const auto& path : paths)
                 dag.add_native_source(id, {build::kInvalidStep, path.generic_string(), false}, {});

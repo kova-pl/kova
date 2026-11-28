@@ -180,9 +180,37 @@ test "native source on test artifact" {
     run([compiler, "test", root], work, env)
 
 
+def test_explicit_native_sources(work, env):
+    root = work / "explicit"
+    write(root / "keel.mod", '.{ name: "explicit", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    b.add_exe("app", b.path("src/main.keel"))
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("native/test.c")], ["-DTEST_ARTIFACT"])
+}
+""")
+    write(root / "src/main.keel", "fn main() -> i64 { return 0 }\n")
+    write(root / "native/test.c", """
+#ifndef TEST_ARTIFACT
+#error "this source belongs to the test artifact"
+#endif
+int test_value(void) { return 23; }
+""")
+    write(root / "checks/custom.keel", """
+extern "c" fn test_value() -> i32
+test "explicit native input" {
+    assert_eq(unsafe { test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    run([compiler, "test", root], work, env)
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    test_explicit_native_sources(work, env)
