@@ -340,10 +340,21 @@ void test_atomic_and_hash(const fs::path& root) {
     WorkspaceDirectoryIndex listing;
     check(listing.may_contain(source) && !listing.may_contain(source.parent_path() / "absent.keel"),
           "directory index provides positive and negative candidates");
-    const auto late = source.parent_path() / "late.keel";
-    write(late, "late");
-    check(!listing.may_contain(late) && WorkspaceDirectoryIndex{}.may_contain(late),
-          "all candidates in a directory share a single snapshot");
+    const auto alternate = source.parent_path() / "ONE.keel";
+    check(listing.may_contain(alternate) == fs::is_regular_file(alternate),
+          "case-mismatched candidates follow filesystem lookup");
+    fs::remove(source);
+    check(listing.may_contain(source) && !WorkspaceDirectoryIndex{}.may_contain(source),
+          "exact hits reuse the directory snapshot");
+}
+
+void test_case_insensitive_import(const Commands& cmd) {
+    const auto project = cmd.folder / "case-import";
+    write(project / "keel.mod", ".{ name: \"app\" }\n");
+    write(project / "src/main.keel", "package app\nimport helper\nfn main() -> i64 { return helper.value() }\n");
+    write(project / "src/Helper.keel", "package helper\npub fn value() -> i64 { return 0 }\n");
+    if (fs::is_regular_file(project / "src/helper.keel"))
+        cmd.keel({"check", project.string()});
 }
 
 void test_wasm_blob_repair(const fs::path& root) {
@@ -558,6 +569,7 @@ int main(int argc, char** argv) {
         const Environment scratch("KEEL_SCRATCH_DIR", commands.folder / "test-scratch");
         test_zones(commands);
         test_atomic_and_hash(commands.folder / "atomic");
+        test_case_insensitive_import(commands);
         test_wasm_blob_repair(commands.folder / "wasm-repair");
         test_split_dwarf_base(commands.folder / "split-dwarf");
         test_pack_and_virtual_tree(commands);

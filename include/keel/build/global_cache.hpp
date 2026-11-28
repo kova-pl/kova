@@ -148,8 +148,8 @@ void set_cache_workspace(const std::filesystem::path& workspace);
                                                      const std::filesystem::path& scratch);
 [[nodiscard]] std::string cache_zones_json(const CacheZones& zones, const CacheIoStats& stats = {});
 
-// Snapshot each queried directory once. Unknown entries remain candidates if
-// enumeration is unavailable. Callers still resolve symlinks for positive hits.
+// Snapshot each queried directory once. Confirm misses with the filesystem
+// when case-sensitive matching is uncertain. Callers still resolve symlinks.
 class WorkspaceDirectoryIndex {
 public:
     [[nodiscard]] bool may_contain(const std::filesystem::path& path);
@@ -158,6 +158,7 @@ private:
     struct Listing {
         std::set<std::filesystem::path> names;
         bool complete = false;
+        bool exact = false;
     };
     std::map<std::filesystem::path, Listing> directories_;
 };

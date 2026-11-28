@@ -277,14 +277,25 @@ bool WorkspaceDirectoryIndex::may_contain(const fs::path& path) {
     const auto [position, inserted] = directories_.try_emplace(parent);
     auto& listing = position->second;
     if (inserted) {
+        const auto dir = parent.empty() ? fs::path(".") : parent;
         std::error_code error;
-        fs::directory_iterator it(parent.empty() ? fs::path(".") : parent, error), end;
+        fs::directory_iterator it(dir, error), end;
+        const bool missing = error == std::errc::no_such_file_or_directory ||
+                             error == std::errc::not_a_directory;
         for (; !error && it != end; it.increment(error))
             listing.names.insert(it->path().filename());
-        listing.complete = !error || error == std::errc::no_such_file_or_directory ||
-                           error == std::errc::not_a_directory;
+        listing.complete = !error || missing;
+        listing.exact = missing;
+#if defined(_PC_CASE_SENSITIVE) && !defined(_WIN32)
+        if (!error) listing.exact = ::pathconf(dir.c_str(), _PC_CASE_SENSITIVE) == 1;
+#endif
     }
-    return !listing.complete || listing.names.contains(path.filename());
+    if (!listing.complete || listing.names.contains(path.filename())) return true;
+    if (listing.exact) return false;
+    ++cache_io_stats().stat_count;
+    std::error_code error;
+    return fs::symlink_status(path, error).type() != fs::file_type::not_found &&
+           error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory;
 }
 
 } // namespace keel::build
