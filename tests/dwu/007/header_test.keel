@@ -6,6 +6,9 @@ import std.archive.tar.{TarType, TarHeader, TarErr, TAR_BLOCK_BYTES, TAR_OCTAL_M
 import std.bytes.{ByteBuffer}
 import std.text.{repeat}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 fn require(condition: bool, message: String) -> void {
     if !condition {
         println(message)
@@ -111,6 +114,33 @@ fn test_checksum_rejection() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_encode_error_releases_block() -> Result[void, TarErr] {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let result = tar_encode_header(TarHeader {
+        path: "uid.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: TAR_OCTAL_MAX + 1,
+        gid: 0,
+        mtime: 0,
+    })
+    let rejected = match result {
+        Err(TarErr.InvalidSize) => true,
+        _ => false,
+    }
+    require(rejected, "oversized uid is rejected after block allocation")
+    require(unsafe { keel_rt_audit_live_handles() } == handles,
+        "failed header encode releases its heap handle",
+    )
+    require(unsafe { keel_rt_audit_live_bytes() } == bytes,
+        "failed header encode releases its backing bytes",
+    )
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_header_roundtrip() {
         Ok(_) => true,
@@ -128,7 +158,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth, "header test failed")
+    let fifth = match test_encode_error_releases_block() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth, "header test failed")
     println("dwu w1-007 header PASS")
     return 0
 }

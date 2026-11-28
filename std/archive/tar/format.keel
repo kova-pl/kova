@@ -468,6 +468,27 @@ pub fn tar_entry_paths_valid(path: String, link_path: String, kind: TarType) -> 
     }
 }
 
+fn tar_encode_header_block(
+    block: ByteBuffer,
+    header: TarHeader,
+    prefix: String,
+    name: String,
+) -> Result[void, TarErr] {
+    try tar_write_text(block, 0, 100, name)
+    try tar_write_number(block, 100, 8, header.mode)
+    try tar_write_number(block, 108, 8, header.uid)
+    try tar_write_number(block, 116, 8, header.gid)
+    try tar_write_number(block, 124, 12, header.size)
+    try tar_write_number(block, 136, 12, header.mtime)
+    try tar_reset_checksum(block)
+    try tar_set(block, 156, tar_type_flag(header.kind))
+    try tar_write_text(block, 157, 100, header.link_path)
+    try tar_write_magic(block)
+    try tar_write_text(block, 345, 155, prefix)
+    try tar_write_checksum(block)
+    return Ok(void)
+}
+
 pub fn tar_encode_header(header: TarHeader) -> Result[ByteBuffer, TarErr] {
     if !tar_valid_type_size(header.kind, header.size) {
         return Err(TarErr.InvalidSize)
@@ -478,19 +499,13 @@ pub fn tar_encode_header(header: TarHeader) -> Result[ByteBuffer, TarErr] {
     let split = try tar_ustar_path_parts(header.path)
     let parts = split orelse { return Err(TarErr.Unsupported) }
     let block = try tar_zero_block()
-    try tar_write_text(block, 0, 100, parts.1)
-    try tar_write_number(block, 100, 8, header.mode)
-    try tar_write_number(block, 108, 8, header.uid)
-    try tar_write_number(block, 116, 8, header.gid)
-    try tar_write_number(block, 124, 12, header.size)
-    try tar_write_number(block, 136, 12, header.mtime)
-    try tar_reset_checksum(block)
-    try tar_set(block, 156, tar_type_flag(header.kind))
-    try tar_write_text(block, 157, 100, header.link_path)
-    try tar_write_magic(block)
-    try tar_write_text(block, 345, 155, parts.0)
-    try tar_write_checksum(block)
-    return Ok(block)
+    match tar_encode_header_block(block, header, parts.0, parts.1) {
+        Ok(_) => { return Ok(block) },
+        Err(error) => {
+            block.destroy()
+            return Err(error)
+        },
+    }
 }
 
 pub fn tar_decode_header(block: ByteBuffer) -> Result[TarHeader, TarErr] {
