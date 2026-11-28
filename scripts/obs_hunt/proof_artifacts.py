@@ -1631,6 +1631,53 @@ def predictive_vc_id(kind: str, vc: Mapping[str, Any]) -> str:
     return f"{kind}:{hashlib.sha256(encoded).hexdigest()}"
 
 
+_PREDICTIVE_SMT_OPERATORS = {
+    "and": "and", "or": "or", "implies": "=>", "eq": "=", "lt": "<", "le": "<=",
+    "add": "+", "sub": "-", "not": "not", "ite": "ite",
+}
+
+
+def _predictive_smt_expr(expr: Sequence[Any], names: Mapping[str, str]) -> str:
+    op, *args = expr
+    if op == "v":
+        return names[args[0]]
+    if op == "int":
+        value = int(args[0])
+        return str(value) if value >= 0 else f"(- {-value})"
+    if op == "bool":
+        return "true" if args[0] else "false"
+    if op == "mul_const":
+        operand, coefficient, _ = _mul_const_parts(expr, "VCV1.expression")
+        operand_smt = _predictive_smt_expr(operand, names)
+        coefficient_smt = _predictive_smt_expr(["int", str(coefficient)], names)
+        return f"(* {operand_smt} {coefficient_smt})"
+    operator = _PREDICTIVE_SMT_OPERATORS.get(op)
+    if operator is None:
+        _fail("VCV1.expression", f"unsupported predictive SMT operator {op!r}")
+    return f"({operator} {' '.join(_predictive_smt_expr(arg, names) for arg in args)})"
+
+
+def predictive_smt_query(
+    vc: Mapping[str, Any], *, negate_goal: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """Emit the query stored in predictive hunter evidence."""
+    symbols = vc["symbols"]
+    # Preserve schedule order even when JSON serialization sorts symbol keys.
+    steps = [f"step_{index}" for index in range(len(symbols))]
+    ordered_symbols = steps if set(steps) == symbols.keys() else symbols
+    names = {name: f"s{index}" for index, name in enumerate(ordered_symbols)}
+    lines = ["(set-option :print-success false)", "(set-option :produce-models true)",
+             "(set-option :produce-unsat-cores true)", "(set-logic QF_LIA)"]
+    lines.extend(f"(declare-const {alias} {symbols[name]})" for name, alias in names.items())
+    for index, premise in enumerate(vc["premises"]):
+        assertion = _predictive_smt_expr(premise["expr"], names)
+        lines.append(f"(assert (! {assertion} :named a{index}))")
+    if negate_goal:
+        goal = _predictive_smt_expr(vc["goal"], names)
+        lines.append(f"(assert (! (not {goal}) :named negated_goal))")
+    return "\n".join([*lines, "(check-sat)", ""]), names
+
+
 def validate_capture_infeasibility(vc: Mapping[str, Any], capture: Any) -> None:
     """Bind infeasible full-schedule evidence to a predictive trace obligation."""
     path = "ResultV1.evidence.capture_feasibility"
@@ -1652,11 +1699,40 @@ def validate_capture_infeasibility(vc: Mapping[str, Any], capture: Any) -> None:
         if canonical_json(full[field]) != canonical_json(vc[field]):
             _fail(f"{path}.vc.{field}", "does not match the predictive obligation")
 
-    full_result = {
-        "version": 1, "vc_id": capture.get("vc_id"), "scope": "trace", "status": "infeasible",
-        "reason": "infeasible_capture_premises", "evidence": capture,
-    }
-    validate_result_evidence(full_result, full)
+    if capture.get("vc_id") != full["id"]:
+        _fail(f"{path}.vc_id", "does not match the full-capture VC ID")
+    _validate_solver_evidence(capture)
+    _require_evidence_status(capture, "feasibility", "unsat")
+    _validate_core_presence(capture, include_goal=False, vc=full)
+
+    query, _ = predictive_smt_query(full)
+    if capture.get("queries") != [query, query + "(get-unsat-core)\n"]:
+        _fail(f"{path}.queries", "does not match the full-capture feasibility and core queries")
+    transcripts = _require_array(capture.get("transcript"), f"{path}.transcript")
+    if len(transcripts) != 2:
+        _fail(f"{path}.transcript", "expected feasibility and core transcripts")
+    outputs = []
+    for index, transcript in enumerate(transcripts):
+        transcript_path = f"{path}.transcript[{index}]"
+        transcript = _require_object(transcript, transcript_path)
+        stdout, stderr = transcript.get("stdout"), transcript.get("stderr")
+        returncode = transcript.get("returncode")
+        if (
+            type(returncode) is not int or returncode != 0
+            or not isinstance(stderr, str) or stderr.strip()
+            or not isinstance(stdout, str)
+        ):
+            _fail(transcript_path, "expected a successful solver run with empty stderr")
+        outputs.append(stdout.strip())
+    if outputs[0] != "unsat":
+        _fail(f"{path}.transcript[0]", "expected an unsat feasibility result")
+    core = re.fullmatch(r"unsat\s+\(([\w\s]*)\)", outputs[1])
+    labels = [
+        "a" + label.removeprefix("rfc12_premise_")
+        for label in capture["unsat_core"]["assertions"]
+    ]
+    if core is None or core[1].split() != labels:
+        _fail(f"{path}.transcript[1]", "does not match the reported infeasibility core")
 
 
 def validate_result_evidence(

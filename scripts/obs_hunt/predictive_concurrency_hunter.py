@@ -20,9 +20,11 @@ import subprocess
 
 if __package__:
     from .proof_artifacts import ContractValidationError, predictive_vc_id, validate_capture_infeasibility
+    from .proof_artifacts import predictive_smt_query as _query
     from .trace_ingest import validate_trace
 else:
     from proof_artifacts import ContractValidationError, predictive_vc_id, validate_capture_infeasibility
+    from proof_artifacts import predictive_smt_query as _query
     from trace_ingest import validate_trace
 
 
@@ -391,36 +393,6 @@ class Schedule:
             if not position[suspended] < position[intervening] < position[write]:
                 return None
         return edges, {"blocked_tasks": waits, "send_outcomes": sends}
-
-
-_SMT_OPERATORS = {"and": "and", "or": "or", "implies": "=>", "eq": "=",
-                  "lt": "<", "le": "<=", "add": "+", "sub": "-", "not": "not", "ite": "ite"}
-
-
-def _smt(expr, names):
-    op, *args = expr
-    if op == "v":
-        return names[args[0]]
-    if op == "int":
-        value = int(args[0])
-        return str(value) if value >= 0 else f"(- {-value})"
-    if op == "bool":
-        return "true" if args[0] else "false"
-    if op == "mul_const":
-        return f"(* {_smt(args[0], names)} {_smt(['int', args[1]], names)})"
-    return f"({_SMT_OPERATORS[op]} {' '.join(_smt(arg, names) for arg in args)})"
-
-
-def _query(vc, *, negate_goal=False):
-    names = {name: f"s{index}" for index, name in enumerate(vc["symbols"])}
-    lines = ["(set-option :print-success false)", "(set-option :produce-models true)",
-             "(set-option :produce-unsat-cores true)", "(set-logic QF_LIA)"]
-    lines.extend(f"(declare-const {names[name]} {sort})" for name, sort in vc["symbols"].items())
-    for index, premise in enumerate(vc["premises"]):
-        lines.append(f"(assert (! {_smt(premise['expr'], names)} :named a{index}))")
-    if negate_goal:
-        lines.append(f"(assert (! (not {_smt(vc['goal'], names)}) :named negated_goal))")
-    return "\n".join([*lines, "(check-sat)", ""]), names
 
 
 @lru_cache(maxsize=None)

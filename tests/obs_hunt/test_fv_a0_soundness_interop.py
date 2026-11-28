@@ -565,17 +565,11 @@ class FrozenFormatInteropTests(unittest.TestCase):
             self.assertNotEqual(full_vc["id"], vc["id"])
             self.assertEqual(full_vc["origin"]["focus_event_ids"], [])
             self.assertEqual(full_vc["goal"], ["bool", True])
-            full_result = {
-                **result,
-                "vc_id": capture["vc_id"],
-                "status": "infeasible",
-                "evidence": capture,
-            }
-            proof_artifacts.validate_result_evidence(full_result, full_vc)
 
         # Exercise the public validator on the outer report after a JSON round trip.
-        outer = json.loads(json.dumps(reports[0]))
+        outer = json.loads(json.dumps(reports[0], sort_keys=True))
         vc, result = outer["vc"], outer["result"]
+        proof_artifacts.validate_result_evidence(result, vc)
         capture = result["evidence"]["capture_feasibility"]
         replacement = copy.deepcopy(capture["vc"])
         for premise in replacement["premises"]:
@@ -585,18 +579,24 @@ class FrozenFormatInteropTests(unittest.TestCase):
             replacement_result = vc_backends.check_vc(replacement, tempdir, z3_path=Z3_PATH)
         self.assertEqual(replacement_result["status"], "no_witness_within_bound")
         self.assertEqual(replacement_result["evidence"]["feasibility"]["status"], "sat")
-        with self.assertRaisesRegex(
-            proof_artifacts.ContractValidationError, r"ResultV1\.vc_id: does not match VCV1\.id"
+        for capture_id, error_field in (
+            (capture["vc_id"], "vc_id"),
+            (replacement["id"], "queries"),
         ):
-            proof_artifacts.validate_result_evidence(
-                {**result, "evidence": {"capture_feasibility": {**capture, "vc": replacement}}},
-                vc,
-            )
+            forged_capture = {**capture, "vc": replacement, "vc_id": capture_id}
+            with self.subTest(capture_id=capture_id), self.assertRaisesRegex(
+                proof_artifacts.ContractValidationError,
+                rf"capture_feasibility\.{error_field}:",
+            ):
+                proof_artifacts.validate_result_evidence(
+                    {**result, "evidence": {"capture_feasibility": forged_capture}}, vc,
+                )
 
         other, *_ = hunt_concurrency(dict(trace(*records), build_id="other-build"))
         other_input, *_ = hunt_concurrency(trace(*records), input_digest="0" * 64)
         other_bound, *_ = hunt_concurrency(trace(*records), max_events=65)
         wrong_core = {**capture["unsat_core"], "premise_ids": ["not-a-premise"]}
+        feasibility_run, core_run = capture["transcript"]
         for invalid in (
             {},
             {"capture_feasibility": {key: value for key, value in capture.items() if key != "vc_id"}},
@@ -607,6 +607,12 @@ class FrozenFormatInteropTests(unittest.TestCase):
             {"capture_feasibility": {**capture, "feasibility": {"status": "sat"}}},
             {"capture_feasibility": {**capture, "unsat_core": wrong_core}},
             {"capture_feasibility": {**capture, "solver": {}}},
+            {"capture_feasibility": {**capture, "transcript": [
+                {**feasibility_run, "stdout": "sat\n"}, core_run,
+            ]}},
+            {"capture_feasibility": {**capture, "transcript": [
+                feasibility_run, {**core_run, "stdout": "unsat\n(a999)\n"},
+            ]}},
         ):
             with self.subTest(evidence=invalid), self.assertRaises(proof_artifacts.ContractValidationError):
                 proof_artifacts.validate_result_evidence({**result, "evidence": invalid}, vc)
