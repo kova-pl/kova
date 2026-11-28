@@ -16,9 +16,14 @@ This directory validates the Kovar standard-library HPACK package in
 - Invalid indices, truncated blocks, post-field size updates, and size updates
   above the negotiated limit.
 - Decoded header-list limits for indexed, raw literal, and Huffman-coded fields.
+- Opaque octets in raw and Huffman literals, indexed fields, and indexed names.
 
 `HpackDecoder.create` defaults to a 64 KiB decoded header-list limit per block.
 `HpackDecoder.create_with_header_list_limit` takes a custom limit in bytes.
+Decoded fields own their name and value `Bytes`. Use `Bytes.to_str()` when a
+caller needs UTF-8 text, and `destroy_decoded_headers` to release the list.
+`HeaderField.new` accepts text and `HeaderField.from_bytes` borrows byte buffers
+for encoding. The dynamic table copies inserted fields into its own storage.
 
 ## Run
 

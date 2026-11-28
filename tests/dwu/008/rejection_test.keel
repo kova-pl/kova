@@ -1,14 +1,17 @@
 package dwu_008
 
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, BytesErr}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.http.hpack.{
     DynamicTable,
     HeaderField,
+    HeaderIndexing,
+    HeaderRepresentation,
     HpackDecoder,
     HpackEncoder,
     HpackErr,
     decode_integer,
+    destroy_decoded_headers,
     encode_indexed,
     encode_integer,
     encode_table_size_update,
@@ -29,7 +32,7 @@ fn reject_block(max_table_size: i64, wire: String, expected: HpackErr, label: St
     }
     match decoder.decode(block) {
         Ok(headers) => {
-            headers.destroy()
+            destroy_decoded_headers(headers)
             decoder.destroy()
             println("FAIL " ++ label ++ " unexpectedly decoded")
             assert_eq(0, 1)
@@ -143,18 +146,18 @@ fn check_block_rejections() -> void {
 
 fn check_resize_and_eviction() -> void {
     let mut table = DynamicTable.create(110)
-    table.add(HeaderField.new("aaaaaaaaaa", "bbbbbbbbbbbb"))
+    table.add(HeaderField.new("aaaaaaaaaa", "bbbbbbbbbbbb")) catch |_| { assert_eq(0, 1) }
     assert_eq(table.size(), 54)
-    table.add(HeaderField.new("cccccccccc", "dddddddddddd"))
+    table.add(HeaderField.new("cccccccccc", "dddddddddddd")) catch |_| { assert_eq(0, 1) }
     assert_eq(table.size(), 108)
-    table.add(HeaderField.new("eeeeeeeeee", "ffffffffffff"))
+    table.add(HeaderField.new("eeeeeeeeee", "ffffffffffff")) catch |_| { assert_eq(0, 1) }
     assert_eq(table.len(), 2)
     assert_eq(table.size(), 108)
     let oldest = table.dynamic_entry(63) orelse {
         assert_eq(0, 1)
         return
     }
-    assert_eq(oldest.name, "cccccccccc")
+    assert_eq(oldest.name.as_text() orelse "", "cccccccccc")
     table.set_max_size(30) catch |_| {
         assert_eq(0, 1)
         return
@@ -171,9 +174,9 @@ fn check_resize_and_eviction() -> void {
         assert_eq(0, 1)
         return
     }
-    table.add(HeaderField.new("keep", "me"))
+    table.add(HeaderField.new("keep", "me")) catch |_| { assert_eq(0, 1) }
     assert_eq(table.len(), 1)
-    table.add(oversized)
+    table.add(oversized) catch |_| { assert_eq(0, 1) }
     assert_eq(table.len(), 0)
     assert_eq(table.size(), 0)
     table.destroy()
@@ -189,7 +192,7 @@ fn check_resize_and_eviction() -> void {
     }
     assert_eq(empty.len(), 0)
     assert_eq(decoder.max_table_size(), 0)
-    empty.destroy()
+    destroy_decoded_headers(empty)
     let raise = hex_decode("3fe101") catch |_| {
         assert_eq(0, 1)
         return
@@ -200,7 +203,7 @@ fn check_resize_and_eviction() -> void {
     }
     assert_eq(still_empty.len(), 0)
     assert_eq(decoder.max_table_size(), 256)
-    still_empty.destroy()
+    destroy_decoded_headers(still_empty)
     decoder.destroy()
 
     let mut encoder = HpackEncoder.create(4096, false)
@@ -225,15 +228,15 @@ fn check_resize_and_eviction() -> void {
     println("resize and eviction PASS")
 }
 
-fn check_wrapped_eviction() -> void {
+fn check_repeated_eviction() -> void {
     let mut table = DynamicTable.create(132)
     let mut index = 0
     while index < 10 {
-        table.add(HeaderField.new("a", ""))
+        table.add(HeaderField.new("a", "")) catch |_| { assert_eq(0, 1) }
         index += 1
     }
-    table.add(HeaderField.new("b", ""))
-    table.add(HeaderField.new("c", ""))
+    table.add(HeaderField.new("b", "")) catch |_| { assert_eq(0, 1) }
+    table.add(HeaderField.new("c", "")) catch |_| { assert_eq(0, 1) }
     assert_eq(table.size(), 132)
     assert_eq(table.find_name("a") orelse 0, 64)
     table.set_max_size(66) catch |_| {
@@ -296,7 +299,7 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
         match decoder.decode(block_from_hex(wire)) {
             Err(error) => assert_eq(error == HpackErr.InvalidTableSizeUpdate, true),
             Ok(headers) => {
-                headers.destroy()
+                destroy_decoded_headers(headers)
                 assert_eq(0, 1)
             },
         }
@@ -307,10 +310,10 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
     let fields = try decoder.decode(block_from_hex("203fe11f82"))
     assert_eq(fields.len(), 1)
     assert_eq(decoder.max_table_size(), 4096)
-    fields.destroy()
+    destroy_decoded_headers(fields)
     let following = try decoder.decode(block_from_hex("82"))
     assert_eq(following.len(), 1)
-    following.destroy()
+    destroy_decoded_headers(following)
     decoder.destroy()
     return Ok(void)
 }
@@ -319,11 +322,11 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
     let mut indexed = HpackDecoder.create_with_header_list_limit(4096, 84)
     let exact = try indexed.decode(block_from_hex("8282"))
     assert_eq(exact.len(), 2)
-    exact.destroy()
+    destroy_decoded_headers(exact)
     match indexed.decode(block_from_hex("828282")) {
         Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
         Ok(headers) => {
-            headers.destroy()
+            destroy_decoded_headers(headers)
             assert_eq(0, 1)
         },
     }
@@ -335,7 +338,7 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
         match literals.decode(block_from_hex(wire)) {
             Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
             Ok(headers) => {
-                headers.destroy()
+                destroy_decoded_headers(headers)
                 assert_eq(0, 1)
             },
         }
@@ -343,24 +346,73 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
     }
     let literal = try literals.decode(block_from_hex("400161026263"))
     assert_eq(literal.len(), 1)
-    literal.destroy()
+    destroy_decoded_headers(literal)
     let dynamic = try literals.decode(block_from_hex("be"))
     assert_eq(dynamic.len(), 1)
-    dynamic.destroy()
+    destroy_decoded_headers(dynamic)
     literals.destroy()
 
     let mut huffman = HpackDecoder.create_with_header_list_limit(4096, 37)
     let decoded = try huffman.decode(block_from_hex("4001618300000f"))
     let field = decoded.get(0) orelse { return Err(HpackErr.InvalidIndex) }
-    assert_eq(field.value, "0000")
-    decoded.destroy()
+    assert_eq(wire_hex(field.value), "30303030")
+    destroy_decoded_headers(decoded)
     huffman.destroy()
 
     let mut zero = HpackDecoder.create_with_header_list_limit(4096, 0)
     let update_only = try zero.decode(block_from_hex("20"))
     assert_eq(update_only.len(), 0)
-    update_only.destroy()
+    destroy_decoded_headers(update_only)
     zero.destroy()
+    return Ok(void)
+}
+
+fn check_opaque_fields(huffman: bool) -> Result[void, HpackErr] {
+    let mut encoder = HpackEncoder.create(4096, huffman)
+    let mut decoder = HpackDecoder.create_with_header_list_limit(4096, 42)
+    let name = Bytes.from_str("x-opaque") catch |_| { return Err(HpackErr.BufferError) }
+    let value = block_from_hex("80ff").to_bytes() catch |_| { return Err(HpackErr.BufferError) }
+    let input: []HeaderField = [HeaderField.from_bytes(name, value)]
+    let wire = try encoder.encode(input)
+    name.destroy()
+    value.destroy()
+    if !huffman {
+        assert_eq(wire_hex(wire), "4008782d6f70617175650280ff")
+    }
+    let decoded = try decoder.decode(ByteString.from_bytes(wire))
+    wire.destroy()
+    let field = decoded.get(0) orelse { return Err(HpackErr.InvalidIndex) }
+    assert_eq(wire_hex(field.value), "80ff")
+    match field.value.to_str() {
+        Err(error) => assert_eq(error == BytesErr.InvalidText, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+
+    let repeated: []HeaderField = [HeaderField.from_bytes(field.name, field.value)]
+    let indexed = try encoder.encode(repeated)
+    assert_eq(wire_hex(indexed), "be")
+    let indexed_headers = try decoder.decode(ByteString.from_bytes(indexed))
+    indexed.destroy()
+    let indexed_field = indexed_headers.get(0) orelse { return Err(HpackErr.InvalidIndex) }
+    assert_eq(wire_hex(indexed_field.value), "80ff")
+    assert_eq(indexed_field.representation == HeaderRepresentation.Indexed, true)
+
+    let named = try encoder.encode_with_policy(repeated, HeaderIndexing.WithoutIndexing)
+    assert_eq((named.at(0) orelse 0) as i64, 15)
+    assert_eq((named.at(1) orelse 0) as i64, 47)
+    let named_headers = try decoder.decode(ByteString.from_bytes(named))
+    named.destroy()
+    let named_field = named_headers.get(0) orelse { return Err(HpackErr.InvalidIndex) }
+    assert_eq(wire_hex(named_field.name), "782d6f7061717565")
+    assert_eq(wire_hex(named_field.value), "80ff")
+    destroy_decoded_headers(named_headers)
+
+    encoder.destroy()
+    decoder.destroy()
+    assert_eq(wire_hex(field.value), "80ff")
+    assert_eq(wire_hex(indexed_field.value), "80ff")
+    destroy_decoded_headers(decoded)
+    destroy_decoded_headers(indexed_headers)
     return Ok(void)
 }
 
@@ -369,9 +421,11 @@ fn main() {
     check_huffman_rejections()
     check_block_rejections()
     check_resize_and_eviction()
-    check_wrapped_eviction()
+    check_repeated_eviction()
     check_encoder_size_updates() catch |_| { assert_eq(0, 1) }
     check_decoder_size_updates() catch |_| { assert_eq(0, 1) }
     check_header_list_limit() catch |_| { assert_eq(0, 1) }
+    check_opaque_fields(false) catch |_| { assert_eq(0, 1) }
+    check_opaque_fields(true) catch |_| { assert_eq(0, 1) }
     println("invalid-encoding corpus PASS")
 }

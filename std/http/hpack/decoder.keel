@@ -5,17 +5,16 @@ package std.http.hpack
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.text.{byte_len}
 
 pub const DEFAULT_MAX_HEADER_LIST_SIZE: i64 = 65536
 
 struct DecodedString {
-    text: String,
+    bytes: Bytes,
     next: i64,
 }
 
 struct DecodedLiteral {
-    field: HeaderField,
+    field: FieldBytes,
     next: i64,
 }
 
@@ -27,7 +26,10 @@ pub struct HpackDecoder {
 
 impl HpackDecoder {
     pub fn create(max_table_size: i64) -> HpackDecoder {
-        return HpackDecoder.create_with_header_list_limit(max_table_size, DEFAULT_MAX_HEADER_LIST_SIZE)
+        return HpackDecoder.create_with_header_list_limit(
+            max_table_size,
+            DEFAULT_MAX_HEADER_LIST_SIZE,
+        )
     }
 
     // The per-block limit counts 32 bytes plus the name and value bytes of each field.
@@ -74,24 +76,9 @@ impl HpackDecoder {
             if encoded.value > max_len {
                 return Err(HpackErr.HeaderListTooLarge)
             }
-            let raw = Bytes.with_capacity(encoded.value) catch |_| { return Err(HpackErr.BufferError) }
-            let mut cursor = encoded.next
-            while cursor < end {
-                let byte = block.at(cursor) orelse {
-                    raw.destroy()
-                    return Err(HpackErr.Truncated)
-                }
-                raw.push_byte(byte) catch |_| {
-                    raw.destroy()
-                    return Err(HpackErr.BufferError)
-                }
-                cursor += 1
-            }
-            raw
+            try copy_byte_range(block, encoded.next, end)
         }
-        defer { bytes.destroy() }
-        let text = bytes.to_str() catch |_| { return Err(HpackErr.InvalidFieldText) }
-        return Ok(DecodedString { text: text, next: end })
+        return Ok(DecodedString { bytes: bytes, next: end })
     }
 
     fn decode_literal(self, block: ByteString, offset: i64, prefix_bits: i64, remaining: i64)
@@ -101,23 +88,29 @@ impl HpackDecoder {
         let name = if name_index.value == 0 {
             let literal = try self.decode_string(block, cursor, remaining)
             cursor = literal.next
-            literal.text
+            literal.bytes
         } else {
             let resolved = self.table.header(name_index.value) orelse { return Err(HpackErr.InvalidIndex) }
-            resolved.name
+            if resolved.name.len() > remaining {
+                return Err(HpackErr.HeaderListTooLarge)
+            }
+            try copy_byte_range(resolved.name, 0, resolved.name.len())
         }
-        let name_size = byte_len(name)
-        if name_size > remaining {
-            return Err(HpackErr.HeaderListTooLarge)
+        let value = self.decode_string(block, cursor, remaining - name.len()) catch |error| {
+            name.destroy()
+            return Err(error)
         }
-        let value = try self.decode_string(block, cursor, remaining - name_size)
         return Ok(DecodedLiteral {
-            field: HeaderField { name: name, value: value.text },
+            field: FieldBytes { name: name, value: value.bytes },
             next: value.next,
         })
     }
 
-    fn decode_fields(mut self, block: ByteString, output: Vec[DecodedHeader]) -> Result[void, HpackErr] {
+    fn decode_fields(
+        mut self,
+        block: ByteString,
+        output: Vec[DecodedHeader],
+    ) -> Result[void, HpackErr] {
         let mut offset = 0
         let mut remaining = self.max_header_list_size
         while offset < block.len() {
@@ -143,7 +136,11 @@ impl HpackDecoder {
             let field = if (first & 128) != 0 {
                 let index = try decode_integer(block, offset, 7)
                 offset = index.next
-                self.table.header(index.value) orelse { return Err(HpackErr.InvalidIndex) }
+                let indexed = self.table.header(index.value) orelse { return Err(HpackErr.InvalidIndex) }
+                if header_field_size(indexed) > remaining {
+                    return Err(HpackErr.HeaderListTooLarge)
+                }
+                try FieldBytes.copy(indexed)
             } else {
                 let prefix_bits = if (first & 64) != 0 {
                     representation = HeaderRepresentation.IncrementalIndexing
@@ -161,21 +158,25 @@ impl HpackDecoder {
                 literal.field
             }
 
-            let size = header_field_size(field)
-            if size > remaining {
-                return Err(HpackErr.HeaderListTooLarge)
+            remaining -= header_field_size(field.view())
+            if !output.try_reserve(output.len() + 1) {
+                field.destroy()
+                return Err(HpackErr.BufferError)
             }
-            remaining -= size
-            output.push(DecodedHeader { name: field.name, value: field.value, representation: representation })
+            output.push(DecodedHeader {
+                name: field.name,
+                value: field.value,
+                representation: representation,
+            })
             if representation == HeaderRepresentation.IncrementalIndexing {
-                self.table.add(field)
+                try self.table.add(field.view())
             }
         }
         return Ok(void)
     }
 
-    // Decode one complete header block. Dynamic table size updates are accepted
-    // only before the first header field, as required by RFC 7541 section 4.2.
+    // Decode one complete header block. Release the result with destroy_decoded_headers.
+    // After an error, discard the compression context with the HTTP/2 connection.
     pub fn decode(mut self, block: ByteString) -> Result[Vec[DecodedHeader], HpackErr] {
         if self.required_update_max >= 0 {
             let first = (block.at(0) orelse 0) as i64
@@ -183,15 +184,15 @@ impl HpackDecoder {
                 return Err(HpackErr.InvalidTableSizeUpdate)
             }
         }
-        let output = Vec[DecodedHeader].create()
+        let output = Vec[DecodedHeader].try_owned_with_capacity(0) orelse { return Err(HpackErr.BufferError) }
         self.decode_fields(block, output) catch |error| {
-            output.destroy()
+            destroy_decoded_headers(output)
             return Err(error)
         }
         return Ok(output)
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(mut self) -> void {
         self.table.destroy()
     }
 }
