@@ -54,6 +54,9 @@ for name in addr_test socket_test error_test; do
     fi
     case $(uname -s) in
         Darwin)
+            printf 'DWU 041 Unix errors (optimized)\n'
+            TMPDIR="$work" "$compiler" build tests/dwu/041/error_test.keel -O2 -o "$work/error_test_opt"
+            DWU041_TMPDIR="$socket_work" "$work/error_test_opt"
             "${CC:-cc}" -dynamiclib tests/dwu/041/staging_faults.c -o "$work/faults.dylib"
             preload="DYLD_INSERT_LIBRARIES=$work/faults.dylib"
             ;;
