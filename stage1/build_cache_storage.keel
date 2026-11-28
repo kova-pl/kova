@@ -1,0 +1,335 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+
+const BUILD_PACK_START: i64 = 64
+const BUILD_PACK_FOOTER: i64 = 92
+const BUILD_CACHE_MAX_FILE: i64 = 2147483647
+
+fn build_pack_uint(data: i64, offset: i64, width: i64) -> i64 {
+    let mut value = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | build_byte(data, offset + i)
+    }
+    return value
+}
+
+fn build_append_uint(out: i64, value: i64, width: i64) -> bool {
+    let mut i = 0
+    while i < width {
+        if unsafe { keel_bytes_push(out, (value >> (8 * i)) & 255) } == 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_append_padding(out: i64, size: i64) -> bool {
+    let mut i = 0
+    while i < size {
+        if unsafe { keel_bytes_push(out, 0) } == 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_shareable_path(path: String) -> bool {
+    let length = str_len(path)
+    let slash = build_find_byte(path, 47, 0)
+    if length > 4096 || slash == length || build_ends(path, "/") ||
+        !build_one_of(str_slice(path, 0, slash), "cas|ac|early|frontend-v1|lib|rt") { return false }
+    let mut i = slash + 1
+    while i < length {
+        let end = build_find_byte(path, 47, i)
+        let component = str_slice(path, i, end)
+        if i == end || build_ends(component, ".") || build_ends(component, " ") ||
+            build_ends(component, ".tmp") || build_ends(component, ".tmp.o") { return false }
+        while i < end {
+            let byte = str_at(path, i)
+            if byte < 32 || byte == 127 || byte == 92 || byte == 58 || byte == 34 ||
+                byte == 124 || byte == 60 || byte == 62 || byte == 63 || byte == 42 { return false }
+            i += 1
+        }
+        i = end + 1
+    }
+    return true
+}
+
+fn build_cache_walk(root: String, relative: String, files: i64) -> String {
+    let listing = build_read_directory(build_path(root, relative))
+    if !str_eq(listing.error, "") { return listing.error }
+    let mut i = 0
+    while i < svec_len(listing.names) {
+        let path = build_path(relative, svec_get(listing.names, i))
+        if build_shareable_path(path) {
+            let kind = build_file_stat(build_path(root, path)).kind
+            if kind == 1 { build_sorted_insert(files, path) }
+            if kind == 2 {
+                let error = build_cache_walk(root, path, files)
+                if !str_eq(error, "") { return error }
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_shareable_files(root: String) -> BuildDirectory {
+    let paths = svec_new()
+    let dirs = build_strings("cas ac early frontend-v1 lib rt", 32)
+    let mut i = 0
+    while i < svec_len(dirs) {
+        let slot = svec_get(dirs, i)
+        if build_file_stat(build_path(root, slot)).kind == 2 {
+            let error = build_cache_walk(root, slot, paths)
+            if !str_eq(error, "") { return BuildDirectory { names: paths, error: error } }
+        }
+        i += 1
+    }
+    return BuildDirectory { names: paths, error: "" }
+}
+
+struct BuildCachePack {
+    data: i64,
+    names: i64,
+    ranges: i64,
+    store: i64,
+    archive_size: i64,
+    error: String,
+}
+
+fn build_pack_failure(data: i64, error: String) -> BuildCachePack {
+    build_bytes_drop(data)
+    return BuildCachePack { data: 0, names: 0, ranges: 0, store: 0, archive_size: 0, error: error }
+}
+
+fn build_open_pack(path: String) -> BuildCachePack {
+    let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+    if data == 0 { return build_pack_failure(data, "cannot open cache pack " ++ path) }
+    let size = build_bytes_len(data)
+    let footer = size - BUILD_PACK_FOOTER
+    if footer < BUILD_PACK_START || !str_eq(build_byte_text(data, 0, 4), "KPK1") ||
+        !str_eq(build_byte_text(data, size - 4, size), "KEND") {
+        return build_pack_failure(data, "invalid KPK1 envelope")
+    }
+    let toc = build_pack_uint(data, footer, 8)
+    let length = build_pack_uint(data, footer + 8, 8)
+    let archive = build_pack_uint(data, footer + 16, 8)
+    if toc < BUILD_PACK_START || toc > footer || length != footer - toc ||
+        length > 134217728 || archive < 0 || archive > toc - BUILD_PACK_START {
+        return build_pack_failure(data, "invalid KPK1 table bounds")
+    }
+    let table = unsafe { keel_bytes_slice_owned(data, toc, footer) }
+    if table == 0 { return build_pack_failure(data, "cannot allocate KPK1 table") }
+    let digest = build_blake3(table)
+    build_bytes_drop(table)
+    if !str_eq(digest, build_byte_text(data, footer + 24, footer + 88)) {
+        return build_pack_failure(data, "invalid KPK1 table checksum")
+    }
+
+    let names = svec_new()
+    let store = svec_new()
+    let ranges = ivec_new()
+    let mut cur = toc
+    while cur < footer {
+        if footer - cur < 88 { return build_pack_failure(data, "truncated KPK1 entry") }
+        let name_size = build_pack_uint(data, cur, 8)
+        let offset = build_pack_uint(data, cur + 8, 8)
+        let count = build_pack_uint(data, cur + 16, 8)
+        if name_size <= 0 || name_size > footer - cur - 88 || offset < BUILD_PACK_START ||
+            offset > toc || offset % 64 != 0 || count < 0 || count > toc - offset {
+            return build_pack_failure(data, "invalid KPK1 entry bounds")
+        }
+        let name = build_byte_text(data, cur + 88, cur + 88 + name_size)
+        let entry_digest = build_byte_text(data, cur + 24, cur + 88)
+        if (!str_eq(name, "base-tree.manifest") && !build_shareable_path(name)) ||
+            build_string_index(names, name) >= 0 || !build_hex_digest(entry_digest, 64) {
+            return build_pack_failure(data, "invalid or duplicate KPK1 entry " ++ name)
+        }
+        let _name = svec_push(names, name)
+        let _digest = svec_push(store, entry_digest)
+        let _offset = ivec_push(ranges, offset)
+        let _size = ivec_push(ranges, count)
+        cur += 88 + name_size
+    }
+    return BuildCachePack { data: data, names: names, ranges: ranges, store: store, archive_size: archive, error: "" }
+}
+
+fn build_pack_find(pack: BuildCachePack, name: String, verify: bool) -> i64 {
+    if !str_eq(pack.error, "") { return 0 }
+    let index = build_string_index(pack.names, name)
+    if index < 0 { return 0 }
+    let offset = ivec_get(pack.ranges, index * 2)
+    let size = ivec_get(pack.ranges, index * 2 + 1)
+    let data = unsafe { keel_bytes_slice_owned(pack.data, offset, offset + size) }
+    if data != 0 && verify && !str_eq(build_blake3(data), svec_get(pack.store, index)) {
+        build_bytes_drop(data)
+        return 0
+    }
+    return data
+}
+
+fn build_pack_archive(pack: BuildCachePack) -> i64 {
+    if pack.data == 0 { return 0 }
+    return unsafe { keel_bytes_slice_owned(pack.data, 64, 64 + pack.archive_size) }
+}
+
+fn build_close_pack(pack: BuildCachePack) {
+    build_bytes_drop(pack.data)
+}
+
+fn build_archive_field(text: String, width: i64) -> String {
+    let out = buf_new()
+    buf_push_str(out, text)
+    let mut len = str_len(text)
+    while len < width {
+        buf_push_byte(out, 32)
+        len += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_pack_write_text(file: i64, text: String) -> bool {
+    let bytes = unsafe { keel_bytes_from_str_owned(text) }
+    if bytes == 0 { return false }
+    let ok = build_write_all(file, bytes)
+    build_bytes_drop(bytes)
+    return ok
+}
+
+fn build_pack_write_zeros(file: i64, length: i64) -> bool {
+    let bytes = unsafe { keel_bytes_create_owned(length) }
+    if bytes == 0 { return false }
+    unsafe { keel_bytes_commit(bytes, length) }
+    let ok = build_write_all(file, bytes)
+    build_bytes_drop(bytes)
+    return ok
+}
+
+fn build_pack_entry(file: i64, toc: i64, name: String, data: i64, position: i64) -> bool {
+    let digest = build_blake3(data)
+    return build_append_uint(toc, str_len(name), 8) &&
+        build_append_uint(toc, position, 8) && build_append_uint(toc, build_bytes_len(data), 8) &&
+        unsafe { keel_bytes_append_str(toc, digest) } != 0 &&
+        unsafe { keel_bytes_append_str(toc, name) } != 0 && build_write_all(file, data)
+}
+
+fn build_pack_body(file: i64, hot: String, files: i64, tree: String, table: i64) -> String {
+    if !build_pack_write_text(file, "KPK1") || !build_pack_write_zeros(file, 60) ||
+        !build_pack_write_text(file, "!<arch>\n") { return "cannot write cache pack header" }
+    let mut position = 72
+    let mut archive = 0
+    let mut pass = 0
+    while pass < 2 {
+        let mut i = 0
+        while i < svec_len(files) {
+            let name = svec_get(files, i)
+            let object = build_ends(name, ".o")
+            if object == (pass == 0) {
+                let data = build_read_file(build_path(hot, name), BUILD_CACHE_MAX_FILE)
+                if data == 0 { return "cannot read pack member " ++ name }
+                let count = build_bytes_len(data)
+                let mut ok = true
+                if object {
+                    let parent = build_parent(name)
+                    let member = build_tail(name, str_len(parent) + 1)
+                    let padding = (64 - (position + 60 + str_len(member)) % 64) % 64
+                    let member_size = str_len(member) + padding
+                    let header = build_archive_field("#1/" ++ i64_text(member_size), 16) ++
+                        "0           0     0     100644  " ++ build_archive_field(i64_text(member_size + count), 10) ++ "`\n"
+                    ok = build_pack_write_text(file, header) && build_pack_write_text(file, member) &&
+                        build_pack_write_zeros(file, padding)
+                    position += 60 + member_size
+                } else {
+                    let padding = (64 - position % 64) % 64
+                    ok = build_pack_write_zeros(file, padding)
+                    position += padding
+                }
+                ok = ok && build_pack_entry(file, table, name, data, position)
+                build_bytes_drop(data)
+                if !ok { return "cannot write pack member " ++ name }
+                position += count
+                if object && position % 2 != 0 {
+                    if !build_pack_write_text(file, "\n") { return "cannot pad archive member" }
+                    position += 1
+                }
+            }
+            i += 1
+        }
+        if pass == 0 { archive = position - 64 }
+        pass += 1
+    }
+
+    let padding = (64 - position % 64) % 64
+    position += padding
+    let manifest = unsafe { keel_bytes_from_str_owned(tree) }
+    if manifest == 0 { return "cannot allocate base tree manifest" }
+    let ok = build_pack_write_zeros(file, padding) && build_pack_entry(file, table, "base-tree.manifest", manifest, position)
+    position += build_bytes_len(manifest)
+    build_bytes_drop(manifest)
+    if !ok || !build_write_all(file, table) { return "cannot write pack table" }
+
+    let footer = unsafe { keel_bytes_create_owned(92) }
+    if footer == 0 { return "cannot allocate pack footer" }
+    let digest = build_blake3(table)
+    let written = build_append_uint(footer, position, 8) &&
+        build_append_uint(footer, build_bytes_len(table), 8) &&
+        build_append_uint(footer, archive, 8) && unsafe { keel_bytes_append_str(footer, digest ++ "KEND") } != 0 &&
+        build_write_all(file, footer)
+    build_bytes_drop(footer)
+    if !written { return "cannot write pack footer" }
+    return ""
+}
+
+fn build_seal_pack(zones: BuildCacheZones, destination: String, tree: String) -> String {
+    let files = build_shareable_files(zones.hot_exec)
+    if !str_eq(files.error, "") { return files.error }
+    let table = unsafe { keel_bytes_create_owned(4096) }
+    if table == 0 { return "cannot allocate cache pack table" }
+    let temp = build_cache_temp(destination, 292)
+    let mut error = temp.error
+    if str_eq(error, "") { error = build_pack_body(temp.file, zones.hot_exec, files.names, tree, table) }
+    build_bytes_drop(table)
+    if !str_eq(error, "") {
+        build_cache_temp_discard(temp)
+        return error
+    }
+    return build_cache_commit(temp, destination, true)
+}
+
+fn build_base_packs(zones: BuildCacheZones) -> i64 {
+    let packs = svec_new()
+    let mut i = 0
+    while i < svec_len(zones.bases) {
+        let path = svec_get(zones.bases, i)
+        let kind = build_file_stat(path).kind
+        if kind == 1 && build_ends(path, ".kpk") { let _pack = svec_push(packs, path) }
+        if kind == 2 {
+            let listing = build_read_directory(path)
+            let mut j = 0
+            while j < svec_len(listing.names) {
+                let name = svec_get(listing.names, j)
+                if build_ends(name, ".kpk") { let _pack = svec_push(packs, build_path(path, name)) }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return packs
+}
+
+fn build_base_lookup(packs: i64, name: String) -> i64 {
+    let mut i = 0
+    while i < svec_len(packs) {
+        let pack = build_open_pack(svec_get(packs, i))
+        let data = build_pack_find(pack, name, true)
+        build_close_pack(pack)
+        if data != 0 { return data }
+        i += 1
+    }
+    return 0
+}
