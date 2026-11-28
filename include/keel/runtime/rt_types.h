@@ -111,6 +111,23 @@ int64_t keel_cold_err_live_count(void);
 int64_t keel_buf_new(void);
 void keel_buf_push_byte(int64_t h, int64_t ch);
 void keel_buf_push_str(int64_t h, const char* s);
+/* Borrow text through end bytes, without requiring a terminator. */
+void keel_buf_push_text_slice(int64_t h, const char* text, int64_t start, int64_t end);
+/* The address is valid until the next buffer write or free. */
+int64_t keel_buf_data_address(int64_t h);
+/* Reserve aligned caller storage immediately before the buffer handle.
+ * Free with the same prefix size. */
+int64_t keel_buf_new_with_prefix(int64_t bytes);
+void keel_buf_free_with_prefix(int64_t h, int64_t bytes);
+void keel_buf_reset(int64_t h);
+/* Consume validated UTF-8 bytes and store the String value in buffer storage.
+ * The returned address is valid until the next write or free. */
+int64_t keel_buf_take_text_value(int64_t h);
+/* Borrow a keel_str_t at value_address for the duration of this append. */
+void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key);
+/* Scan UTF-8 JSON content through the first quote or backslash.
+ * Return -1 at EOF or -2 for invalid content. */
+int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos);
 void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
 size_t keel_buf_byte_len(int64_t h);
 void keel_buf_push_i64(int64_t h, int64_t v);

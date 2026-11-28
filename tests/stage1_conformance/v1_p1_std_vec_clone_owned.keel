@@ -1,0 +1,84 @@
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+@align(64)
+struct Wide {
+    value: i64,
+}
+
+fn clone_values() -> Option[Vec[i64]] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    return with (mem: arena) {
+        let source = Vec[i64].with_capacity(16)
+        source.push(10)
+        source.push(20)
+        let copy = source.try_clone_owned() orelse { return None }
+        assert_msg(!copy.is_arena_backed(), "clone storage is owned")
+        assert_eq(copy.len(), 2)
+        assert_eq(copy.capacity(), 2)
+        assert_msg(copy.set(0, 30), "write to the clone")
+        assert_eq(source[0], 10)
+        source.clear()
+        Some(copy)
+    }
+}
+
+fn main() -> i64 {
+    let copy = clone_values() orelse { return 1 }
+    defer copy.destroy()
+    assert_eq(copy[0], 30)
+    assert_eq(copy[1], 20)
+    copy.push(40)
+    assert_eq(copy[2], 40)
+    assert_msg(copy.get(-1).is_none() && copy.get(3).is_none(), "checked reads reject invalid indices")
+    assert_msg(!copy.set(-1, 0) && !copy.set(3, 0), "checked writes reject invalid indices")
+
+    let mut unique = copy
+    unique[1] = unique[1] + 2
+    let reader = unique
+    assert_eq(reader[1], 22)
+    assert_eq(copy[1], 22)
+
+    let source = Vec[String].with_capacity(10)
+    defer source.destroy()
+    let empty = source.try_clone_owned() orelse { return 1 }
+    defer empty.destroy()
+    assert_msg(empty.is_empty(), "empty clone")
+    assert_eq(empty.capacity(), 0)
+    let inline = "abcdefghijklmnopqrst" ++ "uvw"
+    source.push(inline)
+    source.push(inline ++ "xyz")
+    let strings = source.try_clone_owned() orelse { return 1 }
+    defer strings.destroy()
+    assert_msg(strings[0] == inline, "inline String survives bulk copy")
+    assert_msg(strings[1] == "abcdefghijklmnopqrstuvwxyz", "long String survives bulk copy")
+
+    let wide = Vec[Wide].with_capacity(2)
+    defer wide.destroy()
+    wide.push(Wide { value: 17 })
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed = wide.try_clone_owned()
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(failed.is_none(), "allocation failure preserves the source")
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(wide[0].value, 17)
+    let aligned = wide.try_clone_owned() orelse { return 1 }
+    aligned.push(Wide { value: 29 })
+    assert_eq(aligned[0].value, 17)
+    assert_eq(aligned[1].value, 29)
+    aligned.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    println("owned Vec bulk copy ok")
+    return 0
+}

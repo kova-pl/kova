@@ -47,19 +47,11 @@ impl JsonNode {
         if self.data.kind != JsonKind.String {
             return Err(JsonPathError { path: self.path, offset: start, reason: "expected string" })
         }
-        let buffer = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buffer) } }
-        let input = JsonInput.open(self.source)
-        let mut pos = start + 1
-        while pos < self.data.span.end - 1 {
-            let scalar = json_string_char(input, pos)
-            if scalar.code == 0 {
-                return Err(JsonPathError { path: self.path, offset: pos, reason: "string contains NUL" })
-            }
-            json_push_scalar(buffer, scalar.code)
-            pos = scalar.end
+        let decoded = json_decode_string(JsonInput.open(self.source), self.source, start)
+        if decoded.end != self.data.span.end {
+            return Err(JsonPathError { path: self.path, offset: start, reason: "invalid string" })
         }
-        return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+        return Ok(decoded.value)
     }
 }
 
@@ -159,12 +151,8 @@ fn json_path_index(segment: String) -> Option[i64] {
 }
 
 fn json_object_path_member(source: String, data: JsonData, name: String) -> []mut JsonMember {
-    let buffer = unsafe { keel_buf_new() }
-    json_builder_require(buffer != 0, "out of memory looking up a JSON path")
-    defer { unsafe { keel_buf_free(buffer) } }
-    json_push_escaped(buffer, name)
-    let key = unsafe { keel_buf_as_str(buffer) }
-    return json_member(source, data.children, key, JsonSpan { start: 0, end: unsafe { keel_str_byte_len(key) } })
+    let key = JsonInput.open(name)
+    return json_find_member(JsonInput.open(source), data.children, key, JsonSpan { start: 0, end: key.size }, false)
 }
 
 fn json_array_path_member(data: JsonData, index: i64) -> []mut JsonMember {
@@ -234,31 +222,25 @@ fn json_lookup_dot(source: String, root: JsonData, path: String) -> Result[Optio
 }
 
 fn json_pointer_segment(path: String, start: i64, end: i64) -> Result[String, JsonDecodeErr] {
+    let mut pos = start
+    while pos < end && unsafe { keel_str_byte_at(path, pos) } != 126 { pos += 1 }
+    if pos == end { return Ok(unsafe { keel_str_slice_cstr(path, start, end) }) }
+
     let buffer = unsafe { keel_buf_new() }
     json_builder_require(buffer != 0, "out of memory decoding a JSON pointer")
     defer { unsafe { keel_buf_free(buffer) } }
-    let mut pos = start
+    unsafe { keel_buf_push_text_slice(buffer, path, start, pos) }
     while pos < end {
-        let ch = unsafe { keel_str_byte_at(path, pos) }
-        if ch == 126 {
-            if pos + 1 >= end {
-                return Err(JsonDecodeErr.InvalidSyntax)
-            }
-            let escaped = unsafe { keel_str_byte_at(path, pos + 1) }
-            if escaped == 48 {
-                unsafe { keel_buf_push_byte(buffer, 126) }
-            } else if escaped == 49 {
-                unsafe { keel_buf_push_byte(buffer, 47) }
-            } else {
-                return Err(JsonDecodeErr.InvalidSyntax)
-            }
-            pos += 2
-        } else {
-            unsafe { keel_buf_push_byte(buffer, ch) }
-            pos += 1
-        }
+        if pos + 1 >= end { return Err(JsonDecodeErr.InvalidSyntax) }
+        let escaped = unsafe { keel_str_byte_at(path, pos + 1) }
+        if escaped != 48 && escaped != 49 { return Err(JsonDecodeErr.InvalidSyntax) }
+        unsafe { keel_buf_push_byte(buffer, if escaped == 48 { 126 } else { 47 }) }
+        let run = pos + 2
+        pos = run
+        while pos < end && unsafe { keel_str_byte_at(path, pos) } != 126 { pos += 1 }
+        unsafe { keel_buf_push_text_slice(buffer, path, run, pos) }
     }
-    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
 
 fn json_lookup_pointer(source: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
