@@ -393,7 +393,7 @@ int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
                  const ProjectImportContext& project = {}, std::string_view stage1_kir = {},
                  const WasmSplitBuild* split = nullptr, const NativeProject* native = nullptr,
-                 build::StepId selected = build::kInvalidStep);
+                 build::StepId selected = build::kInvalidStep, bool finish_script = false);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
 int run_dev_cli(int argc, char** argv);
@@ -690,7 +690,7 @@ struct ProjectEntry {
 };
 
 void evaluate_project_build(const Options& options, const fs::path& root, NativeProject& native,
-                            build::BuildOptions& build_options) {
+                            build::BuildOptions& build_options, const NativeBuild::Compile& compile) {
     build::StepDag dag;
     build::BuildEvalResult evaluation;
     std::string error;
@@ -702,14 +702,14 @@ void evaluate_project_build(const Options& options, const fs::path& root, Native
     source << input.rdbuf();
     if (!input || !domain.evaluate(source.str(), native.manifest, dag, build_options, evaluation, error))
         throw std::runtime_error(error.empty() ? "cannot read build.keel" : error);
-    native.script = std::make_unique<NativeBuild>(root, fs::path{}, std::move(dag), std::move(evaluation));
+    native.script = std::make_unique<NativeBuild>(root, fs::path{}, std::move(dag), std::move(evaluation), compile);
 }
 
 std::vector<ProjectInput> script_test_inputs(const Options& options, const fs::path& root,
-                                             NativeProject& native) {
+                                             NativeProject& native, const NativeBuild::Compile& compile) {
     if (!fs::is_regular_file(root / "build.keel")) return {};
     build::BuildOptions build_options;
-    evaluate_project_build(options, root, native, build_options);
+    evaluate_project_build(options, root, native, build_options, compile);
     auto& script = *native.script;
     std::vector<ProjectInput> tests;
     for (const auto& step : script.dag.steps()) {
@@ -720,11 +720,12 @@ std::vector<ProjectInput> script_test_inputs(const Options& options, const fs::p
 }
 
 ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
-                                   NativeProject& native, const build::DefaultStepDag& layout) {
+                                   NativeProject& native, const build::DefaultStepDag& layout,
+                                   const NativeBuild::Compile& compile) {
     ProjectEntry entry;
     if (fs::exists(root / "build.keel") && !options.eject_build) {
         build::BuildOptions build_options;
-        evaluate_project_build(options, root, native, build_options);
+        evaluate_project_build(options, root, native, build_options, compile);
         auto& script = *native.script;
         const auto& evaluation = script.evaluation;
         if (options.build_help) {
@@ -776,8 +777,21 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     if (!options.wasm_split_plan.empty()) options.wasm_split_plan = fs::absolute(options.wasm_split_plan).string();
     fs::current_path(root);
     const auto layout = build::synthesize_default_dag(".", mod);
+    const NativeBuild::Compile compile = [&](const auto& artifact, const auto& source, const auto& output) {
+        Options prerequisite;
+        prerequisite.command = Options::Command::Build;
+        prerequisite.input_path = source.string();
+        prerequisite.output_path = output.string();
+        prerequisite.output_specified = true;
+        prerequisite.target_triple = artifact.target;
+        prerequisite.opt_level = native_artifact_opt_level(artifact);
+        prerequisite.shared_library = artifact.shared_library;
+        prerequisite.static_library = artifact.kind == build::StepKind::CompileLib && !artifact.shared_library;
+        if (execute_impl(prerequisite, &overlay, build::WasmChunkMode::Single, project, {}, nullptr, &native, artifact.id) != 0)
+            throw std::runtime_error("failed to compile build prerequisite " + artifact.name);
+    };
     if (options.command == Options::Command::Test) {
-        auto tests = script_test_inputs(options, ".", native);
+        auto tests = script_test_inputs(options, ".", native, compile);
         if (tests.empty()) {
             for (const auto& test : layout.test_files) tests.push_back({test});
         }
@@ -790,7 +804,7 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
         }
         return result;
     }
-    const auto entry = resolve_project_entry(options, ".", native, layout);
+    const auto entry = resolve_project_entry(options, ".", native, layout, compile);
     options.input_path = entry.input.source;
     if (options.input_path.empty()) return 0;
     if (options.command == Options::Command::Build && !options.shared_library && !entry.library_file.empty()) {
@@ -812,7 +826,7 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
         else options.output_path += ".exe";
 #endif
     }
-    return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, entry.input.step);
+    return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, entry.input.step, true);
 }
 
 }  // namespace
@@ -2528,7 +2542,7 @@ void print_probe_status(std::string_view status, std::string_view data) {
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
-                 const NativeProject* native, build::StepId selected) {
+                 const NativeProject* native, build::StepId selected, bool finish_script) {
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
@@ -2695,7 +2709,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     query.target_triple = eff.target_triple;
     query.syntax_only = opts.syntax_only;
     query.dump_ast = opts.dump_ast;
-    query.synthesize_tests = eff.command == Options::Command::Test;
+    query.synthesize_tests = eff.command == Options::Command::Test ||
+        (native && native->script && selected != build::kInvalidStep &&
+         native->script->dag.steps()[selected].kind == build::StepKind::CompileTest);
     query.local_lints = eff.command == Options::Command::Lint || eff.command == Options::Command::Inspect;
     query.project = project;
     static SemanticQuerySession compiler;
@@ -2977,7 +2993,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     if (observe) {
         try {
             eff.target_triple.clear();
-            return finish_observed_build(eff, bin_path, project, overlay, coro_frames);
+            if (const auto status = finish_observed_build(eff, bin_path, project, overlay, coro_frames); status != 0)
+                return status;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -2989,6 +3006,14 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         const int rc = codegen::LlvmBackend::run_executable(bin_path, err);
         if (rc < 0 && !err.empty()) std::cerr << "error: " << err << '\n';
         return rc == 0 ? 0 : 1;
+    }
+    if (finish_script && native->script && selected != build::kInvalidStep && eff.command == Options::Command::Build) {
+        try {
+            native->script->finish(selected, bin_path);
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
     }
     return 0;
 }
@@ -5281,6 +5306,60 @@ extern "C" int64_t keel_host_create_output_directory(const char* path) {
     return error ? 1 : 0;
 }
 
+#if defined(_MSC_VER)
+extern "C" const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t);
+extern "C" const char* keel_missing_stage1_compile_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
+#pragma comment(linker, "/alternatename:keel_stage1_compile_build_artifact=keel_missing_stage1_compile_artifact")
+#else
+extern "C" __attribute__((weak))
+const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
+#endif
+
+namespace {
+
+std::string native_link_arguments(const NativeLinkInputs& inputs, std::string_view libraries, bool archive) {
+    std::string args;
+    const auto push = [&](const std::string& arg) {
+        if (arg.find('\n') != std::string::npos) throw std::runtime_error("newline in native link argument");
+        args += arg;
+        args += '\n';
+    };
+    for (const auto& object : inputs.objects) push(object);
+    if (!archive) {
+        if (!libraries.empty()) {
+            args += libraries;
+            if (!args.ends_with('\n')) args += '\n';
+        }
+        for (const auto& library : inputs.libraries) push(library);
+    }
+    return args;
+}
+
+void compile_stage1_prerequisite(const HostProject& parent, const build::BuildStep& artifact,
+                                 const fs::path& source, const fs::path& output) {
+    HostProject project{.root = parent.root, .overlay = parent.overlay, .x_dependency = parent.x_dependency};
+    const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&project));
+    const bool testing = artifact.kind == build::StepKind::CompileTest;
+    struct RestoreFrontend {
+        std::unique_ptr<FrontendCacheSession> previous = std::move(frontend_session);
+        ~RestoreFrontend() { frontend_session = std::move(previous); }
+    } restore;
+    const auto* kir = keel_stage1_compile_build_artifact(source.string().c_str(), handle, artifact.target.c_str(), testing);
+    if (!kir || !*kir) throw std::runtime_error("failed to compile build prerequisite " + artifact.name);
+    const auto inputs = resolve_native_inputs(parent.root, parent.native, project.loaded_paths, source, artifact.target,
+        testing, frontend_root(), artifact.id);
+    const bool archive = artifact.kind == build::StepKind::CompileLib && !artifact.shared_library;
+    const auto args = native_link_arguments(inputs, {}, archive);
+    const auto path = output.string();
+    const auto opt = native_artifact_opt_level(artifact);
+    const auto status = archive ? keel_backend_archive_kir(kir, path.c_str(), "", opt, args.c_str(), 0)
+        : artifact.shared_library ? keel_backend_link_shared_kir_ex(kir, path.c_str(), "", opt, 0, args.c_str(), 0, 0)
+        : keel_backend_link_kir_ex(kir, path.c_str(), "", opt, 0, args.c_str(), 0, 0);
+    if (status != 0) throw std::runtime_error("failed to link build prerequisite " + artifact.name);
+}
+
+}  // namespace
+
 extern "C" int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
                                              int64_t system_libs, int64_t eject, int64_t help,
                                              const char* definitions) {
@@ -5320,9 +5399,13 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
         } else {
             project->cwd = project->root;
             const auto layout = build::synthesize_default_dag(root.string(), manifest);
+            const NativeBuild::Compile compile = [parent = project.get()](const auto& artifact, const auto& source,
+                                                                       const auto& output) {
+                compile_stage1_prerequisite(*parent, artifact, source, output);
+            };
             ProjectEntry selected;
             if (action == "test") {
-                project->inputs = script_test_inputs(options, root, project->native);
+                project->inputs = script_test_inputs(options, root, project->native, compile);
                 if (project->inputs.empty()) {
                     const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
                     if (!entry.empty()) project->inputs.push_back({fs::path(entry).generic_string()});
@@ -5330,7 +5413,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
                 }
                 if (project->inputs.empty()) throw std::runtime_error("no project test sources found");
             } else {
-                selected = resolve_project_entry(options, root, project->native, layout);
+                selected = resolve_project_entry(options, root, project->native, layout, compile);
                 if (!selected.input.source.empty()) project->inputs.push_back(std::move(selected.input));
             }
             if (action == "build" && !project->inputs.empty()) {
@@ -5616,20 +5699,20 @@ extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, 
         const auto& entry = project.inputs.at(static_cast<size_t>(index));
         const auto inputs = resolve_native_inputs(project.root, project.native, project.loaded_paths, entry.source,
             target, testing != 0, *cache ? fs::path(cache) : frontend_root(), entry.step);
-        auto& args = project.native_link_args;
-        args.clear();
-        const auto push = [&](const std::string& arg) {
-            if (arg.find('\n') != std::string::npos) throw std::runtime_error("newline in native link argument");
-            args += arg;
-            args += '\n';
-        };
-        for (const auto& object : inputs.objects) push(object);
-        if (archive) return 0;
-        if (*libraries) {
-            args += libraries;
-            if (!args.ends_with('\n')) args += '\n';
-        }
-        for (const auto& library : inputs.libraries) push(library);
+        project.native_link_args = native_link_arguments(inputs, libraries, archive != 0);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_finish_project_build(int64_t handle, int64_t index, const char* output) {
+    try {
+        auto& project = host_project(handle);
+        const auto& entry = project.inputs.at(static_cast<size_t>(index));
+        if (project.native.script && entry.step != build::kInvalidStep)
+            project.native.script->finish(entry.step, output);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

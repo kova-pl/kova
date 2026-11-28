@@ -230,6 +230,48 @@ Path(sys.argv[1]).write_text(Path("input.txt").read_text())
         assert installed.read_text() == payload
 
 
+def test_command_consumes_artifacts(work, env):
+    root = work / "artifact_command"
+    write(root / "keel.mod", '.{ name: "artifact_command", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let tool = b.add_exe("generator", b.path("tools/generator.keel"))
+    tool.add_c_source_files([b.path("tools/value.c")], ["-DGENERATED_VALUE=29"])
+    let generate = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "generator"])
+    generate.add_file_arg(tool.emitted_bin())
+    let source = generate.add_output_file("main.keel")
+    let app = b.add_exe("artifact_command", source)
+    b.install_artifact(app)
+    let report = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "artifact_command"])
+    report.add_file_arg(app.emitted_bin())
+    let payload = report.add_output_file("report.txt")
+    b.add_install_file(payload, "share/report.txt")
+}}
+""")
+    write(root / "tools/generator.keel", """
+extern "c" fn tool_value() -> i32
+fn main() -> i64 { return unsafe { tool_value() } as i64 }
+""")
+    write(root / "tools/value.c", "int tool_value(void) { return GENERATED_VALUE; }\n")
+    write(root / "consume.py", """
+from pathlib import Path
+import subprocess
+import sys
+name, binary, output = sys.argv[1:]
+assert Path(binary).parts[-3:] == (".keel-cache", "exe", name), binary
+value = subprocess.run([binary]).returncode
+assert value == 29, value
+if name == "generator":
+    Path(output).write_text(f"fn main() -> i64 {{ return {value} }}\\n")
+else:
+    Path(output).write_text(f"artifact exited {value}\\n")
+""")
+    output = root / "custom output"
+    run([compiler, "build", root, "-o", output], work, env)
+    run([output], work, env, expect=29)
+    assert (root / "keel-out/share/report.txt").read_text() == "artifact exited 29\n"
+
+
 def test_shared_test_root(work, env):
     root = work / "shared_test_root"
     write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
@@ -292,5 +334,6 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_library_and_test_artifacts(work, env)
     test_generated_root(work, env)
     test_command_only_install(work, env)
+    test_command_consumes_artifacts(work, env)
     test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)
