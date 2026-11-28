@@ -261,18 +261,54 @@ fn kir_set_layout(types: KirTypeTable, id: TypeId, layout: KirLayout) -> bool {
     let slot = kir_type_slot(types, id)
     if slot < 0 { return false }
     let mut ty = types.rows.index_get(slot)
-    if !kir_layout_valid(ty, layout) { return false }
+    if !kir_layout_valid(types, ty, layout) { return false }
     ty.layout = layout
     return types.rows.set(slot, ty)
 }
 
-fn kir_offsets_valid(offsets: Vec[i64], size: i64) -> bool {
+struct KirStorage {
+    size: i64,
+    align: i64,
+}
+
+fn kir_align_valid(align: i64) -> bool {
+    return align > 0 && (align & (align - 1)) == 0
+}
+
+fn kir_scalar_size(ty: KirType) -> i64 {
+    if ty.kind == KIR_T_BOOL { return 1 }
+    if ty.kind == KIR_T_CHAR { return 4 }
+    if ty.kind == KIR_T_INT || ty.kind == KIR_T_FLOAT { return ty.bits / 8 }
+    return 0
+}
+
+fn kir_field_storage(types: KirTypeTable, id: TypeId) -> Option[KirStorage] {
+    let slot = kir_type_slot(types, id)
+    if slot < 0 { return None }
+    let ty = types.rows.index_get(slot)
+    if ty.layout.size >= 0 {
+        if !kir_align_valid(ty.layout.align) || ty.layout.size < kir_scalar_size(ty) ||
+            ty.layout.size % ty.layout.align != 0 { return None }
+        return Some(KirStorage { size: ty.layout.size, align: ty.layout.align })
+    }
+    // Target-dependent and aggregate fields need classified storage.
+    let size = kir_scalar_size(ty)
+    if !kir_align_valid(size) { return None }
+    return Some(KirStorage { size: size, align: size })
+}
+
+fn kir_offsets_valid(types: KirTypeTable, fields: Vec[KirField], offsets: Vec[i64],
+    layout: KirLayout, start: i64) -> bool {
+    if offsets.len() != fields.len() { return false }
     let mut i = 0
-    let mut previous = 0
+    let mut end = start
     while i < offsets.len() {
+        let storage = kir_field_storage(types, fields.index_get(i).ty) orelse { return false }
+        let align = if layout.repr == KIR_REPR_PACKED { 1 } else { storage.align }
         let offset = offsets.index_get(i)
-        if offset < previous || offset > size { return false }
-        previous = offset
+        if offset < end || offset > layout.size || storage.size > layout.size - offset ||
+            align > layout.align || offset % align != 0 { return false }
+        end = offset + storage.size
         i += 1
     }
     return true
@@ -284,17 +320,19 @@ fn kir_tag_width_valid(ty: KirType, bits: i64) -> bool {
         (bits != 8 || ty.variants.len() <= 256) && (bits != 16 || ty.variants.len() <= 65536)
 }
 
-fn kir_layout_valid(ty: KirType, layout: KirLayout) -> bool {
-    if layout.size < 0 || layout.align <= 0 || (layout.align & (layout.align - 1)) != 0 ||
+fn kir_layout_valid(types: KirTypeTable, ty: KirType, layout: KirLayout) -> bool {
+    if layout.size < kir_scalar_size(ty) || !kir_align_valid(layout.align) ||
         layout.repr < KIR_REPR_NATIVE || layout.repr > KIR_REPR_RUNTIME || !kir_tag_width_valid(ty, layout.tag_bits) ||
-        layout.size % layout.align != 0 || layout.offsets.len() != ty.fields.len() ||
-        layout.variants.len() != ty.variants.len() || !kir_offsets_valid(layout.offsets, layout.size) {
+        layout.size % layout.align != 0 || layout.variants.len() != ty.variants.len() ||
+        !kir_offsets_valid(types, ty.fields, layout.offsets, layout, 0) {
         return false
     }
+    let tag_size = if ty.kind != KIR_T_ENUM { 0 } else if layout.tag_bits == 0 { 4 } else { layout.tag_bits / 8 }
+    if tag_size > layout.size || (layout.repr != KIR_REPR_PACKED && tag_size > layout.align) { return false }
     let mut i = 0
     while i < layout.variants.len() {
         let offsets = layout.variants.index_get(i)
-        if offsets.len() != ty.variants.index_get(i).fields.len() || !kir_offsets_valid(offsets, layout.size) {
+        if !kir_offsets_valid(types, ty.variants.index_get(i).fields, offsets, layout, tag_size) {
             return false
         }
         i += 1
@@ -403,7 +441,7 @@ fn kir_type_valid(types: KirTypeTable, ty: KirType) -> bool {
         }
         i += 1
     }
-    return ty.layout.size == -1 || kir_layout_valid(ty, ty.layout)
+    return ty.layout.size == -1 || kir_layout_valid(types, ty, ty.layout)
 }
 
 fn kir_inline_fields(types: KirTypeTable, fields: Vec[KirField], active: Vec[i64]) -> bool {
