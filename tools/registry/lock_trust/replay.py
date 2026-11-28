@@ -370,10 +370,12 @@ def verify_lock_against_snapshot(
     snapshot: Snapshot,
     *,
     verify_dependencies: bool = True,
+    dependency_groups: Iterable[str] | str = ("normal",),
 ) -> tuple[LockedPackage, ...]:
     """Require every locked identity and edge to exist in the source index."""
 
     canonical_lock = validate_lockfile(lockfile)
+    groups = _normalize_groups(dependency_groups)
     try:
         canonical_snapshot = validate_snapshot(snapshot)
     except IndexFormatError as error:
@@ -412,6 +414,31 @@ def verify_lock_against_snapshot(
                 code="source_mismatch",
             )
         if verify_dependencies:
+            locked_edges = {
+                edge.name: edge
+                for edge in package.dependencies
+            }
+            for group in groups:
+                for dependency in getattr(record.dependencies, group):
+                    edge = locked_edges.get(dependency.name)
+                    if edge is None:
+                        raise ValidationError(
+                            f"lockfile omits {group} dependency "
+                            f"{package.name} -> {dependency.name}",
+                            path=f"lockfile.packages[{index}].dependencies",
+                            code="missing_locked_dependency",
+                        )
+                    if not requirement_matches(
+                        dependency.requirement,
+                        edge.version,
+                    ):
+                        raise ValidationError(
+                            f"locked edge {package.name} -> "
+                            f"{edge.name}@{edge.version} does not satisfy "
+                            f"the index requirement {dependency.requirement}",
+                            path=f"lockfile.packages[{index}].dependencies",
+                            code="dependency_version_mismatch",
+                        )
             for edge in package.dependencies:
                 candidates = [
                     dependency

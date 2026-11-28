@@ -192,6 +192,12 @@ The main entry points are:
 that every selected version is published, every locked edge resolves, and every
 selected version satisfies the index requirement.
 
+`verify_lock_against_snapshot` also checks completeness: every dependency in
+the selected groups (normally `normal`) must have a locked edge, and every edge
+must satisfy at least one matching index requirement. Use the
+`dependency_groups=` argument when a lock intentionally includes `dev` or
+`build` edges.
+
 ## CLI
 
 ```bash

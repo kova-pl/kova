@@ -193,6 +193,7 @@ class AtomicCacheWriter:
 
         actual = "sha256:" + self._hasher.hexdigest()
         expected = self.expected_digest or actual
+        self.expected_digest = expected
         if actual != expected:
             try:
                 self._temporary.unlink()

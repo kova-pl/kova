@@ -378,6 +378,39 @@ class TrustStore:
     def active_keys(self, *, now: datetime | str | None = None) -> tuple[TrustedKey, ...]:
         return tuple(key for key in self.keys if key.is_active(now))
 
+    @classmethod
+    def from_mapping(
+        cls,
+        value: Any,
+        **options: Any,
+    ) -> "TrustStore":
+        return trust_store_from_mapping(value, **options)
+
+    @classmethod
+    def parse(cls, data: str | bytes | bytearray) -> "TrustStore":
+        return parse_trust_store(data)
+
+    @classmethod
+    def load(cls, path: str) -> "TrustStore":
+        return load_trust_store(path)
+
+    def serialize(self) -> str:
+        return serialize_trust_store(self)
+
+    def verify(
+        self,
+        payload: str | bytes | bytearray | Any,
+        signature: SignatureMetadata,
+        *,
+        now: datetime | str | None = None,
+    ) -> TrustedKey:
+        return verify_signature(
+            payload,
+            signature,
+            self,
+            now=now,
+        )
+
     def __iter__(self):
         return iter(self.keys)
 
@@ -1212,6 +1245,7 @@ __all__ = [
     "trust_store_from_mapping",
     "trusted_key_from_mapping",
     "validate_trust_store",
+    "validate_trusted_key",
     "verify_index",
     "verify_index_digest",
     "verify_index_package",

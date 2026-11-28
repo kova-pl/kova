@@ -132,6 +132,22 @@ class SignatureMetadata:
             "value": self.value,
         }
 
+    def verify(
+        self,
+        payload: Any,
+        trust_store: Any,
+        *,
+        now: Any = None,
+    ) -> Any:
+        from .trust import verify_signature
+
+        return verify_signature(
+            payload,
+            self,
+            trust_store,
+            now=now,
+        )
+
 
 def validate_signature_metadata(
     signature: SignatureMetadata,
@@ -311,6 +327,11 @@ class LockedPackage:
             result["signature"] = self.signature.to_mapping()
         return result
 
+    def verify(self, trust_store: Any, *, now: Any = None) -> Any:
+        from .trust import verify_locked_package
+
+        return verify_locked_package(self, trust_store, now=now)
+
 
 LockEntry = LockedPackage
 
@@ -480,6 +501,48 @@ class Lockfile:
             if package.name == name:
                 return package
         raise KeyError(name)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        value: Any,
+        **options: Any,
+    ) -> "Lockfile":
+        return lockfile_from_mapping(value, **options)
+
+    @classmethod
+    def parse(
+        cls,
+        data: str | bytes | bytearray,
+        **options: Any,
+    ) -> "Lockfile":
+        return parse_lockfile(data, **options)
+
+    @classmethod
+    def load(cls, path: str, **options: Any) -> "Lockfile":
+        return load_lockfile(path, **options)
+
+    @classmethod
+    def from_resolution(
+        cls,
+        snapshot: Snapshot,
+        resolution: object,
+        **options: Any,
+    ) -> "Lockfile":
+        from .replay import lockfile_from_resolution
+
+        return lockfile_from_resolution(snapshot, resolution, **options)
+
+    def serialize(self, *, require_signatures: bool = True) -> str:
+        return serialize_lockfile(
+            self,
+            require_signatures=require_signatures,
+        )
+
+    def verify(self, trust_store: Any, *, now: Any = None) -> Any:
+        from .trust import verify_lockfile
+
+        return verify_lockfile(self, trust_store, now=now)
 
     def __iter__(self):
         return iter(self.packages)
