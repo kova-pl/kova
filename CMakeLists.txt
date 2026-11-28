@@ -311,6 +311,10 @@ endif()
 target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
 target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
 
+add_library(keel_host_shim STATIC src/shim/host_shim.c)
+target_include_directories(keel_host_shim PUBLIC include)
+keel_enable_warnings(keel_host_shim)
+
 add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
 target_include_directories(keel_rt_obs_stub PUBLIC include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
