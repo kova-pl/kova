@@ -3,18 +3,73 @@
 package dwu.w3_041_socket
 
 import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
 import std.net.unix.{Shutdown, UnixAddr, UnixError, UnixListener, UnixStream,
     unix_supports_abstract,
 }
-import std.os.{pid}
+import std.os.{Command, env_get, pid}
+
+extern "c" fn unlink(path: String) -> i32
 
 fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("failed check: " ++ label)
+    }
     assert_msg(passed, label)
 }
 
+fn test_root() -> String {
+    return env_get("DWU041_TMPDIR") orelse "/tmp"
+}
+
+fn test_name(label: String) -> String {
+    return "dwu041-" ++ label ++ "-" ++ fmt_i64(pid()) ++ ".sock"
+}
+
 fn test_addr(label: String) -> Result[UnixAddr, UnixError] {
-    let path = "/tmp/keel-dwu041-" ++ label ++ "-" ++ fmt_i64(pid()) ++ ".sock"
+    let path = test_root() ++ "/" ++ test_name(label)
     return UnixAddr.from_path(path)
+}
+
+fn write_fixture(label: String, content: String) -> bool {
+    let fs = OsFs.open(test_root()) catch |_| {
+        return false
+    }
+    defer fs.destroy()
+    return match fs.write_atomic(test_name(label), content) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn read_fixture(label: String) -> String {
+    let fs = OsFs.open(test_root()) catch |_| {
+        return ""
+    }
+    defer fs.destroy()
+    return fs.read_to_string(test_name(label), 1024) catch |_| {
+        ""
+    }
+}
+
+fn remove_fixture(label: String) {
+    let fs = OsFs.open(test_root()) catch |_| {
+        return
+    }
+    defer fs.destroy()
+    fs.remove(test_name(label)) catch |_| {}
+}
+
+fn child_inherits_fd(fd: i32) -> bool {
+    let command = Command.create("/bin/sh") catch |_| {
+        return true
+    }
+    let script = "test -e /dev/fd/" ++ fmt_i64(fd as i64)
+    let output = command.arg("-c").arg(script).run_capture(4096, 5000000000) catch |_| {
+        return true
+    }
+    defer output.destroy()
+    return output.exit_code == 0
 }
 
 fn echo_session(addr: UnixAddr) -> Result[void, UnixError] {
@@ -25,6 +80,9 @@ fn echo_session(addr: UnixAddr) -> Result[void, UnixError] {
     let server = try listener.accept()
     defer server.close()
 
+    require("child does not inherit listener descriptor", !child_inherits_fd(listener.fd()))
+    require("child does not inherit connected descriptor", !child_inherits_fd(client.fd()))
+    require("child does not inherit accepted descriptor", !child_inherits_fd(server.fd()))
     let sent = try client.write("hello ")
     require("write reports the accepted byte count", sent == 6)
     try client.write_all("unix")
@@ -53,6 +111,78 @@ fn test_echo() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_reclaim_regular_file() -> Result[void, UnixError] {
+    let addr = try test_addr("regular")
+    require("regular-file fixture is written", write_fixture("regular", "keep me"))
+    match UnixListener.bind_reclaim(addr) {
+        Err(UnixError.AddrInUse) => {},
+        Err(error) => {
+            return Err(error)
+        },
+        Ok(move listener) => {
+            listener.close()
+            require("reclaim must not replace a regular file", false)
+        },
+    }
+    require("reclaim leaves the regular file intact", read_fixture("regular") == "keep me")
+    remove_fixture("regular")
+    return Ok(void)
+}
+
+fn test_reclaim_active_listener() -> Result[void, UnixError] {
+    let addr = try test_addr("active")
+    let listener = try UnixListener.bind_cleanup(addr)
+    defer listener.close()
+    match UnixListener.bind_reclaim(addr) {
+        Err(UnixError.AddrInUse) => {},
+        Err(error) => {
+            return Err(error)
+        },
+        Ok(move listener) => {
+            listener.close()
+            require("reclaim must not replace a live listener", false)
+        },
+    }
+    let client = try UnixStream.connect(addr)
+    client.close()
+    return Ok(void)
+}
+
+fn test_cleanup_identity() -> Result[void, UnixError] {
+    let addr = try test_addr("replacement")
+    let path = addr.as_path() orelse {
+        return Err(UnixError.InvalidAddr)
+    }
+    let listener = try UnixListener.bind_cleanup(addr)
+    require("socket entry is removed for replacement", unsafe { unlink(path) } == 0)
+    require("replacement fixture is written", write_fixture("replacement", "replacement"))
+    listener.close()
+    require("close leaves a replacement file intact", read_fixture("replacement") == "replacement")
+    remove_fixture("replacement")
+    return Ok(void)
+}
+
+fn test_cleanup_replacement_listener() -> Result[void, UnixError] {
+    let addr = try test_addr("replacement-live")
+    let path = addr.as_path() orelse {
+        return Err(UnixError.InvalidAddr)
+    }
+    let original = try UnixListener.bind_cleanup(addr)
+    require("original socket entry is removed", unsafe { unlink(path) } == 0)
+    let replacement = UnixListener.bind_cleanup(addr) catch |error| {
+        original.close()
+        return Err(error)
+    }
+    original.close()
+    let client = UnixStream.connect(addr) catch |error| {
+        replacement.close()
+        return Err(error)
+    }
+    client.close()
+    replacement.close()
+    return Ok(void)
+}
+
 fn test_abstract() -> Result[void, UnixError] {
     if !unix_supports_abstract() {
         return Ok(void)
@@ -69,34 +199,57 @@ fn test_abstract() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn report_error(label: String, error: UnixError) {
+    eprintln(label ++ " failure: " ++ match error {
+        UnixError.Unsupported => "unsupported",
+        UnixError.InvalidArgument => "invalid-argument",
+        UnixError.InvalidAddr => "invalid-address",
+        UnixError.NulByte => "nul-byte",
+        UnixError.PathTooLong => "path-too-long",
+        UnixError.NameTooLong => "name-too-long",
+        UnixError.AddrInUse => "address-in-use",
+        UnixError.PermissionDenied => "permission-denied",
+        UnixError.NotFound => "not-found",
+        UnixError.ConnectionRefused => "connection-refused",
+        UnixError.ConnectionReset => "connection-reset",
+        UnixError.BrokenPipe => "broken-pipe",
+        UnixError.NotConnected => "not-connected",
+        UnixError.WouldBlock => "would-block",
+        UnixError.Interrupted => "interrupted",
+        UnixError.TimedOut => "timed-out",
+        UnixError.TooManyOpenFiles => "too-many-open-files",
+        UnixError.NoSpace => "no-space",
+        UnixError.Closed => "closed",
+        UnixError.IoFailed => "io-failed",
+        UnixError.OutOfMemory => "out-of-memory",
+        UnixError.InvalidUtf8 => "invalid-utf8",
+    })
+}
+
 fn main() {
     test_echo() catch |error| {
-        println("echo failure: " ++ match error {
-            UnixError.Unsupported => "unsupported",
-            UnixError.InvalidArgument => "invalid-argument",
-            UnixError.InvalidAddr => "invalid-address",
-            UnixError.NulByte => "nul-byte",
-            UnixError.PathTooLong => "path-too-long",
-            UnixError.NameTooLong => "name-too-long",
-            UnixError.AddrInUse => "address-in-use",
-            UnixError.PermissionDenied => "permission-denied",
-            UnixError.NotFound => "not-found",
-            UnixError.ConnectionRefused => "connection-refused",
-            UnixError.ConnectionReset => "connection-reset",
-            UnixError.BrokenPipe => "broken-pipe",
-            UnixError.NotConnected => "not-connected",
-            UnixError.WouldBlock => "would-block",
-            UnixError.Interrupted => "interrupted",
-            UnixError.TimedOut => "timed-out",
-            UnixError.TooManyOpenFiles => "too-many-open-files",
-            UnixError.NoSpace => "no-space",
-            UnixError.Closed => "closed",
-            UnixError.IoFailed => "io-failed",
-            UnixError.OutOfMemory => "out-of-memory",
-            UnixError.InvalidUtf8 => "invalid-utf8",
-        })
+        report_error("echo", error)
         assert(false)
     }
-    test_abstract() catch |_| { assert(false) }
+    test_reclaim_regular_file() catch |error| {
+        report_error("regular-file reclaim", error)
+        assert(false)
+    }
+    test_reclaim_active_listener() catch |error| {
+        report_error("active-listener reclaim", error)
+        assert(false)
+    }
+    test_cleanup_identity() catch |error| {
+        report_error("cleanup identity", error)
+        assert(false)
+    }
+    test_cleanup_replacement_listener() catch |error| {
+        report_error("cleanup replacement listener", error)
+        assert(false)
+    }
+    test_abstract() catch |error| {
+        report_error("abstract", error)
+        assert(false)
+    }
     println("DWU 041 Unix stream PASS")
 }

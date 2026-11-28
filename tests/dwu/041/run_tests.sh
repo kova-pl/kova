@@ -23,15 +23,16 @@ if [ ! -x "$compiler" ]; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/dwu-041.XXXXXX")
+socket_work=$(mktemp -d "${DWU041_SOCKET_ROOT:-/tmp}/dwu-041.XXXXXX")
 cleanup() {
+    if [ -d "$socket_work" ]; then
+        find "$socket_work" -mindepth 1 -delete
+        rmdir "$socket_work"
+    fi
     if [ -d "$work" ]; then
         find "$work" -mindepth 1 -delete
         rmdir "$work"
     fi
-    rm -f -- /tmp/keel-dwu041-*.sock
-    for directory in /tmp/keel-dwu041-perm-*; do
-        [ -d "$directory" ] && rmdir "$directory" 2>/dev/null || true
-    done
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -47,7 +48,7 @@ cd "$root"
 
 for name in addr_test socket_test error_test; do
     TMPDIR="$work" "$compiler" build "tests/dwu/041/$name.keel" -o "$work/$name"
-    "$work/$name"
+    DWU041_TMPDIR="$socket_work" "$work/$name"
 done
 
 printf 'DWU 041 Unix sockets PASS\n'

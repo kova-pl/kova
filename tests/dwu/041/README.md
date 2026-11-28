@@ -17,8 +17,16 @@ NUL must fit in the native address structure. Linux abstract names allow up to
 107 bytes and are reported as `Unsupported` on other hosts.
 
 `UnixListener.bind` leaves an existing pathname alone. `bind_cleanup` unlinks
-the bound pathname on close. `bind_reclaim` additionally removes a stale
-socket after `AddrInUse` before retrying, and then enables close-time cleanup.
+the bound pathname on close, but only while the directory entry still has the
+device/inode identity recorded at bind time. `bind_reclaim` removes an
+`AddrInUse` pathname only when `lstat` reports a socket and a nonblocking
+connect confirms the endpoint is stale; ordinary files and live listeners
+remain untouched. Cleanup is best-effort against concurrent replacement, so
+use a directory under exclusive control when race-free removal is required.
+
+All socket and permission fixtures live under a per-run directory reported to
+the test processes as `DWU041_TMPDIR`. The runner removes only directories it
+created itself.
 
 Run the gate from the repository root:
 
