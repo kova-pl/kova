@@ -1,5 +1,7 @@
 #pragma once
 
+#include "json_string.hpp"
+
 #include "keel/driver/loader.hpp"
 #include "keel/sema/bmeta.hpp"
 
@@ -8,24 +10,6 @@
 #include <tuple>
 
 namespace keel::driver {
-
-inline std::string json_string(std::string_view value) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result = "\"";
-    for (unsigned char ch : value) {
-        if (ch == '"' || ch == '\\') {
-            result += '\\';
-            result += static_cast<char>(ch);
-        } else if (ch < 32) {
-            result += "\\u00";
-            result += hex[ch >> 4];
-            result += hex[ch & 15];
-        } else {
-            result += static_cast<char>(ch);
-        }
-    }
-    return result + '"';
-}
 
 inline std::string_view severity_name(Severity severity) {
     switch (severity) {

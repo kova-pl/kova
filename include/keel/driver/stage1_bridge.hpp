@@ -1,10 +1,10 @@
 #pragma once
 
-#include "keel/driver/loader.hpp"
-
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 extern "C" {
@@ -24,6 +24,8 @@ const char* keel_host_analyze_with_stage1_json(const char* entry_path,
 }  // extern "C"
 
 namespace keel::driver {
+
+using SourceOverlay = std::unordered_map<std::string, std::string>;
 
 struct Stage1Import {
     std::string path;
@@ -197,9 +199,9 @@ struct Stage1FormatResult {
 
 [[nodiscard]] std::optional<Stage1Snapshot> analyze_with_stage1(
     const std::string& entry_path,
-    const ModuleLoader::Overlay* overlay = nullptr,
+    const SourceOverlay* overlay = nullptr,
     bool include_lints = true);
 [[nodiscard]] std::string raw_stage1_snapshot(const std::string& entry_path,
-    const ModuleLoader::Overlay* source = nullptr, bool include_lints = false);
+    const SourceOverlay* source = nullptr, bool include_lints = false);
 
 }  // namespace keel::driver

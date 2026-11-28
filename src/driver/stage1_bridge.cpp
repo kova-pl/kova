@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 
 namespace {
 
@@ -55,9 +54,9 @@ keel_stage1_analyze_fn effective_analyzer() {
 }
 
 struct OverlayView {
-    std::unordered_map<std::string, std::string> files;
+    keel::driver::SourceOverlay files;
 
-    explicit OverlayView(const keel::driver::ModuleLoader::Overlay& source) {
+    explicit OverlayView(const keel::driver::SourceOverlay& source) {
         files.reserve(source.size());
         for (const auto& [path, text] : source) files.emplace(normalize(path), text);
     }
@@ -375,7 +374,7 @@ Stage1FormatResult format_with_stage1(const std::string& path,
 }
 
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
-                                                  const ModuleLoader::Overlay* source,
+                                                  const SourceOverlay* source,
                                                   bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
@@ -389,7 +388,7 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
     return parse_snapshot(json ? json : "");
 }
 
-std::string raw_stage1_snapshot(const std::string& entry_path, const ModuleLoader::Overlay* source,
+std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
                                 bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};
