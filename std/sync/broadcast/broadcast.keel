@@ -1,0 +1,423 @@
+//! Bounded multi-producer/multi-consumer broadcast channel.
+
+package std.sync.broadcast
+
+import std.collections.{Vec}
+import std.sync.{CoMutex, Completion, SyncErr}
+import std.task.{monotonic_now_ns}
+
+pub enum BroadcastErr {
+    Closed,
+    Lagged(i64),
+    Empty,
+    TimedOut,
+    Canceled,
+    Other,
+}
+
+pub type BroadcastError = BroadcastErr
+pub type RecvError = BroadcastErr
+pub type SendError = BroadcastErr
+pub type BroadcastChannel[T] = Broadcast[T]
+pub type BroadcastReceiver[T] = Receiver[T]
+pub type Sender[T] = Broadcast[T]
+
+fn state_head_word() -> i64 { return 0 }
+fn state_closed_word() -> i64 { return 1 }
+fn state_refs_word() -> i64 { return 2 }
+
+fn normalize_capacity(capacity: i64) -> i64 {
+    return if capacity < 1 { 1 } else { capacity }
+}
+
+fn make_state() -> Vec[i64] {
+    let state = Vec[i64].with_capacity(3)
+    state.push(0)
+    state.push(0)
+    state.push(1)
+    return state
+}
+
+fn broadcast_wait_error(error: SyncErr) -> BroadcastErr {
+    return match error {
+        SyncErr.TimedOut => BroadcastErr.TimedOut,
+        SyncErr.Canceled => BroadcastErr.Canceled,
+        SyncErr.Closed => BroadcastErr.Closed,
+        _ => BroadcastErr.Other,
+    }
+}
+
+struct SubscriberSlot {
+    wake: Completion,
+    cursor: i64,
+    active: i64,
+    waiting: i64,
+}
+
+// The owner contributes one reference. Every Receiver holds another, so
+// Broadcast.destroy may close and unlink its owner while receivers drain.
+pub struct Broadcast[T] {
+    gate: CoMutex,
+    ring: Vec[T],
+    state: Vec[i64],
+    subscribers: Vec[SubscriberSlot],
+    free: Vec[i64],
+}
+
+impl[T] Broadcast[T] {
+    pub fn create(capacity: i64) -> Broadcast[T] {
+        let width = normalize_capacity(capacity)
+        return Broadcast[T] {
+            gate: CoMutex.create(),
+            ring: Vec[T].with_capacity(width),
+            state: make_state(),
+            subscribers: Vec[SubscriberSlot].create(),
+            free: Vec[i64].create(),
+        }
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.ring.capacity()
+    }
+
+    pub fn len(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let head = self.state.index_get(state_head_word())
+        let width = self.capacity()
+        return if head < width { head } else { width }
+    }
+
+    pub fn is_closed(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.index_get(state_closed_word()) != 0
+    }
+
+    pub fn subscriber_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut count = 0
+        let mut index = 0
+        while index < self.subscribers.len() {
+            if self.subscribers.index_get(index).active == 1 {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn waiting_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut count = 0
+        let mut index = 0
+        while index < self.subscribers.len() {
+            let slot = self.subscribers.index_get(index)
+            if slot.active == 1 && slot.waiting != 0 {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    fn signal_locked(self, only_waiting: bool) -> void {
+        let mut index = 0
+        while index < self.subscribers.len() {
+            let slot = self.subscribers.index_get(index)
+            if slot.active == 1 && (!only_waiting || slot.waiting != 0) {
+                slot.wake.complete()
+            }
+            index += 1
+        }
+    }
+
+    fn close_locked(self) -> void {
+        if self.state.index_get(state_closed_word()) == 0 {
+            let _ = self.state.set(state_closed_word(), 1)
+        }
+        self.signal_locked(false)
+    }
+
+    pub fn send(self, value: T) -> Result[void, BroadcastErr] {
+        self.gate.lock()
+        if self.state.index_get(state_closed_word()) != 0 {
+            self.gate.unlock()
+            return Err(BroadcastErr.Closed)
+        }
+        let head = self.state.index_get(state_head_word())
+        let width = self.capacity()
+        if head == 9223372036854775807 {
+            self.close_locked()
+            self.gate.unlock()
+            return Err(BroadcastErr.Closed)
+        }
+        if head < width {
+            self.ring.push(value)
+        } else {
+            let _ = self.ring.set(head % width, value)
+        }
+        let _ = self.state.set(state_head_word(), head + 1)
+        self.signal_locked(true)
+        self.gate.unlock()
+        return Ok(void)
+    }
+
+    pub fn close(self) -> void {
+        self.gate.lock()
+        self.close_locked()
+        self.gate.unlock()
+    }
+
+    pub fn subscribe(self) -> Receiver[T] {
+        self.gate.lock()
+        let refs = self.state.index_get(state_refs_word())
+        let _ = self.state.set(state_refs_word(), refs + 1)
+        let cursor = self.state.index_get(state_head_word())
+        let wake = Completion.create()
+        let mut index = -1
+        match self.free.pop() {
+            Some(reused) => {
+                index = reused
+                let _ = self.subscribers.set(index, SubscriberSlot {
+                    wake: wake,
+                    cursor: cursor,
+                    active: 1,
+                    waiting: 0,
+                },
+                )
+            },
+            None => {
+                index = self.subscribers.len()
+                self.subscribers.push(SubscriberSlot {
+                    wake: wake,
+                    cursor: cursor,
+                    active: 1,
+                    waiting: 0,
+                })
+            },
+        }
+        self.gate.unlock()
+        return Receiver[T] { broadcast: self, index: index }
+    }
+
+    pub fn clone(self) -> Receiver[T] {
+        return self.subscribe()
+    }
+
+    pub fn receiver(self) -> Receiver[T] {
+        return self.subscribe()
+    }
+
+    fn release_storage(self) -> void {
+        let gate = self.gate
+        let ring = self.ring
+        let state = self.state
+        let subscribers = self.subscribers
+        let free = self.free
+        let mut index = 0
+        while index < subscribers.len() {
+            let slot = subscribers.index_get(index)
+            if slot.active != -1 {
+                slot.wake.destroy()
+            }
+            index += 1
+        }
+        subscribers.destroy()
+        free.destroy()
+        ring.destroy()
+        state.destroy()
+        gate.destroy()
+    }
+
+    pub fn destroy(self) -> void {
+        self.gate.lock()
+        self.close_locked()
+        let refs = self.state.index_get(state_refs_word()) - 1
+        let _ = self.state.set(state_refs_word(), refs)
+        self.gate.unlock()
+        if refs == 0 {
+            self.release_storage()
+        }
+    }
+}
+
+pub struct Receiver[T] {
+    broadcast: Broadcast[T],
+    index: i64,
+}
+
+impl[T] Receiver[T] {
+    fn slot(self) -> SubscriberSlot {
+        return self.broadcast.subscribers.index_get(self.index)
+    }
+
+    fn store_slot(self, slot: SubscriberSlot) -> void {
+        let _ = self.broadcast.subscribers.set(self.index, slot)
+    }
+
+    fn take_locked(self) -> Result[T, BroadcastErr] {
+        let mut slot = self.slot()
+        if slot.active != 1 {
+            return Err(BroadcastErr.Closed)
+        }
+        let head = self.broadcast.state.index_get(state_head_word())
+        let width = self.broadcast.capacity()
+        let oldest = if head > width { head - width } else { 0 }
+        if slot.cursor < oldest {
+            let skipped = oldest - slot.cursor
+            slot.cursor = oldest
+            self.store_slot(slot)
+            return Err(BroadcastErr.Lagged(skipped))
+        }
+        if slot.cursor < head {
+            let sequence = slot.cursor
+            slot.cursor = sequence + 1
+            self.store_slot(slot)
+            return Ok(self.broadcast.ring.index_get(sequence % width))
+        }
+        if self.broadcast.state.index_get(state_closed_word()) != 0 {
+            return Err(BroadcastErr.Closed)
+        }
+        return Err(BroadcastErr.Empty)
+    }
+
+    pub fn try_recv(self) -> Result[T, BroadcastErr] {
+        self.broadcast.gate.lock()
+        defer self.broadcast.gate.unlock()
+        return self.take_locked()
+    }
+
+    fn timeout_deadline(timeout_ms: i64) -> i64 {
+        let millis = if timeout_ms < 0 { 0 } else { timeout_ms }
+        let now = monotonic_now_ns()
+        let limit = (9223372036854775807 - now) / 1000000
+        let bounded = if millis > limit { limit } else { millis }
+        return now + bounded * 1000000
+    }
+
+    fn recv_until(self, deadline_ns: i64, timed: bool) -> Result[T, BroadcastErr] {
+        let mut failed = false
+        let mut failure = BroadcastErr.Other
+        while true {
+            self.broadcast.gate.lock()
+            match self.take_locked() {
+                Ok(value) => {
+                    self.broadcast.gate.unlock()
+                    return Ok(value)
+                },
+                Err(BroadcastErr.Empty) => {
+                    if failed {
+                        self.broadcast.gate.unlock()
+                        return Err(failure)
+                    }
+                },
+                Err(error) => {
+                    self.broadcast.gate.unlock()
+                    return Err(error)
+                },
+            }
+
+            let mut slot = self.slot()
+            if slot.active != 1 {
+                self.broadcast.gate.unlock()
+                return Err(BroadcastErr.Closed)
+            }
+            slot.waiting = 1
+            self.store_slot(slot)
+            let wake = slot.wake
+            self.broadcast.gate.unlock()
+
+            let waited = if timed { wake.wait_until(deadline_ns) } else { wake.wait() }
+            match waited {
+                Ok(_) => {},
+                Err(error) => {
+                    failed = true
+                    failure = broadcast_wait_error(error)
+                },
+            }
+
+            self.broadcast.gate.lock()
+            slot = self.slot()
+            if slot.active == -1 {
+                self.broadcast.gate.unlock()
+                return Err(BroadcastErr.Closed)
+            }
+            slot.waiting = 0
+            slot.wake = Completion.create()
+            self.store_slot(slot)
+            self.broadcast.gate.unlock()
+            wake.destroy()
+        }
+        return Err(BroadcastErr.Other)
+    }
+
+    pub fn recv(self) -> Result[T, BroadcastErr] {
+        return self.recv_until(0, false)
+    }
+
+    // Negative timeouts expire immediately. A ready message still wins over
+    // an ambiguous timeout boundary.
+    pub fn recv_timeout(self, timeout_ms: i64) -> Result[T, BroadcastErr] {
+        return self.recv_until(Receiver[T].timeout_deadline(timeout_ms), true)
+    }
+
+    pub fn is_waiting(self) -> bool {
+        self.broadcast.gate.lock()
+        defer self.broadcast.gate.unlock()
+        let slot = self.slot()
+        return slot.active == 1 && slot.waiting != 0
+    }
+
+    pub fn is_closed(self) -> bool {
+        self.broadcast.gate.lock()
+        defer self.broadcast.gate.unlock()
+        return self.slot().active != 1
+    }
+
+    pub fn clone(self) -> Receiver[T] {
+        return self.broadcast.subscribe()
+    }
+
+    pub fn subscribe(self) -> Receiver[T] {
+        return self.broadcast.subscribe()
+    }
+
+    pub fn close(self) -> void {
+        self.broadcast.gate.lock()
+        let mut slot = self.slot()
+        if slot.active == 1 {
+            slot.active = 0
+            self.store_slot(slot)
+            if slot.waiting != 0 {
+                slot.wake.complete()
+            }
+        }
+        self.broadcast.gate.unlock()
+    }
+
+    pub fn destroy(self) -> void {
+        let broadcast = self.broadcast
+        let index = self.index
+        broadcast.gate.lock()
+        let mut slot = broadcast.subscribers.index_get(index)
+        if slot.active != -1 {
+            if slot.active == 1 && slot.waiting != 0 {
+                slot.wake.complete()
+            }
+            slot.active = -1
+            slot.waiting = 0
+            let _ = broadcast.subscribers.set(index, slot)
+            slot.wake.destroy()
+            broadcast.free.push(index)
+        }
+        let refs = broadcast.state.index_get(state_refs_word()) - 1
+        let _ = broadcast.state.set(state_refs_word(), refs)
+        broadcast.gate.unlock()
+        if refs == 0 {
+            broadcast.release_storage()
+        }
+    }
+}
