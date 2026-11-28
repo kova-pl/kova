@@ -1,0 +1,1544 @@
+//! DWU-072 bounded ZIP extraction suite.
+
+package tests.dwu_072
+
+import std.archive.zip_extract.{
+    ExtractError,
+    ExtractLimits,
+    ExtractReport,
+    OverwritePolicy,
+    extract,
+}
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.bounded_stream.deflate_stream.{
+    BoundedError,
+    BoundedLimits,
+    DeflateWriter,
+}
+import std.encoding.{ByteString}
+import std.fmt.{fmt_i64}
+import std.fs.capability.{
+    Dir,
+    DirEntry,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+    ReadDirBuilder,
+}
+import std.fs.os.{OsFs}
+import std.internal.rt.{
+    byte_slice_raw,
+    keel_buf_as_str,
+    keel_buf_free,
+    keel_buf_new,
+    keel_buf_push_str,
+    keel_str_byte_at,
+    keel_str_byte_len,
+}
+import std.os.{env_get}
+import std.path.components.{PathView}
+
+fn d072_text_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn d072_text_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn buffer() -> ByteBuffer {
+    return match Bytes.owned_with_capacity(0) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "buffer allocation failed")
+            buffer()
+        },
+    }
+}
+
+fn put_u16(output: ByteBuffer, value: i64) -> void {
+    output.push_byte((value & 255) as u8) catch |_| {}
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| {}
+}
+
+fn put_u32(output: ByteBuffer, value: i64) -> void {
+    output.push_byte((value & 255) as u8) catch |_| {}
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| {}
+    output.push_byte(((value >> 16) & 255) as u8) catch |_| {}
+    output.push_byte(((value >> 24) & 255) as u8) catch |_| {}
+}
+
+fn put_archive_name(output: ByteBuffer, text: String, mismatch: bool, nul: bool) -> void {
+    let mut index = 0
+    while index < d072_text_len(text) {
+        let mut value = d072_text_byte(text, index)
+        if index == 0 && mismatch {
+            value = if value == 88 { 89 } else { 88 }
+        }
+        if index == 0 && nul {
+            value = 0
+        }
+        output.push_byte(value as u8) catch |_| {}
+        index += 1
+    }
+}
+
+fn append_buffer(output: ByteBuffer, source: ByteBuffer) -> void {
+    let mut index = 0
+    while index < source.len() {
+        let byte = source.at(index) orelse 0
+        output.push_byte(byte) catch |_| {}
+        index += 1
+    }
+}
+
+fn crc32_text(text: String) -> i64 {
+    let mut crc: u32 = 0xffffffff
+    let mut index = 0
+    while index < d072_text_len(text) {
+        crc ^= d072_text_byte(text, index) as u32
+        let mut bit = 0
+        while bit < 8 {
+            let low = crc & 1
+            crc >>= 1
+            if low != 0 {
+                crc ^= 0xedb88320
+            }
+            bit += 1
+        }
+        index += 1
+    }
+    return (crc ^ 0xffffffff) as i64
+}
+
+fn repeat_text(chunk: String, count: i64) -> String {
+    let output = unsafe { keel_buf_new() }
+    let mut index = 0
+    while index < count {
+        unsafe { keel_buf_push_str(output, chunk) }
+        index += 1
+    }
+    let result = unsafe { keel_buf_as_str(output) } ++ ""
+    unsafe { keel_buf_free(output) }
+    return result
+}
+
+fn deflate_payload(text: String) -> Result[ByteBuffer, BoundedError] {
+    let mut limits = BoundedLimits.new()
+    limits.max_chunk_bytes = 0
+    let mut writer = try DeflateWriter.create(limits)
+    defer writer.close()
+    try writer.write(ByteString.from_str(text))
+    try writer.finish()
+    let output = buffer()
+    while true {
+        match writer.read(output, 4096) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(error) => {
+                output.destroy()
+                return Err(error)
+            },
+        }
+    }
+    return Ok(output)
+}
+
+struct ZipSpec {
+    name: String,
+    data: String,
+    method: i64,
+    flags: i64,
+    external_attrs: i64,
+    central_crc: i64,
+    local_crc: i64,
+    central_compressed: i64,
+    central_uncompressed: i64,
+    local_compressed: i64,
+    local_uncompressed: i64,
+    local_name_mismatch: bool,
+    name_nul: bool,
+    hardlink_extra: bool,
+    local_offset: i64,
+}
+
+fn zip_spec(
+    name: String,
+    data: String,
+    method: i64,
+    external_attrs: i64,
+) -> ZipSpec {
+    return ZipSpec {
+        name: name,
+        data: data,
+        method: method,
+        flags: 0,
+        external_attrs: external_attrs,
+        central_crc: -1,
+        local_crc: -1,
+        central_compressed: -1,
+        central_uncompressed: -1,
+        local_compressed: -1,
+        local_uncompressed: -1,
+        local_name_mismatch: false,
+        name_nul: false,
+        hardlink_extra: false,
+        local_offset: -1,
+    }
+}
+
+fn spec_stored(name: String, data: String) -> ZipSpec {
+    return zip_spec(name, data, 0, 0)
+}
+
+fn spec_deflated(name: String, data: String) -> ZipSpec {
+    return zip_spec(name, data, 8, 0)
+}
+
+fn spec_directory(name: String) -> ZipSpec {
+    return zip_spec(name, "", 0, 0x41ed0010)
+}
+
+fn spec_special(name: String, mode: i64) -> ZipSpec {
+    return zip_spec(name, "payload", 0, mode << 16)
+}
+
+fn spec_hardlink(name: String) -> ZipSpec {
+    let mut spec = spec_stored(name, "payload")
+    spec.hardlink_extra = true
+    return spec
+}
+
+struct ZipRecord {
+    name: String,
+    flags: i64,
+    method: i64,
+    crc: i64,
+    compressed_size: i64,
+    uncompressed_size: i64,
+    external_attrs: i64,
+    local_offset: i64,
+    name_nul: bool,
+    hardlink_extra: bool,
+}
+
+fn resolved(value: i64, actual: i64) -> i64 {
+    return if value < 0 { actual } else { value }
+}
+
+fn put_hardlink_extra(output: ByteBuffer) -> void {
+    put_u16(output, 0x756e)
+    put_u16(output, 8)
+    put_u16(output, 0x81a4)
+    put_u16(output, 0)
+    put_u16(output, 0)
+    put_u16(output, 0x6c00)
+}
+
+fn build_zip(specs: Vec[ZipSpec]) -> Result[ByteBuffer, BoundedError] {
+    let archive = buffer()
+    let records = match Vec[ZipRecord].try_owned_with_capacity(0) {
+        Some(value) => value,
+        None => {
+            archive.destroy()
+            return Err(BoundedError.AllocationFailed)
+        },
+    }
+    defer records.destroy()
+    let mut index = 0
+    while index < specs.len() {
+        let spec = specs.iter_get(index)
+        let payload = if spec.method == 8 {
+            deflate_payload(spec.data) catch |error| {
+                archive.destroy()
+                return Err(error)
+            }
+        } else {
+            match Bytes.from_str(spec.data) {
+                Ok(value) => value,
+                Err(_) => {
+                    archive.destroy()
+                    return Err(BoundedError.AllocationFailed)
+                },
+            }
+        }
+        let actual_crc = crc32_text(spec.data)
+        let actual_uncompressed = d072_text_len(spec.data)
+        let actual_compressed = payload.len()
+        let local_crc = resolved(spec.local_crc, actual_crc)
+        let local_compressed = resolved(spec.local_compressed, actual_compressed)
+        let local_uncompressed = resolved(spec.local_uncompressed, actual_uncompressed)
+        let central_crc = resolved(spec.central_crc, actual_crc)
+        let central_compressed = resolved(spec.central_compressed, actual_compressed)
+        let central_uncompressed = resolved(spec.central_uncompressed, actual_uncompressed)
+        let offset = if spec.local_offset < 0 { archive.len() } else { spec.local_offset }
+        put_u32(archive, 0x04034b50)
+        put_u16(archive, 20)
+        put_u16(archive, spec.flags)
+        put_u16(archive, spec.method)
+        put_u16(archive, 0)
+        put_u16(archive, 0)
+        put_u32(archive, local_crc)
+        put_u32(archive, local_compressed)
+        put_u32(archive, local_uncompressed)
+        put_u16(archive, d072_text_len(spec.name))
+        put_u16(archive, if spec.hardlink_extra { 12 } else { 0 })
+        put_archive_name(archive, spec.name, spec.local_name_mismatch, spec.name_nul)
+        if spec.hardlink_extra {
+            put_hardlink_extra(archive)
+        }
+        append_buffer(archive, payload)
+        payload.destroy()
+        if records.len() == records.capacity() && !records.try_reserve(records.len() + 1) {
+            archive.destroy()
+            return Err(BoundedError.AllocationFailed)
+        }
+        records.push(ZipRecord {
+            name: spec.name,
+            flags: spec.flags,
+            method: spec.method,
+            crc: central_crc,
+            compressed_size: central_compressed,
+            uncompressed_size: central_uncompressed,
+            external_attrs: spec.external_attrs,
+            local_offset: offset,
+            name_nul: spec.name_nul,
+            hardlink_extra: spec.hardlink_extra,
+        })
+        index += 1
+    }
+
+    let central_offset = archive.len()
+    index = 0
+    while index < records.len() {
+        let record = records.iter_get(index)
+        put_u32(archive, 0x02014b50)
+        put_u16(archive, 0x031e)
+        put_u16(archive, 20)
+        put_u16(archive, record.flags)
+        put_u16(archive, record.method)
+        put_u16(archive, 0)
+        put_u16(archive, 0)
+        put_u32(archive, record.crc)
+        put_u32(archive, record.compressed_size)
+        put_u32(archive, record.uncompressed_size)
+        put_u16(archive, d072_text_len(record.name))
+        put_u16(archive, if record.hardlink_extra { 12 } else { 0 })
+        put_u16(archive, 0)
+        put_u16(archive, 0)
+        put_u16(archive, 0)
+        put_u32(archive, record.external_attrs)
+        put_u32(archive, record.local_offset)
+        put_archive_name(archive, record.name, false, record.name_nul)
+        if record.hardlink_extra {
+            put_hardlink_extra(archive)
+        }
+        index += 1
+    }
+    let central_size = archive.len() - central_offset
+    put_u32(archive, 0x06054b50)
+    put_u16(archive, 0)
+    put_u16(archive, 0)
+    put_u16(archive, records.len())
+    put_u16(archive, records.len())
+    put_u32(archive, central_size)
+    put_u32(archive, central_offset)
+    put_u16(archive, 0)
+    return Ok(archive)
+}
+
+fn make_zip(specs: Vec[ZipSpec]) -> ByteBuffer {
+    return build_zip(specs) catch |_| {
+        assert_msg(false, "zip fixture build failed")
+        buffer()
+    }
+}
+
+fn default_limits() -> ExtractLimits {
+    let mut limits = ExtractLimits.new()
+    limits.max_entries = 64
+    limits.max_entry_uncompressed_bytes = 1048576
+    limits.max_total_uncompressed_bytes = 4194304
+    limits.max_compression_ratio = 4096
+    limits.max_path_depth = 16
+    limits.max_path_bytes = 512
+    limits.overwrite_policy = OverwritePolicy.ForbidOverwrite
+    return limits
+}
+
+fn expect_extract(
+    fs: dyn Fs,
+    archive: ByteBuffer,
+    limits: ExtractLimits,
+) -> ExtractReport {
+    return match extract(fs, archive, limits) {
+        Ok(report) => report,
+        Err(error) => {
+            assert_msg(false, "expected extraction success, got " ++ error.label())
+            ExtractReport { entries: 0, files: 0, directories: 0, uncompressed_bytes: 0 }
+        },
+    }
+}
+
+fn expect_error(
+    fs: dyn Fs,
+    archive: ByteBuffer,
+    limits: ExtractLimits,
+    expected: ExtractError,
+) -> void {
+    match extract(fs, archive, limits) {
+        Ok(_) => { assert_msg(false, "expected extraction failure") },
+        Err(error) => {
+            if error != expected {
+                assert_msg(false, "expected " ++ expected.label() ++ ", got " ++ error.label())
+            }
+        },
+    }
+}
+
+fn expect_error_any(
+    fs: dyn Fs,
+    archive: ByteBuffer,
+    limits: ExtractLimits,
+    first: ExtractError,
+    second: ExtractError,
+) -> void {
+    match extract(fs, archive, limits) {
+        Ok(_) => { assert_msg(false, "expected extraction failure") },
+        Err(error) => {
+            if error != first && error != second {
+                assert_msg(false, "unexpected extraction error " ++ error.label())
+            }
+        },
+    }
+}
+
+struct TestNode {
+    path: String,
+    kind: FileKind,
+    data: ByteBuffer,
+    target: String,
+}
+
+struct TestFileHandle {
+    node: i64,
+    readable: bool,
+    writable: bool,
+    closed: bool,
+}
+
+struct TestDirHandle {
+    node: i64,
+    closed: bool,
+}
+
+struct TestFs {
+    nodes: Vec[TestNode],
+    files: Vec[TestFileHandle],
+    dirs: Vec[TestDirHandle],
+}
+
+fn test_node(path: String, kind: FileKind, data: String, target: String) -> TestNode {
+    let content = match Bytes.from_str(data) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "test node allocation failed")
+            buffer()
+        },
+    }
+    return TestNode { path: path, kind: kind, data: content, target: target }
+}
+
+fn test_fs() -> TestFs {
+    let nodes = Vec[TestNode].create()
+    nodes.push(test_node(".", FileKind.Directory, "", ""))
+    return TestFs {
+        nodes: nodes,
+        files: Vec[TestFileHandle].create(),
+        dirs: Vec[TestDirHandle].create(),
+    }
+}
+
+fn test_fs_destroy(backend: TestFs) -> void {
+    let TestFs { nodes: nodes, files: files, dirs: dirs } = backend
+    let mut index = 0
+    while index < nodes.len() {
+        nodes.iter_get(index).data.destroy()
+        index += 1
+    }
+    nodes.destroy()
+    files.destroy()
+    dirs.destroy()
+}
+
+fn test_add(fs: TestFs, path: String, kind: FileKind, data: String, target: String) -> void {
+    fs.nodes.push(test_node(path, kind, data, target))
+}
+
+fn test_add_file(fs: TestFs, path: String, data: String) -> void {
+    test_add(fs, path, FileKind.File, data, "")
+}
+
+fn test_add_dir(fs: TestFs, path: String) -> void {
+    test_add(fs, path, FileKind.Directory, "", "")
+}
+
+fn test_add_symlink(fs: TestFs, path: String, target: String) -> void {
+    test_add(fs, path, FileKind.Symlink, "", target)
+}
+
+fn node_index(nodes: Vec[TestNode], path: String) -> Option[i64] {
+    let mut index = 0
+    while index < nodes.len() {
+        if nodes.iter_get(index).path == path {
+            return Some(index)
+        }
+        index += 1
+    }
+    return None
+}
+
+fn valid_component(component: String) -> bool {
+    let size = d072_text_len(component)
+    if size == 0 || component == "." || component == ".." {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        let value = d072_text_byte(component, index)
+        if value == 0 || value == 92 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn valid_test_path(path: String) -> bool {
+    if path == "." {
+        return true
+    }
+    let size = d072_text_len(path)
+    if size == 0 || d072_text_byte(path, 0) == 47 ||
+    d072_text_byte(path, size - 1) == 47 {
+        return false
+    }
+    let mut start = 0
+    let mut index = 0
+    while index <= size {
+        if index == size || d072_text_byte(path, index) == 47 {
+            let component = byte_slice_raw(path, start, index)
+            if !valid_component(component) {
+                return false
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    return true
+}
+
+fn parent_path(path: String) -> String {
+    let size = d072_text_len(path)
+    let mut index = size - 1
+    while index >= 0 {
+        if d072_text_byte(path, index) == 47 {
+            return byte_slice_raw(path, 0, index)
+        }
+        index -= 1
+    }
+    return "."
+}
+
+fn prefix_symlink(nodes: Vec[TestNode], path: String) -> bool {
+    let size = d072_text_len(path)
+    let mut index = 0
+    while index < size {
+        if d072_text_byte(path, index) == 47 {
+            let ancestor = byte_slice_raw(path, 0, index)
+            match node_index(nodes, ancestor) {
+                Some(node) => {
+                    if nodes.iter_get(node).kind == FileKind.Symlink {
+                        return true
+                    }
+                },
+                None => {},
+            }
+        }
+        index += 1
+    }
+    return false
+}
+
+fn file_index(handle: i64) -> Option[i64] {
+    if handle <= 0 {
+        return None
+    }
+    return Some(handle - 1)
+}
+
+fn dir_index(handle: i64) -> Option[i64] {
+    if handle <= 0 {
+        return None
+    }
+    return Some(handle - 1)
+}
+
+fn test_metadata(
+    nodes: Vec[TestNode],
+    path: String,
+    follow_symlinks: bool,
+) -> Result[Metadata, FsError] {
+    if !valid_test_path(path) {
+        return Err(FsError.InvalidPath)
+    }
+    if prefix_symlink(nodes, path) {
+        return Err(FsError.SymlinkEscape)
+    }
+    let node = match node_index(nodes, path) {
+        Some(value) => nodes.iter_get(value),
+        None => { return Err(FsError.NotFound) },
+    }
+    if node.kind == FileKind.Symlink && follow_symlinks {
+        return Err(FsError.SymlinkEscape)
+    }
+    let length = if node.kind == FileKind.File { node.data.len() } else { 0 }
+    return Ok(Metadata { kind: node.kind, len: length as u64 })
+}
+
+fn test_open(
+    fs: TestFs,
+    path: String,
+    options: OpenOptions,
+) -> Result[File, FsError] {
+    if !options.is_valid() {
+        return Err(FsError.InvalidOptions)
+    }
+    if !valid_test_path(path) || path == "." {
+        return Err(FsError.InvalidPath)
+    }
+    if prefix_symlink(fs.nodes, path) {
+        return Err(FsError.SymlinkEscape)
+    }
+    let mut node_value = -1
+    match node_index(fs.nodes, path) {
+        Some(index) => {
+            let node = fs.nodes.iter_get(index)
+            if node.kind == FileKind.Symlink {
+                return Err(FsError.SymlinkEscape)
+            }
+            if node.kind != FileKind.File {
+                return Err(FsError.NotAFile)
+            }
+            if options.exclusive && options.create {
+                return Err(FsError.AlreadyExists)
+            }
+            if options.truncate {
+                node.data.clear()
+            }
+            node_value = index
+        },
+        None => {
+            if !options.create {
+                return Err(FsError.NotFound)
+            }
+            let parent = parent_path(path)
+            match test_metadata(fs.nodes, parent, false) {
+                Ok(metadata) => {
+                    if metadata.kind != FileKind.Directory {
+                        return Err(FsError.NotADirectory)
+                    }
+                },
+                Err(error) => { return Err(error) },
+            }
+            fs.nodes.push(test_node(path, FileKind.File, "", ""))
+            node_value = fs.nodes.len() - 1
+        },
+    }
+    let handle = fs.files.len()
+    fs.files.push(TestFileHandle {
+        node: node_value,
+        readable: options.read,
+        writable: options.write,
+        closed: false,
+    })
+    return Ok(File.from_token(handle + 1))
+}
+
+impl Fs for TestFs {
+    pub fn capabilities(self) -> FsCapabilities {
+        return FsCapabilities.read_write()
+    }
+
+    pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        return test_open(self, path.as_str(), options)
+    }
+
+    pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
+        let text = path.as_str()
+        if !valid_test_path(text) {
+            return Err(FsError.InvalidPath)
+        }
+        if prefix_symlink(self.nodes, text) {
+            return Err(FsError.SymlinkEscape)
+        }
+        match node_index(self.nodes, text) {
+            Some(index) => {
+                if self.nodes.iter_get(index).kind != FileKind.Directory {
+                    return Err(FsError.NotADirectory)
+                }
+                let handle = self.dirs.len()
+                self.dirs.push(TestDirHandle { node: index, closed: false })
+                return Ok(Dir.from_token(handle + 1))
+            },
+            None => { return Err(FsError.NotFound) },
+        }
+    }
+
+    pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+        let handle_index = match dir_index(dir.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.dirs.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        let handle = self.dirs.iter_get(handle_index)
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        let mut builder = try ReadDirBuilder.create(max_entries)
+        let mut index = 0
+        while index < self.nodes.len() {
+            let node = self.nodes.iter_get(index)
+            if node.path != "." && parent_path(node.path) == self.nodes.iter_get(handle.node).path {
+                let size = d072_text_len(node.path)
+                let mut slash = size - 1
+                while slash >= 0 {
+                    if d072_text_byte(node.path, slash) == 47 {
+                        break
+                    }
+                    slash -= 1
+                }
+                let name = byte_slice_raw(node.path, slash + 1, size)
+                if !builder.try_push(DirEntry { name: name, kind: node.kind }) {
+                    builder.destroy()
+                    return Err(FsError.LimitExceeded)
+                }
+            }
+            index += 1
+        }
+        return Ok(builder.finish())
+    }
+
+    pub fn metadata(
+        self,
+        path: PathView,
+        follow_symlinks: bool,
+    ) -> Result[Metadata, FsError] {
+        return test_metadata(self.nodes, path.as_str(), follow_symlinks)
+    }
+
+    pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
+        let text = path.as_str()
+        if !valid_test_path(text) || text == "." {
+            return Err(FsError.InvalidPath)
+        }
+        if prefix_symlink(self.nodes, text) {
+            return Err(FsError.SymlinkEscape)
+        }
+        if node_index(self.nodes, text) != None {
+            return Err(FsError.AlreadyExists)
+        }
+        let parent = parent_path(text)
+        match test_metadata(self.nodes, parent, false) {
+            Ok(metadata) => {
+                if metadata.kind != FileKind.Directory {
+                    return Err(FsError.NotADirectory)
+                }
+            },
+            Err(error) => { return Err(error) },
+        }
+        self.nodes.push(test_node(text, FileKind.Directory, "", ""))
+        return Ok(void)
+    }
+
+    pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
+        if !valid_test_path(path.as_str()) {
+            return Err(FsError.InvalidPath)
+        }
+        return Err(FsError.Unsupported)
+    }
+
+    pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
+        if !valid_test_path(path.as_str()) {
+            return Err(FsError.InvalidPath)
+        }
+        return Err(FsError.Unsupported)
+    }
+
+    pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
+        if !valid_test_path(from.as_str()) || !valid_test_path(to.as_str()) {
+            return Err(FsError.InvalidPath)
+        }
+        return Err(FsError.Unsupported)
+    }
+
+    pub fn read_at(
+        self,
+        file: File,
+        offset: u64,
+        max_bytes: i64,
+    ) -> Result[ByteBuffer, FsError] {
+        let handle_index = match file_index(file.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.files.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        let handle = self.files.iter_get(handle_index)
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        if !handle.readable {
+            return Err(FsError.PermissionDenied)
+        }
+        if max_bytes < 0 || offset > (9223372036854775807 as u64) {
+            return Err(FsError.InvalidOptions)
+        }
+        let node = self.nodes.iter_get(handle.node)
+        let start = offset as i64
+        if start >= node.data.len() || max_bytes == 0 {
+            return Ok(buffer())
+        }
+        let available = node.data.len() - start
+        let count = if max_bytes < available { max_bytes } else { available }
+        let result = node.data.slice(start, start + count) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        return Ok(result)
+    }
+
+    pub fn write_at(
+        self,
+        file: File,
+        offset: u64,
+        data: ByteBuffer,
+    ) -> Result[i64, FsError] {
+        let handle_index = match file_index(file.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.files.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        let handle = self.files.iter_get(handle_index)
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        if !handle.writable {
+            return Err(FsError.PermissionDenied)
+        }
+        if offset > (9223372036854775807 as u64) {
+            return Err(FsError.InvalidOffset)
+        }
+        let node = self.nodes.iter_get(handle.node)
+        let mut position = offset as i64
+        while node.data.len() < position {
+            node.data.push_byte(0) catch |_| { return Err(FsError.LimitExceeded) }
+        }
+        let mut index = 0
+        while index < data.len() {
+            let byte = data.at(index) orelse 0
+            if position < node.data.len() {
+                node.data.set(position, byte) catch |_| {
+                    return Err(FsError.LimitExceeded)
+                }
+            } else {
+                node.data.push_byte(byte) catch |_| {
+                    return Err(FsError.LimitExceeded)
+                }
+            }
+            position += 1
+            index += 1
+        }
+        return Ok(data.len())
+    }
+
+    pub fn sync_file(self, file: File) -> Result[void, FsError] {
+        let handle_index = match file_index(file.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.files.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        if self.files.iter_get(handle_index).closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(void)
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        let handle_index = match dir_index(dir.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.dirs.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        if self.dirs.iter_get(handle_index).closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(void)
+    }
+
+    pub fn close_file(self, file: File) -> Result[void, FsError] {
+        let handle_index = match file_index(file.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.files.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        let mut handle = self.files.iter_get(handle_index)
+        handle.closed = true
+        let _ = self.files.set(handle_index, handle)
+        return Ok(void)
+    }
+
+    pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
+        let handle_index = match dir_index(dir.token()) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle_index >= self.dirs.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        let mut handle = self.dirs.iter_get(handle_index)
+        handle.closed = true
+        let _ = self.dirs.set(handle_index, handle)
+        return Ok(void)
+    }
+}
+
+fn test_file_text(fs: TestFs, path: String) -> String {
+    return match node_index(fs.nodes, path) {
+        Some(index) => {
+            let node = fs.nodes.iter_get(index)
+            let output = buffer()
+            let mut cursor = 0
+            while cursor < node.data.len() {
+                output.push_byte(node.data.at(cursor) orelse 0) catch |_| {}
+                cursor += 1
+            }
+            let result = output.to_str() catch |_| {
+                output.destroy()
+                return ""
+            }
+            output.destroy()
+            result
+        },
+        None => {
+            assert_msg(false, "missing test file " ++ path)
+            ""
+        },
+    }
+}
+
+fn test_exists(fs: TestFs, path: String) -> bool {
+    return node_index(fs.nodes, path) != None
+}
+
+fn test_kind(fs: TestFs, path: String) -> FileKind {
+    return match node_index(fs.nodes, path) {
+        Some(index) => fs.nodes.iter_get(index).kind,
+        None => FileKind.Other,
+    }
+}
+
+fn vec_specs() -> Vec[ZipSpec] {
+    return Vec[ZipSpec].create()
+}
+
+fn one_spec(spec: ZipSpec) -> Vec[ZipSpec] {
+    let specs = vec_specs()
+    specs.push(spec)
+    return specs
+}
+
+fn check_path_error(spec: ZipSpec, expected: ExtractError) -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let specs = one_spec(spec)
+    defer specs.destroy()
+    let archive = make_zip(specs)
+    defer archive.destroy()
+    expect_error(fs, archive, default_limits(), expected)
+    assert_eq(fs.nodes.len(), 1)
+}
+
+fn check_attribute_error(name: String, mode: i64) -> void {
+    check_path_error(spec_special(name, mode), ExtractError.UnsafeEntryType)
+}
+
+fn test_valid_extraction() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let nested = repeat_text("abc123", 50)
+    let specs = vec_specs()
+    defer specs.destroy()
+    specs.push(spec_stored("hello.txt", "hello"))
+    specs.push(spec_deflated("nested/data.txt", nested))
+    specs.push(spec_stored("empty.bin", ""))
+    specs.push(spec_directory("nested/"))
+    let archive = make_zip(specs)
+    defer archive.destroy()
+    let report = expect_extract(fs, archive, default_limits())
+    assert_eq(report.entries, 4)
+    assert_eq(report.files, 3)
+    assert_eq(report.directories, 1)
+    assert_eq(report.uncompressed_bytes, 5 + d072_text_len(nested))
+    assert_eq(test_file_text(fs, "hello.txt"), "hello")
+    assert_eq(test_file_text(fs, "nested/data.txt"), nested)
+    assert_eq(test_file_text(fs, "empty.bin"), "")
+    assert_eq(test_kind(fs, "nested"), FileKind.Directory)
+}
+
+fn test_path_rejection() -> void {
+    check_path_error(spec_stored("../escape", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("/abs/path", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("a/../../b", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("a\\b", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("a//b", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("./a", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored(".", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("", "x"), ExtractError.InvalidEntryName)
+    check_path_error(spec_stored("C:\\evil", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("C:evil", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("a/./b", "x"), ExtractError.UnsafePath)
+    check_path_error(spec_stored("a./b", "x"), ExtractError.UnsafePath)
+
+    let mut nul = spec_stored("nul.txt", "x")
+    nul.name_nul = true
+    check_path_error(nul, ExtractError.InvalidEntryName)
+
+    let mut length = default_limits()
+    length.max_path_bytes = 16
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let long_specs = one_spec(spec_stored(repeat_text("a", 32), "x"))
+    defer long_specs.destroy()
+    let long_archive = make_zip(long_specs)
+    defer long_archive.destroy()
+    expect_error(fs, long_archive, length, ExtractError.PathLengthLimitExceeded)
+    assert_eq(fs.nodes.len(), 1)
+
+    let mut depth = default_limits()
+    depth.max_path_depth = 2
+    let deep_specs = one_spec(spec_stored("a/b/c.txt", "x"))
+    defer deep_specs.destroy()
+    let deep_archive = make_zip(deep_specs)
+    defer deep_archive.destroy()
+    expect_error(fs, deep_archive, depth, ExtractError.PathDepthLimitExceeded)
+    assert_eq(fs.nodes.len(), 1)
+}
+
+fn test_special_entries() -> void {
+    check_attribute_error("link", 0xa1ff)
+    check_attribute_error("fifo", 0x11ff)
+    check_attribute_error("char-device", 0x21ff)
+    check_attribute_error("block-device", 0x61ff)
+    check_attribute_error("socket", 0xc1ff)
+
+    let reparse = zip_spec("reparse", "payload", 0, 0x400)
+    check_path_error(reparse, ExtractError.UnsafeEntryType)
+    let device = zip_spec("device", "payload", 0, 0x40)
+    check_path_error(device, ExtractError.UnsafeEntryType)
+    check_path_error(spec_hardlink("hardlink"), ExtractError.UnsafeEntryType)
+}
+
+fn test_destination_symlinks() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    test_add_symlink(fs, "escape", "../outside/secret")
+    test_add_symlink(fs, "dir", "../outside")
+
+    let escape_specs = one_spec(spec_stored("escape", "pwn"))
+    defer escape_specs.destroy()
+    let escape_archive = make_zip(escape_specs)
+    defer escape_archive.destroy()
+    expect_error(
+        fs,
+        escape_archive,
+        default_limits(),
+        ExtractError.UnsafeEntryType,
+    )
+    assert_eq(test_kind(fs, "escape"), FileKind.Symlink)
+    assert(!test_exists(fs, "outside/pwn"))
+
+    let mut replace = default_limits()
+    replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
+    expect_error(fs, escape_archive, replace, ExtractError.UnsafeEntryType)
+    assert_eq(test_kind(fs, "escape"), FileKind.Symlink)
+
+    let nested_specs = one_spec(spec_stored("dir/file.txt", "pwn"))
+    defer nested_specs.destroy()
+    let nested_archive = make_zip(nested_specs)
+    defer nested_archive.destroy()
+    expect_error(
+        fs,
+        nested_archive,
+        default_limits(),
+        ExtractError.UnsafeEntryType,
+    )
+    assert(!test_exists(fs, "dir/file.txt"))
+}
+
+fn test_overwrite_policy() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    test_add_file(fs, "keep.txt", "old")
+    let specs = vec_specs()
+    defer specs.destroy()
+    specs.push(spec_stored("keep.txt", "new"))
+    specs.push(spec_stored("fresh.txt", "fresh"))
+    let archive = make_zip(specs)
+    defer archive.destroy()
+
+    expect_error(fs, archive, default_limits(), ExtractError.AlreadyExists)
+    assert_eq(test_file_text(fs, "keep.txt"), "old")
+    assert(!test_exists(fs, "fresh.txt"))
+
+    let mut replace = default_limits()
+    replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
+    let report = expect_extract(fs, archive, replace)
+    assert_eq(report.files, 2)
+    assert_eq(test_file_text(fs, "keep.txt"), "new")
+    assert_eq(test_file_text(fs, "fresh.txt"), "fresh")
+
+    let before = fs.nodes.len()
+    let conflict_specs = vec_specs()
+    defer conflict_specs.destroy()
+    conflict_specs.push(spec_stored("conflict", "file"))
+    conflict_specs.push(spec_stored("conflict/child", "x"))
+    let conflict_archive = make_zip(conflict_specs)
+    defer conflict_archive.destroy()
+    expect_error(
+        fs,
+        conflict_archive,
+        replace,
+        ExtractError.EntryConflict,
+    )
+    assert_eq(fs.nodes.len(), before)
+}
+
+fn test_limits_and_bombs() -> void {
+    let payload = repeat_text("A", 100000)
+    let mut bomb = spec_deflated("bomb.bin", payload)
+    bomb.central_uncompressed = 100
+    bomb.local_uncompressed = 100
+
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let bomb_specs = one_spec(bomb)
+    defer bomb_specs.destroy()
+    let bomb_archive = make_zip(bomb_specs)
+    defer bomb_archive.destroy()
+
+    let mut entry_limit = default_limits()
+    entry_limit.max_entry_uncompressed_bytes = 1024
+    entry_limit.max_compression_ratio = 1000
+    expect_error(
+        fs,
+        bomb_archive,
+        entry_limit,
+        ExtractError.EntrySizeLimitExceeded,
+    )
+    assert_eq(fs.nodes.len(), 1)
+
+    let mut ratio_limit = default_limits()
+    ratio_limit.max_entry_uncompressed_bytes = 200000
+    ratio_limit.max_total_uncompressed_bytes = 1000000
+    ratio_limit.max_compression_ratio = 2
+    expect_error(
+        fs,
+        bomb_archive,
+        ratio_limit,
+        ExtractError.CompressionRatioExceeded,
+    )
+    assert_eq(fs.nodes.len(), 1)
+
+    let total_specs = vec_specs()
+    defer total_specs.destroy()
+    total_specs.push(spec_stored("first.bin", repeat_text("B", 600)))
+    total_specs.push(spec_stored("second.bin", repeat_text("C", 600)))
+    let total_archive = make_zip(total_specs)
+    defer total_archive.destroy()
+    let mut total_limit = default_limits()
+    total_limit.max_entry_uncompressed_bytes = 1000
+    total_limit.max_total_uncompressed_bytes = 1000
+    expect_error(
+        fs,
+        total_archive,
+        total_limit,
+        ExtractError.TotalSizeLimitExceeded,
+    )
+    assert_eq(fs.nodes.len(), 1)
+
+    let count_specs = vec_specs()
+    defer count_specs.destroy()
+    let mut count = 0
+    while count < 5 {
+        count_specs.push(spec_stored("entry" ++ fmt_i64(count) ++ ".txt", "x"))
+        count += 1
+    }
+    let count_archive = make_zip(count_specs)
+    defer count_archive.destroy()
+    let mut count_limit = default_limits()
+    count_limit.max_entries = 4
+    expect_error(
+        fs,
+        count_archive,
+        count_limit,
+        ExtractError.EntryLimitExceeded,
+    )
+    assert_eq(fs.nodes.len(), 1)
+}
+
+fn test_failure_leaves_destination_untouched() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let specs = vec_specs()
+    defer specs.destroy()
+    specs.push(spec_stored("good.txt", "good"))
+    specs.push(spec_stored("../escape.txt", "bad"))
+    let archive = make_zip(specs)
+    defer archive.destroy()
+    expect_error(fs, archive, default_limits(), ExtractError.UnsafePath)
+    assert_eq(fs.nodes.len(), 1)
+    assert(!test_exists(fs, "good.txt"))
+}
+
+fn test_header_and_checksum_tamper() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+
+    let mut local_crc = spec_stored("crc.txt", "hello")
+    local_crc.local_crc = crc32_text("hello") + 1
+    let local_crc_specs = one_spec(local_crc)
+    defer local_crc_specs.destroy()
+    let local_crc_archive = make_zip(local_crc_specs)
+    defer local_crc_archive.destroy()
+    expect_error(
+        fs,
+        local_crc_archive,
+        default_limits(),
+        ExtractError.HeaderMismatch,
+    )
+
+    let mut local_name = spec_stored("name.txt", "hello")
+    local_name.local_name_mismatch = true
+    let local_name_specs = one_spec(local_name)
+    defer local_name_specs.destroy()
+    let local_name_archive = make_zip(local_name_specs)
+    defer local_name_archive.destroy()
+    expect_error(
+        fs,
+        local_name_archive,
+        default_limits(),
+        ExtractError.HeaderMismatch,
+    )
+
+    let mut central_crc = spec_stored("central.txt", "hello")
+    central_crc.central_crc = crc32_text("hello") + 1
+    central_crc.local_crc = crc32_text("hello") + 1
+    let central_crc_specs = one_spec(central_crc)
+    defer central_crc_specs.destroy()
+    let central_crc_archive = make_zip(central_crc_specs)
+    defer central_crc_archive.destroy()
+    expect_error(
+        fs,
+        central_crc_archive,
+        default_limits(),
+        ExtractError.ChecksumMismatch,
+    )
+
+    let mut local_size = spec_stored("size.txt", "hello")
+    local_size.local_uncompressed = 6
+    let local_size_specs = one_spec(local_size)
+    defer local_size_specs.destroy()
+    let local_size_archive = make_zip(local_size_specs)
+    defer local_size_archive.destroy()
+    expect_error(
+        fs,
+        local_size_archive,
+        default_limits(),
+        ExtractError.HeaderMismatch,
+    )
+
+    let mut local_compressed = spec_deflated("compressed.txt", "hello hello hello")
+    local_compressed.local_compressed = 100
+    let local_compressed_specs = one_spec(local_compressed)
+    defer local_compressed_specs.destroy()
+    let local_compressed_archive = make_zip(local_compressed_specs)
+    defer local_compressed_archive.destroy()
+    expect_error(
+        fs,
+        local_compressed_archive,
+        default_limits(),
+        ExtractError.HeaderMismatch,
+    )
+
+    let mut descriptor = spec_stored("descriptor.txt", "hello")
+    descriptor.flags = 8
+    let descriptor_specs = one_spec(descriptor)
+    defer descriptor_specs.destroy()
+    let descriptor_archive = make_zip(descriptor_specs)
+    defer descriptor_archive.destroy()
+    expect_error(
+        fs,
+        descriptor_archive,
+        default_limits(),
+        ExtractError.UnsupportedFlags,
+    )
+
+    let dir_data = zip_spec("data-dir/", "hello", 0, 0x41ed0010)
+    let dir_data_specs = one_spec(dir_data)
+    defer dir_data_specs.destroy()
+    let dir_data_archive = make_zip(dir_data_specs)
+    defer dir_data_archive.destroy()
+    expect_error(
+        fs,
+        dir_data_archive,
+        default_limits(),
+        ExtractError.InvalidArchive,
+    )
+
+    let corrupt_specs = one_spec(spec_deflated("corrupt.bin", repeat_text("corrupt-", 100)))
+    defer corrupt_specs.destroy()
+    let corrupt_archive = make_zip(corrupt_specs)
+    let data_start = 30 + d072_text_len("corrupt.bin")
+    let original = corrupt_archive.at(data_start + 2) orelse 0
+    corrupt_archive.set(data_start + 2, original ^ 0xff) catch |_| {}
+    expect_error_any(
+        fs,
+        corrupt_archive,
+        default_limits(),
+        ExtractError.DecompressionFailed,
+        ExtractError.ChecksumMismatch,
+    )
+    corrupt_archive.destroy()
+
+    let mut zip64 = spec_stored("zip64.txt", "hello")
+    zip64.central_compressed = 0xffffffff
+    let zip64_specs = one_spec(zip64)
+    defer zip64_specs.destroy()
+    let zip64_archive = make_zip(zip64_specs)
+    defer zip64_archive.destroy()
+    expect_error(
+        fs,
+        zip64_archive,
+        default_limits(),
+        ExtractError.Zip64Unsupported,
+    )
+
+    let mut encrypted = spec_stored("encrypted.txt", "hello")
+    encrypted.flags = 1
+    let encrypted_specs = one_spec(encrypted)
+    defer encrypted_specs.destroy()
+    let encrypted_archive = make_zip(encrypted_specs)
+    defer encrypted_archive.destroy()
+    expect_error(
+        fs,
+        encrypted_archive,
+        default_limits(),
+        ExtractError.UnsupportedFlags,
+    )
+
+    let unsupported = zip_spec("method.bin", "hello", 12, 0)
+    let unsupported_specs = one_spec(unsupported)
+    defer unsupported_specs.destroy()
+    let unsupported_archive = make_zip(unsupported_specs)
+    defer unsupported_archive.destroy()
+    expect_error(
+        fs,
+        unsupported_archive,
+        default_limits(),
+        ExtractError.UnsupportedCompression,
+    )
+
+    let valid_specs = one_spec(spec_stored("truncate.txt", "hello"))
+    defer valid_specs.destroy()
+    let valid_archive = make_zip(valid_specs)
+    let truncated = match valid_archive.slice(0, valid_archive.len() - 5) {
+        Ok(value) => value,
+        Err(_) => {
+            valid_archive.destroy()
+            assert_msg(false, "truncate fixture failed")
+            return
+        },
+    }
+    expect_error_any(
+        fs,
+        truncated,
+        default_limits(),
+        ExtractError.TruncatedArchive,
+        ExtractError.InvalidArchive,
+    )
+    truncated.destroy()
+    valid_archive.destroy()
+    assert_eq(fs.nodes.len(), 1)
+}
+
+fn test_duplicates_and_conflicts() -> void {
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    let duplicate_specs = vec_specs()
+    defer duplicate_specs.destroy()
+    duplicate_specs.push(spec_stored("same.txt", "first"))
+    duplicate_specs.push(spec_stored("same.txt", "second"))
+    let duplicate_archive = make_zip(duplicate_specs)
+    defer duplicate_archive.destroy()
+    expect_error(
+        fs,
+        duplicate_archive,
+        default_limits(),
+        ExtractError.DuplicateEntry,
+    )
+    assert_eq(fs.nodes.len(), 1)
+
+    let mut replace = default_limits()
+    replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
+    let report = expect_extract(fs, duplicate_archive, replace)
+    assert_eq(report.files, 2)
+    assert_eq(test_file_text(fs, "same.txt"), "second")
+
+    let dir_specs = vec_specs()
+    defer dir_specs.destroy()
+    dir_specs.push(spec_directory("same-dir/"))
+    dir_specs.push(spec_directory("same-dir/"))
+    let dir_archive = make_zip(dir_specs)
+    defer dir_archive.destroy()
+    expect_error(
+        fs,
+        dir_archive,
+        replace,
+        ExtractError.DuplicateEntry,
+    )
+}
+
+fn os_read(fs: OsFs, path: String) -> String {
+    let file = match fs.open(PathView.posix(path), OpenOptions.read_only()) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "os read open failed for " ++ path)
+            return ""
+        },
+    }
+    defer fs.close_file(file) catch |_| {}
+    let bytes = match fs.read_at(file, 0, 65536) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "os read failed for " ++ path)
+            return ""
+        },
+    }
+    defer bytes.destroy()
+    return bytes.to_str() catch |_| {
+        assert_msg(false, "os read text conversion failed for " ++ path)
+        ""
+    }
+}
+
+fn test_osfs_confinement(root: String, outside: String) -> void {
+    let fs = match OsFs.rooted(root) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "rooted destination open failed")
+            return
+        },
+    }
+    defer fs.destroy()
+    let outside_fs = match OsFs.rooted(outside) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "outside root open failed")
+            return
+        },
+    }
+    defer outside_fs.destroy()
+    assert_eq(os_read(outside_fs, "secret.txt"), "outside")
+
+    let escape_specs = one_spec(spec_deflated("escape", "pwn"))
+    defer escape_specs.destroy()
+    let escape_archive = make_zip(escape_specs)
+    defer escape_archive.destroy()
+    expect_error(
+        fs,
+        escape_archive,
+        default_limits(),
+        ExtractError.UnsafeEntryType,
+    )
+    assert_eq(os_read(outside_fs, "secret.txt"), "outside")
+
+    let nested_specs = one_spec(spec_stored("dir/file.txt", "pwn"))
+    defer nested_specs.destroy()
+    let nested_archive = make_zip(nested_specs)
+    defer nested_archive.destroy()
+    expect_error(
+        fs,
+        nested_archive,
+        default_limits(),
+        ExtractError.UnsafeEntryType,
+    )
+    assert_eq(os_read(outside_fs, "secret.txt"), "outside")
+
+    let content = repeat_text("real-", 20)
+    let valid_specs = vec_specs()
+    defer valid_specs.destroy()
+    valid_specs.push(spec_stored("one.txt", "one"))
+    valid_specs.push(spec_deflated("two.txt", content))
+    let valid_archive = make_zip(valid_specs)
+    defer valid_archive.destroy()
+    let report = expect_extract(fs, valid_archive, default_limits())
+    assert_eq(report.files, 2)
+    assert_eq(os_read(fs, "one.txt"), "one")
+    assert_eq(os_read(fs, "two.txt"), content)
+}
+
+fn main() -> i64 {
+    test_valid_extraction()
+    test_path_rejection()
+    test_special_entries()
+    test_destination_symlinks()
+    test_overwrite_policy()
+    test_limits_and_bombs()
+    test_failure_leaves_destination_untouched()
+    test_header_and_checksum_tamper()
+    test_duplicates_and_conflicts()
+
+    let root = match env_get("DWU072_ROOT") {
+        Some(value) => value,
+        None => {
+            println("DWU072_ROOT is required")
+            return 2
+        },
+    }
+    let outside = match env_get("DWU072_OUTSIDE") {
+        Some(value) => value,
+        None => {
+            println("DWU072_OUTSIDE is required")
+            return 2
+        },
+    }
+    test_osfs_confinement(root, outside)
+    println("dwu-072 zip extraction PASS")
+    return 0
+}
