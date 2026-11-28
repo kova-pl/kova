@@ -609,6 +609,51 @@ fn test_claim_insert_failure() -> void {
     )
 }
 
+fn test_publication_insert_failure() -> void {
+    let map = OnceMap[i64, i64].create()
+    defer map.destroy()
+
+    let mut attempt = 0
+    while attempt < 8 {
+        // The first push needs to grow the values vector, which fits eight values.
+        let value_allocations = if attempt == 0 { 1 } else { 0 }
+        let failed = isolate[i64](|| {
+            defer { unsafe { keel_rt_audit_oom_disarm() } }
+            return map.get_or_init(1, || {
+                unsafe { keel_rt_audit_oom_arm(value_allocations) }
+                return 99
+            },
+            )
+        })
+        require("publication insert traps once", match failed {
+            Err(_) => unsafe { keel_rt_audit_oom_hits() } == 1,
+            Ok(_) => false,
+        },
+        )
+        require(
+            "failed publication drains without publishing",
+            map.get(1) == None && map.len() == 0 && map.in_flight_count() == 0,
+        )
+        attempt += 1
+    }
+
+    let retried = isolate[i64](|| {
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return map.get_or_init(1, || {
+            // Only the published index needs to grow if failed pushes were rolled back.
+            unsafe { keel_rt_audit_oom_arm(1) }
+            return 45
+        },
+        )
+    })
+    require("failed publications leave room for the retried value", match retried {
+        Ok(value) => value == 45,
+        Err(_) => false,
+    },
+    )
+    require("retried publication installs one value", map.get(1) == Some(45) && map.len() == 1)
+}
+
 fn test_repeated_follower_retries() -> void {
     let map = OnceMap[String, i64].create()
     defer map.destroy()
@@ -674,6 +719,7 @@ pub fn main() -> i64 {
     test_hash_map_insert_growth_failure()
     test_entry_growth_failure()
     test_claim_insert_failure()
+    test_publication_insert_failure()
     test_repeated_follower_retries()
     require(
         "suite releases audited collection storage",

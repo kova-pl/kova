@@ -198,11 +198,20 @@ impl[K: HashKey, V] OnceMap[K, V] {
         defer self.gate.unlock()
         let value_index = self.values.len()
         self.values.push(value)
+        let mut published = false
+        defer {
+            if !published {
+                let _ = self.values.pop()
+            }
+        }
+        // Keep the attempt in flight until publication succeeds so failure
+        // cleanup can retire it without racing a new leader for this key.
+        let _ = self.published.insert(key, value_index)
+        published = true
         self.set_entry_word(slot, entry_value_word(), value_index)
         self.set_entry_word(slot, entry_done_word(), 1)
         self.set_entry_word(slot, entry_active_word(), 0)
         let _ = self.inflight.remove(key)
-        let _ = self.published.insert(key, value_index)
         let waiters = self.entry_word(slot, entry_waiters_word())
         if waiters == 0 {
             self.release_entry(slot)
