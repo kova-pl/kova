@@ -1,0 +1,59 @@
+(* Keel Standard Verification Prelude for Why3 / MLCFG (RFC-0012)
+ * Maps Stage-1 Typed HIR scalars, slices/Vec, and SlotMap+Handle[Tag]
+ * onto Why3 standard theories without breaking 64-bit overflow semantics.
+ *)
+
+module KeelPrelude
+  use int.Int
+  use int.ComputerDivision
+  use mach.int.Int64
+  use seq.Seq
+  use fmap.Fmap
+
+  (* Bounded 64-bit clamp / min / max helpers matching std.math *)
+  let function i64_max (a b: int64) : int64 =
+    if a >= b then a else b
+
+  let function i64_min (a b: int64) : int64 =
+    if a <= b then a else b
+
+  (* Zero-copy slice / Vec model backed by mathematical sequences *)
+  type keel_slice 'a = {
+    elems : Seq.seq 'a;
+  }
+
+  val slice_get (s: keel_slice 'a) (idx: int64) : 'a
+    requires { [@expl:bounds_check] 0 <= Int64.to_int idx < Seq.length s.elems }
+    ensures  { result = Seq.get s.elems (Int64.to_int idx) }
+
+  (* Generational Handle[Tag] = { idx: u32, gen: u32 } and SlotMap[Tag, T] *)
+  type handle = {
+    h_idx : int;
+    h_gen : int;
+  }
+
+  type slot_entry 'a = {
+    s_gen   : int;
+    s_alive : bool;
+    s_val   : 'a;
+  }
+
+  type slot_map 'a = {
+    slots : Fmap.fmap int (slot_entry 'a);
+  }
+
+  predicate handle_live (m: slot_map 'a) (h: handle) =
+    Fmap.mem h.h_idx m.slots /\
+    (Fmap.find h.h_idx m.slots).s_alive = true /\
+    (Fmap.find h.h_idx m.slots).s_gen = h.h_gen
+
+  val slot_get (m: slot_map 'a) (h: handle) : 'a
+    requires { [@expl:slotmap_handle_live] handle_live m h }
+    ensures  { result = (Fmap.find h.h_idx m.slots).s_val }
+
+  val slot_remove (m: slot_map 'a) (h: handle) : slot_map 'a
+    requires { [@expl:slotmap_handle_live] handle_live m h }
+    ensures  { Fmap.mem h.h_idx result.slots }
+    ensures  { (Fmap.find h.h_idx result.slots).s_alive = false }
+    ensures  { (Fmap.find h.h_idx result.slots).s_gen = h.h_gen + 1 }
+end
