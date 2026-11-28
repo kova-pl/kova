@@ -134,6 +134,17 @@ define i64 @read_rbp() {
     require(read_object(object).getBinary()->isELF(), "compile failed to recover after fatal LLVM codegen");
 }
 
+void test_target_description() {
+    const std::string host = keel_llvm_describe_target(nullptr);
+    require(host.contains(" 64 e") && host == keel_llvm_describe_target(""),
+            "missing little-endian native target description");
+    const std::string_view wasm = keel_llvm_describe_target("wasm32-unknown-unknown");
+    require(wasm.starts_with("wasm32-unknown-unknown 32 e"), "incorrect wasm32 data layout");
+    require(std::string_view(keel_llvm_describe_target("invalid-unknown-unknown")).empty(),
+            "unsupported target returned a description");
+    require(host == keel_llvm_describe_target(nullptr), "target query failed to recover");
+}
+
 void test_object_formats(const TestDirectory& dir) {
     using llvm::object::ObjectFile;
     const struct {
@@ -337,6 +348,7 @@ int main(int argc, char** argv) {
         const TestDirectory dir;
         test_compile_errors(dir);
         test_fatal_codegen_error(dir);
+        test_target_description();
         test_object_formats(dir);
         test_portable_layout(dir);
         test_link_errors();

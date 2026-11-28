@@ -60,6 +60,27 @@ constexpr llvm::CodeGenOptLevel codegen_levels[] = {
     llvm::CodeGenOptLevel::Default, llvm::CodeGenOptLevel::Aggressive,
 };
 
+std::unique_ptr<llvm::TargetMachine> create_target_machine(const llvm::Triple& triple,
+    const KeelLlvmCompileConfig& cfg, std::string& diagnostic) {
+    static const bool initialized = [] {
+        llvm::InitializeAllTargetInfos();
+        llvm::InitializeAllTargets();
+        llvm::InitializeAllTargetMCs();
+        llvm::InitializeAllAsmPrinters();
+        llvm::InitializeAllAsmParsers();
+        return true;
+    }();
+    (void)initialized;
+
+    const auto* target = llvm::TargetRegistry::lookupTarget(triple, diagnostic);
+    if (!target) return nullptr;
+    auto machine = std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
+        triple, cfg.cpu ? cfg.cpu : "", cfg.features ? cfg.features : "", llvm::TargetOptions{},
+        cfg.pic ? llvm::Reloc::PIC_ : llvm::Reloc::Static, std::nullopt, codegen_levels[cfg.opt_level]));
+    if (!machine) diagnostic = "LLVM could not create a target machine";
+    return machine;
+}
+
 void run_passes(llvm::Module& module, llvm::TargetMachine& machine, int32_t opt_level) {
     const llvm::OptimizationLevel levels[] = {
         llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
@@ -86,16 +107,6 @@ void run_passes(llvm::Module& module, llvm::TargetMachine& machine, int32_t opt_
 
 int keel::shim::compile_llvm_ir(llvm::MemoryBufferRef input, const KeelLlvmCompileConfig& cfg,
                                const char* out_obj_path, llvm::raw_ostream& diagnostic_out) {
-    static const bool initialized = [] {
-        llvm::InitializeAllTargetInfos();
-        llvm::InitializeAllTargets();
-        llvm::InitializeAllTargetMCs();
-        llvm::InitializeAllAsmPrinters();
-        llvm::InitializeAllAsmParsers();
-        return true;
-    }();
-    (void)initialized;
-
     auto fail = [&](const llvm::Twine& message) {
         diagnostic_out << message;
         return 1;
@@ -122,13 +133,8 @@ int keel::shim::compile_llvm_ir(llvm::MemoryBufferRef input, const KeelLlvmCompi
     const llvm::Triple triple(cfg.target_triple && *cfg.target_triple
                                   ? llvm::Triple::normalize(cfg.target_triple)
                                   : llvm::sys::getDefaultTargetTriple());
-    const auto* target = llvm::TargetRegistry::lookupTarget(triple, diagnostic);
-    if (!target) return fail(diagnostic);
-
-    std::unique_ptr<llvm::TargetMachine> machine(target->createTargetMachine(
-        triple, cfg.cpu ? cfg.cpu : "", cfg.features ? cfg.features : "", llvm::TargetOptions{},
-        cfg.pic ? llvm::Reloc::PIC_ : llvm::Reloc::Static, std::nullopt, codegen_levels[cfg.opt_level]));
-    if (!machine) return fail("LLVM could not create a target machine");
+    auto machine = create_target_machine(triple, cfg, diagnostic);
+    if (!machine) return fail(diagnostic);
     module->setTargetTriple(machine->getTargetTriple());
     if (cfg.portable_seed_override || module->getDataLayoutStr().empty())
         module->setDataLayout(machine->createDataLayout());
@@ -217,6 +223,25 @@ int64_t validate_config(const char* ll_ptr, const KeelLlvmCompileConfig* cfg, co
 }
 
 }  // namespace
+
+const char* keel_llvm_describe_target(const char* triple) {
+    const bool use_host = !triple || !*triple;
+    llvm::Triple target(llvm::Triple::normalize(use_host ? llvm::sys::getDefaultTargetTriple() : triple));
+#ifdef KEEL_MACOS_PROGRAM_MIN_VERSION
+    if (use_host) target.setOSName("macosx" KEEL_MACOS_PROGRAM_MIN_VERSION);
+#endif
+    thread_local std::string description;
+    std::string diagnostic;
+    const KeelLlvmCompileConfig cfg{.version = KEEL_LLVM_COMPILE_CONFIG_VERSION, .pic = 1};
+    if (const auto machine = create_target_machine(target, cfg, diagnostic)) {
+        const auto layout = machine->createDataLayout();
+        description = machine->getTargetTriple().str() + " " +
+            std::to_string(layout.getPointerSizeInBits()) + " " + layout.getStringRepresentation();
+    } else {
+        description.clear();
+    }
+    return description.c_str();
+}
 
 int64_t keel_llvm_compile_ll_to_obj_in_process(const char* ll_ptr, size_t ll_len,
                                              const KeelLlvmCompileConfig* cfg, const char* out_obj_path,
