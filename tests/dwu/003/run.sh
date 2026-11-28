@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+compiler="${KOVAR_BIN:-/Users/jihuayu/code/keel/build/keelc}"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/kovar-dwu-003.XXXXXX")"
+
+cleanup() {
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+if [[ ! -x "$compiler" ]]; then
+    printf 'compiler not executable: %s\n' "$compiler" >&2
+    exit 1
+fi
+
+"$compiler" fmt --check \
+    "$root/std/path/components/components.keel" \
+    "$root/tests/dwu/003/main.keel"
+"$compiler" check "$root/tests/dwu/003/main.keel"
+TMPDIR="$scratch" "$compiler" run "$root/tests/dwu/003/main.keel" >"$scratch/stdout"
+cat "$scratch/stdout"
+diff -u "$here/main.stdout" "$scratch/stdout"
