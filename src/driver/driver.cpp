@@ -5209,9 +5209,9 @@ struct AnalysisWorkerSources {
         std::string text;
     };
     std::unordered_map<std::string, CachedFile> disk;
-    ModuleLoader::Overlay overlays;
+    SourceOverlay overlays;
 
-    const char* read(const std::string& path, const ModuleLoader::Overlay& project_overlay) {
+    const char* read(const std::string& path, const SourceOverlay& project_overlay) {
         // The loader falls back to disk on "". A space keeps an empty
         // overlay token-free, and the worker restores its exact source text.
         if (const auto file = overlays.find(path); file != overlays.end())
@@ -5362,7 +5362,7 @@ public:
         const auto output = worker_option(request, "output");
         if (!request.at("output").source.empty()) (void)worker_path(output, "output");
 
-        ModuleLoader::Overlay overlays;
+        SourceOverlay overlays;
         const auto& overlay_value = request.at("overlays");
         if (!overlay_value.source.empty()) {
             const auto* files = std::get_if<sema::Json::Object>(&overlay_value.value);
