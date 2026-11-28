@@ -866,15 +866,17 @@ const char* keel_http_conn_recv_chunk(int64_t handle, int64_t max_bytes) {
     return out;
 }
 
-int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char* status_text,
-                                     const char* content_type, const char* body, int32_t keep_alive) {
+int64_t keel_http_conn_send_response_bytes(int64_t handle, int64_t status, const char* status_text,
+                                           const char* content_type, const char* body,
+                                           int64_t bytes, int32_t keep_alive) {
     http_conn_t* conn = (http_conn_t*)(intptr_t)handle;
-    if (!conn || conn->fd < 0 || !status_text || !content_type || !body ||
+    if (!conn || conn->fd < 0 || !status_text || !content_type || !body || bytes < 0 ||
+        (uint64_t)bytes > SIZE_MAX ||
         status < 100 || status > 599 || !keel_http_field_value_valid(status_text) ||
         !keel_http_field_value_valid(content_type)) {
         return -1;
     }
-    size_t length = strlen(body);
+    size_t length = (size_t)bytes;
     bool no_body = status < 200 || status == 204 || status == 205 || status == 304;
     if (no_body && length) return -1;
 
@@ -901,6 +903,12 @@ int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char*
     if (keel_tcp_send_bytes(conn->fd, conn->wbuf, head) < 0 ||
         keel_tcp_send_bytes(conn->fd, body, (int64_t)length) < 0) return -1;
     return head + (int64_t)length;
+}
+
+int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char* status_text,
+                                     const char* content_type, const char* body, int32_t keep_alive) {
+    return keel_http_conn_send_response_bytes(handle, status, status_text, content_type, body,
+                                              body ? (int64_t)strlen(body) : 0, keep_alive);
 }
 
 int64_t keel_http_conn_fd(int64_t handle) {

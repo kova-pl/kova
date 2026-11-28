@@ -188,6 +188,9 @@ const char* keel_http_conn_recv_chunk(int64_t handle, int64_t max_bytes);
 /* Return wire bytes sent, -2 for an oversized head, or -1 on other errors. */
 int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char* status_text,
                                      const char* content_type, const char* body, int32_t keep_alive);
+int64_t keel_http_conn_send_response_bytes(int64_t handle, int64_t status, const char* status_text,
+                                           const char* content_type, const char* body,
+                                           int64_t bytes, int32_t keep_alive);
 void keel_tcp_close(int64_t fd);
 
 int64_t keel_udp_bind_loopback(int64_t port_hint);

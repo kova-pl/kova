@@ -1355,13 +1355,27 @@ fn check_loopback(server: FileServer, etag: String) -> void {
     defer scope.destroy()
     scope.spawn(move || {
         let mut served = 0
-        while served < 3 {
+        while served < 4 {
             let conn = http.accept_conn() catch |_| {
                 println("FAIL loopback: accept")
                 assert_msg(false, "loopback accept")
                 return
             }
-            server.serve_conn(conn) catch |_| {}
+            if served == 3 {
+                defer conn.close()
+                conn.next_request() catch |_| {
+                    assert_msg(false, "plain binary request")
+                    return
+                }
+                conn.respond(HttpResponse {
+                    status: 200,
+                    content_type: "application/octet-stream",
+                    body: raw_binary(),
+                }, false,
+                ) catch |_| { assert_msg(false, "plain binary response") }
+            } else {
+                server.serve_conn(conn) catch |_| {}
+            }
             served += 1
         }
     }) catch |_| {
@@ -1435,6 +1449,9 @@ fn check_loopback(server: FileServer, etag: String) -> void {
     }
     check_binary_loopback(http.port(), "HEAD", 0) catch |_| {
         assert_msg(false, "binary HEAD loopback")
+    }
+    check_binary_loopback(http.port(), "GET", 3) catch |_| {
+        assert_msg(false, "plain binary GET loopback")
     }
     assert_eq(scope.join(), 0)
     println("loopback PASS")
