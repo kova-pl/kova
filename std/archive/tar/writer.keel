@@ -9,6 +9,8 @@ import std.text
 pub struct TarWriter {
     output: ByteBuffer,
     finished: bool,
+    global_path: String,
+    global_link_path: String,
 }
 
 fn writer_append(output: ByteBuffer, data: ByteBuffer) -> Result[void, TarErr] {
@@ -59,7 +61,12 @@ fn writer_link_pax_needed(link_path: String) -> bool {
 impl TarWriter {
     pub fn create() -> Result[TarWriter, TarErr] {
         let output = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
-        return Ok(TarWriter { output: output, finished: false })
+        return Ok(TarWriter {
+            output: output,
+            finished: false,
+            global_path: "",
+            global_link_path: "",
+        })
     }
 
     fn append_header(self, header: TarHeader) -> Result[void, TarErr] {
@@ -90,7 +97,7 @@ impl TarWriter {
         return writer_padding(self.output, payload.len())
     }
 
-    pub fn add_global(self, key: String, value: String) -> Result[void, TarErr] {
+    pub fn add_global(mut self, key: String, value: String) -> Result[void, TarErr] {
         if self.finished {
             return Err(TarErr.InvalidHeader)
         }
@@ -99,7 +106,17 @@ impl TarWriter {
         }
         try pax_validate_global_value(key, value)
         let record = try pax_record(key, value)
-        return self.append_pax(TarType.PaxGlobal, record)
+        let checkpoint = self.output.len()
+        self.append_pax(TarType.PaxGlobal, record) catch |error| {
+            self.output.set_len(checkpoint)
+            return Err(error)
+        }
+        if key == "path" {
+            self.global_path = value
+        } else if key == "linkpath" {
+            self.global_link_path = value
+        }
+        return Ok(void)
     }
 
     fn entry_size(entry: TarEntry) -> Result[i64, TarErr] {
@@ -131,6 +148,16 @@ impl TarWriter {
             None => true,
         }
         let link_pax = writer_link_pax_needed(entry.link_path)
+        // Per-entry PAX records take precedence over active global records.
+        let use_global_path = !path_pax && self.global_path != ""
+        let use_global_link = !link_pax && self.global_link_path != ""
+        if use_global_path || use_global_link {
+            let path = if use_global_path { self.global_path } else { entry.path }
+            let link_path = if use_global_link { self.global_link_path } else { entry.link_path }
+            if !tar_entry_paths_valid(path, link_path, entry.kind) {
+                return Err(TarErr.InvalidPath)
+            }
+        }
         let size_pax = size > TAR_OCTAL_MAX
         let mtime_pax = entry.mtime < 0 || entry.mtime > TAR_OCTAL_MAX || entry.mtime_nsec != 0
         let needs_pax = path_pax || link_pax || size_pax || mtime_pax

@@ -411,6 +411,62 @@ fn test_global_pax_validation() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_global_pax_symlink_paths() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let symlink = try TarEntry.symlink("links/out", "../escape")
+    defer symlink.destroy()
+
+    try writer.add_global("path", "./out")
+    require(match writer.add(symlink) { Err(TarErr.InvalidPath) => true, _ => false },
+        "writer rejects a symlink that escapes after a global PAX path override",
+    )
+
+    try writer.add_global("linkpath", "safe")
+    require(match writer.add_global("linkpath", "../escape") {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }, "writer rejects global PAX linkpath traversal")
+    try writer.add(symlink)
+
+    let long_target = try TarEntry.symlink("links/out", "../" ++ repeat("a", 101))
+    defer long_target.destroy()
+    require(match writer.add(long_target) { Err(TarErr.InvalidPath) => true, _ => false },
+        "writer checks the local PAX linkpath when it overrides a safe global linkpath",
+    )
+
+    try writer.add_global("linkpath", "")
+    require(match writer.add(symlink) { Err(TarErr.InvalidPath) => true, _ => false },
+        "deleting the global PAX linkpath restores the entry target for validation",
+    )
+    let long_path = repeat("a", 156) ++ "/out"
+    let local_path = try TarEntry.symlink(long_path, "../file")
+    defer local_path.destroy()
+    try writer.add(local_path)
+
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = (try reader.next()) orelse {
+        require(false, "missing symlink with global PAX overrides")
+        return Ok(void)
+    }
+    defer first.destroy()
+    require(first.path == "./out" && first.link_path == "safe",
+        "writer validates the global PAX path and linkpath together",
+    )
+    let second = (try reader.next()) orelse {
+        require(false, "missing symlink with a local PAX path override")
+        return Ok(void)
+    }
+    defer second.destroy()
+    require(second.path == long_path && second.link_path == "../file",
+        "writer validates the local PAX path ahead of the global path",
+    )
+    require(match try reader.next() { None => true, _ => false }, "PAX symlink validation EOF")
+    return Ok(void)
+}
+
 fn test_minimum_mtime_roundtrip() -> Result[void, TarErr] {
     let mut writer = try TarWriter.create()
     defer writer.destroy()
@@ -492,8 +548,12 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
+    let eleventh = match test_global_pax_symlink_paths() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
     require(first && second && third && fourth && fifth && sixth && seventh && eighth && ninth &&
-        tenth,
+        tenth && eleventh,
         "writer test failed",
     )
     println("dwu w1-007 writer PASS")
