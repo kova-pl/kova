@@ -583,7 +583,8 @@ install(FILES "$<TARGET_FILE:keel_rt_obs_stub>" DESTINATION lib RENAME libkeel_r
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
-install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY std/ DESTINATION std
+    PATTERN "keel-ui-resume*.mjs" EXCLUDE)
 install(DIRECTORY x/ DESTINATION x)
 
 # Tests
@@ -593,6 +594,11 @@ option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and 
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
 option(KEEL_ENABLE_GTK4_NATIVE "Link ui.host_gtk4 against the system GTK 4 and Pango" OFF)
 if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
+    install(FILES
+        std/wasm/loader/keel-ui-resume.mjs
+        std/wasm/loader/keel-ui-resume.src.mjs
+        DESTINATION std/wasm/loader)
+
     add_library(keel_kview_rt STATIC
         src/runtime/rt_kview_vm.c
         src/runtime/rt_view_sandbox.c
