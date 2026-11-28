@@ -264,9 +264,12 @@ fn sha256_finish(mut state: HashWords, mut cursor: ByteReader, prefix_bytes: u64
     }
 
     let remaining = cursor.remaining()
+    return sha256_pad(state, read_hash_block(cursor, remaining, false).words, remaining, bit_length)
+}
+
+fn sha256_pad(mut state: HashWords, mut final_block: HashBlock, remaining: i64, bit_length: u64) -> HashWords {
     let slot = remaining / 4
     let shift = ((3 - remaining % 4) * 8) as u32
-    let mut final_block = read_hash_block(cursor, remaining, false).words
     final_block = final_block.replace(slot, final_block.word(slot) | ((128 as u32) << shift))
     if remaining >= 56 {
         state = sha256_compress(state, final_block)
@@ -275,6 +278,50 @@ fn sha256_finish(mut state: HashWords, mut cursor: ByteReader, prefix_bytes: u64
     final_block.w14 = (bit_length >> 32) as u32
     final_block.w15 = bit_length as u32
     return sha256_compress(state, final_block)
+}
+
+pub struct Sha256 {
+    state: HashWords,
+    pending: HashBlock,
+    length: u64,
+}
+
+impl Sha256 {
+    pub fn create() -> Sha256 {
+        return Sha256 { state: hash_iv(), pending: zero_hash_block(), length: 0 }
+    }
+
+    pub fn update(mut self, mut cursor: ByteReader) -> void {
+        while cursor.remaining() > 0 {
+            let offset = (self.length % 64) as i64
+            if offset == 0 && cursor.remaining() >= 64 {
+                let block = read_hash_block(cursor, 64, false)
+                self.state = sha256_compress(self.state, block.words)
+                self.length += 64
+                cursor = block.rest
+            } else {
+                let slot = offset / 4
+                let shift = ((3 - offset % 4) * 8) as u32
+                let byte = (cursor.byte() orelse 0) as u32
+                self.pending = self.pending.replace(slot, self.pending.word(slot) | (byte << shift))
+                self.length += 1
+                cursor = cursor.advance()
+                if offset == 63 {
+                    self.state = sha256_compress(self.state, self.pending)
+                    self.pending = zero_hash_block()
+                }
+            }
+        }
+    }
+
+    pub fn finish_hex(self) -> String {
+        let bit_length = self.length.checked_mul(8) orelse {
+            assert_eq(0, 1)
+            return ""
+        }
+        let words = sha256_pad(self.state, self.pending, (self.length % 64) as i64, bit_length)
+        return hash_hex(words, false)
+    }
 }
 
 fn digest_hex_digit(n: i64) -> i64 {
