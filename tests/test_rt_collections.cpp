@@ -307,6 +307,38 @@ void test_heap_bytes() {
     for (const auto handle : {buffer, prefix, suffix, empty, text_bytes}) keel_bytes_destroy(handle);
 }
 
+void test_bytes_zero_initialized_capacity() {
+    const auto heap = keel_bytes_create(37);
+    check(heap, "create heap Bytes for zero-initialized capacity");
+    const auto heap_capacity = keel_bytes_capacity(heap);
+    check(heap_capacity >= 37, "heap Bytes exposes requested capacity");
+    keel_bytes_commit(heap, heap_capacity);
+    for (int64_t i = 0; i < heap_capacity; ++i)
+        check(keel_bytes_at(heap, i) == 0, "fresh heap Bytes capacity is zero-initialized");
+    check(keel_bytes_reserve(heap, 53) && keel_bytes_capacity(heap) > heap_capacity,
+          "grow heap Bytes capacity for zero-initialization check");
+    const auto heap_grown = keel_bytes_capacity(heap);
+    keel_bytes_commit(heap, heap_grown);
+    for (int64_t i = 0; i < heap_grown; ++i)
+        check(keel_bytes_at(heap, i) == 0, "grown heap Bytes capacity is zero-initialized");
+    keel_bytes_destroy(heap);
+
+    ScopedArena scope;
+    const auto arena = keel_bytes_create(41);
+    check(arena && keel_bytes_is_arena_backed(arena), "create arena Bytes for zero-initialized capacity");
+    const auto arena_capacity = keel_bytes_capacity(arena);
+    check(arena_capacity >= 41, "arena Bytes exposes requested capacity");
+    keel_bytes_commit(arena, arena_capacity);
+    for (int64_t i = 0; i < arena_capacity; ++i)
+        check(keel_bytes_at(arena, i) == 0, "fresh arena Bytes capacity is zero-initialized");
+    check(keel_bytes_reserve(arena, 79) && keel_bytes_capacity(arena) > arena_capacity,
+          "grow arena Bytes capacity for zero-initialization check");
+    const auto arena_grown = keel_bytes_capacity(arena);
+    keel_bytes_commit(arena, arena_grown);
+    for (int64_t i = 0; i < arena_grown; ++i)
+        check(keel_bytes_at(arena, i) == 0, "grown arena Bytes capacity is zero-initialized");
+}
+
 void test_nested_bytes() {
     const auto heap = keel_bytes_from_str("heap");
     ScopedArena outer;
@@ -563,6 +595,7 @@ int main() {
     start_counting_heap_calls();
 #endif
     test_heap_bytes();
+    test_bytes_zero_initialized_capacity();
     test_heap_typed_buffers();
 #if defined(KEEL_TEST_ASAN_HEAP_HOOKS)
     count_heap_calls.store(false, std::memory_order_relaxed);
