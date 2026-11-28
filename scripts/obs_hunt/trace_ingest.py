@@ -146,19 +146,25 @@ def normalize_obsd(contents):
             kind, start, end = edge["kind"], edge["from"], edge["to"]
             if kind == "io_token_match":
                 obj = _qualified("io", edge["token_id"], edge["token_generation"])
-                before, after = retain(start, obj), retain(end, obj)
-                if after in peers and peers[after] != before:
-                    raise ValueError("ambiguous obsd I/O peer")
-                peers[after] = before
                 complete &= obj is not None
+                before, after = retain(start, obj), retain(end, obj)
+                if after == before:
+                    complete = False
+                elif after in peers and peers[after] != before:
+                    raise ValueError("ambiguous obsd I/O peer")
+                else:
+                    peers[after] = before
             elif kind == "lock_overlap":
                 obj = _qualified("lock", edge["lock_id"], edge["lock_generation"])
-                retain(start, obj)
-                retain(end, obj)
+                complete &= obj is not None
+                before, after = retain(start, obj), retain(end, obj)
+                complete &= before != after
                 # The measured intervals overlap. Their start order is not
                 # an evidenced synchronization edge.
             elif kind in {"task_scope", "task_handoff"}:
-                retain(start, _qualified("task", end["entity_id"], end["generation"]))
+                obj = _qualified("task", end["entity_id"], end["generation"])
+                complete &= obj is not None
+                retain(start, obj)
                 # The destination is an entity description, not an event.
             else:
                 raise ValueError(f"unknown obsd edge kind {kind!r}")
@@ -184,6 +190,9 @@ def normalize_obsd(contents):
             events[key] = _event(event_id, task, seq, _native_kind(key[5]),
                                  objects.get(key), source=f"site:{key[3]}")
     for after, before in peers.items():
+        if after == before:
+            complete = False
+            continue
         events[after]["peer"] = ids[before]
     return _trace("keel-obsd", "1", build_id, complete, list(events.values()))
 
@@ -294,7 +303,8 @@ def normalize_structured(contents):
 
     ids = {event["id"] for event in events}
     for event in events:
-        if event["peer"] is not None and event["peer"] not in ids:
+        if (event["peer"] is not None
+                and (event["peer"] not in ids or event["peer"] == event["id"])):
             complete = False
             event["peer"] = None
     events.sort(key=lambda event: (event["task"], event["seq"]))

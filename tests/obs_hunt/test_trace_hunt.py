@@ -50,6 +50,35 @@ class TraceIngestTests(unittest.TestCase):
         self.assertFalse(normalize_obsd(capture)["complete"])
         self.assertFalse(normalize_obsd(capture + b'\n{"schem')["complete"])
 
+    def test_obsd_missing_lifetime_is_incomplete(self):
+        sample = json.loads((FIXTURES / "obsd_trace.jsonl").read_bytes())
+        sample["status"] = "ok"
+        sample["coverage"].update(dropped=0, missing=[], shard_epochs=[])
+        sample["data"] = {
+            "history_gap": False,
+            "correlated": [],
+            "causal_edges": [{
+                "kind": "lock_overlap", "lock_id": 400, "lock_generation": 0,
+                "from": {"entity_id": 201, "generation": 1, "mono_ns": 105,
+                         "site_id": 4, "worker": 0, "event_kind": 258},
+                "to": {"entity_id": 202, "generation": 1, "mono_ns": 110,
+                       "site_id": 4, "worker": 0, "event_kind": 260},
+            }],
+        }
+        trace = normalize_obsd(json.dumps(sample).encode())
+        self.assertFalse(trace["complete"])
+        self.assertTrue(all(event["object"] is None for event in trace["events"]))
+
+        sample["data"]["causal_edges"] = [{
+            "kind": "task_handoff",
+            "from": {"entity_id": 101, "generation": 1, "mono_ns": 104,
+                     "site_id": 4, "worker": 0, "event_kind": 256},
+            "to": {"entity_id": 102, "generation": 0},
+        }]
+        trace = normalize_obsd(json.dumps(sample).encode())
+        self.assertFalse(trace["complete"])
+        self.assertIsNone(trace["events"][0]["object"])
+
     def test_native_poll_ring(self):
         path = FIXTURES / "flight_recorder.capture"
         trace = load_trace(path, "rt_obs_stub")
@@ -84,6 +113,9 @@ class TraceIngestTests(unittest.TestCase):
         dangling = normalize_structured(capture.replace(b'"peer":"send"', b'"peer":"lost"'))
         self.assertFalse(dangling["complete"])
         self.assertIsNone(next(e for e in dangling["events"] if e["id"] == "recv")["peer"])
+        self_peer = normalize_structured(capture.replace(b'"peer":"send"', b'"peer":"recv"'))
+        self.assertFalse(self_peer["complete"])
+        self.assertIsNone(next(e for e in self_peer["events"] if e["id"] == "recv")["peer"])
 
     def test_invalid_trace_identity_and_version(self):
         trace = load_trace(FIXTURES / "structured_trace.jsonl", "std.obs.Logger")
