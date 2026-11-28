@@ -1,6 +1,15 @@
 #!/bin/sh
 set -eu
 
+sanitize=
+case "${1:-}" in
+    --sanitize=mem) sanitize=$1; shift ;;
+esac
+if [ "$#" -ne 0 ]; then
+    printf 'usage: %s [--sanitize=mem]\n' "$0" >&2
+    exit 2
+fi
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 
 resolve_compiler() {
@@ -58,7 +67,8 @@ export TMPDIR="$BUILD_TMP"
     tests/dwu/045/noncopy_guard.keel \
     tests/dwu/045/stress_test.keel \
     tests/dwu/045/try_upgrade_gate.keel \
-    tests/dwu/045/upgradable_test.keel
+    tests/dwu/045/upgradable_test.keel \
+    tests/dwu/045/wait_setup_failure.keel
 
 "$KEELC" check std/sync/rwlock/rwlock.keel
 
@@ -67,8 +77,12 @@ run_fixture() {
     name=$(basename "$fixture" .keel)
     printf '== %s\n' "$name"
     "$KEELC" check "$fixture"
-    "$KEELC" build "$fixture" -o "$BUILD_TMP/$name"
-    "$BUILD_TMP/$name"
+    if [ -n "$sanitize" ]; then
+        "$KEELC" run "$fixture" "$sanitize"
+    else
+        "$KEELC" build "$fixture" -o "$BUILD_TMP/$name"
+        "$BUILD_TMP/$name"
+    fi
 }
 
 for fixture in tests/dwu/045/*_test.keel; do
@@ -96,6 +110,17 @@ run_private_fixture tests/dwu/045/admission_cancel.keel '
     /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
 '
 run_private_fixture tests/dwu/045/try_upgrade_gate.keel '/^package / { next } { print }'
+
+# Inject the status the runtime returns when it cannot set up a wait frame.
+run_private_fixture tests/dwu/045/wait_setup_failure.keel '
+    /^package / { next }
+    {
+        replaced += sub(/record[.]completion[.]wait_until[(]deadline_ns[)]/,
+                        "fail_wait_setup(record.completion, deadline_ns)")
+        print
+    }
+    END { if (replaced != 2) exit 1 }
+'
 
 reject_log="$BUILD_TMP/noncopy_guard.log"
 if "$KEELC" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then

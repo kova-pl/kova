@@ -33,10 +33,12 @@ new readers while the upgrade is pending, and then returns an exclusive
 `WriteGuard`. This ordering also prevents a queued writer and an active
 upgrader from deadlocking each other.
 
-`try_upgrade` makes one non-blocking attempt. If it fails, the upgradable
-reservation is released before `None` is returned. `downgrade` atomically turns
-the reservation into an ordinary reader, and `WriteGuard.downgrade` atomically
-turns exclusive access into shared access.
+`try_upgrade` makes one nonblocking attempt and consumes the upgradable guard.
+If the state gate is busy, it returns `None` and the gate owner releases the
+reservation before handing off the gate. A failed attempt that acquires the gate
+releases the reservation directly. `downgrade` atomically turns the reservation
+into an ordinary reader, and `WriteGuard.downgrade` atomically turns exclusive
+access into shared access.
 
 ## Linear guards
 
@@ -54,10 +56,13 @@ be copied; transfer them with `move`. Release each guard exactly once with
 ## Cancellation, timeout, and poisoning
 
 Blocking acquisition methods return `Result[Guard, RwLockErr]`.
-`*_until(deadline_ns)` takes an absolute monotonic deadline; zero means no
-deadline. Cancellation, timeout, and poisoning detach a parked waiter and leave
-no reader, writer, or queue count behind. If cancellation races a successful
-grant, the grant is released before the error is returned.
+`*_until(deadline_ns)` takes an absolute monotonic deadline. Zero adds no explicit
+deadline. All blocking acquisitions, including immediate grants and upgrades,
+honor the task's effective cancellation and deadline. Cancellation, timeout,
+and poisoning detach a parked waiter and leave no admission or queue entry
+behind. A waiter interrupted before it can accept a grant releases that grant
+before returning the error. A completion wait setup failure returns
+`RwLockErr.Other` and leaves the lock usable.
 
 `poison` marks the lock sticky-poisoned, wakes every parked acquisition and
 pending upgrade with `RwLockErr.Poisoned`, and leaves existing guards to release
