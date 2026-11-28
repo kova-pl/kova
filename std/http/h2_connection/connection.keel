@@ -558,11 +558,7 @@ impl H2Connection {
 
         while true {
             let view = ByteString.from_bytes(self.inbound)
-            let header = parse_frame_header(
-                view,
-                0,
-                self.acknowledged_local_settings.max_frame_size,
-            ) catch |error| {
+            let header = parse_frame_header(view, 0, H2_MAX_FRAME_SIZE) catch |error| {
                 destroy_events(events)
                 return self.terminate(error)
             }
@@ -571,6 +567,13 @@ impl H2Connection {
                 None => {
                     return Ok(events)
                 },
+            }
+            // PRIORITY carries no connection-wide state. Its length errors
+            // are stream-scoped, including lengths above the negotiated limit.
+            if frame_header.length > self.acknowledged_local_settings.max_frame_size &&
+            (frame_header.kind != H2_FRAME_PRIORITY || frame_header.stream_id == 0) {
+                destroy_events(events)
+                return self.terminate(h2_frame_size_error(0))
             }
             if self.continuation_active && frame_header.kind != H2_FRAME_CONTINUATION {
                 destroy_events(events)
@@ -632,7 +635,10 @@ impl H2Connection {
                 return Err(h2_protocol_error(header.stream_id))
             }
             if header.length != 5 {
-                return Err(h2_frame_size_error(header.stream_id))
+                if let Some(index) = self.find_stream(header.stream_id) {
+                    return self.fail_stream(index, H2_FRAME_SIZE_ERROR)
+                }
+                return self.queue_stream_reset(header.stream_id, H2_FRAME_SIZE_ERROR)
             }
             return Ok(void)
         }
@@ -1030,8 +1036,7 @@ impl H2Connection {
         }
         self.last_peer_stream_id = stream_id
         if self.active_stream_count() >= self.local_stream_limit() {
-            let refused = try connection_u32_value(H2_REFUSED_STREAM)
-            return self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, refused)
+            return self.queue_stream_reset(stream_id, H2_REFUSED_STREAM)
         }
         let mut stream = H2Stream.create(
             stream_id,
@@ -1172,11 +1177,15 @@ impl H2Connection {
         let mut stream = self.streams.get(index) orelse {
             return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, 0))
         }
-        let payload = try connection_u32_value(code)
-        try self.queue_frame(H2_FRAME_RST_STREAM, 0, stream.id, payload)
+        try self.queue_stream_reset(stream.id, code)
         stream.close()
         self.store_stream(index, stream)
         return Ok(void)
+    }
+
+    fn queue_stream_reset(mut self, stream_id: i64, code: i64) -> Result[void, H2Error] {
+        let payload = try connection_u32_value(code)
+        return self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, payload)
     }
 
     pub fn update_local_settings(mut self, incoming: H2Settings) -> Result[void, H2Error] {

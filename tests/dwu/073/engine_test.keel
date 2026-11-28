@@ -1619,34 +1619,71 @@ fn test_frame_and_stream_id_errors() -> void {
     require_eq("oversized GOAWAY code", last_goaway_code(size_goaway), H2_FRAME_SIZE_ERROR)
 }
 
-fn test_idle_data_and_priority_size() -> void {
+fn test_idle_data() -> void {
     let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
     defer client.destroy()
     defer server.destroy()
     let idle = frame_text(H2_FRAME_DATA, 0, 1, "idle")
-    let idle_result = server.feed(idle) catch |error| {
-        idle.destroy()
-        require_eq("DATA on idle stream code", error.code, H2_PROTOCOL_ERROR)
-        return
+    defer idle.destroy()
+    match server.feed(idle) {
+        Err(error) => require_eq("DATA on idle stream code", error.code, H2_PROTOCOL_ERROR),
+        Ok(events) => {
+            destroy_events(events)
+            require("DATA on idle stream rejected", false)
+        },
     }
-    destroy_events(idle_result)
-    idle.destroy()
-    require("DATA on idle stream rejected", false)
+}
 
-    let (mut bad_client, mut bad_server) = create_pair(
-        H2ConnectionConfig.defaults(H2Role.Server),
-    )
-    defer bad_client.destroy()
-    defer bad_server.destroy()
-    let bad_priority = frame_text(H2_FRAME_PRIORITY, 0, 1, "abcd")
-    let bad_result = bad_server.feed(bad_priority) catch |error| {
-        bad_priority.destroy()
-        require_eq("short PRIORITY code", error.code, H2_FRAME_SIZE_ERROR)
-        return
+fn test_priority_frame_size() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+    let independent = try client.open_stream(request_headers("/independent"))
+
+    for length in [4, 16385] {
+        let affected = try client.open_stream(request_headers("/bad-priority"))
+        let headers = try client.take_output()
+        defer headers.destroy()
+        destroy_events(try server.feed(headers))
+
+        let wire = Bytes.with_capacity(9 + length) catch |_| { return Err(h2_out_of_memory()) }
+        defer wire.destroy()
+        try append_frame_header(wire, length, H2_FRAME_PRIORITY, 0, affected)
+        let mut index = 0
+        while index < length {
+            wire.push_byte(0) catch |_| { return Err(h2_out_of_memory()) }
+            index += 1
+        }
+        let data = frame_text(H2_FRAME_DATA, 0, independent, "usable")
+        defer data.destroy()
+        try append_bytes(wire, data)
+        let events = try server.feed(wire)
+        defer destroy_events(events)
+        require_eq("only independent DATA delivered", events.len(), 1)
+        if let H2Event.Data(delivered) = events.get(0) orelse H2Event.SettingsAck {
+            require_eq("independent stream remains usable", delivered.stream_id, independent)
+        } else {
+            require("independent DATA event", false)
+        }
+        require("invalid PRIORITY keeps connection open", !server.failed())
+        require(
+            "invalid PRIORITY closes affected stream",
+            server.stream_state(affected) == Some(H2StreamState.Closed),
+        )
+        let output = try server.take_output()
+        defer output.destroy()
+        let mut reader = Wire { bytes: output, offset: 0 }
+        let reset = reader.next_frame() orelse { require(
+            "invalid PRIORITY sends reset",
+            false,
+        ); return Ok(void) }
+        defer reset.destroy()
+        require_eq("invalid PRIORITY RST kind", reset.kind, H2_FRAME_RST_STREAM)
+        require_eq("invalid PRIORITY RST stream", reset.stream_id, affected)
+        require_eq("invalid PRIORITY reset code", u32_at(reset.payload, 0), H2_FRAME_SIZE_ERROR)
+        require_eq("invalid PRIORITY queues only RST_STREAM", reader.offset, output.len())
     }
-    destroy_events(bad_result)
-    bad_priority.destroy()
-    require("short PRIORITY rejected", false)
+    return Ok(void)
 }
 
 fn test_receive_flow_control() -> void {
@@ -2280,7 +2317,8 @@ fn main() -> void {
     test_partial_settings_preserve_values()
     test_repeated_settings() catch |_| { require("repeated SETTINGS exchange", false) }
     test_frame_and_stream_id_errors()
-    test_idle_data_and_priority_size()
+    test_idle_data()
+    test_priority_frame_size() catch |_| { require("stream-scoped PRIORITY exchange", false) }
     test_receive_flow_control()
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     let retirement_memory = ArenaMgr.create(4 * 1024 * 1024)
