@@ -602,6 +602,7 @@ void test_failed_backup_preserves_destination(const fs::path& directory) {
         if (std::string_view(suffix) == "-journal") {
             const auto trailing_dot_path = dest_path + ".";
             CHECK(keel_sqlite_backup_to(source, trailing_dot_path.c_str()) == KEEL_SQLITE_CANTOPEN);
+            CHECK(keel_sqlite_backup_to(source, (R"(\\.\)" + trailing_dot_path).c_str()) == KEEL_SQLITE_CANTOPEN);
         }
 #endif
         CHECK(read_file(dest_path) == previous_bytes);

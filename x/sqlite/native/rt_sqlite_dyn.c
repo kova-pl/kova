@@ -888,7 +888,7 @@ static int backup_to(sqlite_db_t* db, const char* path) {
         return record(db, KEEL_SQLITE_MISUSE, "SQLite backup requires a destination file");
     }
 #ifdef _WIN32
-    if (strncmp(path, "\\\\?\\", 4) != 0 && strncmp(path, "\\\\.\\", 4) != 0) {
+    if (strncmp(path, "\\\\?\\", 4) != 0) {
         // Win32 can trim the destination name while leaving the sidecar probe unchanged.
         char last = path[strlen(path) - 1];
         if (last == '.' || last == ' ' || last == '\\' || last == '/') {
