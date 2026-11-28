@@ -482,14 +482,12 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
 ```
 
 1. **`keel_frontend`（`src/frontend/lexer.cpp`, `parser.cpp`, `formatter.cpp`）**
-   - `src/build/manifest.cpp`、`src/build/fetch.inc`：仍调用 C++ `Lexer` 解析 `keel.mod` / `keel.work` $\rightarrow$ 迁移至 Stage-1 `stage1_parse_manifest` 或纯 Keel 清单解析器。
-   - `src/build/step_dag.cpp`：使用 `AstContext` 求值 `build_cfg` $\rightarrow$ 迁移至 `stage1_evaluate_build_cfg`。
-   - `include/keel/build/tidy.hpp`：用 C++ `Lexer` 扫描 import $\rightarrow$ 复用 `stage1_analyze_snapshot` 导入表。
-   - `src/driver/driver.cpp`、`loader.cpp`、`fmt_tool.hpp`：隔离并删除 Stage-0 编译分支与 C++ formatter 兜底。
+   - `keel_build` 使用独立的清单解析、构建脚本求值和 import 扫描代码。
+   - `keel_driver` 保留旧编译与格式化路径，需通过 `KEEL_LEGACY_STAGE0=ON` 启用。生产工具通过 `keel_host_driver` 使用 Stage-1。
 
 2. **`keel_sema` 与 `keel_comptime`（`src/sema/checker.cpp`, `bmeta.cpp`, `src/comptime/eval.cpp`）**
-   - `src/driver/lint_tool.hpp`（`snapshot_from_stage0`）、`doc_tool.hpp`、`lsp.hpp`：删除 Stage-0 语义回退，100% 强制走 `stage1_analyze_snapshot`；将通用 JSON 解析抽离为独立轻量工具头。
-   - `src/codegen/llvm_backend.cpp`、`src/driver/c_interop.hpp`：当前后端反序列化 KIR 时仍构造 `sema::TypePool` $\rightarrow$ 随 Phase 3 纯 Keel `.ll` 发射器落地一并退役。
+   - 生产构建中的 lint、doc 和 LSP 使用 Stage-1 语义快照。通用 JSON 解析由 `keel/common/json.hpp` 提供。
+   - 后端反序列化 KIR 时仍构造 `sema::TypePool`，随 Phase 3 纯 Keel `.ll` 发射器落地一并退役。
 
 3. **`keel_ir` 与重型 `keel_codegen`（`src/ir/*.cpp`, `src/codegen/llvm_backend.cpp`, `llvm_stackless.cpp`）**
    - 当前 `llvm_backend.cpp`（~7,900 行）将文本 KIR 反序列化回 C++ `ir::IrModule` 再调用 C++ `IRBuilder` 生成 LLVM IR。
