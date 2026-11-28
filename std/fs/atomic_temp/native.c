@@ -314,6 +314,15 @@ static bool same_inode(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
+static int unlink_same_directory(int parent, const char *name, dev_t dev, ino_t ino) {
+    struct stat current;
+    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) < 0)
+        return errno == ENOENT ? 0 : errno;
+    if (!S_ISDIR(current.st_mode) || current.st_dev != dev || current.st_ino != ino) return 0;
+    if (unlinkat(parent, name, AT_REMOVEDIR) < 0 && errno != ENOENT) return errno;
+    return 0;
+}
+
 #if defined(__linux__)
 static int chmod_path_descriptor(int fd, mode_t mode) {
 #if defined(SYS_fchmodat2)
@@ -327,11 +336,8 @@ static int chmod_path_descriptor(int fd, mode_t mode) {
 }
 #endif
 
-static int open_created_directory(int parent, const char *name) {
-    struct stat expected;
-    if (fstatat(parent, name, &expected, AT_SYMLINK_NOFOLLOW) < 0) return -1;
-    if (!S_ISDIR(expected.st_mode)) return fail_status(ENOTDIR);
-    if (expected.st_uid != geteuid() || (expected.st_mode & (S_IRWXG | S_IRWXO)))
+static int open_private_directory(int parent, const char *name, const struct stat *expected) {
+    if (expected->st_mode & (S_IRWXG | S_IRWXO))
         return fail_status(EACCES);
 
     int fd = resolve_directory(parent, name, O_RDONLY);
@@ -350,7 +356,7 @@ static int open_created_directory(int parent, const char *name) {
     int error = 0;
     if (fstat(fd, &actual) < 0)
         error = errno;
-    else if (!same_inode(&expected, &actual))
+    else if (!same_inode(expected, &actual))
         error = ESTALE;
     else if (verify_private_directory(fd) < 0)
         error = errno;
@@ -372,6 +378,25 @@ static int open_created_directory(int parent, const char *name) {
     return fail_status(error);
 }
 
+static int open_created_directory(int parent, const char *name, struct stat *identity) {
+    // Capture the new entry from its protected parent before needing another fd.
+    int status;
+    do {
+        status = fstatat(parent, name, identity, AT_SYMLINK_NOFOLLOW);
+    } while (status < 0 && errno == EINTR);
+    if (status < 0) return -1;
+    if (!S_ISDIR(identity->st_mode)) return fail_status(ENOTDIR);
+    if (identity->st_uid != geteuid()) return fail_status(EACCES);
+
+    int fd = open_private_directory(parent, name, identity);
+    if (fd >= 0) return fd;
+
+    int error = errno;
+    if (verify_private_directory(parent) == 0)
+        (void)unlink_same_directory(parent, name, identity->st_dev, identity->st_ino);
+    return fail_status(error);
+}
+
 static int make_staging_directory(int parent, const char *destination,
                                   struct staging_directory *staging) {
     for (int attempt = 0; attempt < 64; ++attempt) {
@@ -381,8 +406,8 @@ static int make_staging_directory(int parent, const char *destination,
         snprintf(staging->name, sizeof(staging->name), ".keel-atomic-%s", suffix);
         if (destination && strcmp(staging->name, destination) == 0) continue;
         if (mkdirat(parent, staging->name, 0700) == 0) {
-            staging->fd = open_created_directory(parent, staging->name);
-            // A failed open gives us no descriptor to authorize removal.
+            struct stat identity;
+            staging->fd = open_created_directory(parent, staging->name, &identity);
             return staging->fd >= 0 ? 0 : errno;
         }
         if (errno != EEXIST) return errno;
@@ -493,15 +518,6 @@ static int atomic_file_cleanup_stage(struct atomic_file *file) {
         return 0;
     if (unlinkat(file->staging.fd, stage_file_name, 0) < 0 && errno != ENOENT)
         return errno;
-    return 0;
-}
-
-static int unlink_same_directory(int parent, const char *name, dev_t dev, ino_t ino) {
-    struct stat current;
-    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) < 0)
-        return errno == ENOENT ? 0 : errno;
-    if (!S_ISDIR(current.st_mode) || current.st_dev != dev || current.st_ino != ino) return 0;
-    if (unlinkat(parent, name, AT_REMOVEDIR) < 0 && errno != ENOENT) return errno;
     return 0;
 }
 
@@ -931,8 +947,8 @@ static int make_temp_directory(struct temp_dir *directory, const char *prefix) {
     if (mkdirat(staging.fd, stage_dir_name, 0700) < 0) {
         error = errno;
     } else {
-        directory->dir_fd = open_created_directory(staging.fd, stage_dir_name);
-        if (directory->dir_fd < 0 || fstat(directory->dir_fd, &info) < 0) {
+        directory->dir_fd = open_created_directory(staging.fd, stage_dir_name, &info);
+        if (directory->dir_fd < 0) {
             error = errno;
         } else {
             directory->dev = info.st_dev;

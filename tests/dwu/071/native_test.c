@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -113,6 +114,44 @@ static void test_staging_workspace(const char *path, int commit) {
     keel_atomic_temp_root_close(root);
 }
 
+static void test_descriptor_exhaustion(const char *path, int temp_dir, size_t available) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+
+    int held[32];
+    struct rlimit original;
+    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
+    struct rlimit limit = original;
+    if (limit.rlim_cur > sizeof(held) / sizeof(held[0]))
+        limit.rlim_cur = sizeof(held) / sizeof(held[0]);
+    assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+
+    size_t count = 0;
+    for (;;) {
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            assert(errno == EMFILE);
+            break;
+        }
+        assert(count < sizeof(held) / sizeof(held[0]));
+        held[count++] = fd;
+    }
+    assert(count >= available);
+    for (size_t slot = 0; slot < available; ++slot)
+        assert(close(held[--count]) == 0);
+
+    int64_t result = temp_dir
+        ? keel_atomic_temp_dir_create(root, "exhausted", 9)
+        : keel_atomic_temp_file_create(root, "destination", 11);
+    assert(result == -EMFILE);
+
+    while (count > 0) assert(close(held[--count]) == 0);
+    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
+    assert(dwu071_root_entry_count(path) == 0);
+    assert(keel_atomic_temp_live_handles() == 0);
+    keel_atomic_temp_root_close(root);
+}
+
 static void *close_after_exit_cleanup(void *argument) {
     (void)argument;
     char marker;
@@ -196,6 +235,11 @@ int main(int argc, char **argv) {
     test_staging_workspace(argv[1], 1);
     test_staging_workspace(argv[1], 0);
     test_temp_publication_collision(argv[1]);
+    // One slot only duplicates the parent. Two also open the workspace.
+    test_descriptor_exhaustion(argv[1], 0, 1);
+    test_descriptor_exhaustion(argv[1], 0, 2);
+    test_descriptor_exhaustion(argv[1], 1, 1);
+    test_descriptor_exhaustion(argv[1], 1, 2);
     test_exit_cleanup(argv[1]);
     return 0;
 }

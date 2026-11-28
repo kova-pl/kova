@@ -20,8 +20,9 @@ The suite runs the same Keel fixture in regular mode and with
 is untouched, executes `git diff --check`, and reports `dirty_files=0`.
 It also runs a native fixture that verifies process-exit cleanup with a live
 worker that attempts to close both resources. The native fixture covers
-commit and abort after a staging workspace is renamed and a real
-temporary-directory publication collision.
+commit and abort after a staging workspace is renamed, a real
+temporary-directory publication collision, and rollback when descriptor
+exhaustion prevents opening a workspace or the entry created inside it.
 
 Coverage includes:
 
