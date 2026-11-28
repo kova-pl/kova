@@ -77,8 +77,13 @@ class Comparator:
         if self.explicit_build and candidate.build != self.version.build:
             return False
 
+        if self.wildcard:
+            prefix = (self.version.major, self.version.minor, self.version.patch)
+            candidate_core = (candidate.major, candidate.minor, candidate.patch)
+            return candidate_core[:self.precision] == prefix[:self.precision]
+
         if self.operator in ("", "="):
-            if self.precision == 3 and not self.wildcard:
+            if self.precision == 3:
                 return _compare(candidate, self.version) == 0
             return (
                 _compare(candidate, self.version) >= 0

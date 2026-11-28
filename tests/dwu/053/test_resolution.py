@@ -40,6 +40,14 @@ class ResolutionTests(unittest.TestCase):
         )
         self.assertEqual(resolution.to_mapping(), {"shared": "1.5.0"})
 
+    def test_wildcard_excludes_next_minor_prerelease(self) -> None:
+        snapshot = support.snapshot(
+            support.package("shared", "4.7.9"),
+            support.package("shared", "4.8.0-rc.1"),
+        )
+        resolution = solve(snapshot, {"shared": "4.7.*"})
+        self.assertEqual(resolution["shared"], "4.7.9")
+
     def test_unrelated_decisions_do_not_exhaust_search_budget(self) -> None:
         packages = [
             support.package(
