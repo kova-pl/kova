@@ -5,6 +5,15 @@ package std.sync.once_map
 import std.collections.{HashKey, HashMap, Vec}
 import std.sync.{CoMutex, Semaphore}
 
+@repr(.c)
+struct CancelShieldState {
+    deadline_ns: u64,
+    depth: u32,
+}
+
+extern "c" fn keel_task_shield_state() -> CancelShieldState
+extern "c" fn keel_task_restore_shield(state: CancelShieldState) -> void
+
 fn entry_value_word() -> i64 { return 0 }
 fn entry_waiters_word() -> i64 { return 1 }
 fn entry_active_word() -> i64 { return 2 }
@@ -12,20 +21,10 @@ fn entry_done_word() -> i64 { return 3 }
 fn entry_failed_word() -> i64 { return 4 }
 fn entry_words_per_slot() -> i64 { return 5 }
 
-fn claim_published() -> i64 { return 0 }
-fn claim_waiting() -> i64 { return 1 }
-fn claim_leader() -> i64 { return 2 }
-
-struct OnceClaim[V] {
-    kind: i64,
-    entry: i64,
-    signal: Option[Semaphore],
-    value: Option[V],
-}
-
-struct WaitOutcome[V] {
-    published: bool,
-    value: Option[V],
+enum OnceClaim[V] {
+    Published(V),
+    Waiting(i64, Semaphore),
+    Leader(i64),
 }
 
 // Published values and the in-flight index have independent storage. The gate
@@ -72,6 +71,11 @@ impl[K: HashKey, V] OnceMap[K, V] {
     fn alloc_entry(self) -> i64 {
         let slot = self.free.pop() orelse {
             let next = self.signals.len()
+            // Grow all storage before adding the slot. Returning it to the
+            // free list during cleanup must also be allocation-free.
+            self.signals.reserve(next + 1)
+            self.entries.reserve(self.entry_index(next + 1, 0))
+            self.free.reserve(next + 1)
             self.signals.push(None)
             let mut word = 0
             while word < entry_words_per_slot() {
@@ -120,55 +124,66 @@ impl[K: HashKey, V] OnceMap[K, V] {
         self.gate.lock()
         defer self.gate.unlock()
         if let Some(value_index) = self.published.get(key) {
-            let value = self.values.index_get(value_index)
-            return OnceClaim[V] {
-                kind: claim_published(),
-                entry: -1,
-                signal: None,
-                value: Some(value),
-            }
+            return OnceClaim.Published(self.values.index_get(value_index))
         }
         if let Some(slot) = self.inflight.get(key) {
+            let signal = self.signals.index_get(slot) orelse {
+                assert_msg(false, "in-flight OnceMap signal is missing")
+                return OnceClaim.Leader(slot)
+            }
             let waiters = self.entry_word(slot, entry_waiters_word()) + 1
             self.set_entry_word(slot, entry_waiters_word(), waiters)
-            let signal = self.signals.index_get(slot)
-            return OnceClaim[V] {
-                kind: claim_waiting(),
-                entry: slot,
-                signal: signal,
-                value: None,
-            }
+            return OnceClaim.Waiting(slot, signal)
         }
         let slot = self.alloc_entry()
         self.start_entry(slot)
         let _ = self.inflight.insert(key, slot)
-        return OnceClaim[V] {
-            kind: claim_leader(),
-            entry: slot,
-            signal: None,
-            value: None,
-        }
+        return OnceClaim.Leader(slot)
     }
 
-    fn wait_outcome(self, slot: i64) -> WaitOutcome[V] {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let failed = self.entry_word(slot, entry_failed_word()) != 0
-        let value_index = self.entry_word(slot, entry_value_word())
+    // The caller holds the gate. A slot stays live until its leader and all
+    // registered followers have left it.
+    fn unregister_waiter(self, slot: i64) -> void {
         let waiters = self.entry_word(slot, entry_waiters_word()) - 1
         self.set_entry_word(slot, entry_waiters_word(), waiters)
         let done = self.entry_word(slot, entry_done_word()) != 0
         let active = self.entry_word(slot, entry_active_word()) != 0
-        let published = !failed && value_index >= 0
-        let value: Option[V] = if published {
-            Some(self.values.index_get(value_index))
-        } else {
-            None
-        }
         if waiters == 0 && done && !active {
             self.release_entry(slot)
         }
-        return WaitOutcome[V] { published: published, value: value }
+    }
+
+    // Cleanup must obtain the gate even when the caller's shield has expired.
+    // Restore the caller's shield as soon as the gate is held.
+    fn lock_for_cleanup(self) -> void {
+        let previous = unsafe { keel_task_shield_state() }
+        defer { unsafe { keel_task_restore_shield(previous) } }
+        unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
+        self.gate.lock()
+    }
+
+    fn abandon_wait(self, slot: i64) -> void {
+        self.lock_for_cleanup()
+        defer self.gate.unlock()
+        self.unregister_waiter(slot)
+    }
+
+    fn wait_for_attempt(self, slot: i64, signal: Semaphore) -> Option[V] {
+        let mut registered = true
+        defer {
+            if registered {
+                self.abandon_wait(slot)
+            }
+        }
+        signal.acquire()
+        self.gate.lock()
+        defer self.gate.unlock()
+        let failed = self.entry_word(slot, entry_failed_word()) != 0
+        let value_index = self.entry_word(slot, entry_value_word())
+        let value: Option[V] = if failed { None } else { Some(self.values.index_get(value_index)) }
+        registered = false
+        self.unregister_waiter(slot)
+        return value
     }
 
     fn finish_success(self, key: K, slot: i64, value: V) -> void {
@@ -190,7 +205,7 @@ impl[K: HashKey, V] OnceMap[K, V] {
     }
 
     fn finish_failure(self, key: K, slot: i64) -> void {
-        self.gate.lock()
+        self.lock_for_cleanup()
         defer self.gate.unlock()
         self.set_entry_word(slot, entry_failed_word(), 1)
         self.set_entry_word(slot, entry_done_word(), 1)
@@ -222,11 +237,7 @@ impl[K: HashKey, V] OnceMap[K, V] {
                 settled = true
                 return Ok(value)
             },
-            Err(error) => {
-                self.finish_failure(key, slot)
-                settled = true
-                return Err(error)
-            },
+            Err(error) => { return Err(error) },
         }
     }
 
@@ -235,34 +246,17 @@ impl[K: HashKey, V] OnceMap[K, V] {
         key: K,
         init_fn: fn() -> Result[V, E],
     ) -> Result[V, E] {
-        let claimed = self.claim(key)
-        if claimed.kind == claim_published() {
-            return Ok(claimed.value orelse {
-                assert_msg(false, "published OnceMap value is missing")
-                return match init_fn() {
-                    Ok(value) => Ok(value),
-                    Err(error) => Err(error),
-                }
-            })
+        while true {
+            match self.claim(key) {
+                OnceClaim.Published(value) => { return Ok(value) },
+                OnceClaim.Leader(slot) => { return self.lead_try[E](key, slot, init_fn) },
+                OnceClaim.Waiting(slot, signal) => {
+                    if let Some(value) = self.wait_for_attempt(slot, signal) {
+                        return Ok(value)
+                    }
+                },
+            }
         }
-        if claimed.kind == claim_leader() {
-            return self.lead_try[E](key, claimed.entry, init_fn)
-        }
-        let signal = claimed.signal orelse {
-            return self.get_or_try_init[E](key, init_fn)
-        }
-        signal.acquire()
-        let outcome = self.wait_outcome(claimed.entry)
-        if outcome.published {
-            return Ok(outcome.value orelse {
-                assert_msg(false, "published OnceMap waiter value is missing")
-                return match init_fn() {
-                    Ok(value) => Ok(value),
-                    Err(error) => Err(error),
-                }
-            })
-        }
-        return self.get_or_try_init[E](key, init_fn)
     }
 
     pub fn get_or_init(self, key: K, init_fn: fn() -> V) -> V {

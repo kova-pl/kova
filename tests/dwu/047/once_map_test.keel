@@ -5,7 +5,23 @@ package dwu.w3_047
 import std.err.{isolate}
 import std.sync.once_map.{OnceMap}
 import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{
+    TaskMgr,
+    TaskScope,
+    cancel_current,
+    is_canceled,
+    monotonic_now_ns,
+    with_cancel_shield,
+}
+
+extern "c" fn keel_coro_yield() -> void
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_task_cancel_exec(exec: *mut void) -> void
+extern "c" fn keel_task_current_exec() -> *mut void
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -19,6 +35,12 @@ fn wait_completion(completion: Completion, label: String) -> void {
     completion.wait_until(deadline) catch |_| {
         require(label, false)
     }
+}
+
+fn wait_for_waiters(map: OnceMap[String, i64], expected: i64) -> i64 {
+    let deadline = monotonic_now_ns() + 5000000000
+    while map.waiter_count() < expected && monotonic_now_ns() < deadline {}
+    return map.waiter_count()
 }
 
 fn test_single_publication() -> void {
@@ -55,9 +77,7 @@ fn test_single_publication() -> void {
         spawned += 1
     }
 
-    let deadline = monotonic_now_ns() + 5000000000
-    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
-    let observed_waiters = map.waiter_count()
+    let observed_waiters = wait_for_waiters(map, callers - 1)
     release.complete()
     require("same-key callers park outside the map gate", observed_waiters == callers - 1)
     require("single publication scope join", scope.join() == 0)
@@ -247,9 +267,7 @@ fn test_waiters_wake_after_failure() -> void {
         spawned += 1
     }
 
-    let deadline = monotonic_now_ns() + 5000000000
-    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
-    let observed_waiters = map.waiter_count()
+    let observed_waiters = wait_for_waiters(map, callers - 1)
     release.complete()
     require("failure wake registers waiters", observed_waiters == callers - 1)
     require("failure wake scope join", scope.join() == 0)
@@ -312,9 +330,7 @@ fn test_waiters_wake_after_trap() -> void {
         spawned += 1
     }
 
-    let deadline = monotonic_now_ns() + 5000000000
-    while map.waiter_count() < callers - 1 && monotonic_now_ns() < deadline {}
-    let observed_waiters = map.waiter_count()
+    let observed_waiters = wait_for_waiters(map, callers - 1)
     release.complete()
     require("trap wake registers waiters", observed_waiters == callers - 1)
     require("trap wake scope join", scope.join() == 0)
@@ -325,13 +341,251 @@ fn test_waiters_wake_after_trap() -> void {
     require("trap wake drained", map.in_flight_count() == 0)
 }
 
+fn test_canceled_leader() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let result = map.get_or_try_init("cancel leader", || -> Result[i64, i64] {
+            started.complete()
+            wait_completion(release, "canceled leader can proceed")
+            cancel_current()
+            return Err(23)
+        },
+        )
+        require("canceled leader preserves its error", match result {
+            Err(error) => error == 23,
+            Ok(_) => false,
+        },
+        )
+        require("leader cancellation remains sticky", is_canceled())
+    }) catch |_| { require("canceled leader spawn", false) }
+    wait_completion(started, "leader starts before cancellation")
+
+    scope.spawn(move || {
+        let value = map.get_or_init("cancel leader", || {
+            require("canceled attempt did not publish", map.get("cancel leader") == None)
+            return 37
+        },
+        )
+        require("follower gets the retry value", value == 37)
+    }) catch |_| { require("canceled leader follower spawn", false) }
+
+    let observed_waiters = wait_for_waiters(map, 1)
+    release.complete()
+    require("canceled leader had a follower", observed_waiters == 1)
+    let _ = scope.join()
+    require("retry after leader cancellation publishes", map.get("cancel leader") == Some(37))
+    require(
+        "canceled leader drains its attempt",
+        map.waiter_count() == 0 && map.in_flight_count() == 0,
+    )
+}
+
+fn test_canceled_follower() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let value = map.get_or_init("cancel follower", || {
+            started.complete()
+            wait_completion(release, "leader can publish after follower cancellation")
+            return 83
+        },
+        )
+        require("leader publishes after follower cancellation", value == 83)
+    }) catch |_| { require("follower cancellation leader spawn", false) }
+    wait_completion(started, "leader starts before its follower")
+
+    scope.spawn(move || {
+        let exec = unsafe { keel_task_current_exec() }
+        // With one worker, this task can cancel the follower only after it
+        // parks. The follower stays alive on that worker until cancel returns.
+        scope.spawn(move || {
+            require("follower registered before cancellation", map.waiter_count() == 1)
+            unsafe { keel_task_cancel_exec(exec) }
+        }) catch |_| { require("follower cancellation task spawn", false) }
+
+        let result = isolate[i64](|| {
+            return map.get_or_init("cancel follower", || { return -1 })
+        })
+        require("canceled follower leaves the wait with a trap", match result {
+            Err(_) => is_canceled(),
+            Ok(_) => false,
+        },
+        )
+        canceled.complete()
+    }) catch |_| { require("canceled follower spawn", false) }
+
+    wait_completion(canceled, "parked follower exits before the leader is released")
+    let still_in_flight = map.in_flight_count() == 1
+    let remaining_waiters = map.waiter_count()
+    release.complete()
+    require(
+        "follower unregisters while the leader is still active",
+        still_in_flight && remaining_waiters == 0,
+    )
+    let _ = scope.join()
+    require(
+        "follower cancellation drains its attempt",
+        map.waiter_count() == 0 && map.in_flight_count() == 0,
+    )
+    require("follower cancellation preserves publication", map.get("cancel follower") == Some(83))
+}
+
+fn test_cleanup_after_shield_deadline() -> void {
+    let map = OnceMap[i64, i64].create()
+    defer map.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        let shield_ms = 100
+        let result = with_cancel_shield[Result[i64, i64]](shield_ms, || {
+            let failed = map.get_or_try_init(1, || -> Result[i64, i64] {
+                cancel_current()
+                let expired = monotonic_now_ns() + shield_ms * 1000000
+                while monotonic_now_ns() < expired {}
+                return Err(17)
+            },
+            )
+            require("cleanup restores the caller's shield", !is_canceled())
+            return failed
+        },
+        )
+        require("canceled leader returns its error after the shield deadline", match result {
+            Err(error) => error == 17,
+            Ok(_) => false,
+        },
+        )
+        require("cancellation remains sticky after the caller leaves its shield", is_canceled())
+    }) catch |_| { require("leader with expiring shield spawn", false) }
+
+    require("leader with expiring shield joins", manager.join(monotonic_now_ns() + 5000000000))
+    require(
+        "expired shield leaves the failed attempt unpublished",
+        map.in_flight_count() == 0 && map.len() == 0,
+    )
+    require("retry after an expired shield publishes", map.get_or_init(1, || { return 18 }) == 18)
+}
+
+fn test_entry_growth_failure() -> void {
+    let map = OnceMap[i64, i64].create()
+    defer map.destroy()
+
+    let result = isolate[i64](|| {
+        // Allow the signal vector to grow, then fail the entry vector growth.
+        unsafe { keel_rt_audit_oom_arm(1) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return map.get_or_init(1, || { return 99 })
+    })
+    require("entry growth allocation fails once", unsafe { keel_rt_audit_oom_hits() } == 1)
+    require("entry growth trap is isolated", match result {
+        Err(_) => true,
+        Ok(_) => false,
+    },
+    )
+    require(
+        "failed entry growth leaves the map empty",
+        map.in_flight_count() == 0 && map.len() == 0,
+    )
+    require(
+        "failed entry growth allows publication on retry",
+        map.get_or_init(1, || { return 45 }) == 45,
+    )
+    require("the retried value stays published", map.get(1) == Some(45) && map.len() == 1)
+}
+
+fn test_repeated_follower_retries() -> void {
+    let map = OnceMap[String, i64].create()
+    defer map.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 10000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let fail_attempt: fn() -> Result[i64, i64] = || {
+            // Claim the next attempt before yielding the only worker to
+            // the same follower, which then waits on this attempt.
+            unsafe { keel_coro_yield() }
+            require("follower is registered during each attempt", map.waiter_count() == 1)
+            return Err(1)
+        }
+        let mut round = 0
+        while round < 8192 {
+            let result = map.get_or_try_init("repeat", fail_attempt)
+            require("repeated leader attempt fails", match result {
+                Err(error) => error == 1,
+                Ok(_) => false,
+            },
+            )
+            round += 1
+        }
+        require("repeated failures leave the key unpublished", map.get("repeat") == None)
+        let value = map.get_or_init("repeat", || {
+            unsafe { keel_coro_yield() }
+            require("follower waits on the final attempt", map.waiter_count() == 1)
+            return 73
+        },
+        )
+        require("last attempt publishes", value == 73)
+    }) catch |_| { require("repeated failure leader spawn", false) }
+
+    scope.spawn(move || {
+        let value = map.get_or_init("repeat", || { return -1 })
+        require("same follower survives all retries", value == 73)
+    }) catch |_| { require("repeated failure follower spawn", false) }
+
+    require("repeated failure tasks drain", manager.join(deadline) && scope.join() == 0)
+    require(
+        "repeated failures drain their attempts",
+        map.waiter_count() == 0 && map.in_flight_count() == 0,
+    )
+    require("only the final attempt publishes", map.get("repeat") == Some(73) && map.len() == 1)
+}
+
 pub fn main() -> i64 {
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
     test_single_publication()
     test_independent_keys()
     test_generic_key_and_value()
     test_failure_and_retry()
     test_waiters_wake_after_failure()
     test_waiters_wake_after_trap()
+    test_canceled_leader()
+    test_canceled_follower()
+    test_cleanup_after_shield_deadline()
+    test_entry_growth_failure()
+    test_repeated_follower_retries()
+    require(
+        "suite releases audited collection storage",
+        unsafe { keel_rt_audit_live_bytes() } == live_bytes,
+    )
+    require(
+        "suite releases audited collection handles",
+        unsafe { keel_rt_audit_live_handles() } == live_handles,
+    )
     println("DWU 047 OnceMap PASS")
     return 0
 }
