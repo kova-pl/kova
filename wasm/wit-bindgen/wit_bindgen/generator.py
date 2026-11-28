@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, suppress
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+from shutil import copy2
+import stat
 from tempfile import TemporaryDirectory
 
 from . import __version__
@@ -876,30 +880,81 @@ def _previous_artifacts(output: Path) -> set[str]:
     return paths
 
 
+def _mkdir_for_generation(path: Path, rollback: ExitStack) -> None:
+    if path.is_dir():
+        return
+    _mkdir_for_generation(path.parent, rollback)
+    try:
+        path.mkdir()
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+    else:
+        rollback.callback(path.rmdir)
+
+
+def _backup_generation_file(path: Path, backup: Path, rollback: ExitStack) -> None:
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        def remove_new_file() -> None:
+            with suppress(FileNotFoundError):
+                os.unlink(path)
+
+        rollback.callback(remove_new_file)
+        return
+    if stat.S_ISDIR(original.st_mode):
+        return  # A staged file cannot replace a directory.
+
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    copy2(path, backup, follow_symlinks=False)
+
+    def restore() -> None:
+        try:
+            # The failed operation may have left the original file in place.
+            if os.path.samestat(path.lstat(), original):
+                return
+        except FileNotFoundError:
+            pass
+        os.replace(backup, path)
+
+    rollback.callback(restore)
+
+
 def write_generation(output: Path, files: dict[str, bytes]) -> None:
-    output.mkdir(parents=True, exist_ok=True)
-    stale = _previous_artifacts(output) - files.keys()
-    with TemporaryDirectory(dir=output) as temporary:
-        staging = Path(temporary)
-        for relative, data in files.items():
-            destination = output / relative
-            if destination.parent != output and destination.parent.is_symlink():
-                raise ValueError(f"generated directory is a symlink: {destination.parent}")
-            path = staging / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        manifest = "generation.json"
-        for relative in sorted(files.keys() - {manifest}):
-            destination = output / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            (staging / relative).replace(destination)
-        for relative in sorted(stale):
-            path = output / relative
-            if path.is_file() and not path.is_symlink():
-                path.unlink(missing_ok=True)
-        # Keep the old manifest available for cleanup if any earlier step fails.
-        if manifest in files:
-            (staging / manifest).replace(output / manifest)
+    with ExitStack() as output_rollback:
+        _mkdir_for_generation(output, output_rollback)
+        stale = _previous_artifacts(output) - files.keys()
+        # Run the undo callbacks while the backups still exist.
+        with TemporaryDirectory(dir=output) as temporary, ExitStack() as rollback:
+            staging = Path(temporary) / "new"
+            backups = Path(temporary) / "backup"
+            for relative, data in files.items():
+                destination = output / relative
+                if destination.parent != output and destination.parent.is_symlink():
+                    raise ValueError(f"generated directory is a symlink: {destination.parent}")
+                path = staging / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+            def publish(relative: str) -> None:
+                destination = output / relative
+                _mkdir_for_generation(destination.parent, rollback)
+                _backup_generation_file(destination, backups / relative, rollback)
+                (staging / relative).replace(destination)
+
+            manifest = "generation.json"
+            for relative in sorted(files.keys() - {manifest}):
+                publish(relative)
+            for relative in sorted(stale):
+                path = output / relative
+                if path.is_file() and not path.is_symlink():
+                    _backup_generation_file(path, backups / relative, rollback)
+                    path.unlink(missing_ok=True)
+            if manifest in files:
+                publish(manifest)
+            rollback.pop_all()
+            output_rollback.pop_all()
 
 
 def compare_generation(output: Path, files: dict[str, bytes]) -> list[str]:

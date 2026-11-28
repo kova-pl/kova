@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import support
 
@@ -17,6 +18,7 @@ from wit_bindgen.generator import (
     compare_generation,
     generate_registry,
     generate_world_files,
+    write_generation,
 )
 from wit_bindgen.lowering import WorldPlan
 from wit_bindgen.model import InterfaceId
@@ -135,6 +137,55 @@ world only {
         text = json.dumps(generation)
         self.assertNotIn(str(support.REPO_ROOT), text)
         self.assertNotIn(str(support.WIT_ROOT), text)
+
+    def test_write_generation_rolls_back_on_stale_unlink_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dwu-158-rollback-") as temporary:
+            root = Path(temporary)
+            wit = root / "wit"
+            wit.mkdir()
+            source = wit / "worlds.wit"
+            source.write_text(
+                "package fixture:rollback@1.0.0;\n"
+                "world active { export before: func(); }\n"
+                "world stale { export old: func(); }\n",
+                encoding="utf-8",
+            )
+            previous = generate_registry(support.load_registry(wit), wit_root=wit)
+            output = root / "output"
+            write_generation(output, previous)
+
+            source.write_text(
+                "package fixture:rollback@1.0.0;\n"
+                "world active { export after: func(); }\n"
+                "world added { export new: func(); }\n",
+                encoding="utf-8",
+            )
+            updated = generate_registry(support.load_registry(wit), wit_root=wit)
+            header = "fixture-rollback-active-1.0.0/bindings.h"
+            self.assertNotEqual(previous[header], updated[header])
+            stale = output / "fixture-rollback-stale-1.0.0" / "bindings.h"
+            unlink = Path.unlink
+
+            def fail_stale_unlink(path: Path, missing_ok: bool = False) -> None:
+                if path == stale:
+                    raise OSError("injected stale unlink failure")
+                unlink(path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", fail_stale_unlink):
+                with self.assertRaisesRegex(OSError, "injected stale unlink failure"):
+                    write_generation(output, updated)
+
+            self.assertEqual(support.tree_bytes(output), previous)
+            self.assertFalse((output / "fixture-rollback-added-1.0.0").exists())
+            generation = json.loads((output / "generation.json").read_bytes())
+            for world in generation["worlds"]:
+                for artifact in world["artifacts"]:
+                    path = output / world["slug"] / artifact["path"]
+                    self.assertEqual(
+                        support.sha256_bytes(path.read_bytes()),
+                        artifact["sha256"],
+                        path,
+                    )
 
 
 class BindingContentTests(support.ToolTestCase):
