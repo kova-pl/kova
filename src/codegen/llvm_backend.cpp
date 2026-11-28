@@ -5682,6 +5682,17 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
+    if (opts.use_mold) {
+#if defined(__linux__)
+        const bool supported = !wants_dynamic_runtime(opts) || shared_runtime_library().empty();
+#else
+        const bool supported = false;
+#endif
+        if (!supported) {
+            error_out = "--linker=mold requires a Linux static executable link";
+            return false;
+        }
+    }
     const auto shared_runtime = wants_dynamic_runtime(opts) ? shared_runtime_library() : std::string{};
     if (wants_dynamic_runtime(opts) && shared_runtime.empty() && opts.linkage == LinkageMode::Dynamic) {
         error_out = "dynamic link requires libkeel_rt_shared";
@@ -5947,6 +5958,10 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
                                       const CodegenOptions& opts) {
     if (obj_paths.empty()) {
         error_out = "link_shared_library requires at least one object file";
+        return false;
+    }
+    if (opts.linkage == LinkageMode::Static || opts.use_mold) {
+        error_out = "shared library outputs require dynamic linkage with lld";
         return false;
     }
     if (!validate_dynamic_inputs(obj_paths, error_out) || !validate_dynamic_inputs(extra_libs, error_out))
@@ -9563,7 +9578,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool shared_library, std::string_view target_triple = {},
                              bool wasm_debug = false,
                              CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
-                             bool archive = false) {
+                             bool archive = false, const CodegenOptions* native_options = nullptr) {
     g_last_kir_link_timings = {};
     const bool require_materialization = std::exchange(g_require_kir_materialization, false);
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
@@ -9584,7 +9599,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
 
     const bool keep_object = keep_obj_path && *keep_obj_path;
-    CodegenOptions opts;
+    CodegenOptions opts = native_options ? *native_options : CodegenOptions{};
     opts.opt_level = static_cast<int>(opt_level);
     if (link_self_backend) opts.linkage = LinkageMode::Static;
     opts.verify_llvm = verify_llvm != 0;
@@ -9784,6 +9799,13 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         return 4;
     }
     return 0;
+}
+
+int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
+                        const char* libraries, bool retain_debug_object, const CodegenOptions& options) {
+    return link_kir_impl(kir, output, object, options.opt_level, self_link, libraries, options.verify_llvm,
+                         retain_debug_object, options.shared_library, {}, false, options.release_symbols,
+                         false, &options);
 }
 
 extern "C" int64_t keel_backend_archive_kir(const char* kir_text, const char* output, const char* keep_object,

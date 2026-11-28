@@ -361,6 +361,9 @@ struct CliOptions {
     opt_level: i64,
     coro_mode: String,
     release_symbols: String,
+    release: bool,
+    linkage: String,
+    linker: String,
     sanitize_mem: bool,
     sanitize_quarantine: bool,
     test_sim: bool,
@@ -414,6 +417,7 @@ fn print_usage() {
     println("Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].")
     println("Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.")
     println("WASM profiling: --wasm-trace, wasm analyze-trace, --wasm-split-plan=<path> [--apply-plan] [--dry-run].")
+    println("Native builds: --linkage=auto|dynamic|static, --linker=lld|mold (mold requires a Linux static link).")
     println("Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --release.")
     println("Build telemetry: --timings [--timings-chrome <out.json>] [--json].")
 }
@@ -498,7 +502,8 @@ fn default_cli_options(argc: i64) -> CliOptions {
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
         obs_anchors: "", verify_perf_lock: false, probe: "",
-        opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
+        opt_level: -1, coro_mode: "", release_symbols: "", release: false, linkage: "auto", linker: "lld",
+        sanitize_mem: false, sanitize_quarantine: false,
         test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
         args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, timings_json: false,
@@ -584,6 +589,12 @@ fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
             if str_eq(opts.obs_anchors, "service-boundaries") {
                 cli_error("--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted")
             }
+        } else if str_starts_with(arg, "--linkage=") {
+            opts.linkage = option_value(arg, 10)
+            opts.valid = str_eq(opts.linkage, "auto") || str_eq(opts.linkage, "dynamic") || str_eq(opts.linkage, "static")
+        } else if str_starts_with(arg, "--linker=") {
+            opts.linker = option_value(arg, 9)
+            opts.valid = str_eq(opts.linker, "lld") || str_eq(opts.linker, "mold")
         } else if str_eq(arg, "--release") {
             release = true
         } else if str_eq(arg, "--probe") && i + 1 < argc && (str_eq(command, "run") || str_eq(command, "test")) {
@@ -681,6 +692,7 @@ fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
         }
         i += 1
     }
+    opts.release = release
     if opts.opt_level < 0 {
         opts.opt_level = 0
         if release { opts.opt_level = 3 }
@@ -857,19 +869,12 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     return kir
 }
 
-fn backend_build(kir: String, output: String, keep_obj: String, opt_level: i64, self_link: i64,
-                 libraries: String, verify_llvm: i64, retain_debug_obj: i64, shared: bool, release_line_tables: bool) -> i64 {
+fn backend_build(kir: String, output: String, keep_obj: String, opts: CliOptions, self_link: bool,
+                 libraries: String, retain_debug_obj: i64, shared: bool) -> i64 {
     let rc: i64 = unsafe {
-        if shared {
-            keel_backend_link_shared_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
-                verify_llvm, retain_debug_obj)
-        } else if release_line_tables && (opt_level == 2 || opt_level == 3) {
-            keel_host_link_release_kir(kir, output, keep_obj, opt_level, self_link, libraries,
-                verify_llvm, retain_debug_obj)
-        } else {
-            keel_backend_link_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
-                verify_llvm, retain_debug_obj)
-        }
+        keel_host_link_native_kir(kir, output, keep_obj, opts.opt_level, flag(self_link), libraries,
+            flag(opts.verify_llvm), retain_debug_obj, flag(shared), flag(str_eq(opts.release_symbols, "line-tables")),
+            flag(opts.release), opts.linkage, opts.linker)
     }
     if rc != 0 {
         cli_error("backend compile failed")
@@ -998,8 +1003,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
-            backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
-                libraries, flag(opts.verify_llvm), retain, shared, str_eq(opts.release_symbols, "line-tables"))
+            backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, shared)
         }
         if timings != 0 { backend_timing_span(timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
@@ -1014,8 +1018,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
     if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
-    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts.opt_level, 0, libraries,
-        flag(opts.verify_llvm), retain, false, false)
+    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, false)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
         let cwd: String = unsafe { keel_host_project_cwd(project) }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/build/options.hpp"
 #include "keel/ir/ir.hpp"
 
 #include <cstdint>
@@ -74,7 +75,7 @@ struct EphemeralProbeOptions {
     std::unordered_map<std::string, ProbeArgument> arguments;
 };
 
-enum class LinkageMode { Auto, Dynamic, Static };
+using build::LinkageMode;
 
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
@@ -114,6 +115,11 @@ struct CodegenOptions {
     bool use_mold = false;
     bool merge_package_archives = false;
 };
+
+// Native KIR entry point for the self-hosted driver. Older C ABI entry points
+// retain their default options so the checked-in bootstrap seed still works.
+int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
+                        const char* libraries, bool retain_debug_object, const CodegenOptions& options);
 
 struct CodegenTimings {
     double llvm_lower_us = 0;

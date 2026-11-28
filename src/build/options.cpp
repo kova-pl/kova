@@ -31,6 +31,19 @@ std::optional<uint64_t> parse_cli_uint(std::string_view value) {
     return result;
 }
 
+std::optional<LinkageMode> parse_linkage_mode(std::string_view value) {
+    if (value == "auto") return LinkageMode::Auto;
+    if (value == "dynamic") return LinkageMode::Dynamic;
+    if (value == "static") return LinkageMode::Static;
+    return {};
+}
+
+std::optional<NativeLinker> parse_native_linker(std::string_view value) {
+    if (value == "lld") return NativeLinker::Lld;
+    if (value == "mold") return NativeLinker::Mold;
+    return {};
+}
+
 std::optional<ReleaseSymbols> parse_release_symbols(std::string_view value) {
     if (value == "none") return ReleaseSymbols::None;
     if (value == "line-tables") return ReleaseSymbols::LineTables;
