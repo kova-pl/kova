@@ -511,6 +511,180 @@ fn make_unsupported_tzif() -> Result[Bytes, TzdbErr] {
     return Ok(output)
 }
 
+fn push_test_i64(output: Bytes, value: i64) -> Result[void, TzdbErr] {
+    let bits: u64 = value as u64
+    let mut shift = 56
+    while shift >= 0 {
+        try push_test_byte(output, ((bits >> (shift as u64)) & 255) as i64)
+        shift -= 8
+    }
+    return Ok(void)
+}
+
+fn push_test_tzif_header(output: Bytes, version: i64, ut_count: i64,
+    std_count: i64, leap_count: i64, transition_count: i64, type_count: i64,
+    char_count: i64,
+) -> Result[void, TzdbErr] {
+    try push_test_byte(output, 84)
+    try push_test_byte(output, 90)
+    try push_test_byte(output, 105)
+    try push_test_byte(output, 102)
+    try push_test_byte(output, version)
+    let mut index = 0
+    while index < 15 {
+        try push_test_byte(output, 0)
+        index += 1
+    }
+    try push_test_u32(output, ut_count)
+    try push_test_u32(output, std_count)
+    try push_test_u32(output, leap_count)
+    try push_test_u32(output, transition_count)
+    try push_test_u32(output, type_count)
+    try push_test_u32(output, char_count)
+    return Ok(void)
+}
+
+fn push_test_abbreviations(output: Bytes) -> Result[void, TzdbErr] {
+    try push_test_byte(output, 83)
+    try push_test_byte(output, 84)
+    try push_test_byte(output, 68)
+    try push_test_byte(output, 0)
+    try push_test_byte(output, 68)
+    try push_test_byte(output, 83)
+    try push_test_byte(output, 84)
+    try push_test_byte(output, 0)
+    return Ok(void)
+}
+
+fn push_test_tzif_block(output: Bytes, wide: bool, transition_times: Vec[i64],
+    transition_types: Vec[i64], offsets: Vec[i64], dst_flags: Vec[bool],
+    leap_times: Vec[i64], leap_corrections: Vec[i64],
+) -> Result[void, TzdbErr] {
+    let mut index = 0
+    while index < transition_times.len() {
+        let instant = transition_times.get(index) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        if wide {
+            try push_test_i64(output, instant)
+        } else {
+            try push_test_u32(output, instant)
+        }
+        index += 1
+    }
+    index = 0
+    while index < transition_types.len() {
+        let type_index = transition_types.get(index) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        try push_test_byte(output, type_index)
+        index += 1
+    }
+    index = 0
+    while index < offsets.len() {
+        let offset = offsets.get(index) orelse { return Err(TzdbErr.MalformedTzif) }
+        let is_dst = dst_flags.get(index) orelse { return Err(TzdbErr.MalformedTzif) }
+        try push_test_u32(output, offset)
+        try push_test_byte(output, if is_dst { 1 } else { 0 })
+        try push_test_byte(output, if is_dst { 4 } else { 0 })
+        index += 1
+    }
+    try push_test_abbreviations(output)
+    index = 0
+    while index < leap_times.len() {
+        let occurrence = leap_times.get(index) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        let correction = leap_corrections.get(index) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        if wide {
+            try push_test_i64(output, occurrence)
+        } else {
+            try push_test_u32(output, occurrence)
+        }
+        try push_test_u32(output, correction)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn make_tzif(version: i64, transition_times: Vec[i64],
+    transition_types: Vec[i64], offsets: Vec[i64], dst_flags: Vec[bool],
+    leap_times: Vec[i64], leap_corrections: Vec[i64], footer: String,
+) -> Result[Bytes, TzdbErr] {
+    let output = Bytes.with_capacity(1024) catch |_| { return Err(TzdbErr.OutOfMemory) }
+    errdefer output.destroy()
+    if version == 0 {
+        try push_test_tzif_header(
+            output, 0, 0, 0, leap_times.len(), transition_times.len(),
+            offsets.len(), 8,
+        )
+        try push_test_tzif_block(
+            output, false, transition_times, transition_types, offsets,
+            dst_flags, leap_times, leap_corrections,
+        )
+        return Ok(output)
+    }
+
+    try push_test_tzif_header(output, version, 0, 0, 0, 0, 1, 8)
+    try push_test_u32(output, 0)
+    try push_test_byte(output, 0)
+    try push_test_byte(output, 0)
+    try push_test_abbreviations(output)
+    try push_test_tzif_header(
+        output, version, 0, 0, leap_times.len(), transition_times.len(),
+        offsets.len(), 8,
+    )
+    try push_test_tzif_block(
+        output, true, transition_times, transition_types, offsets, dst_flags,
+        leap_times, leap_corrections,
+    )
+    try push_test_byte(output, 10)
+    output.append_str(footer) catch |_| { return Err(TzdbErr.OutOfMemory) }
+    try push_test_byte(output, 10)
+    return Ok(output)
+}
+
+fn check_unsigned_posix_dst_offset() -> void {
+    let transition_times = Vec[i64].create()
+    let transition_types = Vec[i64].create()
+    let offsets = Vec[i64].create()
+    offsets.push(-18000)
+    let dst_flags = Vec[bool].create()
+    dst_flags.push(false)
+    let leap_times = Vec[i64].create()
+    let leap_corrections = Vec[i64].create()
+    let data = make_tzif(
+        50, transition_times, transition_types, offsets, dst_flags,
+        leap_times, leap_corrections, "EST5EDT4,M3.2.0,M11.1.0",
+    ) catch |_| {
+        fail("could not build unsigned DST offset TZif")
+        return
+    }
+    let inputs = Vec[TzifInput].create()
+    inputs.push(TzifInput { zone: "Test/UnsignedDst", data: data })
+    let db = compile_tzdb("unsigned-dst-v1", inputs, Vec[ZoneLink].create()) catch |_| {
+        fail("unsigned POSIX DST offset rejected")
+        return
+    }
+    expect_offset(db, "Test/UnsignedDst", 1704067200, -18000, false, "EST",
+        "unsigned DST winter",
+    )
+    expect_offset(db, "Test/UnsignedDst", 1719792000, -14400, true, "EDT",
+        "unsigned DST summer",
+    )
+    db.destroy()
+    inputs.destroy()
+    transition_times.destroy()
+    transition_types.destroy()
+    offsets.destroy()
+    dst_flags.destroy()
+    leap_times.destroy()
+    leap_corrections.destroy()
+    data.destroy()
+}
+
 fn check_errors(db: Tzdb, data: Vec[Bytes]) -> void {
     match db.offset_at("No/Such", 0) {
         Err(error) => { expect_bool(error == TzdbErr.UnknownZone, true, "unknown offset") },
@@ -707,6 +881,7 @@ fn main() -> i64 {
     check_offsets(db)
     check_local_resolution(db)
     check_links(db)
+    check_unsigned_posix_dst_offset()
     check_errors(db, data)
 
     db.destroy()
