@@ -6234,8 +6234,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         else arg_storage.push_back(lib);
     }
     append_native_rpaths(arg_storage, rpaths);
-    arg_storage.push_back("-z");
-    arg_storage.push_back("defs");
+    if (opts.merge_package_archives) arg_storage.insert(arg_storage.end(), {"-z", "defs"});
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
