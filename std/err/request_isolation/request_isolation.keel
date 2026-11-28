@@ -22,8 +22,7 @@ extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 // Memory orders from keel_mem_order_t.
 const REQUEST_MEM_RELAXED: i32 = 0
-const REQUEST_MEM_ACQUIRE: i32 = 1
-const REQUEST_MEM_RELEASE: i32 = 2
+const REQUEST_MEM_SEQ_CST: i32 = 4
 
 // Ambient carrier cancellation carries no numeric caller reason. Explicit
 // tokens preserve the reason supplied to `cancel` exactly, including zero.
@@ -123,13 +122,6 @@ impl CancelToken {
         self.gate.lock()
     }
 
-    // The gate linearizes the final request decision against `cancel`.
-    fn with_gate[T](self, body: fn() -> T) -> T {
-        self.lock_gate()
-        defer self.gate.unlock()
-        return body()
-    }
-
     // Returns true only for the first cancellation. The reason and closed
     // publication are serialized by the gate, so readers never observe a
     // closed token with a stale reason.
@@ -140,7 +132,7 @@ impl CancelToken {
             return false
         }
         self.store(TOKEN_REASON_WORD, reason, REQUEST_MEM_RELAXED)
-        self.store(TOKEN_CLOSED_WORD, 1, REQUEST_MEM_RELEASE)
+        self.store(TOKEN_CLOSED_WORD, 1, REQUEST_MEM_SEQ_CST)
         self.gate.unlock()
         self.ready.complete()
         return true
@@ -151,7 +143,7 @@ impl CancelToken {
     }
 
     @no_suspend pub fn is_canceled(self) -> bool {
-        return self.load(TOKEN_CLOSED_WORD, REQUEST_MEM_ACQUIRE) != 0
+        return self.load(TOKEN_CLOSED_WORD, REQUEST_MEM_SEQ_CST) != 0
     }
 
     @no_suspend pub fn canceled_reason(self) -> Option[i64] {
@@ -208,6 +200,13 @@ impl CancelToken {
         gate.destroy()
         ready.destroy()
         unsafe { keel_collection_words_destroy(state) }
+    }
+}
+
+@no_suspend fn explicit_reason(token: Option[CancelToken]) -> Option[i64] {
+    return match token {
+        Some(value) => value.canceled_reason(),
+        None => None,
     }
 }
 
@@ -437,17 +436,29 @@ impl RequestScope {
     }
 
     pub fn canceled_reason(self) -> Option[i64] {
-        if let Some(reason) = self.parent_reason() {
-            return Some(reason)
-        }
-        return self.token.canceled_reason()
+        return self.cancellation_snapshot(None)
     }
 
-    pub fn parent_reason(self) -> Option[i64] {
-        return match self.parent {
-            Some(parent) => parent.canceled_reason(),
-            None => None,
+    @no_suspend pub fn parent_reason(self) -> Option[i64] {
+        return explicit_reason(self.parent)
+    }
+
+    @no_suspend fn cancellation_snapshot(self, caller: Option[CancelToken]) -> Option[i64] {
+        while true {
+            let caller_reason = explicit_reason(caller)
+            let parent_reason = self.parent_reason()
+            let child_reason = self.token.canceled_reason()
+            // The closed flags are sequentially consistent and sticky. If the
+            // earlier sources are still open or were already closed, all
+            // three observations were valid at the child read. Each retry
+            // observes a new closure of the caller or parent.
+            if caller_reason == None && explicit_reason(caller) != None { continue }
+            if parent_reason == None && self.parent_reason() != None { continue }
+            if let Some(reason) = caller_reason { return Some(reason) }
+            if let Some(reason) = parent_reason { return Some(reason) }
+            return child_reason
         }
+        return None
     }
 
     pub fn active_count(self) -> i64 {
@@ -555,13 +566,11 @@ impl RequestScope {
 // Cancellation precedence: the caller token wins, then the scope's parent
 // token, then its own child token, then ambient carrier cancellation.
 fn check_cancellation(scope: RequestScope, token: CancelToken) -> Option[i64] {
-    if let Some(reason) = token.canceled_reason() {
+    let ambient = unsafe { keel_task_is_canceled_unshielded() }
+    if let Some(reason) = scope.cancellation_snapshot(Some(token)) {
         return Some(reason)
     }
-    if let Some(reason) = scope.canceled_reason() {
-        return Some(reason)
-    }
-    if unsafe { keel_task_is_canceled_unshielded() } {
+    if ambient {
         return Some(AMBIENT_CANCEL_REASON)
     }
     return None
@@ -572,10 +581,8 @@ fn canceled_outcome[T, E](scope: RequestScope, reason: i64) -> RequestOutcome[T,
     return RequestOutcome.Canceled(reason)
 }
 
-// Consumes the trap-boundary value exactly once. The final cancellation check
-// is serialized with `CancelToken.cancel`, so a cancellation that wins before
-// this decision can replace any handler result; one that arrives afterward
-// remains sticky for the next request.
+// Consumes the trap-boundary value exactly once. The final cancellation
+// snapshot decides whether cancellation replaces the handler result.
 fn finish_outcome[T, E](
     scope: RequestScope,
     cancel_token: CancelToken,
@@ -583,10 +590,7 @@ fn finish_outcome[T, E](
     observed: Option[i64],
     discard: fn(E) -> void,
 ) -> RequestOutcome[T, E] {
-    let final_reason = cancel_token.with_gate(|| -> Option[i64] {
-        return check_cancellation(scope, cancel_token)
-    },
-    )
+    let final_reason = check_cancellation(scope, cancel_token)
 
     if let Some(reason) = final_reason {
         return match trapped {

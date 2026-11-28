@@ -45,11 +45,12 @@ Cancellation is sampled:
 2. by a cleanup hook registered before the handler, so it runs after every
    handler `defer`/`errdefer` on both normal return and trap unwind;
 3. after the trap boundary returns;
-4. at the final gated decision.
+4. at the final decision.
 
-The final decision is serialized with `CancelToken.cancel` through a mutual
-exclusion gate. If cancellation wins that gate, `request_isolate` returns
-`Canceled` regardless of a handler value, `Err`, or `TrapInfo`. Request
+Each decision samples the explicit tokens together. The caller token has
+precedence over the scope's parent token, followed by the scope's own child
+token and ambient task cancellation. When cancellation wins the final
+decision, `request_isolate` returns `Canceled` for any handler result. Request
 isolation samples the sticky execution bit and inherited task-scope
 cancellation even while a cancel shield is active.
 
