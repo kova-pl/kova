@@ -1034,7 +1034,7 @@ struct reactor_wait {
     reactor_watch_t* watch;
     reactor_wait_t* watch_next;
     reactor_wait_t* timer_next;
-    reactor_wait_t** timer_link;
+    reactor_wait_t* timer_prev;
     reactor_wait_t* wake_next;
     uint64_t deadline;
     unsigned events;
@@ -1079,6 +1079,7 @@ struct reactor_shard {
     size_t watch_buckets;
     size_t watch_count;
     reactor_wait_t* timers;
+    reactor_wait_t* timers_tail;
 #if defined(_WIN32)
     keel_os_cond_t close_done;
     reactor_close_wait_t* pending_closes;
@@ -1160,19 +1161,30 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
 }
 
 static void reactor_add_timer(reactor_shard_t* shard, reactor_wait_t* wait) {
-    reactor_wait_t** link = &shard->timers;
-    while (*link && (*link)->deadline <= wait->deadline) link = &(*link)->timer_next;
+    /* Relative sleeps usually arrive in deadline order. Start at the tail
+     * so a burst of equal-duration sleeps does not scan earlier waiters. */
+    reactor_wait_t* prev = shard->timers_tail;
+    while (prev && prev->deadline > wait->deadline) prev = prev->timer_prev;
+    reactor_wait_t** link = prev ? &prev->timer_next : &shard->timers;
+    wait->timer_prev = prev;
     wait->timer_next = *link;
-    if (*link) (*link)->timer_link = &wait->timer_next;
-    wait->timer_link = link;
+    if (*link) (*link)->timer_prev = wait;
+    else shard->timers_tail = wait;
     *link = wait;
 }
 
+static bool reactor_has_timer(const reactor_wait_t* wait) {
+    return wait->timer_prev || wait->shard->timers == wait;
+}
+
 static void reactor_complete(reactor_wait_t* wait, keel_io_err_t result, reactor_wait_t** wakes) {
-    if (wait->timer_link) {
-        *wait->timer_link = wait->timer_next;
-        if (wait->timer_next) wait->timer_next->timer_link = wait->timer_link;
-        wait->timer_link = NULL;
+    if (reactor_has_timer(wait)) {
+        reactor_shard_t* shard = wait->shard;
+        if (wait->timer_prev) wait->timer_prev->timer_next = wait->timer_next;
+        else shard->timers = wait->timer_next;
+        if (wait->timer_next) wait->timer_next->timer_prev = wait->timer_prev;
+        else shard->timers_tail = wait->timer_prev;
+        wait->timer_prev = wait->timer_next = NULL;
     }
     if (wait->watch) {
         reactor_wait_t** link = &wait->watch->waiters;
@@ -1806,7 +1818,7 @@ static void reactor_cancel_wait(void* arg) {
     reactor_shard_t* shard = wait->shard;
     reactor_wait_t* wakes = NULL;
     keel_os_mutex_lock(&shard->gate);
-    if (wait->watch || wait->timer_link) {
+    if (wait->watch || reactor_has_timer(wait)) {
         reactor_watch_t* watch = wait->watch;
         reactor_complete(wait, KEEL_IO_CANCELED, &wakes);
         if (watch) reactor_refresh_watch(shard, watch, &wakes);
@@ -1887,14 +1899,14 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
     } else {
         reactor_add_timer(shard, wait);
     }
-    bool pending = wait->watch || wait->timer_link;
+    bool pending = wait->watch || reactor_has_timer(wait);
 #if defined(_WIN32)
     /* A WSAPoll snapshot must be rebuilt for new interest. */
     if (pending) reactor_signal(shard);
 #else
     /* Registration already handles its own notification. Wake the driver
      * here only if its next timer moved earlier. */
-    if (wait->timer_link == &shard->timers) reactor_signal(shard);
+    if (wait == shard->timers) reactor_signal(shard);
 #endif
     keel_os_mutex_unlock(&shard->gate);
     reactor_wake_waiters(wakes);
@@ -1974,7 +1986,7 @@ keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, 
 #if defined(_WIN32)
         if (wait->watch) reactor_signal(shard);
 #else
-        if (wait->timer_link == &shard->timers) reactor_signal(shard);
+        if (wait == shard->timers) reactor_signal(shard);
 #endif
     }
     keel_os_mutex_unlock(&shard->gate);
