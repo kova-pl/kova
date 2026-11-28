@@ -49,7 +49,9 @@ ALLOWED_STATUSES = frozenset(
 
 ZERO_EXIT_STATUSES = frozenset({"proved", "no_witness_within_bound"})
 ONE_EXIT_STATUSES = frozenset({"countermodel", "witness"})
-TWO_EXIT_STATUSES = frozenset({"infeasible", "unknown", "unsupported"})
+TWO_EXIT_STATUSES = frozenset({"infeasible", "unsupported"})
+THREE_EXIT_STATUSES = frozenset({"unknown", "error"})
+INPUT_ERROR_KINDS = frozenset({"validation", "configuration"})
 
 SUPPORTED_PROFILES = frozenset({"QF_LIA"})
 
@@ -846,28 +848,44 @@ def validation_error_result(
     )
 
 
-def result_exit_code(status: str) -> int:
+def result_exit_code(result: str | Mapping[str, Any]) -> int:
+    evidence: Mapping[str, Any] = {}
+    if isinstance(result, Mapping):
+        status = result.get("status")
+        raw_evidence = result.get("evidence")
+        if isinstance(raw_evidence, Mapping):
+            evidence = raw_evidence
+        if not isinstance(status, str):
+            raise ValueError("result is missing a string status")
+    elif isinstance(result, str):
+        status = result
+    else:
+        raise ValueError(f"invalid result value {result!r}")
+
     if status in ZERO_EXIT_STATUSES:
         return 0
     if status in ONE_EXIT_STATUSES:
         return 1
+    if (
+        status == "error"
+        and evidence.get("kind") in INPUT_ERROR_KINDS
+    ):
+        return 2
     if status in TWO_EXIT_STATUSES:
         return 2
-    if status == "error":
+    if status in THREE_EXIT_STATUSES:
         return 3
     raise ValueError(f"unknown result status {status!r}")
 
 
 def aggregate_exit_code(results: Sequence[Mapping[str, Any]]) -> int:
-    """Apply RFC-0012 batch precedence: error > witness > unknown > proof."""
+    """Apply batch precedence: counterexample > input error > solver issue > proof."""
 
     if not results:
-        return 3
-    codes = {result_exit_code(str(result["status"])) for result in results}
-    for code in (3, 1, 2, 0):
-        if code in codes:
-            return code
-    return 0
+        return 2
+    codes = {result_exit_code(result) for result in results}
+    priority = {1: 0, 2: 1, 3: 2, 0: 3}
+    return min(codes, key=priority.__getitem__)
 
 
 class SolverUnavailableError(RuntimeError):

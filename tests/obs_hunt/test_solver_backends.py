@@ -267,15 +267,46 @@ class VCSchemaTests(unittest.TestCase):
         self.assertIn("semantic origin", str(ctx.exception))
 
     def test_batch_precedence(self):
-        statuses = [
-            {"status": "proved"},
-            {"status": "infeasible"},
-            {"status": "countermodel"},
-        ]
-        self.assertEqual(aggregate_exit_code(statuses), 1)
-        statuses.append({"status": "error"})
-        self.assertEqual(aggregate_exit_code(statuses), 3)
-        self.assertEqual(aggregate_exit_code([]), 3)
+        self.assertEqual(
+            aggregate_exit_code(
+                [
+                    {"status": "proved"},
+                    {"status": "infeasible"},
+                    {"status": "countermodel"},
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(
+            aggregate_exit_code(
+                [
+                    {"status": "proved"},
+                    {
+                        "status": "error",
+                        "evidence": {"kind": "validation"},
+                    },
+                    {"status": "unknown"},
+                ]
+            ),
+            2,
+        )
+        self.assertEqual(
+            aggregate_exit_code(
+                [
+                    {"status": "proved"},
+                    {"status": "error", "evidence": {"kind": "solver"}},
+                ]
+            ),
+            3,
+        )
+        self.assertEqual(aggregate_exit_code([]), 2)
+        self.assertEqual(result_exit_code("unknown"), 3)
+        self.assertEqual(
+            result_exit_code(
+                {"status": "error", "evidence": {"kind": "validation"}}
+            ),
+            2,
+        )
 
     def test_prelude_adds_rfc12_bounds_without_losing_interfaces(self):
         prelude = (
@@ -526,7 +557,7 @@ class Z3BackendTests(unittest.TestCase):
     def test_timeout_is_unknown_not_success(self):
         result, out = self.check(base_vc(id="timeout_case"), timeout=0.000001)
         self.assertEqual(result["status"], "unknown")
-        self.assertEqual(result_exit_code(result["status"]), 2)
+        self.assertEqual(result_exit_code(result["status"]), 3)
         transcripts = list((out / "timeout_case").glob("*.transcript.json"))
         self.assertTrue(transcripts)
         payload = json.loads(transcripts[0].read_text(encoding="utf-8"))
@@ -761,6 +792,24 @@ class SolverRunnerCLITests(unittest.TestCase):
         )
         return completed, out
 
+    def test_cli_usage_error_exits_two(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.obs_hunt.solver_runner",
+                    "--out",
+                    str(Path(tempdir) / "out"),
+                ],
+                cwd=REPO_ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+
     def test_single_vc_exit_codes(self):
         false_goal = base_vc(
             id="false_goal",
@@ -805,7 +854,7 @@ class SolverRunnerCLITests(unittest.TestCase):
             (base_vc(), 0, "proved"),
             (false_goal, 1, "countermodel"),
             (infeasible, 2, "infeasible"),
-            (invalid, 3, "error"),
+            (invalid, 2, "error"),
         ]
         for vc, expected_exit, expected_status in cases:
             with self.subTest(vc_id=vc["id"]):
@@ -864,7 +913,7 @@ class SolverRunnerCLITests(unittest.TestCase):
         record_files = sorted((out / "records").glob("*.result.json"))
         self.assertEqual(len(record_files), 3)
 
-    def test_batch_error_has_highest_precedence(self):
+    def test_batch_input_error_precedes_proof(self):
         completed, _ = self.run_cli(
             [
                 base_vc(id="batch_ok"),
@@ -876,10 +925,48 @@ class SolverRunnerCLITests(unittest.TestCase):
                 ),
             ]
         )
-        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
         results = json.loads(completed.stdout)
         self.assertEqual(results[0]["status"], "proved")
         self.assertEqual(results[1]["status"], "error")
+
+    def test_batch_counterexample_precedes_input_error(self):
+        false_goal = base_vc(
+            id="batch_counterexample",
+            symbols={"i": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        invalid = base_vc(
+            id="batch_invalid",
+            symbols={"flag": "Bool"},
+            premises=[],
+            goal=["not", ["int", "1"]],
+        )
+        completed, _ = self.run_cli([invalid, false_goal])
+        self.assertEqual(completed.returncode, 1, msg=completed.stderr)
+        self.assertEqual(
+            [item["status"] for item in json.loads(completed.stdout)],
+            ["error", "countermodel"],
+        )
+
+    def test_batch_input_error_precedes_solver_failure(self):
+        invalid = base_vc(
+            id="batch_invalid_before_timeout",
+            symbols={"flag": "Bool"},
+            premises=[],
+            goal=["not", ["int", "1"]],
+        )
+        completed, _ = self.run_cli(
+            [invalid, base_vc(id="batch_timeout")],
+            "--timeout",
+            "0.000001",
+        )
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertEqual(
+            [item["status"] for item in json.loads(completed.stdout)],
+            ["error", "unknown"],
+        )
 
     def test_jsonl_and_file_list_batches(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -950,14 +1037,14 @@ class SolverRunnerCLITests(unittest.TestCase):
 
     def test_empty_batch_and_timeout_are_not_success(self):
         completed, out = self.run_cli([])
-        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
         self.assertEqual(json.loads(completed.stdout)["status"], "error")
         self.assertTrue((out / "results.json").is_file())
 
         completed, _ = self.run_cli(
             base_vc(id="timeout_cli"), "--timeout", "0.000001"
         )
-        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
         self.assertEqual(json.loads(completed.stdout)["status"], "unknown")
 
     def test_cvc5_disagreement_is_exit_three(self):

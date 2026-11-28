@@ -636,7 +636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CLIUsageError as exc:
         parser.print_usage(sys.stderr)
         print(f"{parser.prog}: error: {exc}", file=sys.stderr)
-        return 3
+        return 2
 
     out_root = Path(args.out)
     try:
