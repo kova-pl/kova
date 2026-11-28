@@ -46,6 +46,8 @@ constexpr std::array kProperties{
     PropertySchema{DynamicChildren, "dynamic_children", DIRTY_TREE, U32},
     PropertySchema{WindowDrag, "window_drag", DIRTY_LAYOUT, Bool},
     PropertySchema{Backdrop, "backdrop", DIRTY_PAINT, EnumTag32},
+    PropertySchema{Src, "src", DIRTY_PAINT, GermanString24},
+    PropertySchema{Placeholder, "placeholder", DIRTY_LAYOUT, GermanString24},
 };
 
 static_assert([] {
