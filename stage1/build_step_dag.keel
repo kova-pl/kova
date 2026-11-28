@@ -671,9 +671,116 @@ fn build_script_arguments(script: BuildScriptTokens, first: i64) -> BuildScriptA
 }
 
 fn build_script_binding(script: BuildScriptTokens, receiver: i64) -> String {
-    if receiver >= 3 && str_eq(svec_get(script.tokens, receiver - 1), "=") &&
-        str_eq(svec_get(script.tokens, receiver - 3), "let") { return svec_get(script.tokens, receiver - 2) }
+    if receiver < 3 || ivec_get(script.kinds, receiver - 1) != 61 { return "" }
+    let mut name = receiver - 2
+    if receiver >= 5 && ivec_get(script.kinds, receiver - 3) == 58 { name -= 2 }
+    let mut declaration = name - 1
+    if declaration >= 0 && str_eq(svec_get(script.tokens, declaration), "mut") { declaration -= 1 }
+    if declaration >= 0 && str_eq(svec_get(script.tokens, declaration), "let") {
+        return svec_get(script.tokens, name)
+    }
     return ""
+}
+
+struct BuildScriptValues {
+    builder: String,
+    target: String,
+    host: String,
+    names: i64,
+    kinds: i64,
+    values: i64,
+}
+
+struct BuildScriptValue { kind: String, text: String }
+
+fn build_script_builder(script: BuildScriptTokens) -> String {
+    let tokens = script.tokens
+    let mut i = 0
+    while i + 3 < svec_len(tokens) {
+        if str_eq(svec_get(tokens, i), "fn") && str_eq(svec_get(tokens, i + 1), "build") &&
+            ivec_get(script.kinds, i + 2) == 40 {
+            i += 3
+            while build_one_of(svec_get(tokens, i), "own|mut") { i += 1 }
+            return svec_get(tokens, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_script_value(script: BuildScriptTokens, values: BuildScriptValues, start: i64, end: i64) -> BuildScriptValue {
+    let tokens = script.tokens
+    let kinds = script.kinds
+    let invalid = BuildScriptValue { kind: "", text: "" }
+    if end <= start { return invalid }
+    let text = svec_get(tokens, start)
+    if end == start + 1 {
+        if ivec_get(kinds, start) == 34 { return BuildScriptValue { kind: "string", text: text } }
+        if ivec_get(kinds, start) != 0 { return invalid }
+        let binding = build_string_index(values.names, text)
+        if binding >= 0 {
+            return BuildScriptValue { kind: svec_get(values.kinds, binding), text: svec_get(values.values, binding) }
+        }
+    } else if str_eq(text, values.builder) && ivec_get(kinds, start + 1) == 46 {
+        let member = svec_get(tokens, start + 2)
+        if end == start + 3 && str_eq(member, "host") { return BuildScriptValue { kind: "target", text: values.host } }
+        if end < start + 5 || ivec_get(kinds, start + 3) != 40 || ivec_get(kinds, end - 1) != 41 { return invalid }
+        if end == start + 5 && str_eq(member, "standard_target") {
+            return BuildScriptValue { kind: "target", text: values.target }
+        }
+        if str_eq(member, "path") {
+            let mut arg = start + 4
+            if end == start + 8 && ivec_get(kinds, arg) == 0 && ivec_get(kinds, arg + 1) == 58 { arg += 2 }
+            if arg + 2 == end && ivec_get(kinds, arg) == 34 {
+                let path = svec_get(tokens, arg)
+                if build_manifest_path(path, false, false) {
+                    return BuildScriptValue { kind: "path", text: build_normal_path(path) }
+                }
+            }
+        }
+    }
+    return invalid
+}
+
+struct BuildScriptArtifact { name: String, path: String, target: String, error: String }
+
+fn build_script_artifact(script: BuildScriptTokens, values: BuildScriptValues, start: i64, end: i64) -> BuildScriptArtifact {
+    let mut name = ""
+    let mut path = ""
+    let mut target = ""
+    let mut error = ""
+    let mut cursor = start
+    while cursor < end && str_eq(error, "") {
+        let mut next = cursor
+        let mut depth = 0
+        while next < end {
+            let kind = ivec_get(script.kinds, next)
+            if kind == 44 && depth == 0 { break }
+            if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+            if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+            next += 1
+        }
+        let mut label = ""
+        if cursor + 2 < next && ivec_get(script.kinds, cursor) == 0 && ivec_get(script.kinds, cursor + 1) == 58 {
+            label = svec_get(script.tokens, cursor)
+            cursor += 2
+        }
+        let value = build_script_value(script, values, cursor, next)
+        if str_eq(value.kind, "string") && str_eq(name, "") && build_one_of(label, "|name") {
+            name = value.text
+        } else if build_one_of(value.kind, "string|path") && str_eq(path, "") && build_one_of(label, "|root") {
+            path = value.text
+        } else if str_eq(value.kind, "target") && str_eq(target, "") && build_one_of(label, "|target") {
+            target = value.text
+        } else {
+            error = "BuildEvalDomain: invalid artifact argument"
+        }
+        cursor = next + 1
+    }
+    if str_eq(error, "") && (!build_package_name(name) || !build_workspace_name(path)) {
+        error = "BuildEvalDomain: build artifacts require a name and workspace path"
+    }
+    return BuildScriptArtifact { name: name, path: path, target: if str_eq(target, "") { values.target } else { target }, error: error }
 }
 
 fn build_plan_script(root: String, compiler: String, options: BuildOptions, host: String) -> BuildProjectPlan {
@@ -684,6 +791,8 @@ fn build_plan_script(root: String, compiler: String, options: BuildOptions, host
     let mut target = -1
     let bindings = svec_new()
     let binding_steps = ivec_new()
+    let values = BuildScriptValues { builder: build_script_builder(script), target: options.target.triple, host: host,
+        names: svec_new(), kinds: svec_new(), values: svec_new() }
     let install = build_step_new("install", "aggregate", root, true)
     let mut i = 0
     while i < svec_len(script.tokens) && str_eq(error, "") {
@@ -698,15 +807,27 @@ fn build_plan_script(root: String, compiler: String, options: BuildOptions, host
             error = args.error
             let mut id = -1
             let bound = build_string_index(bindings, token)
-            if build_one_of(method, "add_exe|add_lib|add_test|add_benchmark") {
-                if svec_len(args.strings) != 2 || !build_package_name(svec_get(args.strings, 0)) ||
-                    !build_workspace_name(svec_get(args.strings, 1)) {
-                    error = "BuildEvalDomain: build artifacts require a literal name and workspace path"
-                } else {
+            if str_eq(token, values.builder) && build_one_of(method, "path|standard_target") {
+                let value = build_script_value(script, values, i, args.next)
+                let binding = build_script_binding(script, i)
+                if str_eq(value.kind, "") {
+                    error = "BuildEvalDomain: invalid " ++ method ++ " expression"
+                } else if !str_eq(binding, "") {
+                    if build_string_index(values.names, binding) >= 0 || build_string_index(bindings, binding) >= 0 {
+                        error = "duplicate build binding " ++ binding
+                    } else {
+                        let _name = svec_push(values.names, binding)
+                        let _kind = svec_push(values.kinds, value.kind)
+                        let _value = svec_push(values.values, value.text)
+                    }
+                }
+            } else if build_one_of(method, "add_exe|add_lib|add_test|add_benchmark") {
+                let artifact = build_script_artifact(script, values, i + 4, args.next - 1)
+                error = artifact.error
+                if str_eq(error, "") {
                     let kind = if str_eq(method, "add_exe") { "exe" } else if str_eq(method, "add_lib") { "lib" }
                         else if str_eq(method, "add_test") { "test" } else { "bench" }
-                    let triple = if build_string_index(args.words, "host") >= 0 { host } else { options.target.triple }
-                    id = build_default_step(graph, compiler, root, svec_get(args.strings, 1), svec_get(args.strings, 0), kind, triple)
+                    id = build_default_step(graph, compiler, root, artifact.path, artifact.name, kind, artifact.target)
                     if target < 0 { target = id }
                 }
             } else if str_eq(method, "step") && svec_len(args.strings) > 0 {
@@ -728,7 +849,9 @@ fn build_plan_script(root: String, compiler: String, options: BuildOptions, host
             if id >= 0 {
                 let binding = build_script_binding(script, i)
                 if !str_eq(binding, "") {
-                    if build_string_index(bindings, binding) >= 0 { error = "duplicate build binding " ++ binding }
+                    if build_string_index(bindings, binding) >= 0 || build_string_index(values.names, binding) >= 0 {
+                        error = "duplicate build binding " ++ binding
+                    }
                     else {
                         let _binding = svec_push(bindings, binding)
                         let _id = ivec_push(binding_steps, id)
