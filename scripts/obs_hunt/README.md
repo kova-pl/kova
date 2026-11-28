@@ -1,19 +1,53 @@
-# Keel RFC-0012 Reference Prototype Suite (`scripts/obs_hunt/`)
+# Keel RFC-0012 v2 Verification Suite (`scripts/obs_hunt/`)
 
-本目录包含 **[RFC-0012（面向 AI Agent 长周期纠偏的线上可观测不变量归纳、Why3 模块化外推与并发轨迹预测猎虫规范）](../../docs/rfcs/0012-observability-guided-why3-bug-hunting.md)** 的可运行参考实现与端到端自动化验算套件。
+本目录实现 **[RFC-0012 v2：可观测证据驱动的双后端验证与并发预测猎虫](../../docs/rfcs/0012-observability-guided-why3-hunting.md)**。统一契约见 [`rfc12_contract.schema.json`](rfc12_contract.schema.json)（JSON Schema Draft 2020-12）；纯 Python 验证与缓存逻辑见 [`proof_artifacts.py`](proof_artifacts.py)。
 
-## 模块组成
+## 核心边界
 
-- **`invariant_templates.py`**：面向后端业务的动态不变量归纳器与四级反噪声过滤器（涵盖金额账本守恒、状态迁移白名单与错误回滚原子性、集合与句柄边界、配额与单调水位等模板族，内置 `SemanticDim.OPAQUE_ID` 量纲隔离门禁）。
-- **`predictive_concurrency_hunter.py`**：直接对齐 `include/keel/runtime/rt_obs_stub.h`（`keel_obs_event_rec_t`）事件模型，基于 Z3 因果偏序重排从**单条零竞争、零报错的正常运行轨迹**中毫秒级预测潜在锁序反转死锁与跨无染色协程挂起点（`TASK_SUSPEND`）异步 TOCTOU 漏洞。
-- **`../../std/verify/keel_prelude.mlw`**：Keel 标准类型（有界 64 位整数、零拷贝切片 `keel_slice`、代际槽位池 `SlotMap` + `Handle[Tag]`）对应的 Why3 标准验证预置理论库。
-- **`run_all_demos.py`**：一键串联执行三大核心实测套件（含 Concrete Replay Oracle 防误报校验与加锁健全性 `UNSAT` 对照测试）。
+- **双后端**：本地直接执行 Z3 SMT-LIB2 CLI；CI 生成并验证 Why3 `.mlw`（`Rfc12Bounds`）。两条路径消费同一份 `VCV1`。
+- **双范围**：`program` 只能产生 `proved` / `countermodel`；`trace` 只在显式 `bound` 内产生 `witness` / `no_witness_within_bound`。
+- **失败关闭**：空 VC 集合、SMT `(error ...)`、`unknown`、`unsupported`、timeout 与 `error` 不得成为证明或缓存命中。
+- **缓存健全性**：cache key 覆盖类型化 premises/goal、scope/bound、profile、传递依赖、prelude/emitter digest、solver binary/version/options、Why3 driver identity，以及 trace 的 `build_id`/`complete`。
+- **零 Python 求解器绑定**：不得 `import z3`；只调用 `RFC12_Z3` 指定的 CLI。
 
-## 本地运行方式
+## 模块
 
-需宿主机已安装 `why3`、`z3` 及 Python `z3-solver` 包：
+- **`trace_ingest.py`**：将 `keel-obsd` causal-slice、Flight Recorder `KOBS` capture 与结构化 JSONL 归一化为 `TraceV1`，保留 lifetime-qualified object、peer、task-local seq 与 loss marker。
+- **`invariant_templates.py`**：从正常样本提名 trace-scope 不变量候选；观测事实只能标为 `basis: "observation"`，不得自证或升级为全程序上界。
+- **`predictive_concurrency_hunter.py`**：基于 task-local order、spawn 与已证实 synchronization 做 bounded 并发重排，区分 lock-order candidate、deadlock witness 与 inconclusive。
+- **`kir_vc.py`**：读取真实 `emit-analysis`/KIR，降低 `Slice`、`Overflow`、`Variant/ErrorUnion`、`Owned`/contracts 为 `program` scope `VCV1`；缺失语义事实时报告 `unsupported`。
+- **`vc_backends.py`**：严格校验 `VCV1`，发射 QF_LIA SMT-LIB2 与 Why3 goal，执行两阶段 Z3 检查、核心最小化与 model/core 解析。
+- **`solver_runner.py`**：单 VC / 批 VC CLI；退出码 `0/1/2/3`，批优先级 `3 > 1 > 2 > 0`。
+- **`proof_artifacts.py`**：`TraceV1` / `VCV1` / `ResultV1` / `ProofArtifactV1` 校验，内容寻址 proof cache，原子发布，源跨度重映射，minimization/replay provenance 与 batch 聚合。
+- **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error，并在 Track A/B/C 模块存在时自动执行集成检查。
+- **`../../std/verify/keel_prelude.mlw`**：Why3 预置库，含半开区间 `Rfc12Bounds.in_bounds` / `in_slice` 定义。
+
+## 本地运行
+
+本地只需要 Z3 CLI（Apple Silicon Homebrew 默认 `/opt/homebrew/bin/z3`）；不需要 Python `z3` wheel，也不需要本地安装 Why3。
 
 ```bash
-why3 prove -P z3 std/verify/keel_prelude.mlw
-python3 scripts/obs_hunt/run_all_demos.py
+RFC12_Z3=/opt/homebrew/bin/z3 \
+python3 -m unittest discover -s tests/obs_hunt -p 'test_proof_artifacts.py'
+
+RFC12_Z3=/opt/homebrew/bin/z3 \
+python3 -m scripts.obs_hunt.run_all_demos
 ```
+
+保留查询、transcript 与集成产物：
+
+```bash
+RFC12_Z3=/opt/homebrew/bin/z3 \
+python3 -m scripts.obs_hunt.run_all_demos --out artifacts/rfc12
+```
+
+单 VC：
+
+```bash
+RFC12_Z3=/opt/homebrew/bin/z3 \
+python3 -m scripts.obs_hunt.solver_runner --vc vc.json --out artifacts/vc
+```
+
+## CI Why3 门禁
+
+本地 Z3 成功只证明 SMT 结果。CI 必须固定 Why3 1.x 与 prover/driver 版本，解析/类型检查所有生成的 `.mlw`，并对正例运行 driver。Why3 driver identity 会进入 proof cache key；后端分歧必须作为 `error` 失败，不能降级为 `unknown` 放行。
