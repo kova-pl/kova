@@ -1,0 +1,907 @@
+//! Deterministic in-memory backend for the rooted `Fs` capability contract.
+//!
+//! All state lives in the backend value. Paths are normalized before lookup,
+//! directory snapshots are sorted lexicographically, and handles carry both
+//! the issuer instance and the handle kind so another backend or a directory
+//! token cannot be used to reach a file handle.
+
+package std.fs.mem
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.fs.capability.{
+    Dir,
+    DirEntry,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+    ReadDirBuilder,
+}
+import std.internal.rt
+import std.path.components.{Component, PathStyle, PathView}
+
+const MEM_HANDLE_STRIDE: i64 = 1 << 32
+const MEM_DIRECTORY_TAG: i64 = 1 << 31
+const MEM_MAX_SLOT: i64 = MEM_DIRECTORY_TAG - 1
+const MEM_MAX_ISSUER: i64 = (1 << 31) - 1
+
+struct MemNode {
+    path: String,
+    kind: FileKind,
+    parent_index: i64,
+    data: ByteBuffer,
+    removed: bool,
+}
+
+struct MemFileHandle {
+    node_index: i64,
+    readable: bool,
+    writable: bool,
+    closed: bool,
+}
+
+struct MemDirHandle {
+    node_index: i64,
+    closed: bool,
+}
+
+// Each instance is an independent root. Use a distinct positive issuer for
+// every live instance; handles from one issuer are rejected by the others.
+pub struct MemFs {
+    issuer: i64,
+    caps: FsCapabilities,
+    nodes: Vec[MemNode],
+    file_handles: Vec[MemFileHandle],
+    dir_handles: Vec[MemDirHandle],
+    closed: bool,
+}
+
+fn mem_text_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn mem_text_byte(text: String, index: i64) -> i64 {
+    return string_byte_at(text, index)
+}
+
+fn mem_text_slice(text: String, start: i64, end: i64) -> String {
+    return byte_slice_raw(text, start, end)
+}
+
+fn mem_text_less(left: String, right: String) -> bool {
+    let left_len = mem_text_len(left)
+    let right_len = mem_text_len(right)
+    let shared = if left_len < right_len { left_len } else { right_len }
+    let mut index = 0
+    while index < shared {
+        let left_byte = mem_text_byte(left, index)
+        let right_byte = mem_text_byte(right, index)
+        if left_byte != right_byte {
+            return left_byte < right_byte
+        }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn mem_entry_less(left: DirEntry, right: DirEntry) -> bool {
+    return mem_text_less(left.name, right.name)
+}
+
+fn mem_parent_path(path: String) -> String {
+    if path == "." {
+        return "."
+    }
+    let size = mem_text_len(path)
+    let mut slash = size
+    while slash > 0 && mem_text_byte(path, slash - 1) != 47 {
+        slash -= 1
+    }
+    if slash == 0 {
+        return "."
+    }
+    return mem_text_slice(path, 0, slash - 1)
+}
+
+fn mem_child_name(path: String, directory: String) -> String {
+    let start = if directory == "." { 0 } else { mem_text_len(directory) + 1 }
+    return mem_text_slice(path, start, mem_text_len(path))
+}
+
+fn mem_is_descendant(path: String, parent: String) -> bool {
+    if parent == "." {
+        return path != "."
+    }
+    if path == parent {
+        return false
+    }
+    let parent_len = mem_text_len(parent)
+    if mem_text_len(path) <= parent_len || mem_text_byte(path, parent_len) != 47 {
+        return false
+    }
+    let mut index = 0
+    while index < parent_len {
+        if mem_text_byte(path, index) != mem_text_byte(parent, index) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn mem_rewrite_path(path: String, source: String, target: String) -> Option[String] {
+    if path == source {
+        return Some(target)
+    }
+    if !mem_is_descendant(path, source) {
+        return None
+    }
+    let start = mem_text_len(source) + 1
+    let suffix = mem_text_slice(path, start, mem_text_len(path))
+    return Some(target ++ "/" ++ suffix)
+}
+
+fn mem_normalize_path(path: PathView) -> Result[String, FsError] {
+    if path.style() != PathStyle.Posix || path.is_empty() || !path.is_valid() {
+        return Err(FsError.InvalidPath)
+    }
+    let mut cursor = path.components()
+    let mut relative = ""
+    while true {
+        match cursor.next() {
+            Some(Component.Prefix(_)) => { return Err(FsError.PathEscape) },
+            Some(Component.RootDir) => { return Err(FsError.PathEscape) },
+            Some(Component.ParentDir) => { return Err(FsError.PathEscape) },
+            Some(Component.CurDir) => {},
+            Some(Component.Normal(value)) => {
+                if relative == "" {
+                    relative = value
+                } else {
+                    relative = relative ++ "/" ++ value
+                }
+            },
+            None => { break },
+        }
+    }
+    if relative == "" {
+        return Ok(".")
+    }
+    return Ok(relative)
+}
+
+fn mem_offset_i64(offset: u64) -> Result[i64, FsError] {
+    if offset > (9223372036854775807 as u64) {
+        return Err(FsError.InvalidOffset)
+    }
+    return Ok(offset as i64)
+}
+
+fn mem_new_node(
+    path: String,
+    kind: FileKind,
+    parent_index: i64,
+) -> Result[MemNode, FsError] {
+    let data = ByteBuffer.with_capacity(0) catch |_| {
+        return Err(FsError.Io)
+    }
+    return Ok(MemNode {
+        path: path,
+        kind: kind,
+        parent_index: parent_index,
+        data: data,
+        removed: false,
+    })
+}
+
+impl MemFs {
+    // Creates an empty read-write backend root.
+    pub fn create(issuer: i64) -> Result[MemFs, FsError] {
+        return MemFs.with_capabilities(issuer, FsCapabilities.read_write())
+    }
+
+    pub fn read_only(issuer: i64) -> Result[MemFs, FsError] {
+        return MemFs.with_capabilities(issuer, FsCapabilities.read_only())
+    }
+
+    pub fn with_capabilities(
+        issuer: i64,
+        caps: FsCapabilities,
+    ) -> Result[MemFs, FsError] {
+        if issuer <= 0 || issuer > MEM_MAX_ISSUER {
+            return Err(FsError.InvalidOptions)
+        }
+        let root = try mem_new_node(".", FileKind.Directory, -1)
+        let nodes = Vec[MemNode].create()
+        nodes.push(root)
+        return Ok(MemFs {
+            issuer: issuer,
+            caps: caps,
+            nodes: nodes,
+            file_handles: Vec[MemFileHandle].create(),
+            dir_handles: Vec[MemDirHandle].create(),
+            closed: false,
+        })
+    }
+
+    pub fn issuer(self) -> i64 {
+        return self.issuer
+    }
+
+    pub fn destroy(mut self) -> void {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        let nodes = self.nodes
+        let file_handles = self.file_handles
+        let dir_handles = self.dir_handles
+        let mut index = 0
+        while index < nodes.len() {
+            match nodes.get(index) {
+                Some(node) => node.data.destroy(),
+                None => {},
+            }
+            index += 1
+        }
+        file_handles.destroy()
+        dir_handles.destroy()
+        nodes.destroy()
+    }
+
+    pub fn close(mut self) -> void {
+        self.destroy()
+    }
+
+    fn require_live(self) -> Result[void, FsError] {
+        if self.closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(void)
+    }
+
+    fn find_live(self, path: String) -> Option[i64] {
+        let mut index = 0
+        while index < self.nodes.len() {
+            let node = match self.nodes.get(index) {
+                Some(value) => value,
+                None => { return None },
+            }
+            if !node.removed && node.path == path {
+                return Some(index)
+            }
+            index += 1
+        }
+        return None
+    }
+
+    fn node(self, index: i64) -> Result[MemNode, FsError] {
+        return match self.nodes.get(index) {
+            Some(value) => Ok(value),
+            None => Err(FsError.InvalidHandle),
+        }
+    }
+
+    // Components are checked in order so a file used as an intermediate
+    // directory fails before the missing leaf is considered.
+    fn lookup(self, path: String) -> Result[i64, FsError] {
+        if path == "." {
+            return match self.find_live(path) {
+                Some(index) => Ok(index),
+                None => Err(FsError.NotFound),
+            }
+        }
+        let mut cursor = PathView.posix(path).components()
+        let mut current = ""
+        let mut previous = -1
+        let mut has_previous = false
+        let mut last = -1
+        let mut has_last = false
+        while true {
+            let component = match cursor.next() {
+                Some(value) => value,
+                None => { break },
+            }
+            match component {
+                Component.Normal(value) => {
+                    if has_previous {
+                        let parent = try self.node(previous)
+                        if parent.kind != FileKind.Directory {
+                            return Err(FsError.NotADirectory)
+                        }
+                    }
+                    current = if current == "" { value } else { current ++ "/" ++ value }
+                    let index = match self.find_live(current) {
+                        Some(value) => value,
+                        None => { return Err(FsError.NotFound) },
+                    }
+                    previous = index
+                    has_previous = true
+                    last = index
+                    has_last = true
+                },
+                Component.CurDir => {},
+                _ => { return Err(FsError.InvalidPath) },
+            }
+        }
+        if !has_last {
+            return match self.find_live(".") {
+                Some(index) => Ok(index),
+                None => Err(FsError.NotFound),
+            }
+        }
+        return Ok(last)
+    }
+
+    fn add_node(
+        self,
+        path: String,
+        kind: FileKind,
+        parent_index: i64,
+    ) -> Result[i64, FsError] {
+        let node = try mem_new_node(path, kind, parent_index)
+        if !self.nodes.try_reserve(self.nodes.len() + 1) {
+            node.data.destroy()
+            return Err(FsError.LimitExceeded)
+        }
+        let index = self.nodes.len()
+        self.nodes.push(node)
+        return Ok(index)
+    }
+
+    fn file_slot_any(self, file: File) -> Result[i64, FsError] {
+        let token = file.token()
+        if token <= 0 || token / MEM_HANDLE_STRIDE != self.issuer {
+            return Err(FsError.InvalidHandle)
+        }
+        let low = token % MEM_HANDLE_STRIDE
+        if low <= 0 || low >= MEM_DIRECTORY_TAG {
+            return Err(FsError.InvalidHandle)
+        }
+        let index = low - 1
+        if index >= self.file_handles.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        return Ok(index)
+    }
+
+    fn file_slot(self, file: File) -> Result[i64, FsError] {
+        let index = try self.file_slot_any(file)
+        let handle = match self.file_handles.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(index)
+    }
+
+    fn dir_slot_any(self, dir: Dir) -> Result[i64, FsError] {
+        let token = dir.token()
+        if token <= 0 || token / MEM_HANDLE_STRIDE != self.issuer {
+            return Err(FsError.InvalidHandle)
+        }
+        let low = token % MEM_HANDLE_STRIDE
+        if low < MEM_DIRECTORY_TAG {
+            return Err(FsError.InvalidHandle)
+        }
+        let slot = low - MEM_DIRECTORY_TAG
+        if slot <= 0 || slot > MEM_MAX_SLOT {
+            return Err(FsError.InvalidHandle)
+        }
+        let index = slot - 1
+        if index >= self.dir_handles.len() {
+            return Err(FsError.InvalidHandle)
+        }
+        return Ok(index)
+    }
+
+    fn dir_slot(self, dir: Dir) -> Result[i64, FsError] {
+        let index = try self.dir_slot_any(dir)
+        let handle = match self.dir_handles.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(index)
+    }
+
+    fn file_node(
+        self,
+        file: File,
+        require_read: bool,
+        require_write: bool,
+    ) -> Result[i64, FsError] {
+        let slot = try self.file_slot(file)
+        let handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if require_read && !handle.readable {
+            return Err(FsError.PermissionDenied)
+        }
+        if require_write && !handle.writable {
+            return Err(FsError.PermissionDenied)
+        }
+        let node = try self.node(handle.node_index)
+        if node.kind != FileKind.File {
+            return Err(FsError.NotAFile)
+        }
+        return Ok(handle.node_index)
+    }
+
+    fn dir_node(self, dir: Dir) -> Result[i64, FsError] {
+        let slot = try self.dir_slot(dir)
+        let handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let node = try self.node(handle.node_index)
+        if node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+        return Ok(handle.node_index)
+    }
+
+    fn add_file_handle(
+        self,
+        node_index: i64,
+        readable: bool,
+        writable: bool,
+    ) -> Result[File, FsError] {
+        let count = self.file_handles.len()
+        if count >= MEM_MAX_SLOT {
+            return Err(FsError.LimitExceeded)
+        }
+        if !self.file_handles.try_reserve(count + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let slot = count + 1
+        self.file_handles.push(MemFileHandle {
+            node_index: node_index,
+            readable: readable,
+            writable: writable,
+            closed: false,
+        })
+        return Ok(File.from_token(self.issuer * MEM_HANDLE_STRIDE + slot))
+    }
+
+    fn add_dir_handle(self, node_index: i64) -> Result[Dir, FsError] {
+        let count = self.dir_handles.len()
+        if count >= MEM_MAX_SLOT {
+            return Err(FsError.LimitExceeded)
+        }
+        if !self.dir_handles.try_reserve(count + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let slot = count + 1
+        self.dir_handles.push(MemDirHandle { node_index: node_index, closed: false })
+        let token = self.issuer * MEM_HANDLE_STRIDE + MEM_DIRECTORY_TAG + slot
+        return Ok(Dir.from_token(token))
+    }
+
+    fn empty_buffer() -> Result[ByteBuffer, FsError] {
+        return match ByteBuffer.with_capacity(0) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(FsError.Io),
+        }
+    }
+}
+
+impl Fs for MemFs {
+    pub fn capabilities(self) -> FsCapabilities {
+        return self.caps
+    }
+
+    pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        try self.require_live()
+        if !options.is_valid() {
+            return Err(FsError.InvalidOptions)
+        }
+        if options.read && !self.caps.open_read {
+            return Err(FsError.Unsupported)
+        }
+        if options.needs_write() {
+            if self.caps.is_read_only() {
+                return Err(FsError.ReadOnly)
+            }
+            if !self.caps.open_write {
+                return Err(FsError.Unsupported)
+            }
+        }
+        let relative = try mem_normalize_path(path)
+        let existing = self.lookup(relative)
+        let node_index = match existing {
+            Ok(index) => {
+                let mut node = try self.node(index)
+                if node.kind != FileKind.File {
+                    return Err(FsError.NotAFile)
+                }
+                if options.exclusive {
+                    return Err(FsError.AlreadyExists)
+                }
+                if options.truncate {
+                    node.data.clear()
+                    self.nodes.set(index, node)
+                }
+                index
+            },
+            Err(FsError.NotFound) => {
+                if !options.create {
+                    return Err(FsError.NotFound)
+                }
+                let parent = try self.lookup(mem_parent_path(relative))
+                let parent_node = try self.node(parent)
+                if parent_node.kind != FileKind.Directory {
+                    return Err(FsError.NotADirectory)
+                }
+                try self.add_node(relative, FileKind.File, parent)
+            },
+            Err(error) => { return Err(error) },
+        }
+        return self.add_file_handle(node_index, options.read, options.write)
+    }
+
+    pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
+        try self.require_live()
+        if !self.caps.open_dir {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try mem_normalize_path(path)
+        let index = try self.lookup(relative)
+        let node = try self.node(index)
+        if node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+        return self.add_dir_handle(index)
+    }
+
+    pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+        try self.require_live()
+        if !self.caps.read_dir {
+            return Err(FsError.Unsupported)
+        }
+        if max_entries < 0 {
+            return Err(FsError.InvalidOptions)
+        }
+        let index = try self.dir_node(dir)
+        let directory = try self.node(index)
+
+        // Count before allocating entry storage so an oversized directory
+        // fails without constructing a partial snapshot.
+        let mut count = 0
+        let mut cursor = 0
+        while cursor < self.nodes.len() {
+            let node = match self.nodes.get(cursor) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if !node.removed && node.parent_index == index {
+                count += 1
+                if count > max_entries {
+                    return Err(FsError.LimitExceeded)
+                }
+            }
+            cursor += 1
+        }
+
+        let entries = match Vec[DirEntry].try_owned_with_capacity(count) {
+            Some(value) => value,
+            None => { return Err(FsError.LimitExceeded) },
+        }
+        defer entries.destroy()
+        cursor = 0
+        while cursor < self.nodes.len() {
+            let node = match self.nodes.get(cursor) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if !node.removed && node.parent_index == index {
+                entries.push(DirEntry {
+                    name: mem_child_name(node.path, directory.path),
+                    kind: node.kind,
+                })
+            }
+            cursor += 1
+        }
+        entries.sort_by(mem_entry_less)
+
+        let mut builder = try ReadDirBuilder.create(max_entries)
+        cursor = 0
+        while cursor < entries.len() {
+            let entry = match entries.get(cursor) {
+                Some(value) => value,
+                None => {
+                    builder.destroy()
+                    return Err(FsError.LimitExceeded)
+                },
+            }
+            if !builder.try_push(entry) {
+                builder.destroy()
+                return Err(FsError.LimitExceeded)
+            }
+            cursor += 1
+        }
+        return Ok(builder.finish())
+    }
+
+    pub fn metadata(
+        self,
+        path: PathView,
+        follow_symlinks: bool,
+    ) -> Result[Metadata, FsError] {
+        try self.require_live()
+        if !self.caps.metadata {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try mem_normalize_path(path)
+        let index = try self.lookup(relative)
+        let node = try self.node(index)
+        let length = if node.kind == FileKind.File { node.data.len() as u64 } else { 0 }
+        return Ok(Metadata { kind: node.kind, len: length })
+    }
+
+    pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
+        try self.require_live()
+        if self.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !self.caps.create_dir {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try mem_normalize_path(path)
+        match self.lookup(relative) {
+            Ok(_) => { return Err(FsError.AlreadyExists) },
+            Err(FsError.NotFound) => {},
+            Err(error) => { return Err(error) },
+        }
+        let parent = try self.lookup(mem_parent_path(relative))
+        let parent_node = try self.node(parent)
+        if parent_node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+        let _ = try self.add_node(relative, FileKind.Directory, parent)
+        return Ok(void)
+    }
+
+    pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
+        try self.require_live()
+        if self.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !self.caps.remove_file {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try mem_normalize_path(path)
+        if relative == "." {
+            return Err(FsError.PermissionDenied)
+        }
+        let index = try self.lookup(relative)
+        let mut node = try self.node(index)
+        if node.kind != FileKind.File {
+            return Err(FsError.NotAFile)
+        }
+        node.removed = true
+        self.nodes.set(index, node)
+        return Ok(void)
+    }
+
+    pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
+        try self.require_live()
+        if self.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !self.caps.remove_dir {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try mem_normalize_path(path)
+        if relative == "." {
+            return Err(FsError.PermissionDenied)
+        }
+        let index = try self.lookup(relative)
+        let node = try self.node(index)
+        if node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+        let mut cursor = 0
+        while cursor < self.nodes.len() {
+            let child = match self.nodes.get(cursor) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if !child.removed && child.parent_index == index {
+                return Err(FsError.DirectoryNotEmpty)
+            }
+            cursor += 1
+        }
+        let mut node = try self.node(index)
+        node.removed = true
+        self.nodes.set(index, node)
+        return Ok(void)
+    }
+
+    pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
+        try self.require_live()
+        if self.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !self.caps.rename {
+            return Err(FsError.Unsupported)
+        }
+        let source = try mem_normalize_path(from)
+        let target = try mem_normalize_path(to)
+        if source == "." || target == "." {
+            return Err(FsError.PermissionDenied)
+        }
+        if mem_is_descendant(target, source) {
+            return Err(FsError.InvalidPath)
+        }
+        let source_index = try self.lookup(source)
+        match self.find_live(target) {
+            Some(_) => { return Err(FsError.AlreadyExists) },
+            None => {},
+        }
+        let parent = try self.lookup(mem_parent_path(target))
+        let parent_node = try self.node(parent)
+        if parent_node.kind != FileKind.Directory {
+            return Err(FsError.NotADirectory)
+        }
+
+        let mut cursor = 0
+        while cursor < self.nodes.len() {
+            let mut node = match self.nodes.get(cursor) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if !node.removed {
+                match mem_rewrite_path(node.path, source, target) {
+                    Some(value) => {
+                        node.path = value
+                        if cursor == source_index {
+                            node.parent_index = parent
+                        }
+                        self.nodes.set(cursor, node)
+                    },
+                    None => {},
+                }
+            }
+            cursor += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn read_at(
+        self,
+        file: File,
+        offset: u64,
+        max_bytes: i64,
+    ) -> Result[ByteBuffer, FsError] {
+        try self.require_live()
+        if !self.caps.read_at {
+            return Err(FsError.Unsupported)
+        }
+        if max_bytes < 0 {
+            return Err(FsError.InvalidOptions)
+        }
+        let index = try self.file_node(file, true, false)
+        let start = try mem_offset_i64(offset)
+        let node = try self.node(index)
+        if max_bytes == 0 || start >= node.data.len() {
+            return MemFs.empty_buffer()
+        }
+        let available = node.data.len() - start
+        let count = if max_bytes < available { max_bytes } else { available }
+        return match node.data.slice(start, start + count) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(FsError.Io),
+        }
+    }
+
+    pub fn write_at(
+        self,
+        file: File,
+        offset: u64,
+        data: ByteBuffer,
+    ) -> Result[i64, FsError] {
+        try self.require_live()
+        if self.caps.is_read_only() {
+            return Err(FsError.ReadOnly)
+        }
+        if !self.caps.write_at {
+            return Err(FsError.Unsupported)
+        }
+        let index = try self.file_node(file, false, true)
+        let start = try mem_offset_i64(offset)
+        let size = data.len()
+        let end = match start.checked_add(size) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidOffset) },
+        }
+        if size == 0 {
+            return Ok(0)
+        }
+        let mut node = try self.node(index)
+        let old_len = node.data.len()
+        if end > old_len {
+            node.data.reserve(end - old_len) catch |_| {
+                return Err(FsError.LimitExceeded)
+            }
+            node.data.set_len(end)
+        }
+        if start > old_len {
+            let mut hole = old_len
+            while hole < start {
+                node.data.set(hole, 0) catch |_| { return Err(FsError.Io) }
+                hole += 1
+            }
+        }
+        let mut position = 0
+        while position < size {
+            let byte = match data.at(position) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidOptions) },
+            }
+            node.data.set(start + position, byte) catch |_| {
+                return Err(FsError.Io)
+            }
+            position += 1
+        }
+        self.nodes.set(index, node)
+        return Ok(size)
+    }
+
+    pub fn sync_file(self, file: File) -> Result[void, FsError] {
+        try self.require_live()
+        if !self.caps.sync_file {
+            return Err(FsError.Unsupported)
+        }
+        let _ = try self.file_node(file, false, false)
+        return Ok(void)
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        try self.require_live()
+        if !self.caps.sync_dir {
+            return Err(FsError.Unsupported)
+        }
+        let _ = try self.dir_node(dir)
+        return Ok(void)
+    }
+
+    pub fn close_file(self, file: File) -> Result[void, FsError] {
+        try self.require_live()
+        let slot = try self.file_slot_any(file)
+        let mut handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        handle.closed = true
+        self.file_handles.set(slot, handle)
+        return Ok(void)
+    }
+
+    pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
+        try self.require_live()
+        let slot = try self.dir_slot_any(dir)
+        let mut handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        handle.closed = true
+        self.dir_handles.set(slot, handle)
+        return Ok(void)
+    }
+}
