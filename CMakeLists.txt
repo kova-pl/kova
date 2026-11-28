@@ -524,7 +524,7 @@ elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
     set(_keel_shim_llvm_libs ${keel_llvm_libs})
 else()
     llvm_map_components_to_libnames(_keel_shim_llvm_libs
-        asmparser passes ${LLVM_TARGETS_TO_BUILD})
+        asmparser object passes ${LLVM_TARGETS_TO_BUILD})
 endif()
 
 add_executable(keel-llvm-compile-worker src/shim/llvm_compile_worker.cpp)

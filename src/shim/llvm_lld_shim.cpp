@@ -13,6 +13,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
+#include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/FileUtilities.h>
@@ -283,6 +284,28 @@ void keel_backend_require_kir_materialization() {
 
 bool keel::shim::take_kir_materialization_request() {
     return std::exchange(require_kir_materialization, false);
+}
+
+int64_t keel_llvm_write_archive(const char* output, int64_t count, const char* const* objects,
+                                char* error, size_t capacity) {
+    copy_diagnostic(error, capacity);
+    if (!output || !*output || !objects || count <= 0)
+        return fail(error, capacity, "a static library requires an output and at least one object");
+    try {
+        std::vector<llvm::NewArchiveMember> members;
+        for (int64_t i = 0; i < count; ++i) {
+            if (!objects[i]) return fail(error, capacity, "missing archive member path");
+            auto member = llvm::NewArchiveMember::getFile(objects[i], true);
+            if (!member) return fail(error, capacity, llvm::toString(member.takeError()));
+            members.push_back(std::move(*member));
+        }
+        if (auto failure = llvm::writeArchive(output, members, llvm::SymtabWritingMode::NormalSymtab,
+                                               members.front().detectKindFromObject(), true, false))
+            return fail(error, capacity, llvm::toString(std::move(failure)));
+        return 0;
+    } catch (const std::exception& failure) {
+        return fail(error, capacity, failure.what());
+    }
 }
 
 int64_t keel_backend_last_timing_us(int64_t which) {

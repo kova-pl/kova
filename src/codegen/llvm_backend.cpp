@@ -23,6 +23,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/shim/link_timings.hpp"
+#include "keel/shim/llvm_lld_shim.h"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/StringExtras.h>
@@ -38,7 +39,6 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
-#include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Object/COFF.h>
 #include <llvm/Object/ELFObjectFile.h>
 #include <llvm/Object/MachO.h>
@@ -5767,22 +5767,14 @@ bool LlvmBackend::archive_objects(const std::vector<std::string>& objects,
         error = "a static library requires at least one object";
         return false;
     }
-    std::vector<llvm::NewArchiveMember> members;
-    for (const auto& object : objects) {
-        auto member = llvm::NewArchiveMember::getFile(object, true);
-        if (!member) {
-            error = llvm::toString(member.takeError());
-            return false;
-        }
-        members.push_back(std::move(*member));
-    }
-    const auto kind = members.front().detectKindFromObject();
-    if (auto failure = llvm::writeArchive(output, members, llvm::SymtabWritingMode::NormalSymtab,
-                                           kind, true, false)) {
-        error = llvm::toString(std::move(failure));
-        return false;
-    }
-    return true;
+    std::vector<const char*> paths;
+    paths.reserve(objects.size());
+    for (const auto& object : objects) paths.push_back(object.c_str());
+    char diagnostic[16384];
+    const auto status = keel_llvm_write_archive(output.c_str(), static_cast<int64_t>(paths.size()),
+                                                paths.data(), diagnostic, sizeof(diagnostic));
+    if (status != 0) error = diagnostic;
+    return status == 0;
 }
 
 bool LlvmBackend::link_executable(const std::string& obj_path,

@@ -936,17 +936,39 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
     return kir
 }
 
+const NATIVE_EXECUTABLE: i64 = 0
+const NATIVE_SHARED: i64 = 1
+const NATIVE_ARCHIVE: i64 = 2
+
 fn backend_build(kir: String, output: String, keep_obj: String, opts: CliOptions, self_link: bool,
-                 libraries: String, retain_debug_obj: i64, shared: bool, project: i64, index: i64) -> i64 {
+                 libraries: String, retain_debug_obj: i64, artifact_kind: i64, project: i64, index: i64) -> i64 {
     let rc: i64 = unsafe {
         keel_host_link_native_kir(kir, output, keep_obj, opts.opt_level, flag(self_link), libraries,
-            flag(opts.verify_llvm), retain_debug_obj, flag(shared), flag(str_eq(opts.release_symbols, "line-tables")),
+            flag(opts.verify_llvm), retain_debug_obj, artifact_kind, flag(str_eq(opts.release_symbols, "line-tables")),
             flag(opts.release), opts.linkage, opts.linker, project, index, opts.global_cache_dir)
     }
     if rc != 0 {
         cli_error("backend compile failed")
     }
     return rc
+}
+
+fn compile_archive(kir: String, output: String, object: String, libraries: String, workspace: String,
+                   opts: CliOptions, project: i64, index: i64) -> i64 {
+    // Explicit cache/timing settings still use the Bridge's CGU pipeline.
+    if opts.release && !opts.timings && opts.global_cache_dir == "" &&
+        unsafe { keel_env_get("KEEL_CGU_COUNT") } == "" && unsafe { keel_env_get("KEEL_CGU_CACHE") } != "1" {
+        if let Some(verified) = bridge_verify_native_kir(kir, bridge_codegen_target(), false) {
+            let ir = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+            if svec_len(ir.diagnostics) == 0 {
+                let error = bridge_archive(ir, output, object, libraries, opts.opt_level, workspace)
+                if error == "" { return 0 }
+                cli_error(error)
+                return 1
+            }
+        }
+    }
+    return backend_build(kir, output, object, opts, false, libraries, 0, NATIVE_ARCHIVE, project, index)
 }
 
 fn shared_library_filename(input: String) -> String {
@@ -1120,7 +1142,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
                 line_tables, opts.verify_llvm, workspace)
             if !str_eq(error, "") { cli_error(error); 1 } else { 0 }
         } else if archive {
-            unsafe { keel_backend_archive_kir(kir, output, object_path, opts.opt_level, libraries, flag(opts.verify_llvm)) }
+            compile_archive(kir, output, object_path, libraries, workspace, opts, project, index)
         } else if opts.wasm_trace {
             unsafe { keel_host_wasm_trace(project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir) }
@@ -1133,7 +1155,8 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
-            backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, shared, project, index)
+            let kind = if shared { NATIVE_SHARED } else { NATIVE_EXECUTABLE }
+            backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, kind, project, index)
         }
         if timings != 0 { backend_timing_span(timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
@@ -1148,7 +1171,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
     if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
-    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, false, project, index)
+    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, NATIVE_EXECUTABLE, project, index)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
         let cwd = resolved.cwd

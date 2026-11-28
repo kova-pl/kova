@@ -3933,16 +3933,18 @@ extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
 
 extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output, const char* object,
                                              int64_t opt, int64_t self_link, const char* libraries,
-                                             int64_t verify_llvm, int64_t retain, int64_t shared,
+                                             int64_t verify_llvm, int64_t retain, int64_t artifact_kind,
                                              int64_t line_tables, int64_t release, const char* linkage,
                                              const char* linker, int64_t handle, int64_t index,
                                              const char* global_cache) {
+    if (artifact_kind == 2) return keel_backend_archive_kir(kir, output, object, opt, libraries, verify_llvm);
+    const bool shared = artifact_kind != 0;
     const auto mode = build::parse_linkage_mode(linkage);
     const auto selected = build::parse_native_linker(linker);
     if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
     codegen::CodegenOptions options{
         .release_opt = release != 0, .opt_level = static_cast<int>(opt), .verify_llvm = verify_llvm != 0,
-        .shared_library = shared != 0,
+        .shared_library = shared,
         .release_symbols = line_tables && (opt == 2 || opt == 3)
             ? codegen::CodegenOptions::ReleaseSymbols::LineTables : codegen::CodegenOptions::ReleaseSymbols::None,
         .linkage = *mode, .use_mold = *selected == build::NativeLinker::Mold};

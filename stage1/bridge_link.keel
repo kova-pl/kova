@@ -8,11 +8,42 @@ import process
 
 extern "c" fn keel_backend_bridge_object(kir: String, object: String, opt: i64, verify: i64,
     release: i64, line_tables: i64) -> i64
+extern "c" fn keel_llvm_write_archive(output: String, count: i64, objects: *u8, diagnostic: *mut u8,
+    capacity: u64) -> i64
 
 fn bridge_native_ir(kir: String, line_tables: bool) -> Option[LlvmEmitResult] {
     if line_tables { return None }
     let verified = bridge_verify_kir(kir, bridge_codegen_target()) orelse { return None }
     return Some(emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true }))
+}
+
+fn bridge_archive(ir: LlvmEmitResult, output: String, object_path: String, native_objects: String,
+    opt: i64, workspace: String) -> String {
+    let temporary = scratch_directory(workspace)
+    if temporary == "" { return "cannot create archive scratch directory" }
+    defer { let _removed = build_remove_tree(temporary) }
+    let object = if object_path == "" { build_path(temporary, "program.o") } else { object_path }
+    let error = bridge_compile_ir(ir, bridge_codegen_target().triple, object, opt)
+    if error != "" { return error }
+
+    let objects = svec_new()
+    let _object = svec_push(objects, object)
+    build_link_add(objects, build_strings(native_objects, 10))
+    let argv = build_argv(objects)
+    defer build_close_argv(argv)
+    let diagnostic = unsafe { keel_bytes_create_owned(16384) }
+    defer build_bytes_drop(diagnostic)
+    if argv.pointers == 0 || diagnostic == 0 { return "cannot allocate archive arguments" }
+    let staged = build_path(temporary, "library.a")
+    let status = unsafe { keel_llvm_write_archive(staged, svec_len(objects), keel_bytes_data(argv.pointers) as *u8,
+        keel_bytes_data(diagnostic), 16384) }
+    if status != 0 {
+        unsafe { keel_bytes_commit(diagnostic, 16384) }
+        let mut end = 0
+        while end < 16384 && build_byte(diagnostic, end) != 0 { end += 1 }
+        return "LLVM archive emission failed: " ++ build_byte_text(diagnostic, 0, end)
+    }
+    return build_deliver_file(staged, output, 420).error
 }
 
 fn bridge_native_link(kir: String, ir: Option[LlvmEmitResult], output: String, object_path: String, libraries: String,

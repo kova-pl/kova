@@ -65,6 +65,10 @@ int64_t keel_llvm_compile_native_ll(const char* ll, const char* triple, const ch
 int64_t keel_llvm_compile_native_ll_in_process(const char* ll, const char* triple, const char* object,
                                                int32_t opt_level, char* error, size_t capacity);
 
+// Write a deterministic archive and symbol table. The first object selects the archive format.
+int64_t keel_llvm_write_archive(const char* output, int64_t count, const char* const* objects,
+                                char* error, size_t capacity);
+
 // Flavors: 0 = host, 1 = ELF, 2 = Mach-O, 3 = COFF, 4 = Wasm.
 // Pass an argv[0] placeholder followed by the selected driver's CLI arguments.
 // The shim supplies the appropriate driver name and accepts driver @response files.
