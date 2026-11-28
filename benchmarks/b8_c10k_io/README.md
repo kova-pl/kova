@@ -29,6 +29,9 @@ The driver compiles `c/file_io.c` against the same Keel runtime archive used by 
 
 ## Run
 
+Builds require Go 1.25 or later, Rust 1.85 or later, and Clang. Linux also
+requires GNU `/usr/bin/time`.
+
 ```sh
 python3 benchmarks/b8_c10k_io/run.py --keelc /path/to/keelc --rounds 3 --out-dir /tmp/bench-b8
 python3 benchmarks/b8_c10k_io/run.py --smoke --out-dir /tmp/bench-smoke-b8
