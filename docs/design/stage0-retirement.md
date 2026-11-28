@@ -524,4 +524,5 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
 | `keelc_llvm_perf_stage0_tests` | C++ 源码管线生成的 LLVM IR 和可执行产物 |
 
 默认构建运行自举编译器的工具与 FFI 测试、元数据稳定性测试，以及直接使用 KIR 的后端测试。
-启用传统**源码引导**时，受支持的 Node/WASM 端到端测试也会额外调用 `keelc-bootstrap`。
+启用 `KEEL_LEGACY_STAGE0=ON` 时，WASIp2 标准库测试也运行 Stage-0 子用例。
+启用传统**源码引导**时，受支持的其他 Node/WASM 端到端测试也会调用 `keelc-bootstrap`。

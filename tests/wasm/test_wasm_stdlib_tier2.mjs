@@ -436,11 +436,10 @@ test("Tier 2 WebAssembly stdlib", async t => {
     await verifyExhaustedWasiRandom(capped)
   })
 
-  const stage0 = join(buildDir, "keelc-bootstrap" + suffix)
+  const stage0 = process.argv[3] ? resolve(process.argv[3]) : undefined
   const stage1 = join(buildDir, "keelc" + suffix)
-  const bootstrappedFromSource = !cacheValue(cache, "KEELC_BOOTSTRAP")
   const compilers = [[stage1, "Stage-1"]]
-  if (bootstrappedFromSource) compilers.unshift([stage0, "Stage-0"])
+  if (stage0) compilers.unshift([stage0, "Stage-0"])
   for (const [compiler, label] of compilers) {
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
@@ -459,12 +458,13 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const state = await verifyFixture(fixtures, stage1, "uuid-services", [wallImport, randomImport])
     assert.deepEqual(state.lengths, [8, 8, 8, 8, 10])
   })
-  await t.test("Stage-0 reports its tuple syntax limitation in std.uuid",
-    {skip: !bootstrappedFromSource}, async () => {
-    const source = join(work, "uuid-stage0.keel")
-    await writeFile(source, "import std.uuid.{Uuid}\nfn main() -> i64 { return Uuid.nil().version() }\n")
-    const {stderr} = run(stage0, ["check", source], work, "failure")
-    assert.match(stderr, /error\[E0101\]: expected `\)`, found `,`/)
-    assert.match(stderr, /pub fn v4_with_rng\(mut rng: Rng\) -> \(Uuid, Rng\)/)
-  })
+  if (stage0) {
+    await t.test("Stage-0 reports its tuple syntax limitation in std.uuid", async () => {
+      const source = join(work, "uuid-stage0.keel")
+      await writeFile(source, "import std.uuid.{Uuid}\nfn main() -> i64 { return Uuid.nil().version() }\n")
+      const {stderr} = run(stage0, ["check", source], work, "failure")
+      assert.match(stderr, /error\[E0101\]: expected `\)`, found `,`/)
+      assert.match(stderr, /pub fn v4_with_rng\(mut rng: Rng\) -> \(Uuid, Rng\)/)
+    })
+  }
 })
