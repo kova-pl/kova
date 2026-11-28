@@ -35,13 +35,18 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
     entry.write_text(
         'extern "c" fn keel_argc() -> i64\n'
         'extern "c" fn keel_argv(index: i64) -> String\n'
-        'fn main() -> i64 { println(unsafe { keel_argv(1) }); return unsafe { keel_argc() } }\n',
+        'extern "c" fn keel_str_byte_len(value: String) -> i64\n'
+        'fn main() -> i64 { let value = unsafe { keel_argv(1) }; println(value);\n'
+        '    print_i64(unsafe { keel_str_byte_len(value) }); return unsafe { keel_argc() } }\n',
         encoding="utf-8",
     )
     for linker in ("lld", "stage1"):
         output = work / (linker + suffix)
-        run(compiler, "build", entry, "-o", output, f"--linker={linker}", "--linkage=static", cwd=work)
-        assert run(output, "Bridge argument", cwd=work, status=2) == "Bridge argument\n"
+        ir = run(compiler, "build", entry, "-o", output, f"--linker={linker}", "--linkage=static", "--emit-llvm", cwd=work)
+        if linker == "stage1":
+            assert 'source_filename = "module.kova"' in ir
+            assert 'call ptr @"keel_argv"' in ir and 'call i64 @"keel_str_byte_len"(ptr' in ir
+        assert run(output, "Bridge argument", cwd=work, status=2) == "Bridge argument\n15\n"
 
     scalar = work / "scalar.kova"
     scalar.write_text(

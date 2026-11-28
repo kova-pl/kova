@@ -35,6 +35,31 @@ fn bridge_kir_builtin(module: KirModule, name: String, param: String) -> bool {
     return kir_add_decl(module, decl)
 }
 
+fn bridge_kir_extern(module: KirModule, line: String) -> bool {
+    let header = snapshot_form(line)
+    let name = body_token(header, 1)
+    if !header.valid || name == "" || kir_decl_slot(module, bridge_kir_symbol(module, name)) >= 0 {
+        return false
+    }
+    let result = bridge_kir_type(module.types, body_token(header, 2))
+    // The compiler emits declarations for runtime helpers even when no body
+    // calls them. Leave unsupported signatures unresolved so a call to one
+    // rejects the typed translation without excluding unused declarations.
+    if result.key == "" { return true }
+    let mut decl = kir_decl(bridge_kir_symbol(module, name), name, KIR_DECL_EXTERN)
+    decl.linkage = KIR_LINK_EXTERNAL
+    decl.signature.abi.convention = KIR_ABI_C
+    decl.signature.result = result
+    let mut i = 3
+    while i < svec_len(header.tokens) {
+        let ty = bridge_kir_type(module.types, body_token(header, i))
+        if ty.key == "" || kir_type_kind(module.types, ty) == KIR_T_VOID { return true }
+        decl.signature.params.push(ty)
+        i += 1
+    }
+    return kir_add_decl(module, decl)
+}
+
 struct BridgeKirFunction {
     decl: KirDecl,
     parameters: i64,
@@ -284,7 +309,11 @@ fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
         let line = svec_get(lines, i)
         let first = i + 1
         i += 1
-        if line == "" || str_starts_with(line, ";") || str_starts_with(line, "EXT ") { continue }
+        if line == "" || str_starts_with(line, ";") { continue }
+        if str_starts_with(line, "EXT ") {
+            if !bridge_kir_extern(module, line) { return None }
+            continue
+        }
         if !str_starts_with(line, "FN ") { return None }
         while i < svec_len(lines) && svec_get(lines, i) != "ENDFN" { i += 1 }
         if i == svec_len(lines) { return None }
