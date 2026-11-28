@@ -6,6 +6,7 @@
 #include "keel/sema/json.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -137,17 +138,34 @@ struct KeelcAnalysisWorker::Session {
     std::string pending;
 
 #if defined(_WIN32)
-    HANDLE child = nullptr, input = nullptr, output = nullptr;
+    HANDLE child = nullptr, input = nullptr, output = nullptr, write_event = nullptr;
+
+    HANDLE open_stdin(SECURITY_ATTRIBUTES& inherit) {
+        static std::atomic<uint64_t> sequence = 0;
+        const auto name = L"\\\\.\\pipe\\keel-analysis-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+        const auto writer = CreateNamedPipeW(name.c_str(),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 4096, 0, 0, nullptr);
+        if (writer == INVALID_HANDLE_VALUE) return nullptr;
+        input = writer;
+        write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!write_event) return nullptr;
+        // Opening the client end also connects the new pipe instance.
+        const auto reader = CreateFileW(name.c_str(), GENERIC_READ, 0, &inherit, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+        return reader == INVALID_HANDLE_VALUE ? nullptr : reader;
+    }
 
     bool start(const fs::path& compiler) {
         SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-        HANDLE child_read = nullptr, child_write = nullptr;
+        const auto child_read = open_stdin(inherit);
+        HANDLE child_write = nullptr;
         const auto child_error = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                             &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        bool ready = child_error != INVALID_HANDLE_VALUE &&
-            CreatePipe(&child_read, &input, &inherit, 0) &&
+        bool ready = child_error != INVALID_HANDLE_VALUE && child_read &&
             CreatePipe(&output, &child_write, &inherit, 0) &&
-            SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0) &&
             SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
         if (ready) {
             STARTUPINFOW startup{};
@@ -174,6 +192,7 @@ struct KeelcAnalysisWorker::Session {
     ~Session() {
         if (input) CloseHandle(input);
         if (output) CloseHandle(output);
+        if (write_event) CloseHandle(write_event);
         if (child) {
             if (WaitForSingleObject(child, 100) == WAIT_TIMEOUT) {
                 TerminateProcess(child, 1);
@@ -183,11 +202,26 @@ struct KeelcAnalysisWorker::Session {
         }
     }
 
-    bool send(std::string_view request, Clock::time_point) {
+    bool send(std::string_view request, Clock::time_point deadline) {
         while (!request.empty()) {
+            if (Clock::now() >= deadline) return false;
+            OVERLAPPED operation{};
+            operation.hEvent = write_event;
+            if (!ResetEvent(write_event)) return false;
             DWORD sent = 0;
             const auto size = static_cast<DWORD>(std::min<size_t>(request.size(), 4096));
-            if (!WriteFile(input, request.data(), size, &sent, nullptr) || sent == 0) return false;
+            if (!WriteFile(input, request.data(), size, nullptr, &operation)) {
+                if (GetLastError() != ERROR_IO_PENDING) return false;
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+                const auto timeout = static_cast<DWORD>(std::clamp<int64_t>(remaining.count(), 0, INFINITE - 1));
+                if (WaitForSingleObject(write_event, timeout) != WAIT_OBJECT_0) {
+                    CancelIoEx(input, &operation);
+                    // Drain completion before releasing the request buffer and OVERLAPPED.
+                    GetOverlappedResult(input, &operation, &sent, TRUE);
+                    return false;
+                }
+            }
+            if (!GetOverlappedResult(input, &operation, &sent, FALSE) || sent == 0) return false;
             request.remove_prefix(sent);
         }
         return true;
@@ -297,8 +331,8 @@ struct KeelcAnalysisWorker::Session {
     }
 #endif
 
-    std::string exchange(std::string_view request) {
-        const auto deadline = Clock::now() + std::chrono::seconds(30);
+    std::string exchange(std::string_view request, std::chrono::milliseconds timeout) {
+        const auto deadline = Clock::now() + timeout;
         if (!send(request, deadline)) return {};
         constexpr size_t max_line = 16 * 1024 * 1024;
         while (pending.size() < max_line) {
@@ -313,7 +347,8 @@ struct KeelcAnalysisWorker::Session {
     }
 };
 
-KeelcAnalysisWorker::KeelcAnalysisWorker(const KeelcClient& client) : client_(client) {}
+KeelcAnalysisWorker::KeelcAnalysisWorker(const KeelcClient& client, std::chrono::milliseconds timeout)
+    : client_(client), timeout_(timeout) {}
 KeelcAnalysisWorker::~KeelcAnalysisWorker() = default;
 
 ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& output,
@@ -403,7 +438,7 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             {"entry", JsonValue::string(fs::absolute(entry).string())},
             {"filter", JsonValue::string(std::string(filter))}, {"output", JsonValue::string(output_path)},
             {"overlays", JsonValue::object(std::move(sources))}, {"changed", JsonValue::array(std::move(invalidated))}});
-        const auto line = session_->exchange(request.serialize() + '\n');
+        const auto line = session_->exchange(request.serialize() + '\n', timeout_);
         try {
             const auto response = sema::JsonReader(line).read();
             const auto& ok = response.at("ok");

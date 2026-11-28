@@ -1,7 +1,8 @@
 #pragma once
 
-#include <filesystem>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -55,7 +56,8 @@ private:
 
 class KeelcAnalysisWorker {
 public:
-    explicit KeelcAnalysisWorker(const KeelcClient& client);
+    explicit KeelcAnalysisWorker(const KeelcClient& client,
+                                 std::chrono::milliseconds timeout = std::chrono::seconds(30));
     ~KeelcAnalysisWorker();
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
                         std::string_view filter, const SourceOverlays& overlays = {},
@@ -64,6 +66,7 @@ public:
 private:
     struct Session;
     const KeelcClient& client_;
+    std::chrono::milliseconds timeout_;
     std::unique_ptr<Session> session_;
     bool unavailable_ = false;
 };

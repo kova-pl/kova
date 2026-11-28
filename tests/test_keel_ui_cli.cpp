@@ -4,10 +4,12 @@
 #include "keel/view_backend/view_hir.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <source_location>
+#include <thread>
 
 namespace {
 
@@ -73,6 +75,10 @@ int mock_keelc(std::string_view command, const Arguments& args) {
         return 0;
     }
     if (args == Arguments{"--analysis-worker"}) {
+        if (std::getenv("KEEL_UI_TEST_STALL")) {
+            std::this_thread::sleep_for(std::chrono::seconds(6));
+            return 2;
+        }
         if (std::getenv("KEEL_UI_TEST_FALLBACK")) {
             std::cout << "unknown option\n";
             return 2;
@@ -564,6 +570,20 @@ void test_worker(const fs::path& fixture) {
             "legacy annotation was dropped");
 }
 
+void test_worker_write_timeout(const fs::path& fixture) {
+    using namespace std::chrono_literals;
+    const Environment stall("KEEL_UI_TEST_STALL");
+    stall.set("1");
+    const KeelcClient client({});
+    KeelcAnalysisWorker worker(client, 300ms);
+    const auto entry = fixture / "stalled.keel";
+    const auto output = fixture / "timeout.json";
+    const auto start = std::chrono::steady_clock::now();
+    status(worker.check(entry, output, "x.ui.view", {{entry.string(), std::string(4 * 1024 * 1024, ' ')}}, {entry}), 0);
+    require(std::chrono::steady_clock::now() - start < 4s, "stalled worker write exceeded its deadline");
+    require(read_file(output) == "one-shot", "write timeout did not fall back to one-shot analysis");
+}
+
 void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs::path& fixture) {
     using namespace keel::view_backend;
     const auto directory = fixture / "preview";
@@ -632,6 +652,7 @@ int main(int argc, char** argv) {
         test_format(tool, fixture.path(), true);
         test_lint(tool, fixture.path());
         test_worker(fixture.path());
+        test_worker_write_timeout(fixture.path());
         std::cout << "keel-ui CLI tests passed\n";
         return 0;
     } catch (const std::exception& error) {
