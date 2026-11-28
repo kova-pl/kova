@@ -36,6 +36,11 @@ for version in 0.3.0 0.3.1 0.3.2; do
     for file in lib/libkovar_rt.a std/sync/sync.kova bootstrap/stage1_seed.kir include/keel/rt.h README.md; do
         printf '%s\n' "$version" > "$package/$file"
     done
+    if [ "$version" = 0.3.2 ]; then
+        mkdir -p "$package/include/plugins" "$package/x"
+        printf '%s\n' "$version" > "$package/include/plugins/plugin.h"
+        printf '%s\n' "$version" > "$package/x/new.kova"
+    fi
     tar -czf "$release/$name.tar.gz" -C "$work" "$name"
     (
         cd "$release"
@@ -83,4 +88,41 @@ for scenario in unmarked legacy-marker; do
     done
 done
 
-echo 'Installer fixtures passed for unmarked and legacy-marked custom prefixes'
+rollback_prefix="$HOME/rollback prefix"
+rollback_external="$work/rollback-external"
+mkdir -p "$rollback_external"
+printf 'external plugin\n' > "$rollback_external/plugin.h"
+sh "$installer" --prefix "$rollback_prefix" --version 0.3.1 > /dev/null
+printf 'user file\n' > "$rollback_prefix/keep.txt"
+ln -s "$rollback_external" "$rollback_prefix/include/plugins"
+
+if sh "$installer" --prefix "$rollback_prefix" --version 0.3.2 > "$work/rollback.log" 2>&1; then
+    echo 'expected the conflicting merge to fail' >&2
+    exit 1
+fi
+grep -Fq "refusing to merge into symlink '$rollback_prefix/include/plugins'" "$work/rollback.log" || {
+    echo 'expected the installer to report the conflicting symlink' >&2
+    cat "$work/rollback.log" >&2
+    exit 1
+}
+
+for file in lib/libkovar_rt.a std/sync/sync.kova bootstrap/stage1_seed.kir include/keel/rt.h README.md; do
+    assert_contents "$rollback_prefix/$file" 0.3.1
+done
+assert_contents "$rollback_prefix/keep.txt" 'user file'
+grep -Fxq 'version=0.3.1' "$rollback_prefix/.kovar-install"
+test "$("$rollback_prefix/bin/kovar")" = 0.3.1
+test -L "$rollback_prefix/include/plugins"
+assert_contents "$rollback_external/plugin.h" 'external plugin'
+if [ -e "$rollback_prefix/x" ] || [ -L "$rollback_prefix/x" ]; then
+    echo 'failed installation left the new x/ directory behind' >&2
+    exit 1
+fi
+for leftover in "$rollback_prefix"/.kovar-install.* "$rollback_prefix"/.kovar-rollback.*; do
+    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+        echo "failed installation left temporary path $leftover behind" >&2
+        exit 1
+    fi
+done
+
+echo 'Installer fixtures passed for custom prefixes and failed-merge rollback'
