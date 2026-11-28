@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -80,6 +81,26 @@ def _fsync_directory(path: Path) -> None:
         pass
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def _publication_lock(target: Path) -> Iterator[None]:
+    # Keep the sidecar in place so waiters and new writers lock the same file.
+    with target.with_suffix(".lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,18 +285,9 @@ class AtomicCacheWriter:
             )
         target = self.cache.object_path(actual)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file():
-            try:
-                existing = self.cache.verify(actual)
-            except CacheCorruptError:
-                existing = None
-            if existing is not None:
-                self._discard_staging()
-                self._committed = True
-                return existing
         try:
-            os.replace(self._temporary, target)
-            _fsync_directory(target.parent)
+            with _publication_lock(target):
+                entry = self._publish(actual, target)
         except OSError as error:
             self._discard_staging()
             raise CacheError(
@@ -283,20 +295,33 @@ class AtomicCacheWriter:
                 path=str(target),
                 code="cache_write_error",
             ) from error
+        self._committed = True
+        return entry
+
+    def _publish(self, digest: str, target: Path) -> CacheEntry:
+        if target.is_file():
+            try:
+                existing = self.cache.verify(digest)
+            except CacheCorruptError:
+                pass
+            else:
+                self._discard_staging()
+                return existing
+        os.replace(self._temporary, target)
+        _fsync_directory(target.parent)
         try:
-            entry = self.cache.verify(actual)
-        except CacheError as error:
+            return self.cache.verify(digest)
+        except (CacheError, OSError) as error:
             try:
                 target.unlink()
             except FileNotFoundError:
                 pass
+            message = error.message if isinstance(error, CacheError) else str(error)
             raise ArtifactDigestMismatchError(
-                f"staged artifact changed before publication: {error.message}",
+                f"published artifact failed verification: {message}",
                 path=str(target),
                 code="artifact_digest_mismatch",
             ) from error
-        self._committed = True
-        return entry
 
     def abort(self) -> None:
         if not self._closed:

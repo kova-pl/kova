@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import multiprocessing
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import support  # noqa: F401
 from tools.registry.lock_trust import (
@@ -15,6 +17,22 @@ from tools.registry.lock_trust import (
     LockTrustError,
     sha256_bytes,
 )
+
+
+def _repair_cache_in_child(root: Path, data: bytes, ready) -> None:
+    cache = ContentAddressedCache(root)
+    cache.store_bytes(b"unrelated artifact")
+    with cache.atomic_writer(sha256_bytes(data)) as writer:
+        writer.write(data)
+        verify_staging = writer._verify_staging
+
+        def signal_ready(writer_stat):
+            result = verify_staging(writer_stat)
+            ready.set()
+            return result
+
+        with patch.object(writer, "_verify_staging", side_effect=signal_ready):
+            writer.commit()
 
 
 class CacheTests(unittest.TestCase):
@@ -145,6 +163,46 @@ class CacheTests(unittest.TestCase):
         entry = self.cache.store_bytes(data, digest)
         self.assertEqual(entry.digest, digest)
         self.assertEqual(self.cache.read(digest), data)
+
+    def test_failed_publication_cannot_remove_another_process_repair(self) -> None:
+        data = b"correct bytes"
+        digest = sha256_bytes(data)
+        target = self.cache.object_path(digest)
+        verify = self.cache.verify
+        context = multiprocessing.get_context("spawn")
+        repair_ready = context.Event()
+        repair = context.Process(
+            target=_repair_cache_in_child,
+            args=(self.cache.root, data, repair_ready),
+        )
+
+        def verify_failed_publication(published_digest: str):
+            target.write_bytes(b"corrupt")
+            try:
+                return verify(published_digest)
+            except CacheCorruptError:
+                # Give the repair writer a chance to publish before rollback.
+                repair.start()
+                self.assertTrue(
+                    repair_ready.wait(10), "independent write and repair staging did not finish"
+                )
+                repair.join(timeout=0.5)
+                raise
+
+        try:
+            with patch.object(self.cache, "verify", side_effect=verify_failed_publication):
+                with self.assertRaises(ArtifactDigestMismatchError):
+                    self.cache.store_bytes(data, digest)
+            repair.join(timeout=10)
+            self.assertEqual(repair.exitcode, 0)
+            self.assertEqual(self.cache.read(digest), data)
+            self.assertEqual(self.cache.staging_files(), ())
+        finally:
+            if repair.pid is not None:
+                if repair.is_alive():
+                    repair.terminate()
+                repair.join(timeout=5)
+            repair.close()
 
     def test_store_file_imports_without_learning_the_digest_first(self) -> None:
         source = Path(self.directory.name) / "artifact.bin"
