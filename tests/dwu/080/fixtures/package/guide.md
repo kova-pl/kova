@@ -8,7 +8,7 @@ must_not_be_extracted()
 ```
 ````
 
-```keel
+```keel @doctest(isolation: .process)
 import doctest_fixture.{answer}
 import parts
 fn main() {
@@ -16,14 +16,20 @@ fn main() {
 }
 ```
 
-```keel
+```keel @doctest(isolation: .process)
 import parts.{
     twice,
 }
 let expected = 42
+const offset: i64 =
+    // The initializer begins after a comment.
+    (20 + 1)
 @pure
-fn example_value() -> i64 {
-    return twice(21)
+fn example_value()
+    -> i64
+
+{
+    return twice(offset)
 }
 assert(example_value() == expected)
 ```
@@ -44,3 +50,15 @@ not valid Keel !!!
 let incorrect_value = 41
 assert(answer() == incorrect_value)
 ```
+
+- ```keel,no_run
+  let list_example = answer()
+  ```
+
+```keel,no_run
+let top_level_example = answer()
+```
+
+> 1. ~~~keel,no_run
+>    let quoted_list_example = answer()
+>    ~~~

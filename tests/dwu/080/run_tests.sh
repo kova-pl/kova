@@ -35,6 +35,10 @@ expect_success() {
 "$compiler" fmt --check "$package/src/parts.keel"
 expect_success "$scratch/pass.json"
 expect_success "$scratch/sanitize.json" --sanitize=mem
+"${runner[@]}" --json "$fixtures/standalone" > "$scratch/standalone.json" || {
+    cat "$scratch/standalone.json" >&2
+    exit 1
+}
 result=0
 "${runner[@]}" --json --package-root "$package" "$fixtures/failures.md" > "$scratch/fail.json" || result=$?
 if [[ "$result" -ne 1 ]]; then
@@ -68,15 +72,20 @@ def location(item, path, marker, token=None):
     assert item["column"] == start + 1, item
 
 
-success = {"checked": 8, "passed": 8, "failed": 0, "skipped": 1}
+success = {"checked": 11, "passed": 11, "failed": 0, "skipped": 1}
 examples = report("pass.json", success)
 assert examples == report("sanitize.json", success)
 assert [item["mode"] for item in examples].count("run") == 3, examples
-assert [item["mode"] for item in examples].count("no_run") == 1, examples
+assert [item["mode"] for item in examples].count("no_run") == 4, examples
 assert [item["status"] for item in examples if item["mode"] == "ignore"] == ["skipped"]
 
 lib = "package/src/lib.keel"
 guide = "package/guide.md"
+list_start = next(index for index, item in enumerate(examples)
+                  if item["file"].endswith("guide.md") and item["mode"] == "should_panic") + 1
+for item, marker in zip(examples[list_start:list_start + 3],
+                        ("let list_example", "let top_level_example", "let quoted_list_example"), strict=True):
+    location(item, guide, marker)
 block = next(item for item in examples if item["file"].endswith("lib.keel") and item["mode"] == "run")
 location(block, lib, "let base = 21")
 panic = next(item for item in examples if item["mode"] == "should_panic")
@@ -89,8 +98,15 @@ location(code["diagnostics"][0], lib, "let hidden = secret()", "secret()")
 substring = next(item for item in examples if item["expected"] == "private function `secret`")
 assert substring["diagnostics"][0]["code"] == "E0211", substring
 
-failures = report("fail.json", {"checked": 8, "passed": 0, "failed": 8, "skipped": 0})
-untyped, false_pass, wrong_error, missing_panic, exit_status, unexpected_panic, no_run, wrong_panic = failures
+standalone = report("standalone.json", {"checked": 2, "passed": 2, "failed": 0, "skipped": 0})
+location(standalone[0], "standalone/example.keel", "import nested.offset")
+private = standalone[1]["diagnostics"][0]
+assert private["code"] == "E0211", private
+location(private, "standalone/example.keel", "/// hidden_value()", "hidden_value()")
+
+failures = report("fail.json", {"checked": 11, "passed": 0, "failed": 11, "skipped": 0})
+(untyped, false_pass, wrong_error, missing_panic, exit_status, unexpected_panic,
+ no_run, wrong_panic, unavailable_domain, unclosed_list, after_unclosed_list) = failures
 location(untyped, "failures.md", "let ok = 1")
 location(untyped["diagnostics"][0], "failures.md", '"unexpected type"')
 assert untyped["diagnostics"][0]["code"] == "E0202", untyped
@@ -106,6 +122,15 @@ location(unexpected_panic["diagnostics"][0], "failures.md", "assert(answer() == 
 location(no_run["diagnostics"][0], "failures.md", "missing_function()")
 location(wrong_panic["diagnostics"][0], "failures.md", "assert(answer() == 0)")
 assert "different panic" in wrong_panic["diagnostics"][-1]["message"], wrong_panic
+
+location(unavailable_domain["diagnostics"][0], "failures.md", "assert(false) // Requires DocDomain.")
+assert unavailable_domain["isolation"] == "domain", unavailable_domain
+assert [item["message"] for item in unavailable_domain["diagnostics"]] == [
+    "DocDomain isolation is unavailable with the native doctest runner"
+], unavailable_domain
+location(unclosed_list["diagnostics"][0], "failures.md", "missing_list_function()")
+assert unclosed_list["diagnostics"][0]["message"] == "unclosed doctest fence", unclosed_list
+location(after_unclosed_list["diagnostics"][0], "failures.md", "missing_after_unclosed_list()")
 
 print("DWU 080 doctest checks passed")
 PY

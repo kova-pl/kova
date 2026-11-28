@@ -11,6 +11,8 @@ Supply files or directories. With no paths, the runner scans the current
 directory. It reads Markdown and the `///`, `//!`, and `/** ... */` documentation
 comments in Keel source. It searches for the nearest `keel.mod` for each file.
 Use `--package-root` to supply the context of documents outside the package.
+For a standalone Keel file, the runner imports that file and resolves imports
+from its source directory. Fences can appear in Markdown lists and block quotes.
 The compiler defaults to `KEELC`, the repository's `build/keelc`, or `keelc` on
 `PATH`.
 
@@ -19,7 +21,8 @@ use `@doctest(...)` in the fence info or immediately above the fence.
 
 | Fence info | Verification |
 | --- | --- |
-| `keel` | Build and run the example. |
+| `keel` | Build the example and require DocDomain for execution. |
+| `keel @doctest(isolation: .process)` | Build and run the example in a native subprocess. |
 | `keel,no_run` | Check the example without executing it. |
 | `keel,ignore` | Skip the example. |
 | `keel,compile_fail` | Require an error from the example. |
@@ -39,8 +42,8 @@ byte columns are one-based. The exit status is 1 for failing examples and 2
 for CLI or input errors.
 
 Native examples build with optimized line tables for panic source locations.
-Each runs in a fresh process and temporary working directory for both
-`.domain` and `.process`. `--timeout` sets the wall-clock limit per subprocess
-(default 30 seconds). The runner uses ordinary host permissions and is intended
-for trusted documentation. It does not provide the spec's DocDomain filesystem,
-network, or memory sandbox.
+The native runner reports a failure at the example location when execution
+requires DocDomain. Compilation-only modes work with either isolation setting.
+Explicit `.process` execution uses a fresh process and temporary working
+directory with ordinary host permissions. Use that mode for trusted examples.
+`--timeout` sets the wall-clock limit per subprocess (default 30 seconds).

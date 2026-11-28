@@ -16,9 +16,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from extract import Location, extract
-from snippets import context_for, mount_sources, prepare
+from snippets import SOURCE, context_for, mount_sources, prepare
 
-SOURCE = "_keel_doctest_example.keel"
 SUFFIXES = {".keel", ".md", ".markdown"}
 SKIP_DIRS = {"build", "keel-out", "__pycache__"}
 
@@ -144,8 +143,8 @@ def execute(example, context, args):
         snippet = prepare(example.lines, "keel_doctest_" + uuid.uuid4().hex,
                           context.module, alias_paths)
         (directory / SOURCE).write_text(snippet.text(), encoding="utf-8")
-        executable = directory / ("program.exe" if os.name == "nt" else "program")
-        packet = directory / "crash.packet"
+        executable = directory / (".program.exe" if os.name == "nt" else ".program")
+        packet = directory / ".crash.packet"
         env = dict(os.environ, KEEL_FRONTEND_CACHE="0")
         if args.sanitize:
             env["KEEL_SANITIZE_MEM"] = "1"
@@ -181,6 +180,11 @@ def execute(example, context, args):
             )]
         if mode == "no_run":
             return "passed", []
+
+        if example.options.isolation == "domain":
+            return "failed", [diagnostic(
+                example.location, "DocDomain isolation is unavailable with the native doctest runner"
+            )]
 
         env["KEEL_CRASH_OUT"] = str(packet)
         status, stdout, stderr = invoke([str(executable)], directory, env, args.timeout)

@@ -10,7 +10,9 @@ from pathlib import Path
 # for comment markers, both in the host source and in a generated snippet.
 LEXEME = re.compile(r"""//[^\n]*|/\*|"[^"\\\n]*(?:\\[^\n][^"\\\n]*)*"?|'[^'\\\n]*(?:\\[^\n][^'\\\n]*)*'?""")
 BLOCK_DELIMITER = re.compile(r"/\*|\*/")
-FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+QUOTE = re.compile(r"^ {0,3}>[ \t]?")
+LIST_ITEM = re.compile(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)]))(?=[ \t]|$)([ \t]*)")
 ANNOTATION = re.compile(r"@doctest\b")
 OPTION = re.compile(r"""\s*(?:[,;]\s*)?([a-z_]\w*|E\d+)(?:\s*[:=]\s*("(?:\\.|[^"\\])*"|\.?[\w-]+))?""")
 FLAGS = {"compile_fail", "should_panic", "no_run", "ignore"}
@@ -192,12 +194,44 @@ def example_from(lines, opening, info, closed):
     return Example(code, location, options, None if closed else "unclosed doctest fence")
 
 
+def strip_containers(line, containers):
+    """Return the remaining content and number of enclosing containers matched."""
+    for depth, indent in enumerate(containers):
+        if indent is None:
+            quote = QUOTE.match(line.text)
+            if quote is None:
+                return line, depth
+            line = line.strip_prefix(quote.end())
+        else:
+            spaces = len(line.text) - len(line.text.lstrip(" "))
+            if spaces < indent and line.text.strip():
+                return line, depth
+            line = line.strip_prefix(min(spaces, indent))
+    return line, len(containers)
+
+
 def scan_fences(lines):
     index = 0
     pending = ""
+    containers = []
     while index < len(lines):
-        opening = lines[index]
+        opening, depth = strip_containers(lines[index], containers)
         index += 1
+        if depth != len(containers):
+            del containers[depth:]
+            pending = ""
+        while True:
+            if quote := QUOTE.match(opening.text):
+                containers.append(None)
+                opening = opening.strip_prefix(quote.end())
+            elif item := LIST_ITEM.match(opening.text):
+                padding = len(item[2])
+                width = len(item[1]) + (padding if 1 <= padding <= 4 else 1)
+                containers.append(width)
+                opening = opening.strip_prefix(width)
+            else:
+                break
+            pending = ""
         stripped = opening.text.strip()
         if ANNOTATION.match(stripped):
             pending = stripped
@@ -218,12 +252,17 @@ def scan_fences(lines):
         if keel:
             info = info[keel.end():]
         body = []
-        close = re.compile(rf"[ \t]*{marker[0]}{{{len(marker)},}}[ \t]*")
-        while index < len(lines) and not close.fullmatch(lines[index].text):
-            body.append(lines[index])
+        close = re.compile(rf" {{0,3}}{marker[0]}{{{len(marker)},}}[ \t]*")
+        closed = False
+        while index < len(lines):
+            line, depth = strip_containers(lines[index], containers)
+            if depth != len(containers):
+                break
             index += 1
-        closed = index < len(lines)
-        index += int(closed)
+            if close.fullmatch(line.text):
+                closed = True
+                break
+            body.append(line.strip_prefix(min(len(indent), len(line.text) - len(line.text.lstrip(" ")))))
         if selected:
             yield example_from(body, opening.strip_prefix(len(indent)), pending + " " + info, closed)
         pending = ""

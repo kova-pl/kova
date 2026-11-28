@@ -7,16 +7,26 @@ from pathlib import Path
 
 from extract import Line, erase_block_docs, lexemes
 
+SOURCE = "_keel_doctest_example.keel"
 PACKAGE = re.compile(r"[ \t]*package\b")
 PACKAGE_NAME = re.compile(r"(\s*package\s+)([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")
 IMPORT = re.compile(r"\s*(?:lazy\s+)?import\s+([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")
 DECLARATION = re.compile(
     r"(?:pub\s+|comptime\s+|unsafe\s+)*(?:fn|struct|enum|trait|impl|type|const|extern|test|fuzz|bench)\b"
-    r"|pub\s+let\b"
 )
 MAIN = re.compile(r"(?:pub\s+|comptime\s+)*fn\s+main\s*\(")
 MANIFEST_NAME = re.compile(r'\bname\s*:\s*"([A-Za-z_]\w*)"')
 MODULE_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+TOKEN = re.compile(r"\w+|<<=?|>>=?|->|=>|::|\.\.|&&|\|\||\+\+|[=!<>+*/%&|^-]=|[^\s]")
+TRAILING_CONTINUATION = {
+    "=", ":", ".", "::", "->", "=>", ",", "+", "-", "*", "/", "%", "++",
+    "==", "!=", "<", ">", "<=", ">=", "&&", "||", "&", "|", "^", "<<", ">>",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "..",
+    "as", "catch", "orelse",
+}
+LEADING_CONTINUATION = {"=", ":", ".", "->", "{", "else", "catch", "orelse"}
+DECLARATION_PREFIX = {"pub", "comptime", "unsafe"}
+NAMED_DECLARATIONS = {"const", "enum", "fn", "impl", "struct", "trait", "type"}
 
 
 @dataclass(frozen=True)
@@ -24,6 +34,7 @@ class Context:
     root: Path | None
     module: str | None
     aliases: tuple[tuple[str, Path], ...]
+    standalone: Path | None = None
 
 
 @lru_cache
@@ -43,6 +54,21 @@ def sources_with_block_docs(src):
 def mount_sources(context, directory):
     source_paths = {}
     alias_paths = {}
+    if context.standalone is not None:
+        original = context.standalone
+        # The loader resolves imports relative to both the imported file and
+        # the generated caller. Expose siblings in the caller's directory too.
+        for sibling in original.parent.iterdir():
+            if sibling != original and sibling.name != SOURCE and not sibling.name.startswith(".") and (
+                sibling.is_dir() or sibling.suffix in {".keel", ".bmeta"}
+            ):
+                (directory / sibling.name).symlink_to(sibling)
+
+        mounted = directory / f"{context.module}.keel"
+        compatible = erase_block_docs(original.read_text(encoding="utf-8"))
+        mounted.write_text(compatible, encoding="utf-8")
+        source_paths[mounted] = original
+        return source_paths, alias_paths
     if context.root is None:
         return source_paths, alias_paths
     src = context.root / "src"
@@ -70,6 +96,13 @@ def context_for(file, package_root):
         (parent for parent in file.parents if (parent / "keel.mod").is_file()), None
     )
     if root is None:
+        if file.suffix == ".keel":
+            module = file.stem
+            if not re.fullmatch(r"[A-Za-z_]\w*", module) or module == "std" or file.name == SOURCE:
+                module = "_keel_documented"
+                while (file.parent / f"{module}.keel").exists():
+                    module += "_"
+            return Context(None, module, (), file)
         return Context(None, None, ())
 
     manifest = (root / "keel.mod").read_text(encoding="utf-8")
@@ -127,23 +160,29 @@ class Snippet:
 
 
 def sections(lines, masked):
-    """Group top-level declarations and statements across balanced delimiters."""
+    """Keep physical lines together while their Keel tokens continue a construct."""
+    tokens = [TOKEN.findall(text) for text in masked]
+    next_tokens = [()] * len(tokens)
+    following = ()
+    for index in reversed(range(len(tokens))):
+        next_tokens[index] = following
+        if tokens[index]:
+            following = tokens[index]
+
     start = 0
     depth = 0
-    for index, text in enumerate(masked):
-        for char in text:
-            if char in "({[":
+    for index, current in enumerate(tokens):
+        for token in current:
+            if token in {"(", "{", "["}:
                 depth += 1
-            elif char in ")}]":
+            elif token in {")", "}", "]"}:
                 depth = max(depth - 1, 0)
-        if depth:
+        if depth or not current:
             continue
-        if index + 1 < len(masked) and masked[index + 1].lstrip().startswith("{"):
+        following = next_tokens[index]
+        if following and (current[-1] in TRAILING_CONTINUATION or following[0] in LEADING_CONTINUATION):
             continue
-        first = masked[start].lstrip()
-        if first.startswith("@") and all(
-            not part.strip() or part.lstrip().startswith("@") for part in masked[start:index + 1]
-        ):
+        if following and continues_declaration(masked[start:index + 1], following[0]):
             continue
         yield lines[start:index + 1], masked[start:index + 1]
         start = index + 1
@@ -154,7 +193,9 @@ def sections(lines, masked):
 def declaration_start(masked):
     """Skip leading annotations while retaining any declaration on the same line."""
     text = "\n".join(masked).lstrip()
-    while annotation := re.match(r"@\w+[ \t]*", text):
+    public = False
+    while annotation := re.match(r"(pub\s+)?@\w+\s*", text):
+        public |= annotation[1] is not None
         end = annotation.end()
         if text[end:end + 1] == "(":
             depth = 1
@@ -163,7 +204,44 @@ def declaration_start(masked):
                 depth += (text[end] == "(") - (text[end] == ")")
                 end += 1
         text = text[end:].lstrip()
-    return text
+    return text, public or bool(re.match(r"pub\b", text))
+
+
+def continues_declaration(masked, following):
+    text, public = declaration_start(masked)
+    head = TOKEN.findall(text)
+    while head and head[0] in DECLARATION_PREFIX:
+        head = head[1:]
+    if not head:
+        return True
+    if head[0] == "extern":
+        if "fn" not in head:
+            return True
+        head = head[head.index("fn"):]
+    if len(head) == 1:
+        return (head[0] in NAMED_DECLARATIONS or head[0] in {"package", "import", "lazy"}
+                or public and head[0] == "let")
+    if len(head) == 2 and head[0] in NAMED_DECLARATIONS:
+        return following == "[" or (head[0] == "fn" and following == "(")
+    return False
+
+
+def rewrite_package(group, masked, head, caller):
+    # The package path may span lines. Replace only the name, keeping all
+    # physical lines and their source origins.
+    match = PACKAGE_NAME.match(head)
+    if match is None:
+        return
+    offset = len("\n".join(masked)) - len(head)
+    first, last = offset + match.start(2), offset + match.end(2)
+    cursor = 0
+    for index, line in enumerate(group):
+        end = cursor + len(line.text)
+        if cursor < last and first < end:
+            left, right = max(0, first - cursor), min(end, last) - cursor
+            replacement = caller if cursor <= first else " " * len(line.text[:right].encode("utf-8"))
+            group[index] = Line(line.text[:left] + replacement + line.text[right:], line.location)
+        cursor = end + 1
 
 
 def prepare(lines, caller, module, alias_paths):
@@ -175,18 +253,11 @@ def prepare(lines, caller, module, alias_paths):
     has_main = False
     has_package = False
     for group, masked in sections(lines, masked_source(lines)):
-        head = declaration_start(masked)
+        head, public = declaration_start(masked)
         if PACKAGE.match(head):
             # Use a fresh package identity even if the example spells out a
             # package header. Keep malformed headers for compiler diagnostics.
-            for index, text in enumerate(masked):
-                if match := PACKAGE_NAME.search(text):
-                    line = group[index]
-                    group[index] = Line(
-                        line.text[:match.start(2)] + caller + line.text[match.end(2):],
-                        line.location,
-                    )
-                    break
+            rewrite_package(group, masked, head, caller)
             headers.extend(group)
             has_package = True
         elif match := IMPORT.match(head):
@@ -194,7 +265,7 @@ def prepare(lines, caller, module, alias_paths):
             headers.extend(group)
         else:
             content.extend(group)
-            if DECLARATION.match(head):
+            if DECLARATION.match(head) or (public and re.match(r"(?:pub\s+)?let\b", head)):
                 has_main |= bool(MAIN.match(head))
                 declarations.extend(group)
             else:

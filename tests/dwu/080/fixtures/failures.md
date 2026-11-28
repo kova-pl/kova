@@ -14,17 +14,17 @@
     let private_call = secret()
 ```
 
-```keel,should_panic
+```keel @doctest(should_panic, isolation: .process)
     assert(answer() == 42)
 ```
 
-```keel,should_panic
+```keel @doctest(should_panic, isolation: .process)
     fn main() -> i64 {
         return 7
     }
 ```
 
-```keel
+```keel @doctest(isolation: .process)
     let incorrect = 41
     assert(answer() == incorrect)
 ```
@@ -33,6 +33,17 @@
     missing_function()
 ```
 
-```keel @doctest(should_panic: "different panic")
+```keel @doctest(should_panic: "different panic", isolation: .process)
     assert(answer() == 0)
+```
+
+```keel
+    assert(false) // Requires DocDomain.
+```
+
+- ```keel,no_run
+  missing_list_function()
+
+```keel,no_run
+missing_after_unclosed_list()
 ```
