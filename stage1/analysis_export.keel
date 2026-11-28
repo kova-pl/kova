@@ -411,10 +411,9 @@ fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> Stri
     return qualified_name(package_name(st, pos), scope)
 }
 
-fn analysis_fn_decl_id(pkg: String, link: String, identity: String) -> String {
-    // Trait implementations can share a receiver and method name.
-    let name = if str_starts_with(link, "$impl.") { qualified_name(pkg, link) } else { identity }
-    return "fn:" ++ name
+fn analysis_fn_decl_id(pkg: String, name: String) -> String {
+    // The compiler's name distinguishes trait methods and specializations.
+    return "fn:" ++ qualified_name(pkg, name)
 }
 
 fn analysis_may_suspend(st: CompilerState, id: i64) -> bool {
@@ -458,14 +457,16 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
     let id = site.target
     if site.kind == ANALYSIS_CALL || site.kind == ANALYSIS_FN_REF {
         let pos = ivec_get(st.fn_positions, id)
-        let source_link = kir_function_name(st, svec_get(st.fn_names, id))
+        let name = svec_get(st.fn_names, id)
+        let source_link = kir_function_name(st, name)
         let decl = sym_index_find(index.declarations, source_link)
         let identity = if pos < 0 { source_link } else { analysis_fn_identity(st, id, ivec_get(decl, 1), ivec_get(decl, 3)) }
         let pkg = if pos < 0 { "" } else { package_name(st, pos) }
         let link = if site.kind == ANALYSIS_CALL && form.valid { body_token(form, 2) } else { source_link }
+        let decl_id = analysis_fn_decl_id(pkg, if pos < 0 { source_link } else { name })
         analysis_use_symbol(index, source_link)
         return AnalysisCallTarget {
-            identity: identity, decl_id: analysis_fn_decl_id(pkg, source_link, identity), link: link, resolved_pkg: pkg,
+            identity: identity, decl_id: decl_id, link: link, resolved_pkg: pkg,
             suspends: analysis_may_suspend(st, id), external: is_extern_c(ivec_get(st.fn_flags, id)),
         }
     }
@@ -484,7 +485,7 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
         let link = closure_function_name(id)
         analysis_use_symbol(index, link)
         return AnalysisCallTarget {
-            identity: link, decl_id: analysis_fn_decl_id("", link, link), link: link, resolved_pkg: package_name(st, site.first),
+            identity: link, decl_id: analysis_fn_decl_id("", link), link: link, resolved_pkg: package_name(st, site.first),
             suspends: suspends, external: false,
         }
     }
@@ -713,6 +714,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let decl = sym_index_find(index.declarations, name)
     let identity = if id >= 0 { analysis_fn_identity(st, id, sig, ivec_get(decl, 3)) }
         else { qualified_name(pkg, token_text(st, pos)) }
+    let decl_name = if id >= 0 { svec_get(st.fn_names, id) } else { name }
     let loops = svec_new()
     let blocks = svec_new()
     let ffi = svec_new()
@@ -726,7 +728,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
     return "{\"qualified_name\":" ++ bmeta_quote(identity) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
-        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id(pkg, name, identity)) ++
+        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id(pkg, decl_name)) ++
         ",\"name\":" ++ bmeta_quote(token_text(st, pos)) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
         ",\"file\":" ++ bmeta_quote(svec_get(st.tok_files, pos)) ++ ",\"span\":" ++ span ++
         ",\"annotations\":" ++ analysis_annotations(st, index, subject) ++
@@ -982,7 +984,9 @@ fn analysis_aggregate_identity(st: CompilerState, ty: i64, entry: i64) -> String
 
 fn analysis_aggregate_id(st: CompilerState, ty: i64, entry: i64) -> String {
     let prefix = if ivec_get(entry, 1) == AGG_ENUM { "enum:" } else { "struct:" }
-    return prefix ++ analysis_aggregate_identity(st, ty, entry)
+    let pos = ivec_get(entry, 0)
+    let name = if ty < 0 { token_text(st, pos) } else { aggregate_name(st, ty) }
+    return prefix ++ qualified_name(package_name(st, pos), name)
 }
 
 fn analysis_field_id(decl_id: String, name: String) -> String {
@@ -1111,7 +1115,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
         }
     }
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
-        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id("", name, name)) ++
+        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id("", name)) ++
         ",\"package\":\"\",\"synthetic\":true,\"kir_body\":" ++ body ++ ",\"calls\":" ++ calls ++
         ",\"references\":" ++ refs ++ ",\"effects\":" ++ effects ++ "}"
 }
