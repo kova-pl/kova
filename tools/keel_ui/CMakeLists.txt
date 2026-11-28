@@ -1,4 +1,4 @@
-add_executable(keel-ui main.cpp keelc_client.cpp ui_build.cpp ui_dev.cpp ui_sim.cpp)
+add_executable(keel-ui main.cpp keelc_client.cpp ui_build.cpp ui_dev.cpp ui_sim.cpp ui_fmt.cpp)
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/view_hir_lowerer.cpp")
     target_sources(keel-ui PRIVATE lowerer_stub.cpp)
 else()

@@ -67,8 +67,7 @@ void write_file(const fs::path& path, std::string_view contents) {
     if (!output) throw std::runtime_error("cannot write " + path.string());
 }
 
-ScratchDirectory::ScratchDirectory() {
-    const auto parent = fs::temp_directory_path();
+ScratchDirectory::ScratchDirectory(const fs::path& parent) {
     std::random_device random;
     for (int attempt = 0; attempt < 32; ++attempt) {
         auto candidate = parent / ("keel-ui-" + std::to_string(random()) + "-" + std::to_string(random()));

@@ -1,5 +1,6 @@
 #include "ui_build.hpp"
 #include "ui_dev.hpp"
+#include "ui_fmt.hpp"
 #include "ui_sim.hpp"
 
 #include <iostream>
@@ -11,6 +12,7 @@ int main(int argc, char** argv) {
         "\n"
         "  check   Check UI sources and emit ViewHIR or state schemas\n"
         "  dev     Start the UI preview and watch for changes\n"
+        "  fmt     Format Keel sources and order Props fields\n"
         "  sim     Trace a ViewHIR unit in the headless simulator\n"
         "  build   Build a native UI executable or web assets\n";
     const std::string_view command = argc > 1 ? argv[1] : "";
@@ -25,6 +27,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
         if (command == "check") return run_check(client, args);
         if (command == "dev") return run_dev(client, args);
+        if (command == "fmt") return run_fmt(client, args);
         if (command == "sim") return run_sim(args);
         if (command == "build") return run_build(client, args, directory);
         if (!command.empty()) std::cerr << "keel-ui: unknown command '" << command << "'\n";

@@ -25,7 +25,7 @@ void write_file(const std::filesystem::path& path, std::string_view contents);
 
 class ScratchDirectory {
 public:
-    ScratchDirectory();
+    explicit ScratchDirectory(const std::filesystem::path& parent = std::filesystem::temp_directory_path());
     ~ScratchDirectory();
     ScratchDirectory(const ScratchDirectory&) = delete;
     ScratchDirectory& operator=(const ScratchDirectory&) = delete;
