@@ -749,6 +749,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if requested_differential is None:
         requested_differential = bool(tools["cvc5"].get("available"))
     try:
+        if len(items) > 1:
+            (out_root / "result.json").unlink(missing_ok=True)
         for item in items:
             results.append(
                 _result_for_input(

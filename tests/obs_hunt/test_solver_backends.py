@@ -946,13 +946,13 @@ else:
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class SolverRunnerCLITests(unittest.TestCase):
-    def run_cli(self, payload, *extra_args, env_extra=None):
+    def run_cli(self, payload, *extra_args, env_extra=None, out=None):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
         root = Path(tempdir.name)
         vc_path = root / "vc.json"
         vc_path.write_text(json.dumps(payload), encoding="utf-8")
-        out = root / "out"
+        out = out or root / "out"
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["RFC12_Z3"] = Z3_PATH
@@ -1098,6 +1098,18 @@ class SolverRunnerCLITests(unittest.TestCase):
         self.assertEqual(len(persisted), 3)
         record_files = sorted((out / "records").glob("*.result.json"))
         self.assertEqual(len(record_files), 3)
+
+    def test_batch_removes_prior_single_verdict_on_output_reuse(self):
+        completed, out = self.run_cli(base_vc(), "--no-differential")
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertEqual(json.loads((out / "result.json").read_text())["status"], "proved")
+        completed, _ = self.run_cli(
+            [base_vc(id="bad", goal=[]), base_vc(id="good")], "--no-differential", out=out
+        )
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertFalse((out / "result.json").exists())
+        results = json.loads((out / "results.json").read_text())
+        self.assertEqual([r["status"] for r in results], ["error", "proved"])
 
     def test_batch_input_error_precedes_proof(self):
         completed, _ = self.run_cli(
