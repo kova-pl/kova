@@ -4,7 +4,7 @@
 - **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_VIEW_BACKEND=ON`）
 - **归属模块**：`stage1/`（`@view` 子集校验器与 `view_backend/`）、`keel_rt`（轻量 `.kview` 帧执行器与 SSR 流式运行时）、桌面原生宿主桥接层（`ui.host_macos` / `ui.host_win32` / `ui.host_gtk4`）
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（P0 `Stage-1 Typed HIR` 与 `BudgetLedger`）、[RFC-0001](0001-wasm-backend-and-core-runtime.md)、[RFC-0002](0002-deterministic-wasm-chunking.md)、[RFC-0003（零新语法显式视图模型）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0004（无闭包信号与四级防重排管线）](0004-agent-first-ui-architecture.md)
-- **后续依赖提案**：[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)
+- **后续依赖提案**：[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)、[RFC-0011（全平台 120Hz GPU 自绘场景图与极薄系统协议壳）](0011-gpu-self-drawn-scene-and-all-platform-shells.md)
 
 > **交付说明**：本提案已随 Keel v1.0 完整落地：`ViewHIR v1`、`.kview` `KVW1` 失败关闭校验器、流式 SSR（1,000 节点 `31.17 µs` 无键 / `45.83 µs` 有键、0 堆分配）、`keel-ui-resume.mjs`（`3,463 B` gz）、RFC-8032 Ed25519 `.kviewpkg` 沙箱与 VM，以及 macOS AppKit/CoreText/CA、Win32 DWM Mica/Direct2D/DirectComposition 与 Linux GTK4/Pango/GSK 原生宿主，作为独立可选后端不污染非 UI 工程构建路径。
 
