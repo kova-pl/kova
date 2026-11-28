@@ -1,0 +1,76 @@
+// Reference-only Kovar surface for the bounded LRU cache.
+// The compilable implementation lives in lru.keel.
+
+// A displaced key/value pair. Every operation that displaces a pair returns
+// it to the caller so release/drop remains explicit.
+struct LruEntry[K, V] {
+    key: K,
+    value: V,
+}
+
+struct LruCache[K: HashKey, V] {
+    // Private fields: hash index, node arena, free list, MRU/LRU links.
+}
+
+// Capacity is fixed at construction. A zero-capacity cache admits nothing.
+fn create(capacity: i64) -> LruCache[K, V]
+fn with_capacity(capacity: i64) -> LruCache[K, V]
+
+fn len(self) -> i64
+fn capacity(self) -> i64
+fn is_empty(self) -> bool
+fn is_arena_backed(self) -> bool
+
+// get promotes the hit to MRU. peek never changes recency.
+fn get(mut self, key: K) -> Option[V]
+fn peek(self, key: K) -> Option[V]
+fn get_entry(mut self, key: K) -> Option[LruEntry[K, V]]
+fn peek_entry(self, key: K) -> Option[LruEntry[K, V]]
+fn contains(self, key: K) -> bool
+
+// put/insert return the displaced pair, if any:
+//   - the replaced pair when key already exists;
+//   - the LRU pair when admission evicts at capacity;
+//   - the offered pair when capacity is zero.
+// None means the pair was admitted without displacing another pair.
+fn put(mut self, key: K, value: V) -> Option[LruEntry[K, V]]
+fn insert(mut self, key: K, value: V) -> Option[LruEntry[K, V]]
+
+// Explicit release variants invoke the callback exactly once for every
+// displaced pair. They return true when a callback ran.
+fn put_with(mut self, key: K, value: V, release: fn(K, V) -> void) -> bool
+fn remove_with(mut self, key: K, release: fn(K, V) -> void) -> bool
+fn clear_with(mut self, release: fn(K, V) -> void) -> void
+fn destroy_with(self, release: fn(K, V) -> void) -> void
+
+fn remove(mut self, key: K) -> Option[LruEntry[K, V]]
+
+// clear drops cache structure only. Values with external ownership must use
+// clear_with/destroy_with or drain first.
+fn clear(self) -> void
+fn drain(mut self) -> Vec[LruEntry[K, V]]
+fn destroy(self) -> void
+
+// MRU/oldest inspection helpers do not promote.
+fn peek_newest(self) -> Option[LruEntry[K, V]]
+fn peek_oldest(self) -> Option[LruEntry[K, V]]
+
+// LruEvacuable mirrors the std Evacuable deep-copy contract for values that
+// cross from a short-lived scratch island into a long-lived cache island.
+// put_evacuated is available only when V: LruEvacuable.
+fn put_evacuated(mut self, key: K, value: V) -> Option[LruEntry[K, V]]
+
+// Invariants
+// ----------
+// 1. index.len() == number of live nodes <= capacity.
+// 2. Every live node is reachable from newest exactly once through older, and
+//    from oldest exactly once through newer.
+// 3. Moving through newer is MRU direction; moving through older is LRU
+//    direction. get/promote only reorders links, never copies key/value.
+// 4. lookup, promote, insert, remove, and eviction are O(1) expected time.
+// 5. No operation releases a key or value implicitly. Displaced pairs are
+//    returned or passed to an explicit release callback exactly once.
+// 6. Keys must be immutable value keys resident in a memory scope that
+//    outlives the cache. Values either meet the same lifetime requirement or
+//    enter through put_evacuated while the destination scope is active.
+// 7. Copies of the cache alias the same storage. Use serially and destroy once.
