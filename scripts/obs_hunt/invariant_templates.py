@@ -184,7 +184,7 @@ def infer_semantic_dim(name: str, explicit: Optional[SemanticDim] = None) -> Sem
     if explicit is not None:
         return explicit
     lower = name.lower()
-    if lower == "id" or lower.endswith(("_id", "_uid")):
+    if lower in ("id", "uid") or lower.endswith(("_id", "_uid")):
         return SemanticDim.OPAQUE_ID
     if any(tok in lower for tok in ("cents", "price", "paid", "voucher", "coupon", "fee", "balance", "refund", "total")):
         return SemanticDim.MONEY_AMOUNT

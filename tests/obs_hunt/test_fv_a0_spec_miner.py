@@ -61,6 +61,7 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         self.assertEqual(infer_semantic_dim("a_paid"), SemanticDim.MONEY_AMOUNT)
         self.assertEqual(infer_semantic_dim("user_id"), SemanticDim.OPAQUE_ID)
         self.assertEqual(infer_semantic_dim("id"), SemanticDim.OPAQUE_ID)
+        self.assertEqual(infer_semantic_dim("uid"), SemanticDim.OPAQUE_ID)
 
     def test_t5_requires_an_acyclic_state_graph(self):
         fields = [
