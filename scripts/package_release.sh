@@ -19,7 +19,7 @@ case "$os-$arch" in
     *) preset="$os-$arch-release" ;;
 esac
 build=$(cd -- "${1:-$root/build/$preset}" && pwd)
-version=${2:-0.1.0}
+version=${2:-0.2.0}
 version=${version#v}
 if [[ $# -gt 2 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
     echo "Usage: $0 [build_dir] [version]" >&2

@@ -1,6 +1,6 @@
 # Stage-0 C++ Frontend Retirement
 
-> **Status**: Checkpoint 1 complete. Checkpoint 2 is the next migration gate.
+> **Status**: Phase 1 completed with the Stage-0-free default in `v0.2.0`. The legacy compiler remains available for source bootstrap and parity tests.
 > **Scope**: `stage1/`, `src/frontend/`, `src/sema/`, `src/ir/`, `keel_build`, and the Stage-0 bootstrap path
 
 ---
@@ -15,8 +15,10 @@ type checking, lowering, diagnostics, formatting, and tooling support.
   the corresponding headers. Limit changes there to fixes that keep the
   frozen seed able to compile Stage-1.
 - Use `keelc-bootstrap` for a source cold start and seed verification.
-  Configure `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc` to build Stage-1 with a
-  prebuilt compiler. Verify the Stage-2/Stage-3 fixed point when replacing a seed.
+  Configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEEL_LEGACY_STAGE0=ON` for this mode.
+  To build Stage-1 with a prebuilt compiler, configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF`
+  and `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc`. Verify the Stage-2/Stage-3 fixed
+  point when replacing a seed.
 - Use Stage-1 snapshots as the source of semantic body facts. Stage-1 emits
   calls, context uses, manager scopes and retention edges, allocation sites,
   and inferred effects, including `may_evacuate` and `may_cold_err`. The
@@ -238,6 +240,7 @@ Exit evidence:
 ```bash
 cmake -S . -B build/ws1-fmt-prevboot -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DKEEL_BOOTSTRAP_FROM_SEED=OFF \
   -DKEELC_BOOTSTRAP="$(pwd)/build/ws1-fmt-selfhost/keelc"
 cmake --build build/ws1-fmt-prevboot --target keelc
 test ! -e build/ws1-fmt-prevboot/keelc-bootstrap
@@ -305,7 +308,7 @@ Requirements:
   - verify `SHA256SUMS` with `sha256sum`/`shasum -a 256`;
   - extract to a temporary directory;
   - run `keelc --version`;
-  - configure with `-DKEELC_BOOTSTRAP=<extracted>/bin/keelc`;
+  - configure with `-DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEELC_BOOTSTRAP=<extracted>/bin/keelc`;
   - build `keelc`;
   - run the Stage-2/Stage-3 fixed-point checks.
 - Add a release CI job that publishes the archive and checksum manifest.
@@ -358,9 +361,7 @@ remaining commands must stay green throughout every checkpoint.
 
 ## Stage-0 C++ 退役、自举引导与编译器去 C++ 演进规范
 
-The following release specification records the Phase 0 baseline and later roadmap. This branch retains the source-bootstrap default and carries the original 0.1.0 KIR seed pending the 0.2.0 refresh.
-
-> **状态**：`v0.1.0` 基线已实装无 Stage-0 前端引导闭环（Active Architecture & Release Governance Spec）
+> **状态**：`v0.2.0` 已默认使用 KIR 种子引导。Stage-0 源码引导和对照测试需显式启用。
 > **适用范围**：`bootstrap/`、`stage1/`、`src/{frontend,sema,comptime,ir,build,driver,codegen}/` 及版本发布流程
 > **核心准则**：**KIR 永久保留为纯 Keel 内存态中端中枢**；退役对象是重复的 C++ Stage-0 前端/语义/降级管线、C++ 侧 `.kir` 反序列化与 `llvm_backend.cpp` 重型胶水层。所有门禁全绿前，删除动作严格按阶段推进。
 
@@ -402,7 +403,7 @@ Typed HIR / AST
 
 > **工程推论（如何减少不必要的中版本跃迁）**：在开发新语言特性时，只要 `stage1/*.keel` 编译器源码自身暂不使用该新语法，旧引导种子就能直接编译出「支持该新语法」的新 `keelc`，此时可作为小版本（如 `0.1.x`）平滑交付；待需要让 `stage1/` 自身也用上新语法或重构 KIR 指令编码时，再集中执行一次滚动刷种并发布下一个中版本（`0.2.0`）。
 
-### 3. `v0.1.0` 无 Stage-0 前端引导闭环与三种构建模式
+### 3. KIR 引导基线与三种构建模式
 
 `release/v0.1.0` 分支基于纯内核收敛节点 `f210864` 落地了完整的 KIR 引导基础设施：
 
@@ -416,12 +417,11 @@ Typed HIR / AST
 
 #### 3.1 三种 CMake 自举构建模式
 
-1. **KIR 种子无 Stage-0 冷启动模式（推荐验证去 Stage-0 路径）**
+1. **KIR 种子无 Stage-0 冷启动模式（`v0.2.0` 起默认启用）**
    不构建 `keelc-bootstrap` 二进制，仅用 `boot_from_kir.c` 从 `bootstrap/stage1_seed.kir` 还原种子编译器并重编当前 `stage1/*.keel`：
    ```bash
    cmake -S . -B build/seed-release -G Ninja \
-     -DCMAKE_BUILD_TYPE=Release \
-     -DKEEL_BOOTSTRAP_FROM_SEED=ON
+     -DCMAKE_BUILD_TYPE=Release
    cmake --build build/seed-release --target keelc
    test ! -e build/seed-release/keelc-bootstrap
    bash scripts/verify_bootstrap.sh build/seed-release
@@ -431,11 +431,12 @@ Typed HIR / AST
    ```bash
    cmake -S . -B build/prebuilt-release -G Ninja \
      -DCMAKE_BUILD_TYPE=Release \
-     -DKEELC_BOOTSTRAP=/path/to/keel-v0.1.0/bin/keelc
+     -DKEEL_BOOTSTRAP_FROM_SEED=OFF \
+     -DKEELC_BOOTSTRAP=/path/to/keel-v0.2.0/bin/keelc
    cmake --build build/prebuilt-release --target keelc
    ```
 3. **传统 C++ Stage-0 源码冷启动模式（归档删除前的对照兜底）**
-   默认模式（不传上述两个开关时），构建 `keelc-bootstrap` 后引导 `stage1/keelc_s1.keel`。
+   设置 `-DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEEL_LEGACY_STAGE0=ON`，构建 `keelc-bootstrap` 后引导 `stage1/keelc_s1.keel`。
 
 > **本地快速链接选项**：在 Linux 本地开发或磁盘受限环境下，可附加 `-DKEEL_LINK_LLVM_DYLIB=ON` 链接系统共享 `libLLVM-23.so`（`keelc` 单体体积从静态全目标 `~162 MB` 降至 `~20 MB`，链接提速约 10 倍）；正式发行包保持默认 `OFF` 以产出零外部 `libLLVM.so` 依赖的静态单文件二进制。
 
@@ -467,7 +468,7 @@ Typed HIR / AST
 | `keelc test` | 同 `build` 管线 + Stage-1 测试入口合成 | 宿主进程运行与 doctest 提取位于 C++ 工具层 | 前端已自举 |
 | `keelc fmt` & LSP 格式化 | `stage1/fmt.keel`、`fmt_layout.keel`、`fmt_rules.keel` | 文件遍历、`--check`/`--stdin` 原子落盘 | 100% 自举 |
 | LSP 语义分析 | `stage1_analyze_snapshot` | `src/driver/lsp.hpp` JSON-RPC 2.0 帧收发 | 分析核心已自举 |
-| `keelc lint` / `doc` | 优先消费 Stage-1 语义快照 | 仍保留 Stage-0 回退分支与 C++ 渲染器 | Stage-1 优先，待断奶 |
+| `keelc lint` / `doc` | 消费 Stage-1 语义快照 | C++ 渲染器 | 生产构建仅使用 Stage-1 分析 |
 | **编译器引导冷启动** | **`bootstrap/stage1_seed.kir` + `boot_from_kir.c`** | **`-DKEEL_BOOTSTRAP_FROM_SEED=ON` 跳过 `keelc-bootstrap`** | **`v0.1.0` 已实装** |
 
 #### 4.2 待解耦与清退的 C++ 依赖清单
@@ -500,9 +501,10 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
   - [x] 基于 `f210864` 切出 `release/v0.1.0`，对齐全仓 `0.1.0` 版本标识与发行脚本。
   - [x] 落地 `bootstrap/boot_from_kir.c`、`-DKEEL_BOOTSTRAP_FROM_SEED=ON`、`scripts/extract_bootstrap_seed.sh` 与 `scripts/update_bootstrap_seed.sh`。
   - [x] 提取并通过洁净室盲测固化 `bootstrap/stage1_seed.kir`（SHA-256: `05587919...8f5875c`）。
-- **Phase 1（目标 `v0.2.0`）—— 斩断 `keel_build` / `keel_driver` 对 Stage-0 C++ 前端与 Sema 的依赖，删除 ~1.8 万行 Stage-0 C++**
-  - [ ] 迁移 `manifest.cpp`、`step_dag.cpp`、`tidy.hpp`、`lint_tool.hpp` 的 Stage-0 AST/Sema 调用至 Stage-1。
-  - [ ] 将 `KEEL_BOOTSTRAP_FROM_SEED=ON` 设为默认构建路径，归档并移除 `src/frontend/`、`src/sema/`、`src/comptime/` 与 `src/ir/lower.cpp`（因改变默认自举链路，按第 2 节规范发布 **`v0.2.0`**）。
+- **Phase 1（`v0.2.0` 已完成）—— 生产构建移除 Stage-0 C++ 前端、语义检查与降级依赖**
+  - [x] `keel_build` 使用独立的构建脚本解析器。宿主工具通过 Stage-1 获取语义、诊断及格式化结果，`keel_codegen` 使用独立的 `keel_ir_analysis`。
+  - [x] 默认设置 `KEEL_BOOTSTRAP_FROM_SEED=ON` 和 `KEEL_LEGACY_STAGE0=OFF`。两种构建均从 `keelc-seed-boot` 提取后端链接响应文件，CTest 审计响应文件和 `keelc` 的已定义符号。
+  - [x] 通过 `KEEL_LEGACY_STAGE0=ON` 保留 C++ 前端、语义检查、编译期求值和 IR 降级管线，供源码刷种及对照测试使用。
 - **Phase 2（目标 `v0.3.0`）—— 升级 `stage1/` 纯 Keel 内存态 Typed KIR 中枢并下沉 CLI/工具链**
   - [ ] 在 `stage1/` 中完善内存态 Typed KIR 数据结构与分析 Pass（模态孤岛校验、清理链展开、CGU 哈希切分），并将 `lint` / `doc` / LSP 协议壳层迁入纯 Keel。
 - **Phase 3（目标 `v0.4.0`）—— 纯 Keel 内存缓冲直出 `.ll` + 200 行 `llvm_lld_shim.cpp` 替换 `llvm_backend.cpp`**
@@ -510,3 +512,18 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
   - [ ] 新增单文件 `src/shim/llvm_lld_shim.cpp`（`MemoryBuffer` $\rightarrow$ `PassBuilder` / `CoroSplit` $\rightarrow$ 内嵌 `lld`），引导种子切换为 `bootstrap/stage1_seed.ll`（按第 2 节规范发布 **`v0.4.0`**），彻底删除 `llvm_backend.cpp`、`llvm_stackless.cpp` 与 C++ `IrModule`。
 - **Phase 4（`v0.5.0` $\rightarrow$ `v1.0`）—— 运行时 C 代码瘦身与单目标 LLVM 裁剪打包**
   - [ ] 将 HTTP/SQL/TLS 高层逻辑收敛至纯 Keel `std.*`，`src/runtime/*.c` 仅保留纤程/OS 系统调用微内核；各平台发行包按宿主架构裁剪静态 LLVM Target，大幅压缩 `keelc` 发行体积。
+
+#### 5.1 `KEEL_LEGACY_STAGE0=ON` 专属 CTest
+
+| CTest | Stage-0 用途 |
+| :--- | :--- |
+| `keelc_frontend_tests` | C++ 词法、语法与前端，以及跨编译器对照 |
+| `keelc_pipeline_tests` | C++ 编译器内部管线 |
+| `keelc_tool_dispatch_tests` | Stage-0 与 Stage-1 的工具分派对照 |
+| `keelc_bmeta_stage0_comparison` | Stage-0 与 Stage-1 的元数据字节对照 |
+| `keelc_tooling_ffi_stage0_tests` | C++ CLI 与语义查询会话 |
+| `keelc_cgu_codegen_stage0_tests` | C++ 前端生成的模态和清理路径 LLVM IR |
+| `keelc_llvm_perf_stage0_tests` | C++ 源码管线生成的 LLVM IR 和可执行产物 |
+
+默认构建运行自举编译器的工具与 FFI 测试、元数据稳定性测试，以及直接使用 KIR 的后端测试。
+启用传统**源码引导**时，受支持的 Node/WASM 端到端测试也会额外调用 `keelc-bootstrap`。

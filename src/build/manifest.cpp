@@ -527,7 +527,7 @@ bool init_package(const std::string& dir, const std::string& name,
            << "    name: \"" << name << "\",\n"
            << "    version: \"0.1.0\",\n"
            << "    fingerprint: " << format_fingerprint_hex(fp) << ",\n"
-           << "    keel: \"0.1.0\",\n"
+           << "    keel: \"0.2.0\",\n"
            << "    paths: [\"src\", \"keel.mod\"],\n"
            << "    capabilities: [],\n"
            << "}\n";

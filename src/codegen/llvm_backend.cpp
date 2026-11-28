@@ -632,7 +632,7 @@ private:
         }
         di_main_file_ = debug_file(source);
         di_cu_ = dib_->createCompileUnit(llvm::dwarf::DW_LANG_C11, di_main_file_,
-                                         "keelc 0.1 (LLVM 23)", line_tables_, "", 0,
+                                         "keelc 0.2.0 (LLVM 23)", line_tables_, "", 0,
                                          std::move(split_dwarf_file), line_tables_
                                             ? llvm::DICompileUnit::LineTablesOnly
                                             : llvm::DICompileUnit::FullDebug);

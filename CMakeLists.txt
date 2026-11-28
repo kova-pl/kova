@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(keelc VERSION 0.1.0 LANGUAGES C CXX)
+project(keelc VERSION 0.2.0 LANGUAGES C CXX)
 
 set(KEELC_BOOTSTRAP "" CACHE FILEPATH
     "Optional path to an existing keelc binary to bootstrap stage1 without building the C++ Stage-0 seed")
