@@ -16,7 +16,20 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 TYPE_KINDS = {"struct", "enum", "trait"}
 TYPE_REFERENCES = TYPE_KINDS | {"type", "generic", "module"}
 CONST_REFERENCES = {"const", "const_generic", "module"}
-BUILTIN_TYPES = set("bool byte char String str void never i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64".split())
+INTEGER_TYPES = set("i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize".split())
+FLOAT_TYPES = {"f32", "f64"}
+BUILTIN_TYPES = {"bool", "byte", "char", "String", "str", "void", "never"} | INTEGER_TYPES | FLOAT_TYPES
+# Keep the receiver types and arities in sync with primitive dispatch in checker.cpp.
+PRIMITIVE_METHODS = {
+    "len": ({"String"}, 0, "i64"),
+    "to_str": (INTEGER_TYPES | FLOAT_TYPES, 0, "String"),
+    "total_cmp": (FLOAT_TYPES, 1, "i64"),
+    **dict.fromkeys(("wrapping_add", "wrapping_sub", "wrapping_mul",
+                     "saturating_add", "saturating_sub", "saturating_mul",
+                     "overflowing_add", "overflowing_sub", "overflowing_mul"), (INTEGER_TYPES, 1, "Self")),
+    # The index does not infer the Option result of checked arithmetic.
+    **dict.fromkeys(("checked_add", "checked_sub", "checked_mul"), (INTEGER_TYPES, 1, None)),
+}
 
 
 class Workspace:
@@ -361,7 +374,20 @@ class Index:
             binding = binding.linked
         return binding
 
-    def member(self, receiver, name, path, kinds=None, call=False):
+    def primitive_method(self, owner, name, syntax, opening):
+        signature = PRIMITIVE_METHODS.get(name)
+        if signature is None or opening not in syntax.groups:
+            return None
+        receiver_types, arity, result = signature
+        if owner.name not in receiver_types:
+            return None
+        closing = syntax.groups[opening]
+        if sum(start < end for start, end in syntax.split(opening + 1, closing)) != arity:
+            return None
+        result_type = owner if result == "Self" else self.primitives.get(result)
+        return Binding(syntax.path, opening, name, "builtin_method", syntax.context[opening], result_type=result_type)
+
+    def member(self, receiver, name, path, kinds=None, call_opening=None):
         receiver = self.follow(receiver)
         if receiver is None:
             return None
@@ -375,7 +401,11 @@ class Index:
             if kinds is not None:
                 return None
             owner = self.type_of(receiver)
-            if call and owner and owner.kind == "generic":
+            if call_opening is not None and owner and owner.kind == "primitive":
+                builtin = self.primitive_method(owner, name, self.files[path], call_opening)
+                if builtin:
+                    return builtin
+            if call_opening is not None and owner and owner.kind == "generic":
                 syntax = self.files[owner.path]
                 traits = [self.follow(self.chain(syntax, bound)) for bound in owner.bounds]
                 candidates = {method for trait in traits if trait and trait.kind == "trait" and trait.members
@@ -386,7 +416,7 @@ class Index:
                           if binding.public or binding.kind == "variant" or binding.path == path
                           or owner.kind == "trait"
                           or self.modules[binding.path] is self.modules[path]]
-            if call:
+            if call_opening is not None:
                 inherent = [binding for binding in candidates if binding.kind == "method" and binding.trait is None]
                 if inherent:
                     candidates = inherent
@@ -410,6 +440,8 @@ class Index:
             return None
         if binding.kind in TYPE_KINDS | {"variant", "primitive", "generic"}:
             return binding
+        if binding.kind == "builtin_method":
+            return binding.result_type
         return self.declared_type(binding)
 
     def declared_type(self, binding):
@@ -516,7 +548,7 @@ class Index:
                 if syntax.word(following) == "[" and following in syntax.groups:
                     following = syntax.next(following)
                 return self.member(receiver, word, syntax.path, kinds=cast_kinds,
-                                   call=syntax.word(following) == "(")
+                                   call_opening=following if syntax.word(following) == "(" else None)
             # A dotted import can start with a namespace that has no declaration of its own.
             parts = [word]
             j = i
@@ -613,7 +645,7 @@ class Rename:
         self.target = self.before.roles.get((path, self.token, "name"))
         if self.target is None:
             self.target = self.before.roles.get((path, self.token, "field"))
-        if self.target and self.target.kind == "external":
+        if self.target and self.target.kind in ("external", "builtin_method"):
             self.target = None
 
     def prepare(self):

@@ -26,6 +26,7 @@ class Binding:
     initializer: int | None = None
     iteration: tuple | None = None
     source_field: int | None = None
+    result_type: 'Binding | None' = None
     owner: 'Binding | None' = None
     receiver: int | None = None
     trait: int | None = None
