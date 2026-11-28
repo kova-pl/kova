@@ -317,6 +317,26 @@ KeelcAnalysisWorker::~KeelcAnalysisWorker() = default;
 
 ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& output,
                                          std::string_view filter, const SourceOverlays& overlays) {
+    const auto one_shot = [&] {
+        auto result = client_.check(entry, output, {}, filter);
+        if (result.status != 0 || filter != "x.ui.view" || !fs::is_regular_file(output)) return result;
+        bool empty = false;
+        try {
+            const auto bytes = read_file(output);
+            const auto document = sema::JsonReader(bytes).read();
+            empty = document.at("schema").text() == "keel.analysis.v1" &&
+                std::holds_alternative<sema::Json::Array>(document.at("functions").value) &&
+                document.at("functions").items().empty();
+        } catch (const std::runtime_error&) {
+            // Let the lowerer report invalid analysis.
+        }
+        // Compilers predating resolved annotation identities export `@view`
+        // under its bare name. Try that spelling when the qualified filter is empty.
+        return empty ? client_.check(entry, output, {}, "view") : result;
+    };
+
+    // The worker takes a source file as its entry.
+    if (fs::is_directory(entry)) return one_shot();
     if (!session_ && !unavailable_) {
         session_ = std::make_unique<Session>();
         if (!session_->start(client_.executable())) {
@@ -348,7 +368,7 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
         session_.reset();
         unavailable_ = true;
     }
-    return client_.check(entry, output, {}, filter);
+    return one_shot();
 }
 
 } // namespace keel::ui_tool

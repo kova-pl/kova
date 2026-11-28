@@ -1,7 +1,9 @@
 #include "ui_dev.hpp"
 
 #include "ui_build.hpp"
+#include "keel/common/sha256.hpp"
 #include "keel/dev/dev_daemon.hpp"
+#include "keel/sema/json.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -56,6 +58,35 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
     return result;
 }
 
+fs::path project_entry(const KeelcClient& client, const fs::path& workspace,
+                       const fs::path& analysis, const std::vector<dev::WorkspaceEdit>& edits) {
+    if (!fs::is_regular_file(workspace / "build.keel")) {
+        for (const auto* entry : {"src/main.keel", "src/lib.keel"}) {
+            if (fs::is_regular_file(workspace / entry)) return fs::canonical(workspace / entry);
+        }
+        return workspace;
+    }
+
+    // A build script can choose a nonstandard entry. Ask keelc to resolve it,
+    // then locate the entry by the filename and digest in the analysis export.
+    const auto checked = client.check(workspace, analysis, {}, "x.ui.view");
+    if (checked.status != 0 || !fs::is_regular_file(analysis)) return workspace;
+    const auto bytes = read_file(analysis);
+    const auto document = sema::JsonReader(bytes).read();
+    const auto& sources = document.at("sources").items();
+    if (sources.empty()) return workspace;
+    const fs::path leaf = sources.front().at("path").text();
+    const auto digest = sources.front().at("content_sha256").text();
+    fs::path entry;
+    for (const auto& edit : edits) {
+        if (edit.path.filename() != leaf || !edit.contents || common::sha256_hex(*edit.contents) != digest)
+            continue;
+        if (!entry.empty()) return workspace;
+        entry = fs::canonical(workspace / edit.path);
+    }
+    return entry.empty() ? workspace : entry;
+}
+
 int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, bool agent_stream, bool once) {
     if (!fs::is_directory(root)) throw std::invalid_argument("dev workspace must be a directory");
     stop_requested = 0;
@@ -68,17 +99,17 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
     const bool has_artifacts = std::ranges::any_of(edits, [](const auto& edit) {
         return edit.kind == dev::WorkspaceEditKind::ViewHir;
     });
+    const ScratchDirectory scratch;
+    const auto analysis = scratch.path() / "analysis.json";
     const bool project = fs::is_regular_file(workspace / "keel.mod");
     std::set<fs::path> entries;
-    if (project) entries.insert(workspace);
+    if (project) entries.insert(project_entry(client, workspace, analysis, edits));
     else {
         for (const auto& edit : edits) {
             if (edit.path.extension() == ".keel") entries.insert(workspace / edit.path);
         }
     }
 
-    const ScratchDirectory scratch;
-    const auto analysis = scratch.path() / "analysis.json";
     KeelcAnalysisWorker worker(client);
     const auto initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
                                              : lower_views(worker, entries, analysis, target);
