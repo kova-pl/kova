@@ -365,6 +365,28 @@ impl PathWriter {
     }
 }
 
+fn append_effective_component(mut writer: PathWriter, component: Component) -> PathWriter {
+    match component {
+        Component.CurDir => writer.push_body("."),
+        Component.ParentDir => writer.push_body(".."),
+        Component.Normal(value) => writer.push_body(value),
+        Component.Prefix(_) => {},
+        Component.RootDir => {},
+    }
+    return writer
+}
+
+fn append_component(mut writer: PathWriter, component: Component) -> PathWriter {
+    match component {
+        Component.Prefix(value) => writer.set_prefix(value),
+        Component.RootDir => writer.set_root(),
+        Component.CurDir => writer.push_body("."),
+        Component.ParentDir => writer.push_body(".."),
+        Component.Normal(value) => writer.push_body(value),
+    }
+    return writer
+}
+
 impl Prefix {
     pub fn text(self) -> String {
         let buffer = unsafe { keel_buf_new() }
@@ -519,6 +541,196 @@ impl PathView {
             index += 1
         }
         return false
+    }
+
+    pub fn has_root(self) -> bool {
+        let mut cursor = self.components()
+        while true {
+            match cursor.next() {
+                Some(component) => {
+                    match component {
+                        Component.RootDir => { return true },
+                        _ => {},
+                    }
+                },
+                None => { return false },
+            }
+        }
+        return false
+    }
+
+    pub fn is_absolute(self) -> bool {
+        let mut has_prefix = false
+        let mut has_root = false
+        let mut cursor = self.components()
+        while true {
+            match cursor.next() {
+                Some(component) => {
+                    match component {
+                        Component.Prefix(_) => { has_prefix = true },
+                        Component.RootDir => { has_root = true },
+                        _ => {},
+                    }
+                },
+                None => { break },
+            }
+        }
+        if self.style == PathStyle.Windows {
+            return has_prefix && has_root
+        }
+        return has_root
+    }
+
+    // The parent is reconstructed from components, excluding the final
+    // effective component. Prefix and root structure remain even when the
+    // result has no normal components.
+    pub fn parent(self) -> Option[PathView] {
+        let mut cursor = self.components()
+        let mut writer = PathWriter.create(self.style)
+        let mut pending: Option[Component] = None
+        let mut has_effective = false
+        while true {
+            let component = match cursor.next() {
+                Some(value) => value,
+                None => { break },
+            }
+            match component {
+                Component.Prefix(value) => {
+                    writer.set_prefix(value)
+                    continue
+                },
+                Component.RootDir => {
+                    writer.set_root()
+                    continue
+                },
+                _ => {},
+            }
+            has_effective = true
+            match pending {
+                Some(previous) => { writer = append_effective_component(writer, previous) },
+                None => {},
+            }
+            pending = Some(component)
+        }
+        if !has_effective {
+            return None
+        }
+        return Some(PathView { text: writer.finish(), style: self.style })
+    }
+
+    pub fn file_name(self) -> Option[String] {
+        let mut cursor = self.components()
+        let mut result: Option[String] = None
+        while true {
+            match cursor.next() {
+                Some(component) => {
+                    match component {
+                        Component.Normal(value) => { result = Some(value) },
+                        Component.Prefix(_) => { result = None },
+                        Component.RootDir => { result = None },
+                        Component.CurDir => {},
+                        Component.ParentDir => { result = None },
+                    }
+                },
+                None => { break },
+            }
+        }
+        return result
+    }
+
+    pub fn file_stem(self) -> Option[String] {
+        let name = match self.file_name() {
+            Some(value) => value,
+            None => { return None },
+        }
+        let size = text_len(name)
+        let mut dot = -1
+        let mut index = 0
+        while index < size {
+            if text_byte(name, index) == 46 {
+                dot = index
+            }
+            index += 1
+        }
+        if dot <= 0 {
+            return Some(name)
+        }
+        return Some(text_slice(name, 0, dot))
+    }
+
+    pub fn extension(self) -> Option[String] {
+        let name = match self.file_name() {
+            Some(value) => value,
+            None => { return None },
+        }
+        let size = text_len(name)
+        let mut dot = -1
+        let mut index = 0
+        while index < size {
+            if text_byte(name, index) == 46 {
+                dot = index
+            }
+            index += 1
+        }
+        if dot <= 0 {
+            return None
+        }
+        return Some(text_slice(name, dot + 1, size))
+    }
+
+    pub fn starts_with(self, prefix: PathView) -> bool {
+        if self.style != prefix.style {
+            return false
+        }
+        let mut expected = prefix.components()
+        let mut actual = self.components()
+        while true {
+            let left = match expected.next() {
+                Some(value) => value,
+                None => { return true },
+            }
+            let right = match actual.next() {
+                Some(value) => value,
+                None => { return false },
+            }
+            if !left.same(right, self.style) {
+                return false
+            }
+        }
+        return false
+    }
+
+    pub fn strip_prefix(self, prefix: PathView) -> Option[PathView] {
+        if self.style != prefix.style {
+            return None
+        }
+        if prefix.text == "" {
+            return Some(self)
+        }
+        let mut expected = prefix.components()
+        let mut actual = self.components()
+        while true {
+            let left = match expected.next() {
+                Some(value) => value,
+                None => { break },
+            }
+            let right = match actual.next() {
+                Some(value) => value,
+                None => { return None },
+            }
+            if !left.same(right, self.style) {
+                return None
+            }
+        }
+
+        let mut writer = PathWriter.create(self.style)
+        while true {
+            match actual.next() {
+                Some(component) => { writer = append_component(writer, component) },
+                None => { break },
+            }
+        }
+        return Some(PathView { text: writer.finish(), style: self.style })
     }
 
     pub fn components(self) -> Components {
