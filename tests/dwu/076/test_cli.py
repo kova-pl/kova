@@ -284,6 +284,19 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["keys"][0]["key_id"], support.KEY_ID)
         self.assertEqual(report["keys"][0]["effective_status"], "active")
 
+    def test_trust_rejects_expiration_outside_the_supported_utc_range(self) -> None:
+        trust = json.loads(self.trust_path.read_text(encoding="utf-8"))
+        for timestamp in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(timestamp=timestamp):
+                trust["keys"][0]["expires_at"] = timestamp
+                self.trust_path.write_text(json.dumps(trust), encoding="utf-8")
+                completed = self.run_cli("trust", str(self.trust_path))
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, b"")
+                self.assertIn(b"invalid_timestamp", completed.stderr)
+                self.assertIn(b"expires_at", completed.stderr)
+                self.assertNotIn(b"Traceback", completed.stderr)
+
     def test_trust_require_active_rejects_revoked_key(self) -> None:
         revoked = self.root / "revoked.json"
         revoked.write_text(

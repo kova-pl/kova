@@ -97,7 +97,14 @@ def _list(value: Any, path: str) -> list[Any]:
 def _datetime(value: datetime, *, path: str = "now") -> datetime:
     if value.tzinfo is None:
         raise _fail("timestamps must include a timezone", path, "invalid_timestamp")
-    return value.astimezone(timezone.utc)
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise _fail(
+            "timestamp is outside the supported UTC range",
+            path,
+            "invalid_timestamp",
+        ) from error
 
 
 def parse_timestamp(value: str, *, path: str = "timestamp") -> datetime:
