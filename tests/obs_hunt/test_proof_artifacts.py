@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -103,6 +104,81 @@ def trace_vc() -> dict:
             "max_schedules": 16,
         },
     }
+
+
+def compiler_slice_vcs() -> tuple[dict, dict]:
+    semantics = [
+        {
+            "id": "p0",
+            "basis": "semantics",
+            "ref": "kir:SLICE_LEN:data",
+            "expr": ["le", ["int", "0"], ["v", "data_len"]],
+        },
+        {
+            "id": "p1",
+            "basis": "semantics",
+            "ref": "kir:param:lo:i64",
+            "expr": ["le", ["int", "0"], ["v", "lo"]],
+        },
+        {
+            "id": "p2",
+            "basis": "semantics",
+            "ref": "kir:param:hi:i64",
+            "expr": ["le", ["int", "0"], ["v", "hi"]],
+        },
+    ]
+    guarded_path = {
+        "id": "p3",
+        "basis": "path",
+        "ref": "rfc12.contracts.slice_guarded:guard",
+        "expr": [
+            "and",
+            ["le", ["v", "lo"], ["v", "hi"]],
+            ["le", ["v", "hi"], ["v", "data_len"]],
+        ],
+    }
+    weak_path = {
+        "id": "p3",
+        "basis": "path",
+        "ref": "rfc12.contracts.slice_weak:guard",
+        "expr": ["le", ["v", "lo"], ["v", "hi"]],
+    }
+
+    def vc(function: str, premises: list[dict]) -> dict:
+        return {
+            "version": 1,
+            "id": f"rfc12.contracts.{function}:1.1.3.1.1.1:slice.bounds:deadbeef",
+            "scope": "program",
+            "profile": "QF_LIA",
+            "origin": {
+                "build_id": "compiler-build",
+                "input_digest": "sha256:compiler-input",
+                "operation_ids": [f"rfc12.contracts.{function}:1.1.3.1.1.1"],
+                "source": {
+                    "file": "rfc12_contracts.keel",
+                    "line": 19,
+                    "end_line": 19,
+                },
+            },
+            "symbols": {
+                "data_len": "Int",
+                "hi": "Int",
+                "lo": "Int",
+            },
+            "premises": copy.deepcopy(premises),
+            "goal": [
+                "in_slice",
+                ["v", "lo"],
+                ["v", "hi"],
+                ["v", "data_len"],
+            ],
+            "bound": None,
+        }
+
+    return (
+        vc("slice_guarded", [*semantics, guarded_path]),
+        vc("slice_weak", [*semantics, weak_path]),
+    )
 
 
 def result_for(
@@ -1291,6 +1367,151 @@ class DemoRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertNotEqual(result["status"], "no_witness_within_bound")
         solver.run.assert_not_called()
+
+    @unittest.skipUnless(
+        Path(Z3_BINARY).is_file(),
+        f"real Z3 executable not found at {Z3_BINARY}",
+    )
+    def test_compiler_derived_slice_pair_is_solved_directly(self):
+        guarded_vc, weakened_vc = compiler_slice_vcs()
+        solver = demo.Z3CLI(Z3_BINARY, timeout=10)
+        with tempfile.TemporaryDirectory() as directory:
+            guarded_result = demo._solve_vc(
+                solver,
+                guarded_vc,
+                Path(directory),
+            )
+            weakened_result = demo._solve_vc(
+                solver,
+                weakened_vc,
+                Path(directory),
+            )
+        demo._assert_compiler_slice_results(
+            guarded_vc,
+            guarded_result,
+            weakened_vc,
+            weakened_result,
+        )
+        self.assertEqual(guarded_result["status"], "proved")
+        self.assertEqual(weakened_result["status"], "countermodel")
+        self.assertGreater(
+            weakened_result["evidence"]["model"]["hi"],
+            weakened_result["evidence"]["model"]["data_len"],
+        )
+
+    @unittest.skipUnless(
+        Path(Z3_BINARY).is_file(),
+        f"real Z3 executable not found at {Z3_BINARY}",
+    )
+    def test_kir_check_uses_live_compiler_and_direct_z3(self):
+        guarded_vc, weakened_vc = compiler_slice_vcs()
+        calls: list[str] = []
+
+        def invoke_compiler(source):
+            calls.append(str(source))
+            return {"live": True}
+
+        fake_module = SimpleNamespace(
+            invoke_compiler=invoke_compiler,
+            lower_analysis=lambda report, source: SimpleNamespace(
+                vcs=[guarded_vc, weakened_vc],
+                diagnostics=[],
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "tests" / "obs_hunt" / "fixtures"
+            fixture.mkdir(parents=True)
+            (fixture / "rfc12_contracts.keel").write_text(
+                "fn slice_guarded() {}\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                demo,
+                "_optional_module",
+                return_value=(fake_module, True, ""),
+            ), mock.patch.object(demo, "REPO_ROOT", root):
+                solver = demo.Z3CLI(Z3_BINARY, timeout=10)
+                check, compiler_vcs = demo._check_kir_vc(
+                    solver,
+                    root / "out",
+                )
+        self.assertTrue(check.ok, check.detail)
+        self.assertEqual(calls, [str(fixture / "rfc12_contracts.keel")])
+        self.assertEqual(compiler_vcs, (guarded_vc, weakened_vc))
+
+    def test_integration_passes_compiler_vcs_to_backend_and_cli(self):
+        guarded_vc, weakened_vc = compiler_slice_vcs()
+        pair = (guarded_vc, weakened_vc)
+        check = demo.IntegrationCheck("kir_vc", True, True, True, "ok")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            demo,
+            "_check_trace_ingest",
+            return_value=demo.IntegrationCheck("trace_ingest", False, False, True, ""),
+        ), mock.patch.object(
+            demo,
+            "_check_kir_vc",
+            return_value=(check, pair),
+        ), mock.patch.object(
+            demo,
+            "_check_vc_backends",
+            return_value=demo.IntegrationCheck("vc_backends", True, True, True, "ok"),
+        ) as backends, mock.patch.object(
+            demo,
+            "_check_solver_runner",
+            return_value=demo.IntegrationCheck("solver_runner", True, True, True, "ok"),
+        ) as runner:
+            solver = mock.Mock()
+            checks = demo.run_integration_checks(
+                [],
+                solver,
+                Path(directory),
+            )
+        self.assertEqual(len(checks), 4)
+        self.assertIs(backends.call_args.args[3], pair)
+        self.assertIs(runner.call_args.args[3], pair)
+
+    def test_backend_check_solves_compiler_vcs_and_emits_why3_goals(self):
+        guarded_vc, weakened_vc = compiler_slice_vcs()
+        seen: list[tuple[str, str]] = []
+
+        def check_vc(vc, out_dir, *, z3_path, timeout):
+            status = (
+                "proved"
+                if ".slice_guarded:" in vc["id"]
+                else "countermodel"
+            )
+            seen.append((vc["id"], status))
+            return result_for(vc, status)
+
+        def emit_why3(vc):
+            return f"module CompilerVC\n  goal {vc['id']}: true\nend\n"
+
+        fake_module = SimpleNamespace(
+            check_vc=check_vc,
+            emit_why3=emit_why3,
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            demo,
+            "_optional_module",
+            return_value=(fake_module, True, ""),
+        ):
+            check = demo._check_vc_backends(
+                [],
+                mock.Mock(binary=Z3_BINARY, timeout=10),
+                Path(directory),
+                (guarded_vc, weakened_vc),
+            )
+            goals = sorted(Path(directory).glob("compiler_slice_*.mlw"))
+        self.assertTrue(check.ok, check.detail)
+        self.assertEqual(
+            seen,
+            [
+                (guarded_vc["id"], "proved"),
+                (weakened_vc["id"], "countermodel"),
+            ],
+        )
+        self.assertEqual(len(goals), 2)
 
     @unittest.skipUnless(
         Path(Z3_BINARY).is_file(),

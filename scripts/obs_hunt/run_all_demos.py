@@ -41,6 +41,7 @@ if __package__:
         canonical_json,
         is_cacheable_result,
         probe_solver_identity,
+        validate_result_evidence,
         validate_result_v1,
         validate_trace_v1,
         validate_vc_v1,
@@ -55,6 +56,7 @@ else:  # pragma: no cover - exercised when run as a path, not with -m
         canonical_json,
         is_cacheable_result,
         probe_solver_identity,
+        validate_result_evidence,
         validate_result_v1,
         validate_trace_v1,
         validate_vc_v1,
@@ -790,6 +792,116 @@ def build_demo_cases() -> list[DemoCase]:
     return cases
 
 
+def _evaluate_expression(
+    expr: Sequence[Any],
+    model: Mapping[str, Any],
+) -> Any:
+    op = expr[0]
+    if op == "v":
+        if expr[1] not in model:
+            raise DemoFailure(f"model does not bind symbol {expr[1]!r}")
+        return model[expr[1]]
+    if op == "int":
+        return int(expr[1], 10)
+    if op == "bool":
+        return expr[1]
+    if op == "not":
+        return not _evaluate_expression(expr[1], model)
+    if op == "ite":
+        branch = expr[2] if _evaluate_expression(expr[1], model) else expr[3]
+        return _evaluate_expression(branch, model)
+    if op == "mul_const":
+        return (
+            _evaluate_expression(expr[1], model)
+            * int(expr[2], 10)
+        )
+    if op == "in_bounds":
+        index = _evaluate_expression(expr[1], model)
+        length = _evaluate_expression(expr[2], model)
+        return 0 <= index < length
+    if op == "in_slice":
+        low = _evaluate_expression(expr[1], model)
+        high = _evaluate_expression(expr[2], model)
+        length = _evaluate_expression(expr[3], model)
+        return 0 <= low <= high <= length
+
+    left = _evaluate_expression(expr[1], model)
+    right = _evaluate_expression(expr[2], model)
+    if op == "and":
+        return bool(left) and bool(right)
+    if op == "or":
+        return bool(left) or bool(right)
+    if op == "implies":
+        return (not bool(left)) or bool(right)
+    if op == "eq":
+        return left == right
+    if op == "lt":
+        return left < right
+    if op == "le":
+        return left <= right
+    if op == "add":
+        return left + right
+    if op == "sub":
+        return left - right
+    raise DemoFailure(f"cannot evaluate unknown expression operator {op!r}")
+
+
+def _compiler_slice_pair(
+    vcs: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    def select(function: str) -> dict[str, Any]:
+        matches = [
+            vc
+            for vc in vcs
+            if f".{function}:" in vc["id"]
+            and "slice.bounds" in vc["id"].split(":")
+        ]
+        if len(matches) != 1:
+            raise IntegrationFailure(
+                f"expected exactly one {function} slice.bounds VC, "
+                f"got {len(matches)}"
+            )
+        return copy.deepcopy(dict(matches[0]))
+
+    return select("slice_guarded"), select("slice_weak")
+
+
+def _assert_compiler_slice_results(
+    guarded_vc: Mapping[str, Any],
+    guarded_result: Mapping[str, Any],
+    weakened_vc: Mapping[str, Any],
+    weakened_result: Mapping[str, Any],
+) -> None:
+    if guarded_result["status"] != "proved":
+        raise IntegrationFailure(
+            f"compiler guarded slice expected proved, got {guarded_result['status']!r}"
+        )
+    if weakened_result["status"] != "countermodel":
+        raise IntegrationFailure(
+            "compiler weakened slice expected countermodel, "
+            f"got {weakened_result['status']!r}"
+        )
+    validate_result_evidence(guarded_result, guarded_vc)
+    validate_result_evidence(weakened_result, weakened_vc)
+    if not is_cacheable_result(guarded_result, vc=guarded_vc):
+        raise IntegrationFailure("compiler guarded proof is not cacheable")
+
+    model = weakened_result["evidence"].get("model")
+    if not isinstance(model, Mapping):
+        raise IntegrationFailure("compiler weakened slice has no boundary model")
+    for premise in weakened_vc["premises"]:
+        if not _evaluate_expression(premise["expr"], model):
+            raise IntegrationFailure(
+                f"compiler boundary model violates premise {premise['id']!r}"
+            )
+    if _evaluate_expression(weakened_vc["goal"], model):
+        raise IntegrationFailure("compiler boundary model does not refute the goal")
+    if model.get("hi", 0) <= model.get("data_len", -1):
+        raise IntegrationFailure(
+            f"compiler boundary model is not at the missing upper bound: {dict(model)!r}"
+        )
+
+
 def _assert_demo_details(
     cases: Sequence[DemoCase],
 ) -> None:
@@ -998,40 +1110,52 @@ def _check_trace_ingest() -> IntegrationCheck:
     )
 
 
-def _check_kir_vc() -> IntegrationCheck:
+def _check_kir_vc(
+    solver: Z3CLI,
+    out_dir: Path,
+) -> tuple[IntegrationCheck, tuple[dict[str, Any], dict[str, Any]] | None]:
     module, present, error = _optional_module("kir_vc")
     if not present:
-        return IntegrationCheck("kir_vc", False, False, True, error)
+        return IntegrationCheck("kir_vc", False, False, True, error), None
     if module is None:
-        return IntegrationCheck("kir_vc", True, False, False, error)
-    read_capture = getattr(module, "read_capture", None)
+        return IntegrationCheck("kir_vc", True, False, False, error), None
+    invoke_compiler = getattr(module, "invoke_compiler", None)
     lower_analysis = getattr(module, "lower_analysis", None)
-    if not callable(read_capture) or not callable(lower_analysis):
+    if not callable(invoke_compiler) or not callable(lower_analysis):
         return IntegrationCheck(
             "kir_vc",
             True,
             False,
             False,
-            "public read_capture/lower_analysis entry points are missing",
-        )
+            "public invoke_compiler/lower_analysis entry points are missing",
+        ), None
 
     fixture_dir = REPO_ROOT / "tests" / "obs_hunt" / "fixtures"
-    capture_path = fixture_dir / "rfc12_analysis.json"
     source_path = fixture_dir / "rfc12_contracts.keel"
-    if not capture_path.is_file() or not source_path.is_file():
+    if not source_path.is_file():
         return IntegrationCheck(
             "kir_vc",
             True,
             False,
             True,
-            "module present; compiler analysis fixtures are not integrated yet",
-        )
+            "module present; compiler source fixture is not integrated yet",
+        ), None
     try:
-        report = read_capture(capture_path)
+        report = invoke_compiler(source_path)
         lowering = lower_analysis(report, source_path)
         vcs = list(lowering.vcs)
         for vc in vcs:
             validate_vc_v1(vc)
+        guarded_vc, weakened_vc = _compiler_slice_pair(vcs)
+        direct_dir = out_dir / "direct-z3"
+        guarded_result = _solve_vc(solver, guarded_vc, direct_dir)
+        weakened_result = _solve_vc(solver, weakened_vc, direct_dir)
+        _assert_compiler_slice_results(
+            guarded_vc,
+            guarded_result,
+            weakened_vc,
+            weakened_result,
+        )
     except Exception as exc:
         return IntegrationCheck(
             "kir_vc",
@@ -1039,7 +1163,7 @@ def _check_kir_vc() -> IntegrationCheck:
             True,
             False,
             f"{type(exc).__name__}: {exc}",
-        )
+        ), None
     if not vcs:
         return IntegrationCheck(
             "kir_vc",
@@ -1047,20 +1171,22 @@ def _check_kir_vc() -> IntegrationCheck:
             True,
             False,
             "analysis produced an empty VC set",
-        )
+        ), None
     return IntegrationCheck(
         "kir_vc",
         True,
         True,
         True,
-        f"lowered {len(vcs)} compiler VC(s) from captured KIR",
-    )
+        f"live compiler lowered {len(vcs)} VC(s); direct Z3 proved the guarded "
+        "slice and refuted the weakened upper bound",
+    ), (guarded_vc, weakened_vc)
 
 
 def _check_vc_backends(
     cases: Sequence[DemoCase],
     solver: Z3CLI,
     out_dir: Path,
+    compiler_vcs: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> IntegrationCheck:
     module, present, error = _optional_module("vc_backends")
     if not present:
@@ -1077,29 +1203,53 @@ def _check_vc_backends(
             "public check_vc/v1 entry point is missing",
         )
 
+    work = [
+        (case.name, case.vc, case.expected_status)
+        for case in cases
+    ]
+    if compiler_vcs is not None:
+        guarded_vc, weakened_vc = compiler_vcs
+        work.extend(
+            [
+                ("compiler_slice_guarded", guarded_vc, "proved"),
+                ("compiler_slice_weak", weakened_vc, "countermodel"),
+            ]
+        )
+
+    emit_why3 = getattr(module, "emit_why3", None)
+    if not callable(emit_why3):
+        return IntegrationCheck(
+            "vc_backends",
+            True,
+            False,
+            False,
+            "public emit_why3/v1 entry point is missing",
+        )
+
     try:
-        for index, case in enumerate(cases):
+        for index, (name, vc, expected_status) in enumerate(work):
             result = check_vc(
-                case.vc,
+                vc,
                 out_dir / f"case-{index}",
                 z3_path=solver.binary,
                 timeout=solver.timeout,
             )
-            validate_result_v1(result)
-            if result["status"] != case.expected_status:
+            validate_result_evidence(result, vc)
+            if result["status"] != expected_status:
                 raise IntegrationFailure(
-                    f"{case.name}: expected {case.expected_status}, "
+                    f"{name}: expected {expected_status}, "
                     f"got {result['status']}"
                 )
-        emit_why3 = getattr(module, "emit_why3", None)
-        why3_detail = ""
-        if callable(emit_why3):
-            why3_text = emit_why3(cases[0].vc)
-            if not isinstance(why3_text, str) or "goal" not in why3_text:
-                raise IntegrationFailure("emit_why3 did not emit a Why3 goal")
-            why3_text_path = out_dir / "demo_slice.mlw"
+            why3_text = emit_why3(vc)
+            if not isinstance(why3_text, str) or not re.search(
+                r"(?m)^\s*goal\b",
+                why3_text,
+            ):
+                raise IntegrationFailure(
+                    f"{name}: emit_why3 did not emit a Why3 goal"
+                )
+            why3_text_path = out_dir / f"{name}.mlw"
             why3_text_path.write_text(why3_text, encoding="utf-8")
-            why3_detail = f"; emitted {why3_text_path.name}"
     except Exception as exc:
         return IntegrationCheck(
             "vc_backends",
@@ -1113,7 +1263,8 @@ def _check_vc_backends(
         True,
         True,
         True,
-        f"Z3/Why3 backend reproduced {len(cases)} expected verdict(s){why3_detail}",
+        f"Z3/Why3 backend reproduced {len(work)} expected verdict(s) "
+        f"and emitted {len(work)} Why3 goal(s)",
     )
 
 
@@ -1141,6 +1292,7 @@ def _check_solver_runner(
     cases: Sequence[DemoCase],
     solver: Z3CLI,
     out_dir: Path,
+    compiler_vcs: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> IntegrationCheck:
     module, present, error = _optional_module("solver_runner")
     if not present:
@@ -1148,18 +1300,39 @@ def _check_solver_runner(
     if module is None:
         return IntegrationCheck("solver_runner", True, False, False, error)
 
-    selected = [
-        next(case for case in cases if case.name == "guarded_slice"),
-        next(case for case in cases if case.name == "boundary_countermodel"),
-    ]
+    if compiler_vcs is not None:
+        guarded_vc, weakened_vc = compiler_vcs
+        selected = [
+            ("compiler_slice_guarded", guarded_vc, "proved", 0),
+            ("compiler_slice_weak", weakened_vc, "countermodel", 1),
+        ]
+    else:
+        selected = [
+            (
+                "guarded_slice",
+                next(case for case in cases if case.name == "guarded_slice").vc,
+                "proved",
+                0,
+            ),
+            (
+                "boundary_countermodel",
+                next(
+                    case
+                    for case in cases
+                    if case.name == "boundary_countermodel"
+                ).vc,
+                "countermodel",
+                1,
+            ),
+        ]
     env = os.environ.copy()
     env["RFC12_Z3"] = solver.binary
-    for index, case in enumerate(selected):
+    for index, (name, vc, expected_status, expected_exit) in enumerate(selected):
         case_dir = out_dir / f"case-{index}"
         case_dir.mkdir(parents=True, exist_ok=True)
         vc_path = case_dir / "vc.json"
         vc_path.write_text(
-            json.dumps(case.vc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            json.dumps(vc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
         process = subprocess.run(
@@ -1179,35 +1352,44 @@ def _check_solver_runner(
             text=True,
             timeout=solver.timeout + 15.0,
         )
-        if process.returncode != case.expected_exit_code:
+        if process.returncode != expected_exit:
             return IntegrationCheck(
                 "solver_runner",
                 True,
                 True,
                 False,
-                f"{case.name}: expected exit {case.expected_exit_code}, "
+                f"{name}: expected exit {expected_exit}, "
                 f"got {process.returncode}: {process.stderr.strip()}",
             )
         records = _find_result_records(case_dir / "out")
-        matching = [record for record in records if record.get("vc_id") == case.vc["id"]]
-        if matching:
-            for result in matching:
-                validate_result_v1(result)
-                if result["status"] != case.expected_status:
-                    return IntegrationCheck(
-                        "solver_runner",
-                        True,
-                        True,
-                        False,
-                        f"{case.name}: expected {case.expected_status}, "
-                        f"got {result['status']}",
-                    )
+        matching = [record for record in records if record.get("vc_id") == vc["id"]]
+        if not matching:
+            return IntegrationCheck(
+                "solver_runner",
+                True,
+                True,
+                False,
+                f"{name}: CLI did not publish a ResultV1 record",
+            )
+        for result in matching:
+            validate_result_evidence(result, vc)
+            if result["status"] != expected_status:
+                return IntegrationCheck(
+                    "solver_runner",
+                    True,
+                    True,
+                    False,
+                    f"{name}: expected {expected_status}, "
+                    f"got {result['status']}",
+                )
     return IntegrationCheck(
         "solver_runner",
         True,
         True,
         True,
-        "CLI reproduced expected positive and negative exit codes",
+        "CLI reproduced compiler-derived positive and negative verdicts"
+        if compiler_vcs is not None
+        else "CLI reproduced expected positive and negative exit codes",
     )
 
 
@@ -1217,11 +1399,22 @@ def run_integration_checks(
     out_dir: Path,
 ) -> list[IntegrationCheck]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    kir_check, compiler_vcs = _check_kir_vc(solver, out_dir / "kir_vc")
     return [
         _check_trace_ingest(),
-        _check_kir_vc(),
-        _check_vc_backends(cases, solver, out_dir / "vc_backends"),
-        _check_solver_runner(cases, solver, out_dir / "solver_runner"),
+        kir_check,
+        _check_vc_backends(
+            cases,
+            solver,
+            out_dir / "vc_backends",
+            compiler_vcs,
+        ),
+        _check_solver_runner(
+            cases,
+            solver,
+            out_dir / "solver_runner",
+            compiler_vcs,
+        ),
     ]
 
 

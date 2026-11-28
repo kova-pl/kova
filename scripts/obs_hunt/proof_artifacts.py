@@ -1546,6 +1546,22 @@ def is_cacheable_result(
     return True
 
 
+def validate_result_evidence(
+    result: Mapping[str, Any],
+    vc: Mapping[str, Any],
+) -> None:
+    """Validate a result and its conclusive evidence against its obligation."""
+
+    validate_vc_v1(vc)
+    validate_result_v1(result)
+    if result["vc_id"] != vc["id"]:
+        _fail("ResultV1.vc_id", f"does not match VCV1.id {vc['id']!r}")
+    if result["scope"] != vc["scope"]:
+        _fail("ResultV1.scope", f"does not match VCV1.scope {vc['scope']!r}")
+    if result["status"] in {"proved", "countermodel", "witness", "no_witness_within_bound", "infeasible"}:
+        _validate_conclusive_evidence(result, vc)
+
+
 def build_proof_artifact(
     vc: Mapping[str, Any],
     result: Mapping[str, Any],
@@ -2203,6 +2219,7 @@ __all__ = [
     "validate_proved_dependencies",
     "validate_record",
     "validate_result_v1",
+    "validate_result_evidence",
     "validate_solver_identity",
     "validate_source_map",
     "validate_trace_v1",
