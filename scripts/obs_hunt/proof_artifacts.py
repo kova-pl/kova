@@ -923,12 +923,12 @@ def _canonical_conjuncts(
     return split(canonical)
 
 
-def _proof_establishes_premise(
+def _proof_premise_requirements(
     artifact: Mapping[str, Any],
     premise: Mapping[str, Any],
     vc: Mapping[str, Any],
     dependency: Mapping[str, Any],
-) -> None:
+) -> tuple[tuple[str, str], ...]:
     validate_proof_artifact(artifact)
     proof_vc = artifact["vc"]
     result = artifact["result"]
@@ -992,16 +992,7 @@ def _proof_establishes_premise(
                 f"dependency {premise['ref']!r} changes the sort of {name!r}",
             )
 
-    parent_assumptions = {canonical_json(["bool", True])}
-    for item in vc["premises"]:
-        if item["id"] == premise["id"] or item["basis"] == "observation":
-            continue
-        if item["basis"] == "proved" and item["ref"] == premise["ref"]:
-            continue
-        parent_assumptions.update(
-            _canonical_conjuncts(item["expr"], parent_symbols, "premise")
-        )
-
+    requirements: list[tuple[str, str]] = []
     for proof_premise in proof_vc["premises"]:
         if proof_premise["basis"] == "observation":
             _fail(
@@ -1014,13 +1005,8 @@ def _proof_establishes_premise(
             proof_symbols,
             f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
         )
-        for term in proof_terms:
-            if term not in parent_assumptions:
-                _fail(
-                    f"VCV1.premises[{premise['id']}]",
-                    f"dependency {premise['ref']!r} relies on an unestablished "
-                    f"{proof_premise['basis']!r} assumption",
-                )
+        requirements.extend((proof_premise["basis"], term) for term in proof_terms)
+    return tuple(requirements)
 
 
 def validate_proved_dependencies(
@@ -1031,6 +1017,15 @@ def validate_proved_dependencies(
 
     validate_vc_v1(vc)
     normalized = _normalize_dependencies(dependencies)
+    symbols = vc["symbols"]
+    established = {canonical_json(["bool", True])}
+    for item in vc["premises"]:
+        if item["basis"] in {"semantics", "path", "contract"}:
+            established.update(
+                _canonical_conjuncts(item["expr"], symbols, "premise")
+            )
+
+    unresolved: dict[str, tuple[Mapping[str, Any], tuple[tuple[str, str], ...]]] = {}
     for premise in vc["premises"]:
         if premise["basis"] != "proved":
             continue
@@ -1058,7 +1053,30 @@ def validate_proved_dependencies(
                 f"VCV1.premises[{premise['id']}]",
                 f"proved premise {dependency_ref!r} does not resolve to a proof artifact",
             )
-        _proof_establishes_premise(artifact, premise, vc, dependency)
+        requirements = _proof_premise_requirements(artifact, premise, vc, dependency)
+        unresolved[premise["id"]] = (premise, requirements)
+
+    # An unresolved proof cannot contribute assumptions to any other proof.
+    while unresolved:
+        pending = len(unresolved)
+        for premise_id, (premise, requirements) in list(unresolved.items()):
+            if all(term in established for _, term in requirements):
+                established.update(
+                    _canonical_conjuncts(
+                        premise["expr"],
+                        symbols,
+                        f"premise[{premise_id}]",
+                    )
+                )
+                del unresolved[premise_id]
+        if len(unresolved) == pending:
+            premise, requirements = next(iter(unresolved.values()))
+            basis = next(basis for basis, term in requirements if term not in established)
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} has an unestablished {basis!r} "
+                "assumption (cyclic or unresolved proved premises)",
+            )
 
 
 def canonical_json(value: Any) -> str:

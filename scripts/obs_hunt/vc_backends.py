@@ -595,47 +595,14 @@ def _conjunctive_terms(expr: Expr) -> tuple[Expr, ...]:
     return (expr,)
 
 
-def _established_dependency_premises(
-    checked: ValidatedVC,
-    *,
-    excluded_premise_id: str,
-    excluded_proof_ref: str,
-) -> set[Expr]:
-    established: set[Expr] = {("bool", True)}
-    for premise in checked.premises:
-        if premise.id == excluded_premise_id or premise.basis == "observation":
-            continue
-        if premise.basis == "proved" and premise.ref == excluded_proof_ref:
-            continue
-        established.update(_conjunctive_terms(premise.expr))
-    return established
-
-
-def _check_dependency_premises_established(
+def _dependency_premise_requirements(
     dependency: ValidatedVC,
-    checked: ValidatedVC,
-    premise: Premise,
-    path: str,
-) -> None:
-    established = _established_dependency_premises(
-        checked,
-        excluded_premise_id=premise.id,
-        excluded_proof_ref=premise.ref,
+) -> tuple[tuple[int, Premise, Expr], ...]:
+    return tuple(
+        (index, required, term)
+        for index, required in enumerate(dependency.premises)
+        for term in _conjunctive_terms(required.expr)
     )
-    for index, required in enumerate(dependency.premises):
-        if required.basis == "path":
-            continue
-        if required.basis == "observation":
-            _fail(
-                f"proof dependency uses inapplicable {required.basis!r} assumption",
-                f"{path}.vc.premises[{index}]",
-            )
-        if any(term not in established for term in _conjunctive_terms(required.expr)):
-            _fail(
-                "proof dependency requires an unestablished "
-                f"{required.basis!r} premise {required.id!r}",
-                f"{path}.vc.premises[{index}]",
-            )
 
 
 def _check_proof_dependency_context(
@@ -672,12 +639,6 @@ def _check_proof_dependency_context(
             "proof dependency does not bind the exact premise expression",
             path,
         )
-    _check_dependency_premises_established(
-        dependency,
-        checked,
-        premise,
-        path,
-    )
 
 
 def _resolve_proved_dependency(
@@ -740,25 +701,46 @@ def _validate_proved_premises(
     proof_registry: Mapping[str, Any] | None,
     proof_stack: tuple[str, ...],
 ) -> None:
-    proved_premises = [
-        (index, premise)
-        for index, premise in enumerate(checked.premises)
-        if premise.basis == "proved"
-    ]
-    for index, premise in proved_premises:
+    established: set[Expr] = {("bool", True)}
+    unresolved: dict[int, tuple[Premise, tuple[tuple[int, Premise, Expr], ...]]] = {}
+    for index, premise in enumerate(checked.premises):
+        if premise.basis in {"semantics", "path", "contract"}:
+            established.update(_conjunctive_terms(premise.expr))
+        if premise.basis != "proved":
+            continue
         path = f"$.premises[{index}]"
         if proof_registry is None:
             _fail(
                 f"unresolved 'proved' dependency {premise.ref!r}",
                 f"{path}.ref",
             )
-        _resolve_proved_dependency(
+        dependency = _resolve_proved_dependency(
             checked,
             premise,
             proof_registry=proof_registry,
             proof_stack=proof_stack,
             path=path,
         )
+        unresolved[index] = (premise, _dependency_premise_requirements(dependency))
+
+    # Admit siblings only after all of their assumptions have been established.
+    while unresolved:
+        pending = len(unresolved)
+        for index, (premise, requirements) in list(unresolved.items()):
+            if all(term in established for _, _, term in requirements):
+                established.update(_conjunctive_terms(premise.expr))
+                del unresolved[index]
+        if len(unresolved) == pending:
+            index, (_, requirements) = next(iter(unresolved.items()))
+            required_index, required, _ = next(
+                item for item in requirements if item[2] not in established
+            )
+            _fail(
+                "proof dependency has an unestablished "
+                f"{required.basis!r} premise {required.id!r} "
+                "(cyclic or unresolved proved premises)",
+                f"$.premises[{index}].dependency.vc.premises[{required_index}]",
+            )
 
 
 def validate_vc(
