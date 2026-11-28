@@ -37,6 +37,7 @@ import std.http.h2_connection.{
     H2Settings,
     H2StreamState,
     H2Window,
+    append_bytes,
     destroy_events,
     encode_frame,
     encode_frame_bytes,
@@ -1301,6 +1302,53 @@ fn test_partial_settings_preserve_values() -> void {
     headers.destroy()
 }
 
+fn test_repeated_settings() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let fields = request_headers("/evicted-by-repeated-settings")
+    let _ = try client.open_stream(fields)
+    let initial = try client.take_output()
+    defer initial.destroy()
+    destroy_events(try server.feed(initial))
+
+    let settings = try encode_settings(H2Settings.defaults().with_header_table_size(0))
+    defer settings.destroy()
+    let restore = try encode_settings(H2Settings.defaults().with_header_table_size(4096))
+    defer restore.destroy()
+    try append_bytes(settings, restore)
+    let frame = frame_bytes(H2_FRAME_SETTINGS, 0, 0, settings)
+    defer frame.destroy()
+    destroy_events(try client.feed(frame))
+    require_eq("peer table size ends at 4096", client.peer_settings().header_table_size, 4096)
+
+    let _ = try client.open_stream(fields)
+    let result = try client.take_output()
+    defer result.destroy()
+    let mut reader = Wire { bytes: result, offset: 0 }
+    let ack = reader.next_frame() orelse { require(
+        "repeated SETTINGS ACK",
+        false,
+    ); return Ok(void) }
+    defer ack.destroy()
+    require(
+        "repeated SETTINGS ACK precedes headers",
+        ack.kind == H2_FRAME_SETTINGS && ack.flags == H2_FLAG_ACK,
+    )
+    let headers = reader.next_frame() orelse { require(
+        "headers after repeated SETTINGS",
+        false,
+    ); return Ok(void) }
+    defer headers.destroy()
+    require_eq("minimum table size encoded first", (headers.payload.at(0) orelse 0) as i64, 32)
+    require_eq("final table size update follows", (headers.payload.at(1) orelse 0) as i64, 63)
+    require_eq("final table size prefix tail", (headers.payload.at(2) orelse 0) as i64, 225)
+    require_eq("final table size suffix", (headers.payload.at(3) orelse 0) as i64, 31)
+    require("evicted field must be encoded again", headers.length > 8)
+    return Ok(void)
+}
+
 fn test_frame_and_stream_id_errors() -> void {
     let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
     defer client.destroy()
@@ -1876,6 +1924,7 @@ fn main() -> void {
     test_queued_trailers() catch |_| { require("queued trailers exchange", false) }
     test_initial_window_delta()
     test_partial_settings_preserve_values()
+    test_repeated_settings() catch |_| { require("repeated SETTINGS exchange", false) }
     test_frame_and_stream_id_errors()
     test_idle_data_and_priority_size()
     test_receive_flow_control()

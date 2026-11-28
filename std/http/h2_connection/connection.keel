@@ -644,7 +644,20 @@ impl H2Connection {
             try connection_push_event(events, H2Event.SettingsAck)
             return Ok(void)
         }
-        let incoming = try decode_settings(payload, self.role)
+        try validate_settings_payload(payload)
+        let mut offset = 0
+        while offset < payload.len() {
+            try self.apply_peer_setting(try decode_setting(payload, offset, self.role))
+            offset += 6
+        }
+        self.peer_settings_received = true
+        self.expect_peer_settings = false
+        try connection_push_event(events, H2Event.Settings(self.peer_settings))
+        let ack = Bytes.create() catch |_| { return Err(h2_out_of_memory()) }
+        return self.queue_ack(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, ack)
+    }
+
+    fn apply_peer_setting(mut self, incoming: H2Settings) -> Result[void, H2Error] {
         let merged = merge_settings(self.peer_settings, incoming)
         if incoming.is_present(H2_SETTING_HEADER_TABLE_SIZE_BIT) {
             try self.codec.apply_peer_table_size(incoming.header_table_size)
@@ -664,11 +677,6 @@ impl H2Connection {
             }
         }
         self.peer_settings = merged
-        self.peer_settings_received = true
-        self.expect_peer_settings = false
-        try connection_push_event(events, H2Event.Settings(merged))
-        let ack = Bytes.create() catch |_| { return Err(h2_out_of_memory()) }
-        try self.queue_ack(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, ack)
         return Ok(void)
     }
 
