@@ -6,11 +6,13 @@ from bisect import bisect_right
 import hashlib
 import json
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 
 TABLES_JSON = "unicode16_tables.json"
+TABLES_HEADER = "unicode16_tables.h"
 OUTPUT_MANIFEST = "unicode16_manifest.json"
+REQUIRED_TABLE_ARTIFACTS = frozenset({TABLES_JSON, TABLES_HEADER})
 CODE_POINT_LIMIT = 0x110000
 GENERAL_CATEGORY_GROUPS = {
     "C": frozenset({"Cc", "Cf", "Cn", "Co", "Cs"}),
@@ -46,6 +48,47 @@ def _digest_lines(entries: Iterable[tuple[str, str]]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _artifact_records(manifest: dict[str, Any]) -> dict[str, tuple[str, int]]:
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise Unicode16LookupError("manifest artifacts must be an array")
+    records: dict[str, tuple[str, int]] = {}
+    for index, artifact in enumerate(artifacts):
+        if not isinstance(artifact, dict):
+            raise Unicode16LookupError(f"manifest artifacts[{index}] must be an object")
+        name = artifact.get("path")
+        if not isinstance(name, str) or not name:
+            raise Unicode16LookupError(
+                f"manifest artifacts[{index}].path must be a non-empty string"
+            )
+        if name not in REQUIRED_TABLE_ARTIFACTS:
+            raise Unicode16LookupError(f"unexpected manifest artifact: {name!r}")
+        if name in records:
+            raise Unicode16LookupError(f"duplicate manifest artifact: {name!r}")
+        digest = artifact.get("sha256")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise Unicode16LookupError(
+                f"manifest artifact {name!r} has invalid SHA-256"
+            )
+        size = artifact.get("bytes")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise Unicode16LookupError(
+                f"manifest artifact {name!r} has invalid byte size"
+            )
+        records[name] = (digest, size)
+
+    missing = sorted(REQUIRED_TABLE_ARTIFACTS - records.keys())
+    if missing:
+        raise Unicode16LookupError(
+            "manifest is missing required table artifacts: " + ", ".join(missing)
+        )
+    return records
+
+
 def _range_index(ranges: Sequence[Sequence[object]]) -> tuple[list[int], list[Sequence[object]]]:
     ordered = sorted(ranges, key=lambda item: int(item[0]))
     return [int(item[0]) for item in ordered], ordered
@@ -57,27 +100,49 @@ class Unicode16Tables:
     def __init__(self, directory: Path | str, *, verify_digest: bool = True) -> None:
         self.directory = Path(directory).resolve()
         try:
-            self.document = json.loads(
-                (self.directory / TABLES_JSON).read_text(encoding="utf-8")
-            )
+            manifest_payload = (self.directory / OUTPUT_MANIFEST).read_bytes()
             self.manifest = json.loads(
-                (self.directory / OUTPUT_MANIFEST).read_text(encoding="utf-8")
+                manifest_payload.decode("utf-8")
             )
-        except (OSError, json.JSONDecodeError) as error:
+            if not isinstance(self.manifest, dict):
+                raise Unicode16LookupError("manifest must contain an object")
+            if self.manifest.get("format") != "kovar.unicode16.manifest":
+                raise Unicode16LookupError("unexpected manifest format")
+
+            records = _artifact_records(self.manifest)
+            payloads: dict[str, bytes] = {}
+            digests: dict[str, str] = {}
+            for name in (TABLES_JSON, TABLES_HEADER):
+                payload = (self.directory / name).read_bytes()
+                digest = hashlib.sha256(payload).hexdigest()
+                expected_digest, expected_size = records[name]
+                if digest != expected_digest:
+                    raise Unicode16LookupError(f"artifact SHA-256 mismatch: {name}")
+                if len(payload) != expected_size:
+                    raise Unicode16LookupError(f"artifact size mismatch: {name}")
+                payloads[name] = payload
+                digests[name] = digest
+
+            self._dataset_sha256 = _digest_lines(digests.items())
+            if verify_digest:
+                expected = self.manifest.get("dataset_sha256")
+                if self._dataset_sha256 != expected:
+                    raise Unicode16LookupError(
+                        "dataset SHA-256 mismatch: "
+                        f"expected {expected}, got {self._dataset_sha256}"
+                    )
+
+            self.document = json.loads(payloads[TABLES_JSON].decode("utf-8"))
+        except Unicode16LookupError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise Unicode16LookupError(f"cannot load Unicode 16 tables: {error}") from error
+        if not isinstance(self.document, dict):
+            raise Unicode16LookupError("tables must contain an object")
         if self.document.get("format") != "kovar.unicode16.tables":
             raise Unicode16LookupError("unexpected tables format")
-        if self.manifest.get("format") != "kovar.unicode16.manifest":
-            raise Unicode16LookupError("unexpected manifest format")
         if self.document.get("unicode_version") != "16.0.0":
             raise Unicode16LookupError("tables are not Unicode 16.0.0")
-        if verify_digest:
-            actual = self.recompute_dataset_digest()
-            expected = self.manifest.get("dataset_sha256")
-            if actual != expected:
-                raise Unicode16LookupError(
-                    f"dataset SHA-256 mismatch: expected {expected}, got {actual}"
-                )
 
         self.properties: dict[str, dict[str, object]] = self.document["properties"]
         self.binary_properties: dict[str, list[list[int]]] = self.document[
@@ -151,20 +216,11 @@ class Unicode16Tables:
 
     @property
     def dataset_sha256(self) -> str:
-        return str(self.manifest["dataset_sha256"])
+        return self._dataset_sha256
 
     def recompute_dataset_digest(self) -> str:
-        entries: list[tuple[str, str]] = []
-        for artifact in self.manifest.get("artifacts", []):
-            name = artifact["path"]
-            payload = (self.directory / name).read_bytes()
-            digest = hashlib.sha256(payload).hexdigest()
-            if digest != artifact["sha256"]:
-                raise Unicode16LookupError(f"artifact SHA-256 mismatch: {name}")
-            if len(payload) != artifact["bytes"]:
-                raise Unicode16LookupError(f"artifact size mismatch: {name}")
-            entries.append((name, digest))
-        return _digest_lines(entries)
+        """Return the digest of the table artifacts loaded and verified at open."""
+        return self._dataset_sha256
 
     def canonical_property(self, name: str) -> str:
         if not isinstance(name, str):

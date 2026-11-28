@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 sys.dont_write_bytecode = True
@@ -247,6 +248,58 @@ class Unicode16Acceptance(unittest.TestCase):
         self.assertTrue(all(manifest == manifests[0] for manifest in manifests))
         self.assertEqual(self.tables.dataset_sha256, expected)
         self.assertEqual(self.tables.recompute_dataset_digest(), expected)
+
+    def test_lookup_reads_each_table_artifact_once(self) -> None:
+        source = self.generated["primary"][0].resolve()
+        counts = {name: 0 for name in OUTPUT_NAMES}
+        original_read_bytes = Path.read_bytes
+        original_read_text = Path.read_text
+
+        def tracked_read_bytes(path: Path) -> bytes:
+            if path.parent.resolve() == source:
+                counts[path.name] += 1
+            return original_read_bytes(path)
+
+        def tracked_read_text(path: Path, *args: object, **kwargs: object) -> str:
+            if path.parent.resolve() == source:
+                counts[path.name] += 1
+            return original_read_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "read_bytes", tracked_read_bytes),
+            mock.patch.object(Path, "read_text", tracked_read_text),
+        ):
+            tables = Unicode16Tables(source)
+
+        self.assertEqual(counts, {name: 1 for name in OUTPUT_NAMES})
+        self.assertEqual(tables.dataset_sha256, self.fixture["dataset_sha256"])
+
+    def test_lookup_requires_header_and_json_artifact_entries(self) -> None:
+        for missing in ("unicode16_tables.h", "unicode16_tables.json"):
+            with self.subTest(missing=missing):
+                directory = self.temp / f"missing-{missing.replace('.', '-')}"
+                shutil.copytree(self.generated["primary"][0], directory)
+                for path in directory.iterdir():
+                    path.chmod(0o644)
+                manifest_path = directory / "unicode16_manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["artifacts"] = [
+                    artifact
+                    for artifact in manifest["artifacts"]
+                    if artifact["path"] != missing
+                ]
+                manifest["dataset_sha256"] = digest_lines(
+                    [
+                        (artifact["path"], artifact["sha256"])
+                        for artifact in manifest["artifacts"]
+                    ]
+                )
+                manifest_path.write_text(
+                    json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(Unicode16LookupError):
+                    Unicode16Tables(directory)
 
     def test_code_point_edge_fixtures(self) -> None:
         for entry in self.fixture["code_points"]:
