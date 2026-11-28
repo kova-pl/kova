@@ -838,6 +838,9 @@ add_test(NAME kovar_bridge_driver_build
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_driver.py"
             "${_kovar_public_exe}")
 set_tests_properties(kovar_bridge_driver_build PROPERTIES TIMEOUT 120)
+if(UNIX)
+    add_test(NAME kovar_bridge_installer COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_install.sh")
+endif()
 add_test(NAME keelc_stage1_mut_writeback COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/v1_p0_s0_mvs.keel" --sanitize=mem)
 
@@ -898,6 +901,8 @@ add_executable(keelc_build_system_tests tests/test_build_system.cpp)
 target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
 keel_enable_warnings(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+# This suite enforces a wall-clock budget for binary metadata loading.
+set_tests_properties(keelc_build_system_tests PROPERTIES RUN_SERIAL TRUE)
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME keelc_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
@@ -1086,6 +1091,10 @@ set_tests_properties(keelc_cgu_codegen_tests keelc_global_cache_tests
     PROPERTIES ENVIRONMENT "${_keel_cache_test_env};KEEL_IO_PROFILE=local-nvme")
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_tests_properties(keelc_build_system_native PROPERTIES ENVIRONMENT "${_keel_cache_test_env}")
+    add_test(NAME keelc_cache_v2_stress
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cache_v2/test_cache_v2_stress.py"
+                "${_keel_public_exe}")
+    set_tests_properties(keelc_cache_v2_stress PROPERTIES TIMEOUT 300 ENVIRONMENT "${_keel_cache_test_env}")
 endif()
 
 add_executable(keelc_dwarf_debug_tests tests/test_dwarf_debug.cpp)
