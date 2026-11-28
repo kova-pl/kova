@@ -1,7 +1,13 @@
 # Stage-0 C++ Frontend Retirement
 
-> **Status**: Phase 1 completed with the Stage-0-free default in `v0.2.0`. The legacy compiler remains available for source bootstrap and parity tests.
-> **Scope**: `stage1/`, `src/frontend/`, `src/sema/`, `src/ir/`, `keel_build`, and the Stage-0 bootstrap path
+> **Status**: Milestone 5 completed for `v0.3.0`. The C++ Stage-0 frontend,
+> semantic checker, comptime evaluator, and lowerer are archived under
+> `archive/stage0/` for one release cycle and no longer have build targets.
+> **Scope**: `stage1/`, the retained KIR backend, `keel_build`, and the archived
+> Stage-0 tree
+
+Historical Stage-0 commands retained below document the retirement process and
+are no longer supported build modes.
 
 ---
 
@@ -11,13 +17,11 @@ The freeze starts at the Architecture Ablation Report §6 baseline, `8cb2111`.
 All new language and UI features target Stage-1 exclusively, including syntax,
 type checking, lowering, diagnostics, formatting, and tooling support.
 
-- Preserve the seed language and formatter in `src/{frontend,sema,ir}/` and
-  the corresponding headers. Limit changes there to fixes that keep the
-  frozen seed able to compile Stage-1.
-- Use `keelc-bootstrap` for a source cold start and seed verification.
-  Configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEEL_LEGACY_STAGE0=ON` for this mode.
-  To build Stage-1 with a prebuilt compiler, configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF`
-  and `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc`. Verify the Stage-2/Stage-3 fixed
+- The seed language and formatter formerly preserved in `src/{frontend,sema,ir}/`
+  and the corresponding headers are now read-only under `archive/stage0/`.
+- Use the default `-DKEEL_BOOTSTRAP_FROM_SEED=ON` KIR seed path. To build Stage-1
+  with a prebuilt compiler, configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF` and
+  `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc`. Verify the Stage-2/Stage-3 fixed
   point when replacing a seed.
 - Use Stage-1 snapshots as the source of semantic body facts. Stage-1 emits
   calls, context uses, manager scopes and retention edges, allocation sites,
@@ -81,8 +85,8 @@ Key formatter files:
   `KEELFMT1\n` for success and `KEELFMTE1\n` for errors.
 
 Public `keelc` uses the Stage-1 formatter for both CLI and LSP formatting.
-The C++ fallback in `src/driver/fmt_tool.hpp` and `src/driver/lsp.hpp` is
-compiled into the optional `keelc-bootstrap` driver.
+The historical C++ formatter fallback was removed from `src/driver/fmt_tool.hpp`
+and `src/driver/lsp.hpp` when Stage-0 was archived.
 
 ---
 
@@ -95,29 +99,20 @@ self-linking. The relevant direct link edges are:
 ```text
 keelc-seed-boot -> keel_host_driver
 keel_host_driver -> keel_codegen keel_build keel_obs
-keel_codegen -> keel_ir_analysis keel_build keel_rt
+keel_codegen -> keel_kir_analysis keel_build keel_rt
 keel_build -> keel_common
-keel_ir_analysis -> keel_common
-
-# KEEL_LEGACY_STAGE0=ON
-keelc-bootstrap -> keel_driver
-keel_driver -> keel_codegen keel_build keel_ir keel_comptime keel_obs
-keel_ir -> keel_ir_analysis keel_sema
-keel_sema -> keel_frontend keel_build
-keel_comptime -> keel_frontend
-keel_frontend -> keel_common
+keel_kir_analysis -> keel_common
 ```
 
 | Boundary | Implementation |
 | :--- | :--- |
 | Build readers | `keel_build` uses independent readers for manifests, dependency data, imports, and `build_cfg`. |
-| Driver and tooling | `keel_host_driver` compiles with `KEEL_HOST_ONLY=1`. Stage-1 supplies parsing, semantic snapshots, and formatting. The private `keel_driver` builds the Stage-0 loader and tool fallbacks and links the legacy evaluator, checker, and lowerer. |
+| Driver and tooling | `keel_host_driver` is the only driver target. Stage-1 supplies parsing, semantic snapshots, and formatting. |
 | JSON | `keel::common::Json` and `JsonReader` serve the Stage-1 bridge, build metadata, and tooling. |
-| KIR and C ABI | `include/keel/kir/` owns the shared type pool, pattern plans, IR, and analysis declarations. The LLVM backend API forward-declares the KIR module and type pool. The AST adapter for C header emission is private to the Stage-0 driver. |
+| KIR and C ABI | `include/keel/kir/` owns the shared type pool, pattern plans, and IR; the retained analysis lives in `include/keel/codegen/kir_analysis.hpp` and `src/codegen/kir_analysis.cpp`. The LLVM backend API forward-declares the KIR module and type pool. |
 
 The host driver, build library, codegen, and KIR analysis compile without
-`keel/frontend/`, `keel/sema/`, or `keel/ir/` headers. Stage-0 still consumes
-the shared metadata through compatibility headers. The C++ backend reads
+`keel/frontend/`, `keel/sema/`, or `keel/ir/` headers. The C++ backend reads
 textual KIR into the shared model, which remains in use until pure-Keel LLVM
 IR emission replaces that path.
 
@@ -257,12 +252,12 @@ Do not delete source until all gates are green:
 
 - [x] All production callers in Section 2 use Stage-1, standalone host
   readers, or retained KIR backend utilities.
-- [ ] `keelc-bootstrap` is no longer needed to produce a release from the
+- [x] `keelc-bootstrap` is no longer needed to produce a release from the
   published bootstrap archive.
-- [ ] Stage-1 to Stage-2 to Stage-3 KIR/object outputs are byte-identical.
-- [ ] Full `ctest` is green.
-- [ ] LSP test is `13/13 PASS`.
-- [ ] Formatter corpus parity and idempotency are green.
+- [x] Stage-1 to Stage-2 to Stage-3 KIR/object outputs are byte-identical.
+- [x] Full `ctest` is green.
+- [x] LSP test is `13/13 PASS`.
+- [x] Formatter corpus parity and idempotency are green.
 - [ ] Release bootstrap checksum verification is green on every supported host.
 
 Deletion order:
@@ -270,7 +265,8 @@ Deletion order:
 1. Remove `keel_frontend`, `keel_sema`, and `keel_ir` from self-hosted targets.
    Completed with the host-only response file.
 2. Relocate backend-owned KIR, type, and pattern metadata. Completed under
-   `include/keel/kir/` and `src/kir/`.
+   `include/keel/kir/`, with the retained analysis moved to
+   `include/keel/codegen/kir_analysis.hpp` and `src/codegen/kir_analysis.cpp`.
 3. Remove `keelc-bootstrap` and the C++ formatter fallback from production
    builds; keep `keelc_frontend_tests` only if it still tests retained code.
 4. Move the retired tree to `archive/stage0/` for one release cycle:
