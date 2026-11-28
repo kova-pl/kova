@@ -98,12 +98,12 @@ int main(int argc, char** argv) {
         } else {
             int count = 0;
             args[count++] = argv[0];
+            args[count++] = object;
+            for (int i = first_arg; i < argc; ++i) args[count++] = argv[i];
 #ifndef _WIN32
             args[count++] = "-o";
 #endif
             args[count++] = output;
-            args[count++] = object;
-            for (int i = first_arg; i < argc; ++i) args[count++] = argv[i];
             status = keel_lld_link(0, count, args, error, sizeof error);
             if (status != 0) fprintf(stderr, "keelc-ll-seed-boot: link failed\n%s\n", error);
         }

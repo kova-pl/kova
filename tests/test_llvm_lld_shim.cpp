@@ -280,6 +280,45 @@ void test_native_link(const TestDirectory& dir, const char* launcher, const char
     run(booted, {booted}, 37);
 }
 
+void test_launcher_output_precedence(const TestDirectory& dir, const char* launcher, const char* sdk) {
+    const auto seed = dir.file("output precedence.ll");
+    require(static_cast<bool>(std::ofstream(seed) << native_ir), "write output precedence seed");
+
+    const auto option_override = dir.file("option override.exe");
+    const auto option_booted = dir.file("option booted.exe");
+    auto option_args = native_link_options(sdk);
+#ifdef _WIN32
+    option_args.push_back("/out:" + option_override);
+#else
+    option_args.insert(option_args.end(), {"-o", option_override});
+#endif
+    std::vector<llvm::StringRef> option_launcher{launcher, seed, option_booted, "--link-args"};
+    for (const auto& option : option_args) option_launcher.push_back(option);
+    run(launcher, option_launcher, 0);
+    require(std::filesystem::exists(option_booted), "--link-args overrode the requested output");
+    require(!std::filesystem::exists(option_override), "--link-args wrote the overridden output");
+    run(option_booted, {option_booted}, 37);
+
+    const auto response_override = dir.file("response override.exe");
+    const auto response_booted = dir.file("response booted.exe");
+    const auto response = dir.file("output precedence.rsp");
+    auto response_args = native_link_options(sdk);
+#ifdef _WIN32
+    response_args.push_back("/out:" + response_override);
+#else
+    response_args.insert(response_args.end(), {"-o", response_override});
+#endif
+    std::ofstream rsp(response);
+    for (const auto& option : response_args) rsp << std::quoted(option) << '\n';
+    rsp.close();
+    require(static_cast<bool>(rsp), "write output precedence response file");
+    const auto response_arg = "@" + response;
+    run(launcher, {launcher, seed, response_booted, response_arg}, 0);
+    require(std::filesystem::exists(response_booted), "response file overrode the requested output");
+    require(!std::filesystem::exists(response_override), "response file wrote the overridden output");
+    run(response_booted, {response_booted}, 37);
+}
+
 void test_link_errors() {
     const char* args[] = {"shim test", "--keel-invalid-test-option", "@keel-missing-test-args.rsp"};
     for (int32_t flavor : {0, 1, 2, 3, 4}) {
@@ -303,6 +342,7 @@ int main(int argc, char** argv) {
         test_link_errors();
         test_wasm_link(dir);
         test_native_link(dir, argv[1], argv[2]);
+        test_launcher_output_precedence(dir, argv[1], argv[2]);
         test_link_errors();
         test_wasm_link(dir);
         return 0;
