@@ -606,6 +606,18 @@ fn check_conditional(
         "conditional precedes range",
     )
     expect_body(range_wins, "", "conditional range precedence body")
+
+    let ranged = expect_status(
+        server.handle(request_headers(
+            "GET",
+            "/hello.txt",
+            "If-None-Match: \"other\"\r\nRange: bytes=2-5",
+        )),
+        206,
+        "nonmatching condition serves tagged range",
+    )
+    expect_body(ranged, "2345", "tagged range body")
+    assert_eq(header(ranged, "ETag"), etag)
 }
 
 fn check_ranges(server: FileServer) -> void {
@@ -1244,6 +1256,69 @@ fn check_replaced_file(fs: OsFs, root: String) -> void {
     assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
 }
 
+fn check_changed_file(fs: OsFs, root: String) -> void {
+    let server = FileServer.with_config(fs, FileServerConfig.defaults().with_chunk_bytes(2))
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let body = match server.prepare(request("GET", "/shrink-read.txt"), NeverCancel {}) {
+        Ok(Prepared.Body(value)) => value,
+        _ => {
+            assert_msg(false, "prepare file before same-size overwrite")
+            return
+        },
+    }
+    restore_os_file(fs, "shrink-read.txt", "abcdefghij")
+    let overwritten = body.read_all(NeverCancel {})
+    restore_os_file(fs, "shrink-read.txt", "0123456789")
+    match overwritten {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => { assert_msg(false, "buffered read sent bytes under a stale ETag") },
+    }
+
+    let range_request = request_headers(
+        "GET", "/shrink-stream.txt", "Range: bytes=1-5\r\nIf-None-Match: \"other\"",
+    )
+    let original_range = expect_status(server.handle(range_request), 206, "unchanged tagged range")
+    expect_body(original_range, "12345", "range digest with unaligned chunk boundaries")
+    let ranged_body = match server.prepare(range_request, NeverCancel {}) {
+        Ok(Prepared.Body(value)) => value,
+        _ => {
+            assert_msg(false, "prepare range before same-size overwrite")
+            return
+        },
+    }
+    let capture = Capture.create()
+    let flag = Vec[i64].create()
+    flag.push(0)
+    let sink = RecordSink { capture: capture, cancel_after: 0, cancel: flag }
+    restore_os_file(fs, "shrink-stream.txt", "01234X6789")
+    let changed_range = ranged_body.stream(sink, NeverCancel {})
+    restore_os_file(fs, "shrink-stream.txt", "0123456789")
+    match changed_range {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => { assert_msg(false, "stream completed a range under a stale ETag") },
+    }
+    assert_eq(capture.total_bytes(), 4)
+    capture.destroy()
+    flag.destroy()
+
+    let grow_request = request_headers("GET", "/shrink-read.txt", "Range: bytes=0-1")
+    let grow_body = match server.prepare(grow_request, NeverCancel {}) {
+        Ok(Prepared.Body(value)) => value,
+        _ => {
+            assert_msg(false, "prepare range before file growth")
+            return
+        },
+    }
+    assert_eq(unsafe { truncate(root ++ "/shrink-read.txt", 11) }, 0)
+    let grown = grow_body.read_all(NeverCancel {})
+    assert_eq(unsafe { truncate(root ++ "/shrink-read.txt", 10) }, 0)
+    match grown {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => { assert_msg(false, "range used stale file length after growth") },
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+}
+
 fn check_os_symlinks(root: String) -> void {
     let fs = match OsFs.rooted(root) {
         Ok(value) => value,
@@ -1564,6 +1639,7 @@ fn main() {
     run_suite(os_fs, "os")
     check_buffer_limit(os_fs, root)
     check_replaced_file(os_fs, root)
+    check_changed_file(os_fs, root)
     check_os_symlinks(root)
 
     let embed_fs = match EmbedFs.from_entries(assets()) {

@@ -89,6 +89,11 @@ fn send(server: FileServer, request: HttpRequest, sink: dyn ByteSink,
 
 `FileBody.stream()` reads at most `chunk_bytes` per backend call and checks
 the cancellation token before every read and after every sink write.
+Length comes from the opened file handle. A content ETag uses the SHA-256
+digest of the representation. Buffered reads verify the selected body
+against that digest before returning. Streams check the file length and any
+selected-body digest before writing the final chunk, so a changed file
+cannot complete a response with stale framing or a stale validator.
 `FileServer.stream()` also chunks generated bodies. File handles are closed on
 success, cancellation, sink failure, backend read errors, and premature EOF.
 `FileBody.stream()` and `FileServer.stream()` return
