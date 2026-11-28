@@ -548,3 +548,60 @@ test "gzip one-byte reads leave the active arena unchanged" {
     assert_eq(arena.used(), before)
     assert_eq(gcd_hex(expanded), hex_encode_bytes(source))
 }
+
+test "repeated gzip finalization and close leave the caller's arena unchanged" {
+    let input = gcd_buffer()
+    defer input.destroy()
+    while input.len() < 8192 {
+        input.append_str("gzip repeated finalization payload") catch |_| {
+            assert_msg(false, "test input allocation failed")
+            return
+        }
+    }
+    let source = ByteString.from_bytes(input)
+    let limits = BoundedLimits.new()
+    let wire = gcd_compress(source, limits, 1024) catch |_| {
+        assert_msg(false, "test member compression failed")
+        return
+    }
+    defer wire.destroy()
+
+    let arena = ArenaMgr.create(1048576)
+    defer arena.destroy()
+    let before = arena.used()
+    with (mem: arena) {
+        let mut iteration = 0
+        while iteration < 8 {
+            let mut writer = GzipWriter.create(limits) catch |_| {
+                assert_msg(false, "writer create failed")
+                return
+            }
+            writer.write(source) catch |_| { assert_msg(false, "writer write failed") }
+            writer.finish() catch |_| { assert_msg(false, "writer finish failed") }
+            assert_eq(writer.compressed_bytes(), wire.len())
+            writer.close()
+            assert_msg(arena.used() == before, "gzip writer retained arena memory")
+
+            let mut reader = GzipReader.create(limits) catch |_| {
+                assert_msg(false, "reader create failed")
+                return
+            }
+            reader.feed(ByteString.from_bytes(wire)) catch |_| {
+                assert_msg(false, "reader feed failed")
+            }
+            reader.finish_input() catch |_| { assert_msg(false, "reader finish failed") }
+            assert_eq(reader.expanded_bytes(), source.len())
+            reader.close()
+            assert_msg(arena.used() == before, "gzip reader retained arena memory")
+            iteration += 1
+        }
+        assert_eq(arena.used(), before)
+        let probe = Bytes.with_capacity(64) catch |_| {
+            assert_msg(false, "arena probe allocation failed")
+            return
+        }
+        defer probe.destroy()
+        assert(probe.is_arena_backed())
+        assert(arena.used() > before)
+    }
+}
