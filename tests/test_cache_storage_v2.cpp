@@ -225,11 +225,17 @@ void test_zones(const Commands& cmd) {
         const Environment base_pack("KEEL_BASE_CACHE_DIRS", corrupt_pack);
         const auto repair_hot = cmd.folder / "repair-hot";
         const Environment fresh_hot("KEEL_HOT_CACHE_DIR", repair_hot);
-        const auto repaired = keel::sema::JsonReader(build()).read();
+        const auto repaired_json = build();
+        const auto repaired = keel::sema::JsonReader(repaired_json).read();
         check(repaired.at("cgu_hits").number<uint64_t>().value_or(0) == 3 &&
-              repaired.at("cgu_misses").number<uint64_t>().value_or(0) == 1 &&
-              load(repair_hot / relative_cgu) == cgu_bytes,
-              "sealing a truncated CGU does not turn it into a hit on a fresh hot tier");
+              repaired.at("cgu_misses").number<uint64_t>().value_or(0) == 1,
+              "sealing a truncated CGU does not turn it into a hit on a fresh hot tier: " + repaired_json);
+        const auto rebuilt = repair_hot / relative_cgu;
+        const auto rebuilt_digests = read_cgu_cache_index(fs::path(rebuilt).concat(".digests"));
+        const auto rebuilt_bytes = load(rebuilt);
+        check(!rebuilt_digests.empty() && rebuilt_bytes != "truncated" &&
+              rebuilt_digests.front() == blake3_hex(rebuilt_bytes),
+              "the rebuilt object is backed by its verified digest");
     }
 
     cmd.keel({"cache", "push", "--workspace", "compiler", "--branch", "main", "--client", "writer"});
@@ -353,7 +359,7 @@ void test_atomic_and_hash(const fs::path& root) {
 void test_case_insensitive_import(const Commands& cmd) {
     const auto project = cmd.folder / "case-import";
     write(project / "keel.mod", ".{ name: \"app\" }\n");
-    write(project / "src/main.keel", "package app\nimport helper\nfn main() -> i64 { return helper.value() }\n");
+    write(project / "src/main.keel", "package app\nimport helper.{value}\nfn main() -> i64 { return value() }\n");
     write(project / "src/Helper.keel", "package helper\npub fn value() -> i64 { return 0 }\n");
     if (fs::is_regular_file(project / "src/helper.keel"))
         cmd.keel({"check", project.string()});
