@@ -1,0 +1,888 @@
+//! Generic static file service over a rooted `Fs` capability.
+//!
+//! Path validation runs before any filesystem call. All opens then go through
+//! the backend's rooted `open`, so symlink swaps inside the root fail safely.
+//! Streaming reads are bounded by the configured chunk size and check the
+//! cancellation token between every read and every sink write.
+
+package std.http.file_server
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_hex_lower, fmt_i64, FormatWriter, StringWriter}
+import std.fs.capability.{
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    OpenOptions,
+}
+import std.http.{
+    HttpErr,
+    HttpKeepAliveConn,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseWithHeaders,
+    header_value,
+}
+import std.internal.rt.{keel_bytes_at}
+import std.io.{IoErr, Writer}
+import std.path.components.{PathView}
+import std.task.{is_canceled}
+import std.text.scan.{byte_slice, find_byte_offset, starts_with}
+import std.text.{byte_len, trim_ascii}
+
+import path
+import range
+
+extern "c" fn keel_str_try_value_copy(
+    out: *mut String,
+    data: *u8,
+    length: usize,
+    require_backing: u32,
+) -> bool
+
+pub enum FileServerErr {
+    Canceled,
+    Fs(FsError),
+    Io(IoErr),
+    Http(HttpErr),
+    OutOfMemory,
+}
+
+pub trait CancelToken {
+    fn canceled(self) -> bool
+}
+
+pub struct NeverCancel {}
+
+impl CancelToken for NeverCancel {
+    pub fn canceled(self) -> bool {
+        return false
+    }
+}
+
+pub struct TaskCancel {}
+
+impl CancelToken for TaskCancel {
+    pub fn canceled(self) -> bool {
+        return is_canceled()
+    }
+}
+
+pub trait ByteSink {
+    fn write_chunk(mut self, chunk: ByteBuffer) -> Result[void, FileServerErr]
+}
+
+pub struct WriterSink[W: Writer] {
+    writer: W,
+}
+
+impl[W: Writer] WriterSink[W] {
+    pub fn create(writer: W) -> WriterSink[W] {
+        return WriterSink[W] { writer: writer }
+    }
+}
+
+impl[W: Writer] ByteSink for WriterSink[W] {
+    pub fn write_chunk(mut self, chunk: ByteBuffer) -> Result[void, FileServerErr] {
+        let written = self.writer.write_bytes(chunk) catch |error| {
+            return Err(FileServerErr.Io(error))
+        }
+        if written != chunk.len() {
+            return Err(FileServerErr.Io(IoErr.WriteZero))
+        }
+        return Ok(void)
+    }
+}
+
+pub struct FileServerConfig {
+    pub index_file: String,
+    pub alternate_index_file: String,
+    pub fallback: String,
+    pub chunk_bytes: i64,
+    pub directory_listing: bool,
+    pub max_directory_entries: i64,
+}
+
+impl FileServerConfig {
+    pub fn defaults() -> FileServerConfig {
+        return FileServerConfig {
+            index_file: "index.html",
+            alternate_index_file: "index.htm",
+            fallback: "",
+            chunk_bytes: 65536,
+            directory_listing: true,
+            max_directory_entries: 8192,
+        }
+    }
+
+    pub fn with_index_files(self, primary: String, alternate: String) -> FileServerConfig {
+        return FileServerConfig {
+            index_file: primary,
+            alternate_index_file: alternate,
+            fallback: self.fallback,
+            chunk_bytes: self.chunk_bytes,
+            directory_listing: self.directory_listing,
+            max_directory_entries: self.max_directory_entries,
+        }
+    }
+
+    pub fn with_fallback(self, fallback: String) -> FileServerConfig {
+        return FileServerConfig {
+            index_file: self.index_file,
+            alternate_index_file: self.alternate_index_file,
+            fallback: fallback,
+            chunk_bytes: self.chunk_bytes,
+            directory_listing: self.directory_listing,
+            max_directory_entries: self.max_directory_entries,
+        }
+    }
+
+    pub fn with_chunk_bytes(self, chunk_bytes: i64) -> FileServerConfig {
+        return FileServerConfig {
+            index_file: self.index_file,
+            alternate_index_file: self.alternate_index_file,
+            fallback: self.fallback,
+            chunk_bytes: chunk_bytes,
+            directory_listing: self.directory_listing,
+            max_directory_entries: self.max_directory_entries,
+        }
+    }
+
+    pub fn with_directory_listing(self, enabled: bool) -> FileServerConfig {
+        return FileServerConfig {
+            index_file: self.index_file,
+            alternate_index_file: self.alternate_index_file,
+            fallback: self.fallback,
+            chunk_bytes: self.chunk_bytes,
+            directory_listing: enabled,
+            max_directory_entries: self.max_directory_entries,
+        }
+    }
+}
+
+pub struct FileServer {
+    fs: dyn Fs,
+    config: FileServerConfig,
+}
+
+struct TargetFile {
+    file: File,
+    len: i64,
+    content_type: String,
+}
+
+enum Target {
+    File(TargetFile),
+    Redirect(String),
+    Listing(String),
+    Response(HttpResponseWithHeaders),
+}
+
+pub struct FileBody {
+    fs: dyn Fs,
+    file: File,
+    method: String,
+    start: i64,
+    end: i64,
+    length: i64,
+    status: i64,
+    content_type: String,
+    etag: String,
+    content_range: String,
+    chunk_bytes: i64,
+}
+
+pub struct StreamOutcome {
+    pub status: i64,
+    pub content_type: String,
+    pub content_length: i64,
+    pub body_length: i64,
+    pub extra_headers: String,
+}
+
+pub enum Prepared {
+    Response(HttpResponseWithHeaders),
+    Body(FileBody),
+}
+
+fn server_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn server_reason(status: i64) -> String {
+    return match status {
+        200 => "OK",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn server_plain(status: i64) -> HttpResponseWithHeaders {
+    return HttpResponse.text(
+        status,
+        server_reason(status),
+    ).with_header("X-Content-Type-Options", "nosniff")
+}
+
+fn server_status_for(error: FsError) -> i64 {
+    return match error {
+        FsError.NotFound => 404,
+        FsError.PermissionDenied => 403,
+        FsError.ReadOnly => 403,
+        FsError.PathEscape => 403,
+        FsError.SymlinkEscape => 403,
+        FsError.CrossMount => 403,
+        FsError.Unsupported => 403,
+        FsError.InvalidPath => 400,
+        FsError.InvalidOptions => 400,
+        FsError.InvalidOffset => 416,
+        FsError.InvalidHandle => 500,
+        FsError.NotAFile => 404,
+        FsError.NotADirectory => 404,
+        FsError.AlreadyExists => 409,
+        FsError.DirectoryNotEmpty => 409,
+        FsError.LimitExceeded => 500,
+        FsError.Closed => 500,
+        FsError.Io => 500,
+    }
+}
+
+fn server_fs_response(error: FsError) -> HttpResponseWithHeaders {
+    return server_plain(server_status_for(error))
+}
+
+fn server_method_response() -> HttpResponseWithHeaders {
+    return HttpResponse.text(405, "Method Not Allowed")
+    .with_header("Allow", "GET, HEAD")
+    .header("X-Content-Type-Options", "nosniff")
+}
+
+fn server_bad_request() -> HttpResponseWithHeaders {
+    return server_plain(400)
+}
+
+fn server_not_found() -> HttpResponseWithHeaders {
+    return server_plain(404)
+}
+
+fn server_internal_error() -> HttpResponseWithHeaders {
+    return server_plain(500)
+}
+
+fn server_chunk_bytes(config: FileServerConfig) -> i64 {
+    if config.chunk_bytes <= 0 { return 65536 }
+    if config.chunk_bytes > 1048576 { return 1048576 }
+    return config.chunk_bytes
+}
+
+fn server_dir_limit(config: FileServerConfig) -> i64 {
+    if config.max_directory_entries <= 0 { return 8192 }
+    return config.max_directory_entries
+}
+
+fn server_is_head(method: String) -> bool {
+    return method == "HEAD"
+}
+
+fn server_file_headers(etag: String, content_range: String) -> String {
+    let mut headers = ""
+    if etag != "" {
+        headers = headers ++ "ETag: " ++ etag ++ "\r\n"
+    }
+    headers = headers ++ "Accept-Ranges: bytes\r\n"
+    if content_range != "" {
+        headers = headers ++ "Content-Range: " ++ content_range ++ "\r\n"
+    }
+    return headers
+}
+
+fn server_etag_matches(value: String, etag: String) -> bool {
+    if etag == "" { return false }
+    let text = trim_ascii(value)
+    if text == "*" { return true }
+    let size = byte_len(text)
+    let mut start = 0
+    while start <= size {
+        let end = find_byte_offset(text, ",", start) orelse size
+        let token = trim_ascii(byte_slice(text, start, end))
+        if token == etag { return true }
+        if starts_with(token, "W/") && byte_len(token) > 2 &&
+        byte_slice(token, 2, byte_len(token)) == etag {
+            return true
+        }
+        if end == size { break }
+        start = end + 1
+    }
+    return false
+}
+
+fn server_etag_value(hash: u64, size: i64) -> String {
+    return "\"" ++ fmt_hex_lower(hash as i64) ++ "-" ++ fmt_i64(size) ++ "\""
+}
+
+// HTTP response bodies are `String` values, but assets may contain arbitrary
+// bytes. The runtime copy is length-aware and preserves invalid UTF-8 and NUL.
+fn server_raw_body(bytes: ByteBuffer) -> Result[String, FileServerErr] {
+    if bytes.len() == 0 {
+        return Ok("")
+    }
+    let slot = match Bytes.with_capacity(sizeof[String]()) {
+        Ok(value) => value,
+        Err(_) => { return Err(FileServerErr.OutOfMemory) },
+    }
+    defer slot.destroy()
+    let out = unsafe { slot.as_mut_ptr() as *mut String }
+    let copied = unsafe {
+        keel_str_try_value_copy(out, bytes.as_mut_ptr(), bytes.len() as usize, 0)
+    }
+    if !copied {
+        return Err(FileServerErr.OutOfMemory)
+    }
+    return Ok(unsafe { *out })
+}
+
+fn server_etag(
+    fs: dyn Fs,
+    file: File,
+    size: i64,
+    chunk_bytes: i64,
+    cancel: dyn CancelToken,
+) -> Result[String, FileServerErr] {
+    let mut hash: u64 = 2166136261
+    let mut offset = 0
+    while offset < size {
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        let remaining = size - offset
+        let want = server_min(chunk_bytes, remaining)
+        let chunk = match fs.read_at(file, offset as u64, want) {
+            Ok(value) => value,
+            Err(error) => { return Err(FileServerErr.Fs(error)) },
+        }
+        let received = chunk.len()
+        if received == 0 {
+            chunk.destroy()
+            break
+        }
+        let handle = chunk.runtime_handle()
+        let mut index = 0
+        while index < received {
+            let byte = unsafe { keel_bytes_at(handle, index) } as u64
+            hash = ((hash ^ byte) * 16777619) & 4294967295
+            index += 1
+        }
+        chunk.destroy()
+        offset += received
+    }
+    return Ok(server_etag_value(hash, size))
+}
+
+impl FileBody {
+    pub fn status(self) -> i64 { return self.status }
+
+    pub fn content_type(self) -> String { return self.content_type }
+
+    pub fn content_length(self) -> i64 { return self.length }
+
+    pub fn etag(self) -> String { return self.etag }
+
+    pub fn content_range(self) -> String { return self.content_range }
+
+    pub fn extra_headers(self) -> String {
+        return server_file_headers(self.etag, self.content_range)
+    }
+
+    pub fn close(self) -> void {
+        self.fs.close_file(self.file) catch |_| {}
+    }
+
+    // Read the selected representation into one text body. Streaming callers
+    // should prefer stream() so memory stays bounded.
+    pub fn read_all(self, cancel: dyn CancelToken) -> Result[String, FileServerErr] {
+        defer self.fs.close_file(self.file) catch |_| {}
+        let output = match Bytes.owned_with_capacity(self.length) {
+            Ok(value) => value,
+            Err(_) => { return Err(FileServerErr.OutOfMemory) },
+        }
+        defer output.destroy()
+        let mut offset = self.start
+        while self.length > 0 && offset <= self.end {
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
+            let remaining = self.end - offset + 1
+            let want = server_min(self.chunk_bytes, remaining)
+            let chunk = match self.fs.read_at(self.file, offset as u64, want) {
+                Ok(value) => value,
+                Err(error) => { return Err(FileServerErr.Fs(error)) },
+            }
+            let received = chunk.len()
+            if received == 0 {
+                chunk.destroy()
+                break
+            }
+            output.append_bytes(chunk) catch |_| {
+                chunk.destroy()
+                return Err(FileServerErr.OutOfMemory)
+            }
+            chunk.destroy()
+            offset += received
+        }
+        return server_raw_body(output)
+    }
+
+    // Stream a bounded representation. The handle is closed on success,
+    // cancellation, sink failure, and backend read errors.
+    pub fn stream(
+        self,
+        mut sink: dyn ByteSink,
+        cancel: dyn CancelToken,
+    ) -> Result[i64, FileServerErr] {
+        defer self.fs.close_file(self.file) catch |_| {}
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        if server_is_head(self.method) || self.length <= 0 {
+            return Ok(0)
+        }
+        let mut written = 0
+        let mut offset = self.start
+        while offset <= self.end {
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
+            let remaining = self.end - offset + 1
+            let want = server_min(self.chunk_bytes, remaining)
+            let chunk = match self.fs.read_at(self.file, offset as u64, want) {
+                Ok(value) => value,
+                Err(error) => { return Err(FileServerErr.Fs(error)) },
+            }
+            let received = chunk.len()
+            if received == 0 {
+                chunk.destroy()
+                break
+            }
+            match sink.write_chunk(chunk) {
+                Ok(_) => { chunk.destroy() },
+                Err(error) => {
+                    chunk.destroy()
+                    return Err(error)
+                },
+            }
+            written += received
+            offset += received
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        }
+        return Ok(written)
+    }
+}
+
+impl FileServer {
+    pub fn new [F: Fs](fs: F) -> FileServer {
+        return FileServer { fs: fs, config: FileServerConfig.defaults() }
+    }
+
+    pub fn with_config[F: Fs](fs: F, config: FileServerConfig) -> FileServer {
+        return FileServer { fs: fs, config: config }
+    }
+
+    pub fn from_dyn(fs: dyn Fs) -> FileServer {
+        return FileServer { fs: fs, config: FileServerConfig.defaults() }
+    }
+
+    pub fn from_dyn_with_config(fs: dyn Fs, config: FileServerConfig) -> FileServer {
+        return FileServer { fs: fs, config: config }
+    }
+
+    pub fn capabilities(self) -> FsCapabilities {
+        return self.fs.capabilities()
+    }
+
+    pub fn options(self) -> FileServerConfig {
+        return self.config
+    }
+
+    fn open_file(self, relative: String, len: u64, content_type: String) -> Target {
+        let size = if len > 9223372036854775807 {
+            return Target.Response(server_internal_error())
+        } else {
+            len as i64
+        }
+        let file = match self.fs.open(PathView.posix(relative), OpenOptions.read_only()) {
+            Ok(value) => value,
+            Err(error) => { return Target.Response(server_fs_response(error)) },
+        }
+        return Target.File(TargetFile { file: file, len: size, content_type: content_type })
+    }
+
+    fn try_index(
+        self,
+        relative: String,
+        name: String,
+        cancel: dyn CancelToken,
+    ) -> Result[Option[Target], FileServerErr] {
+        if !is_single_component(name) {
+            return Ok(None)
+        }
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        let candidate = join_relative(relative, name)
+        return match self.fs.metadata(PathView.posix(candidate), false) {
+            Ok(metadata) => {
+                if metadata.kind == FileKind.File {
+                    Ok(Some(self.open_file(candidate, metadata.len, mime_type(candidate))))
+                } else {
+                    Ok(None)
+                }
+            },
+            Err(FsError.NotFound) => Ok(None),
+            Err(FsError.PermissionDenied) => {
+                Ok(Some(Target.Response(server_fs_response(FsError.PermissionDenied))))
+            },
+            Err(FsError.SymlinkEscape) => {
+                Ok(Some(Target.Response(server_fs_response(FsError.SymlinkEscape))))
+            },
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn resolve_directory(
+        self,
+        decoded: RequestPath,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[Target, FileServerErr] {
+        if !decoded.trailing_slash {
+            let mut location = request.path ++ "/"
+            if request.query != "" {
+                location = location ++ "?" ++ request.query
+            }
+            return Ok(Target.Redirect(location))
+        }
+        let candidates: []String = [
+            self.config.index_file,
+            self.config.alternate_index_file,
+            "index.html",
+            "index.htm",
+        ]
+        let mut candidate_index = 0
+        while candidate_index < candidates.len {
+            let found = try self.try_index(decoded.relative, candidates[candidate_index], cancel)
+            match found {
+                Some(value) => { return Ok(value) },
+                None => {},
+            }
+            candidate_index += 1
+        }
+        if self.config.directory_listing {
+            return Ok(Target.Listing(decoded.relative))
+        }
+        return Ok(Target.Response(server_not_found()))
+    }
+
+    fn resolve_fallback(
+        self,
+        cancel: dyn CancelToken,
+    ) -> Result[Target, FileServerErr] {
+        let fallback = match normalize_relative(self.config.fallback) {
+            Some(value) => value,
+            None => { return Ok(Target.Response(server_not_found())) },
+        }
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        match self.fs.metadata(PathView.posix(fallback), false) {
+            Ok(metadata) => {
+                if metadata.kind == FileKind.File {
+                    return Ok(self.open_file(fallback, metadata.len, mime_type(fallback)))
+                }
+                return Ok(Target.Response(server_not_found()))
+            },
+            Err(FsError.NotFound) => { return Ok(Target.Response(server_not_found())) },
+            Err(error) => { return Ok(Target.Response(server_fs_response(error))) },
+        }
+    }
+
+    fn resolve(
+        self,
+        decoded: RequestPath,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[Target, FileServerErr] {
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        match self.fs.metadata(PathView.posix(decoded.relative), false) {
+            Ok(metadata) => {
+                return match metadata.kind {
+                    FileKind.File => Ok(self.open_file(
+                        decoded.relative,
+                        metadata.len,
+                        mime_type(decoded.relative),
+                    )),
+                    FileKind.Directory => self.resolve_directory(decoded, request, cancel),
+                    FileKind.Symlink => Ok(Target.Response(server_not_found())),
+                    FileKind.Other => Ok(Target.Response(server_not_found())),
+                }
+            },
+            Err(FsError.NotFound) => self.resolve_fallback(cancel),
+            Err(error) => Ok(Target.Response(server_fs_response(error))),
+        }
+    }
+
+    fn render_listing(
+        self,
+        relative: String,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[HttpResponseWithHeaders, FileServerErr] {
+        let dir = match self.fs.open_dir(PathView.posix(relative)) {
+            Ok(value) => value,
+            Err(error) => { return Ok(server_fs_response(error)) },
+        }
+        defer self.fs.close_dir(dir) catch |_| {}
+        let mut entries = match self.fs.read_dir(dir, server_dir_limit(self.config)) {
+            Ok(value) => value,
+            Err(error) => { return Ok(server_fs_response(error)) },
+        }
+        defer entries.destroy()
+
+        let mut writer = StringWriter.create()
+        defer writer.close()
+        let escaped_path = html_escape(request.path)
+        writer.write_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of " ++
+            escaped_path ++ "</title></head><body><h1>Index of " ++ escaped_path ++
+            "</h1><ul>") catch |_| { return Err(FileServerErr.OutOfMemory) }
+        if relative != "." {
+            writer.write_str("<li><a href=\"../\">../</a></li>") catch |_| {
+                return Err(FileServerErr.OutOfMemory)
+            }
+        }
+        while true {
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
+            let next = match entries.next() {
+                Ok(value) => value,
+                Err(error) => { return Ok(server_fs_response(error)) },
+            }
+            let entry = match next {
+                Some(value) => value,
+                None => { break },
+            }
+            if entry.kind == FileKind.Symlink || entry.kind == FileKind.Other {
+                continue
+            }
+            let suffix = if entry.kind == FileKind.Directory { "/" } else { "" }
+            let href = request.path ++ percent_encode_segment(entry.name) ++ suffix
+            let label = html_escape(entry.name) ++ suffix
+            writer.write_str("<li><a href=\"" ++ html_escape(href) ++ "\">" ++ label ++ "</a></li>") catch |_| {
+                return Err(FileServerErr.OutOfMemory)
+            }
+        }
+        writer.write_str("</ul></body></html>") catch |_| { return Err(FileServerErr.OutOfMemory) }
+        let body = writer.finish()
+        return Ok(HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: body,
+        }.with_header("X-Content-Type-Options", "nosniff"))
+    }
+
+    fn prepare_file(
+        self,
+        target: TargetFile,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[Prepared, FileServerErr] {
+        let file = target.file
+        errdefer self.fs.close_file(file) catch |_| {}
+        let size = target.len
+        if size < 0 {
+            self.fs.close_file(file) catch |_| {}
+            return Ok(Prepared.Response(server_internal_error()))
+        }
+        let chunk_bytes = server_chunk_bytes(self.config)
+        let etag = try server_etag(self.fs, file, size, chunk_bytes, cancel)
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+
+        let not_modified = match header_value(request.headers, "If-None-Match") {
+            Some(value) => server_etag_matches(value, etag),
+            None => false,
+        }
+        if not_modified {
+            self.fs.close_file(file) catch |_| {}
+            return Ok(Prepared.Response(HttpResponse {
+                status: 304,
+                content_type: "",
+                body: "",
+            }.with_header("ETag", etag).header("Accept-Ranges", "bytes")))
+        }
+
+        let mut status = 200
+        let mut start = 0
+        let mut end = size - 1
+        let mut content_range_header = ""
+        match header_value(request.headers, "Range") {
+            Some(value) => {
+                match parse_range(value, size) {
+                    Ok(value) => {
+                        status = 206
+                        start = value.start
+                        end = value.end
+                        content_range_header = content_range(value, size)
+                    },
+                    Err(_) => {
+                        self.fs.close_file(file) catch |_| {}
+                        return Ok(Prepared.Response(
+                            HttpResponse.text(416, "Range Not Satisfiable")
+                            .with_header("Content-Range", unsatisfied_content_range(size))
+                            .header("Accept-Ranges", "bytes")
+                            .header("ETag", etag)
+                        ))
+                    },
+                }
+            },
+            None => {},
+        }
+
+        let length = if status == 206 { end - start + 1 } else { size }
+        return Ok(Prepared.Body(FileBody {
+            fs: self.fs,
+            file: file,
+            method: request.method,
+            start: start,
+            end: end,
+            length: length,
+            status: status,
+            content_type: target.content_type,
+            etag: etag,
+            content_range: content_range_header,
+            chunk_bytes: chunk_bytes,
+        }))
+    }
+
+    pub fn prepare(
+        self,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[Prepared, FileServerErr] {
+        if request.method != "GET" && request.method != "HEAD" {
+            return Ok(Prepared.Response(server_method_response()))
+        }
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        let decoded = match decode_path(request.path) {
+            Ok(value) => value,
+            Err(_) => { return Ok(Prepared.Response(server_bad_request())) },
+        }
+        let target = try self.resolve(decoded, request, cancel)
+        return match target {
+            Target.Response(response) => Ok(Prepared.Response(response)),
+            Target.Redirect(location) => {
+                let response = HttpResponse.try_redirect(301, location) catch |_| {
+                    return Ok(Prepared.Response(server_bad_request()))
+                }
+                Ok(Prepared.Response(response))
+            },
+            Target.Listing(relative) => {
+                let response = try self.render_listing(relative, request, cancel)
+                Ok(Prepared.Response(response))
+            },
+            Target.File(file) => self.prepare_file(file, request, cancel),
+        }
+    }
+
+    pub fn handle_with_cancel(
+        self,
+        request: HttpRequest,
+        cancel: dyn CancelToken,
+    ) -> Result[HttpResponseWithHeaders, FileServerErr] {
+        let prepared = try self.prepare(request, cancel)
+        return match prepared {
+            Prepared.Response(response) => Ok(response),
+            Prepared.Body(body) => {
+                let content_type = body.content_type
+                let status = body.status
+                let headers = body.extra_headers()
+                let text = try body.read_all(cancel)
+                Ok(HttpResponseWithHeaders {
+                    response: HttpResponse {
+                        status: status,
+                        content_type: content_type,
+                        body: text,
+                    },
+                    extra_headers: headers,
+                })
+            },
+        }
+    }
+
+    pub fn handle(self, request: HttpRequest) -> Result[HttpResponseWithHeaders, FileServerErr] {
+        return self.handle_with_cancel(request, TaskCancel {})
+    }
+
+    pub fn stream(
+        self,
+        request: HttpRequest,
+        mut sink: dyn ByteSink,
+        cancel: dyn CancelToken,
+    ) -> Result[StreamOutcome, FileServerErr] {
+        let prepared = try self.prepare(request, cancel)
+        return match prepared {
+            Prepared.Response(response) => Ok(StreamOutcome {
+                status: response.response.status,
+                content_type: response.response.content_type,
+                content_length: byte_len(response.response.body),
+                body_length: 0,
+                extra_headers: response.extra_headers,
+            }),
+            Prepared.Body(body) => {
+                let status = body.status
+                let content_type = body.content_type
+                let content_length = body.content_length()
+                let headers = body.extra_headers()
+                let written = try body.stream(sink, cancel)
+                Ok(StreamOutcome {
+                    status: status,
+                    content_type: content_type,
+                    content_length: content_length,
+                    body_length: written,
+                    extra_headers: headers,
+                })
+            },
+        }
+    }
+
+    pub fn respond(
+        self,
+        conn: HttpKeepAliveConn,
+        request: HttpRequest,
+        keep_alive: bool,
+    ) -> Result[void, FileServerErr] {
+        let response = try self.handle(request)
+        conn.respond_with_headers(response, keep_alive) catch |error| {
+            return Err(FileServerErr.Http(error))
+        }
+        return Ok(void)
+    }
+
+    pub fn serve_conn(self, conn: HttpKeepAliveConn) -> Result[void, FileServerErr] {
+        defer conn.close()
+        while true {
+            let next = conn.next_request() catch |error| { return Err(FileServerErr.Http(error)) }
+            let request = match next {
+                Some(value) => value,
+                None => { return Ok(void) },
+            }
+            let response = try self.handle(request)
+            conn.respond_with_headers(response, true) catch |error| {
+                return Err(FileServerErr.Http(error))
+            }
+        }
+        return Ok(void)
+    }
+}
+
+pub fn file_server[F: Fs](fs: F) -> FileServer {
+    return FileServer.new(fs)
+}
+
+pub fn file_server_with_config[F: Fs](fs: F, config: FileServerConfig) -> FileServer {
+    return FileServer.with_config(fs, config)
+}

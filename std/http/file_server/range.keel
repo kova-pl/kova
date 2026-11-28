@@ -1,0 +1,103 @@
+//! Bounded single-range parsing for `Range: bytes=...`.
+
+package std.http.file_server
+
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_str_byte_at}
+import std.text.scan.{byte_slice, find_byte_offset}
+import std.text.{byte_len, to_lower, trim_ascii}
+
+pub enum RangeErr {
+    Malformed,
+    Unsatisfiable,
+}
+
+pub struct ByteRange {
+    pub start: i64,
+    pub end: i64,
+}
+
+fn range_decimal(text: String) -> Option[i64] {
+    let size = byte_len(text)
+    if size == 0 { return None }
+    let mut value = 0
+    let mut index = 0
+    while index < size {
+        let ch = range_byte(text, index)
+        if ch < 48 || ch > 57 { return None }
+        let digit = ch - 48
+        if value > (9223372036854775807 - digit) / 10 { return None }
+        value = value * 10 + digit
+        index += 1
+    }
+    return Some(value)
+}
+
+fn range_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+/// Parse one RFC-style byte range. Multiple ranges are rejected because the
+/// response contract is a single `206` body.
+pub fn parse_range(value: String, size: i64) -> Result[ByteRange, RangeErr] {
+    if size < 0 { return Err(RangeErr.Malformed) }
+    let text = trim_ascii(value)
+    let text_size = byte_len(text)
+    if text_size < 6 || to_lower(byte_slice(text, 0, 6)) != "bytes=" {
+        return Err(RangeErr.Malformed)
+    }
+    let spec = byte_slice(text, 6, text_size)
+    if find_byte_offset(spec, ",", 0) != None {
+        return Err(RangeErr.Malformed)
+    }
+    let dash = match find_byte_offset(spec, "-", 0) {
+        Some(value) => value,
+        None => { return Err(RangeErr.Malformed) },
+    }
+    if find_byte_offset(spec, "-", dash + 1) != None {
+        return Err(RangeErr.Malformed)
+    }
+    let spec_size = byte_len(spec)
+    let start_text = byte_slice(spec, 0, dash)
+    let end_text = byte_slice(spec, dash + 1, spec_size)
+
+    if start_text == "" {
+        if end_text == "" { return Err(RangeErr.Malformed) }
+        let suffix = match range_decimal(end_text) {
+            Some(value) => value,
+            None => { return Err(RangeErr.Malformed) },
+        }
+        if suffix == 0 || size == 0 { return Err(RangeErr.Unsatisfiable) }
+        let start = if suffix >= size { 0 } else { size - suffix }
+        return Ok(ByteRange { start: start, end: size - 1 })
+    }
+
+    let start = match range_decimal(start_text) {
+        Some(value) => value,
+        None => { return Err(RangeErr.Malformed) },
+    }
+    if start >= size {
+        return Err(RangeErr.Unsatisfiable)
+    }
+    if end_text == "" {
+        return Ok(ByteRange { start: start, end: size - 1 })
+    }
+    let end = match range_decimal(end_text) {
+        Some(value) => value,
+        None => { return Err(RangeErr.Malformed) },
+    }
+    if end < start {
+        return Err(RangeErr.Unsatisfiable)
+    }
+    let clamped = if end >= size { size - 1 } else { end }
+    return Ok(ByteRange { start: start, end: clamped })
+}
+
+pub fn content_range(value: ByteRange, size: i64) -> String {
+    return "bytes " ++ fmt_i64(value.start) ++ "-" ++ fmt_i64(value.end) ++ "/" ++ fmt_i64(size)
+}
+
+pub fn unsatisfied_content_range(size: i64) -> String {
+    let length = if size < 0 { 0 } else { size }
+    return "bytes */" ++ fmt_i64(length)
+}

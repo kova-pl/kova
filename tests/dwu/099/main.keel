@@ -1,0 +1,903 @@
+//! DWU-099 static HTTP file server suite.
+//!
+//! The same `run_suite[F: Fs]` contract runs against a rooted `OsFs` and an
+//! immutable `EmbedFs`. OS-only checks cover symlink confinement, a live
+//! symlink swap race, and the outside sentinel file.
+
+package tests.dwu_099
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.capability.{Fs}
+import std.fs.embed.{EmbedEntry, EmbedFs}
+import std.fs.os.{OsFs}
+import std.http.file_server.{
+    ByteSink,
+    CancelToken,
+    FileServer,
+    FileServerConfig,
+    FileServerErr,
+    NeverCancel,
+    StreamOutcome,
+}
+import std.http.{
+    HttpClientConn,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseWithHeaders,
+    HttpServer,
+    header_value,
+}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{byte_len, contains}
+
+extern "c" fn keel_env_get(name: String) -> String
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_str_try_value_copy(
+    out: *mut String,
+    data: *u8,
+    length: usize,
+    require_backing: u32,
+) -> bool
+
+const BIG_TEXT: String = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn request(method: String, path: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: path,
+        query: "",
+        headers: "Host: localhost",
+        body: "",
+    }
+}
+
+fn request_query(method: String, path: String, query: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        headers: "Host: localhost",
+        body: "",
+    }
+}
+
+fn request_headers(method: String, path: String, headers: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: path,
+        query: "",
+        headers: "Host: localhost" ++ (if headers == "" { "" } else { "\r\n" ++ headers }),
+        body: "",
+    }
+}
+
+fn header(response: HttpResponseWithHeaders, name: String) -> String {
+    return header_value(response.extra_headers, name) orelse ""
+}
+
+fn expect_status(
+    result: Result[HttpResponseWithHeaders, FileServerErr],
+    status: i64,
+    label: String,
+) -> HttpResponseWithHeaders {
+    return match result {
+        Ok(response) => {
+            if response.response.status != status {
+                println("FAIL " ++ label ++ ": status " ++
+                    fmt_i64(response.response.status) ++ " != " ++
+                    fmt_i64(status))
+            }
+            assert_eq(response.response.status, status)
+            response
+        },
+        Err(_) => {
+            println("FAIL " ++ label ++ ": service error")
+            assert_msg(false, label)
+            HttpResponseWithHeaders {
+                response: HttpResponse.ok(""),
+                extra_headers: "",
+            }
+        },
+    }
+}
+
+fn expect_one_of(
+    result: Result[HttpResponseWithHeaders, FileServerErr],
+    first: i64,
+    second: i64,
+    label: String,
+) -> HttpResponseWithHeaders {
+    return match result {
+        Ok(response) => {
+            if response.response.status != first && response.response.status != second {
+                println("FAIL " ++ label ++ ": unexpected status")
+                assert_msg(false, label)
+            }
+            response
+        },
+        Err(_) => {
+            println("FAIL " ++ label ++ ": service error")
+            assert_msg(false, label)
+            HttpResponseWithHeaders {
+                response: HttpResponse.ok(""),
+                extra_headers: "",
+            }
+        },
+    }
+}
+
+fn expect_body(response: HttpResponseWithHeaders, expected: String, label: String) -> void {
+    if response.response.body != expected {
+        println("FAIL " ++ label ++ ": body mismatch")
+        assert_eq(response.response.body, expected)
+    }
+}
+
+fn expect_no_secret(response: HttpResponseWithHeaders, label: String) -> void {
+    if contains(response.response.body, "TOP-SECRET") {
+        println("FAIL " ++ label ++ ": outside content leaked")
+        assert_msg(false, label)
+    }
+}
+
+struct Capture {
+    bytes: Vec[i64],
+    chunks: Vec[i64],
+    max_chunk: Vec[i64],
+    writes: Vec[i64],
+}
+
+impl Capture {
+    fn create() -> Capture {
+        let bytes = Vec[i64].create()
+        bytes.push(0)
+        let chunks = Vec[i64].create()
+        chunks.push(0)
+        let maximum = Vec[i64].create()
+        maximum.push(0)
+        let writes = Vec[i64].create()
+        writes.push(0)
+        return Capture { bytes: bytes, chunks: chunks, max_chunk: maximum, writes: writes }
+    }
+
+    fn total_bytes(self) -> i64 { return self.bytes.get(0) orelse 0 }
+
+    fn chunk_count(self) -> i64 { return self.chunks.get(0) orelse 0 }
+
+    fn largest_chunk(self) -> i64 { return self.max_chunk.get(0) orelse 0 }
+
+    fn destroy(self) -> void {
+        let bytes = self.bytes
+        let chunks = self.chunks
+        let maximum = self.max_chunk
+        let writes = self.writes
+        bytes.destroy()
+        chunks.destroy()
+        maximum.destroy()
+        writes.destroy()
+    }
+}
+
+struct RecordSink {
+    capture: Capture,
+    cancel_after: i64,
+    cancel: Vec[i64],
+}
+
+impl ByteSink for RecordSink {
+    fn write_chunk(mut self, chunk: ByteBuffer) -> Result[void, FileServerErr] {
+        let size = chunk.len()
+        self.capture.bytes.set(0, self.capture.total_bytes() + size)
+        self.capture.chunks.set(0, self.capture.chunk_count() + 1)
+        if size > self.capture.largest_chunk() {
+            self.capture.max_chunk.set(0, size)
+        }
+        let count = (self.capture.writes.get(0) orelse 0) + 1
+        self.capture.writes.set(0, count)
+        if self.cancel_after > 0 && count >= self.cancel_after {
+            self.cancel.set(0, 1)
+        }
+        return Ok(void)
+    }
+}
+
+struct CounterCancel {
+    flag: Vec[i64],
+}
+
+impl CancelToken for CounterCancel {
+    fn canceled(self) -> bool {
+        return (self.flag.get(0) orelse 0) != 0
+    }
+}
+
+fn assets() -> Vec[EmbedEntry] {
+    let entries = Vec[EmbedEntry].create()
+    entries.push(EmbedEntry.file("index.html", "<h1>root</h1>"))
+    entries.push(EmbedEntry.file("hello.txt", "0123456789"))
+    entries.push(EmbedEntry.directory("docs"))
+    entries.push(EmbedEntry.file("docs/index.html", "docs index"))
+    entries.push(EmbedEntry.directory("listing"))
+    entries.push(EmbedEntry.file("listing/a b.txt", "space"))
+    entries.push(EmbedEntry.file("listing/<x>.txt", "escape"))
+    entries.push(EmbedEntry.directory("empty"))
+    entries.push(EmbedEntry.file("fallback.html", "fallback"))
+    entries.push(EmbedEntry.file("same-a.txt", "abc"))
+    entries.push(EmbedEntry.file("same-b.txt", "xyz"))
+    entries.push(EmbedEntry.file("big.txt", BIG_TEXT))
+    entries.push(EmbedEntry.file("empty.txt", ""))
+    entries.push(EmbedEntry.file("style.css", "body{}"))
+    entries.push(EmbedEntry.file("data.json", "{\"ok\":true}"))
+    entries.push(EmbedEntry.file("app.wasm", "wasm"))
+    entries.push(EmbedEntry.file("binary.bin", raw_binary()))
+    entries.push(EmbedEntry.file("noext", "plain"))
+    return entries
+}
+
+fn raw_binary() -> String {
+    let bytes = Bytes.owned_with_capacity(3) catch |_| { return "" }
+    defer bytes.destroy()
+    bytes.push_byte(255) catch |_| {}
+    bytes.push_byte(0) catch |_| {}
+    bytes.push_byte(65) catch |_| {}
+    let slot = Bytes.owned_with_capacity(sizeof[String]()) catch |_| { return "" }
+    defer slot.destroy()
+    let out = unsafe { slot.as_mut_ptr() as *mut String }
+    if !unsafe {
+        keel_str_try_value_copy(out, bytes.as_mut_ptr(), bytes.len() as usize, 0)
+    } {
+        return ""
+    }
+    return unsafe { *out }
+}
+
+fn check_conditional(
+    server: FileServer,
+    etag: String,
+) -> void {
+    let cached = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "If-None-Match: " ++ etag)),
+        304,
+        "conditional exact",
+    )
+    expect_body(cached, "", "conditional exact body")
+    assert_eq(header(cached, "ETag"), etag)
+
+    let weak = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "If-None-Match: W/" ++ etag)),
+        304,
+        "conditional weak",
+    )
+    expect_body(weak, "", "conditional weak body")
+
+    let listed = expect_status(
+        server.handle(request_headers(
+            "GET",
+            "/hello.txt",
+            "If-None-Match: \"other\", " ++ etag,
+        )),
+        304,
+        "conditional list",
+    )
+    expect_body(listed, "", "conditional list body")
+
+    let star = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "If-None-Match: *")),
+        304,
+        "conditional star",
+    )
+    expect_body(star, "", "conditional star body")
+
+    let missing = expect_status(
+        server.handle(request_headers("GET", "/missing-star.txt", "If-None-Match: *")),
+        404,
+        "conditional missing star",
+    )
+    expect_body(missing, "Not Found", "conditional missing body")
+
+    let range_wins = expect_status(
+        server.handle(request_headers(
+            "GET",
+            "/hello.txt",
+            "If-None-Match: " ++ etag ++ "\r\nRange: bytes=0-1",
+        )),
+        304,
+        "conditional precedes range",
+    )
+    expect_body(range_wins, "", "conditional range precedence body")
+}
+
+fn check_ranges(server: FileServer) -> void {
+    let partial = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=2-5")),
+        206,
+        "range bounded",
+    )
+    expect_body(partial, "2345", "range bounded body")
+    assert_eq(header(partial, "Content-Range"), "bytes 2-5/10")
+
+    let open = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=7-")),
+        206,
+        "range open",
+    )
+    expect_body(open, "789", "range open body")
+    assert_eq(header(open, "Content-Range"), "bytes 7-9/10")
+
+    let suffix = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=-3")),
+        206,
+        "range suffix",
+    )
+    expect_body(suffix, "789", "range suffix body")
+    assert_eq(header(suffix, "Content-Range"), "bytes 7-9/10")
+
+    let long_suffix = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=-30")),
+        206,
+        "range long suffix",
+    )
+    expect_body(long_suffix, "0123456789", "range long suffix body")
+    assert_eq(header(long_suffix, "Content-Range"), "bytes 0-9/10")
+
+    let clamped = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=8-99")),
+        206,
+        "range clamped",
+    )
+    expect_body(clamped, "89", "range clamped body")
+    assert_eq(header(clamped, "Content-Range"), "bytes 8-9/10")
+
+    let single = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=0-0")),
+        206,
+        "range one byte",
+    )
+    expect_body(single, "0", "range one byte body")
+
+    let full = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=0-")),
+        206,
+        "range full",
+    )
+    expect_body(full, "0123456789", "range full body")
+
+    let unsatisfied = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=99-")),
+        416,
+        "range unsatisfied",
+    )
+    assert_eq(header(unsatisfied, "Content-Range"), "bytes */10")
+    expect_body(unsatisfied, "Range Not Satisfiable", "range unsatisfied body")
+
+    let suffix_zero = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=-0")),
+        416,
+        "range suffix zero",
+    )
+    assert_eq(header(suffix_zero, "Content-Range"), "bytes */10")
+
+    let reversed = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=5-2")),
+        416,
+        "range reversed",
+    )
+    assert_eq(header(reversed, "Content-Range"), "bytes */10")
+
+    let multiple = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=0-1,3-4")),
+        416,
+        "range multiple",
+    )
+    assert_eq(header(multiple, "Content-Range"), "bytes */10")
+
+    let malformed = expect_status(
+        server.handle(request_headers("GET", "/hello.txt", "Range: bytes=abc")),
+        416,
+        "range malformed",
+    )
+    assert_eq(header(malformed, "Content-Range"), "bytes */10")
+}
+
+fn check_paths(server: FileServer) -> void {
+    let invalid: []String = [
+        "/../secret",
+        "/%2e%2e/secret",
+        "/%2E/secret",
+        "/docs/%2e%2e/hello.txt",
+        "/a%2fb",
+        "/a%2Fb",
+        "/a%5cb",
+        "/a%5Cb",
+        "/a\\b",
+        "/a\0b",
+        "/a%00b",
+        "/a%ZZ",
+        "/%c0%af",
+        "/%ff",
+        "/.",
+    ]
+    let mut index = 0
+    while index < invalid.len {
+        let response = expect_status(
+            server.handle(request("GET", invalid[index])),
+            400,
+            "invalid path " ++ invalid[index],
+        )
+        expect_no_secret(response, "invalid path leak")
+        index += 1
+    }
+    let once = expect_status(
+        server.handle(request("GET", "/%252e%252e/secret")),
+        404,
+        "decode once",
+    )
+    expect_no_secret(once, "decode once leak")
+}
+
+fn run_suite[F: Fs](fs: F, label: String) -> void {
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let server = FileServer.new(fs)
+    let chunked = FileServer.with_config(
+        fs,
+        FileServerConfig.defaults().with_chunk_bytes(8),
+    )
+    let fallback = FileServer.with_config(
+        fs,
+        FileServerConfig.defaults().with_fallback("fallback.html").with_chunk_bytes(8),
+    )
+    let no_listing = FileServer.with_config(
+        fs,
+        FileServerConfig.defaults().with_directory_listing(false),
+    )
+
+    let root = expect_status(server.handle(request("GET", "/")), 200, label ++ " root index")
+    expect_body(root, "<h1>root</h1>", label ++ " root body")
+    assert_eq(root.response.content_type, "text/html; charset=utf-8")
+
+    let file = expect_status(server.handle(request("GET", "/hello.txt")), 200, label ++ " hello")
+    expect_body(file, "0123456789", label ++ " hello body")
+    assert_eq(file.response.content_type, "text/plain; charset=utf-8")
+    assert_eq(header(file, "Accept-Ranges"), "bytes")
+    let etag = header(file, "ETag")
+    assert_eq(byte_len(etag) > 4, true)
+
+    let same_a = expect_status(
+        server.handle(request("GET", "/same-a.txt")),
+        200,
+        label ++ " etag a",
+    )
+    let same_b = expect_status(
+        server.handle(request("GET", "/same-b.txt")),
+        200,
+        label ++ " etag b",
+    )
+    if header(same_a, "ETag") == header(same_b, "ETag") {
+        println("FAIL " ++ label ++ ": same-length content shared an ETag")
+        assert_msg(false, "etag content sensitivity")
+    }
+
+    check_conditional(server, etag)
+    check_ranges(server)
+    check_paths(server)
+
+    let head_capture = Capture.create()
+    let head_flag = Vec[i64].create()
+    head_flag.push(0)
+    let head_sink = RecordSink {
+        capture: head_capture,
+        cancel_after: 0,
+        cancel: head_flag,
+    }
+    let head = match chunked.stream(request("HEAD", "/hello.txt"), head_sink, NeverCancel {}) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": HEAD stream")
+            assert_msg(false, "head stream")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(head.status, 200)
+    assert_eq(head.content_length, 10)
+    assert_eq(head.body_length, 0)
+    assert_eq(head_capture.chunk_count(), 0)
+    head_capture.destroy()
+    head_flag.destroy()
+
+    let range_capture = Capture.create()
+    let range_flag = Vec[i64].create()
+    range_flag.push(0)
+    let range_sink = RecordSink {
+        capture: range_capture,
+        cancel_after: 0,
+        cancel: range_flag,
+    }
+    let head_range = match chunked.stream(
+        request_headers("HEAD", "/hello.txt", "Range: bytes=2-5"),
+        range_sink,
+        NeverCancel {},
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": HEAD range stream")
+            assert_msg(false, "head range stream")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(head_range.status, 206)
+    assert_eq(head_range.content_length, 4)
+    assert_eq(head_range.body_length, 0)
+    assert_eq(range_capture.chunk_count(), 0)
+    range_capture.destroy()
+    range_flag.destroy()
+
+    let redirect = expect_status(server.handle(request("GET", "/docs")), 301, label ++ " redirect")
+    assert_eq(header(redirect, "Location"), "/docs/")
+    let redirect_query = expect_status(
+        server.handle(request_query("GET", "/docs", "x=1")),
+        301,
+        label ++ " redirect query",
+    )
+    assert_eq(header(redirect_query, "Location"), "/docs/?x=1")
+    let docs = expect_status(server.handle(request("GET", "/docs/")), 200, label ++ " docs index")
+    expect_body(docs, "docs index", label ++ " docs index body")
+
+    let listing = expect_status(
+        server.handle(request("GET", "/listing/")),
+        200,
+        label ++ " listing",
+    )
+    assert_eq(listing.response.content_type, "text/html; charset=utf-8")
+    assert_eq(contains(listing.response.body, "a%20b.txt"), true)
+    assert_eq(contains(listing.response.body, "&lt;x&gt;.txt"), true)
+
+    let empty_listing = expect_status(
+        server.handle(request("GET", "/empty/")),
+        200,
+        label ++ " empty listing",
+    )
+    assert_eq(contains(empty_listing.response.body, "<ul>"), true)
+    let disabled_listing = expect_status(
+        no_listing.handle(request("GET", "/listing/")),
+        404,
+        label ++ " disabled listing",
+    )
+    expect_body(disabled_listing, "Not Found", label ++ " disabled listing body")
+
+    let fallback_response = expect_status(
+        fallback.handle(request("GET", "/missing.txt")),
+        200,
+        label ++ " fallback",
+    )
+    expect_body(fallback_response, "fallback", label ++ " fallback body")
+    let fallback_range = expect_status(
+        fallback.handle(request_headers("GET", "/missing.txt", "Range: bytes=1-3")),
+        206,
+        label ++ " fallback range",
+    )
+    expect_body(fallback_range, "all", label ++ " fallback range body")
+    assert_eq(header(fallback_range, "Content-Range"), "bytes 1-3/8")
+
+    let missing = expect_status(
+        server.handle(request("GET", "/missing.txt")),
+        404,
+        label ++ " missing",
+    )
+    expect_body(missing, "Not Found", label ++ " missing body")
+
+    let post = expect_status(server.handle(request("POST", "/hello.txt")), 405, label ++ " post")
+    assert_eq(header(post, "Allow"), "GET, HEAD")
+    let options = expect_status(
+        server.handle(request("OPTIONS", "/hello.txt")),
+        405,
+        label ++ " options",
+    )
+    assert_eq(header(options, "Allow"), "GET, HEAD")
+
+    let css = expect_status(server.handle(request("GET", "/style.css")), 200, label ++ " css")
+    assert_eq(css.response.content_type, "text/css; charset=utf-8")
+    let json = expect_status(server.handle(request("GET", "/data.json")), 200, label ++ " json")
+    assert_eq(json.response.content_type, "application/json")
+    let wasm = expect_status(server.handle(request("GET", "/app.wasm")), 200, label ++ " wasm")
+    assert_eq(wasm.response.content_type, "application/wasm")
+    let noext = expect_status(server.handle(request("GET", "/noext")), 200, label ++ " noext")
+    assert_eq(noext.response.content_type, "application/octet-stream")
+    let binary = expect_status(
+        server.handle(request("GET", "/binary.bin")),
+        200,
+        label ++ " binary",
+    )
+    assert_eq(binary.response.content_type, "application/octet-stream")
+    assert_eq(byte_len(binary.response.body), 3)
+
+    let empty = expect_status(
+        server.handle(request("GET", "/empty.txt")),
+        200,
+        label ++ " empty file",
+    )
+    assert_eq(byte_len(empty.response.body), 0)
+    let empty_range = expect_status(
+        server.handle(request_headers("GET", "/empty.txt", "Range: bytes=0-")),
+        416,
+        label ++ " empty range",
+    )
+    assert_eq(header(empty_range, "Content-Range"), "bytes */0")
+
+    let capture = Capture.create()
+    let flag = Vec[i64].create()
+    flag.push(0)
+    let sink = RecordSink { capture: capture, cancel_after: 0, cancel: flag }
+    let outcome = match chunked.stream(request("GET", "/big.txt"), sink, NeverCancel {}) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": bounded stream")
+            assert_msg(false, "bounded stream")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(outcome.status, 200)
+    assert_eq(outcome.body_length, byte_len(BIG_TEXT))
+    assert_eq(capture.total_bytes(), byte_len(BIG_TEXT))
+    assert_eq(capture.chunk_count() > 1, true)
+    assert_eq(capture.largest_chunk() <= 8, true)
+    capture.destroy()
+    flag.destroy()
+
+    let cancel_capture = Capture.create()
+    let cancel_flag = Vec[i64].create()
+    cancel_flag.push(0)
+    let cancel_sink = RecordSink {
+        capture: cancel_capture,
+        cancel_after: 1,
+        cancel: cancel_flag,
+    }
+    let canceled = chunked.stream(
+        request("GET", "/big.txt"),
+        cancel_sink,
+        CounterCancel { flag: cancel_flag },
+    )
+    match canceled {
+        Err(FileServerErr.Canceled) => {},
+        _ => {
+            println("FAIL " ++ label ++ ": expected mid-stream cancellation")
+            assert_msg(false, "mid-stream cancellation")
+        },
+    }
+    assert_eq(cancel_capture.chunk_count(), 1)
+    cancel_capture.destroy()
+    cancel_flag.destroy()
+
+    let pre_capture = Capture.create()
+    let pre_flag = Vec[i64].create()
+    pre_flag.push(1)
+    let pre_sink = RecordSink { capture: pre_capture, cancel_after: 0, cancel: pre_flag }
+    let pre_canceled = chunked.stream(
+        request("GET", "/big.txt"),
+        pre_sink,
+        CounterCancel { flag: pre_flag },
+    )
+    match pre_canceled {
+        Err(FileServerErr.Canceled) => {},
+        _ => {
+            println("FAIL " ++ label ++ ": expected pre-cancel")
+            assert_msg(false, "pre-cancel")
+        },
+    }
+    assert_eq(pre_capture.chunk_count(), 0)
+    pre_capture.destroy()
+    pre_flag.destroy()
+
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    println("suite " ++ label ++ " PASS")
+}
+
+fn check_os_symlinks(root: String) -> void {
+    let fs = match OsFs.rooted(root) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL os symlink suite: cannot root filesystem")
+            assert_msg(false, "os root")
+            return
+        },
+    }
+    defer fs.destroy()
+    let server = FileServer.new(fs)
+
+    let link = expect_one_of(
+        server.handle(request("GET", "/escape.txt")),
+        403,
+        404,
+        "os symlink file",
+    )
+    expect_no_secret(link, "os symlink file")
+    let nested = expect_one_of(
+        server.handle(request("GET", "/escape-dir/secret.txt")),
+        403,
+        404,
+        "os symlink directory",
+    )
+    expect_no_secret(nested, "os symlink directory")
+    let traversal = expect_status(
+        server.handle(request("GET", "/escape-dir/../hello.txt")),
+        400,
+        "os lexical traversal",
+    )
+    expect_no_secret(traversal, "os lexical traversal")
+
+    if unsafe { keel_env_get("DWU099_RACE") } == "1" {
+        let mut index = 0
+        while index < 400 {
+            let response = match server.handle(request("GET", "/race.txt")) {
+                Ok(value) => value,
+                Err(_) => {
+                    println("FAIL os race: service error")
+                    assert_msg(false, "os race error")
+                    return
+                },
+            }
+            if response.response.status == 200 {
+                if response.response.body != "inside" {
+                    println("FAIL os race: unexpected body")
+                    assert_msg(false, "os race body")
+                }
+            } else if response.response.status != 403 && response.response.status != 404 {
+                println("FAIL os race: unexpected status")
+                assert_msg(false, "os race status")
+            }
+            index += 1
+        }
+        println("race PASS")
+    }
+}
+
+fn check_loopback(server: FileServer, etag: String) -> void {
+    let mut http = match HttpServer.bind_loopback() {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: bind")
+            assert_msg(false, "loopback bind")
+            return
+        },
+    }
+    defer http.close()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let conn = http.accept_conn() catch |_| {
+            println("FAIL loopback: accept")
+            assert_msg(false, "loopback accept")
+            return
+        }
+        server.serve_conn(conn) catch |_| {}
+    }) catch |_| {
+        println("FAIL loopback: spawn")
+        assert_msg(false, "loopback spawn")
+        return
+    }
+    let client = match HttpClientConn.connect_loopback(http.port()) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: connect")
+            assert_msg(false, "loopback connect")
+            return
+        },
+    }
+    let get = match client.get("/hello.txt") {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: GET")
+            assert_msg(false, "loopback GET")
+            return
+        },
+    }
+    assert_eq(get.status, 200)
+    assert_eq(get.body, "0123456789")
+    let head = match client.request("HEAD", "/hello.txt", "", "") {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: HEAD")
+            assert_msg(false, "loopback HEAD")
+            return
+        },
+    }
+    assert_eq(head.status, 200)
+    assert_eq(head.body, "")
+    let partial = match client.request_with_headers(
+        "GET",
+        "/hello.txt",
+        "Range: bytes=2-5\r\n",
+        "",
+        "",
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: range")
+            assert_msg(false, "loopback range")
+            return
+        },
+    }
+    assert_eq(partial.status, 206)
+    assert_eq(partial.body, "2345")
+    let cached = match client.request_with_headers(
+        "GET",
+        "/hello.txt",
+        "If-None-Match: " ++ etag ++ "\r\n",
+        "",
+        "",
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL loopback: conditional")
+            assert_msg(false, "loopback conditional")
+            return
+        },
+    }
+    assert_eq(cached.status, 304)
+    assert_eq(cached.body, "")
+    client.close()
+    assert_eq(scope.join(), 0)
+    println("loopback PASS")
+}
+
+fn main() {
+    let root = unsafe { keel_env_get("DWU099_ROOT") }
+    if root == "" {
+        println("FAIL missing DWU099_ROOT")
+        assert_msg(false, "DWU099_ROOT")
+        return
+    }
+    let os_fs = match OsFs.rooted(root) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL cannot open OS root")
+            assert_msg(false, "os root")
+            return
+        },
+    }
+    defer os_fs.destroy()
+    run_suite(os_fs, "os")
+    check_os_symlinks(root)
+
+    let embed_fs = match EmbedFs.from_entries(assets()) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL cannot build EmbedFs")
+            assert_msg(false, "embed build")
+            return
+        },
+    }
+    defer embed_fs.destroy()
+    run_suite(embed_fs, "embed")
+
+    let loopback_server = FileServer.new(embed_fs)
+    let probe = expect_status(
+        loopback_server.handle(request("GET", "/hello.txt")),
+        200,
+        "loopback etag",
+    )
+    check_loopback(loopback_server, header(probe, "ETag"))
+
+    println("skipped=0")
+}

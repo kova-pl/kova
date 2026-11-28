@@ -1,0 +1,296 @@
+//! URL path validation, canonical percent decoding, and presentation helpers.
+//!
+//! The HTTP target is decoded exactly once. Encoded separators, encoded dots,
+//! NUL bytes, backslashes, and malformed UTF-8 are rejected before any
+//! filesystem operation. The resulting relative path still goes through the
+//! `Fs` capability, which owns confinement and symlink-race enforcement.
+
+package std.http.file_server
+
+import std.bytes.{Bytes}
+import std.internal.rt.{byte_slice_raw, keel_str_byte_at}
+import std.text.scan.{find_byte_offset}
+import std.text.{byte_len, to_lower}
+
+pub enum PathErr {
+    InvalidTarget,
+    InvalidEscape,
+    Nul,
+    EncodedSeparator,
+    EncodedDot,
+    Backslash,
+    DotSegment,
+    InvalidUtf8,
+    OutOfMemory,
+}
+
+pub struct RequestPath {
+    pub relative: String,
+    pub trailing_slash: bool,
+}
+
+fn path_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn path_hex(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn path_control(ch: i64) -> bool {
+    return ch < 32 || ch == 127
+}
+
+fn path_push(buffer: Bytes, byte: i64) -> Result[void, PathErr] {
+    buffer.push_byte(byte as u8) catch |_| { return Err(PathErr.OutOfMemory) }
+    return Ok(void)
+}
+
+/// Decode one request path component-wise. The raw target must start with `/`.
+/// A query string is never part of this value; callers pass `HttpRequest.path`.
+pub fn decode_path(raw: String) -> Result[RequestPath, PathErr] {
+    let size = byte_len(raw)
+    if size == 0 || path_byte(raw, 0) != 47 {
+        return Err(PathErr.InvalidTarget)
+    }
+    let trailing_slash = path_byte(raw, size - 1) == 47
+    let buffer = match Bytes.with_capacity(size) {
+        Ok(value) => value,
+        Err(_) => { return Err(PathErr.OutOfMemory) },
+    }
+    defer buffer.destroy()
+
+    let mut pos = 0
+    while pos < size {
+        let ch = path_byte(raw, pos)
+        if ch == 0 { return Err(PathErr.Nul) }
+        if ch == 92 { return Err(PathErr.Backslash) }
+        if path_control(ch) { return Err(PathErr.InvalidTarget) }
+        if ch == 37 {
+            if pos + 2 >= size { return Err(PathErr.InvalidEscape) }
+            let high = path_hex(path_byte(raw, pos + 1))
+            let low = path_hex(path_byte(raw, pos + 2))
+            if high < 0 || low < 0 { return Err(PathErr.InvalidEscape) }
+            let value = high * 16 + low
+            if value == 0 { return Err(PathErr.Nul) }
+            if value == 47 || value == 92 { return Err(PathErr.EncodedSeparator) }
+            if value == 46 { return Err(PathErr.EncodedDot) }
+            if path_control(value) { return Err(PathErr.InvalidTarget) }
+            try path_push(buffer, value)
+            pos += 3
+        } else {
+            try path_push(buffer, ch)
+            pos += 1
+        }
+    }
+
+    let decoded = match buffer.to_str() {
+        Ok(value) => value,
+        Err(_) => { return Err(PathErr.InvalidUtf8) },
+    }
+    let mut relative = ""
+    let decoded_size = byte_len(decoded)
+    let mut start = 0
+    while start <= decoded_size {
+        let end = find_byte_offset(decoded, "/", start) orelse decoded_size
+        if end > start {
+            let component = byte_slice_raw(decoded, start, end)
+            if component == "." || component == ".." {
+                return Err(PathErr.DotSegment)
+            }
+            if relative == "" {
+                relative = component
+            } else {
+                relative = relative ++ "/" ++ component
+            }
+        }
+        if end == decoded_size { break }
+        start = end + 1
+    }
+    if relative == "" {
+        relative = "."
+    }
+    return Ok(RequestPath { relative: relative, trailing_slash: trailing_slash })
+}
+
+fn path_safe_component(text: String) -> bool {
+    let size = byte_len(text)
+    if size == 0 || text == "." || text == ".." {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        let ch = path_byte(text, index)
+        if ch == 0 || ch == 47 || ch == 92 || path_control(ch) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+/// Validate a server-configured relative path such as an index or fallback.
+/// Configuration paths are not URL-encoded and never widen the capability.
+pub fn normalize_relative(text: String) -> Option[String] {
+    let size = byte_len(text)
+    let mut start = 0
+    while start < size && path_byte(text, start) == 47 {
+        start += 1
+    }
+    if start == size {
+        return None
+    }
+    let mut relative = ""
+    while start <= size {
+        let end = find_byte_offset(text, "/", start) orelse size
+        if end > start {
+            let component = byte_slice_raw(text, start, end)
+            if !path_safe_component(component) {
+                return None
+            }
+            if relative == "" {
+                relative = component
+            } else {
+                relative = relative ++ "/" ++ component
+            }
+        }
+        if end == size { break }
+        start = end + 1
+    }
+    if relative == "" { return None }
+    return Some(relative)
+}
+
+pub fn is_single_component(text: String) -> bool {
+    return path_safe_component(text)
+}
+
+pub fn join_relative(base: String, name: String) -> String {
+    if base == "" || base == "." {
+        return name
+    }
+    return base ++ "/" ++ name
+}
+
+fn path_extension(path: String) -> String {
+    let size = byte_len(path)
+    let mut start = size
+    while start > 0 && path_byte(path, start - 1) != 47 {
+        start -= 1
+    }
+    let mut dot = -1
+    let mut index = start
+    while index < size {
+        if path_byte(path, index) == 46 {
+            dot = index
+        }
+        index += 1
+    }
+    if dot <= start || dot + 1 >= size {
+        return ""
+    }
+    return byte_slice_raw(path, dot + 1, size)
+}
+
+/// Infer a response content type from the final path component.
+pub fn mime_type(path: String) -> String {
+    let extension = to_lower(path_extension(path))
+    if extension == "html" || extension == "htm" { return "text/html; charset=utf-8" }
+    if extension == "css" { return "text/css; charset=utf-8" }
+    if extension == "js" || extension == "mjs" { return "text/javascript; charset=utf-8" }
+    if extension == "json" { return "application/json" }
+    if extension == "txt" || extension == "log" { return "text/plain; charset=utf-8" }
+    if extension == "md" { return "text/markdown; charset=utf-8" }
+    if extension == "xml" { return "application/xml" }
+    if extension == "svg" { return "image/svg+xml" }
+    if extension == "png" { return "image/png" }
+    if extension == "jpg" || extension == "jpeg" { return "image/jpeg" }
+    if extension == "gif" { return "image/gif" }
+    if extension == "webp" { return "image/webp" }
+    if extension == "ico" { return "image/x-icon" }
+    if extension == "pdf" { return "application/pdf" }
+    if extension == "wasm" { return "application/wasm" }
+    if extension == "woff" { return "font/woff" }
+    if extension == "woff2" { return "font/woff2" }
+    if extension == "mp3" { return "audio/mpeg" }
+    if extension == "mp4" { return "video/mp4" }
+    if extension == "bin" { return "application/octet-stream" }
+    return "application/octet-stream"
+}
+
+fn path_unreserved(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+    (ch >= 48 && ch <= 57) || ch == 45 || ch == 46 || ch == 95 || ch == 126
+}
+
+fn path_hex_byte(value: i64) -> i64 {
+    if value < 10 { return 48 + value }
+    return 65 + (value - 10)
+}
+
+/// Percent-encode one path segment for a directory-listing link.
+pub fn percent_encode_segment(text: String) -> String {
+    let size = byte_len(text)
+    let capacity = if size > 9223372036854775807 / 3 { size } else { size * 3 }
+    let buffer = match Bytes.with_capacity(capacity) {
+        Ok(value) => value,
+        Err(_) => { return "" },
+    }
+    defer buffer.destroy()
+    let mut index = 0
+    while index < size {
+        let ch = path_byte(text, index)
+        if path_unreserved(ch) {
+            buffer.push_byte(ch as u8) catch |_| { return "" }
+        } else {
+            buffer.push_byte(37) catch |_| { return "" }
+            buffer.push_byte(path_hex_byte(ch / 16) as u8) catch |_| { return "" }
+            buffer.push_byte(path_hex_byte(ch % 16) as u8) catch |_| { return "" }
+        }
+        index += 1
+    }
+    return match buffer.to_str() {
+        Ok(value) => value,
+        Err(_) => "",
+    }
+}
+
+fn path_append_escape(buffer: Bytes, text: String) -> Result[void, PathErr] {
+    buffer.append_str(text) catch |_| { return Err(PathErr.OutOfMemory) }
+    return Ok(void)
+}
+
+/// Escape one directory entry for HTML text content.
+pub fn html_escape(text: String) -> String {
+    let size = byte_len(text)
+    let buffer = match Bytes.with_capacity(size) {
+        Ok(value) => value,
+        Err(_) => { return "" },
+    }
+    defer buffer.destroy()
+    let mut index = 0
+    while index < size {
+        let ch = path_byte(text, index)
+        if ch == 38 {
+            path_append_escape(buffer, "&amp;") catch |_| { return "" }
+        } else if ch == 60 {
+            path_append_escape(buffer, "&lt;") catch |_| { return "" }
+        } else if ch == 62 {
+            path_append_escape(buffer, "&gt;") catch |_| { return "" }
+        } else if ch == 34 {
+            path_append_escape(buffer, "&quot;") catch |_| { return "" }
+        } else if ch == 39 {
+            path_append_escape(buffer, "&#39;") catch |_| { return "" }
+        } else {
+            buffer.push_byte(ch as u8) catch |_| { return "" }
+        }
+        index += 1
+    }
+    return match buffer.to_str() {
+        Ok(value) => value,
+        Err(_) => "",
+    }
+}
