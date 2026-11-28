@@ -1,6 +1,5 @@
 """Produce inlay hints from Keel semantic facts and source token boundaries."""
 
-import re
 from dataclasses import dataclass
 
 from source import Tokens
@@ -73,16 +72,6 @@ def function_parameters(signature):
     ]
 
 
-def generic_names(signature):
-    tokens = Tokens(signature)
-    for index, token in enumerate(tokens.items):
-        if token.text == "fn" and tokens.text(index + 2) == "[":
-            opening = index + 2
-            if opening in tokens.pairs:
-                return [tokens.text(start) for start, _ in tokens.parts(opening + 1, tokens.pairs[opening])]
-    return []
-
-
 def closure_headers(tokens):
     headers = {}
     for index, token in enumerate(tokens.items):
@@ -135,30 +124,28 @@ def should_label(tokens, options, start, end, name):
 
 
 class Analysis:
-    def __init__(self, source, tokens, report, options):
-        self.source = source
+    def __init__(self, tokens, report, functions, options):
         self.tokens = tokens
         self.options = options
         self.hints = {}
-        entry = report["files"][0]["path"] if report["files"] else None
+        self.entry = report["files"][0]["path"] if report["files"] else None
         self.symbols = {(item["file"], item["offset"]): item for item in report["symbols"]
                         if item["kind"] == "fn"}
-        self.calls = report.get("call_graph", [])
-        self.entry = entry
+        self.functions = functions
         self.locals = {}
         self.references = {}
         self.local_types = {}
         for item in report["symbols"]:
-            index = self.token_index(item, entry)
+            index = self.token_index(item, self.entry)
             if index is not None and item["kind"] == "local":
                 self.locals[index] = item["type"]
                 self.record_local_type(index, item["type"])
         for item in report["references"]:
-            index = self.token_index(item, entry)
+            index = self.token_index(item, self.entry)
             if index is None:
                 continue
             self.references[index] = item
-            if item["target_kind"] == "local" and item["target_file"] == entry:
+            if item["target_kind"] == "local" and item["target_file"] == self.entry:
                 target = self.tokens.by_byte.get(item["target_offset"])
                 if target is not None and self.tokens.text(target) == item["target_name"]:
                     self.record_local_type(target, item["type"])
@@ -252,65 +239,41 @@ class Analysis:
         return opening, tokens.pairs[opening]
 
     def generic_calls(self):
-        # Stage-1 records template invocations in its call graph even when
-        # it emits no reference at the callee token.
-        symbols = {item["qualified_name"]: item for item in self.symbols.values()}
-        candidates = {}
-        for call in self.calls:
-            caller, callee = symbols.get(call["caller"]), symbols.get(call["callee"])
-            if not caller or caller["file"] != self.entry or not callee or call["kind"] != "direct":
-                continue
-            generics = generic_names(callee["signature"])
-            if generics:
-                key = call["line"], callee["name"]
-                candidates.setdefault(key, []).append((callee, generics))
-        if not candidates:
-            return
-        for index, token in enumerate(self.tokens.items):
-            if index in self.references or token.kind != "word" or not self.call_arguments(index):
-                continue
-            line, _ = self.source.point(token.start)
-            matches = candidates.get((line + 1, token.text), ())
-            if len(matches) != 1:
-                continue
-            symbol, generics = matches[0]
-            bindings = {}
-            opening = index + 1
-            if self.tokens.text(opening) == "[":
-                explicit = self.tokens.parts(opening + 1, self.tokens.pairs[opening])
-                bindings = {
-                    name: type_text(self.source.text, self.tokens, start, end)
-                    for name, (start, end) in zip(generics, explicit)
-                }
-
-            def substitute(match):
-                return bindings.get(match[0], match[0])
-
-            fn_type = re.sub(r"\b[A-Za-z_][A-Za-z_0-9]*\b", substitute, symbol["type"])
-            yield index, fn_type, symbol, set(generics) - bindings.keys()
+        # The typed export includes exact call sites and specialized
+        # signatures even when the semantic snapshot has no callee reference.
+        specialized = {fn["qualified_name"]: fn for fn in self.functions
+                       if not fn["is_generic"] and fn["qualified_name"].endswith("]")}
+        for function in self.functions:
+            for call in function["calls"]:
+                span = call["span"]
+                callee = specialized.get(call["callee"])
+                if callee is None or span is None or span["file"] != self.entry:
+                    continue
+                index = self.tokens.by_byte.get(span["offset"])
+                if index is None or index in self.references:
+                    continue
+                parameters = [(param["name"], param["type"]) for param in callee["params"]]
+                yield index, ([ty for _, ty in parameters], callee["return_type"]), parameters
 
     def call_hints(self):
         for index, ref in self.references.items():
             symbol = self.symbols.get((ref["target_file"], ref["target_offset"]))
-            self.hint_call(index, ref["type"], symbol)
-        for index, fn_type, symbol, unresolved in self.generic_calls():
-            self.hint_call(index, fn_type, symbol, unresolved)
+            parameters = function_parameters(symbol["signature"]) if symbol else []
+            self.hint_call(index, callable_type(ref["type"]), parameters)
+        for index, fn_type, parameters in self.generic_calls():
+            self.hint_call(index, fn_type, parameters)
 
-    def hint_call(self, index, raw_type, symbol, unresolved=()):
+    def hint_call(self, index, fn_type, parameters):
         tokens = self.tokens
         bounds = self.call_arguments(index)
-        if not bounds or not raw_type:
+        if not bounds:
             return
-        fn_type = callable_type(raw_type)
-        parameters = function_parameters(symbol["signature"]) if symbol else []
         opening, close = bounds
         while fn_type:
             types, result = fn_type
             arguments = tokens.parts(opening + 1, close, self.pipes)
-            self.argument_hints(index, arguments, types, parameters, unresolved)
+            self.argument_hints(index, arguments, types, parameters)
             following = tokens.text(close + 1)
-            if unresolved and unresolved.intersection(re.findall(r"\w+", result)):
-                break
             if self.options.returnTypeHints and following in (".", "[", "(") and result != "void":
                 self.add(Hint(tokens.items[close].end, TYPE, ": " + result,
                               "Return type of " + tokens.text(index) + ": " + result))
@@ -320,7 +283,7 @@ class Analysis:
             opening, close = close + 1, tokens.pairs[close + 1]
             parameters = []
 
-    def argument_hints(self, index, arguments, types, parameters, unresolved):
+    def argument_hints(self, index, arguments, types, parameters):
         tokens = self.tokens
         if (tokens.text(index - 1) == "." and parameters and parameters[0][0] == "self"
                 and len(arguments) < len(parameters)):
@@ -336,8 +299,7 @@ class Analysis:
                 continue
             name, declared = parameters[ordinal] if ordinal < len(parameters) else ("", "")
             expected = types[ordinal] if ordinal < len(types) else declared
-            if not unresolved or not unresolved.intersection(re.findall(r"\w+", expected)):
-                self.expect_closure(start, expected)
+            self.expect_closure(start, expected)
             if (self.options.parameterHints and name and name != "_" and not explicit
                     and should_label(tokens, self.options, start, end, name)):
                 self.add(Hint(tokens.items[start].start, PARAMETER, name + ":",
@@ -351,5 +313,5 @@ class Analysis:
         return sorted(self.hints.values(), key=Hint.key)
 
 
-def hints(source, tokens, report, options):
-    return Analysis(source, tokens, report, options).run()
+def hints(tokens, report, functions, options):
+    return Analysis(tokens, report, functions, options).run()

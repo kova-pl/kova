@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 
-from compiler import AnalysisError, snapshot
+from compiler import AnalysisError, disk_stamp, snapshot
 from engine import Options, hints
 from source import Source, Tokens, position, range_positions, utf16_length
 
@@ -80,10 +80,17 @@ def document_id(params):
 
 
 @dataclass
+class CachedHints:
+    revision: int
+    items: list
+    dependencies: dict
+
+
+@dataclass
 class Document:
     source: Source
     version: int
-    hints: list | None = None
+    analysis: CachedHints | None = None
 
 
 class Server:
@@ -144,7 +151,14 @@ class Server:
         self.revision += 1
         # Another open buffer can supply declarations for this document.
         for opened in self.documents.values():
-            opened.hints = None
+            opened.analysis = None
+
+    def cached_hints(self, document):
+        cached = document.analysis
+        if cached is not None and any(disk_stamp(path) != stamp for path, stamp in cached.dependencies.items()):
+            self.revision += 1
+            document.analysis = None
+        return document.analysis
 
     def notification(self, method, raw_params):
         if method not in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
@@ -183,7 +197,7 @@ class Server:
                 source = Source(text)
             self.update(path, Document(source, new_version))
 
-    def render(self, path, source, hint):
+    def render(self, path, source, hint, revision):
         line, character = source.point(hint.offset)
         item = {
             "position": {"line": line, "character": character},
@@ -191,7 +205,7 @@ class Server:
             "kind": hint.kind,
             "paddingLeft": hint.padding_left,
             "paddingRight": hint.padding_right,
-            "data": {"uri": path.as_uri(), "revision": self.revision},
+            "data": {"uri": path.as_uri(), "revision": revision},
         }
         if not self.defer_tooltip:
             item["tooltip"] = hint.tooltip
@@ -207,12 +221,15 @@ class Server:
         start, end = document.source.offsets(points)
         if start == end:
             return []
-        if document.hints is None:
+        cached = self.cached_hints(document)
+        if cached is None:
             tokens = Tokens(document.source.text)
             overlays = {opened: buffer.source.text for opened, buffer in self.documents.items()}
-            report = snapshot(self.compiler, path, self.workspace, overlays, tokens)
-            document.hints = hints(document.source, tokens, report, self.options)
-        return [self.render(path, document.source, hint) for hint in document.hints if start <= hint.offset < end]
+            report, functions, dependencies = snapshot(self.compiler, path, self.workspace, overlays, tokens)
+            cached = CachedHints(self.revision, hints(tokens, report, functions, self.options), dependencies)
+            document.analysis = cached
+        return [self.render(path, document.source, hint, cached.revision)
+                for hint in cached.items if start <= hint.offset < end]
 
     def resolve_hint(self, raw_params):
         item = object_value(raw_params, "inlay hint")
@@ -230,10 +247,11 @@ class Server:
         if type(revision) is not int or revision < 1:
             raise ValueError("hint revision must be a positive integer")
         document = self.documents.get(path)
-        if document is None or revision != self.revision:
+        cached = self.cached_hints(document) if document else None
+        if cached is None or revision != cached.revision:
             raise RpcError(-32801, "Document changed since the hint was computed")
         offset = document.source.offset(point)
-        for hint in document.hints or ():
+        for hint in cached.items:
             if hint.key() == (offset, kind, label):
                 return {**item, "tooltip": hint.tooltip}
         raise ValueError("hint was not produced for this document")

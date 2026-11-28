@@ -17,6 +17,8 @@ if [[ -z ${KEELC:-} ]]; then
     fi
 fi
 
-"$KEELC" fmt --check "$suite/hints.keel"
-"$KEELC" run "$suite/hints.keel" --sanitize=mem
+"$KEELC" fmt --check "$suite/hints.keel" "$suite/call_boundaries.keel"
+for source in "$suite/hints.keel" "$suite/call_boundaries.keel"; do
+    "$KEELC" run "$source" --sanitize=mem
+done
 python3 -B "$suite/replay.py" "$KEELC"

@@ -65,13 +65,55 @@ class Source:
 # declarations or split call arguments.
 TOKEN = re.compile(
     r"(?P<space>\s+)|(?P<comment>//[^\r\n]*)|"
-    r"""(?P<literal>(?:(?:f|sql|cmd|log)(?="))?"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))"""
+    r"""(?P<template>(?:f|sql|cmd|log)")|"""
+    r"""(?P<literal>"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))"""
     r"""|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$)))|"""
     r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|"
     r"(?P<number>0[xXoObB][A-Za-z0-9_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)|"
     r"(?P<punct>->|=>|\|\||::|==|!=|<=|>=|&&|\.\.|[^\r\n])"
 )
 DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+LINE_END = re.compile(r"[\r\n]")
+FORMAT_SPEC = re.compile(r'[^}"]*')
+
+
+def template_end(source, start):
+    """Scan one tagged template using Stage-1 interpolation boundaries."""
+    newline = LINE_END.search(source, start)
+    end = newline.start() if newline else len(source)
+    stack = ["template"]
+    index = start
+    while index < end:
+        current = source[index]
+        expected = stack[-1]
+        if expected == "template":
+            if current == '"':
+                stack.pop()
+                if not stack:
+                    return index + 1
+            elif current == "\\" or (current in "{}" and source[index:index + 2] == current * 2):
+                index += 2
+                continue
+            elif current == "{":
+                stack.append("hole")
+            index += 1
+            continue
+        if expected == "hole" and current == ":" and not source.startswith("::", index):
+            index = FORMAT_SPEC.match(source, index + 1, end).end()
+            if index == end or source[index] != "}":
+                return end
+            current = "}"
+        if current in DELIMITERS:
+            stack.append(DELIMITERS[current])
+        elif current in ")]}":
+            if current != expected and (expected, current) != ("hole", "}"):
+                return end
+            stack.pop()
+        match = TOKEN.match(source, index, end)
+        if match.lastgroup == "template":
+            stack.append("template")
+        index = match.end()
+    return end
 
 
 @dataclass(frozen=True)
@@ -90,16 +132,22 @@ class Tokens:
         self.openers = {}
         stack = []
         last_start = byte = 0
-        for match in TOKEN.finditer(source):
-            if match.lastgroup in ("space", "comment"):
-                continue
+        end = 0
+        while end < len(source):
+            match = TOKEN.match(source, end)
             start, end = match.span()
+            kind = match.lastgroup
+            if kind in ("space", "comment"):
+                continue
+            if kind == "template":
+                end = template_end(source, end)
+                kind = "literal"
             byte += len(source[last_start:start].encode("utf-8"))
             last_start = start
             index = len(self.items)
             self.by_byte[byte] = index
-            value = match[0]
-            self.items.append(Token(value, match.lastgroup, start, end))
+            value = source[start:end]
+            self.items.append(Token(value, kind, start, end))
             if value in DELIMITERS:
                 stack.append(index)
             elif stack and value == DELIMITERS[self.text(stack[-1])]:
