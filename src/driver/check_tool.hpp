@@ -391,7 +391,9 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
             std::cerr << "error: " << stage1_analysis_error() << '\n';
             return 2;
         }
-        if (emit_sema_json && !syntax_only && !emit_bmeta && !emit_llvm && !emit_mgr_graph && passthrough.empty()) {
+        // A normal Stage-1 check resolves the project's manifest and mounted dependencies.
+        if (emit_sema_json && compiler_exe.empty() && !syntax_only && !emit_bmeta && !emit_llvm &&
+            !emit_mgr_graph && passthrough.empty()) {
 #else
         if (emit_sema_json && compiler_exe.empty() && has_stage1_analyzer()) {
 #endif

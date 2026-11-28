@@ -1452,6 +1452,23 @@ void test_check_raw_modes(const std::string& compiler) {
 
     const auto syntax = run_check(compiler, {source.string(), "--syntax-only"});
     require(syntax.code == 0, "--syntax-only must succeed for valid source");
+
+    fixture.write("app/keel.mod", R"({name: "app", paths: ["src"],
+        deps: .{mounted: .{package: "library", path: "../lib"}}})");
+    fixture.write("lib/keel.mod", R"({name: "library", paths: ["src"]})");
+    fixture.write("lib/src/lib.keel", "package library\npub fn answer() -> i64 { return 42 }\n");
+    const auto first = fixture.write("app/src/first.keel",
+        "package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
+    const auto second = fixture.write("app/src/second.keel",
+        "package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
+    const auto first_snapshot = run_check(compiler, {first.string(), "--emit-sema-json"});
+    const auto second_snapshot = run_check(compiler, {second.string(), "--emit-sema-json"});
+    require(first_snapshot.code == 0 && second_snapshot.code == 0,
+            "single-target semantic snapshots must resolve the manifest alias: " +
+                first_snapshot.out + second_snapshot.out + first_snapshot.err + second_snapshot.err);
+    const auto combined = run_check(compiler, {first.string(), second.string(), "--emit-sema-json"});
+    require(combined.code == 0 && combined.out == first_snapshot.out + second_snapshot.out,
+            "multi-target semantic snapshots must match single-target checks: " + combined.out + combined.err);
 }
 
 void test_check_watch(const std::string& compiler) {
