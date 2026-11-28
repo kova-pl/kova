@@ -3570,6 +3570,25 @@ extern "C" const char* keel_host_frontend_stat(const char* name) {
     return result.c_str();
 }
 
+extern "C" int64_t keel_host_cache_timing_snapshot(int64_t fields, int64_t include_io) {
+    const auto push = [fields](const std::string& value) { return keel_svec_push(fields, value.c_str()) >= 0; };
+    for (const auto* name : {"whole_hits", "patch_hits", "package_hits", "package_misses", "invalidations"}) {
+        if (!push(keel_host_frontend_stat(name))) return 0;
+    }
+    if (!include_io) return 1;
+    const auto zones = build::current_cache_zones();
+    const auto& io = build::cache_io_stats();
+    if (!push(std::string(build::io_profile_name(zones.profile))) ||
+        !push(zones.workspace.generic_string()) || !push(zones.scratch.generic_string()) ||
+        !push(zones.hot_exec.generic_string()) || !push(zones.cold_shared.generic_string()) ||
+        !push(std::to_string(io.source_files_read)) || !push(std::to_string(io.stat_count)) ||
+        !push(std::to_string(io.sequential_bytes))) return 0;
+    for (const auto& base : zones.read_only_base_dirs) {
+        if (!push(base.generic_string())) return 0;
+    }
+    return 1;
+}
+
 extern "C" int64_t keel_host_create_output_directory(const char* path) {
     std::error_code error;
     fs::create_directories(fs::path(path).parent_path(), error);
@@ -3748,6 +3767,11 @@ extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const c
 extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
+
+extern "C" void keel_host_finalize_project(int64_t handle) {
+    if (frontend_session && frontend_session->project == &host_project(handle)) frontend_session.reset();
+    keel_host_close_project(handle);
+}
 
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t);

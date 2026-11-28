@@ -35,7 +35,6 @@ extern "c" fn keel_host_resolve_project_snapshot(path: String, command: String, 
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
-extern "c" fn keel_host_cache_io_json() -> String
 extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
                                   output: String, emit: i64, manifest: String, base_url: String,
                                   wasm_debug: i64, kir: String) -> i64
@@ -51,13 +50,11 @@ extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_host_run_analysis_worker() -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64) -> i64
-extern "c" fn keel_host_frontend_end()
 extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
 extern "c" fn keel_host_frontend_store_package(name: String, files: String, functions: String,
                                                main: i64, body: String) -> i64
 extern "c" fn keel_host_frontend_patch_input(kir: String, bmeta: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_disable_patch()
-extern "c" fn keel_host_frontend_stat(name: String) -> String
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -116,7 +113,7 @@ fn print_timing_row(name: String, value: String) {
     unsafe { keel_eprintln("  " ++ name ++ "  " ++ value) }
 }
 
-fn print_timings(timings: i64, json: bool) {
+fn print_timings(timings: i64, cache: CompilerCacheTimings, json: bool) {
     let deserialize_us: i64 = ivec_get(timings, 6)
     let skipped: String = if ivec_get(timings, 15) > 0 && deserialize_us == 0 { "true" } else { "false" }
     if json {
@@ -137,13 +134,13 @@ fn print_timings(timings: i64, json: bool) {
             ",\"cgu_total\":" ++ timing_value(timings, 12) ++
             ",\"cgu_hits\":" ++ timing_value(timings, 13) ++
             ",\"cgu_misses\":" ++ timing_value(timings, 14) ++
-            ",\"frontend_whole_hits\":" ++ unsafe { keel_host_frontend_stat("whole_hits") } ++
-            ",\"frontend_patch_hits\":" ++ unsafe { keel_host_frontend_stat("patch_hits") } ++
-            ",\"frontend_package_hits\":" ++ unsafe { keel_host_frontend_stat("package_hits") } ++
-            ",\"frontend_package_misses\":" ++ unsafe { keel_host_frontend_stat("package_misses") } ++
-            ",\"frontend_invalidations\":" ++ unsafe { keel_host_frontend_stat("invalidations") } ++
+            ",\"frontend_whole_hits\":" ++ cache.whole_hits ++
+            ",\"frontend_patch_hits\":" ++ cache.patch_hits ++
+            ",\"frontend_package_hits\":" ++ cache.package_hits ++
+            ",\"frontend_package_misses\":" ++ cache.package_misses ++
+            ",\"frontend_invalidations\":" ++ cache.invalidations ++
             ",\"total_us\":" ++ timing_value(timings, 10) ++
-            ",\"cache_io\":" ++ unsafe { keel_host_cache_io_json() } ++ "}")
+            ",\"cache_io\":" ++ cache.io ++ "}")
         return
     }
     unsafe { keel_eprintln("keelc timings (microseconds)") }
@@ -160,10 +157,10 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("cgu_total       ", timing_value(timings, 12))
     print_timing_row("cgu_hits        ", timing_value(timings, 13))
     print_timing_row("cgu_misses      ", timing_value(timings, 14))
-    print_timing_row("frontend_hits   ", unsafe { keel_host_frontend_stat("patch_hits") })
-    print_timing_row("frontend_whole  ", unsafe { keel_host_frontend_stat("whole_hits") })
-    print_timing_row("frontend_pkg_hit", unsafe { keel_host_frontend_stat("package_hits") })
-    print_timing_row("frontend_pkg_mis", unsafe { keel_host_frontend_stat("package_misses") })
+    print_timing_row("frontend_hits   ", cache.patch_hits)
+    print_timing_row("frontend_whole  ", cache.whole_hits)
+    print_timing_row("frontend_pkg_hit", cache.package_hits)
+    print_timing_row("frontend_pkg_mis", cache.package_misses)
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
@@ -1381,18 +1378,17 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
         }
         return 1
     }
+    defer { unsafe { keel_host_finalize_project(project) } }
     if timings != 0 { timing_mark(timings, 1) }
     if !str_eq(opts.wasm_split_plan, "") {
         let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 {
-            unsafe { keel_host_close_project(project) }
             if status < 0 { return 0 }
             return status
         }
     }
     let count = svec_len(resolved.inputs)
     if !str_eq(opts.analysis_path, "") && count != 1 {
-        unsafe { keel_host_close_project(project) }
         cli_error("--emit-analysis requires one checked input")
         return 2
     }
@@ -1403,18 +1399,17 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
         if status != 0 { result = status }
         i += 1
     }
-    unsafe { keel_host_close_project(project) }
     if timings != 0 {
         let now: i64 = unsafe { keel_monotonic_now_ns() }
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+        let cache = compiler_cache_timings(opts.timings_json || opts.json_diagnostics)
         if str_eq(command, "build") {
             let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
-            let timing_status = finish_build_timings(timings, opts.timings_chrome, format)
-            if format == 0 { print_timings(timings, true) }
+            let timing_status = finish_build_timings(timings, cache, opts.timings_chrome, format)
+            if format == 0 { print_timings(timings, cache, true) }
             if result == 0 { result = timing_status }
-        } else { print_timings(timings, opts.json_diagnostics) }
+        } else { print_timings(timings, cache, opts.json_diagnostics) }
     }
-    unsafe { keel_host_frontend_end() }
     return result
 }
 

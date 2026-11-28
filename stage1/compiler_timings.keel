@@ -2,7 +2,47 @@ package keelc_stage1
 
 import build_cache_file
 
+extern "c" fn keel_host_cache_timing_snapshot(fields: i64, include_io: i64) -> i64
+
 const COMPILER_TIMING_SPANS: i64 = 16
+
+struct CompilerCacheTimings {
+    whole_hits: String = "0",
+    patch_hits: String = "0",
+    package_hits: String = "0",
+    package_misses: String = "0",
+    invalidations: String = "0",
+    io: String = "{}",
+}
+
+fn compiler_cache_zone(name: String, path: String, storage: String) -> String {
+    return build_quote(name) ++ ":{\"path\":" ++ build_quote(path) ++ ",\"storage\":" ++ build_quote(storage) ++ "}"
+}
+
+fn compiler_cache_io(fields: i64) -> String {
+    let bases = buf_new()
+    let mut i = 13
+    while i < svec_len(fields) {
+        if i > 13 { buf_push_byte(bases, 44) }
+        buf_push_str(bases, "{\"path\":" ++ build_quote(svec_get(fields, i)) ++ ",\"storage\":\"immutable_pack\"}")
+        i += 1
+    }
+    return "{\"io_profile\":" ++ build_quote(svec_get(fields, 5)) ++ ",\"zones\":{" ++
+        compiler_cache_zone("workspace", svec_get(fields, 6), "virtual_ro_tree") ++ "," ++
+        compiler_cache_zone("scratch", svec_get(fields, 7), "loose_mmap") ++ "," ++
+        compiler_cache_zone("hot_exec", svec_get(fields, 8), "loose_mmap") ++ "," ++
+        compiler_cache_zone("cold_shared", svec_get(fields, 9), "stream_bundle") ++
+        "},\"read_only_base_dirs\":[" ++ buf_as_str(bases) ++ "],\"source_files_read\":" ++ svec_get(fields, 10) ++
+        ",\"stat_count\":" ++ svec_get(fields, 11) ++ ",\"cross_zone_sequential_bytes\":" ++ svec_get(fields, 12) ++ "}"
+}
+
+fn compiler_cache_timings(include_io: bool) -> CompilerCacheTimings {
+    let fields = svec_new()
+    if unsafe { keel_host_cache_timing_snapshot(fields, flag(include_io)) } == 0 { return CompilerCacheTimings {} }
+    return CompilerCacheTimings { whole_hits: svec_get(fields, 0), patch_hits: svec_get(fields, 1),
+        package_hits: svec_get(fields, 2), package_misses: svec_get(fields, 3), invalidations: svec_get(fields, 4),
+        io: if include_io { compiler_cache_io(fields) } else { "{}" } }
+}
 
 fn compiler_timing_span(timings: i64, phase: i64, start_ns: i64, elapsed_ns: i64) {
     let spans = ivec_get(timings, COMPILER_TIMING_SPANS)
@@ -58,7 +98,7 @@ fn compiler_timing_column(text: String, width: i64, left: bool) -> String {
     return if left { text ++ padding } else { padding ++ text }
 }
 
-fn finish_build_timings(timings: i64, chrome: String, format: i64) -> i64 {
+fn finish_build_timings(timings: i64, cache: CompilerCacheTimings, chrome: String, format: i64) -> i64 {
     let names = build_strings("parse sema hir ir_lower kir_deserialize llvm_lower llvm_codegen lld_link", 32)
     let hits = ivec_get(timings, 13)
     let misses = ivec_get(timings, 14)
@@ -91,7 +131,7 @@ fn finish_build_timings(timings: i64, chrome: String, format: i64) -> i64 {
             ",\"cgu_hits\":" ++ i64_text(hits) ++ ",\"cgu_misses\":" ++ i64_text(misses) ++
             ",\"cache_hit_pct\":" ++ compiler_timing_hit_pct(hits, total, 10000000000000) ++
             ",\"spans\":[" ++ compiler_timing_spans(timings, false) ++ "],\"cache_io\":" ++
-            unsafe { keel_host_cache_io_json() } ++ "}")
+            cache.io ++ "}")
         println(buf_as_str(out))
     }
     if chrome != "" {
