@@ -90,9 +90,12 @@ def main():
             shutil.copytree(FIXTURES / folder, sandbox / folder)
         root = sandbox / "workspace"
         outside = sandbox / "outside"
+        second = sandbox / "second"
         (root / "outside.keel").symlink_to(outside / "outside.keel")
+        for client in (outside, second):
+            (client / "model.keel").symlink_to(root / "model.keel")
         (root / "readonly.keel").chmod(0o444)
-        files = {"@ROOT@": root, "@OUTSIDE@": outside, "@SECOND@": sandbox / "second"}
+        files = {"@ROOT@": root, "@OUTSIDE@": outside, "@SECOND@": second}
         disk_before = snapshot(sandbox)
         for transcript in sorted(FIXTURES.glob("*.requests.jsonl")):
             expected_path = transcript.with_name(transcript.name.replace(".requests.", ".responses."))

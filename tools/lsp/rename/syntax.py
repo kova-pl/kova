@@ -28,8 +28,11 @@ class Binding:
     source_field: int | None = None
     owner: 'Binding | None' = None
     receiver: int | None = None
+    trait: int | None = None
+    bounds: tuple = ()
     members: Scope | None = None
     linked: 'Binding | None' = None
+    import_file: object = None
 
     @property
     def key(self):
@@ -69,6 +72,7 @@ class Syntax:
         self.aggregates = {}
         self.inferred_variants = {}
         self.type_tokens = set()
+        self.cast_types = set()
         self.return_types = {}
         self.package = []
         self.imports = []
@@ -197,6 +201,8 @@ class Syntax:
                 next_i = self.local(i, end, scope)
             elif word in ("for", "if", "while", "match", "with", "select"):
                 next_i = self.control(i, end, scope)
+            elif word == "as":
+                next_i = self.primary_type(i + 1, self.cast_types)
             elif (word == "|" and self.word(self.previous(i)) in ("=", "move", "(", ",", "{", "=>", "return", "catch")
                   and any(self.word(j) == "|" for j in self.top(i + 1, self.statement(i + 1, end)))):
                 next_i = self.closure(i, end, scope)
@@ -209,6 +215,9 @@ class Syntax:
                     self.mark_labels(i, close)
                     self.parse(i + 1, close, scope)
                 else:
+                    if word == "(" and prev == i - 1 and (identifier(self.word(prev))
+                            or self.word(prev) in ("self", ")", "]", "}")):
+                        self.ignored.update(self.named_arguments(i, close))
                     self.parse(i + 1, close, self.scope(scope) if word == "{" else scope)
                 next_i = close + 1
             i = max(i + 1, next_i)
@@ -226,21 +235,27 @@ class Syntax:
             return i
         for a, b in self.split(i + 1, self.groups[i]):
             if a < b:
-                self.bind(a + (self.word(a) == "const"), "generic", scope)
+                name = a + (self.word(a) == "const")
+                bounds = ()
+                if name == a and self.word(a + 1) == ":":
+                    bounds = tuple(start for start, stop in self.split(a + 2, b, ("+",)) if start < stop)
+                    self.type_tokens.update(range(a + 2, b))
+                self.bind(name, "generic", scope, bounds=bounds)
         return self.next(i)
 
-    def parameters(self, start, end, scope, impl=None):
+    def parameters(self, start, end, scope, receiver=None):
         for a, b in self.split(start, end):
             while self.word(a) in ("mut", "own", "move", "ref"):
                 a += 1
             if a < b:
                 annotation = (a + 2, b) if self.word(a + 1) == ":" else None
-                self.bind(a, "param", scope, visible=end, annotation=annotation, receiver=impl)
+                self.bind(a, "param", scope, visible=end, annotation=annotation, receiver=receiver)
 
     def function(self, i, end, scope, impl):
+        receiver, trait = impl if impl is not None else (None, None)
         kind = "method" if impl is not None else "fn"
         binding = self.bind(i + 1, kind, self.scope() if impl is not None else scope,
-                            public=self.public(i), receiver=impl)
+                            public=self.public(i), receiver=receiver, trait=trait)
         if impl is not None:
             self.methods.append(binding)
         inner = self.scope(scope)
@@ -248,7 +263,7 @@ class Syntax:
         if self.word(params) != "(" or params not in self.groups:
             return params
         close = self.groups[params]
-        self.parameters(params + 1, close, inner, impl)
+        self.parameters(params + 1, close, inner, receiver)
         cursor = close + 1
         finish = self.statement(cursor, end)
         body = next((j for j in self.top(cursor, finish) if self.word(j) == "{"), None)
@@ -274,9 +289,11 @@ class Syntax:
             finish = self.statement(start, end)
             body = next((j for j in self.top(start, finish) if self.word(j) == "{"), None)
             if body is not None and body in self.groups:
-                receiver = next((j + 1 for j in self.top(start, body) if self.word(j) == "for"), start)
+                separator = next((j for j in self.top(start, body) if self.word(j) == "for"), None)
+                receiver = self.skip_lines(separator + 1) if separator is not None else start
                 self.context[i + 1:body] = [header] * (body - i - 1)
-                self.parse(body + 1, self.groups[body], header, receiver)
+                self.type_tokens.update(range(start, body))
+                self.parse(body + 1, self.groups[body], header, (receiver, start if separator is not None else None))
                 return self.next(body)
             return finish
         symbol = self.bind(i + 1, word, self.root, public=self.public(i))
@@ -296,7 +313,7 @@ class Syntax:
         symbol.members = self.scope()
         close = self.groups[body]
         if word == "trait":
-            self.parse(body + 1, close, header, i + 1)
+            self.parse(body + 1, close, header, (i + 1, None))
         else:
             self.fields(body + 1, close, symbol, header, word == "enum")
         return close + 1
@@ -326,9 +343,12 @@ class Syntax:
             i = max(i + 1, stop + 1)
 
     def mark_labels(self, opening, closing):
+        self.labels.update((i, opening) for i in self.named_arguments(opening, closing))
+
+    def named_arguments(self, opening, closing):
         for a, b in self.split(opening + 1, closing):
-            if a < b and identifier(self.word(a)) and self.word(a + 1) == ":":
-                self.labels[a] = opening
+            if a < b and identifier(self.word(a)) and self.word(self.skip_lines(a + 1)) == ":":
+                yield a
 
     def mark_type_path(self, end):
         if self.word(end) == "]" and end in self.groups:
@@ -340,12 +360,83 @@ class Syntax:
                 break
             end = self.previous(dot)
 
+    def union_type(self, start, tokens):
+        end = self.primary_type(start, tokens)
+        while self.word(self.skip_lines(end)) == "|":
+            end = self.primary_type(self.skip_lines(end) + 1, tokens)
+        return end
+
+    def primary_type(self, start, tokens):
+        # The cast operator consumes a primary type, including any nested type syntax.
+        i = self.skip_lines(start)
+        word = self.word(i)
+        if word == "ref":
+            inner = self.skip_lines(i + 1)
+            following = self.skip_lines(inner + 1)
+            next_word = self.word(following)
+            frozen = self.word(inner) == "frozen" and (
+                identifier(next_word) or next_word in ("void", "ref", "dyn", "own", "fn", "@", "(")
+                or next_word == "[" and self.tokens[following].start > self.tokens[inner].end)
+            if self.word(inner) == "mut" or frozen:
+                inner += 1
+            return self.primary_type(inner, tokens)
+        if word == "own" and self.word(self.skip_lines(i + 1)) == "dyn":
+            return self.primary_type(self.skip_lines(i + 1), tokens)
+        if word == "dyn":
+            return self.primary_type(i + 1, tokens)
+        if word == "void":
+            return i + 1
+        if word == "[" and i in self.groups:
+            inner = self.skip_lines(self.next(i))
+            return self.primary_type(inner + (self.word(inner) == "mut"), tokens)
+        if word == "(" and i in self.groups:
+            self.union_type(i + 1, tokens)
+            return self.next(i)
+        while self.word(i) == "@":
+            i = self.skip_lines(self.annotation_names(i))
+        opening = self.skip_lines(i + 1)
+        if self.word(i) == "fn" and self.word(opening) == "(" and opening in self.groups:
+            for a, _ in self.split(opening + 1, self.groups[opening]):
+                while self.word(a) in ("mut", "own"):
+                    a = self.skip_lines(a + 1)
+                self.union_type(a, tokens)
+            following = self.skip_lines(self.next(opening))
+            return self.union_type(following + 1, tokens) if self.word(following) == "->" else following
+        parts, following = self.dotted(i)
+        tokens.update(parts)
+        if parts and self.word(following) == "[" and following in self.groups:
+            for a, b in self.split(following + 1, self.groups[following]):
+                if self.word(a + 1) == "=":
+                    self.ignored.add(a)
+                    a += 2
+                argument = set()
+                if self.skip_lines(self.union_type(a, argument)) == b:
+                    tokens.update(argument)
+            return self.next(following)
+        return following
+
     def pattern(self, start, end, scope, visible, scrutinee=None, iteration=None, source_field=None):
+        alternatives = iter(self.split(start, end, ("|",)))
+        first = next(alternatives, None)
+        if first is None:
+            return []
+        tokens = self.pattern_atom(*first, scope, visible, scrutinee, iteration, source_field)
+        bindings = {self.declarations[i].name: self.declarations[i] for i in tokens}
+        for alternative in alternatives:
+            other = self.pattern_atom(*alternative, Scope(), visible, scrutinee, iteration, source_field)
+            for i in other:
+                binding = self.declarations[i]
+                if binding.name in bindings:
+                    self.declarations[i] = bindings[binding.name]
+            tokens.extend(other)
+        return tokens
+
+    def pattern_atom(self, start, end, scope, visible, scrutinee, iteration, source_field):
         start = self.skip_lines(start)
         while self.word(start) in ("move", "mut", "ref"):
             start += 1
         if start >= end:
-            return
+            return []
         prefix = start + (self.word(start) == ".")
         parts, i = self.dotted(prefix)
         if prefix != start and parts and scrutinee is not None:
@@ -353,9 +444,12 @@ class Syntax:
         opening = i if self.word(i) in ("{", "(") else start
         if opening in self.groups and self.word(opening) in ("{", "(", "["):
             close = min(self.groups[opening], end)
+            if opening == start and self.word(opening) == "(":
+                return self.pattern(opening + 1, close, scope, visible, scrutinee, iteration, source_field)
             if self.word(opening) == "{":
                 self.aggregates[opening] = self.previous(opening)
                 self.mark_type_path(self.previous(opening))
+            tokens = []
             for component, (a, b) in enumerate(self.split(opening + 1, close)):
                 field_token = None
                 if self.word(opening) == "{" and a < b and identifier(self.word(a)):
@@ -365,10 +459,13 @@ class Syntax:
                         a += 2
                     else:
                         self.shorthand[a] = opening
-                self.pattern(a, b, scope, visible, source_field=field_token,
-                             iteration=(iteration[0], component) if iteration else None)
-        elif prefix == start and len(parts) == 1 and i >= end:
+                tokens.extend(self.pattern(a, b, scope, visible, source_field=field_token,
+                                           iteration=(iteration[0], component) if iteration else None))
+            return tokens
+        if prefix == start and len(parts) == 1 and self.skip_lines(i) >= end:
             self.bind(start, "local", scope, visible=visible, iteration=iteration, source_field=source_field)
+            return [start]
+        return []
 
     def local(self, i, end, scope):
         stop = self.statement(i + 1, end)

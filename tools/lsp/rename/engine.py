@@ -1,6 +1,7 @@
 """Workspace binding resolution and validation of proposed rename edits."""
 
 from collections import defaultdict
+from dataclasses import replace
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from syntax import Binding, Scope, Syntax
 EXTENSIONS = {".keel", ".kovar"}
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TYPE_KINDS = {"struct", "enum", "trait"}
+TYPE_REFERENCES = TYPE_KINDS | {"type", "generic", "module"}
 BUILTIN_TYPES = set("bool byte char String str void never i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64".split())
 
 
@@ -21,6 +23,7 @@ class Workspace:
         self.roots = tuple(sorted(roots))
         self.sources = dict(overlays)
         self.aliases = {}
+        self.project_root = lru_cache(maxsize=None)(self.project_root)
         for root in self.roots:
             for directory, folders, files in os.walk(root, onerror=self.walk_error):
                 folders[:] = sorted(folder for folder in folders if folder != ".git")
@@ -60,32 +63,43 @@ class Workspace:
         except OSError as error:
             raise InvalidParams(f"cannot verify edit path: {path}") from error
 
-    def import_candidates(self, path, parts):
+    @staticmethod
+    def project_root(directory):
+        return next((parent for parent in (directory, *directory.parents)
+                     if (parent / "keel.mod").is_file()), None)
+
+    def import_candidates(self, path, parts, entry_dir, project, stage1):
+        # Mirror ModuleLoader::resolve_import_path and Stage-1's resolve_relative_import.
+        # Workspace folders define edit boundaries, not compiler search roots.
         relative, leaf = Path(*parts), parts[-1]
-        flat = relative.parent / (leaf + ".keel")
-        nested = relative / (leaf + ".keel")
-        if parts[0] in ("std", "x"):
-            for directory in (*path.parents, REPO_ROOT):
-                yield directory / nested
-                yield directory / flat
-        else:
-            roots = sorted(self.roots, key=lambda root: (not path.is_relative_to(root), -len(root.parts)))
-            yield path.parent / flat
-            for root in roots:
-                yield root / flat
-                yield root / (leaf + ".keel")
-            yield path.parent / nested
-            for root in roots:
-                yield root / nested
-                yield root / "src" / flat
-                yield root / "src" / nested
-            yield path.parent / flat.with_suffix(".kovar")
-            for root in roots:
-                yield root / flat.with_suffix(".kovar")
+        extension_package = parts[0] == "x" and len(parts) > 1
+        if parts[0] == "std" or extension_package:
+            roots = [*path.parents]
+            roots.extend((project, *project.parents) if extension_package and project else (Path.cwd(),))
+            roots.append(REPO_ROOT)
+            layouts = (relative / leaf, relative) if extension_package else (relative / leaf,)
+            for extension in (".keel", ".bmeta"):
+                for layout in layouts:
+                    yield from (root / layout.with_suffix(extension) for root in roots)
+            if not extension_package:
+                for extension in (".keel", ".bmeta"):
+                    yield from (root / relative.with_suffix(extension) for root in roots)
+            return
+        nested = relative / leaf
+        candidates = [path.parent / relative, entry_dir / relative, entry_dir / leaf]
+        if stage1:
+            candidates.extend((path.parent / nested, entry_dir / nested))
+        if project:
+            source = project / "src"
+            candidates.extend((source / relative, source / (nested if stage1 else leaf)))
+            if stage1:
+                candidates.append(project / ".keel-cache" / relative)
+        for extension in (".keel", ".bmeta"):
+            yield from (candidate.with_suffix(extension) for candidate in candidates)
 
 
 class Index:
-    def __init__(self, workspace, edits=None, field_edits=None, moves=None):
+    def __init__(self, workspace, entries, edits=None, field_edits=None, moves=None):
         self.workspace = workspace
         self.edits = edits or {}
         self.field_edits = field_edits or {}
@@ -97,33 +111,52 @@ class Index:
         self.module_children = defaultdict(dict)
         self.physical_imports = defaultdict(set)
         self.import_targets = {}
+        self.import_resolutions = defaultdict(set)
         self.dependencies = defaultdict(set)
         self.exports = defaultdict(lambda: defaultdict(list))
         self.imports = defaultdict(lambda: defaultdict(list))
         self.qualified = defaultdict(dict)
         self.roles = {}
+        self.method_contracts = {}
         self.unknown_members = {}
         self.constructing_types = set()
         self.primitives = {name: Binding(None, -1, name, "primitive", Scope()) for name in BUILTIN_TYPES}
         self.declared_type = lru_cache(maxsize=None)(self.declared_type)
         self.value_at = lru_cache(maxsize=None)(self.value_at)
         self.name_at = lru_cache(maxsize=None)(self.name_at)
+        self.imported_module = lru_cache(maxsize=None)(self.imported_module)
+        self.loaded_dependencies = lru_cache(maxsize=None)(self.loaded_dependencies)
+        self.find_file = lru_cache(maxsize=None)(self.find_file)
         self.physical = {self.moves.get(path, path): path for path in workspace.sources}
         self.physical.update(workspace.aliases)
-        queue = sorted(workspace.sources)
+        queue = []
+        for path in entries:
+            directory = self.moves.get(path, path).parent
+            project = workspace.project_root(directory)
+            queue.extend((path, directory, project, stage1) for stage1 in (False, True))
         queued = set(queue)
-        for path in queue:
-            syntax = Syntax(path, workspace.sources[path], self.edits.get(path, {}))
-            self.files[path] = syntax
+        for path, entry_dir, project, stage1 in queue:
+            if path not in self.files:
+                self.files[path] = Syntax(path, workspace.sources[path], self.edits.get(path, {}))
+            syntax = self.files[path]
             for imp in syntax.imports:
                 parts = tuple(syntax.word(i) for i in imp.path)
                 actual = self.moves.get(path, path)
-                imported = self.find_file(actual, parts)
-                if imported is not None and imported not in queued:
-                    queue.append(imported)
-                    queued.add(imported)
+                imported = self.find_file(actual, parts, entry_dir, project, stage1)
+                if imported is None:
+                    continue
+                key = path, imp.path[-1]
+                self.import_targets.setdefault(key, imported)
+                self.import_resolutions[key].add(imported)
+                context = imported, entry_dir, project, stage1
+                if imported in workspace.sources and context not in queued:
+                    queue.append(context)
+                    queued.add(context)
         # Load order and filesystem path spelling must not affect symbol identities.
         self.files = dict(sorted(self.files.items()))
+        for (path, _), imported in self.import_targets.items():
+            if imported in self.files:
+                self.dependencies[path].add(imported)
         for syntax in self.files.values():
             self.add_package(syntax)
         for syntax in self.files.values():
@@ -131,12 +164,18 @@ class Index:
         for syntax in self.files.values():
             self.add_methods(syntax)
         for syntax in self.files.values():
+            self.link_trait_methods(syntax)
+        for syntax in self.files.values():
             self.resolve_file(syntax)
 
-    def find_file(self, path, parts):
-        for candidate in self.workspace.import_candidates(path, parts):
+    def find_file(self, path, parts, entry_dir, project, stage1):
+        for candidate in self.workspace.import_candidates(path, parts, entry_dir, project, stage1):
             if candidate in self.physical:
                 return self.physical[candidate]
+            if candidate.suffix == ".bmeta":
+                if candidate.is_file():
+                    return candidate.resolve()
+                continue
             if not self.moves or candidate.resolve() not in self.moves:
                 found = self.workspace.load(candidate)
                 if found is not None:
@@ -168,25 +207,33 @@ class Index:
             for binding in declarations:
                 self.exports[self.modules[syntax.path].key][binding.name].append(binding)
 
+    def loaded_dependencies(self, path):
+        loaded = {path}
+        pending = [path]
+        for file in pending:
+            imported = self.dependencies[file] - loaded
+            loaded.update(imported)
+            pending.extend(imported)
+        return loaded
+
+    def imported_module(self, module, path):
+        linked = self.imported_module(module.linked, path) if module.linked else None
+        return replace(module, linked=linked, import_file=path)
+
     def import_symbols(self, module, name):
-        if module is None:
-            return []
-        return [item for item in self.exports[module.key].get(name, ()) if item.public]
+        loaded = self.loaded_dependencies(module.import_file) if module.import_file is not None else None
+        return [item for item in self.exports[module.key].get(name, ())
+                if item.public and (loaded is None or item.path in loaded)]
 
     def add_imports(self, syntax):
         for imp in syntax.imports:
             parts = tuple(syntax.word(i) for i in imp.path)
-            path = self.find_file(self.moves.get(syntax.path, syntax.path), parts)
-            module = self.modules.get(path) if path else self.packages.get(parts)
             leaf = imp.path[-1]
-            if path:
-                self.import_targets[syntax.path, leaf] = path
-                self.dependencies[syntax.path].add(path)
-            elif module:
-                self.dependencies[syntax.path].update(self.module_files.get(module.key, ()))
+            path = self.import_targets.get((syntax.path, leaf))
+            module = self.modules.get(path)
             if module is None:
                 module = Binding(syntax.path, leaf, parts[-1], "external", Scope())
-            package = tuple(self.files[path].word(i) for i in self.files[path].package) if path else parts
+            package = tuple(self.files[path].word(i) for i in self.files[path].package) if path in self.files else ()
             # Imports can name a file through a path shorter than its package name.
             for n, i in enumerate(imp.path, 1):
                 prefix = parts[:n]
@@ -197,13 +244,16 @@ class Index:
                 if i == leaf and segment is None:
                     if module.name == parts[-1]:
                         segment = module
-                    elif path:
+                    elif path in self.files:
                         segment = Binding(path, -1, parts[-1], "module", Scope(), linked=module)
                 if segment:
                     self.roles[syntax.path, i, "name"] = segment
                     if path and self.moves.get(path, path).stem == parts[n - 1] and i == leaf:
                         self.physical_imports[segment.key].add(path)
             visible_module = self.roles.get((syntax.path, leaf, "name"), module)
+            if path in self.files:
+                module = self.imported_module(module, path)
+                visible_module = self.imported_module(visible_module, path)
             alias = syntax.bind(imp.alias, "alias", syntax.root, linked=module) if imp.alias is not None else None
             if alias:
                 self.roles[syntax.path, imp.alias, "name"] = alias
@@ -213,10 +263,8 @@ class Index:
                     self.imports[syntax.path][parts[-1]].append(visible_module)
             if imp.items is None:
                 if alias is None:
-                    for candidates in self.exports[module.key].values():
-                        for item in candidates:
-                            if item.public:
-                                self.imports[syntax.path][item.name].append(item)
+                    for name in self.exports[module.key]:
+                        self.imports[syntax.path][name].extend(self.import_symbols(module, name))
                 continue
             for i, alias_token in imp.items:
                 name = syntax.word(i)
@@ -241,10 +289,23 @@ class Index:
                     owner.members = Scope()
                 owner.members.bindings[method.name].append(method)
 
+    def link_trait_methods(self, syntax):
+        for method in syntax.methods:
+            if method.trait is None:
+                continue
+            trait = self.type_of(self.chain(syntax, method.trait))
+            if trait and trait.kind == "trait" and trait.members:
+                contracts = trait.members.bindings.get(method.name, ())
+                if len(contracts) == 1:
+                    self.method_contracts[method.key] = contracts[0]
+
+    def rename_key(self, binding):
+        return self.method_contracts.get(binding.key, binding).key
+
     def visible(self, syntax, i, name, types_only=False):
         def matches(binding):
             resolved = self.follow(binding)
-            return not types_only or resolved.kind in TYPE_KINDS | {"type", "generic", "module"}
+            return not types_only or resolved.kind in TYPE_REFERENCES
 
         scope = syntax.context[i]
         while scope:
@@ -272,20 +333,35 @@ class Index:
             binding = binding.linked
         return binding
 
-    def member(self, receiver, name, path):
+    def member(self, receiver, name, path, types_only=False, call=False):
         receiver = self.follow(receiver)
         if receiver is None:
             return None
         if receiver.kind == "module":
             candidates = self.import_symbols(receiver, name)
+            if types_only:
+                candidates = [binding for binding in candidates if binding.kind in TYPE_REFERENCES]
             if not candidates:
                 return self.module_children[receiver.key].get(name)
         else:
+            if types_only:
+                return None
             owner = self.type_of(receiver)
+            if call and owner and owner.kind == "generic":
+                syntax = self.files[owner.path]
+                traits = [self.follow(self.chain(syntax, bound)) for bound in owner.bounds]
+                candidates = {method for trait in traits if trait and trait.kind == "trait" and trait.members
+                              for method in trait.members.bindings.get(name, ())}
+                return next(iter(candidates)) if len(candidates) == 1 else None
             candidates = owner.members.bindings.get(name, ()) if owner and owner.members else ()
             candidates = [binding for binding in candidates
                           if binding.public or binding.kind == "variant" or binding.path == path
+                          or owner.kind == "trait"
                           or self.modules[binding.path] is self.modules[path]]
+            if call:
+                inherent = [binding for binding in candidates if binding.kind == "method" and binding.trait is None]
+                if inherent:
+                    candidates = inherent
         return candidates[0] if len(candidates) == 1 else None
 
     def chain(self, syntax, start):
@@ -304,7 +380,7 @@ class Index:
         binding = self.follow(binding)
         if binding is None or binding in self.constructing_types:
             return None
-        if binding.kind in TYPE_KINDS | {"variant", "primitive"}:
+        if binding.kind in TYPE_KINDS | {"variant", "primitive", "generic"}:
             return binding
         return self.declared_type(binding)
 
@@ -373,7 +449,7 @@ class Index:
 
     def name_at(self, syntax, i):
         word = syntax.word(i)
-        if not identifier(word) and word != "self":
+        if i in syntax.ignored or (not identifier(word) and word != "self"):
             return None
         prev = syntax.previous(i)
         inferred = syntax.inferred_variants.get(i)
@@ -395,7 +471,11 @@ class Index:
             base = syntax.previous(prev)
             receiver = self.value_at(syntax, base)
             if receiver:
-                return self.member(receiver, word, syntax.path)
+                following = i + 1
+                if syntax.word(following) == "[" and following in syntax.groups:
+                    following = syntax.next(following)
+                return self.member(receiver, word, syntax.path, types_only=i in syntax.cast_types,
+                                   call=syntax.word(following) == "(")
             # A dotted import can start with a namespace that has no declaration of its own.
             parts = [word]
             j = i
@@ -405,9 +485,9 @@ class Index:
                     break
                 parts.insert(0, syntax.word(j))
             return self.qualified[syntax.path].get(tuple(parts))
-        if i in syntax.type_tokens:
+        if i in syntax.cast_types or i in syntax.type_tokens:
             binding = self.visible(syntax, i, word, types_only=True)
-            if binding or word in self.primitives:
+            if binding or word in self.primitives or i in syntax.cast_types:
                 return binding
         return self.visible(syntax, i, word)
 
@@ -439,7 +519,8 @@ class Index:
             dot = syntax.previous(i)
             if binding is None and syntax.word(dot) in (".", "::"):
                 receiver = self.value_at(syntax, syntax.previous(dot))
-                if self.type_of(receiver) is None and not (receiver and receiver.kind == "module"):
+                owner = self.type_of(receiver)
+                if (owner is None or owner.kind == "generic") and not (receiver and receiver.kind == "module"):
                     self.unknown_members[key] = word
 
     def conflicts(self, target):
@@ -480,7 +561,8 @@ class Rename:
         if source is None:
             raise InvalidParams("source document is unavailable")
         offset = workspace.sources[path].offset(point)
-        self.before = Index(workspace)
+        self.entries = tuple(sorted(workspace.sources))
+        self.before = Index(workspace, self.entries)
         self.syntax = self.before.files[path]
         self.token = self.syntax.token_at(offset)
         self.target = self.before.roles.get((path, self.token, "name"))
@@ -495,6 +577,9 @@ class Rename:
         try:
             self.workspace.require_writable(self.path)
             self.workspace.require_writable(self.target.path)
+            contract = self.before.method_contracts.get(self.target.key)
+            if contract:
+                self.workspace.require_writable(contract.path)
         except InvalidParams:
             return None
         token = self.syntax.tokens[self.token]
@@ -512,10 +597,12 @@ class Rename:
         texts = defaultdict(dict)
         names = defaultdict(dict)
         fields = defaultdict(dict)
-        target = self.target.key
+        target = self.before.rename_key(self.target)
+        targets = {}
         for (path, i, role), binding in self.before.roles.items():
-            if binding is None or binding.key != target:
+            if binding is None or self.before.rename_key(binding) != target:
                 continue
+            targets[binding.key] = binding
             self.workspace.require_writable(path)
             syntax = self.before.files[path]
             old_word = syntax.word(i)
@@ -531,23 +618,37 @@ class Rename:
                 names[path][i] = name
                 texts[path][i] = name
         if self.target.kind in ("field", "variant", "method"):
-            for (path, _, _), word in self.before.unknown_members.items():
-                owner = self.target.owner
+            owners = set()
+            for binding in targets.values():
+                owner = binding.owner
                 while owner and owner.owner:
                     owner = owner.owner
-                if (word in (self.target.name, name) and owner
-                        and (self.before.modules[owner.path] is self.before.modules[path]
-                             or owner.public and self.can_see_owner(path, owner))):
+                if owner:
+                    owners.add(owner)
+            for (path, _, _), word in self.before.unknown_members.items():
+                if word in (self.target.name, name) and any(
+                        self.before.modules[owner.path] is self.before.modules[path]
+                        or owner.public and self.can_see_owner(path, owner) for owner in owners):
                     raise InvalidParams(f"cannot verify member {word!r} in {path}")
+        affected_modules = {self.before.modules[binding.path] for binding in targets.values()
+                            if binding.public or binding.kind in ("module", "method")}
+        for (path, i), resolutions in self.before.import_resolutions.items():
+            if len(resolutions) > 1 and (i in names.get(path, {}) or any(
+                    self.before.modules.get(candidate) in affected_modules for candidate in resolutions)):
+                raise InvalidParams(f"cannot verify rename across an import with multiple targets in {path}")
         moves = self.module_moves(name, allow_file_rename)
         # Re-resolve both edited and unedited occurrences with stable token identities.
         # This catches capture in either direction as well as newly ambiguous imports.
-        after = Index(self.workspace, names, fields, moves)
-        if any(after.import_targets.get(key) != path for key, path in self.before.import_targets.items()):
+        after = Index(self.workspace, self.entries, names, fields, moves)
+        if (self.before.import_targets != after.import_targets
+                or self.before.import_resolutions != after.import_resolutions):
             raise InvalidParams(f"newName {name!r} would change a resolved import path")
-        renamed = next((binding for binding in after.roles.values() if binding and binding.key == target), None)
-        if renamed and after.conflicts(renamed) - self.before.conflicts(self.target):
-            raise InvalidParams(f"newName {name!r} conflicts with an in-scope declaration or import")
+        renamed = {binding.key: binding for binding in after.roles.values() if binding and binding.key in targets}
+        for key, binding in renamed.items():
+            if after.rename_key(binding) != target:
+                raise InvalidParams(f"newName {name!r} would change a trait method binding")
+            if after.conflicts(binding) - self.before.conflicts(targets[key]):
+                raise InvalidParams(f"newName {name!r} conflicts with an in-scope declaration or import")
         for role in sorted(self.before.roles.keys() | after.roles.keys()):
             old = self.before.roles.get(role)
             new = after.roles.get(role)
