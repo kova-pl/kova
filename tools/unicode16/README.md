@@ -80,6 +80,9 @@ assert tables.matches_string("\U0001F1E8\U0001F1F3", "RGI_Emoji")
 assert tables.nfc("e\u0301") == "\u00e9"
 ```
 
+The reader requires manifest entries for both table artifacts, verifies each
+payload once, and parses the same verified JSON buffer it hashes.
+
 Property names and ordinary property values use Unicode loose matching (case,
 whitespace, hyphens, and underscores are ignored). General-category groups
 such as `L`, `LC`, and `Letter` are supported. `Script` and
