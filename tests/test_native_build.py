@@ -439,6 +439,65 @@ pub fn sibling_value() -> i64 { return assert(true) }
     assert '"E0211"' in warm.stdout, warm.stdout
 
 
+def test_package_patch_json_diagnostics(work, env):
+    root = work / "patch-diagnostics"
+    write(root / "keel.mod", '.{ name: "patch_diagnostics", }\n')
+    write(root / "src/main.keel", """
+package patch_diagnostics
+import first
+import second
+fn main() -> i64 { return first_value() + second_value() }
+""")
+    packages = {}
+    for name in ("first", "second"):
+        source = root / f"src/{name}/{name}.keel"
+        write(source, f"""
+package {name}
+@deprecated(note: "use a constant")
+fn {name}_legacy() -> i64 {{ return 1 }}
+pub fn {name}_value() -> i64 {{ return 1 }}
+""")
+        packages[name] = source
+
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
+    command = [compiler, "build", root, "--timings", "--format=json"]
+
+    def build(build_env):
+        result = run(command, work, build_env)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        envelopes = [record for record in records if "diagnostics" in record]
+        assert len(envelopes) == 1, (result.stdout, result.stderr)
+        assert envelopes[0]["error_count"] == 0, envelopes[0]
+        timings, = [record for record in records if "frontend_patch_hits" in record]
+        return envelopes[0], timings
+
+    initial, _ = build(env)
+    assert initial["diagnostics"] == [], initial
+    for name, source in packages.items():
+        write(source, source.read_text().replace(
+            f"fn {name}_value() -> i64 {{ return 1 }}",
+            f"fn {name}_value() -> i64 {{ return {name}_legacy() }}"))
+
+    patched, timings = build(env)
+    assert timings["frontend_patch_hits"] == 2, timings
+    assert patched["file"] == initial["file"], patched
+    warnings = patched["diagnostics"]
+    assert [(warning["severity"], warning["code"]) for warning in warnings] == [
+        ("warning", "deprecated"), ("warning", "deprecated")], warnings
+    assert "`first_legacy`" in warnings[0]["message"], warnings
+    assert "`second_legacy`" in warnings[1]["message"], warnings
+
+    # The first package can patch, then the second package changes its surface.
+    first = packages["first"]
+    second = packages["second"]
+    write(first, first.read_text().replace("return first_legacy()", "return first_legacy() + 1"))
+    write(second, second.read_text() + "\nfn added() -> i64 { return 1 }\n")
+    retried, timings = build(env)
+    assert timings["frontend_patch_hits"] == 0 and timings["frontend_invalidations"] == 1, timings
+    reference, _ = build({**env, "KEEL_FRONTEND_CACHE": "0"})
+    assert retried == reference, (retried, reference)
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -452,3 +511,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_explicit_native_sources(work, env)
     test_incremental_package_cache(work, env)
     test_package_patch_builtin_shadowing(work, env)
+    test_package_patch_json_diagnostics(work, env)

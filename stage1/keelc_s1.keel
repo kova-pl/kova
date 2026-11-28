@@ -728,7 +728,7 @@ fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, i
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64) -> String {
+                 cache_open: i64, patch_diagnostics: i64) -> String {
     let st: CompilerState = st_new(testing)
     let patching = cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2
     write_state_cell(st.frontend_caching, cache_open)
@@ -767,6 +767,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
     }
     let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
+    let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
+        !(opts.timings && opts.timings_json)
+    if patching && emit_success_json && error_count(st) == 0 && !str_eq(kir, "") {
+        hir_modal_check_trap_decisions(st)
+    }
     if patching && (error_count(st) != 0 || str_eq(kir, "")) {
         // Patch-mode metadata can omit imports that the full program needs.
         // Discard the patch attempt (including its diagnostics), disable patch
@@ -775,12 +780,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " ++ diagnostic_json(st, in_path)) }
         }
         unsafe { keel_host_frontend_disable_patch() }
-        return compile_input(in_path, project, testing, opts, timings, cache_open)
+        return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only, ui_state_metadata(catalog)))
-    } else if !patching && opts.json_diagnostics && (error_count(st) != 0 ||
-        (str_eq(opts.probe, "") && !(opts.timings && opts.timings_json))) {
+    } else if !patching && (emit_success_json || (opts.json_diagnostics && error_count(st) != 0)) {
         println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
@@ -790,13 +794,22 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             let changed: String = unsafe { keel_host_frontend_changed_package() }
             let changed_meta: String = canonical_bmeta_for(st, changed)
             let patched = unsafe { keel_host_frontend_patch(kir, changed_meta) }
-            if patched == 2 { return compile_input(in_path, project, testing, opts, timings, cache_open) }
-            if patched == 1 {
-                kir = unsafe { keel_host_frontend_kir() }
-            } else {
+            if patched == 0 {
                 unsafe { keel_host_frontend_disable_patch() }
-                return compile_input(in_path, project, testing, opts, timings, cache_open)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
             }
+            let mut diagnostics = patch_diagnostics
+            if emit_success_json {
+                if diagnostics == 0 { diagnostics = svec_new() }
+                append_snapshot_diagnostics(st, true, diagnostics)
+            }
+            if patched == 2 {
+                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics)
+            }
+            if emit_success_json {
+                println(diagnostic_envelope(in_path, 0, "[" ++ bmeta_join(diagnostics, ",") ++ "]"))
+            }
+            kir = unsafe { keel_host_frontend_kir() }
         } else if mode == 0 {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
@@ -885,7 +898,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     if cache_open != 0 && unsafe { keel_host_frontend_mode() } == 1 {
         kir = unsafe { keel_host_frontend_kir() }
     } else {
-        kir = compile_input(input, project, testing, opts, timings, cache_open)
+        kir = compile_input(input, project, testing, opts, timings, cache_open, 0)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
@@ -1019,7 +1032,7 @@ fn stage1_analyzer_available() -> i64 {
 fn stage1_lower_dev_views(input: String, project: i64, path: String) -> i64 {
     let mut opts = default_cli_options(0)
     opts.view_hir_path = path
-    let kir = compile_input(input, project, false, opts, 0, 0)
+    let kir = compile_input(input, project, false, opts, 0, 0, 0)
     return if str_eq(kir, "") { 1 } else { 0 }
 }
 
@@ -1027,7 +1040,7 @@ fn stage1_lower_dev_views(input: String, project: i64, path: String) -> i64 {
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return compile_input(input, project, testing != 0, opts, 0, 0)
+    return compile_input(input, project, testing != 0, opts, 0, 0, 0)
 }
 
 @export(symbol: "keel_stage1_verify_split_sources")
