@@ -125,7 +125,7 @@ set(_keel_wasm_json_sources src/runtime/rt_wasm_json.c)
 set(_keel_wasm_debug_sources src/runtime/rt_wasm_debug.c)
 set(_keel_wasm_loader_source src/runtime/rt_wasm_loader.c)
 
-add_library(keel_rt_core_objects OBJECT
+set(_keel_rt_core_sources
     ${_keel_wasm_micro_sources}
     ${_keel_wasm_gc_sources}
     ${_keel_wasm_collections_sources}
@@ -136,9 +136,10 @@ add_library(keel_rt_core_objects OBJECT
     src/runtime/rt_types_legacy.c
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
-    target_sources(keel_rt_core_objects PRIVATE
-        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
+    list(APPEND _keel_rt_core_sources ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
 endif()
+
+add_library(keel_rt_core_objects OBJECT ${_keel_rt_core_sources})
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -236,7 +237,7 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     endforeach()
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
-add_library(keel_rt_sys_objects OBJECT
+set(_keel_rt_sys_sources
     src/runtime/keel_rt.c
     src/runtime/rt_core.c
     src/runtime/rt_coro.c
@@ -255,6 +256,7 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
 )
+add_library(keel_rt_sys_objects OBJECT ${_keel_rt_sys_sources})
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
 add_library(keel_rt_compact_objects OBJECT src/runtime/keel_rt.c src/runtime/rt_debug.c)
@@ -266,20 +268,37 @@ add_library(keel_rt STATIC
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
+add_library(keel_rt_shared SHARED ${_keel_rt_core_sources} ${_keel_rt_sys_sources})
+target_compile_definitions(keel_rt_shared PRIVATE KEEL_RT_SHARED=1)
+set_target_properties(keel_rt_shared PROPERTIES
+    INSTALL_NAME_DIR "@rpath"
+    BUILD_WITH_INSTALL_NAME_DIR ON
+    BUILD_WITH_INSTALL_RPATH ON
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
+)
+if(APPLE)
+    target_link_options(keel_rt_shared PRIVATE "LINKER:-exported_symbol,_keel_*")
+elseif(UNIX)
+    set(_keel_rt_exports "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_shared.map")
+    file(GENERATE OUTPUT "${_keel_rt_exports}" CONTENT "{ global: keel_*; local: *; };\n")
+    target_link_options(keel_rt_shared PRIVATE "LINKER:--version-script=${_keel_rt_exports}" "LINKER:-z,defs")
+    set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "${_keel_rt_exports}")
+endif()
 add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
 keel_enable_warnings(keel_crypto_rt)
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt keel_rt_shared)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
         target_compile_options(${runtime_objects} PRIVATE /Gy)
     else()
-        # Dynamic-library builds embed this archive. Runtime internals must never
-        # become part of the shared library's exported symbol set.
-        target_compile_options(${runtime_objects} PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
+        target_compile_options(${runtime_objects} PRIVATE -ffunction-sections -fdata-sections)
+        if(NOT runtime_objects STREQUAL "keel_rt_shared")
+            target_compile_options(${runtime_objects} PRIVATE -fvisibility=hidden)
+        endif()
     endif()
     if(APPLE)
         # The runtime ships inside generated programs, whose deployment target can
@@ -299,6 +318,9 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         endif()
     endif()
 endforeach()
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    target_link_options(keel_rt_shared PRIVATE "-mmacosx-version-min=${_keel_macos_program_min_version}")
+endif()
 if(WIN32)
     set(_keel_rt_system_libraries ws2_32)
 else()
@@ -308,6 +330,8 @@ else()
     target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
     target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
 endif()
+target_link_libraries(keel_rt_shared PRIVATE ${_keel_rt_system_libraries})
+target_include_directories(keel_rt_shared PUBLIC include)
 target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
 target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
 
@@ -371,6 +395,8 @@ target_compile_definitions(keel_codegen PRIVATE
     KEEL_HAS_LLD_WASM=1
     KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
+    KEEL_RT_SHARED_PATH="$<TARGET_FILE:keel_rt_shared>"
+    KEEL_RT_SHARED_LINK_PATH="$<TARGET_LINKER_FILE:keel_rt_shared>"
     KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
     KEEL_CRYPTO_RT_LIB_PATH="$<TARGET_FILE:keel_crypto_rt>"
 )
@@ -506,7 +532,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
     endif()
 endif()
-add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
+add_dependencies(keel_codegen keel_rt keel_rt_shared keel_rt_compact keel_crypto_rt)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
@@ -707,6 +733,7 @@ else()
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 
+install(TARGETS keel_rt_shared LIBRARY DESTINATION lib RUNTIME DESTINATION lib ARCHIVE DESTINATION lib)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
@@ -975,6 +1002,21 @@ target_compile_definitions(keelc_cgu_codegen_tests PRIVATE KEEL_VERIFY_LLVM_IR=1
 keel_enable_warnings(keelc_cgu_codegen_tests)
 keel_apply_rpath(keelc_cgu_codegen_tests)
 add_test(NAME keelc_cgu_codegen_tests COMMAND keelc_cgu_codegen_tests)
+
+add_executable(keelc_debug_fast_link_tests tests/test_debug_fast_link.cpp)
+target_link_libraries(keelc_debug_fast_link_tests PRIVATE keel_codegen)
+target_include_directories(keelc_debug_fast_link_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+keel_enable_warnings(keelc_debug_fast_link_tests)
+keel_apply_rpath(keelc_debug_fast_link_tests)
+add_dependencies(keelc_debug_fast_link_tests keelc)
+set(_keel_debug_fast_link_args
+    "${_keel_public_exe}" "${CMAKE_C_COMPILER}" "$<IF:$<BOOL:${MSVC}>,msvc,unix>"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "$<TARGET_FILE:keel_rt>"
+    "${LLVM_TOOLS_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME keelc_debug_fast_link_tests COMMAND keelc_debug_fast_link_tests ${_keel_debug_fast_link_args})
+add_test(NAME keelc_debug_fast_link_shared_dispatch COMMAND keelc_debug_fast_link_tests
+    ${_keel_debug_fast_link_args} shared-dispatch)
+set_tests_properties(keelc_debug_fast_link_tests keelc_debug_fast_link_shared_dispatch PROPERTIES TIMEOUT 180)
 
 add_executable(keelc_global_cache_tests tests/test_global_cache.cpp)
 target_link_libraries(keelc_global_cache_tests PRIVATE keel_codegen)

@@ -4,6 +4,7 @@
  * scheduler representations out of the compiler-facing ABI. */
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_sim.h"
 
@@ -585,6 +586,9 @@ typedef enum {
 typedef void (*keel_switch_observer_t)(void* arg, keel_switch_stage_t stage);
 void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg);
 keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker);
+
+/* Capture the current fallback dispatcher when the task is submitted. */
+keel_vthread_dispatch_fn keel_vthread_default_dispatch(void);
 
 #ifdef __cplusplus
 }

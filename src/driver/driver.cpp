@@ -4,6 +4,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/ai_context.hpp"
 #include "keel/codegen/debug_decode.hpp"
+#include "keel/codegen/llvm_backend.hpp"
 #include "check_tool.hpp"
 #include "c_bindgen.hpp"
 #include "doc_tool.hpp"
@@ -33,7 +34,6 @@
 #if !KEEL_HOST_ONLY
 #include "c_interop.hpp"
 #include "keel/build/ephemeral_probe.hpp"
-#include "keel/codegen/llvm_backend.hpp"
 #include "semantic_tooling.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/query_session.hpp"
@@ -391,6 +391,7 @@ void print_usage(std::ostream& out) {
         << "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --opt=0/2/3/s/z.\n"
         << "Coroutines: --coro-mode=auto|stackful|stackless (default auto: stackful at -O0,\n"
         << "            stackless at -O2/-O3/--release; KEEL_CORO_MODE is the env fallback).\n"
+        << "  --linkage=auto|dynamic|static selects native linkage. --linker=lld|mold selects the Linux static linker.\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
 }
 
@@ -604,7 +605,10 @@ SourceOverlay dependency_overlay(const fs::path& project,
         overlay.emplace(alias, std::move(text).str());
     };
     for (const auto& dep : dependencies) {
-        if (native) native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+        if (native) {
+            native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+            native->dependency_lock_digests.try_emplace(dep.root, dep.lock_digest);
+        }
         const auto source = dep.root / "src";
         if (fs::is_directory(source)) {
             for (const auto& file : fs::recursive_directory_iterator(source)) {
@@ -1118,6 +1122,20 @@ int run_cli(int argc, char** argv) {
             opts.emit_mgr_graph = std::string(arg.substr(17));
         } else if (arg == "--eject-build") {
             opts.eject_build = true;
+        } else if (arg.starts_with("--linkage=")) {
+            const auto linkage = build::parse_linkage_mode(arg.substr(10));
+            if (!linkage) {
+                std::cerr << "invalid --linkage (expected auto|dynamic|static)\n";
+                return 2;
+            }
+            opts.linkage = *linkage;
+        } else if (arg.starts_with("--linker=")) {
+            const auto linker = build::parse_native_linker(arg.substr(9));
+            if (!linker) {
+                std::cerr << "invalid --linker (expected lld|mold)\n";
+                return 2;
+            }
+            opts.native_linker = *linker;
         } else if (arg == "--release") {
             opts.release_opt = true;
         } else if (arg.starts_with("--coro-mode=")) {
@@ -2312,7 +2330,9 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
                                        .coro_mode = selected_coro_mode(),
                                        .shared_library = eff.shared_library,
                                        .target_triple = is_wasm ? eff.target_triple : std::string{},
-                                       .wasm_debug = opts.wasm_debug};
+                                       .wasm_debug = opts.wasm_debug,
+                                       .linkage = opts.linkage,
+                                       .use_mold = opts.native_linker == build::NativeLinker::Mold};
     if (opts.release_symbols == build::ReleaseSymbols::LineTables)
         codegen_opts.release_symbols = codegen::CodegenOptions::ReleaseSymbols::LineTables;
     if (observe) codegen_opts.coro_frame_evidence = &coro_frames;
@@ -2446,6 +2466,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
     if (std::ranges::any_of(ir_mod.functions, [](const auto& fn) {
             return fn.is_extern && (fn.name == "keel_backend_compile_kir" || fn.name == "keel_backend_link_kir");
         })) {
+        codegen_opts.linkage = codegen::LinkageMode::Static;
         for (auto& lib : codegen::LlvmBackend::bootstrap_link_libraries()) {
             if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
         }
@@ -2455,7 +2476,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
         : is_wasm
         ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
         : eff.shared_library
-        ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
+        ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts)
         : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts);
     std::error_code ec;
     fs::remove(obj_path, ec);
@@ -5069,9 +5090,13 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
     }
 }
 
-extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    const char* anchors, int64_t verify_lock, int64_t release_symbols, int64_t release,
+    const char* linkage, const char* linker) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
     if (*anchors && !validate_obs_anchors(anchors)) return 2;
     const auto& project = host_project(handle);
     try {
@@ -5081,12 +5106,23 @@ extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, c
         options.obs_anchors = anchors;
         options.verify_perf_lock = verify_lock != 0;
         options.opt_level = static_cast<int>(opt);
+        options.release_opt = release != 0;
+        options.linkage = *mode;
+        options.native_linker = *selected;
         return link_observed_kir(options, {project.root, project.x_dependency}, project.overlay,
                                  kir, output, keep_object, libraries, self_link != 0, release_symbols != 0);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
+}
+
+// Keep the original entry point for the checked-in bootstrap KIR.
+extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    return keel_host_observed_build_ex(handle, input, kir, output, keep_object, opt, libraries, self_link,
+                                      anchors, verify_lock, release_symbols, 0, "auto", "lld");
 }
 
 extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,
@@ -5124,6 +5160,52 @@ extern "C" void keel_host_reset_loaded_sources(int64_t handle) {
 
 extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path) {
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
+}
+
+extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
+    return handle != 0 && !host_project(handle).native.dependency_lock_digests.empty();
+}
+
+extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output, const char* object,
+                                             int64_t opt, int64_t self_link, const char* libraries,
+                                             int64_t verify_llvm, int64_t retain, int64_t shared,
+                                             int64_t line_tables, int64_t release, const char* linkage,
+                                             const char* linker, int64_t handle, int64_t index,
+                                             const char* global_cache) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
+    codegen::CodegenOptions options{
+        .release_opt = release != 0, .opt_level = static_cast<int>(opt), .verify_llvm = verify_llvm != 0,
+        .shared_library = shared != 0,
+        .release_symbols = line_tables && (opt == 2 || opt == 3)
+            ? codegen::CodegenOptions::ReleaseSymbols::LineTables : codegen::CodegenOptions::ReleaseSymbols::None,
+        .linkage = *mode, .use_mold = *selected == build::NativeLinker::Mold};
+    codegen::NativeDependencyLink dependencies;
+    if (handle && !shared && !self_link && codegen::LlvmBackend::wants_dynamic_runtime(options)) {
+        const auto& project = host_project(handle);
+        const auto entry_dir = fs::weakly_canonical(project.inputs.at(static_cast<size_t>(index)).source).parent_path();
+        dependencies.cache_root = fs::absolute(*global_cache ? fs::path(global_cache) : frontend_root());
+        for (const auto& [mounted, paths] : project.native.overlay_sources) {
+            const auto& root = paths.first;
+            const auto digest = project.native.dependency_lock_digests.find(root);
+            if (digest == project.native.dependency_lock_digests.end() || digest->second.empty()) continue;
+            const auto display = fs::path(mounted).lexically_relative(entry_dir).generic_string();
+            const auto& manifest = project.native.dependency_manifests.at(root);
+            dependencies.sources.emplace(display, codegen::NativeDependencySource{manifest.name, digest->second});
+        }
+        if (!dependencies.sources.empty()) {
+            for (const auto& loaded : project.loaded_paths) {
+                const auto path = fs::path(loaded);
+                const auto relative = path.lexically_relative(project.root);
+                if (relative.empty() || *relative.begin() == "..") continue;
+                auto display = path.lexically_relative(entry_dir).generic_string();
+                if (!dependencies.sources.contains(display)) dependencies.workspace_sources.insert(std::move(display));
+            }
+            options.native_dependencies = &dependencies;
+        }
+    }
+    return codegen::link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
 }
 
 extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, const char* target,
