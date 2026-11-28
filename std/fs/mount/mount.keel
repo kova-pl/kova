@@ -1,0 +1,751 @@
+//! Longest-prefix mount routing over rooted filesystem capabilities.
+//!
+//! Paths are confined and normalized before mount selection. The router then
+//! strips the selected mount prefix and delegates through the owning child
+//! capability. File and directory handles are wrapper-issued and remain bound
+//! to the mount that created them.
+
+package std.fs.mount
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.fs.capability.{
+    Dir,
+    DirEntry,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+    ReadDirBuilder,
+}
+import std.internal.rt.{byte_slice_raw, keel_str_byte_at, keel_str_byte_len}
+import std.path.components.{Component, PathStyle, PathView}
+
+const MOUNT_HANDLE_STRIDE: i64 = 1 << 32
+const MOUNT_ISSUER_LIMIT: i64 = 1 << 31
+
+struct MountEntry {
+    // Empty marks the root fallback. All other prefixes are normalized and
+    // relative, with no leading, trailing, or repeated separators.
+    prefix: String,
+    backend: dyn Fs,
+    read_only: bool,
+}
+
+struct Route {
+    mount_index: i64,
+    relative: String,
+}
+
+struct RoutedFile {
+    mount_index: i64,
+    file: File,
+    closed: bool,
+}
+
+struct RoutedDir {
+    mount_index: i64,
+    dir: Dir,
+    // Full namespace path used to expose direct mount children in read_dir.
+    path: String,
+    closed: bool,
+}
+
+pub struct MountFs {
+    issuer: i64,
+    mounts: Vec[MountEntry],
+    file_handles: Vec[RoutedFile],
+    dir_handles: Vec[RoutedDir],
+}
+
+fn mount_text_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn mount_text_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn mount_append_component(current: String, component: String) -> String {
+    if current == "" {
+        return component
+    }
+    return current ++ "/" ++ component
+}
+
+// Normalization rejects lexical escapes instead of resolving them. Repeated
+// separators, trailing separators, absolute inputs, and NUL bytes are invalid.
+fn mount_normalize(path: PathView) -> Result[String, FsError] {
+    if path.style() != PathStyle.Posix || path.is_empty() || !path.is_valid() {
+        return Err(FsError.InvalidPath)
+    }
+    let text = path.as_str()
+    let size = mount_text_len(text)
+    if mount_text_byte(text, 0) == 47 {
+        return Err(FsError.PathEscape)
+    }
+    if mount_text_byte(text, size - 1) == 47 {
+        return Err(FsError.InvalidPath)
+    }
+    let mut scan = 0
+    while scan < size {
+        let byte = mount_text_byte(text, scan)
+        if byte == 0 {
+            return Err(FsError.InvalidPath)
+        }
+        if byte == 47 && scan + 1 < size && mount_text_byte(text, scan + 1) == 47 {
+            return Err(FsError.InvalidPath)
+        }
+        scan += 1
+    }
+
+    let mut cursor = path.components()
+    let mut relative = ""
+    while true {
+        match cursor.next() {
+            Some(Component.Prefix(_)) => { return Err(FsError.PathEscape) },
+            Some(Component.RootDir) => { return Err(FsError.PathEscape) },
+            Some(Component.ParentDir) => { return Err(FsError.PathEscape) },
+            Some(Component.CurDir) => {},
+            Some(Component.Normal(value)) => {
+                if value == "" {
+                    return Err(FsError.InvalidPath)
+                }
+                relative = mount_append_component(relative, value)
+            },
+            None => { break },
+        }
+    }
+    if relative == "" {
+        return Ok(".")
+    }
+    return Ok(relative)
+}
+
+fn mount_prefix_matches(path: String, prefix: String) -> bool {
+    if prefix == "" {
+        return true
+    }
+    let prefix_len = mount_text_len(prefix)
+    let path_len = mount_text_len(path)
+    if path_len < prefix_len {
+        return false
+    }
+    let mut index = 0
+    while index < prefix_len {
+        if mount_text_byte(path, index) != mount_text_byte(prefix, index) {
+            return false
+        }
+        index += 1
+    }
+    if path_len == prefix_len {
+        return true
+    }
+    return mount_text_byte(path, prefix_len) == 47
+}
+
+fn mount_parent(prefix: String) -> String {
+    let size = mount_text_len(prefix)
+    let mut slash = size
+    while slash > 0 && mount_text_byte(prefix, slash - 1) != 47 {
+        slash -= 1
+    }
+    if slash == 0 {
+        return "."
+    }
+    return byte_slice_raw(prefix, 0, slash - 1)
+}
+
+fn mount_basename(prefix: String) -> String {
+    let size = mount_text_len(prefix)
+    let mut start = size
+    while start > 0 && mount_text_byte(prefix, start - 1) != 47 {
+        start -= 1
+    }
+    return byte_slice_raw(prefix, start, size)
+}
+
+fn mount_empty_capabilities() -> FsCapabilities {
+    return FsCapabilities {
+        open_read: false,
+        open_write: false,
+        open_dir: false,
+        read_dir: false,
+        metadata: false,
+        read_at: false,
+        write_at: false,
+        create_dir: false,
+        remove_file: false,
+        remove_dir: false,
+        rename: false,
+        sync_file: false,
+        sync_dir: false,
+    }
+}
+
+fn mount_union_capabilities(left: FsCapabilities, right: FsCapabilities) -> FsCapabilities {
+    return FsCapabilities {
+        open_read: left.open_read || right.open_read,
+        open_write: left.open_write || right.open_write,
+        open_dir: left.open_dir || right.open_dir,
+        read_dir: left.read_dir || right.read_dir,
+        metadata: left.metadata || right.metadata,
+        read_at: left.read_at || right.read_at,
+        write_at: left.write_at || right.write_at,
+        create_dir: left.create_dir || right.create_dir,
+        remove_file: left.remove_file || right.remove_file,
+        remove_dir: left.remove_dir || right.remove_dir,
+        rename: left.rename || right.rename,
+        sync_file: left.sync_file || right.sync_file,
+        sync_dir: left.sync_dir || right.sync_dir,
+    }
+}
+
+fn mount_effective_capabilities(entry: MountEntry) -> FsCapabilities {
+    let caps = entry.backend.capabilities()
+    if !entry.read_only {
+        return caps
+    }
+    return FsCapabilities {
+        open_read: caps.open_read,
+        open_write: false,
+        open_dir: caps.open_dir,
+        read_dir: caps.read_dir,
+        metadata: caps.metadata,
+        read_at: caps.read_at,
+        write_at: false,
+        create_dir: false,
+        remove_file: false,
+        remove_dir: false,
+        rename: false,
+        sync_file: caps.sync_file,
+        sync_dir: caps.sync_dir,
+    }
+}
+
+impl MountFs {
+    pub fn create(issuer: i64) -> Result[MountFs, FsError] {
+        if issuer <= 0 || issuer >= MOUNT_ISSUER_LIMIT {
+            return Err(FsError.InvalidOptions)
+        }
+        return Ok(MountFs {
+            issuer: issuer,
+            mounts: Vec[MountEntry].create(),
+            file_handles: Vec[RoutedFile].create(),
+            dir_handles: Vec[RoutedDir].create(),
+        })
+    }
+
+    pub fn mount(self, prefix: PathView, backend: dyn Fs) -> Result[void, FsError] {
+        return self.mount_with_access(prefix, backend, false)
+    }
+
+    pub fn mount_read_only(
+        self,
+        prefix: PathView,
+        backend: dyn Fs,
+    ) -> Result[void, FsError] {
+        return self.mount_with_access(prefix, backend, true)
+    }
+
+    pub fn mount_with_access(
+        self,
+        prefix: PathView,
+        backend: dyn Fs,
+        read_only: bool,
+    ) -> Result[void, FsError] {
+        let normalized = try mount_normalize(prefix)
+        if normalized == "." {
+            return Err(FsError.InvalidPath)
+        }
+        if self.has_prefix(normalized) {
+            return Err(FsError.AlreadyExists)
+        }
+        self.mounts.push(MountEntry {
+            prefix: normalized,
+            backend: backend,
+            read_only: read_only,
+        })
+        return Ok(void)
+    }
+
+    pub fn mount_root(
+        self,
+        backend: dyn Fs,
+        read_only: bool,
+    ) -> Result[void, FsError] {
+        if self.has_prefix("") {
+            return Err(FsError.AlreadyExists)
+        }
+        self.mounts.push(MountEntry {
+            prefix: "",
+            backend: backend,
+            read_only: read_only,
+        })
+        return Ok(void)
+    }
+
+    pub fn mount_root_read_only(self, backend: dyn Fs) -> Result[void, FsError] {
+        return self.mount_root(backend, true)
+    }
+
+    pub fn destroy(self) -> void {
+        let mounts = self.mounts
+        let file_handles = self.file_handles
+        let dir_handles = self.dir_handles
+        file_handles.destroy()
+        dir_handles.destroy()
+        mounts.destroy()
+    }
+
+    fn has_prefix(self, prefix: String) -> bool {
+        let mut index = 0
+        while index < self.mounts.len() {
+            let entry = match self.mounts.get(index) {
+                Some(value) => value,
+                None => { return false },
+            }
+            if entry.prefix == prefix {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn has_mount_point(self, path: String) -> bool {
+        if path == "." {
+            return false
+        }
+        return self.has_prefix(path)
+    }
+
+    fn route(self, path: String) -> Result[Route, FsError] {
+        let mut selected = -1
+        let mut selected_len = -1
+        let mut index = 0
+        while index < self.mounts.len() {
+            let entry = match self.mounts.get(index) {
+                Some(value) => value,
+                None => { return Err(FsError.NotFound) },
+            }
+            let candidate_len = mount_text_len(entry.prefix)
+            if (entry.prefix == "" || mount_prefix_matches(path, entry.prefix)) &&
+            candidate_len > selected_len {
+                selected = index
+                selected_len = candidate_len
+            }
+            index += 1
+        }
+        if selected < 0 {
+            return Err(FsError.NotFound)
+        }
+        let entry = match self.mounts.get(selected) {
+            Some(value) => value,
+            None => { return Err(FsError.NotFound) },
+        }
+        if entry.prefix == "" || path == entry.prefix {
+            return Ok(Route {
+                mount_index: selected,
+                relative: if path == "." { "." } else if entry.prefix == "" {
+                    path
+                } else {
+                    "."
+                },
+            })
+        }
+        let size = mount_text_len(path)
+        let start = mount_text_len(entry.prefix) + 1
+        return Ok(Route {
+            mount_index: selected,
+            relative: byte_slice_raw(path, start, size),
+        })
+    }
+
+    fn mount_entry(self, index: i64) -> Result[MountEntry, FsError] {
+        return match self.mounts.get(index) {
+            Some(value) => Ok(value),
+            None => Err(FsError.InvalidHandle),
+        }
+    }
+
+    fn handle_slot(self, token: i64) -> Result[i64, FsError] {
+        if token <= 0 || token / MOUNT_HANDLE_STRIDE != self.issuer {
+            return Err(FsError.InvalidHandle)
+        }
+        let slot = token % MOUNT_HANDLE_STRIDE
+        if slot == 0 {
+            return Err(FsError.InvalidHandle)
+        }
+        return Ok(slot - 1)
+    }
+
+    fn file_slot(self, file: File) -> Result[i64, FsError] {
+        let slot = try self.handle_slot(file.token())
+        let handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(slot)
+    }
+
+    fn dir_slot(self, dir: Dir) -> Result[i64, FsError] {
+        let slot = try self.handle_slot(dir.token())
+        let handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Err(FsError.Closed)
+        }
+        return Ok(slot)
+    }
+
+    fn issue_file(self, mount_index: i64, file: File) -> Result[File, FsError] {
+        if self.file_handles.len() >= MOUNT_HANDLE_STRIDE - 1 {
+            return Err(FsError.LimitExceeded)
+        }
+        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        self.file_handles.push(RoutedFile {
+            mount_index: mount_index,
+            file: file,
+            closed: false,
+        })
+        return Ok(File.from_token(
+            self.issuer * MOUNT_HANDLE_STRIDE + self.file_handles.len(),
+        ))
+    }
+
+    fn issue_dir(
+        self,
+        mount_index: i64,
+        dir: Dir,
+        path: String,
+    ) -> Result[Dir, FsError] {
+        if self.dir_handles.len() >= MOUNT_HANDLE_STRIDE - 1 {
+            return Err(FsError.LimitExceeded)
+        }
+        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        self.dir_handles.push(RoutedDir {
+            mount_index: mount_index,
+            dir: dir,
+            path: path,
+            closed: false,
+        })
+        return Ok(Dir.from_token(
+            self.issuer * MOUNT_HANDLE_STRIDE + self.dir_handles.len(),
+        ))
+    }
+
+    fn merged_snapshot(
+        self,
+        directory: RoutedDir,
+        move child: ReadDir,
+        max_entries: i64,
+    ) -> Result[ReadDir, FsError] {
+        let mut snapshot = move child
+        defer snapshot.destroy()
+        let merged = Vec[DirEntry].create()
+        defer merged.destroy()
+        while true {
+            let next = try snapshot.next()
+            match next {
+                Some(entry) => {
+                    if merged.len() >= max_entries ||
+                    !merged.try_reserve(merged.len() + 1) {
+                        return Err(FsError.LimitExceeded)
+                    }
+                    merged.push(entry)
+                },
+                None => { break },
+            }
+        }
+
+        let mut index = 0
+        while index < self.mounts.len() {
+            let mount = match self.mounts.get(index) {
+                Some(value) => value,
+                None => { return Err(FsError.NotFound) },
+            }
+            if mount.prefix != "" && mount_parent(mount.prefix) == directory.path {
+                let name = mount_basename(mount.prefix)
+                let mut existing = -1
+                let mut cursor = 0
+                while cursor < merged.len() {
+                    let entry = match merged.get(cursor) {
+                        Some(value) => value,
+                        None => { break },
+                    }
+                    if entry.name == name {
+                        existing = cursor
+                        break
+                    }
+                    cursor += 1
+                }
+                if existing >= 0 {
+                    let mut entry = match merged.get(existing) {
+                        Some(value) => value,
+                        None => { return Err(FsError.NotFound) },
+                    }
+                    entry.kind = FileKind.Directory
+                    let _ = merged.set(existing, entry)
+                } else {
+                    if merged.len() >= max_entries ||
+                    !merged.try_reserve(merged.len() + 1) {
+                        return Err(FsError.LimitExceeded)
+                    }
+                    merged.push(DirEntry {
+                        name: name,
+                        kind: FileKind.Directory,
+                    })
+                }
+            }
+            index += 1
+        }
+
+        let mut builder = try ReadDirBuilder.create(max_entries)
+        let mut cursor = 0
+        while cursor < merged.len() {
+            let entry = match merged.get(cursor) {
+                Some(value) => value,
+                None => {
+                    builder.destroy()
+                    return Err(FsError.NotFound)
+                },
+            }
+            if !builder.try_push(entry) {
+                builder.destroy()
+                return Err(FsError.LimitExceeded)
+            }
+            cursor += 1
+        }
+        return Ok(builder.finish())
+    }
+}
+
+impl Fs for MountFs {
+    pub fn capabilities(self) -> FsCapabilities {
+        let mut result = mount_empty_capabilities()
+        let mut index = 0
+        while index < self.mounts.len() {
+            let entry = match self.mounts.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            result = mount_union_capabilities(result, mount_effective_capabilities(entry))
+            index += 1
+        }
+        return result
+    }
+
+    pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        if !options.is_valid() {
+            return Err(FsError.InvalidOptions)
+        }
+        let normalized = try mount_normalize(path)
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        if entry.read_only && options.needs_write() {
+            return Err(FsError.ReadOnly)
+        }
+        if self.file_handles.len() >= MOUNT_HANDLE_STRIDE - 1 ||
+        !self.file_handles.try_reserve(self.file_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let file = try entry.backend.open(PathView.posix(route.relative), options)
+        return self.issue_file(route.mount_index, file)
+    }
+
+    pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
+        let normalized = try mount_normalize(path)
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        if self.dir_handles.len() >= MOUNT_HANDLE_STRIDE - 1 ||
+        !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let dir = try entry.backend.open_dir(PathView.posix(route.relative))
+        return self.issue_dir(route.mount_index, dir, normalized)
+    }
+
+    pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+        if max_entries < 0 {
+            return Err(FsError.InvalidOptions)
+        }
+        let slot = try self.dir_slot(dir)
+        let handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        let child = try entry.backend.read_dir(handle.dir, max_entries)
+        return self.merged_snapshot(handle, move child, max_entries)
+    }
+
+    pub fn metadata(
+        self,
+        path: PathView,
+        follow_symlinks: bool,
+    ) -> Result[Metadata, FsError] {
+        let normalized = try mount_normalize(path)
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        return entry.backend.metadata(PathView.posix(route.relative), follow_symlinks)
+    }
+
+    pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
+        let normalized = try mount_normalize(path)
+        if self.has_mount_point(normalized) {
+            return Err(FsError.AlreadyExists)
+        }
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        if entry.read_only {
+            return Err(FsError.ReadOnly)
+        }
+        return entry.backend.create_dir(PathView.posix(route.relative))
+    }
+
+    pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
+        let normalized = try mount_normalize(path)
+        if self.has_mount_point(normalized) {
+            return Err(FsError.NotAFile)
+        }
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        if entry.read_only {
+            return Err(FsError.ReadOnly)
+        }
+        return entry.backend.remove_file(PathView.posix(route.relative))
+    }
+
+    pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
+        let normalized = try mount_normalize(path)
+        if self.has_mount_point(normalized) {
+            return Err(FsError.PermissionDenied)
+        }
+        let route = try self.route(normalized)
+        let entry = try self.mount_entry(route.mount_index)
+        if entry.read_only {
+            return Err(FsError.ReadOnly)
+        }
+        return entry.backend.remove_dir(PathView.posix(route.relative))
+    }
+
+    pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
+        let source = try mount_normalize(from)
+        let destination = try mount_normalize(to)
+        let source_route = try self.route(source)
+        let destination_route = try self.route(destination)
+        if source_route.mount_index != destination_route.mount_index {
+            return Err(FsError.CrossMount)
+        }
+        if self.has_mount_point(source) || self.has_mount_point(destination) {
+            return Err(FsError.PermissionDenied)
+        }
+        let entry = try self.mount_entry(source_route.mount_index)
+        if entry.read_only {
+            return Err(FsError.ReadOnly)
+        }
+        return entry.backend.rename(
+            PathView.posix(source_route.relative),
+            PathView.posix(destination_route.relative),
+        )
+    }
+
+    pub fn read_at(
+        self,
+        file: File,
+        offset: u64,
+        max_bytes: i64,
+    ) -> Result[ByteBuffer, FsError] {
+        let slot = try self.file_slot(file)
+        let handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        return entry.backend.read_at(handle.file, offset, max_bytes)
+    }
+
+    pub fn write_at(
+        self,
+        file: File,
+        offset: u64,
+        data: ByteBuffer,
+    ) -> Result[i64, FsError] {
+        let slot = try self.file_slot(file)
+        let handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        if entry.read_only {
+            return Err(FsError.ReadOnly)
+        }
+        return entry.backend.write_at(handle.file, offset, data)
+    }
+
+    pub fn sync_file(self, file: File) -> Result[void, FsError] {
+        let slot = try self.file_slot(file)
+        let handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        return entry.backend.sync_file(handle.file)
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        let slot = try self.dir_slot(dir)
+        let handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        return entry.backend.sync_dir(handle.dir)
+    }
+
+    pub fn close_file(self, file: File) -> Result[void, FsError] {
+        let slot = try self.handle_slot(file.token())
+        let mut handle = match self.file_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        try entry.backend.close_file(handle.file)
+        handle.closed = true
+        let _ = self.file_handles.set(slot, handle)
+        return Ok(void)
+    }
+
+    pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
+        let slot = try self.handle_slot(dir.token())
+        let mut handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        let entry = try self.mount_entry(handle.mount_index)
+        try entry.backend.close_dir(handle.dir)
+        handle.closed = true
+        let _ = self.dir_handles.set(slot, handle)
+        return Ok(void)
+    }
+}

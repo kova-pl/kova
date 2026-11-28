@@ -1,0 +1,80 @@
+# Kovar Mount Routing Fs
+
+`std.fs.mount` implements `MountFs`, a longest-prefix router over rooted
+`std.fs.capability.Fs` backends. The checked-in bridge source is `mount.keel`;
+the intended Kovar source name is `mount.kova`.
+
+## Routing Contract
+
+`MountFs.create(issuer)` creates a router whose handles are bound to that
+positive issuer. Choose an issuer distinct from every child backend and from
+other router instances. Register child capabilities with `mount`,
+`mount_read_only`, or `mount_with_access`. Register one optional root fallback
+with `mount_root` or `mount_root_read_only`.
+
+Every path is validated and normalized before mount selection:
+
+- only POSIX-style relative paths are accepted
+- empty paths, NUL bytes, leading separators, trailing separators, and
+  repeated separators are rejected
+- `..` and rooted components return `FsError.PathEscape`
+- interior `.` components are ignored
+
+Mount prefixes use the same normalization. A prefix matches only a complete
+path or a clean segment boundary, so `a` routes `a/file` but not `ab/file`.
+The longest matching prefix wins. A matching prefix is stripped before the
+child backend is called; opening the mount point itself delegates `.`.
+Without a matching mount or root fallback, routing returns `FsError.NotFound`.
+
+## Handles
+
+`File` and `Dir` values returned by the router are wrapper-issued handles. Each
+one records its owning mount and delegates only to that mount's child handle.
+Handles from another `MountFs` issuer, or a raw child handle, fail with
+`FsError.InvalidHandle`; a handle closed through the router fails with
+`FsError.Closed`. Closing is idempotent. The router stores child capabilities
+but does not own their host resources or provide backend teardown; callers must
+keep children alive until the router and its handles are no longer used.
+
+## Mutation and Cross-Mount Errors
+
+A read-only mount rejects opens that request write access and every mutating
+operation with `FsError.ReadOnly`, including positional writes. Sync remains
+available. Child capability gaps are reported as `FsError.Unsupported`.
+
+`rename` validates and routes both endpoints before calling either backend. If
+the endpoints resolve to different mount entries, it returns
+`FsError.CrossMount` without mutating either side. Same-mount renames delegate
+both stripped relative paths to the owning backend. A mount point cannot be
+created, removed, or used as a rename endpoint.
+
+Error mapping is stable and structured:
+
+| Condition | `FsError` |
+| --- | --- |
+| Rename endpoints select different mount entries | `CrossMount` |
+| Child backend does not advertise the operation | `Unsupported` |
+| Child backend denies access | `PermissionDenied` |
+| Explicitly read-only mount | `ReadOnly` |
+| No matching mount and no root fallback | `NotFound` |
+
+Current `Fs` has no link operation. A future link method must apply the same
+preflight rule: different mount entries return `CrossMount` before either
+backend is called.
+
+`MountFs.capabilities()` is an aggregate: operations available through any
+mount are advertised, except that explicitly read-only mounts contribute no
+write operations. Per-path admission is still enforced during delegation.
+
+## Directory Snapshots
+
+`read_dir` returns the owning backend's bounded snapshot plus synthetic
+`Directory` entries for mounts whose parent is the opened directory. Backend
+entries retain their order; mount entries are appended in registration order.
+If an underlying entry already has the same name, it is retained in place and
+reported as a directory. The merged result is bounded by `max_entries`;
+overflow returns `FsError.LimitExceeded` rather than truncating.
+
+Mount points themselves are virtual. They are visible through `read_dir` and
+can be opened or queried with `open_dir` and `metadata`, which route to the
+child backend root.
