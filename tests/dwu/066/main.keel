@@ -666,9 +666,21 @@ fn check_raw_snapshot_name() -> Result[void, FsError] {
     assert_eq(quota.quota_exceeded_count(), 1)
     assert_eq(snapshot.remaining(), 1)
 
-    let arena = ArenaMgr.create(4096)
-    let yielded = with (mem: arena) { snapshot.next() }
-    arena.destroy()
+    // Measure the scratch allocation so the retry has no room for a closure.
+    let scratch_budget = {
+        let probe = QuotaArenaMgr.create(1024)
+        defer probe.destroy()
+        let scratch = with (mem: probe) { Bytes.with_capacity(sizeof[String]()) } catch |_| {
+            return Err(FsError.Io)
+        }
+        scratch.destroy()
+        probe.used_bytes()
+    }
+    let tight_quota = QuotaArenaMgr.create(scratch_budget)
+    let yielded = with (mem: tight_quota) { snapshot.next() }
+    assert_eq(tight_quota.used_bytes(), scratch_budget)
+    assert_eq(tight_quota.quota_exceeded_count(), 0)
+    tight_quota.destroy()
     let entry = (try yielded) orelse { return Err(FsError.Io) }
     assert_eq(snapshot.remaining(), 0)
     try snapshot.close()
