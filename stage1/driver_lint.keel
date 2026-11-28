@@ -1,0 +1,652 @@
+package keelc_stage1
+
+import std.json.{json_valid, json_get_raw, json_get_string, json_get_i64, json_get_bool}
+import std.mem.{ArenaMgr}
+import driver_doc
+
+extern "c" fn keel_host_open(path: String, flags: u64, mode: u64) -> i64
+extern "c" fn keel_host_close(handle: i64) -> i64
+extern "c" fn keel_host_spawn(options: i64) -> i64
+extern "c" fn keel_host_wait(process: i64, status: i64) -> i64
+fn driver_bool(value: bool) -> String { return if value { "true" } else { "false" } }
+
+fn driver_json_raw(json: String, path: String) -> String {
+    let result = json_get_raw(json, path) catch |_| { return "" }
+    return result orelse { return "" }
+}
+
+fn driver_json_string(json: String, path: String) -> String {
+    let result = json_get_string(json, path) catch |_| { return "" }
+    return result orelse { return "" }
+}
+
+fn driver_json_int(json: String, path: String, fallback: i64) -> i64 {
+    let result = json_get_i64(json, path) catch |_| { return fallback }
+    return result orelse { return fallback }
+}
+
+fn driver_json_bool(json: String, path: String) -> bool {
+    let result = json_get_bool(json, path) catch |_| { return false }
+    return result orelse { return false }
+}
+
+// The JSON parser validates the enclosing document. Split an extracted array
+// in one pass so a large semantic snapshot does not get reparsed per element.
+fn driver_json_array(array: String) -> i64 {
+    let entries = svec_new()
+    let size = str_len(array)
+    if driver_byte(array, size, 0) != 91 { return entries }
+    let mut start = 1
+    let mut i = start
+    let mut depth = 0
+    let mut quoted = false
+    while i < size {
+        let byte = driver_byte(array, size, i)
+        if quoted {
+            if byte == 92 { i += 1 }
+            else if byte == 34 { quoted = false }
+        } else if byte == 34 { quoted = true }
+        else if depth == 0 && (byte == 44 || byte == 93) {
+            let item = driver_trim(str_slice(array, start, i))
+            if !str_eq(item, "") { let _item = svec_push(entries, item) }
+            start = i + 1
+            if byte == 93 { break }
+        } else if byte == 91 || byte == 123 { depth += 1 }
+        else if byte == 93 || byte == 125 { depth -= 1 }
+        i += 1
+    }
+    return entries
+}
+
+fn driver_c_string(text: String) -> i64 {
+    let size = str_len(text)
+    let memory = unsafe { malloc(size + 1) }
+    if memory == 0 { return 0 }
+    let mut i = 0
+    while i < size {
+        unsafe { ptr_store[u8](memory, i, driver_byte(text, size, i) as u8) }
+        i += 1
+    }
+    unsafe { ptr_store[u8](memory, size, 0) }
+    return memory
+}
+
+fn driver_spawn(program: String, args: i64, cwd: String, input: i64, output: i64, errors: i64) -> i64 {
+    let count = svec_len(args)
+    let options = unsafe { malloc(48) }
+    let argv = unsafe { malloc((count + 2) * 8) }
+    if options == 0 || argv == 0 {
+        unsafe { free(options); free(argv) }
+        return -1
+    }
+    let mut built = 0
+    while built <= count {
+        let word = if built == 0 { program } else { svec_get(args, built - 1) }
+        let argument = driver_c_string(word)
+        if argument == 0 { break }
+        unsafe { ptr_store[i64](argv, built, argument) }
+        built += 1
+    }
+    let child_dir = if str_eq(cwd, "") { 0 } else { driver_c_string(cwd) }
+    let mut process = -1
+    if built == count + 1 && (child_dir != 0 || str_eq(cwd, "")) {
+        // keel_host_spawn_opts_t contains argv, envp, cwd, and three handles.
+        unsafe {
+            ptr_store[i64](argv, built, 0)
+            ptr_store[i64](options, 0, argv)
+            ptr_store[i64](options, 1, 0)
+            ptr_store[i64](options, 2, child_dir)
+            ptr_store[i64](options, 3, input)
+            ptr_store[i64](options, 4, output)
+            ptr_store[i64](options, 5, errors)
+            process = keel_host_spawn(options)
+        }
+    }
+    let mut i = 0
+    while i < built {
+        unsafe { free(ptr_load[i64](argv, i)) }
+        i += 1
+    }
+    unsafe { free(child_dir); free(argv); free(options) }
+    return process
+}
+
+fn driver_wait(process: i64) -> i64 {
+    if process < 0 { return 126 }
+    let cell = unsafe { malloc(8) }
+    if cell == 0 {
+        let _waited = unsafe { keel_host_wait(process, 0) }
+        return 126
+    }
+    let waited = unsafe { keel_host_wait(process, cell) }
+    let status = if waited == 0 { unsafe { ptr_load[i64](cell, 0) } } else { 126 }
+    unsafe { free(cell) }
+    return status
+}
+
+struct DriverProcessResult {
+    status: i64,
+    out: String,
+    err: String,
+}
+
+fn driver_capture(program: String, args: i64, cwd: String, request: String) -> DriverProcessResult {
+    let temp = unsafe { keel_make_temp_dir("kovar-driver-") }
+    if str_eq(temp, "") { return DriverProcessResult { status: 126, out: "", err: "cannot create process scratch directory" } }
+    let stdout_path = path_join(temp, "stdout")
+    let stderr_path = path_join(temp, "stderr")
+    let stdin_path = path_join(temp, "stdin")
+    let output = unsafe { keel_host_open(stdout_path, 14, 384) }
+    let errors = unsafe { keel_host_open(stderr_path, 14, 384) }
+    let written = unsafe { keel_write_file(stdin_path, request) }
+    let input = if written == 0 { unsafe { keel_host_open(stdin_path, 1, 0) } } else { -1 }
+    let mut status = 126
+    if input >= 0 && output >= 0 && errors >= 0 {
+        status = driver_wait(driver_spawn(program, args, cwd, input, output, errors))
+    }
+    if input >= 0 { let _closed = unsafe { keel_host_close(input) } }
+    if output >= 0 { let _closed = unsafe { keel_host_close(output) } }
+    if errors >= 0 { let _closed = unsafe { keel_host_close(errors) } }
+    let out = unsafe { keel_read_file(stdout_path) }
+    let err = unsafe { keel_read_file(stderr_path) }
+    unsafe {
+        let _input = keel_remove_file(stdin_path)
+        let _output = keel_remove_file(stdout_path)
+        let _errors = keel_remove_file(stderr_path)
+        let _temp = keel_remove_dir(temp)
+    }
+    return DriverProcessResult { status: status, out: out, err: err }
+}
+
+fn driver_legacy_compiler() -> String {
+    let configured = unsafe { keel_env_get("KOVAR_BRIDGE_COMPILER") }
+    if !str_eq(configured, "") { return configured }
+    let self = unsafe { keel_argv(0) }
+    let name = if driver_suffix(self, ".exe") { "keelc.exe" } else { "keelc" }
+    let companion = path_join(path_dirname(self), name)
+    if driver_file_kind(companion) == 1 && !str_eq(canonical_file(self), canonical_file(companion)) {
+        return companion
+    }
+    return "keelc"
+}
+
+fn driver_snapshot(entry: String) -> DriverProcessResult {
+    let args = svec_new()
+    let _check = svec_push(args, "check")
+    let _file = svec_push(args, entry)
+    let _json = svec_push(args, "--emit-sema-json")
+    return driver_capture(driver_legacy_compiler(), args, "", "")
+}
+
+fn driver_analysis_overlay(entry: String, overlays: String) -> DriverProcessResult {
+    let args = svec_new()
+    let _check = svec_push(args, "check")
+    let _worker = svec_push(args, "--analysis-worker")
+    return driver_capture(driver_legacy_compiler(), args, "",
+        "{\"id\":1,\"entry\":" ++ driver_quote(entry) ++ ",\"overlays\":" ++ overlays ++ "}\n")
+}
+
+fn lint_root(path: String) -> String {
+    let mut dir = path_dirname(path)
+    let from = dir
+    while true {
+        if driver_file_kind(path_join(dir, "kovar.mod")) == 1 || driver_file_kind(path_join(dir, "keel.mod")) == 1 {
+            return dir
+        }
+        let parent = path_dirname(dir)
+        if str_eq(parent, dir) { return from }
+        dir = parent
+    }
+    return from
+}
+
+fn lint_issue(entry: String, message: String) -> String {
+    return "{\"file\":" ++ driver_quote(entry) ++ ",\"line\":1,\"col\":1,\"code\":\"E0151\"," ++
+        "\"severity\":\"error\",\"message\":" ++ driver_quote(message) ++ "}"
+}
+
+fn lint_report_path(entry: String, reported: String) -> String {
+    if str_eq(reported, "") { return entry }
+    let path = if str_starts_with(reported, "/") || has_drive_root(reported) { reported }
+        else { path_join(path_dirname(entry), reported) }
+    let canonical = canonical_file(path)
+    return if str_eq(canonical, "") { path } else { canonical }
+}
+
+fn lint_location(issue: String, entry: String) -> String {
+    return lint_report_path(entry, driver_json_string(issue, "file")) ++ ":" ++
+        i64_text(driver_json_int(issue, "line", 1)) ++ ":" ++ i64_text(driver_json_int(issue, "col", 1))
+}
+
+fn lint_apply_fixes(path: String, findings: i64, source: String) -> i64 {
+    let edits = svec_new()
+    let mut i = 0
+    while i < svec_len(findings) {
+        let issue = svec_get(findings, i)
+        i += 1
+        if str_eq(driver_json_string(issue, "fix_title"), "") { continue }
+        if !str_eq(lint_report_path(path, driver_json_string(issue, "file")), path) { continue }
+        let start = driver_json_int(issue, "fix_start", -1)
+        let end = driver_json_int(issue, "fix_end", -1)
+        if start < 0 || end < start || end > str_len(source) { continue }
+        let mut place = svec_push(edits, issue)
+        while place > 0 && driver_json_int(svec_get(edits, place - 1), "fix_start", 0) < start {
+            svec_set(edits, place, svec_get(edits, place - 1))
+            place -= 1
+        }
+        svec_set(edits, place, issue)
+    }
+    let mut candidate = source
+    let mut limit = str_len(source) + 1
+    let mut applied = 0
+    i = 0
+    while i < svec_len(edits) {
+        let issue = svec_get(edits, i)
+        i += 1
+        let start = driver_json_int(issue, "fix_start", -1)
+        let end = driver_json_int(issue, "fix_end", -1)
+        if end > limit || start == limit { continue }
+        candidate = str_slice(candidate, 0, start) ++ driver_json_string(issue, "fix_replacement") ++
+            str_slice(candidate, end, str_len(candidate))
+        limit = start
+        applied += 1
+    }
+    if applied == 0 || str_eq(source, candidate) { return 0 }
+    let validated = driver_analysis_overlay(path, "{" ++ driver_quote(path) ++ ":" ++ driver_quote(candidate) ++ "}")
+    if validated.status != 0 || !driver_json_bool(validated.out, "ok") { return 0 }
+    if !str_eq(unsafe { keel_read_file(path) }, source) { return -1 }
+    if !driver_write_atomic(path, candidate) { return -1 }
+    return applied
+}
+
+fn lint_snippet(source: String, line: i64) -> String {
+    let out = buf_new()
+    let mut current = 1
+    let mut start = 0
+    let size = str_len(source)
+    while current < line && start < size {
+        let byte = driver_byte(source, size, start)
+        start += 1
+        if driver_newline(byte) {
+            if byte == 13 && driver_byte(source, size, start) == 10 { start += 1 }
+            current += 1
+        }
+    }
+    let mut pending = false
+    let mut nonempty = false
+    while start < size && !driver_newline(driver_byte(source, size, start)) {
+        let byte = driver_byte(source, size, start)
+        if driver_whitespace(byte) { pending = nonempty }
+        else {
+            if pending { buf_push_byte(out, 32) }
+            buf_push_byte(out, byte)
+            nonempty = true
+            pending = false
+        }
+        start += 1
+    }
+    return buf_as_str(out)
+}
+
+fn lint_id(relative: String, rule: String, symbol: String, snippet: String) -> String {
+    let content = relative ++ "|" ++ rule ++ "|" ++ symbol ++ "|" ++ snippet
+    let mut hash: u64 = 1469598103934665603
+    let size = str_len(content)
+    let mut i = 0
+    while i < size {
+        hash = (hash ^ (driver_byte(content, size, i) as u64)).wrapping_mul(1099511628211)
+        i += 1
+    }
+    let output = buf_new()
+    let hex = "0123456789abcdef"
+    let mut nibble: u64 = 48
+    while nibble > 0 {
+        nibble -= 4
+        buf_push_byte(output, str_at(hex, ((hash >> nibble) & (15 as u64)) as i64))
+    }
+    return buf_as_str(output)
+}
+
+fn lint_enclosing_symbol(symbols: i64, file: String, line: i64) -> String {
+    let mut i = 0
+    let mut best = -1
+    let mut name = ""
+    while i < svec_len(symbols) {
+        let symbol = svec_get(symbols, i)
+        i += 1
+        if !str_eq(driver_json_string(symbol, "file"), file) { continue }
+        let start = driver_json_int(symbol, "line", -1)
+        if start < best || start > line || driver_json_int(symbol, "end_line", start) < line { continue }
+        let kind = driver_json_string(symbol, "kind")
+        if driver_word_in(" fn function struct enum trait method const ", kind) {
+            best = start
+            name = driver_json_string(symbol, "qualified_name")
+        }
+    }
+    return name
+}
+
+fn lint_effect_is_in(rows: i64, field: String, name: String) -> bool {
+    let mut i = 0
+    while i < svec_len(rows) {
+        if str_eq(driver_json_string(svec_get(rows, i), field), name) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lint_effect_warning(out: i64, file: String, line: i64, rule: String, code: String, message: String, hint: String) {
+    let _finding = svec_push(out, "{\"rule\":" ++ driver_quote(rule) ++ ",\"code\":" ++ driver_quote(code) ++
+        ",\"severity\":\"warning\",\"file\":" ++ driver_quote(file) ++ ",\"line\":" ++ i64_text(line) ++
+        ",\"col\":1,\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":2,\"message\":" ++ driver_quote(message) ++
+        ",\"suggested_annotation\":" ++ driver_quote(hint) ++ "}")
+}
+
+fn lint_effects(snapshot: String, entry: String, symbols: i64, findings: i64, hints: bool) {
+    if !driver_json_bool(snapshot, "body_facts_available") { return }
+    let effects = driver_json_array(driver_json_raw(snapshot, "inferred_effects"))
+    let calls = driver_json_array(driver_json_raw(snapshot, "call_graph"))
+    let contexts = driver_json_array(driver_json_raw(snapshot, "context_uses"))
+    let mut i = 0
+    while i < svec_len(symbols) {
+        let symbol = svec_get(symbols, i)
+        i += 1
+        if !str_eq(driver_json_string(symbol, "kind"), "fn") { continue }
+        let file = driver_json_string(symbol, "file")
+        if !str_eq(lint_report_path(entry, file), entry) { continue }
+        let name = driver_json_string(symbol, "qualified_name")
+        let signature = driver_json_string(symbol, "signature")
+        let declared = driver_json_raw(symbol, "effects")
+        let line = driver_json_int(symbol, "line", 1)
+        let no_alloc = driver_find(declared, "\"no_alloc\"", 0) >= 0
+        let no_suspend = driver_find(declared, "\"no_suspend\"", 0) >= 0
+        let pure = driver_find(declared, "\"pure\"", 0) >= 0
+        let mut j = 0
+        while j < svec_len(effects) {
+            let effect = svec_get(effects, j)
+            j += 1
+            if !str_eq(driver_json_string(effect, "function"), name) { continue }
+            let allocation = driver_json_bool(effect, "may_allocate")
+            let suspension = driver_json_bool(effect, "may_suspend")
+            let impure = driver_json_bool(effect, "has_side_effects")
+            let sites = driver_json_array(driver_json_raw(effect, "allocations"))
+            let mut k = 0
+            while k < svec_len(sites) {
+                let site = svec_get(sites, k)
+                k += 1
+                let at = driver_json_int(site, "line", line)
+                if driver_json_bool(site, "in_loop") && !driver_json_bool(site, "managed") {
+                    lint_effect_warning(findings, file, at, "W_TAIL_ALLOC_IN_LOOP", "W1201",
+                        "allocation inside a loop can destabilize tail latency", "with (mem: arena)")
+                }
+                if no_alloc {
+                    lint_effect_warning(findings, file, at, "W_ALLOC_IN_NO_ALLOC", "W1208",
+                        "`@no_alloc` function allocates with `" ++ driver_json_string(site, "kind") ++ "`", "@no_alloc")
+                }
+            }
+            if no_suspend && suspension {
+                lint_effect_warning(findings, file, line, "W_SUSPEND_IN_NO_SUSPEND", "W1209",
+                    "`@no_suspend` body reaches a potentially suspending operation", "@no_suspend")
+            }
+            if !hints || impure || str_eq(driver_json_string(symbol, "name"), "main") ||
+                lint_effect_is_in(calls, "caller", name) || lint_effect_is_in(contexts, "function", name) { continue }
+            if !pure && driver_find(signature, "ref mut", 0) < 0 {
+                lint_effect_warning(findings, file, line, "W_MISSING_PURE_CANDIDATE", "W1203",
+                    "leaf function is a `@pure` candidate", "@pure")
+            }
+            if !no_alloc && !allocation {
+                lint_effect_warning(findings, file, line, "W_MISSING_NO_ALLOC_CANDIDATE", "W1204",
+                    "leaf function is a `@no_alloc` candidate", "@no_alloc")
+            }
+        }
+    }
+}
+
+fn lint_baseline_entry(entries: i64, id: String) -> String {
+    let mut i = 0
+    while i < svec_len(entries) {
+        let entry = svec_get(entries, i)
+        if str_eq(driver_json_string(entry, "id"), id) { return entry }
+        i += 1
+    }
+    return ""
+}
+
+struct DriverLintOptions {
+    files: i64,
+    modes: i64,
+    baseline: String,
+    ack: String,
+    reason: String,
+}
+
+fn lint_parse(args: i64) -> DriverLintOptions {
+    let files = svec_new()
+    let modes = svec_new()
+    let mut baseline = ""
+    let mut reason = ""
+    let mut ack = ""
+    let mut i = 0
+    let mut positional = false
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--") && !positional { positional = true; continue }
+        if positional || !str_starts_with(arg, "-") {
+            let _file = svec_push(files, arg)
+            continue
+        }
+        let eq = driver_find(arg, "=", 0)
+        let key = if eq < 0 { arg } else { str_slice(arg, 0, eq) }
+        if driver_word_in(" --baseline --ack --reason --format ", key) {
+            let mut value = ""
+            if eq >= 0 { value = str_slice(arg, eq + 1, str_len(arg)) }
+            else if i < svec_len(args) { value = svec_get(args, i); i += 1 }
+            if str_eq(value, "") {
+                let _error = svec_push(modes, "expected a value for " ++ key)
+                break
+            }
+            if str_eq(key, "--baseline") { baseline = value }
+            else if str_eq(key, "--ack") { ack = value }
+            else if str_eq(key, "--reason") { reason = value }
+            else if str_eq(value, "json") { let _json = svec_push(modes, "--json") }
+            else { let _error = svec_push(modes, "unknown lint format '" ++ value ++ "'"); break }
+        } else if driver_word_in(" --help -h --fix --json --deny-warnings --no-baseline --update-baseline --show-acked --ai-hints --strict-ai --ack-all ", arg) {
+            let _mode = svec_push(modes, arg)
+        } else {
+            let _error = svec_push(modes, "unknown lint option '" ++ arg ++ "'")
+            break
+        }
+    }
+    return DriverLintOptions { files: files, modes: modes, baseline: baseline, ack: ack, reason: reason }
+}
+
+fn lint_mode(options: DriverLintOptions, mode: String) -> bool { return cb_find(options.modes, mode) >= 0 }
+
+fn driver_lint(args: i64) -> i64 {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) { lint_run(args) }
+}
+
+fn lint_run(args: i64) -> i64 {
+    let opts = lint_parse(args)
+    let last = svec_len(opts.modes) - 1
+    if last >= 0 && !str_starts_with(svec_get(opts.modes, last), "-") {
+        unsafe { keel_eprintln("error: " ++ svec_get(opts.modes, last)) }
+        return 2
+    }
+    if lint_mode(opts, "--help") || lint_mode(opts, "-h") {
+        println("Usage: kovar lint [file|dir|./...] [--fix] [--json] [--deny-warnings] [--baseline <path>|--no-baseline]")
+        println("                  [--show-acked] [--ack <id>|--ack-all --reason <text>] [--update-baseline]")
+        return 0
+    }
+    let ack_all = lint_mode(opts, "--ack-all")
+    let update = lint_mode(opts, "--update-baseline")
+    let ack_one = !str_eq(opts.ack, "")
+    let no_baseline = lint_mode(opts, "--no-baseline")
+    if ((ack_all || ack_one) && str_eq(driver_trim(opts.reason), "")) || (ack_all && ack_one) ||
+        (no_baseline && (ack_one || ack_all || update)) {
+        unsafe { keel_eprintln("error: use one acknowledgement mode with a nonblank --reason and an enabled baseline") }
+        return 2
+    }
+    if svec_len(opts.files) == 0 { let _default = svec_push(opts.files, ".") }
+    let files = svec_new()
+    let mut i = 0
+    while i < svec_len(opts.files) {
+        let input = svec_get(opts.files, i)
+        i += 1
+        let recursive = driver_suffix(input, "/...")
+        let path = if recursive { str_slice(input, 0, str_len(input) - 4) } else { input }
+        let real = unsafe { keel_path_realpath(path) }
+        if str_eq(real, "") || !driver_collect_sources(real, files) {
+            unsafe { keel_eprintln("error: cannot discover sources in " ++ input) }
+            return 2
+        }
+    }
+    if svec_len(files) == 0 {
+        unsafe { keel_eprintln("error: no Kovar source targets") }
+        return 2
+    }
+    let root = lint_root(svec_get(files, 0))
+    let baseline = if no_baseline { "" } else if str_eq(opts.baseline, "") {
+        path_join(root, "kovar.baseline.json")
+    } else { opts.baseline }
+    let mut ledger = svec_new()
+    if !str_eq(baseline, "") && driver_file_kind(baseline) == 1 {
+        let data = unsafe { keel_read_file(baseline) }
+        if !json_valid(data) || driver_json_int(data, "schema_version", -1) != 1 ||
+            !str_starts_with(driver_json_raw(data, "entries"), "[") {
+            unsafe { keel_eprintln("error: invalid lint baseline " ++ baseline) }
+            return 2
+        }
+        ledger = driver_json_array(driver_json_raw(data, "entries"))
+    }
+    let errors = svec_new()
+    let warnings = svec_new()
+    let targets = svec_new()
+    let ids = svec_new()
+    let new_ledger = svec_new()
+    let mut applied = 0
+    let mut acknowledged = 0
+    let mut unacked = 0
+    let mut matched = false
+    let mut stale = 0
+    let json = lint_mode(opts, "--json")
+    i = 0
+    while i < svec_len(files) {
+        let entry = svec_get(files, i)
+        i += 1
+        let _target = svec_push(targets, "{\"path\":" ++ driver_quote(entry) ++ "}")
+        let mut source = unsafe { keel_read_file(entry) }
+        let mut result = driver_snapshot(entry)
+        if !str_starts_with(result.out, "{") || !json_valid(result.out) {
+            let message = if str_eq(driver_trim(result.err), "") { "semantic analysis unavailable" } else { driver_trim(result.err) }
+            let issue = lint_issue(entry, message)
+            let _error = svec_push(errors, issue)
+            if !json { println(lint_location(issue, entry) ++ ": error[E0151]: " ++ message) }
+            continue
+        }
+        let mut diagnostics = driver_json_array(driver_json_raw(result.out, "diagnostics"))
+        let mut findings = driver_json_array(driver_json_raw(result.out, "lints"))
+        if lint_mode(opts, "--fix") && result.status == 0 {
+            let fixes = lint_apply_fixes(entry, findings, source)
+            if fixes > 0 {
+                applied += fixes
+                result = driver_snapshot(entry)
+                source = unsafe { keel_read_file(entry) }
+                diagnostics = driver_json_array(driver_json_raw(result.out, "diagnostics"))
+                findings = driver_json_array(driver_json_raw(result.out, "lints"))
+            } else if fixes < 0 {
+                let _error = svec_push(diagnostics, lint_issue(entry, "source changed or could not be written"))
+            }
+        }
+        let mut j = 0
+        while j < svec_len(diagnostics) {
+            let issue = svec_get(diagnostics, j)
+            j += 1
+            if !str_eq(driver_json_string(issue, "severity"), "error") { continue }
+            let _error = svec_push(errors, issue)
+            if !json {
+                println(lint_location(issue, entry) ++ ": error[" ++ driver_json_string(issue, "code") ++
+                    "]: " ++ driver_json_string(issue, "message"))
+            }
+        }
+        let symbols = driver_json_array(driver_json_raw(result.out, "symbols"))
+        lint_effects(result.out, entry, symbols, findings, lint_mode(opts, "--ai-hints") || lint_mode(opts, "--strict-ai"))
+        j = 0
+        while j < svec_len(findings) {
+            let issue = svec_get(findings, j)
+            j += 1
+            let file = driver_json_string(issue, "file")
+            if !str_eq(lint_report_path(entry, file), entry) { continue }
+            let rule = driver_json_string(issue, "rule")
+            let line = driver_json_int(issue, "line", 1)
+            let symbol = lint_enclosing_symbol(symbols, file, line)
+            let relative = path_relative(root, entry)
+            let id = lint_id(relative, rule, symbol, lint_snippet(source, line))
+            let _id = svec_push(ids, id)
+            let old = lint_baseline_entry(ledger, id)
+            let mut reason = driver_json_string(old, "reason")
+            let mut accepted = !str_eq(old, "")
+            if ack_all || (ack_one && str_eq(opts.ack, id)) || (update && !str_eq(opts.reason, "") && !accepted) {
+                reason = opts.reason
+                accepted = true
+                matched = true
+                let _record = svec_push(new_ledger, "{\"id\":" ++ driver_quote(id) ++ ",\"rule\":" ++ driver_quote(rule) ++
+                    ",\"file\":" ++ driver_quote(relative) ++ ",\"symbol\":" ++ driver_quote(symbol) ++
+                    ",\"status\":\"confirmed\",\"reason\":" ++ driver_quote(reason) ++ "}")
+            }
+            if accepted { acknowledged += 1 }
+            else { unacked += 1 }
+            if accepted && !lint_mode(opts, "--show-acked") { continue }
+            let fix = driver_json_string(issue, "fix_title")
+            let status = if accepted { "acked_baseline" } else { "unacked" }
+            let _warning = svec_push(warnings, str_slice(issue, 0, str_len(issue) - 1) ++
+                ",\"finding_id\":" ++ driver_quote(id) ++ ",\"symbol\":" ++ driver_quote(symbol) ++
+                ",\"ack_status\":" ++ driver_quote(status) ++ ",\"ack_reason\":" ++ driver_quote(reason) ++
+                ",\"fixable\":" ++ driver_bool(!str_eq(fix, "")) ++ "}")
+            if !json {
+                let marker = if str_eq(fix, "") { "" } else { " [fixable: " ++ fix ++ "]" }
+                let note = if accepted { " [acked: baseline] reason: " ++ reason } else { "" }
+                println(lint_location(issue, entry) ++ ": warning[" ++ driver_json_string(issue, "code") ++ "] " ++
+                    rule ++ ": " ++ driver_json_string(issue, "message") ++ note ++ marker)
+            }
+        }
+    }
+    if ack_one && !matched {
+        unsafe { keel_eprintln("error: unknown lint finding " ++ opts.ack) }
+        return 2
+    }
+    i = 0
+    while i < svec_len(ledger) {
+        let record = svec_get(ledger, i)
+        i += 1
+        let id = driver_json_string(record, "id")
+        if !str_eq(lint_baseline_entry(new_ledger, id), "") { continue }
+        let path = path_join(root, driver_json_string(record, "file"))
+        let outdated = cb_find(files, path) >= 0 && cb_find(ids, id) < 0
+        if outdated { stale += 1 }
+        if !outdated || !update { let _entry = svec_push(new_ledger, record) }
+    }
+    if (matched || update) && !driver_write_atomic(baseline,
+        "{\"schema_version\":1,\"entries\":[" ++ driver_join(new_ledger, ",") ++ "]}\n") {
+        unsafe { keel_eprintln("error: cannot write lint baseline " ++ baseline) }
+        return 2
+    }
+    let clean = svec_len(errors) == 0 && unacked == 0
+    if json {
+        println("{\"schema\":\"kovar.analysis.v1\",\"schema_version\":1,\"command\":\"lint\",\"checked\":" ++
+            i64_text(svec_len(files)) ++ ",\"error_count\":" ++ i64_text(svec_len(errors)) ++
+            ",\"warning_count\":" ++ i64_text(svec_len(warnings)) ++ ",\"acked_count\":" ++ i64_text(acknowledged) ++
+            ",\"applied_fixes\":" ++ i64_text(applied) ++ ",\"stale_baseline_count\":" ++ i64_text(stale) ++
+            ",\"baseline_path\":" ++ driver_quote(baseline) ++ ",\"clean\":" ++ driver_bool(clean) ++
+            ",\"targets\":[" ++ driver_join(targets, ",") ++ "],\"errors\":[" ++ driver_join(errors, ",") ++
+            "],\"warnings\":[" ++ driver_join(warnings, ",") ++ "]}")
+    } else {
+        println("lint: checked " ++ i64_text(svec_len(files)) ++ " target(s), " ++ i64_text(svec_len(errors)) ++
+            " error(s), " ++ i64_text(svec_len(warnings)) ++ " warning(s), " ++ i64_text(acknowledged) ++ " acknowledged")
+    }
+    if svec_len(errors) > 0 || (lint_mode(opts, "--deny-warnings") && unacked > 0) { return 1 }
+    return 0
+}
