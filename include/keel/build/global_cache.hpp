@@ -107,6 +107,7 @@ enum class IoProfile { Auto, LocalNvme, NetworkLowIo, OverlaySandbox, HddSequent
 
 struct CacheZones {
     std::filesystem::path workspace, scratch, hot_exec, cold_shared, local_cache;
+    std::filesystem::path overlay_upperdir;
     std::vector<std::filesystem::path> read_only_base_dirs;
     std::string workspace_id;
     IoProfile profile = IoProfile::Auto;
@@ -132,6 +133,8 @@ void set_cli_hot_cache(const std::filesystem::path& path);
 void set_cache_workspace(const std::filesystem::path& workspace);
 [[nodiscard]] CacheZones current_cache_zones();
 [[nodiscard]] CacheIoStats& cache_io_stats();
+[[nodiscard]] std::optional<std::string> read_workspace_source(
+    const std::filesystem::path& file, std::string& error);
 [[nodiscard]] std::filesystem::path create_cache_scratch_directory(
     const std::filesystem::path& root, std::string_view prefix);
 [[nodiscard]] std::filesystem::path cache_lock_path(const std::filesystem::path& fallback,
@@ -163,7 +166,7 @@ struct CacheRoots {
 [[nodiscard]] std::filesystem::path resolve_global_cache_root(
     std::optional<std::filesystem::path> override = std::nullopt);
 
-// Precedence: explicit override > KEEL_LOCAL_CACHE_DIR > <project>/.keel-cache.
+// Precedence: explicit override > KEEL_LOCAL_CACHE_DIR > workspace-specific scratch.
 [[nodiscard]] std::filesystem::path resolve_local_cache_root(
     const std::filesystem::path& project,
     std::optional<std::filesystem::path> override = std::nullopt);
@@ -253,6 +256,7 @@ private:
     mutable uint64_t hits_ = 0;
     mutable uint64_t full_reads_ = 0;
     mutable uint64_t stat_count_ = 0;
+    mutable uint64_t revision_ = 0, saved_revision_ = 0;
 
     [[nodiscard]] std::optional<FileStatKey> stat_file(const std::filesystem::path& file,
                                                        std::string& error) const;

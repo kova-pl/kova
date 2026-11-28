@@ -2,6 +2,7 @@
 
 #include "keel/build/global_cache.hpp"
 #include "keel/build/cache_storage.hpp"
+#include "keel/build/virtual_workspace.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -2201,7 +2202,7 @@ std::filesystem::path resolve_local_cache_root(const std::filesystem::path& proj
                                                std::optional<std::filesystem::path> override) {
     if (override) return override->lexically_normal();
     if (const auto* env = env_value("KEEL_LOCAL_CACHE_DIR")) return fs::path(env).lexically_normal();
-    return (project / ".keel-cache").lexically_normal();
+    return resolve_cache_zones(project).local_cache;
 }
 
 bool global_package_cache_enabled() {
@@ -2319,6 +2320,25 @@ std::string devirtualize_path(std::string_view path, const PathVirtualizer& virt
     return virtualizer.devirtualize(path);
 }
 
+std::optional<std::string> read_workspace_source(const fs::path& file, std::string& error) {
+    auto& stats = cache_io_stats();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        error.clear();
+        FileStatKey before, after;
+        ++stats.stat_count;
+        if (!stat_file_key(file, before, error)) return std::nullopt;
+        ++stats.source_files_read;
+        auto bytes = read_source_bytes(file, before.size, error);
+        std::string stat_error;
+        ++stats.stat_count;
+        if (!stat_file_key(file, after, stat_error) || before != after) continue;
+        if (!error.empty()) return std::nullopt;
+        return bytes;
+    }
+    error = "source changed while reading: " + file.string();
+    return std::nullopt;
+}
+
 WorkspaceHashIndex::WorkspaceHashIndex(std::filesystem::path index_path)
     : index_path_(std::move(index_path)) {}
 
@@ -2329,6 +2349,7 @@ WorkspaceHashIndex WorkspaceHashIndex::for_local_cache(const std::filesystem::pa
 void WorkspaceHashIndex::clear() {
     std::lock_guard lock(mutex_);
     entries_.clear();
+    ++revision_;
 }
 
 uint64_t WorkspaceHashIndex::hits() const noexcept {
@@ -2386,12 +2407,19 @@ std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::
         }
         const auto bytes = read_source_bytes(file, before->size, error);
         std::string stat_error;
-        if (stat_file(file, stat_error) != before) continue;
+        auto after = stat_file(file, stat_error);
+        if (attempt == 0 && env_value("KEEL_TEST_FORCE_TORN_READ") && after)
+            after->mtime_ns ^= 1;
+        if (after != before) continue;
         if (!error.empty()) return std::nullopt;
         auto digest = blake3_hex(bytes);
         {
             std::lock_guard lock(mutex_);
-            entries_[*before] = {*before, digest, path};
+            const auto found = entries_.find(*before);
+            if (found == entries_.end() || found->second.path != path || found->second.digest != digest) {
+                entries_.insert_or_assign(*before, Entry{*before, digest, path});
+                ++revision_;
+            }
         }
         return digest;
     }
@@ -2417,6 +2445,7 @@ void WorkspaceHashIndex::remember(const std::filesystem::path& file, std::string
     if (!stat_file_key(file, key, error)) return;
     std::lock_guard lock(mutex_);
     entries_[key] = {key, std::move(digest), normalize_cache_path(file.string())};
+    ++revision_;
 }
 
 bool WorkspaceHashIndex::load(std::string& error) {
@@ -2451,6 +2480,7 @@ bool WorkspaceHashIndex::load(std::string& error) {
     {
         std::lock_guard lock(mutex_);
         entries_ = std::move(entries);
+        saved_revision_ = ++revision_;
     }
     return true;
 }
@@ -2459,17 +2489,24 @@ bool WorkspaceHashIndex::save(std::string& error) const {
     error.clear();
     std::ostringstream output;
     output << kStatIndexHeader << '\n';
+    uint64_t snapshot;
     {
         std::lock_guard lock(mutex_);
+        if (saved_revision_ == revision_) return true;
+        snapshot = revision_;
         for (const auto& [key, entry] : entries_) {
             output << key.device << ' ' << key.inode << ' ' << key.size << ' ' << key.mtime_ns << ' '
                    << entry.digest << ' ' << entry.path << '\n';
         }
     }
+    // Serialize saves so an older snapshot cannot overtake a newer one.
+    std::lock_guard lock(mutex_);
+    if (snapshot != revision_ || snapshot == saved_revision_) return true;
     if (!write_atomic_file(index_path_, output.str())) {
         error = "cannot write " + index_path_.string();
         return false;
     }
+    saved_revision_ = snapshot;
     return true;
 }
 
@@ -2940,7 +2977,7 @@ int run_cache_cli(int argc, char** argv) {
                     args.ref.workspace = blake3_hex(manifest.name);
                 else args.ref.workspace = zones.workspace_id;
             }
-            if (args.ref.branch.empty()) args.ref.branch = "main";
+            if (args.ref.branch.empty()) args.ref.branch = workspace_git_branch(zones.workspace);
             if (args.command == "push") {
                 if (args.ref.client.empty()) {
                     const auto slot = zones.local_cache / "archive-client";

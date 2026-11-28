@@ -1,5 +1,6 @@
 #include "keel/build/cache_storage.hpp"
 #include "keel/build/registry.hpp"
+#include "keel/build/virtual_workspace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -174,7 +175,7 @@ std::string_view CachePack::object_archive() const noexcept {
     return mapping_.bytes().substr(alignment, archive_size_);
 }
 
-void seal_cache_pack(const CacheZones& zones, const fs::path& output, std::string_view base_tree) {
+void seal_cache_pack(const CacheZones& zones, const fs::path& output) {
     const auto entries = shareable_cache_files(zones.hot_exec);
     CacheTempFile temp(output);
     std::string header(alignment, '\0');
@@ -223,7 +224,7 @@ void seal_cache_pack(const CacheZones& zones, const fs::path& output, std::strin
         emit(name, mapping.bytes());
     }
     align();
-    emit("base-tree.manifest", base_tree);
+    emit("base-tree.manifest", make_base_tree_manifest(zones));
     const auto toc_offset = offset;
     write(table);
     std::string footer;

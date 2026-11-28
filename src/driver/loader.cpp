@@ -7,9 +7,7 @@
 #include "keel/sema/bmeta.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <limits>
-#include <sstream>
 
 namespace keel::driver {
 
@@ -214,18 +212,13 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out, Span i
         overlay_ && open != overlay_->end()) {
         contents = open->second;
     } else {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) {
-            diag_.error("E0151", imported_at, "cannot open source file `" + path + "`");
+        std::string error;
+        auto source = build::read_workspace_source(path, error);
+        if (!source) {
+            diag_.error("E0151", imported_at, std::move(error));
             return false;
         }
-        std::ostringstream buf;
-        buf << ifs.rdbuf();
-        if (ifs.bad()) {
-            diag_.error("E0151", imported_at, "cannot read source file `" + path + "`");
-            return false;
-        }
-        contents = std::move(buf).str();
+        contents = std::move(*source);
     }
     const uint64_t next_offset = out.sources.empty() ? 0 :
         uint64_t{out.source_offsets.back()} + out.sources.back()->text().size() + 1;

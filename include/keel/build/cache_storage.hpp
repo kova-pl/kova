@@ -37,8 +37,7 @@ private:
     size_t archive_size_ = 0;
 };
 
-void seal_cache_pack(const CacheZones& zones, const std::filesystem::path& output,
-                     std::string_view base_tree = "keel.base-tree.v1\n");
+void seal_cache_pack(const CacheZones& zones, const std::filesystem::path& output);
 
 // The returned view is valid until the next lookup on this thread using a
 // different set of bases. Accept individual packs or directories of packs.

@@ -969,8 +969,8 @@ void test_cache_root_resolution() {
     EnvGuard explicit_env("KEEL_GLOBAL_CACHE_DIR", nullptr);
     EnvGuard explicit_local("KEEL_LOCAL_CACHE_DIR", nullptr);
     const auto defaults = resolve_cache_roots(project);
-    check(defaults.local == (project / ".keel-cache").lexically_normal(),
-          "project-local cache is the default");
+    check(defaults.local == resolve_cache_zones(project).local_cache,
+          "workspace-specific scratch holds local cache state");
 }
 
 void test_stat_only_hit_and_integrity_audit() {

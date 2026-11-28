@@ -193,6 +193,7 @@ CacheZones resolve_cache_zones(const fs::path& workspace, std::optional<IoProfil
         hot = machine_scratch() / "hot";
     if (!global) global = cli_hot_cache;
     zones.hot_exec = global ? fs::absolute(*global).lexically_normal() : path_setting("KEEL_HOT_CACHE_DIR", "hot_exec", hot);
+    zones.overlay_upperdir = path_setting("KEEL_OVERLAY_UPPERDIR", "overlay_upperdir");
     zones.cold_shared = path_setting("KEEL_SHARED_ARCHIVE_DIR", "cold_shared");
     const bool bases_from_environment = !environment("KEEL_BASE_CACHE_DIRS").empty();
     std::istringstream bases(setting("KEEL_BASE_CACHE_DIRS", "read_only_base_dirs"));

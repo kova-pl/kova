@@ -513,7 +513,7 @@ keel_enable_warnings(keel_codegen)
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
     src/build/bmeta_bin.cpp src/build/cache_file.cpp src/build/cache_zones.cpp
-    src/build/cache_storage.cpp src/build/cache_bundle.cpp)
+    src/build/cache_storage.cpp src/build/cache_bundle.cpp src/build/virtual_workspace.cpp)
 if(WIN32)
     target_link_libraries(keel_build PRIVATE bcrypt)
 endif()
