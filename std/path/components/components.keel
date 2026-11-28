@@ -16,6 +16,9 @@ package std.path.components
 import std.collections.{Vec}
 import std.internal.rt
 
+@pure extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
+extern "c" fn keel_buf_take_text_value(h: i64) -> i64
+
 pub enum PathStyle {
     Posix,
     Windows,
@@ -76,14 +79,19 @@ fn text_slice(text: String, start: i64, end: i64) -> String {
     return unsafe { keel_str_slice_cstr(text, start, end) }
 }
 
-// Copy a buffer's text before releasing its storage. The explicit slice copy
-// avoids retaining a pointer into the freed scratch allocation.
+// Copy a buffer's text by length before releasing its storage. The value path
+// preserves embedded NUL bytes, and the explicit slice copy avoids retaining a
+// pointer into the freed scratch allocation.
 fn finish_buffer(buffer: i64) -> String {
-    let borrowed = unsafe { keel_buf_as_str(buffer) }
+    let borrowed = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
     let size = text_len(borrowed)
     let result = unsafe { keel_str_slice_cstr(borrowed, 0, size) }
     unsafe { keel_buf_free(buffer) }
     return result
+}
+
+fn push_text_bytes(buffer: i64, value: String) -> void {
+    unsafe { keel_buf_push_text_slice(buffer, value, 0, text_len(value)) }
 }
 
 fn is_ascii_alpha(ch: i64) -> bool {
@@ -354,7 +362,7 @@ impl PathWriter {
     }
 
     fn push_text(self, value: String) -> void {
-        unsafe { keel_buf_push_str(self.buffer, value) }
+        push_text_bytes(self.buffer, value)
     }
 
     fn set_prefix(mut self, value: Prefix) -> void {
@@ -474,9 +482,9 @@ impl Prefix {
             },
             Prefix.UNC(server, share) => {
                 unsafe { keel_buf_push_str(buffer, "\\\\") }
-                unsafe { keel_buf_push_str(buffer, server) }
+                push_text_bytes(buffer, server)
                 unsafe { keel_buf_push_byte(buffer, 92) }
-                unsafe { keel_buf_push_str(buffer, share) }
+                push_text_bytes(buffer, share)
             },
             Prefix.VerbatimDisk(letter) => {
                 unsafe { keel_buf_push_str(buffer, "\\\\?\\") }
@@ -485,17 +493,17 @@ impl Prefix {
             },
             Prefix.VerbatimUNC(server, share) => {
                 unsafe { keel_buf_push_str(buffer, "\\\\?\\UNC\\") }
-                unsafe { keel_buf_push_str(buffer, server) }
+                push_text_bytes(buffer, server)
                 unsafe { keel_buf_push_byte(buffer, 92) }
-                unsafe { keel_buf_push_str(buffer, share) }
+                push_text_bytes(buffer, share)
             },
             Prefix.DeviceNS(name) => {
                 unsafe { keel_buf_push_str(buffer, "\\\\.\\") }
-                unsafe { keel_buf_push_str(buffer, name) }
+                push_text_bytes(buffer, name)
             },
             Prefix.Verbatim(name) => {
                 unsafe { keel_buf_push_str(buffer, "\\\\?\\") }
-                unsafe { keel_buf_push_str(buffer, name) }
+                push_text_bytes(buffer, name)
             },
         }
         return finish_buffer(buffer)
