@@ -554,6 +554,7 @@ if(UNIX)
     target_link_libraries(keel_llvm_lld_shim PRIVATE Threads::Threads)
 endif()
 keel_enable_warnings(keel_llvm_lld_shim)
+target_link_libraries(keel_codegen PRIVATE keel_llvm_lld_shim)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp

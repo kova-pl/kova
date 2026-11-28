@@ -22,6 +22,7 @@
 #include "keel/kir/template_ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "keel/shim/link_timings.hpp"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/StringExtras.h>
@@ -10052,18 +10053,6 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
 
 namespace {
 
-struct KirLinkTimings {
-    int64_t kir_deserialize_us = 0;
-    int64_t llvm_lower_us = 0;
-    int64_t llvm_codegen_us = 0;
-    int64_t lld_link_us = 0;
-    int64_t cgu_total = 0;
-    int64_t cgu_hits = 0;
-    int64_t cgu_misses = 0;
-    bool kir_materialization_skipped = false;
-};
-
-thread_local KirLinkTimings g_last_kir_link_timings;
 thread_local bool g_require_kir_materialization = false;
 
 int64_t round_us(double value) {
@@ -10076,31 +10065,18 @@ extern "C" void keel_backend_require_kir_materialization(void) {
     g_require_kir_materialization = true;
 }
 
-extern "C" int64_t keel_backend_last_timing_us(int64_t which) {
-    switch (which) {
-        case 0: return g_last_kir_link_timings.kir_deserialize_us;
-        case 1: return g_last_kir_link_timings.llvm_lower_us;
-        case 2: return g_last_kir_link_timings.llvm_codegen_us;
-        case 3: return g_last_kir_link_timings.lld_link_us;
-        case 4: return g_last_kir_link_timings.cgu_total;
-        case 5: return g_last_kir_link_timings.cgu_hits;
-        case 6: return g_last_kir_link_timings.cgu_misses;
-        case 7: return g_last_kir_link_timings.kir_materialization_skipped;
-        default: return 0;
-    }
-}
-
 extern "C" const char* keel_backend_last_timings_json(void) {
+    const auto& timings = keel::shim::last_link_timings();
     thread_local std::string json;
-    json = "{\"kir_deserialize_us\":" + std::to_string(g_last_kir_link_timings.kir_deserialize_us) +
-           ",\"kir_deserialize_ms\":" + std::to_string(g_last_kir_link_timings.kir_deserialize_us / 1000.0) +
-           ",\"kir_materialization_skipped\":" + (g_last_kir_link_timings.kir_materialization_skipped ? "true" : "false") +
-           ",\"llvm_lower_us\":" + std::to_string(g_last_kir_link_timings.llvm_lower_us) +
-           ",\"llvm_codegen_us\":" + std::to_string(g_last_kir_link_timings.llvm_codegen_us) +
-           ",\"lld_link_us\":" + std::to_string(g_last_kir_link_timings.lld_link_us) +
-           ",\"cgu_total\":" + std::to_string(g_last_kir_link_timings.cgu_total) +
-           ",\"cgu_hits\":" + std::to_string(g_last_kir_link_timings.cgu_hits) +
-           ",\"cgu_misses\":" + std::to_string(g_last_kir_link_timings.cgu_misses) + "}";
+    json = "{\"kir_deserialize_us\":" + std::to_string(timings.kir_deserialize_us) +
+           ",\"kir_deserialize_ms\":" + std::to_string(timings.kir_deserialize_us / 1000.0) +
+           ",\"kir_materialization_skipped\":" + (timings.kir_materialization_skipped ? "true" : "false") +
+           ",\"llvm_lower_us\":" + std::to_string(timings.llvm_lower_us) +
+           ",\"llvm_codegen_us\":" + std::to_string(timings.llvm_codegen_us) +
+           ",\"lld_link_us\":" + std::to_string(timings.lld_link_us) +
+           ",\"cgu_total\":" + std::to_string(timings.cgu_total) +
+           ",\"cgu_hits\":" + std::to_string(timings.cgu_hits) +
+           ",\"cgu_misses\":" + std::to_string(timings.cgu_misses) + "}";
     return json.c_str();
 }
 
@@ -10112,7 +10088,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool wasm_debug = false,
                              CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
                              bool archive = false, const CodegenOptions* native_options = nullptr) {
-    g_last_kir_link_timings = {};
+    auto& timings = keel::shim::last_link_timings();
+    timings = {};
     const bool require_materialization = std::exchange(g_require_kir_materialization, false);
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     const std::string_view kir(kir_text);
@@ -10177,7 +10154,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                 : wasm ? LlvmBackend::link_wasm(objects, name, err, opts, extra_libs)
                 : shared_library ? LlvmBackend::link_shared_library(objects, name, err, extra_libs, opts)
                 : LlvmBackend::link_executable(objects, name, err, extra_libs, opts);
-            g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
+            timings.lld_link_us = round_us(elapsed_us(start));
             if (!ok) return false;
             if (!transient) {
                 auto& bytes = build::cache_io_stats().sequential_bytes;
@@ -10243,9 +10220,9 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                 objects.push_back(object->string());
             }
             if (objects.size() == keys.size() && link(objects)) {
-                g_last_kir_link_timings.cgu_total = static_cast<int64_t>(objects.size());
-                g_last_kir_link_timings.cgu_hits = g_last_kir_link_timings.cgu_total;
-                g_last_kir_link_timings.kir_materialization_skipped = true;
+                timings.cgu_total = static_cast<int64_t>(objects.size());
+                timings.cgu_hits = timings.cgu_total;
+                timings.kir_materialization_skipped = true;
                 return 0;
             }
         }
@@ -10267,7 +10244,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         fprintf(stderr, "kir deserialize error: %s\n", error.message.c_str());
         return 2;
     }
-    g_last_kir_link_timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
+    timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
     opts.contracts = &source.contracts;
 
     NativeDependencyPartition partition;
@@ -10307,12 +10284,12 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
             fprintf(stderr, "kir CGU codegen error: %s\n", cgu.error.c_str());
             return 3;
         }
-        g_last_kir_link_timings.kir_deserialize_us += round_us(cgu.body_deserialize_us);
-        g_last_kir_link_timings.llvm_lower_us = round_us(cgu.lower_us);
-        g_last_kir_link_timings.llvm_codegen_us = round_us(cgu.codegen_us);
-        g_last_kir_link_timings.cgu_total = cgu.total;
-        g_last_kir_link_timings.cgu_hits = cgu.hits;
-        g_last_kir_link_timings.cgu_misses = cgu.misses;
+        timings.kir_deserialize_us += round_us(cgu.body_deserialize_us);
+        timings.llvm_lower_us = round_us(cgu.lower_us);
+        timings.llvm_codegen_us = round_us(cgu.codegen_us);
+        timings.cgu_total = cgu.total;
+        timings.cgu_hits = cgu.hits;
+        timings.cgu_misses = cgu.misses;
 
         std::vector<std::string> objects;
         objects.reserve(cgu.objects.size());
@@ -10343,7 +10320,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
             return 2;
         }
         pending.reset();
-        g_last_kir_link_timings.kir_deserialize_us += round_us(elapsed_us(started));
+        timings.kir_deserialize_us += round_us(elapsed_us(started));
     }
 
     std::string obj_path;
@@ -10381,8 +10358,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         remove_scratch();
         return 3;
     }
-    g_last_kir_link_timings.llvm_lower_us = round_us(backend.last_timings().llvm_lower_us);
-    g_last_kir_link_timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
+    timings.llvm_lower_us = round_us(backend.last_timings().llvm_lower_us);
+    timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
 
     const bool ok = link({obj_path});
     remove_scratch();

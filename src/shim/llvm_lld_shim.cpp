@@ -1,4 +1,6 @@
 #include "llvm_compile.h"
+#include "keel/codegen/kir_backend.h"
+#include "keel/shim/link_timings.hpp"
 
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/SmallString.h>
@@ -266,6 +268,26 @@ llvm::Triple describe_triple(const char* triple) {
 }
 
 }  // namespace
+
+keel::shim::KirLinkTimings& keel::shim::last_link_timings() {
+    static thread_local KirLinkTimings timings;
+    return timings;
+}
+
+int64_t keel_backend_last_timing_us(int64_t which) {
+    const auto& timings = keel::shim::last_link_timings();
+    switch (which) {
+        case 0: return timings.kir_deserialize_us;
+        case 1: return timings.llvm_lower_us;
+        case 2: return timings.llvm_codegen_us;
+        case 3: return timings.lld_link_us;
+        case 4: return timings.cgu_total;
+        case 5: return timings.cgu_hits;
+        case 6: return timings.cgu_misses;
+        case 7: return timings.kir_materialization_skipped;
+        default: return 0;
+    }
+}
 
 const char* keel_llvm_describe_target(const char* triple) {
     const auto target = describe_triple(triple);
