@@ -8,12 +8,14 @@ stdout/stderr/exit-status tuple as untrusted solver evidence.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -1665,9 +1667,11 @@ class PersistentZ3Worker:
 
     def __init__(self, z3_path: str | None = None) -> None:
         self.z3_path = _resolve_z3_executable(z3_path)
-        self._process: subprocess.Popen[str] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._events: queue.Queue[tuple[str, str | None]] | None = None
         self._readers: list[threading.Thread] = []
+        self._stop_event: threading.Event | None = None
+        self._stderr_drain_request: threading.Event | None = None
         self._closed = False
         self._generation = 0
         self._queries = 0
@@ -1702,24 +1706,39 @@ class PersistentZ3Worker:
         if not executable:
             raise SolverUnavailableError("no z3 executable was found")
         self._retire_process()
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            kwargs["start_new_session"] = True
         process = subprocess.Popen(
             [executable, "-smt2", "-in"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
+            **kwargs,
         )
         events: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        stop_event = threading.Event()
+        stderr_drain_request = threading.Event()
         readers = [
             threading.Thread(
                 target=self._pump_stream,
-                args=(process.stdout, "stdout", events),
+                args=(process.stdout.fileno(), "stdout", events, stop_event),
                 daemon=True,
             ),
             threading.Thread(
                 target=self._pump_stream,
-                args=(process.stderr, "stderr", events),
+                args=(
+                    process.stderr.fileno(),
+                    "stderr",
+                    events,
+                    stop_event,
+                    stderr_drain_request,
+                ),
                 daemon=True,
             ),
         ]
@@ -1728,27 +1747,98 @@ class PersistentZ3Worker:
         self._process = process
         self._events = events
         self._readers = readers
+        self._stop_event = stop_event
+        self._stderr_drain_request = stderr_drain_request
         self._generation += 1
 
     @staticmethod
     def _pump_stream(
-        stream: Any,
+        fd: int,
         kind: str,
         events: queue.Queue[tuple[str, str | None]],
+        stop_event: threading.Event,
+        drain_request: threading.Event | None = None,
     ) -> None:
         try:
-            if stream is not None:
-                for line in stream:
-                    events.put((kind, line))
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            pass
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
+
+        def emit_pending() -> None:
+            nonlocal pending
+            if pending:
+                events.put((kind, pending))
+                pending = ""
+
+        def request_is_due() -> None:
+            if drain_request is None or not drain_request.is_set():
+                return
+            emit_pending()
+            events.put(("drain", kind))
+            drain_request.clear()
+
+        try:
+            while not stop_event.is_set():
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    request_is_due()
+                    stop_event.wait(0.01)
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                pending += decoder.decode(chunk)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    events.put((kind, line + "\n"))
         finally:
+            pending += decoder.decode(b"", final=True)
+            emit_pending()
+            if drain_request is not None and drain_request.is_set():
+                events.put(("drain", kind))
+                drain_request.clear()
             events.put(("eof", kind))
+
+    @staticmethod
+    def _signal_process_group(
+        process: subprocess.Popen[bytes],
+        sig: signal.Signals,
+    ) -> None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                process.send_signal(sig)
+            except OSError:
+                pass
 
     def _retire_process(self) -> None:
         process = self._process
         readers = self._readers
+        stop_event = self._stop_event
         self._process = None
         self._events = None
         self._readers = []
+        self._stop_event = None
+        self._stderr_drain_request = None
         if process is None:
             return
 
@@ -1757,18 +1847,31 @@ class PersistentZ3Worker:
                 process.stdin.close()
         except OSError:
             pass
-        if process.poll() is None:
+        self._signal_process_group(process, signal.SIGTERM)
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self._signal_process_group(process, signal.SIGKILL)
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
             try:
-                process.terminate()
-                process.wait(timeout=0.2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    process.kill()
-                    process.wait(timeout=0.2)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+                process.kill()
+            except OSError:
+                pass
+        join_deadline = time.monotonic() + 0.25
         for reader in readers:
-            reader.join(timeout=0.5)
+            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        if stop_event is not None and any(
+            reader.is_alive() for reader in readers
+        ):
+            stop_event.set()
+            join_deadline = time.monotonic() + 0.5
+            for reader in readers:
+                reader.join(
+                    timeout=max(0.0, join_deadline - time.monotonic())
+                )
         for stream in (process.stdout, process.stderr):
             try:
                 if stream is not None:
@@ -1791,6 +1894,8 @@ class PersistentZ3Worker:
                 kind, line = events.get_nowait()
             except queue.Empty:
                 return
+            if kind == "drain":
+                continue
             if kind == "eof" or line is None:
                 continue
             if kind == "stderr":
@@ -1804,6 +1909,33 @@ class PersistentZ3Worker:
             if line.rstrip("\r\n") == end_marker:
                 continue
             stdout_parts.append(line)
+
+    @staticmethod
+    def _write_wire(
+        fd: int,
+        payload: bytes,
+        deadline: float,
+    ) -> tuple[str, str | None]:
+        try:
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            pass
+        view = memoryview(payload)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None
+            try:
+                written = os.write(fd, view[:65536])
+            except BlockingIOError:
+                time.sleep(min(0.005, remaining))
+                continue
+            except (BrokenPipeError, OSError) as exc:
+                return "error", str(exc)
+            if written <= 0:
+                return "error", "Z3 closed stdin before accepting the query"
+            view = view[written:]
+        return "ok", None
 
     def query(
         self,
@@ -1848,46 +1980,80 @@ class PersistentZ3Worker:
 
         process = self._process
         events = self._events
+        drain_request = self._stderr_drain_request
         assert process is not None and process.stdin is not None
-        assert events is not None
+        assert events is not None and drain_request is not None
 
         ready_marker = f"rfc12-ready-{uuid.uuid4().hex}"
         end_marker = f"rfc12-end-{uuid.uuid4().hex}"
         script = smtlib2 if smtlib2.endswith("\n") else smtlib2 + "\n"
-        wire = (
+        setup_wire = (
             "(reset)\n"
             "(set-option :print-success false)\n"
             "(set-option :produce-models false)\n"
             f"(echo {json.dumps(ready_marker)})\n"
-            + script
-            + f"(echo {json.dumps(end_marker)})\n"
         )
+        query_wire = script + f"(echo {json.dumps(end_marker)})\n"
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
         setup_stdout_parts: list[str] = []
         setup_stderr_parts: list[str] = []
         ready_seen = False
         end_seen = False
+        stderr_drained = False
+        stderr_eof = False
         timed_out = False
         setup_failed = False
 
-        try:
-            process.stdin.write(wire)
-            process.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
+        def failed_write_result(
+            write_status: str,
+            write_error: str | None,
+        ) -> SolverRun:
             self._retire_process()
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self._drain_events(
+                events,
+                ready_seen=ready_seen,
+                stdout_parts=stdout_parts,
+                stderr_parts=stderr_parts,
+                ready_marker=ready_marker,
+                end_marker=end_marker,
+            )
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+            errors = _extract_smt_errors(stdout + "\n" + stderr)
+            if write_status == "timeout":
+                return SolverRun(
+                    status="error" if errors else "unknown",
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=None,
+                    timed_out=True,
+                    elapsed_ms=elapsed_ms,
+                    errors=errors,
+                    reason="Z3 timed out",
+                )
+            error_text = write_error or "failed to write to Z3"
             return SolverRun(
                 status="error",
-                stdout="",
-                stderr=str(exc),
+                stdout=stdout,
+                stderr=stderr or error_text,
                 exit_code=None,
                 timed_out=False,
-                elapsed_ms=(time.monotonic() - started) * 1000.0,
-                errors=(str(exc),),
-                reason=f"failed to write to Z3: {exc}",
+                elapsed_ms=elapsed_ms,
+                errors=(error_text,),
+                reason=f"failed to write to Z3: {error_text}",
             )
 
-        while not end_seen:
+        write_status, write_error = self._write_wire(
+            process.stdin.fileno(),
+            setup_wire.encode("utf-8"),
+            deadline,
+        )
+        if write_status != "ok":
+            return failed_write_result(write_status, write_error)
+
+        while not (ready_seen and (stderr_drained or stderr_eof)):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
@@ -1897,38 +2063,82 @@ class PersistentZ3Worker:
             except queue.Empty:
                 timed_out = True
                 break
+            if kind == "drain":
+                if line == "stderr":
+                    stderr_drained = True
+                continue
             if kind == "eof":
+                if line == "stderr":
+                    stderr_eof = True
+                    continue
                 if line == "stdout":
                     break
                 continue
             assert line is not None
             if kind == "stderr":
-                if ready_seen:
-                    stderr_parts.append(line)
-                else:
-                    setup_stderr_parts.append(line)
+                setup_stderr_parts.append(line)
                 continue
-            if not ready_seen:
-                if line.rstrip("\r\n") == ready_marker:
-                    ready_seen = True
-                    setup_text = "".join(setup_stdout_parts)
-                    setup_failed = bool(
-                        _extract_smt_errors(setup_text)
-                        or re.search(
-                            r"(?m)^[ \t]*unsupported[ \t]*$",
-                            setup_text,
-                        )
-                        or "".join(setup_stderr_parts).strip()
-                    )
-                    if setup_failed:
+            if line.rstrip("\r\n") == ready_marker:
+                ready_seen = True
+                if not stderr_eof:
+                    drain_request.set()
+                continue
+            setup_stdout_parts.append(line)
+
+        if ready_seen:
+            setup_text = "".join(setup_stdout_parts)
+            setup_failed = bool(
+                _extract_smt_errors(setup_text)
+                or re.search(
+                    r"(?m)^[ \t]*unsupported[ \t]*$",
+                    setup_text,
+                )
+                or "".join(setup_stderr_parts).strip()
+            )
+
+        if not (setup_failed or timed_out or not ready_seen):
+            stderr_drained = False
+            write_status, write_error = self._write_wire(
+                process.stdin.fileno(),
+                query_wire.encode("utf-8"),
+                deadline,
+            )
+            if write_status != "ok":
+                return failed_write_result(write_status, write_error)
+
+            while not (
+                end_seen and (stderr_drained or stderr_eof)
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    kind, line = events.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if kind == "drain":
+                    if line == "stderr":
+                        stderr_drained = True
+                    continue
+                if kind == "eof":
+                    if line == "stderr":
+                        stderr_eof = True
+                        continue
+                    if line == "stdout":
                         break
-                else:
-                    setup_stdout_parts.append(line)
-                continue
-            if line.rstrip("\r\n") == end_marker:
-                end_seen = True
-                break
-            stdout_parts.append(line)
+                    continue
+                assert line is not None
+                if kind == "stderr":
+                    stderr_parts.append(line)
+                    continue
+                if line.rstrip("\r\n") == end_marker:
+                    end_seen = True
+                    if not stderr_eof:
+                        drain_request.set()
+                    continue
+                stdout_parts.append(line)
 
         elapsed_ms = (time.monotonic() - started) * 1000.0
         exit_code = process.poll()
