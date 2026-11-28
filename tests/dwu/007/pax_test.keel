@@ -43,6 +43,15 @@ fn test_negative_mtime() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_subnanosecond_digits_truncate() -> Result[void, TarErr] {
+    let record = try pax_record("mtime", "1.1234567890")
+    let values = try parse_text(record)
+    require(values.mtime == 1 && values.mtime_nsec == 123456789,
+        "mtime precision truncates to nanoseconds",
+    )
+    return Ok(void)
+}
+
 fn test_overlay() -> Result[void, TarErr] {
     let base = PaxValues {
         has_path: true,
@@ -74,6 +83,20 @@ fn test_overlay() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_unknown_binary_value() -> Result[void, TarErr] {
+    let payload = Bytes.with_capacity(11) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer payload.destroy()
+    payload.append_str("11 binx=") catch |_| { return Err(TarErr.OutOfMemory) }
+    payload.push_byte(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    payload.push_byte(255) catch |_| { return Err(TarErr.OutOfMemory) }
+    payload.push_byte(10) catch |_| { return Err(TarErr.OutOfMemory) }
+    let values = try pax_parse(payload)
+    require(!values.has_path && !values.has_link_path && !values.has_size && !values.has_mtime,
+        "unknown binary PAX records are ignored",
+    )
+    return Ok(void)
+}
+
 fn expect_invalid(value: String) -> bool {
     return match parse_text(value) {
         Err(TarErr.InvalidPax) => true,
@@ -90,9 +113,6 @@ fn test_rejections() -> Result[void, TarErr] {
     require(expect_invalid("6 abc\n"), "PAX record without '='")
     require(expect_invalid("6 abc?"), "PAX record without newline")
     require(expect_invalid("x abc\n"), "PAX non-decimal length")
-    require(expect_invalid(try pax_record("mtime", "1.1234567890")),
-        "PAX mtime beyond nanoseconds",
-    )
     require(expect_invalid(try pax_record("size", "-1")), "PAX negative size")
     return Ok(void)
 }
@@ -106,7 +126,15 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
+    let truncated_time = match test_subnanosecond_digits_truncate() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
     let overlay = match test_overlay() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let unknown = match test_unknown_binary_value() {
         Ok(_) => true,
         Err(_) => false,
     }
@@ -114,7 +142,9 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(known && negative && overlay && rejected, "PAX test failed")
+    require(known && negative && truncated_time && overlay && unknown && rejected,
+        "PAX test failed",
+    )
     println("dwu w1-007 PAX PASS")
     return 0
 }
