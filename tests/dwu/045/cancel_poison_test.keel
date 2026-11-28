@@ -1,0 +1,259 @@
+//! DWU 045: cancellation detach and poison wakeup without leaked counts.
+
+package dwu.w3_045
+
+import std.mem.{__alloc_state, __free_state}
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+
+struct CancelProbe {
+    canceled: i64,
+    failures: i64,
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn pause(nanoseconds: i64) -> void {
+    let timer = Completion.create()
+    match timer.wait_until(monotonic_now_ns() + nanoseconds) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    timer.destroy()
+}
+
+fn wait_for_waiters(lock: RwLock[i64], expected: i64) -> bool {
+    let deadline = monotonic_now_ns() + 2_000_000_000
+    while monotonic_now_ns() < deadline {
+        if lock.snapshot().waiting >= expected {
+            return true
+        }
+        pause(1_000_000)
+    }
+    return false
+}
+
+fn canceled_writer(lock: RwLock[i64], started: Completion, canceled: Mutex[i64],
+    failures: Mutex[i64],
+) -> void {
+    started.complete()
+    let granted = lock.write()
+    match granted {
+        Ok(move guard) => {
+            guard.destroy()
+            let _ = failures.update(|count| count + 1)
+        },
+        Err(RwLockErr.Canceled) => {
+            let _ = canceled.update(|count| count + 1)
+        },
+        Err(_) => {
+            let _ = failures.update(|count| count + 10)
+        },
+    }
+}
+
+fn poisoned_writer(lock: RwLock[i64], started: Completion, poisoned: Mutex[i64],
+    failures: Mutex[i64],
+) -> void {
+    started.complete()
+    let granted = lock.write()
+    match granted {
+        Ok(move guard) => {
+            guard.destroy()
+            let _ = failures.update(|count| count + 1)
+        },
+        Err(RwLockErr.Poisoned) => {
+            let _ = poisoned.update(|count| count + 1)
+        },
+        Err(_) => {
+            let _ = failures.update(|count| count + 10)
+        },
+    }
+}
+
+fn probe_load(address: i64) -> CancelProbe {
+    return unsafe { ptr_load[CancelProbe](address, 0) }
+}
+
+fn probe_store(address: i64, probe: CancelProbe) -> void {
+    unsafe { ptr_store[CancelProbe](address, 0, probe) }
+}
+
+fn probe_canceled(address: i64) -> void {
+    let mut probe = probe_load(address)
+    probe.canceled += 1
+    probe_store(address, probe)
+}
+
+fn probe_failure(address: i64) -> void {
+    let mut probe = probe_load(address)
+    probe.failures += 1
+    probe_store(address, probe)
+}
+
+fn self_canceled_guard(lock: RwLock[i64], probe: i64) -> void {
+    let upgradable = lock.upgradable_read()
+    match upgradable {
+        Ok(move guard) => {
+            let held_reader = lock.read() catch |_| {
+                guard.destroy()
+                probe_failure(probe)
+                return
+            }
+            cancel_current()
+            held_reader.destroy()
+            match lock.read() {
+                Err(RwLockErr.Canceled) => {
+                    probe_canceled(probe)
+                },
+                Ok(move reader) => {
+                    reader.destroy()
+                    probe_failure(probe)
+                },
+                Err(_) => {
+                    probe_failure(probe)
+                },
+            }
+            match guard.upgrade() {
+                Err(RwLockErr.Canceled) => {
+                    probe_canceled(probe)
+                },
+                Ok(move writer) => {
+                    writer.destroy()
+                    probe_failure(probe)
+                },
+                Err(_) => {
+                    probe_failure(probe)
+                },
+            }
+        },
+        Err(_) => {
+            probe_failure(probe)
+        },
+    }
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let manager = TaskMgr.isolated(2, 0)
+    let failures = Mutex[i64].create(0)
+
+    let lock = RwLock[i64].create(3)
+    let canceled = Mutex[i64].create(0)
+    {
+        using let reader = try lock.read()
+        let scope = TaskScope.create(manager, 0)
+        let started = Completion.create()
+        match scope.spawn(move || { canceled_writer(lock, started, canceled, failures) }) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.Other) },
+        }
+        if !wait_for_waiters(lock, 1) {
+            return Err(RwLockErr.TimedOut)
+        }
+        scope.cancel()
+        reader.destroy()
+        let status = scope.join()
+        require("canceled scope reports cancellation", status == -1)
+        started.destroy()
+        scope.destroy()
+    }
+    require("canceled writer was detached", canceled.get() == 1)
+    require("cancellation produced no other error", failures.get() == 0)
+    let canceled_state = lock.snapshot()
+    require("cancellation leaves no waiter or holder", canceled_state.readers == 0 &&
+        !canceled_state.writer && !canceled_state.upgrader && canceled_state.waiting == 0,
+    )
+    canceled.destroy()
+    lock.destroy()
+
+    let poisoned_lock = RwLock[i64].create(4)
+    let poisoned = Mutex[i64].create(0)
+    {
+        using let reader = try poisoned_lock.read()
+        let started = Completion.create()
+        match manager.spawn(move || { poisoned_writer(
+            poisoned_lock,
+            started,
+            poisoned,
+            failures,
+        ) }) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.Other) },
+        }
+        if !wait_for_waiters(poisoned_lock, 1) {
+            return Err(RwLockErr.TimedOut)
+        }
+        poisoned_lock.poison()
+        reader.destroy()
+        match started.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.TimedOut) },
+        }
+        started.destroy()
+    }
+    match manager.join(monotonic_now_ns() + 3_000_000_000) {
+        true => {},
+        false => { return Err(RwLockErr.TimedOut) },
+    }
+    require("queued writer observed poison", poisoned.get() == 1)
+    require("poison produced no other error", failures.get() == 0)
+    let poisoned_state = poisoned_lock.snapshot()
+    require("poisoned lock drains guard counts", poisoned_state.readers == 0 &&
+        !poisoned_state.writer && !poisoned_state.upgrader && poisoned_state.waiting == 0,
+    )
+    require("poison remains sticky", poisoned_state.poisoned)
+    poisoned.destroy()
+    poisoned_lock.destroy()
+
+    let sticky_lock = RwLock[i64].create(6)
+    let probe_address = __alloc_state(sizeof[CancelProbe]())
+    assert_eq(if probe_address != 0 { 1 } else { 0 }, 1)
+    probe_store(probe_address, CancelProbe { canceled: 0, failures: 0 })
+    let sticky_scope = TaskScope.create(manager, 0)
+    match sticky_scope.spawn(move || {
+        self_canceled_guard(sticky_lock, probe_address)
+    }) {
+        Ok(_) => {},
+        Err(_) => { return Err(RwLockErr.Other) },
+    }
+    let sticky_status = sticky_scope.join()
+    let probe = probe_load(probe_address)
+    require("self-canceled child joins cleanly", sticky_status == 0 || sticky_status == -1)
+    require("sticky cancellation rejects both fast paths", probe.canceled == 2)
+    require("sticky cancellation produced no other error", probe.failures == 0 &&
+        failures.get() == 0,
+    )
+    let sticky_state = sticky_lock.snapshot()
+    require("sticky cancellation releases the upgrader", !sticky_state.upgrader &&
+        !sticky_state.writer && sticky_state.readers == 0 && sticky_state.waiting == 0,
+    )
+    sticky_scope.destroy()
+    __free_state(probe_address)
+    sticky_lock.destroy()
+
+    failures.destroy()
+    manager.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise() {
+        Ok(_) => {
+            println("DWU 045 cancel and poison PASS")
+            return 0
+        },
+        Err(error) => {
+            match error {
+                RwLockErr.TimedOut => println("DWU 045 cancel and poison TIMEOUT"),
+                _ => println("DWU 045 cancel and poison FAIL"),
+            }
+            return 1
+        },
+    }
+}

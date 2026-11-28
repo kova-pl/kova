@@ -1,0 +1,97 @@
+//! DWU 045: sustained reader/writer interleaving stress.
+
+package dwu.w3_045
+
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+const WORKERS: i64 = 8
+const ITERATIONS: i64 = 300
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn stress_worker(lock: RwLock[i64], iterations: i64, failures: Mutex[i64]) -> void {
+    let mut index = 0
+    while index < iterations {
+        let read_result = lock.read()
+        match read_result {
+            Ok(move guard) => {
+                if guard.get() < 0 {
+                    let _ = failures.update(|count| count + 1)
+                }
+                guard.destroy()
+            },
+            Err(_) => {
+                let _ = failures.update(|count| count + 10)
+            },
+        }
+
+        let write_result = lock.write()
+        match write_result {
+            Ok(move guard) => {
+                let _ = guard.update(|value| value + 1)
+                guard.destroy()
+            },
+            Err(_) => {
+                let _ = failures.update(|count| count + 100)
+            },
+        }
+        index += 1
+    }
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let lock = RwLock[i64].create(0)
+    let failures = Mutex[i64].create(0)
+    let manager = TaskMgr.isolated(4, 0)
+
+    let mut spawned = 0
+    while spawned < WORKERS {
+        match manager.spawn(move || { stress_worker(lock, ITERATIONS, failures) }) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.Other) },
+        }
+        spawned += 1
+    }
+
+    match manager.join(monotonic_now_ns() + 20_000_000_000) {
+        true => {},
+        false => { return Err(RwLockErr.TimedOut) },
+    }
+    require("stress workers report no lock error", failures.get() == 0)
+    let state = lock.snapshot()
+    require("stress queue and holders drain", state.readers == 0 && !state.writer &&
+        !state.upgrader && state.waiting == 0,
+    )
+    let final_reader = try lock.read()
+    let expected = WORKERS * ITERATIONS
+    require("stress preserves every write", final_reader.get() == expected)
+    final_reader.destroy()
+
+    failures.destroy()
+    manager.destroy()
+    lock.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise() {
+        Ok(_) => {
+            println("DWU 045 stress PASS")
+            return 0
+        },
+        Err(error) => {
+            match error {
+                RwLockErr.TimedOut => println("DWU 045 stress TIMEOUT"),
+                _ => println("DWU 045 stress FAIL"),
+            }
+            return 1
+        },
+    }
+}

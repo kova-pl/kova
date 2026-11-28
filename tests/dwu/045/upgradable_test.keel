@@ -1,0 +1,296 @@
+//! DWU 045: single-upgrader, upgrade drain, and atomic downgrade semantics.
+
+package dwu.w3_045
+
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn pause(nanoseconds: i64) -> void {
+    let timer = Completion.create()
+    match timer.wait_until(monotonic_now_ns() + nanoseconds) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    timer.destroy()
+}
+
+fn wait_for_waiters(lock: RwLock[i64], expected: i64) -> bool {
+    let deadline = monotonic_now_ns() + 2_000_000_000
+    while monotonic_now_ns() < deadline {
+        if lock.snapshot().waiting >= expected {
+            return true
+        }
+        pause(1_000_000)
+    }
+    return false
+}
+
+fn slow_reader(lock: RwLock[i64], entered: Completion, finished: Completion) -> void {
+    let granted = lock.read()
+    match granted {
+        Ok(move guard) => {
+            entered.complete()
+            pause(10_000_000)
+            guard.destroy()
+            finished.complete()
+        },
+        Err(_) => {
+            entered.complete()
+            finished.complete()
+        },
+    }
+}
+
+fn writer_task(lock: RwLock[i64], done: Completion, value: i64, failures: Mutex[i64]) -> void {
+    let granted = lock.write()
+    match granted {
+        Ok(move guard) => {
+            guard.set(value)
+            guard.destroy()
+        },
+        Err(_) => {
+            let _ = failures.update(|count| count + 1)
+        },
+    }
+    done.complete()
+}
+
+fn upgrader_task(lock: RwLock[i64], acquired: Completion, failures: Mutex[i64]) -> void {
+    let granted = lock.upgradable_read()
+    match granted {
+        Ok(move guard) => {
+            acquired.complete()
+            guard.destroy()
+        },
+        Err(_) => {
+            let _ = failures.update(|count| count + 1)
+            acquired.complete()
+        },
+    }
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let lock = RwLock[i64].create(5)
+    let manager = TaskMgr.isolated(4, 0)
+    let failures = Mutex[i64].create(0)
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let reader = lock.read() catch |error| {
+            upgradable.destroy()
+            return Err(error)
+        }
+        let state = lock.snapshot()
+        require("upgrader coexists with a reader", state.upgrader && state.readers == 1)
+        match lock.try_upgradable_read() {
+            Some(move extra) => {
+                extra.destroy()
+                require("second upgrader must fail", false)
+            },
+            None => require("only one upgrader is admitted", true),
+        }
+        let upgraded = match upgradable.try_upgrade() {
+            Some(move guard) => {
+                guard.destroy()
+                true
+            },
+            None => false,
+        }
+        require("try_upgrade waits for the foreign reader", !upgraded)
+        let after_failed_try = lock.snapshot()
+        require("failed try_upgrade releases its reservation", !after_failed_try.upgrader &&
+            after_failed_try.readers == 1,
+        )
+        reader.destroy()
+    }
+    require("sequential upgrade counts drain", lock.snapshot().readers == 0 &&
+        !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
+    )
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let reader = lock.read() catch |error| {
+            upgradable.destroy()
+            return Err(error)
+        }
+        let timed_out = match upgradable.upgrade_until(monotonic_now_ns() + 1_000_000) {
+            Err(RwLockErr.TimedOut) => true,
+            Ok(move guard) => {
+                guard.destroy()
+                false
+            },
+            Err(_) => false,
+        }
+        require("upgrade deadline times out", timed_out)
+        let after_timeout = lock.snapshot()
+        require("timed-out upgrade releases its reservation", !after_timeout.upgrader &&
+            after_timeout.readers == 1,
+        )
+        reader.destroy()
+    }
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let reader = upgradable.downgrade()
+        let state = lock.snapshot()
+        require("upgradable downgrade becomes a reader", !state.upgrader && state.readers == 1)
+        require("downgraded reader has the value", reader.get() == 5)
+        reader.destroy()
+    }
+    require("upgradable downgrade count drains", lock.snapshot().readers == 0 &&
+        !lock.snapshot().upgrader,
+    )
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let entered = Completion.create()
+        let finished = Completion.create()
+        match manager.spawn(move || { slow_reader(lock, entered, finished) }) {
+            Ok(_) => {},
+            Err(_) => {
+                upgradable.destroy()
+                return Err(RwLockErr.Other)
+            },
+        }
+        match entered.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => {
+                upgradable.destroy()
+                return Err(RwLockErr.TimedOut)
+            },
+        }
+        let before_upgrade = lock.snapshot()
+        require("reader is active before upgrade", before_upgrade.readers == 1 &&
+            before_upgrade.upgrader,
+        )
+
+        let writer = try upgradable.upgrade()
+        let exclusive = lock.snapshot()
+        require("upgrade waits for the reader to drain", exclusive.readers == 0 && exclusive.writer)
+        require("upgrade keeps the protected value", writer.get() == 5)
+        require("upgrade blocks new readers", match lock.try_read() {
+            Some(move guard) => {
+                guard.destroy()
+                false
+            },
+            None => true,
+        },
+        )
+        writer.set(7)
+        let reader = writer.downgrade()
+        let shared = lock.snapshot()
+        require("write downgrade becomes a reader", !shared.writer && shared.readers == 1)
+        require("write downgrade retains the value", reader.get() == 7)
+        reader.destroy()
+        match finished.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.TimedOut) },
+        }
+        entered.destroy()
+        finished.destroy()
+    }
+
+    match manager.join(monotonic_now_ns() + 3_000_000_000) {
+        true => {},
+        false => { return Err(RwLockErr.TimedOut) },
+    }
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let writer_done = Completion.create()
+        match manager.spawn(move || { writer_task(lock, writer_done, 17, failures) }) {
+            Ok(_) => {},
+            Err(_) => {
+                upgradable.destroy()
+                return Err(RwLockErr.Other)
+            },
+        }
+        if !wait_for_waiters(lock, 1) {
+            upgradable.destroy()
+            return Err(RwLockErr.TimedOut)
+        }
+        let reader = upgradable.downgrade()
+        let shared = lock.snapshot()
+        require("queued writer stays blocked by downgraded reader", !shared.writer &&
+            shared.readers == 1 && shared.waiting == 1,
+        )
+        reader.destroy()
+        match writer_done.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.TimedOut) },
+        }
+        writer_done.destroy()
+    }
+
+    {
+        let upgradable = try lock.upgradable_read()
+        let acquired = Completion.create()
+        match manager.spawn(move || { upgrader_task(lock, acquired, failures) }) {
+            Ok(_) => {},
+            Err(_) => {
+                upgradable.destroy()
+                return Err(RwLockErr.Other)
+            },
+        }
+        if !wait_for_waiters(lock, 1) {
+            upgradable.destroy()
+            return Err(RwLockErr.TimedOut)
+        }
+        match lock.try_upgradable_read() {
+            Some(move extra) => {
+                extra.destroy()
+                require("try_upgradable bypassed the queue", false)
+            },
+            None => require("queued upgrader makes try fail", true),
+        }
+        upgradable.destroy()
+        match acquired.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.TimedOut) },
+        }
+        acquired.destroy()
+    }
+
+    match manager.join(monotonic_now_ns() + 3_000_000_000) {
+        true => {},
+        false => { return Err(RwLockErr.TimedOut) },
+    }
+
+    require("no upgradable task failed", failures.get() == 0)
+    let final_state = lock.snapshot()
+    require("upgradable lock counts drain", final_state.readers == 0 && !final_state.writer &&
+        !final_state.upgrader && final_state.waiting == 0,
+    )
+    let final_reader = try lock.read()
+    require("writer applied the final value", final_reader.get() == 17)
+    final_reader.destroy()
+
+    failures.destroy()
+    manager.destroy()
+    lock.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise() {
+        Ok(_) => {
+            println("DWU 045 upgradable PASS")
+            return 0
+        },
+        Err(error) => {
+            match error {
+                RwLockErr.TimedOut => println("DWU 045 upgradable TIMEOUT"),
+                _ => println("DWU 045 upgradable FAIL"),
+            }
+            return 1
+        },
+    }
+}
