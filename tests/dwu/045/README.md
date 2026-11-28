@@ -18,6 +18,8 @@ Acceptance coverage for `std/sync/rwlock/**`:
   releasing the reservation and admitting a queued writer;
 - completion wait setup failures returning `Other`, and sticky poison wakeup
   returning `Poisoned`, both with zero leaked counts;
+- rollback of the probe buffer, spin gate, and lock state when completion
+  allocation fails and isolation catches the constructor trap;
 - a negative compile gate proving guards are `@unique` and cannot be copied.
 
 Run the gate from the repository root:
@@ -33,8 +35,8 @@ then `keelc` on `PATH`. It formats and checks the new Kovar sources, builds and
 runs every positive fixture under one `mktemp` directory, verifies the negative
 copy gate, and removes the temporary directory on every exit path. The
 sanitizer option runs the same fixtures with `keelc run --sanitize=mem`.
-Fixtures that need private state access or injected wait outcomes are
-compiled with a temporary copy of the implementation.
+Fixtures that need private state access or fault injection are compiled with a
+temporary copy of the implementation.
 
 Expected final lines:
 

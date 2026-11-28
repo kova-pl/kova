@@ -63,6 +63,7 @@ export TMPDIR="$BUILD_TMP"
     tests/dwu/045/admission_deadline_test.keel \
     tests/dwu/045/basic_guard_test.keel \
     tests/dwu/045/cancel_poison_test.keel \
+    tests/dwu/045/constructor_rollback.keel \
     tests/dwu/045/fairness_test.keel \
     tests/dwu/045/noncopy_guard.keel \
     tests/dwu/045/stress_test.keel \
@@ -110,6 +111,18 @@ run_private_fixture tests/dwu/045/admission_cancel.keel '
     /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
 '
 run_private_fixture tests/dwu/045/try_upgrade_gate.keel '/^package / { next } { print }'
+
+# Fail the probe completion allocation and track the lock's raw allocations.
+run_private_fixture tests/dwu/045/constructor_rollback.keel '
+    /^package / { next }
+    {
+        replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "0 as i64")
+        gsub(/__alloc_state[(]/, "track_state_alloc(")
+        gsub(/__free_state[(]/, "track_state_free(")
+        print
+    }
+    END { if (replaced != 1) exit 1 }
+'
 
 # Inject the status the runtime returns when it cannot set up a wait frame.
 run_private_fixture tests/dwu/045/wait_setup_failure.keel '
