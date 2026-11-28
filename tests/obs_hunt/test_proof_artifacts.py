@@ -151,7 +151,9 @@ class ContractSchemaTests(unittest.TestCase):
         operators.add(schema["$defs"]["BoolExpr"]["prefixItems"][0]["const"])
         operators.add(schema["$defs"]["NotExpr"]["prefixItems"][0]["const"])
         operators.add(schema["$defs"]["IteExpr"]["prefixItems"][0]["const"])
-        operators.add(schema["$defs"]["MulConstExpr"]["prefixItems"][0]["const"])
+        operators.add(
+            schema["$defs"]["MulConstExpr"]["oneOf"][0]["prefixItems"][0]["const"]
+        )
         operators.add(schema["$defs"]["InBoundsExpr"]["prefixItems"][0]["const"])
         operators.add(schema["$defs"]["InSliceExpr"]["prefixItems"][0]["const"])
         self.assertEqual(
@@ -328,6 +330,9 @@ class ContractSchemaTests(unittest.TestCase):
             (["int", "-7"], "Int"),
             (["add", ["v", "i"], ["int", "1"]], "Int"),
             (["mul_const", ["v", "i"], "2"], "Int"),
+            (["mul_const", "2", ["v", "i"]], "Int"),
+            (["mul_const", ["v", "i"], 2], "Int"),
+            (["mul_const", ["int", "2"], ["v", "i"]], "Int"),
             (["in_bounds", ["v", "i"], ["v", "len"]], "Bool"),
             (
                 [
@@ -612,6 +617,24 @@ class ProofCacheTests(unittest.TestCase):
         moved = copy.deepcopy(vc)
         moved["origin"]["source"] = {"producer": "flight-recorder", "event": "e2"}
         self.assertIsNotNone(self.cache.get(moved))
+
+    def test_origin_span_fallback_is_remapped(self):
+        vc = program_vc()
+        vc["origin"].pop("source")
+        vc["origin"]["span"] = {
+            "file": "src/slice.keel",
+            "line": 20,
+            "col": 1,
+            "end_line": 22,
+            "end_col": 2,
+        }
+        self.assertIsNotNone(self.cache.put(vc, result_for(vc)))
+
+        moved = copy.deepcopy(vc)
+        moved["origin"]["span"]["line"] = 80
+        hit = self.cache.get(moved)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["source_map"][0]["source"]["line"], 80)
 
 
 class ProvenanceTests(unittest.TestCase):

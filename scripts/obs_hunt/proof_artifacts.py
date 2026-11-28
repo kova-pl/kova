@@ -279,6 +279,35 @@ def _parse_decimal(value: Any, path: str) -> int:
     return int(value, 10)
 
 
+def _mul_const_coefficient(value: Any) -> int | None:
+    if _is_int(value):
+        return value
+    if isinstance(value, str) and _DECIMAL_RE.fullmatch(value):
+        return int(value, 10)
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and value[0] == "int"
+    ):
+        return _parse_decimal(value[1], "mul_const coefficient")
+    return None
+
+
+def _mul_const_parts(expr: Sequence[Any], path: str) -> tuple[Any, int, str]:
+    if len(expr) != 3:
+        _fail(path, "operator 'mul_const' expects an expression and coefficient")
+    first = _mul_const_coefficient(expr[1])
+    second = _mul_const_coefficient(expr[2])
+    if first is not None and second is not None:
+        _fail(path, "operator 'mul_const' has an ambiguous literal coefficient")
+    if first is not None:
+        return expr[2], first, f"{path}[2]"
+    if second is not None:
+        return expr[1], second, f"{path}[1]"
+    _fail(path, "operator 'mul_const' requires an integer literal coefficient")
+    raise AssertionError("unreachable")
+
+
 def _expression_sort(
     expr: Any,
     symbols: Mapping[str, str],
@@ -360,11 +389,9 @@ def _expression_sort(
         return then_sort
 
     if op == "mul_const":
-        if len(expr) != 3:
-            _fail(path, "operator 'mul_const' expects an expression and coefficient")
-        if _expression_sort(expr[1], symbols, f"{path}[1]") != "Int":
-            _fail(f"{path}[1]", "operator 'mul_const' requires an Int expression")
-        _parse_decimal(expr[2], f"{path}[2]")
+        operand, _, operand_path = _mul_const_parts(expr, path)
+        if _expression_sort(operand, symbols, operand_path) != "Int":
+            _fail(operand_path, "operator 'mul_const' requires an Int expression")
         return "Int"
 
     if op == "in_bounds":
@@ -429,10 +456,11 @@ def _canonical_expression(
             _canonical_expression(expr[3], symbols, f"{path}[3]"),
         ]
     if op == "mul_const":
+        operand, coefficient, operand_path = _mul_const_parts(expr, path)
         return [
             "mul_const",
-            _canonical_expression(expr[1], symbols, f"{path}[1]"),
-            str(_parse_decimal(expr[2], f"{path}[2]")),
+            _canonical_expression(operand, symbols, operand_path),
+            str(coefficient),
         ]
     if op == "in_bounds":
         return [
@@ -920,6 +948,11 @@ def source_map_for_vc(vc: Mapping[str, Any]) -> list[dict[str, Any]]:
     validate_vc_v1(vc)
     origin = vc["origin"]
     source = copy.deepcopy(origin.get("source"))
+    if source is None and "span" in origin:
+        span = copy.deepcopy(origin["span"])
+        if isinstance(span, Mapping) and "file" not in span and "file" in origin:
+            span = {"file": origin["file"], **span}
+        source = span
     origin_ref = vc["id"]
     for field in ("operation_ids", "event_ids"):
         values = origin.get(field)
