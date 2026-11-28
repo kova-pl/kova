@@ -30,6 +30,18 @@ def _as_tuple(value: Iterable[Any] | None) -> tuple[Any, ...]:
     return tuple(value)
 
 
+def _require_mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise InvalidSiteInput(f"{path} must be an object")
+    return value
+
+
+def _require_sequence(value: Any, path: str) -> Sequence[Any]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise InvalidSiteInput(f"{path} must be a list")
+    return value
+
+
 def _text(mapping: Mapping[str, Any], *names: str, default: str = "") -> str:
     for name in names:
         value = mapping.get(name)
@@ -46,13 +58,21 @@ class Import:
     target: str
 
     @classmethod
-    def from_value(cls, alias: str, value: Any) -> "Import":
+    def from_value(
+        cls,
+        alias: str,
+        value: Any,
+        *,
+        path: str = "import",
+    ) -> "Import":
         if isinstance(value, Mapping):
             return cls(
                 alias=str(value.get("alias", alias)),
                 target=str(value.get("target", "")),
             )
-        return cls(alias=str(alias), target=str(value))
+        if not isinstance(value, str):
+            raise InvalidSiteInput(f"{path} must be a string or object")
+        return cls(alias=str(alias), target=value)
 
 
 @dataclass(frozen=True)
@@ -63,13 +83,15 @@ class Link:
     label: str = ""
 
     @classmethod
-    def from_value(cls, value: Any) -> "Link":
+    def from_value(cls, value: Any, *, path: str = "link") -> "Link":
         if isinstance(value, Mapping):
             return cls(
                 target=str(value.get("target", "")),
                 label=_text(value, "label", "text"),
             )
-        return cls(target=str(value))
+        if not isinstance(value, str):
+            raise InvalidSiteInput(f"{path} must be a string or object")
+        return cls(target=value)
 
 
 @dataclass(frozen=True)
@@ -90,7 +112,13 @@ class Symbol:
         object.__setattr__(self, "links", tuple(_coerce_link(link) for link in self.links))
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "Symbol":
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        path: str = "symbol",
+    ) -> "Symbol":
+        value = _require_mapping(value, path)
         return cls(
             name=str(value.get("name", "")),
             kind=str(value.get("kind", "")),
@@ -102,8 +130,14 @@ class Symbol:
             signature=str(value.get("signature", "")),
             summary=str(value.get("summary", "")),
             documentation=_text(value, "documentation", "doc"),
-            aliases=tuple(str(alias) for alias in value.get("aliases", ())),
-            links=tuple(Link.from_value(link) for link in value.get("links", ())),
+            aliases=_string_sequence(
+                value.get("aliases", ()),
+                f"{path}.aliases",
+            ),
+            links=_link_sequence(
+                value.get("links", ()),
+                f"{path}.links",
+            ),
         )
 
 
@@ -126,39 +160,36 @@ class Module:
         object.__setattr__(self, "links", tuple(_coerce_link(item) for item in self.links))
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "Module":
-        imports: list[Import] = []
-        raw_imports = value.get("imports", ())
-        if isinstance(raw_imports, Mapping):
-            imports.extend(
-                Import.from_value(alias, target)
-                for alias, target in raw_imports.items()
-            )
-        else:
-            for item in raw_imports:
-                if isinstance(item, Mapping):
-                    imports.append(
-                        Import(
-                            alias=str(item.get("alias", "")),
-                            target=str(item.get("target", "")),
-                        )
-                    )
-                else:
-                    alias, separator, target = str(item).partition("=")
-                    if not separator:
-                        raise InvalidSiteInput(
-                            f"module {value.get('name', '')!r} has an import without '='"
-                        )
-                    imports.append(Import(alias=alias.strip(), target=target.strip()))
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        path: str = "module",
+    ) -> "Module":
+        value = _require_mapping(value, path)
+        raw_symbols = _require_sequence(
+            value.get("symbols", ()),
+            f"{path}.symbols",
+        )
         return cls(
             name=str(value.get("name", "")),
             title=str(value.get("title", "")),
             documentation=_text(value, "documentation", "doc"),
             symbols=tuple(
-                Symbol.from_mapping(symbol) for symbol in value.get("symbols", ())
+                Symbol.from_mapping(
+                    symbol,
+                    path=f"{path}.symbols[{index}]",
+                )
+                for index, symbol in enumerate(raw_symbols)
             ),
-            imports=tuple(imports),
-            links=tuple(Link.from_value(link) for link in value.get("links", ())),
+            imports=_import_sequence(
+                value.get("imports", ()),
+                f"{path}.imports",
+            ),
+            links=_link_sequence(
+                value.get("links", ()),
+                f"{path}.links",
+            ),
         )
 
 
@@ -179,15 +210,32 @@ class Package:
         object.__setattr__(self, "links", tuple(_coerce_link(item) for item in self.links))
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "Package":
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        path: str = "package",
+    ) -> "Package":
+        value = _require_mapping(value, path)
+        raw_modules = _require_sequence(
+            value.get("modules", ()),
+            f"{path}.modules",
+        )
         return cls(
             name=str(value.get("name", "")),
             title=str(value.get("title", "")),
             documentation=_text(value, "documentation", "doc"),
             modules=tuple(
-                Module.from_mapping(module) for module in value.get("modules", ())
+                Module.from_mapping(
+                    module,
+                    path=f"{path}.modules[{index}]",
+                )
+                for index, module in enumerate(raw_modules)
             ),
-            links=tuple(Link.from_value(link) for link in value.get("links", ())),
+            links=_link_sequence(
+                value.get("links", ()),
+                f"{path}.links",
+            ),
         )
 
 
@@ -217,16 +265,78 @@ def _coerce_module(value: Module | Mapping[str, Any]) -> Module:
     return value if isinstance(value, Module) else Module.from_mapping(value)
 
 
+def _string_sequence(value: Any, path: str) -> tuple[str, ...]:
+    values = _require_sequence(value, path)
+    result: list[str] = []
+    for index, item in enumerate(values):
+        if not isinstance(item, str):
+            raise InvalidSiteInput(f"{path}[{index}] must be a string")
+        result.append(item)
+    return tuple(result)
+
+
+def _link_sequence(value: Any, path: str) -> tuple[Link, ...]:
+    values = _require_sequence(value, path)
+    return tuple(
+        Link.from_value(item, path=f"{path}[{index}]")
+        for index, item in enumerate(values)
+    )
+
+
+def _import_sequence(value: Any, path: str) -> tuple[Import, ...]:
+    if isinstance(value, Mapping):
+        return tuple(
+            Import.from_value(
+                str(alias),
+                target,
+                path=f"{path}[{alias!r}]",
+            )
+            for alias, target in value.items()
+        )
+
+    values = _require_sequence(value, path)
+    imports: list[Import] = []
+    for index, item in enumerate(values):
+        item_path = f"{path}[{index}]"
+        if isinstance(item, Mapping):
+            imports.append(
+                Import(
+                    alias=str(item.get("alias", "")),
+                    target=str(item.get("target", "")),
+                )
+            )
+            continue
+        if not isinstance(item, str):
+            raise InvalidSiteInput(f"{item_path} must be a string or object")
+        alias, separator, target = item.partition("=")
+        if not separator:
+            raise InvalidSiteInput(f"{item_path} has an import without '='")
+        imports.append(Import(alias=alias.strip(), target=target.strip()))
+    return tuple(imports)
+
+
 def packages_from_mapping(value: Any) -> tuple[Package, ...]:
     """Decode a JSON-compatible site document or package list."""
 
     if isinstance(value, Mapping):
         packages = value.get("packages", ())
-    else:
+        path = "packages"
+    elif isinstance(value, Sequence) and not isinstance(
+        value,
+        (str, bytes, bytearray),
+    ):
         packages = value
-    if not isinstance(packages, Sequence) or isinstance(packages, (str, bytes)):
-        raise InvalidSiteInput("site document must contain a 'packages' list")
-    return tuple(Package.from_mapping(package) for package in packages)
+        path = "packages"
+    else:
+        raise InvalidSiteInput("site document must be an object or package list")
+    package_values = _require_sequence(packages, path)
+    return tuple(
+        Package.from_mapping(
+            package,
+            path=f"{path}[{index}]",
+        )
+        for index, package in enumerate(package_values)
+    )
 
 
 @dataclass(frozen=True)

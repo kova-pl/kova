@@ -32,6 +32,7 @@ from tools.doc.site_model import (  # noqa: E402
     Symbol,
     build_site,
     build_site_from_mapping,
+    packages_from_mapping,
     serialize_model,
     serialize_search_index,
 )
@@ -673,6 +674,110 @@ class SiteModelAcceptance(unittest.TestCase):
                 ["kovar.cli"],
             )
             self.assertTrue(search_path.is_file())
+
+    def test_nested_input_types_raise_path_aware_errors(self) -> None:
+        cases = (
+            (
+                {"packages": [None]},
+                "packages[0] must be an object",
+            ),
+            (
+                {"packages": [{"name": "a", "modules": None}]},
+                "packages[0].modules must be a list",
+            ),
+            (
+                {"packages": [{"name": "a", "modules": [None]}]},
+                "packages[0].modules[0] must be an object",
+            ),
+            (
+                {
+                    "packages": [
+                        {
+                            "name": "a",
+                            "modules": [
+                                {"name": "m", "symbols": [None]},
+                            ],
+                        }
+                    ]
+                },
+                "packages[0].modules[0].symbols[0] must be an object",
+            ),
+            (
+                {
+                    "packages": [
+                        {
+                            "name": "a",
+                            "modules": [
+                                {"name": "m", "links": None},
+                            ],
+                        }
+                    ]
+                },
+                "packages[0].modules[0].links must be a list",
+            ),
+            (
+                {
+                    "packages": [
+                        {
+                            "name": "a",
+                            "modules": [
+                                {
+                                    "name": "m",
+                                    "symbols": [
+                                        {
+                                            "name": "T",
+                                            "kind": "struct",
+                                            "links": [None],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                },
+                (
+                    "packages[0].modules[0].symbols[0].links[0] "
+                    "must be a string or object"
+                ),
+            ),
+        )
+        for document, expected in cases:
+            with self.subTest(path=expected):
+                with self.assertRaises(InvalidSiteInput) as raised:
+                    packages_from_mapping(document)
+                self.assertIn(expected, str(raised.exception))
+
+        with tempfile.TemporaryDirectory(
+            prefix="kovar-doc-site-invalid-"
+        ) as temporary:
+            source = Path(temporary) / "site.json"
+            source.write_text(
+                '{"packages": [null]}',
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "tools.doc.site_model",
+                    "--input",
+                    str(source),
+                ],
+                cwd=REPO_ROOT,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(process.returncode, 1)
+            self.assertNotIn("Traceback", process.stderr)
+            self.assertIn(
+                "packages[0] must be an object",
+                process.stderr,
+            )
 
     def test_canonical_serialization_and_input_validation(self) -> None:
         text = self.multi.to_json()
