@@ -7,15 +7,12 @@ import wire
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
-import std.encoding.{ByteString}
-
-pub extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
-pub extern "c" fn keel_json_decimal_point() -> String
 
 // A statement can outlive its client value. The session generation gates access.
 pub struct MysqlStmt {
     slot: Option[MysqlSessionSlot],
-    id: u32,
+    index: i64,
+    generation: u64,
     params: i64,
 }
 
@@ -27,8 +24,9 @@ impl MysqlStmt {
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
+        let state = try conn.statement(self)
         if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
-        let rows = self.execute(conn, wire, params) catch |error| {
+        let rows = self.execute(conn, wire, state, params) catch |error| {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -45,37 +43,145 @@ impl MysqlStmt {
         let slot = self.slot orelse { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
-        self.slot = None
         let wire = try conn.wire()
-        self.send_close(conn, wire) catch |error| {
+        let state = try conn.statement(self)
+        conn.close_statement(wire, self.index, state) catch |error| {
             conn.on_error(error.kind)
             return Err(error)
+        }
+        self.slot = None
+        return Ok(void)
+    }
+
+    pub fn reset(self) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        let state = try conn.statement(self)
+        mysql_reset_stmt(conn, wire, state.id) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        conn.clear_long_data(self.index, state)
+        return Ok(void)
+    }
+
+    // Multiple calls append to one parameter. Its execute argument is a
+    // placeholder until execution or reset consumes the uploaded bytes.
+    pub fn send_long_data(self, param_index: u16, chunk: ByteBuffer) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        let mut state = try conn.statement(self)
+        if param_index as i64 >= self.params { return Err(mysql_protocol("invalid MySQL parameter index")) }
+        if conn.reader.limit <= 7 { return Err(mysql_limit()) }
+        if state.long_data == None {
+            state.long_data = Some(try mysql_long_data_bitmap(self.params))
+            conn.replace_statement(self.index, Some(state))
+        }
+        let bits = state.long_data orelse { return Err(mysql_protocol("missing MySQL parameter bitmap")) }
+        mysql_send_long_data(conn, wire, state.id, param_index, chunk) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        let offset = param_index as i64 / 8
+        let mask = (bits.at(offset) orelse 0) | (1 as u8 << (param_index % 8) as u8)
+        bits.set(offset, mask) catch |_| {
+            conn.disconnect(false)
+            return Err(mysql_protocol("invalid MySQL long data bitmap"))
         }
         return Ok(void)
     }
 
-    fn send_close(self, conn: MysqlConn, wire: MysqlWire) -> Result[void, MysqlError] {
-        let out = try mysql_bytes(5)
-        defer out.destroy()
-        try mysql_put(out, 25)
-        try mysql_uint(out, self.id as u64, 4)
-        return conn.command(wire, out)
+    fn execute(self, conn: MysqlConn, wire: MysqlWire, state: MysqlStatementState,
+        params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
+        try self.send_execute(conn, wire, state, params)
+        return conn.single_result(wire, true)
     }
 
-    fn execute(self, conn: MysqlConn, wire: MysqlWire, params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
+    fn send_execute(self, conn: MysqlConn, wire: MysqlWire, state: MysqlStatementState,
+        params: Vec[MysqlParam]) -> Result[void, MysqlError] {
         let out = try mysql_bytes(128)
         defer out.destroy()
         try mysql_put(out, 23)
-        try mysql_uint(out, self.id as u64, 4)
-        try mysql_put(out, 0) // No cursor.
+        try mysql_uint(out, state.id as u64, 4)
+        try mysql_put(out, 0) // No server-side cursor.
         try mysql_uint(out, 1, 4) // Iteration count.
-        if self.params > 0 { try mysql_bind(out, params, conn.reader.limit) }
+        if self.params > 0 { try mysql_bind(out, params, state.long_data, conn.reader.limit) }
         try conn.command(wire, out)
-        return conn.single_result(wire, true)
+        conn.clear_long_data(self.index, state)
+        return Ok(void)
     }
 }
 
-fn mysql_prepare(slot: MysqlSessionSlot, conn: MysqlConn, wire: MysqlWire, sql: String) -> Result[MysqlStmt, MysqlError] {
+fn mysql_stmt_packet(opcode: u8, id: u32) -> Result[ByteBuffer, MysqlError] {
+    let out = try mysql_bytes(5)
+    mysql_write_stmt_header(out, opcode, id) catch |error| {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn mysql_write_stmt_header(out: ByteBuffer, opcode: u8, id: u32) -> Result[void, MysqlError] {
+    try mysql_put(out, opcode)
+    return mysql_uint(out, id as u64, 4)
+}
+
+fn mysql_reset_stmt(conn: MysqlConn, wire: MysqlWire, id: u32) -> Result[void, MysqlError] {
+    let out = try mysql_stmt_packet(0x1a, id)
+    defer out.destroy()
+    return conn.command_ok(wire, out)
+}
+
+fn mysql_long_data_bitmap(params: i64) -> Result[ByteBuffer, MysqlError] {
+    let count = (params + 7) / 8
+    let bits = try mysql_bytes(count)
+    let mut index = 0
+    while index < count {
+        mysql_put(bits, 0) catch |error| {
+            bits.destroy()
+            return Err(error)
+        }
+        index += 1
+    }
+    return Ok(bits)
+}
+
+fn mysql_has_long_data(bitmap: Option[ByteBuffer], param: i64) -> bool {
+    let bits = bitmap orelse { return false }
+    return ((bits.at(param / 8) orelse 0) & (1 as u8 << (param % 8) as u8)) != 0
+}
+
+fn mysql_send_long_data(conn: MysqlConn, wire: MysqlWire, id: u32, param: u16,
+    chunk: ByteBuffer) -> Result[void, MysqlError] {
+    let limit = if conn.reader.limit < mysql_packet_size() { conn.reader.limit } else { mysql_packet_size() - 1 }
+    let capacity = if chunk.len() < limit - 7 { chunk.len() } else { limit - 7 }
+    let out = try mysql_bytes(capacity + 7)
+    defer out.destroy()
+    let mut offset = 0
+    while true {
+        let end = if chunk.len() - offset < capacity { chunk.len() } else { offset + capacity }
+        out.clear()
+        try mysql_write_stmt_header(out, 0x18, id)
+        try mysql_uint(out, param as u64, 2)
+        if offset == 0 && end == chunk.len() {
+            try mysql_append(out, chunk)
+        } else {
+            let part = try mysql_slice(chunk, offset, end)
+            defer part.destroy()
+            try mysql_append(out, part)
+        }
+        try conn.command(wire, out)
+        if end == chunk.len() { return Ok(void) }
+        offset = end
+    }
+    return Ok(void)
+}
+
+fn mysql_prepare(slot: MysqlSessionSlot, conn: MysqlConn, wire: MysqlWire, sql: String, key: Option[MysqlValue]) -> Result[MysqlStmt, MysqlError] {
     try conn.sql(wire, 22, sql)
     let body = try conn.reply(wire)
     defer body.destroy()
@@ -87,10 +193,10 @@ fn mysql_prepare(slot: MysqlSessionSlot, conn: MysqlConn, wire: MysqlWire, sql: 
     let params = (try mysql_uint_at(body, 7, 2)) as i64
     try conn.definitions(wire, params, None)
     try conn.definitions(wire, columns, None)
-    return Ok(MysqlStmt { slot: Some(slot), id: id, params: params })
+    return conn.register_statement(slot, id, params, key)
 }
 
-fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], limit: i64) -> Result[void, MysqlError] {
+fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], long_data: Option[ByteBuffer], limit: i64) -> Result[void, MysqlError] {
     let bitmap = out.len()
     let bytes = (params.len() + 7) / 8
     if bytes + 1 + 2 * params.len() > limit - bitmap { return Err(mysql_limit()) }
@@ -103,7 +209,7 @@ fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], limit: i64) -> Result[vo
     i = 0
     while i < params.len() {
         let param = params.get(i) orelse { return Err(mysql_protocol("missing MySQL parameter")) }
-        let kind: u64 = match param {
+        let kind: u64 = if mysql_has_long_data(long_data, i) { 252 } else { match param {
             MysqlParam.Null => {
                 let offset = bitmap + i / 8
                 let bits = (out.at(offset) orelse 0) | (1 as u8 << (i % 8) as u8)
@@ -115,14 +221,14 @@ fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], limit: i64) -> Result[vo
             MysqlParam.Float(_) => 5,
             MysqlParam.Text(_) => 253,
             MysqlParam.Blob(_) => 252,
-        }
+        } }
         try mysql_uint(out, kind, 2)
         i += 1
     }
     i = 0
     while i < params.len() {
         let param = params.get(i) orelse { return Err(mysql_protocol("missing MySQL parameter")) }
-        try mysql_bind_value(out, param, limit)
+        if !mysql_has_long_data(long_data, i) { try mysql_bind_value(out, param, limit) }
         i += 1
     }
     return Ok(void)
@@ -162,215 +268,4 @@ fn mysql_bind_value(out: ByteBuffer, param: MysqlParam, limit: i64) -> Result[vo
         },
     }
     return Ok(void)
-}
-
-fn mysql_binary_row(body: ByteBuffer, rows: MysqlRows) -> Result[void, MysqlError] {
-    let mut cursor = MysqlCursor.start(body)
-    if (try cursor.uint(1)) != 0 { return Err(mysql_protocol("invalid MySQL binary row header")) }
-    try cursor.skip((rows.col_count() + 9) / 8)
-    let mut index = 0
-    while index < rows.col_count() {
-        let bit = index + 2
-        let bitmap = body.at(1 + bit / 8) orelse 0
-        let column = rows.columns.get(index) orelse { return Err(mysql_protocol("missing MySQL column")) }
-        let mut cell: Option[ByteBuffer] = None
-        if (bitmap & (1 as u8 << (bit % 8) as u8)) == 0 && column.field_type != 6 {
-            let field = try mysql_binary_field(cursor, column)
-            cursor = field.next
-            cell = Some(field.bytes)
-        }
-        try mysql_push_cell(rows, cell)
-        index += 1
-    }
-    if cursor.remaining() != 0 { return Err(mysql_protocol("trailing bytes in MySQL binary row")) }
-    return Ok(void)
-}
-
-struct MysqlBinaryField {
-    bytes: ByteBuffer,
-    next: MysqlCursor,
-}
-
-fn mysql_binary_field(mut cursor: MysqlCursor, column: MysqlColumn) -> Result[MysqlBinaryField, MysqlError] {
-    let value = match column.field_type {
-        1 => try mysql_binary_integer(try cursor.uint(1), 8, column.flags),
-        2 | 13 => try mysql_binary_integer(try cursor.uint(2), 16, column.flags),
-        3 | 9 => try mysql_binary_integer(try cursor.uint(4), 32, column.flags),
-        8 => try mysql_binary_integer(try cursor.uint(8), 64, column.flags),
-        4 => try mysql_binary_float(try cursor.uint(4), false),
-        5 => try mysql_binary_float(try cursor.uint(8), true),
-        7 | 10 | 11 | 12 | 14 => {
-            let size = try cursor.uint(1)
-            let layout = MysqlTimeField {
-                kind: column.field_type, decimals: column.decimals, size: size, start: cursor.offset,
-            }
-            try cursor.skip(size as i64)
-            try mysql_binary_time(cursor.data, layout)
-        },
-        0 | 15 | 16 | 242 | 245 | 246 | 247 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255 => try cursor.field(),
-        _ => { return Err(mysql_protocol("unsupported MySQL binary column type")) },
-    }
-    return Ok(MysqlBinaryField { bytes: value, next: cursor })
-}
-
-fn mysql_write_decimal(out: ByteBuffer, mut number: u64, width: i64) -> Result[void, MysqlError] {
-    let start = out.len()
-    while number > 0 || out.len() - start < width {
-        try mysql_put(out, ((48 as u64) + number % 10) as u8)
-        number /= 10
-    }
-    let mut left = start
-    let mut right = out.len() - 1
-    while left < right {
-        let first = out.at(left) orelse 0
-        let last = out.at(right) orelse 0
-        out.set(left, last) catch |_| { return Err(mysql_protocol("invalid MySQL integer buffer")) }
-        out.set(right, first) catch |_| { return Err(mysql_protocol("invalid MySQL integer buffer")) }
-        left += 1
-        right -= 1
-    }
-    return Ok(void)
-}
-
-fn mysql_binary_integer(word: u64, bits: u64, flags: u16) -> Result[ByteBuffer, MysqlError] {
-    let out = try mysql_bytes(20)
-    let negative = (flags & 0x20) == 0 && (word >> (bits - 1)) == 1
-    mysql_format_integer(out, word, bits, negative) catch |error| {
-        out.destroy()
-        return Err(error)
-    }
-    return Ok(out)
-}
-
-fn mysql_format_integer(out: ByteBuffer, word: u64, bits: u64, negative: bool) -> Result[void, MysqlError] {
-    if !negative { return mysql_write_decimal(out, word, 1) }
-    try mysql_put(out, 45)
-    let mask = (~(0 as u64)) >> ((64 as u64) - bits)
-    return mysql_write_decimal(out, ((~word) & mask) + 1, 1)
-}
-
-fn mysql_binary_float(word: u64, double: bool) -> Result[ByteBuffer, MysqlError] {
-    let scratch = try MysqlList[u64].create(10)
-    defer scratch.destroy()
-    let address = mysql_storage_data(scratch.bytes)
-    let value = if double {
-        unsafe {
-            ptr_store[u64](address, 0, word)
-            ptr_load[f64](address, 0)
-        }
-    } else {
-        unsafe {
-            ptr_store[u32](address, 0, word as u32)
-            ptr_load[f32](address, 0) as f64
-        }
-    }
-    let text = unsafe { keel_json_format_f64(value, address + 8) }
-    let decimal = unsafe { keel_json_decimal_point() }
-    let out = try mysql_bytes(text.len)
-    mysql_format_float(out, ByteString.from_str(text), decimal.len) catch |error| {
-        out.destroy()
-        return Err(error)
-    }
-    return Ok(out)
-}
-
-fn mysql_format_float(out: ByteBuffer, text: ByteString, decimal_size: i64) -> Result[void, MysqlError] {
-    let mut i = 0
-    while i < text.len() {
-        let byte = text.at(i) orelse 0
-        if (byte >= 48 && byte <= 57) || byte == 45 || byte == 43 ||
-           (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
-            try mysql_put(out, byte)
-            i += 1
-        } else {
-            try mysql_put(out, 46)
-            i += decimal_size
-        }
-    }
-    return Ok(void)
-}
-
-struct MysqlTimeField {
-    kind: u8,
-    decimals: u8,
-    size: u64,
-    start: i64,
-}
-
-fn mysql_binary_time(input: ByteBuffer, layout: MysqlTimeField) -> Result[ByteBuffer, MysqlError] {
-    let out = try mysql_bytes(32)
-    let result = if layout.kind == 11 { mysql_format_time(out, input, layout) }
-        else { mysql_format_datetime(out, input, layout) }
-    result catch |error| {
-        out.destroy()
-        return Err(error)
-    }
-    return Ok(out)
-}
-
-fn mysql_fraction(out: ByteBuffer, fraction: u64, precision: u8) -> Result[void, MysqlError] {
-    if fraction >= 1000000 { return Err(mysql_protocol("invalid MySQL temporal microseconds")) }
-    let width = if precision <= 6 { precision as i64 } else if fraction != 0 { 6 } else { 0 }
-    if width == 0 { return Ok(void) }
-    let mut unit: u64 = 1
-    let mut digits = width
-    while digits < 6 {
-        unit *= 10
-        digits += 1
-    }
-    try mysql_put(out, 46)
-    return mysql_write_decimal(out, fraction / unit, width)
-}
-
-fn mysql_clock(out: ByteBuffer, hours: u64, minutes: u64, seconds: u64) -> Result[void, MysqlError] {
-    try mysql_write_decimal(out, hours, 2)
-    try mysql_put(out, 58)
-    try mysql_write_decimal(out, minutes, 2)
-    try mysql_put(out, 58)
-    return mysql_write_decimal(out, seconds, 2)
-}
-
-fn mysql_format_time(out: ByteBuffer, input: ByteBuffer, layout: MysqlTimeField) -> Result[void, MysqlError] {
-    let start = layout.start
-    let size = layout.size
-    if size != 0 && size != 8 && size != 12 { return Err(mysql_protocol("invalid MySQL TIME size")) }
-    let mut hours: u64 = 0
-    let mut minutes: u64 = 0
-    let mut seconds: u64 = 0
-    if size >= 8 {
-        let sign = try mysql_uint_at(input, start, 1)
-        if sign > 1 { return Err(mysql_protocol("invalid MySQL TIME sign")) }
-        if sign == 1 { try mysql_put(out, 45) }
-        hours = (try mysql_uint_at(input, start + 1, 4)) * 24 + (try mysql_uint_at(input, start + 5, 1))
-        minutes = try mysql_uint_at(input, start + 6, 1)
-        seconds = try mysql_uint_at(input, start + 7, 1)
-    }
-    try mysql_clock(out, hours, minutes, seconds)
-    let fraction = if size == 12 { try mysql_uint_at(input, start + 8, 4) } else { 0 }
-    return mysql_fraction(out, fraction, layout.decimals)
-}
-
-fn mysql_format_datetime(out: ByteBuffer, input: ByteBuffer, layout: MysqlTimeField) -> Result[void, MysqlError] {
-    let start = layout.start
-    let size = layout.size
-    let date = layout.kind == 10 || layout.kind == 14
-    if size != 0 && size != 4 && (date || (size != 7 && size != 11)) {
-        return Err(mysql_protocol("invalid MySQL date/time size"))
-    }
-    let year = if size >= 4 { try mysql_uint_at(input, start, 2) } else { 0 }
-    let month = if size >= 4 { try mysql_uint_at(input, start + 2, 1) } else { 0 }
-    let day = if size >= 4 { try mysql_uint_at(input, start + 3, 1) } else { 0 }
-    try mysql_write_decimal(out, year, 4)
-    try mysql_put(out, 45)
-    try mysql_write_decimal(out, month, 2)
-    try mysql_put(out, 45)
-    try mysql_write_decimal(out, day, 2)
-    if date { return Ok(void) }
-    try mysql_put(out, 32)
-    let hours = if size >= 7 { try mysql_uint_at(input, start + 4, 1) } else { 0 }
-    let minutes = if size >= 7 { try mysql_uint_at(input, start + 5, 1) } else { 0 }
-    let seconds = if size >= 7 { try mysql_uint_at(input, start + 6, 1) } else { 0 }
-    try mysql_clock(out, hours, minutes, seconds)
-    let fraction = if size == 11 { try mysql_uint_at(input, start + 7, 4) } else { 0 }
-    return mysql_fraction(out, fraction, layout.decimals)
 }

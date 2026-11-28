@@ -20,6 +20,10 @@ const MYSQL_MORE_RESULTS: u16 = 0x0008
 struct MysqlSession {
     wire: Option[MysqlWire],
     status: u16,
+    statements: Option[MysqlList[Option[MysqlStatementState]]],
+    stmt_clock: u64,
+    stream: Option[MysqlStreamState],
+    stream_generation: u64,
 }
 
 struct MysqlConn {
@@ -40,6 +44,15 @@ pub extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
 
 impl MysqlSessionSlot {
     fn acquire(self) -> Result[MysqlConn, MysqlError] {
+        let conn = try self.borrow()
+        if conn.session.get().stream != None {
+            self.release()
+            return Err(mysql_busy())
+        }
+        return Ok(conn)
+    }
+
+    fn borrow(self) -> Result[MysqlConn, MysqlError] {
         if unsafe { keel_borrow_write_begin_ref(self.reference) } { return Ok(self.load()) }
         if unsafe { keel_chunk_validate(self.reference) } { return Err(mysql_busy()) }
         return Err(mysql_closed())
@@ -52,7 +65,7 @@ impl MysqlSessionSlot {
 }
 
 // Client and statement copies share a generation. Close invalidates all of
-// them. Operations on one connection must be serialized by the caller.
+// them. An overlapping operation returns Busy.
 pub struct MysqlClient {
     slot: Option[MysqlSessionSlot],
 }
@@ -74,7 +87,7 @@ fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, Mysq
         ptr_load[ArenaMgr](address, 0)
     }
     with (mem: arena) {
-        let session = MysqlSession { wire: Some(MysqlWire.Tcp(tcp)), status: 0 }
+        let session = MysqlSession { wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0 }
         let conn = MysqlConn {
             reader: MysqlReader.create(limit),
             session: UnsafeCell[MysqlSession].create(session),
@@ -169,18 +182,6 @@ impl MysqlClient {
         return Ok(sets)
     }
 
-    pub fn ping(self) -> Result[void, MysqlError] {
-        let slot = self.slot orelse { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
-        defer slot.release()
-        let wire = try conn.wire()
-        conn.ping(wire) catch |error| {
-            conn.on_error(error.kind)
-            return Err(error)
-        }
-        return Ok(void)
-    }
-
     pub fn begin(self) -> Result[void, MysqlError] {
         let _result = try self.exec("BEGIN")
         return Ok(void)
@@ -203,7 +204,7 @@ impl MysqlClient {
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
-        let stmt = mysql_prepare(slot, conn, wire, sql) catch |error| {
+        let stmt = mysql_prepare(slot, conn, wire, sql, None) catch |error| {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -220,7 +221,9 @@ impl MysqlConn {
     fn disconnect(self, graceful: bool) -> void {
         let wire = self.session.get().wire
         let arena = self.arena
-        self.session.set(MysqlSession { wire: None, status: 0 })
+        self.discard_stream()
+        self.discard_statements()
+        self.session.set(MysqlSession { wire: None, status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0 })
         arena.destroy()
         if let Some(stream) = wire { stream.close(graceful) }
     }
@@ -267,12 +270,14 @@ impl MysqlConn {
                 return Err(mysql_error(MysqlErrorKind.Tls(error), "MySQL TLS handshake failed"))
             }
             wire = MysqlWire.Tls(tls)
-            self.session.set(MysqlSession { wire: Some(wire), status: 0 })
+            let mut session = self.session.get()
+            session.wire = Some(wire)
+            self.session.set(session)
             out.clear()
         }
-        try mysql_login_body(out, greeting, config, capabilities, tls_enabled)
+        try mysql_login_body(out, greeting, config, capabilities, wire.is_tls())
         try self.reader.send(wire, out)
-        let status = try mysql_auth_finish(self.reader, wire, greeting.plugin, config.password, tls_enabled)
+        let status = try mysql_auth_finish(self.reader, wire, greeting.plugin, config.password)
         self.status(status)
         return Ok(void)
     }
@@ -298,19 +303,6 @@ impl MysqlConn {
             return Err(try mysql_server_error(body))
         }
         return Ok(body)
-    }
-
-    fn ping(self, wire: MysqlWire) -> Result[void, MysqlError] {
-        let out = try mysql_bytes(1)
-        defer out.destroy()
-        try mysql_put(out, 14)
-        try self.command(wire, out)
-        let reply = try self.reply(wire)
-        defer reply.destroy()
-        if reply.at(0) != Some(0 as u8) { return Err(mysql_protocol("expected MySQL ping OK")) }
-        let ok = try mysql_read_ok(reply)
-        self.status(ok.status)
-        return Ok(void)
     }
 
     fn query(self, wire: MysqlWire, sql: String) -> Result[MysqlRows, MysqlError] {
@@ -359,26 +351,38 @@ impl MysqlConn {
         return Ok(void)
     }
 
-    fn result_set(self, wire: MysqlWire, binary: bool) -> Result[MysqlRows, MysqlError] {
+    fn result_header(self, wire: MysqlWire) -> Result[MysqlResultHeader, MysqlError] {
         let body = try self.reply(wire)
         defer body.destroy()
         if body.at(0) == Some(0 as u8) {
             let ok = try mysql_read_ok(body)
             self.status(ok.status)
-            let mut rows = try MysqlRows.create(0)
-            rows.result = ok.result
-            return Ok(rows)
+            return Ok(MysqlResultHeader.Done(ok.result))
         }
         let mut cursor = MysqlCursor.start(body)
         let count = try cursor.lenenc()
         if count == 0 || cursor.remaining() != 0 { return Err(mysql_protocol("invalid MySQL column count")) }
         if count > 4096 { return Err(mysql_limit()) }
-        let rows = try MysqlRows.create(count as i64)
-        let collected = self.read_rows(wire, rows, count as i64, binary) catch |error| {
-            rows.destroy()
-            return Err(error)
+        return Ok(MysqlResultHeader.Columns(count as i64))
+    }
+
+    fn result_set(self, wire: MysqlWire, binary: bool) -> Result[MysqlRows, MysqlError] {
+        let header = try self.result_header(wire)
+        match header {
+            MysqlResultHeader.Done(result) => {
+                let mut rows = try MysqlRows.create(0)
+                rows.result = result
+                return Ok(rows)
+            },
+            MysqlResultHeader.Columns(count) => {
+                let rows = try MysqlRows.create(count)
+                let collected = self.read_rows(wire, rows, count, binary) catch |error| {
+                    rows.destroy()
+                    return Err(error)
+                }
+                return Ok(collected)
+            },
         }
-        return Ok(collected)
     }
 
     fn definitions(self, wire: MysqlWire, count: i64, columns: Option[MysqlList[MysqlColumn]]) -> Result[void, MysqlError] {
@@ -409,20 +413,21 @@ impl MysqlConn {
         while true {
             let body = try self.reply(wire)
             defer body.destroy()
-            if body.at(0) == Some(254 as u8) && body.len() < 9 {
+            if mysql_row_end(body) {
                 self.status(try mysql_eof(body))
                 return Ok(rows)
             }
             if rows.cells.len() > 1048576 - count { return Err(mysql_limit()) }
-            if binary {
-                try mysql_binary_row(body, rows)
-            } else {
-                try mysql_text_row(body, rows)
-            }
+            try mysql_decode_row(body, rows.columns, rows.cells, binary)
             rows.count += 1
         }
         return Ok(rows)
     }
+}
+
+enum MysqlResultHeader {
+    Done(MysqlExecResult),
+    Columns(i64),
 }
 
 fn mysql_column(body: ByteBuffer) -> Result[MysqlColumn, MysqlError] {
@@ -453,29 +458,35 @@ fn mysql_column(body: ByteBuffer) -> Result[MysqlColumn, MysqlError] {
     })
 }
 
-fn mysql_push_cell(rows: MysqlRows, cell: Option[ByteBuffer]) -> Result[void, MysqlError] {
-    let bytes = cell orelse { return rows.cells.push(None) }
+fn mysql_push_cell(cells: MysqlList[Option[MysqlValue]], cell: Option[ByteBuffer]) -> Result[void, MysqlError] {
+    let bytes = cell orelse { return cells.push(None) }
     let value = try mysql_value(bytes)
-    rows.cells.push(Some(value)) catch |error| {
+    cells.push(Some(value)) catch |error| {
         bytes.destroy()
         return Err(error)
     }
     return Ok(void)
 }
 
-fn mysql_text_row(body: ByteBuffer, rows: MysqlRows) -> Result[void, MysqlError] {
+fn mysql_text_row(body: ByteBuffer, count: i64, cells: MysqlList[Option[MysqlValue]]) -> Result[void, MysqlError] {
     let mut cursor = MysqlCursor.start(body)
     let mut i = 0
-    while i < rows.col_count() {
+    while i < count {
         let cell: Option[ByteBuffer] = if cursor.peek() == Some(251 as u8) {
             try cursor.skip(1)
             None
         } else {
             Some(try cursor.field())
         }
-        try mysql_push_cell(rows, cell)
+        try mysql_push_cell(cells, cell)
         i += 1
     }
     if cursor.remaining() != 0 { return Err(mysql_protocol("trailing bytes in MySQL text row")) }
     return Ok(void)
+}
+
+fn mysql_decode_row(body: ByteBuffer, columns: MysqlList[MysqlColumn],
+    cells: MysqlList[Option[MysqlValue]], binary: bool) -> Result[void, MysqlError] {
+    if binary { return mysql_binary_row(body, columns, cells) }
+    return mysql_text_row(body, columns.len(), cells)
 }

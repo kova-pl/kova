@@ -1,0 +1,177 @@
+//! Session maintenance and transaction control.
+
+package x.mysql
+
+import client
+import types
+import wire
+
+import std.bytes.{ByteBuffer}
+import std.encoding.{ByteString}
+
+pub enum MysqlIsolationLevel {
+    Default,
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+pub struct MysqlTxOptions {
+    pub isolation: MysqlIsolationLevel,
+    pub read_only: bool,
+}
+
+impl MysqlTxOptions {
+    pub fn create() -> MysqlTxOptions {
+        return MysqlTxOptions { isolation: MysqlIsolationLevel.Default, read_only: false }
+    }
+}
+
+impl MysqlClient {
+    pub fn ping(self) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.ping(wire) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    pub fn reset_connection(self) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.session_command(wire, 0x1f) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        conn.discard_statements()
+        return Ok(void)
+    }
+
+    pub fn begin_tx(self, opts: MysqlTxOptions) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.start_transaction(wire, opts) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    pub fn savepoint(self, name: String) -> Result[void, MysqlError] {
+        return self.savepoint_command("SAVEPOINT ", name)
+    }
+
+    pub fn rollback_to(self, name: String) -> Result[void, MysqlError] {
+        return self.savepoint_command("ROLLBACK TO SAVEPOINT ", name)
+    }
+
+    pub fn release_savepoint(self, name: String) -> Result[void, MysqlError] {
+        return self.savepoint_command("RELEASE SAVEPOINT ", name)
+    }
+
+    fn savepoint_command(self, prefix: String, name: String) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        let out = try mysql_savepoint_packet(prefix, name, conn.reader.limit)
+        defer out.destroy()
+        conn.command_ok(wire, out) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl MysqlConn {
+    fn ping(self, wire: MysqlWire) -> Result[void, MysqlError] {
+        return self.session_command(wire, 0x0e)
+    }
+
+    fn session_command(self, wire: MysqlWire, opcode: u8) -> Result[void, MysqlError] {
+        let out = try mysql_bytes(1)
+        defer out.destroy()
+        try mysql_put(out, opcode)
+        return self.command_ok(wire, out)
+    }
+
+    fn command_ok(self, wire: MysqlWire, out: ByteBuffer) -> Result[void, MysqlError] {
+        try self.command(wire, out)
+        return self.expect_ok(wire)
+    }
+
+    fn expect_ok(self, wire: MysqlWire) -> Result[void, MysqlError] {
+        let reply = try self.reply(wire)
+        defer reply.destroy()
+        if reply.at(0) != Some(0 as u8) { return Err(mysql_protocol("expected MySQL command OK")) }
+        let ok = try mysql_read_ok(reply)
+        if (ok.status & MYSQL_MORE_RESULTS) != 0 { return Err(mysql_protocol("unexpected MySQL result after command OK")) }
+        self.status(ok.status)
+        return Ok(void)
+    }
+
+    fn start_transaction(self, wire: MysqlWire, opts: MysqlTxOptions) -> Result[void, MysqlError] {
+        let isolation = match opts.isolation {
+            MysqlIsolationLevel.Default => "",
+            MysqlIsolationLevel.ReadUncommitted => "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            MysqlIsolationLevel.ReadCommitted => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            MysqlIsolationLevel.RepeatableRead => "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            MysqlIsolationLevel.Serializable => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        }
+        if isolation != "" {
+            try self.sql(wire, 3, isolation)
+            try self.expect_ok(wire)
+        }
+        try self.sql(wire, 3, if opts.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" })
+        self.expect_ok(wire) catch |error| {
+            // A failed START can leave the one-shot isolation setting pending.
+            if isolation != "" && error.kind == MysqlErrorKind.Server { self.disconnect(false) }
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+fn mysql_savepoint_packet(prefix: String, name: String, limit: i64) -> Result[ByteBuffer, MysqlError] {
+    if name.len == 0 { return Err(mysql_protocol("empty MySQL savepoint name")) }
+    let text = ByteString.from_str(name)
+    let mut size = prefix.len + name.len + 3
+    let mut i = 0
+    while i < text.len() {
+        let byte = text.at(i) orelse 0
+        if byte == 0 { return Err(mysql_protocol("NUL in MySQL savepoint name")) }
+        if byte == 96 { size += 1 }
+        i += 1
+    }
+    if size > limit { return Err(mysql_limit()) }
+    let out = try mysql_bytes(size)
+    mysql_write_savepoint(out, prefix, text) catch |error| {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn mysql_write_savepoint(out: ByteBuffer, prefix: String, name: ByteString) -> Result[void, MysqlError] {
+    try mysql_put(out, 3)
+    try mysql_append_text(out, prefix)
+    try mysql_put(out, 96)
+    let mut i = 0
+    while i < name.len() {
+        let byte = name.at(i) orelse 0
+        if byte == 96 { try mysql_put(out, 96) }
+        try mysql_put(out, byte)
+        i += 1
+    }
+    return mysql_put(out, 96)
+}

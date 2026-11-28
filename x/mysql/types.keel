@@ -58,6 +58,26 @@ impl MysqlError {
         return MysqlError { kind: kind, code: 0, sqlstate: "", message: message, diagnostic: None }
     }
 
+    pub fn is_deadlock(self) -> bool { return self.kind == MysqlErrorKind.Server && self.code == 1213 }
+
+    pub fn is_lock_wait_timeout(self) -> bool { return self.kind == MysqlErrorKind.Server && self.code == 1205 }
+
+    pub fn is_duplicate_key(self) -> bool { return self.kind == MysqlErrorKind.Server && self.code == 1062 }
+
+    pub fn is_connection_lost(self) -> bool {
+        return match self.kind {
+            MysqlErrorKind.Network(_) | MysqlErrorKind.Tls(_) | MysqlErrorKind.Closed => true,
+            MysqlErrorKind.Server => self.code == 1053 || self.code == 2006 || self.code == 2013 || self.code == 2055,
+            _ => false,
+        }
+    }
+
+    // Connection loss may require a fresh connection. Callers must establish
+    // whether a write can be repeated when its outcome is unknown.
+    pub fn is_retryable(self) -> bool {
+        return self.is_deadlock() || self.is_lock_wait_timeout() || self.is_connection_lost()
+    }
+
     pub fn destroy(self) -> void {
         if let Some(diagnostic) = self.diagnostic {
             if let Some(state) = diagnostic.state { state.destroy() }
@@ -148,6 +168,10 @@ impl[T] MysqlList[T] {
     fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.len() { return None }
         return Some(unsafe { ptr_load[T](mysql_storage_data(self.bytes), index) })
+    }
+
+    fn replace(self, index: i64, value: T) -> void {
+        unsafe { ptr_store[T](mysql_storage_data(self.bytes), index, value) }
     }
 
     fn push(self, value: T) -> Result[void, MysqlError] {
@@ -249,21 +273,27 @@ impl MysqlRows {
     }
 
     pub fn destroy(self) -> void {
-        let mut index = 0
-        while index < self.cells.len() {
-            if let Some(value) = self.cells.get(index) orelse None { value.bytes.destroy() }
-            index += 1
-        }
-        index = 0
-        while index < self.columns.len() {
-            if let Some(column) = self.columns.get(index) { column.name.bytes.destroy() }
-            index += 1
-        }
-        let cells = self.cells
-        let columns = self.columns
-        cells.destroy()
-        columns.destroy()
+        mysql_destroy_cells(self.cells)
+        mysql_destroy_columns(self.columns)
     }
+}
+
+fn mysql_destroy_cells(cells: MysqlList[Option[MysqlValue]]) -> void {
+    let mut index = 0
+    while index < cells.len() {
+        if let Some(value) = cells.get(index) orelse None { value.bytes.destroy() }
+        index += 1
+    }
+    cells.destroy()
+}
+
+fn mysql_destroy_columns(columns: MysqlList[MysqlColumn]) -> void {
+    let mut index = 0
+    while index < columns.len() {
+        if let Some(column) = columns.get(index) { column.name.bytes.destroy() }
+        index += 1
+    }
+    columns.destroy()
 }
 
 pub struct MysqlMultiResult {

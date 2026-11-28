@@ -1,0 +1,223 @@
+//! Text and binary row streams over an exclusive connection session.
+
+package x.mysql
+
+import client
+import stmt
+import types
+import wire
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+// Each row owns its cells and may outlive the stream. Call destroy after
+// using any borrowed cell buffers or strings.
+pub struct MysqlRow {
+    cells: MysqlList[Option[MysqlValue]],
+}
+
+impl MysqlRow {
+    pub fn col_count(self) -> i64 { return self.cells.len() }
+
+    pub fn get_bytes(self, col: i64) -> Option[ByteBuffer] {
+        let cell = (self.cells.get(col) orelse None) orelse { return None }
+        return Some(cell.bytes)
+    }
+
+    pub fn get_str(self, col: i64) -> Option[String] {
+        let cell = (self.cells.get(col) orelse None) orelse { return None }
+        return cell.text
+    }
+
+    pub fn is_null(self, col: i64) -> bool {
+        return col >= 0 && col < self.col_count() && (self.cells.get(col) orelse None) == None
+    }
+
+    pub fn destroy(self) -> void { mysql_destroy_cells(self.cells) }
+}
+
+struct MysqlStreamState {
+    columns: Option[MysqlList[MysqlColumn]],
+    binary: bool,
+    done: bool,
+}
+
+// The connection is reserved through close, including after next_row returns
+// None. Copies share the same cursor. Read errors end the cursor.
+pub struct MysqlStream {
+    slot: MysqlSessionSlot,
+    generation: u64,
+}
+
+impl MysqlClient {
+    pub fn query_stream(self, sql: String) -> Result[MysqlStream, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.sql(wire, 3, sql) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return conn.start_stream(slot, wire, false)
+    }
+}
+
+impl MysqlStmt {
+    pub fn query_stream(self, params: Vec[MysqlParam]) -> Result[MysqlStream, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        let state = try conn.statement(self)
+        if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
+        self.send_execute(conn, wire, state, params) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return conn.start_stream(slot, wire, true)
+    }
+}
+
+impl MysqlStream {
+    pub fn col_count(self) -> Result[i64, MysqlError] {
+        let conn = try self.slot.borrow()
+        defer self.slot.release()
+        let state = try conn.stream_state(self.generation)
+        let columns = state.columns orelse { return Ok(0) }
+        return Ok(columns.len())
+    }
+
+    // The caller owns the returned copy of the column name.
+    pub fn copy_col_name(self, index: i64) -> Result[Option[ByteBuffer], MysqlError] {
+        let conn = try self.slot.borrow()
+        defer self.slot.release()
+        let state = try conn.stream_state(self.generation)
+        let columns = state.columns orelse { return Ok(None) }
+        let column = columns.get(index) orelse { return Ok(None) }
+        return Ok(Some(try mysql_slice(column.name.bytes, 0, column.name.bytes.len())))
+    }
+
+    pub fn next_row(self) -> Result[Option[MysqlRow], MysqlError] {
+        let conn = try self.slot.borrow()
+        defer self.slot.release()
+        let state = try conn.stream_state(self.generation)
+        if state.done { return Ok(None) }
+        let wire = try conn.wire()
+        let row = conn.stream_row(wire, state) catch |error| {
+            conn.discard_stream()
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(row)
+    }
+
+    pub fn close(self) -> Result[void, MysqlError] {
+        let conn = self.slot.borrow() catch |error| {
+            if error.kind == MysqlErrorKind.Closed { return Ok(void) }
+            return Err(error)
+        }
+        defer self.slot.release()
+        let state = conn.stream_state(self.generation) catch |_| { return Ok(void) }
+        let wire = try conn.wire()
+        let drained = conn.drain_stream(wire, state.done)
+        conn.discard_stream()
+        drained catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl MysqlConn {
+    fn start_stream(self, slot: MysqlSessionSlot, wire: MysqlWire, binary: bool) -> Result[MysqlStream, MysqlError] {
+        let state = self.stream_header(wire, binary) catch |error| {
+            self.on_error(error.kind)
+            return Err(error)
+        }
+        let mut session = self.session.get()
+        session.stream_generation += 1
+        session.stream = Some(state)
+        self.session.set(session)
+        return Ok(MysqlStream { slot: slot, generation: session.stream_generation })
+    }
+
+    fn stream_header(self, wire: MysqlWire, binary: bool) -> Result[MysqlStreamState, MysqlError] {
+        let header = try self.result_header(wire)
+        return match header {
+            MysqlResultHeader.Done(_) => Ok(MysqlStreamState { columns: None, done: true, binary: binary }),
+            MysqlResultHeader.Columns(count) => {
+                let columns = try MysqlList[MysqlColumn].create(count)
+                self.definitions(wire, count, Some(columns)) catch |error| {
+                    mysql_destroy_columns(columns)
+                    return Err(error)
+                }
+                Ok(MysqlStreamState { columns: Some(columns), done: false, binary: binary })
+            },
+        }
+    }
+
+    fn stream_state(self, generation: u64) -> Result[MysqlStreamState, MysqlError] {
+        let session = self.session.get()
+        if session.stream_generation != generation { return Err(mysql_closed()) }
+        let state = session.stream orelse { return Err(mysql_closed()) }
+        return Ok(state)
+    }
+
+    fn discard_stream(self) -> void {
+        let mut session = self.session.get()
+        let state = session.stream orelse { return }
+        if let Some(columns) = state.columns { mysql_destroy_columns(columns) }
+        session.stream = None
+        self.session.set(session)
+    }
+
+    fn stream_row(self, wire: MysqlWire, mut state: MysqlStreamState) -> Result[Option[MysqlRow], MysqlError] {
+        let column_defs = state.columns orelse { return Err(mysql_protocol("missing MySQL stream columns")) }
+        let body = try self.reply(wire)
+        defer body.destroy()
+        if mysql_row_end(body) {
+            self.status(try mysql_eof(body))
+            let mut session = self.session.get()
+            state.done = true
+            session.stream = Some(state)
+            self.session.set(session)
+            return Ok(None)
+        }
+        let cells = try MysqlList[Option[MysqlValue]].create(column_defs.len())
+        mysql_decode_row(body, column_defs, cells, state.binary) catch |error| {
+            mysql_destroy_cells(cells)
+            return Err(error)
+        }
+        return Ok(Some(MysqlRow { cells: cells }))
+    }
+
+    fn drain_stream(self, wire: MysqlWire, done: bool) -> Result[void, MysqlError] {
+        if !done { try self.skip_rows(wire) }
+        while (self.session.get().status & MYSQL_MORE_RESULTS) != 0 {
+            if let MysqlResultHeader.Columns(count) = try self.result_header(wire) {
+                try self.definitions(wire, count, None)
+                try self.skip_rows(wire)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn skip_rows(self, wire: MysqlWire) -> Result[void, MysqlError] {
+        while true {
+            let body = try self.reply(wire)
+            defer body.destroy()
+            if mysql_row_end(body) {
+                self.status(try mysql_eof(body))
+                return Ok(void)
+            }
+            if body.is_empty() { return Err(mysql_protocol("empty MySQL row packet")) }
+        }
+        return Ok(void)
+    }
+}
+
+fn mysql_row_end(body: ByteBuffer) -> bool {
+    return body.at(0) == Some(254 as u8) && body.len() < 9
+}

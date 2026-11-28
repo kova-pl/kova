@@ -1,0 +1,190 @@
+//! Statement generations and a 32-entry per-connection LRU.
+
+package x.mysql
+
+import client
+import stmt
+import types
+import wire
+
+import std.bytes.{ByteBuffer, Bytes}
+
+const MYSQL_STMT_CACHE_SIZE: i64 = 32
+
+struct MysqlStatementState {
+    id: u32,
+    params: i64,
+    generation: u64,
+    last_used: u64,
+    key: Option[MysqlValue],
+    long_data: Option[ByteBuffer],
+}
+
+impl MysqlStatementState {
+    fn destroy(self) -> void {
+        if let Some(key) = self.key { key.bytes.destroy() }
+        if let Some(data) = self.long_data { data.destroy() }
+    }
+
+    fn handle(self, slot: MysqlSessionSlot, index: i64) -> MysqlStmt {
+        return MysqlStmt { slot: Some(slot), index: index, generation: self.generation, params: self.params }
+    }
+}
+
+impl MysqlClient {
+    // A cache hit returns an alias. Closing any alias removes the entry.
+    pub fn prepare_cached(self, sql: String) -> Result[MysqlStmt, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        let statement = conn.prepare_cached(slot, wire, sql) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(statement)
+    }
+
+    pub fn clear_stmt_cache(self) -> Result[void, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.clear_stmt_cache(wire) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl MysqlConn {
+    fn statement_clock(self) -> u64 {
+        let mut session = self.session.get()
+        session.stmt_clock += 1
+        self.session.set(session)
+        return session.stmt_clock
+    }
+
+    fn register_statement(self, slot: MysqlSessionSlot, id: u32, params: i64,
+        key: Option[MysqlValue]) -> Result[MysqlStmt, MysqlError] {
+        let entries = self.session.get().statements orelse {
+            let created = try MysqlList[Option[MysqlStatementState]].create(1)
+            let mut session = self.session.get()
+            session.statements = Some(created)
+            self.session.set(session)
+            created
+        }
+        let clock = self.statement_clock()
+        let state = MysqlStatementState {
+            id: id, params: params, generation: clock, last_used: clock, key: key, long_data: None,
+        }
+        let mut index = 0
+        while index < entries.len() {
+            if (entries.get(index) orelse None) == None { break }
+            index += 1
+        }
+        if index == entries.len() { try entries.push(Some(state)) }
+        else { entries.replace(index, Some(state)) }
+        return Ok(state.handle(slot, index))
+    }
+
+    fn statement(self, handle: MysqlStmt) -> Result[MysqlStatementState, MysqlError] {
+        let entries = self.session.get().statements orelse { return Err(mysql_closed()) }
+        let mut state = (entries.get(handle.index) orelse None) orelse { return Err(mysql_closed()) }
+        if state.generation != handle.generation { return Err(mysql_closed()) }
+        if state.key != None {
+            state.last_used = self.statement_clock()
+            entries.replace(handle.index, Some(state))
+        }
+        return Ok(state)
+    }
+
+    fn replace_statement(self, index: i64, value: Option[MysqlStatementState]) -> void {
+        if let Some(entries) = self.session.get().statements { entries.replace(index, value) }
+    }
+
+    fn clear_long_data(self, index: i64, mut state: MysqlStatementState) -> void {
+        if let Some(data) = state.long_data {
+            data.destroy()
+            state.long_data = None
+            self.replace_statement(index, Some(state))
+        }
+    }
+
+    fn close_statement(self, wire: MysqlWire, index: i64, state: MysqlStatementState) -> Result[void, MysqlError] {
+        let out = try mysql_stmt_packet(0x19, state.id)
+        defer out.destroy()
+        try self.command(wire, out)
+        self.replace_statement(index, None)
+        state.destroy()
+        return Ok(void)
+    }
+
+    fn prepare_cached(self, slot: MysqlSessionSlot, wire: MysqlWire, sql: String) -> Result[MysqlStmt, MysqlError] {
+        if sql.len >= self.reader.limit { return Err(mysql_limit()) }
+        if let Some(entries) = self.session.get().statements {
+            let mut oldest = -1
+            let mut age = ~(0 as u64)
+            let mut cached = 0
+            let mut index = 0
+            while index < entries.len() {
+                if let Some(state) = entries.get(index) orelse None {
+                    if let Some(key) = state.key {
+                        if key.text == Some(sql) {
+                            let mut touched = state
+                            touched.last_used = self.statement_clock()
+                            entries.replace(index, Some(touched))
+                            return Ok(touched.handle(slot, index))
+                        }
+                        cached += 1
+                        if state.last_used < age {
+                            age = state.last_used
+                            oldest = index
+                        }
+                    }
+                }
+                index += 1
+            }
+            if cached >= MYSQL_STMT_CACHE_SIZE {
+                if let Some(victim) = entries.get(oldest) orelse None { try self.close_statement(wire, oldest, victim) }
+            }
+        }
+        let bytes = Bytes.owned_from_str(sql) catch |_| { return Err(mysql_memory()) }
+        let key = try mysql_value(bytes)
+        if key.text == None {
+            bytes.destroy()
+            return Err(mysql_protocol("invalid MySQL statement cache key"))
+        }
+        let handle = mysql_prepare(slot, self, wire, sql, Some(key)) catch |error| {
+            bytes.destroy()
+            return Err(error)
+        }
+        return Ok(handle)
+    }
+
+    fn clear_stmt_cache(self, wire: MysqlWire) -> Result[void, MysqlError] {
+        let entries = self.session.get().statements orelse { return Ok(void) }
+        let mut index = 0
+        while index < entries.len() {
+            if let Some(state) = entries.get(index) orelse None {
+                if state.key != None { try self.close_statement(wire, index, state) }
+            }
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    fn discard_statements(self) -> void {
+        let mut session = self.session.get()
+        let entries = session.statements orelse { return }
+        session.statements = None
+        self.session.set(session)
+        let mut index = 0
+        while index < entries.len() {
+            if let Some(state) = entries.get(index) orelse None { state.destroy() }
+            index += 1
+        }
+        entries.destroy()
+    }
+}

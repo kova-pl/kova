@@ -187,7 +187,7 @@ fn mysql_login_body(out: ByteBuffer, greeting: MysqlGreeting, config: MysqlConfi
     return Ok(void)
 }
 
-fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, body: ByteBuffer, password: String, tls: bool) -> Result[String, MysqlError] {
+fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, body: ByteBuffer, password: String) -> Result[String, MysqlError] {
     let mut cursor = MysqlCursor.start(body)
     try cursor.skip(1)
     let size = try cursor.nul_length()
@@ -199,12 +199,12 @@ fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, body: ByteBuffer, pas
     defer salt.destroy()
     let response = try mysql_bytes(32)
     defer response.destroy()
-    try mysql_scramble(response, plugin, password, salt, tls)
+    try mysql_scramble(response, plugin, password, salt, wire.is_tls())
     try reader.send(wire, response)
     return Ok(plugin)
 }
 
-fn mysql_auth_finish(reader: MysqlReader, wire: MysqlWire, mut plugin: String, password: String, tls: bool) -> Result[u16, MysqlError] {
+fn mysql_auth_finish(reader: MysqlReader, wire: MysqlWire, mut plugin: String, password: String) -> Result[u16, MysqlError] {
     let mut final_reply = false
     let mut exchanges = 0
     while exchanges < 8 {
@@ -218,11 +218,11 @@ fn mysql_auth_finish(reader: MysqlReader, wire: MysqlWire, mut plugin: String, p
         if tag == 255 { return Err(try mysql_server_error(body)) }
         if final_reply { return Err(mysql_protocol("expected final MySQL authentication reply")) }
         if tag == 254 {
-            plugin = try mysql_auth_switch(reader, wire, body, password, tls)
+            plugin = try mysql_auth_switch(reader, wire, body, password)
         } else if tag == 1 && plugin == MYSQL_CACHING && body.len() == 2 {
             let step = body.at(1) orelse 0
             if step == 4 {
-                if !tls { return Err(mysql_auth_error("caching_sha2_password full authentication requires TLS")) }
+                if !wire.is_tls() { return Err(mysql_auth_error("caching_sha2_password full authentication requires TLS")) }
                 let response = try mysql_bytes(32)
                 defer response.destroy()
                 try mysql_cstring(response, password)

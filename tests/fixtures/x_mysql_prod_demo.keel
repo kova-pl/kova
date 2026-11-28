@@ -1,0 +1,543 @@
+//! Scripted MySQL v10 peer with a client-side allocation fault sweep.
+
+import x.mysql
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_decode}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn fcntl(fd: i32, command: i32) -> i32
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(point: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_net_recv_buffer(fd: i64, bytes: i64) -> i64
+
+fn require(ok: bool, label: String) -> void { assert_msg(ok, label) }
+fn fail(message: String) -> MysqlError { return MysqlError.create(MysqlErrorKind.Protocol, message) }
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+    fds: i64,
+}
+
+fn audit() -> Audit {
+    let mut fd: i32 = 0
+    let mut count = 0
+    while fd < 1024 {
+        if unsafe { fcntl(fd, 1) } >= 0 { count += 1 }
+        fd += 1
+    }
+    return Audit { bytes: unsafe { keel_rt_audit_live_bytes() },
+        handles: unsafe { keel_rt_audit_live_handles() }, fds: count }
+}
+
+fn balanced(before: Audit) -> void {
+    let after = audit()
+    require(after.bytes - before.bytes == 0, "live_bytes_delta == 0")
+    require(after.handles - before.handles == 0, "live_handles_delta == 0")
+    require(after.fds - before.fds == 0, "fd_delta == 0")
+}
+
+fn put(out: ByteBuffer, byte: u8) -> void {
+    out.push_byte(byte) catch |_| { require(false, "preallocated peer byte") }
+}
+fn text(out: ByteBuffer, value: String) -> void {
+    out.append_str(value) catch |_| { require(false, "preallocated peer text") }
+}
+fn hex(out: ByteBuffer, value: String) -> void {
+    let raw = hex_decode(value) catch |_| { require(false, "fixture hex"); return }
+    for i in 0..raw.len() { put(out, raw.at(i) orelse 0) }
+}
+
+fn number(in: ByteBuffer, at: i64, width: i64) -> u32 {
+    let mut value: u32 = 0
+    for i in 0..width {
+        value |= ((in.at(at + i) orelse 0) as u32) << (i * 8) as u32
+    }
+    return value
+}
+fn matches(in: ByteBuffer, at: i64, wanted: String) -> bool {
+    let bytes = ByteString.from_str(wanted)
+    if in.len() - at != bytes.len() { return false }
+    for i in 0..bytes.len() {
+        if in.at(at + i) != bytes.at(i) { return false }
+    }
+    return true
+}
+
+struct Peer {
+    tcp: TcpStream,
+    byte: ByteBuffer,
+    request: ByteBuffer,
+    frame: ByteBuffer,
+}
+
+impl Peer {
+    fn recv_byte(self) -> Result[u8, NetErr] {
+        let h = self.byte.runtime_handle()
+        let count = unsafe { keel_net_recv_buffer(self.tcp.fd, h) }
+        if count != 1 { return Err(NetErr.IoFailed) }
+        return Ok(self.byte.at(0) orelse 0)
+    }
+    fn recv(self, sequence: u8) -> Result[void, NetErr] {
+        self.request.clear()
+        let low = (try self.recv_byte()) as i64
+        let mid = (try self.recv_byte()) as i64
+        let high = (try self.recv_byte()) as i64
+        require((try self.recv_byte()) == sequence, "peer received command sequence")
+        let size = low + mid * 256 + high * 65536
+        require(size <= self.request.capacity(), "peer request bounds")
+        for _ in 0..size { put(self.request, try self.recv_byte()) }
+        return Ok(void)
+    }
+    fn start(self, seq: u8) -> void {
+        self.frame.clear()
+        hex(self.frame, "000000")
+        put(self.frame, seq)
+    }
+    fn send(self) -> Result[void, NetErr] {
+        let size = self.frame.len() - 4
+        self.frame.set(0, size as u8) catch |_| { require(false, "peer packet header") }
+        self.frame.set(1, (size >> 8) as u8) catch |_| { require(false, "peer packet header") }
+        let count = try self.tcp.send_bytes(self.frame)
+        require(count == self.frame.len(), "small loopback frame sent")
+        return Ok(void)
+    }
+    fn packet(self, seq: u8, body: String) -> Result[void, NetErr] {
+        self.start(seq)
+        hex(self.frame, body)
+        return self.send()
+    }
+    fn ok(self, seq: u8, status: u8) -> Result[void, NetErr] {
+        return self.packet(seq, if status == 3 { "00000003000000" } else { "00000002000000" })
+    }
+    fn greeting(self, clear: bool) -> Result[void, NetErr] {
+        self.start(0)
+        hex(self.frame, "0a")
+        text(self.frame, "8.4.0")
+        hex(self.frame, "0001000000")
+        text(self.frame, "12345678")
+        hex(self.frame, "00098a2d02002f001500000000000000000000")
+        text(self.frame, "abcdefghijkl")
+        put(self.frame, 0)
+        text(self.frame, if clear { "mysql_clear_password" } else { "mysql_native_password" })
+        put(self.frame, 0)
+        return self.send()
+    }
+    fn column(self, seq: u8, field_type: u8, decimals: u8) -> Result[void, NetErr] {
+        self.start(seq)
+        hex(self.frame, "000000000176000c2d0000000000")
+        put(self.frame, field_type)
+        hex(self.frame, "0000")
+        put(self.frame, decimals)
+        hex(self.frame, "0000")
+        return self.send()
+    }
+    fn matrix_columns(self, seq: u8) -> Result[void, NetErr] {
+        let kinds = hex_decode("100df7f8fff6f50b0a0c07fd") catch |_| { return Err(NetErr.IoFailed) }
+        for i in 0..kinds.len() {
+            let kind = kinds.at(i) orelse 0
+            try self.column(seq + i as u8, kind, if kind == 7 || kind == 11 || kind == 12 { 6 } else { 0 })
+        }
+        return self.packet(seq + 12, "fe00000200")
+    }
+    fn matrix(self, binary: bool, count: i64) -> Result[void, NetErr] {
+        try self.packet(1, "0c")
+        try self.matrix_columns(2)
+        if count == 0 { return Ok(void) }
+        let raw = "000000000101000000000000000000f03f0000000000000040"
+        for index in 0..count {
+            self.start((15 + index) as u8)
+            if binary { hex(self.frame, "0000200200ffea07") }
+            else { hex(self.frame, "0200ff"); self.field("2026") }
+            self.field("red")
+            self.field("red,blue")
+            put(self.frame, 25)
+            hex(self.frame, raw)
+            self.field("-123.45000")
+            self.field("{\"v\":1}")
+            if binary {
+                hex(self.frame, "0c01010000000a0506c0d4010004ea0701020bea07010203040540e2010007ea070102030405")
+            } else {
+                self.field("-34:05:06.120000")
+                self.field("2026-01-02")
+                self.field("2026-01-02 03:04:05.123456")
+                self.field("2026-01-02 03:04:05.000000")
+                put(self.frame, 251)
+            }
+            try self.send()
+        }
+        let end = 15 + count
+        try self.packet(end as u8, "fe00000a00")
+        try self.packet((end + 1) as u8, "01")
+        try self.column((end + 2) as u8, 253, 0)
+        try self.packet((end + 3) as u8, "fe00000200")
+        try self.packet((end + 4) as u8, if binary { "00000131" } else { "0131" })
+        return self.packet((end + 5) as u8, "fe00000200")
+    }
+    fn field(self, value: String) -> void {
+        put(self.frame, value.len as u8)
+        text(self.frame, value)
+    }
+    fn prepare(self, id: u32, matrix: bool) -> Result[void, NetErr] {
+        self.start(1)
+        put(self.frame, 0)
+        put(self.frame, id as u8)
+        hex(self.frame, "000000")
+        hex(self.frame, if matrix { "0c000100000000" } else { "00000000000000" })
+        try self.send()
+        if !matrix { return Ok(void) }
+        try self.column(2, 252, 0)
+        try self.packet(3, "fe00000200")
+        return self.matrix_columns(4)
+    }
+}
+
+fn commands(peer: Peer, strict: bool) -> Result[void, NetErr] {
+    let mut next_id: u32 = 1
+    let mut close_count = 0
+    let mut uploaded = 0
+    let mut status: u8 = 2
+    let mut tx_step = 0
+    while true {
+        peer.recv(0) catch |_| { return Ok(void) }
+        let req = peer.request
+        let opcode = req.at(0) orelse 0
+        match opcode {
+            3 => {
+                if matches(req, 1, "matrix") { try peer.matrix(false, 2) }
+                else if matches(req, 1, "many") { try peer.matrix(false, 1001) }
+                else if matches(req, 1, "drop") { return peer.matrix(false, 0) }
+                else if matches(req, 1, "duplicate") { try peer.packet(1, "ff2604233233303030647570") }
+                else if matches(req, 1, "deadlock") { try peer.packet(1, "ffbd0423343030303064656164") }
+                else if matches(req, 1, "timeout") { try peer.packet(1, "ffb50423485930303077616974") }
+                else {
+                    status = tx_command(req, status, tx_step)
+                    tx_step += 1
+                    try peer.ok(1, status)
+                }
+            },
+            14 => {
+                require(req.len() == 1, "COM_PING")
+                try peer.ok(1, status)
+            },
+            22 => {
+                try peer.prepare(next_id, matches(req, 1, "matrix"))
+                next_id += 1
+            },
+            23 => {
+                require(number(req, 1, 4) == 1 && req.at(5) == Some(0 as u8), "COM_STMT_EXECUTE header")
+                if uploaded != 0 {
+                    require(uploaded == 3 && req.len() == 14 && number(req, 10, 4) == 0x00fc0100, "long data bind omits value")
+                } else {
+                    require(req.len() == 22 && number(req, 10, 4) == 0x00080100 && req.at(14) == Some(7 as u8), "normal binding after long data")
+                }
+                uploaded = 0
+                try peer.matrix(true, 2)
+            },
+            24 => {
+                require(number(req, 1, 4) == 1 && number(req, 5, 2) == 0, "COM_STMT_SEND_LONG_DATA header")
+                if uploaded == 0 { require(req.len() == 9 && number(req, 7, 2) == 0x61, "first binary chunk") }
+                else { require(uploaded == 2 && matches(req, 7, "b"), "second binary chunk") }
+                uploaded += req.len() - 7
+            },
+            25 => {
+                require(req.len() == 5, "COM_STMT_CLOSE payload")
+                if strict && close_count == 0 { require(number(req, 1, 4) == 3, "least recently used statement evicted") }
+                close_count += 1
+            },
+            26 => {
+                require(req.len() == 5 && number(req, 1, 4) == 1 && uploaded == 2, "COM_STMT_RESET discards upload")
+                uploaded = 0
+                try peer.ok(1, status)
+            },
+            31 => {
+                require(req.len() == 1 && status == 3, "COM_RESET_CONNECTION inside a transaction")
+                if strict { require(close_count == 34, "eviction and cache clear closed server IDs") }
+                uploaded = 0
+                status = 2
+                try peer.ok(1, status)
+            },
+            _ => { require(false, "unknown MySQL command") },
+        }
+    }
+    return Ok(void)
+}
+fn tx_command(req: ByteBuffer, status: u8, step: i64) -> u8 {
+    let valid = match step {
+        0 => matches(req, 1, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        1 => matches(req, 1, "START TRANSACTION READ ONLY"),
+        2 => matches(req, 1, "SAVEPOINT `outer``name`"),
+        3 => matches(req, 1, "SAVEPOINT `inner`"),
+        4 => matches(req, 1, "ROLLBACK TO SAVEPOINT `inner`"),
+        5 => matches(req, 1, "RELEASE SAVEPOINT `inner`"),
+        6 => matches(req, 1, "RELEASE SAVEPOINT `outer``name`"),
+        _ => false,
+    }
+    require(valid, "transaction SQL and savepoint escaping")
+    return if step == 1 { 3 } else { status }
+}
+
+fn handshake(peer: Peer, mode: i64) -> Result[void, NetErr] {
+    try peer.greeting(mode == 2)
+    if mode != 2 { try peer.recv(1) }
+    if mode == 3 { try peer.packet(2, "fe6d7973716c5f636c6561725f70617373776f726400") }
+    if mode == 2 || mode == 3 {
+        peer.recv(if mode == 2 { 1 } else { 3 }) catch |_| { return Ok(void) }
+        require(false, "plaintext peer received clear password")
+    }
+    try peer.ok(2, 2)
+    return commands(peer, mode == 0)
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    let ready = Channel.from_task_arg(arg) orelse { require(false, "peer channel"); return }
+    let arena = ArenaMgr.create(8192)
+    defer arena.destroy()
+    with (mem: arena) {
+        // No peer buffer allocations after publishing the port.
+        let byte = Bytes.with_capacity(1) catch |_| { require(false, "peer byte"); return }
+        let request = Bytes.with_capacity(256) catch |_| { require(false, "peer request"); return }
+        let frame = Bytes.with_capacity(512) catch |_| { require(false, "peer frame"); return }
+        let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { require(false, "listen"); return }
+        defer { listener.close() }
+        ready.send(listener.port) catch |_| { require(false, "publish port") }
+        let mut tcp = listener.accept() catch |_| { require(false, "accept"); return }
+        defer { tcp.close() }
+        handshake(Peer { tcp: tcp, byte: byte, request: request, frame: frame }, mode) catch |_| {
+            require(mode == 1, "peer transport")
+        }
+    }
+}
+
+fn launch(mgr: TaskMgr, ready: Channel, mode: i64) -> i64 {
+    mgr.spawn(mode, ready.task_arg()) catch |_| { require(false, "spawn peer") }
+    return ready.recv() catch |_| { require(false, "receive port"); 0 }
+}
+fn join_peer(mgr: TaskMgr) -> void {
+    require(mgr.join(monotonic_now_ns() + 10000000000), "peer joined")
+}
+fn expect_error[T](outcome: Result[T, MysqlError], kind: MysqlErrorKind) -> void {
+    outcome catch |error| {
+        defer error.destroy()
+        if error.kind != kind { println(error.message) }
+        require(error.kind == kind, "expected error kind")
+        return
+    }
+    require(false, "expected MySQL error")
+}
+
+fn dsns(invalid: bool) -> Result[void, MysqlError] {
+    let go_dsn = try MysqlConfig.from_dsn("u:p/@%word@tcp([::1]:3307)/db%2Fname?tls=true&multiStatements=true&charset=latin1&timeout=5s")
+    defer go_dsn.destroy()
+    let uri = try MysqlConfig.from_dsn("mysql://u:p%2F%40%25word@[::1]:3307/db%2Fname?tls=1&multiStatements=true&charset=latin1&timeout=1s4000ms")
+    defer uri.destroy()
+    require(go_dsn.host == "::1" && go_dsn.port == 3307 && uri.host == go_dsn.host && uri.port == go_dsn.port, "DSN IPv6 address")
+    require(go_dsn.config.user == "u" && go_dsn.config.password == "p/@%word" && go_dsn.config.database == "db/name", "Go DSN credentials")
+    require(uri.config.user == go_dsn.config.user && uri.config.password == go_dsn.config.password &&
+        uri.config.database == go_dsn.config.database, "decoded URI credentials")
+    require(go_dsn.tls && uri.tls && go_dsn.config.multi_statements && uri.config.multi_statements &&
+        go_dsn.charset == "latin1" && uri.charset == "latin1" && go_dsn.timeout_ns == 5000000000 &&
+        uri.timeout_ns == go_dsn.timeout_ns, "DSN options")
+    if invalid {
+        expect_error(MysqlConfig.from_dsn("mysql://host/db%zz"), MysqlErrorKind.Protocol)
+        expect_error(MysqlConfig.from_dsn("tcp(host:99999)/db"), MysqlErrorKind.Protocol)
+        expect_error(MysqlConfig.from_dsn("/db?timeout=999999999999h"), MysqlErrorKind.Protocol)
+        expect_error(MysqlConfig.from_dsn("/db?tls=preferred"), MysqlErrorKind.Protocol)
+    }
+    return Ok(void)
+}
+
+fn matrix_row(row: MysqlRow) -> void {
+    require(row.col_count() == 12 && row.is_null(11), "row width and NULL bitmap")
+    let bit = row.get_bytes(0) orelse { require(false, "BIT field"); return }
+    let geom = row.get_bytes(4) orelse { require(false, "GEOMETRY field"); return }
+    require(bit.len() == 2 && number(bit, 0, 2) == 0xff00 && geom.len() == 25 && geom.at(24) == Some(64 as u8), "BIT and GEOMETRY bytes")
+    require(row.get_str(1) == Some("2026") && row.get_str(2) == Some("red") && row.get_str(3) == Some("red,blue"), "YEAR, ENUM, SET")
+    require(row.get_str(5) == Some("-123.45000") && row.get_str(6) == Some("{\"v\":1}"), "NEWDECIMAL and JSON")
+    require(row.get_str(7) == Some("-34:05:06.120000") && row.get_str(8) == Some("2026-01-02") &&
+        row.get_str(9) == Some("2026-01-02 03:04:05.123456") && row.get_str(10) == Some("2026-01-02 03:04:05.000000"), "temporal formats")
+}
+
+fn read_matrix(client: MysqlClient, stream: MysqlStream, drain: bool) -> Result[void, MysqlError] {
+    defer { stream.close() catch |error| { error.destroy() } }
+    let count = try stream.col_count()
+    require(count == 12, "stream metadata preloaded")
+    expect_error(client.ping(), MysqlErrorKind.Busy)
+    let row = (try stream.next_row()) orelse { return Err(fail("missing first streamed row")) }
+    defer row.destroy()
+    if drain {
+        let second = (try stream.next_row()) orelse { return Err(fail("missing second streamed row")) }
+        defer second.destroy()
+        matrix_row(second)
+        require((try stream.next_row()) == None, "stream EOF")
+        expect_error(client.reset_connection(), MysqlErrorKind.Busy)
+    }
+    try stream.close()
+    matrix_row(row)
+    expect_error(stream.next_row(), MysqlErrorKind.Closed)
+    return client.ping()
+}
+fn stmt_cases(client: MysqlClient, stmt: MysqlStmt, params: Vec[MysqlParam], chunk: ByteBuffer, tail: ByteBuffer) -> Result[void, MysqlError] {
+    expect_error(stmt.send_long_data(1, chunk), MysqlErrorKind.Protocol)
+    try stmt.send_long_data(0, chunk)
+    try stmt.reset()
+    try stmt.send_long_data(0, chunk)
+    try stmt.send_long_data(0, tail)
+    try read_matrix(client, try stmt.query_stream(params), true)
+    return read_matrix(client, try stmt.query_stream(params), false)
+}
+fn cache_cases(client: MysqlClient) -> Result[void, MysqlError] {
+    let first = try client.prepare_cached("cache 0")
+    let victim = try client.prepare_cached("cache 1")
+    for i in 2..32 { let _stmt = try client.prepare_cached("cache " ++ fmt_i64(i)) }
+    let alias = try client.prepare_cached("cache 0")
+    let _new = try client.prepare_cached("cache 32")
+    expect_error(victim.reset(), MysqlErrorKind.Closed)
+    require(first == alias, "cache hit shares statement generation")
+    try client.clear_stmt_cache()
+    expect_error(first.reset(), MysqlErrorKind.Closed)
+    return Ok(void)
+}
+fn tx_cases(client: MysqlClient) -> Result[void, MysqlError] {
+    try client.begin_tx(MysqlTxOptions { isolation: MysqlIsolationLevel.ReadCommitted, read_only: true })
+    require(client.transaction_status() == MysqlTxStatus.InTransaction, "transaction status")
+    try client.savepoint("outer`name")
+    try client.savepoint("inner")
+    try client.rollback_to("inner")
+    try client.release_savepoint("inner")
+    return client.release_savepoint("outer`name")
+}
+fn classify(client: MysqlClient, sql: String, code: u16) -> Result[void, MysqlError] {
+    let _unexpected = client.exec(sql) catch |error| {
+        if error.kind == MysqlErrorKind.OutOfMemory { return Err(error) }
+        defer error.destroy()
+        require(error.code == code && error.is_duplicate_key() == (code == 1062) &&
+            error.is_deadlock() == (code == 1213) && error.is_lock_wait_timeout() == (code == 1205) &&
+            error.is_retryable() == (code != 1062) && !error.is_connection_lost(), "server error classification")
+        return Ok(void)
+    }
+    return Err(fail("expected classified server error"))
+}
+
+fn stress(client: MysqlClient) -> Result[void, MysqlError] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let used = arena.used()
+        let heap = unsafe { keel_rt_audit_live_bytes() }
+        let stream = try client.query_stream("many")
+        defer { stream.close() catch |error| { error.destroy() } }
+        require((unsafe { keel_rt_audit_live_bytes() }) - heap < 65536, "stream holds metadata before reading rows")
+        let mut rows = 0
+        while let Some(row) = try stream.next_row() {
+            defer row.destroy()
+            require(row.get_str(1) == Some("2026"), "large result row")
+            rows += 1
+        }
+        try stream.close()
+        require(rows == 1001 && arena.used() == used, "1001 streamed rows with zero growth in a 64 KiB arena")
+    }
+    return Ok(void)
+}
+
+fn trial(port: i64, normal: bool, params: Vec[MysqlParam], chunk: ByteBuffer, tail: ByteBuffer) -> Result[void, MysqlError] {
+    let mut opts = MysqlConfig.create("test", "test", "secret")
+    opts.multi_statements = true
+    let mut client = try MysqlClient.connect("127.0.0.1", port, opts)
+    defer { client.close() catch |error| { error.destroy() } }
+    try dsns(normal)
+    try client.ping()
+    try read_matrix(client, try client.query_stream("matrix"), true)
+    try read_matrix(client, try client.query_stream("matrix"), false)
+    let stmt = try client.prepare("matrix")
+    try stmt_cases(client, stmt, params, chunk, tail)
+    if normal { try cache_cases(client) }
+    let cleared = try client.prepare_cached("cache clear")
+    try client.clear_stmt_cache()
+    expect_error(cleared.reset(), MysqlErrorKind.Closed)
+    let cached = try client.prepare_cached("cache reset")
+    if normal { try stress(client) }
+    try tx_cases(client)
+    try client.reset_connection()
+    require(client.transaction_status() == MysqlTxStatus.Idle, "session reset ended transaction")
+    expect_error(cached.reset(), MysqlErrorKind.Closed)
+    expect_error(stmt.reset(), MysqlErrorKind.Closed)
+    try client.clear_stmt_cache()
+    try client.ping()
+    try classify(client, "duplicate", 1062)
+    try classify(client, "deadlock", 1213)
+    try classify(client, "timeout", 1205)
+    if normal {
+        let stream = try client.query_stream("drop")
+        stream.close() catch |error| {
+            defer error.destroy()
+            require(error.is_connection_lost() && !client.is_open(), "failed drain closes transport")
+            return Ok(void)
+        }
+        return Err(fail("expected stream drain failure"))
+    }
+    return client.close()
+}
+
+fn main() -> i64 {
+    let _reactor = unsafe { keel_default_reactor() }
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let params = Vec[MysqlParam].with_capacity(1)
+    defer params.destroy()
+    params.push(MysqlParam.Int(7))
+    let chunk = Bytes.owned_with_capacity(2) catch |_| { return 1 }
+    defer chunk.destroy()
+    hex(chunk, "6100")
+    let tail = Bytes.owned_from_str("b") catch |_| { return 1 }
+    defer tail.destroy()
+    let before = audit()
+    trial(launch(mgr, ready, 0), true, params, chunk, tail) catch |error| {
+        println(error.message)
+        error.destroy()
+        return 1
+    }
+    join_peer(mgr)
+    balanced(before)
+    for mode in 2..4 {
+        let port = launch(mgr, ready, mode)
+        expect_error(MysqlClient.connect("127.0.0.1", port, MysqlConfig.create("test", "", "secret")), MysqlErrorKind.Authentication)
+        join_peer(mgr)
+        balanced(before)
+    }
+    return sweep(mgr, ready, before, params, chunk, tail)
+}
+
+fn sweep(mgr: TaskMgr, ready: Channel, before: Audit, params: Vec[MysqlParam], chunk: ByteBuffer, tail: ByteBuffer) -> i64 {
+    for point in 0..4096 {
+        let port = launch(mgr, ready, 1)
+        unsafe { keel_rt_audit_oom_arm(point) }
+        let result = trial(port, false, params, chunk, tail)
+        unsafe { keel_rt_audit_oom_disarm() }
+        let hits = unsafe { keel_rt_audit_oom_hits() }
+        join_peer(mgr)
+        result catch |error| {
+            require(hits == 1 && error.kind == MysqlErrorKind.OutOfMemory, "injected allocation reported as OOM")
+            error.destroy()
+            balanced(before)
+            continue
+        }
+        balanced(before)
+        require(hits == 0 && point > 100, "sweep ran through last allocation")
+        println("x.mysql production PASS at " ++ fmt_i64(point) ++ " allocation points. live_bytes_delta=0 live_handles_delta=0 fd_delta=0")
+        return 0
+    }
+    require(false, "OOM sweep exhausted")
+    return 1
+}
