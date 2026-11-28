@@ -386,7 +386,7 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
-static bool process_start(process_t* process, const char* const argv[]) {
+static bool process_start(process_t* process, const char* const argv[], const char* directory) {
     STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -398,8 +398,9 @@ static bool process_start(process_t* process, const char* const argv[]) {
     bool started = false;
     wchar_t* line = malloc(32767 * sizeof(*line));
     wchar_t* program = process_widen(argv[0]);
+    wchar_t* cwd = directory ? process_widen(directory) : NULL;
     wchar_t* executable = malloc(32768 * sizeof(*executable));
-    if (!line || !program || !executable || wcschr(program, L'"')) goto done;
+    if (!line || !program || !executable || (directory && !cwd) || wcschr(program, L'"')) goto done;
     wchar_t* filename = NULL;
     DWORD resolved = SearchPathW(NULL, program, L".exe", 32768, executable, &filename);
     if (resolved == 0 || resolved >= 32768 || !filename) goto done;
@@ -433,7 +434,7 @@ static bool process_start(process_t* process, const char* const argv[]) {
     startup.StartupInfo.hStdOutput = child_io[1];
     startup.StartupInfo.hStdError = child_io[2];
     started = CreateProcessW(executable, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                             NULL, NULL, &startup.StartupInfo, &info) != 0;
+                             NULL, cwd, &startup.StartupInfo, &info) != 0;
     if (started) {
         process->child = info.hProcess;
         CloseHandle(info.hThread);
@@ -446,6 +447,7 @@ done:
         if (child_io[i]) CloseHandle(child_io[i]);
     }
     free(executable);
+    free(cwd);
     free(program);
     free(line);
     return started;
@@ -497,7 +499,7 @@ static keel_io_err_t process_wait(keel_reactor_t* reactor, process_t* process,
 extern char** environ;
 #endif
 
-static bool process_start(process_t* process, const char* const argv[]) {
+static bool process_start(process_t* process, const char* const argv[], const char* directory) {
     int pipes[2][2] = { {-1, -1}, {-1, -1} };
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
@@ -507,6 +509,7 @@ static bool process_start(process_t* process, const char* const argv[]) {
     if (!make_pipe(pipes[0], false) || !make_pipe(pipes[1], false)) goto done;
     if (posix_spawn_file_actions_init(&actions) != 0) goto done;
     actions_ready = true;
+    if (directory && posix_spawn_file_actions_addchdir_np(&actions, directory) != 0) goto done;
     if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0)
         goto done;
     for (int i = 0; i < 2; ++i) {
@@ -625,8 +628,8 @@ static int64_t process_reap_blocking(void* arg) {
     return 0;
 }
 
-int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t timeout_ns,
-                         keel_cancel_state_t* cancel, keel_process_output_t* output) {
+int32_t keel_process_run_at(const char* const argv[], const char* directory, size_t max_bytes,
+                            uint64_t timeout_ns, keel_cancel_state_t* cancel, keel_process_output_t* output) {
     if (!argv || !argv[0] || !argv[0][0] || !output) return KEEL_OS_INVALID;
     *output = (keel_process_output_t){0};
     keel_reactor_t* reactor = keel_default_reactor();
@@ -639,7 +642,7 @@ int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t ti
 
     process_t process = { .readers = { INVALID_READER, INVALID_READER } };
     int32_t result = KEEL_OS_ERROR;
-    if (!process_start(&process, argv)) goto done;
+    if (!process_start(&process, argv, directory)) goto done;
 
     keel_process_bytes_t* streams[] = { &output->stdout_bytes, &output->stderr_bytes };
     size_t remaining = max_bytes;
@@ -710,6 +713,11 @@ done:
 #endif
     if (result != 0) keel_process_output_destroy(output);
     return result;
+}
+
+int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t timeout_ns,
+                         keel_cancel_state_t* cancel, keel_process_output_t* output) {
+    return keel_process_run_at(argv, NULL, max_bytes, timeout_ns, cancel, output);
 }
 
 typedef struct {

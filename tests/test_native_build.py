@@ -1,0 +1,188 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+compiler = Path(sys.argv[1]).resolve()
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run(args, cwd, env, expect=0):
+    command = [str(arg) for arg in args]
+    result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=90)
+    if result.returncode != expect:
+        raise AssertionError(f"{command} exited {result.returncode}, expected {expect}\n"
+                             f"{result.stdout}{result.stderr}")
+    return result
+
+
+def test_native_project(work, env):
+    root = work / "project"
+    root.mkdir()
+    run([compiler, "init", root], work, env)
+    manifest = root / "keel.mod"
+    text = manifest.read_text()
+    text = text.replace("capabilities: []", "capabilities: [.proc]")
+    text = text.replace("{", '{\n    links_native: Some("z"),', 1)
+    write(manifest, text)
+
+    apple = sys.platform == "darwin"
+    apple_sources = ', b.path("glue/objective.m"), b.path("glue/objective_plus.mm")' if apple else ""
+    platform_libraries = ('app.link_system_library("framework:Foundation")\n'
+                          '    app.link_system_library("Foundation.framework")') if apple else 'app.link_system_library("m")'
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let enable = b.option[bool]("native", "Build the native implementation", false)
+    let app = b.add_exe("project", b.path("src/main.keel"))
+    if enable {{
+        let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py", "two words"])
+        let generated = generator.add_output_file("generated.c")
+        app.add_c_source_files([b.path("glue/main.c"), b.path("glue/plus.cpp"),
+                                b.path("glue/extra.cc"), generated{apple_sources}], ["-DADJUSTMENT=3"])
+        app.add_include_path(b.path("include files"))
+        {platform_libraries}
+    }}
+}}
+""")
+    write(root / "generate.py", """
+from pathlib import Path
+import sys
+assert sys.argv[1] == "two words"
+Path(sys.argv[2]).write_text("int generated(void) { return 7; }\\n")
+""")
+    write(root / "include files" / "answer.h", "#define ANSWER 10\n")
+    write(root / "glue/main.c", """
+#include "answer.h"
+#include <math.h>
+int native_value(void) {
+    volatile double angle = 0;
+    return ANSWER + ADJUSTMENT + (int)cos(angle);
+}
+""")
+    write(root / "glue/plus.cpp", """
+#include <string>
+extern "C" int cpp_value(void) { std::string text("hello"); return (int)text.size(); }
+""")
+    write(root / "glue/extra.cc", 'extern "C" int cc_value(void) { return 4; }\n')
+    if apple:
+        write(root / "glue/objective.m", """
+#import <Foundation/Foundation.h>
+int objc_value(void) { return (int)[@"Keel" length]; }
+""")
+        write(root / "glue/objective_plus.mm", """
+#import <Foundation/Foundation.h>
+#include <string>
+extern "C" int objcxx_value(void) { return (int)[@"Keel" length] + (int)std::string("c++").size(); }
+""")
+    objc_declarations = 'extern "c" fn objc_value() -> i32\nextern "c" fn objcxx_value() -> i32\n' if apple else ""
+    objc_values = " + objc_value() + objcxx_value()" if apple else ""
+    write(root / "src/main.keel", f"""
+package project
+extern "c" fn native_value() -> i32
+extern "c" fn cpp_value() -> i32
+extern "c" fn cc_value() -> i32
+extern "c" fn generated() -> i32
+extern "c" fn zlibVersion() -> i64
+{objc_declarations}
+fn main() -> i64 {{
+    let version = unsafe {{ zlibVersion() }}
+    if version == 0 {{ return 99 }}
+    return unsafe {{ (native_value() + cpp_value() + cc_value() + generated(){objc_values}) as i64 }}
+}}
+""")
+    binary = root / "program"
+    command = [compiler, "build", root, "-Dnative=true", "-o", binary]
+    expected = 41 if apple else 30
+    run(command, work, env)
+    run([binary], work, env, expect=expected)
+    cache = root / ".keel-cache/native"
+    original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
+    assert len(original) == (6 if apple else 4), original
+    run(command, work, env)
+    assert {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")} == original
+    write(root / "include files" / "answer.h", "#define ANSWER 11\n")
+    run(command, work, env)
+    run([binary], work, env, expect=expected + 1)
+
+
+def test_imported_native_package(work, env):
+    root = work / "consumer"
+    root.mkdir()
+    run([compiler, "init", root], work, env)
+    package = work / "x/wave_native"
+    write(package / "wave_native.keel", """
+package x.wave_native
+extern "c" fn wave_native_value() -> i32
+pub fn value() -> i32 { return unsafe { wave_native_value() } }
+""")
+    native = package / "native/impl.c"
+    write(native, "int wave_native_value(void) { return 42; }\n")
+    write(package / "keel.mod", '.{ name: "wave_native", links_native: Some("z"), }\n')
+    write(root / "src/main.keel", """
+package consumer
+import x.wave_native.{value}
+fn main() -> i64 { return value() as i64 }
+""")
+    binary = root / "consumer.bin"
+    command = [compiler, "build", root, "-o", binary]
+    run(command, work, env)
+    run([binary], work, env, expect=42)
+    write(native, "int wave_native_value(void) { return 43; }\n")
+    warm = run(command, work, env)
+    assert "whole-program frontend cache hit" in warm.stderr, warm.stderr
+    run([binary], work, env, expect=43)
+    write(native, '#error "unimported native package should not compile"\n')
+    write(root / "src/main.keel", "package consumer\nfn main() -> i64 { return 0 }\n")
+    run(command, work, env)
+
+
+def test_library_and_test_artifacts(work, env):
+    root = work / "artifacts"
+    root.mkdir()
+    run([compiler, "init", root, "--lib"], work, env)
+    build = root / "build.keel"
+    write(build, """
+pub fn build(mut b: Build) -> void {
+    let shared = b.option[bool]("shared", "Build a dynamic library", false)
+    let library = if shared {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .dynamic)
+    } else {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .static)
+    }
+    library.add_c_source_files([b.path("glue/library.c")], [])
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("glue/test.c")], [])
+}
+""")
+    write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
+    write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
+    write(root / "checks/custom.keel", """
+extern "c" fn native_test_value() -> i32
+test "native source on test artifact" {
+    assert_eq(unsafe { native_test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    out = root / "keel-out/lib"
+    symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
+    assert "packaged_value" in symbols and "native_test_value" not in symbols, symbols
+    run([compiler, "build", root, "-Dshared=true"], work, env)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    symbols = run(["nm", "-g", out / f"libnativepack.{ext}"], work, env).stdout
+    assert "packaged_value" in symbols, symbols
+    run([compiler, "test", root], work, env)
+
+
+with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
+    work = Path(directory).resolve()
+    env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
+    test_native_project(work, env)
+    test_imported_native_package(work, env)
+    test_library_and_test_artifacts(work, env)

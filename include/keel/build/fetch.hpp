@@ -16,6 +16,7 @@ struct DependencySource {
     std::filesystem::path root;
     std::string alias;
     std::string package;
+    Manifest manifest;
 };
 
 [[nodiscard]] bool fetch_dependencies(const std::filesystem::path& project, FetchOptions options,
