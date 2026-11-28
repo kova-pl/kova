@@ -671,6 +671,8 @@ add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
 keel_enable_warnings(keelc_ed25519_tests)
 add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
+add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
 if(KEEL_ENABLE_UI_SIM)
     add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)

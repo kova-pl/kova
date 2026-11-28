@@ -1,0 +1,100 @@
+//! Native Ed25519 key derivation, signing, and verification (RFC 8032).
+
+package std.crypto.ed25519
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.crypto.{CryptoErr, random_bytes}
+import std.internal.rt.{keel_bytes_data, keel_bytes_commit, keel_crypto_wipe_buffer}
+
+const SEED_BYTES: i64 = 32
+const PUBLIC_KEY_BYTES: i64 = 32
+const SIGNATURE_BYTES: i64 = 64
+
+extern "c" fn keel_ed25519_public_key_from_seed(out: *mut u8, seed: *u8) -> void
+extern "c" fn keel_ed25519_sign(out: *mut u8, seed: *u8, message: *u8, message_len: usize) -> void
+extern "c" fn keel_ed25519_verify(signature: *u8, public_key: *u8, message: *u8, message_len: usize) -> bool
+
+// Derive a 32-byte public key from a secret 32-byte seed.
+// The caller owns the returned buffer.
+pub fn public_key_from_seed(seed: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
+    let key = Bytes.owned_with_capacity(PUBLIC_KEY_BYTES) catch |_| { return Err(CryptoErr.System) }
+    let out = key.runtime_handle()
+    unsafe {
+        keel_ed25519_public_key_from_seed(keel_bytes_data(out), keel_bytes_data(seed.runtime_handle()))
+        keel_bytes_commit(out, PUBLIC_KEY_BYTES)
+    }
+    return Ok(key)
+}
+
+// Sign raw message bytes with a secret 32-byte seed.
+// The caller owns the returned 64-byte signature.
+pub fn sign(seed: ByteBuffer, message: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
+    let signature = Bytes.owned_with_capacity(SIGNATURE_BYTES) catch |_| { return Err(CryptoErr.System) }
+    let out = signature.runtime_handle()
+    let length = message.len() as usize
+    unsafe {
+        keel_ed25519_sign(keel_bytes_data(out), keel_bytes_data(seed.runtime_handle()),
+                          keel_bytes_data(message.runtime_handle()), length)
+        keel_bytes_commit(out, SIGNATURE_BYTES)
+    }
+    return Ok(signature)
+}
+
+// Return false for malformed keys or signatures and for signature mismatches.
+pub fn verify(public_key: ByteBuffer, message: ByteBuffer, signature: ByteBuffer) -> bool {
+    if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
+    let length = message.len() as usize
+    return unsafe {
+        keel_ed25519_verify(keel_bytes_data(signature.runtime_handle()), keel_bytes_data(public_key.runtime_handle()),
+                            keel_bytes_data(message.runtime_handle()), length)
+    }
+}
+
+// Copies alias the stored key material. Destroy the key pair once after all uses.
+pub struct KeyPair {
+    seed: ByteBuffer,
+    verification_key: ByteBuffer,
+}
+
+impl KeyPair {
+    // Return an independent copy of the public key. The caller owns it.
+    pub fn public_key(self) -> Result[ByteBuffer, CryptoErr] {
+        let key = self.verification_key.slice_owned(0, PUBLIC_KEY_BYTES) catch |_| { return Err(CryptoErr.System) }
+        return Ok(key)
+    }
+
+    pub fn sign(self, message: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+        return sign(self.seed, message)
+    }
+
+    pub fn destroy(self) -> void {
+        destroy_seed(self.seed)
+        self.verification_key.destroy()
+    }
+}
+
+fn destroy_seed(seed: ByteBuffer) -> void {
+    unsafe { keel_crypto_wipe_buffer(seed.runtime_handle()) }
+    seed.destroy()
+}
+
+// Copy a secret 32-byte seed and derive its public key. The caller retains
+// ownership of the input seed and must release the returned pair with destroy.
+pub fn keypair_from_seed(seed: ByteBuffer) -> Result[KeyPair, CryptoErr] {
+    if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
+    let key = try public_key_from_seed(seed)
+    let copy = seed.slice_owned(0, SEED_BYTES) catch |_| {
+        key.destroy()
+        return Err(CryptoErr.System)
+    }
+    return Ok(KeyPair { seed: copy, verification_key: key })
+}
+
+// Generate a key pair using operating-system randomness.
+pub fn generate_keypair() -> Result[KeyPair, CryptoErr] {
+    let seed = try random_bytes(SEED_BYTES)
+    defer destroy_seed(seed)
+    return keypair_from_seed(seed)
+}
