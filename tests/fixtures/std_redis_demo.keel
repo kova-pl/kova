@@ -279,6 +279,31 @@ fn scoped_get_bytes(client: RedisClient) -> Option[ByteBuffer] {
     }
 }
 
+fn reject_pipeline_subscriptions(client: RedisClient) -> Result[void, RedisErr] {
+    let batch = RedisPipeline.create()
+    defer batch.destroy()
+    let args = Vec[RedisArg].create()
+    defer args.destroy()
+    try queue(batch, args, ["PING", "", "", ""], 1)
+
+    let subscribe = wire_bytes("sUbScRiBe")
+    defer subscribe.destroy()
+    args.clear()
+    args.push(RedisArg.Binary(subscribe))
+    args.push(RedisArg.Text("demo"))
+    require("reject binary SUBSCRIBE after HELLO 3", batch.queue(args) == Err(RedisErr.SubscriptionInPipeline))
+    for command in ["PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"] {
+        require("reject subscription command in pipeline",
+            queue(batch, args, [command, "demo", "", ""], 2) == Err(RedisErr.SubscriptionInPipeline))
+    }
+    require("rejected commands leave the pipeline intact", batch.len() == 1)
+    let replies = try client.flush(batch)
+    defer replies.destroy()
+    let reply = replies.get(0) orelse RedisValue.Null
+    require("only PING was sent after rejecting SUBSCRIBE", replies.len() == 1 && is_text(reply.data(), "PONG"))
+    return Ok(void)
+}
+
 fn client_test(port: i64) -> Result[void, RedisErr] {
     let client = try RedisClient.connect("127.0.0.1", port)
     defer { client.close() }
@@ -322,7 +347,7 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
         Ok(_) => false,
     })
     try pipeline_test(client)
-    require("same connection after pipeline", try client.ping() == "PONG")
+    try reject_pipeline_subscriptions(client)
     require("malformed CRLF", match client.get("bad") {
         Err(error) => error == RedisErr.Protocol,
         Ok(_) => false,
@@ -365,6 +390,7 @@ fn run_demo() -> i64 {
             RedisErr.InvalidUtf8 => "InvalidUtf8",
             RedisErr.OutOfMemory => "OutOfMemory",
             RedisErr.Closed => "Closed",
+            RedisErr.SubscriptionInPipeline => "SubscriptionInPipeline",
         })
         fail("Redis client fixture")
     }
