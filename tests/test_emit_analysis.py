@@ -163,6 +163,23 @@ fn main() {
     assert not bad.exists()
 
 
+def check_type_package(temp):
+    source = temp / "types.keel"
+    source.write_text("""package demo.types
+
+@repr(.c)
+struct Record { value: i64 }
+
+fn main() {}
+""")
+    report = export(source, temp / "types.json", "--analysis-filter=repr")
+    assert not report["functions"] and not report["symbols"]
+    record, = report["structs"]
+    package, = report["packages"]
+    assert package["name"] == record["package"] == "demo.types"
+    assert re.fullmatch(r"[0-9a-f]{16}", package["bmeta_contract_hash"])
+
+
 def check_target(temp):
     source = temp / "target.keel"
     source.write_text("""package demo.layout
@@ -604,6 +621,7 @@ def check_view_inputs(temp):
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     temp = Path(temporary)
     check_schema(temp)
+    check_type_package(temp)
     check_target(temp)
     check_effects(temp)
     check_mutable_call(temp)
