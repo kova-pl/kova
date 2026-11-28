@@ -236,14 +236,18 @@ fn resp_exchange(peer: TcpStream, request: String, response: String) -> void {
 }
 
 fn serve_redis(listener: TcpListener) -> void {
-    for session in 0..3 {
+    for session in 0..4 {
         let mut peer = checked(listener.accept(), "accept Redis client")
         defer peer.close()
         if session == 0 {
             resp_exchange(peer, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
             resp_exchange(peer, "*1\r\n$5\r\nmUlTi\r\n", "+OK\r\n")
         } else if session == 1 {
-            resp_exchange(peer, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\ndemo\r\n", "*3\r\n$9\r\nsubscribe\r\n$4\r\ndemo\r\n:1\r\n")
+            resp_exchange(peer, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\ndemo\r\n",
+                "*3\r\n$9\r\nsubscribe\r\n$4\r\ndemo\r\n:1\r\n")
+        } else if session == 2 {
+            resp_exchange(peer, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\ndemo\r\n",
+                ">3\r\n+subscribe\r\n$4\r\ndemo\r\n:1\r\n")
         }
         let end = checked(peer.recv_owned_bytes(1), "read Redis EOF")
         defer end.destroy()
@@ -265,14 +269,18 @@ fn redis_multi(client: RedisClient) -> void {
     assert_eq(replies.len(), 1)
 }
 
-fn redis_subscribe(client: RedisClient) -> void {
+fn redis_subscribe(client: RedisClient) -> bool {
     let args = Vec[RedisArg].with_capacity(2)
     defer args.destroy()
     args.push(RedisArg.Text("SUBSCRIBE"))
     args.push(RedisArg.Text("demo"))
     let reply = checked(client.command(args), "send Redis SUBSCRIBE")
     defer reply.destroy()
-    assert_msg(match reply { RedisValue.Array(_) => true, _ => false }, "Redis subscription acknowledged")
+    return match reply {
+        RedisValue.Array(_) => false,
+        RedisValue.Push(_) => true,
+        _ => fail_fixture[bool]("Redis subscription acknowledged"),
+    }
 }
 
 fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
@@ -297,12 +305,16 @@ fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
     assert_eq(checked(done.recv(), "join Redis waiter"), 1)
     assert_eq(pool.stats().idle, 0)
     let second = checked(pool.acquire(), "replace Redis transaction")
-    checked(pool.with_conn[void](second, redis_subscribe), "subscribe with Redis client")
-    checked(pool.release(second), "discard Redis pubsub session")
+    assert_eq(checked(pool.with_conn[bool](second, redis_subscribe), "subscribe with RESP2 client"), false)
+    checked(pool.release(second), "discard RESP2 pubsub session")
     assert_eq(pool.stats().idle, 0)
-    let third = checked(pool.acquire(), "replace Redis pubsub session")
-    checked(pool.with_conn[void](third, |client| client.close()), "close borrowed Redis client")
-    checked(pool.release(third), "discard closed Redis client")
+    let third = checked(pool.acquire(), "replace RESP2 pubsub session")
+    assert_eq(checked(pool.with_conn[bool](third, redis_subscribe), "subscribe with RESP3 client"), true)
+    checked(pool.release(third), "discard RESP3 pubsub session")
+    assert_eq(pool.stats().idle, 0)
+    let fourth = checked(pool.acquire(), "replace RESP3 pubsub session")
+    checked(pool.with_conn[void](fourth, |client| client.close()), "close borrowed Redis client")
+    checked(pool.release(fourth), "discard closed Redis client")
     assert_eq(pool.stats().idle, 0)
     checked(pool.close(), "close Redis pool")
 }

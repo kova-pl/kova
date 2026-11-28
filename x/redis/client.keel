@@ -46,7 +46,7 @@ impl RedisPipeline {
             batch.bytes = Some(frame)
         }
         batch.count += 1
-        batch.changes_session = batch.changes_session || changes_session(args)
+        batch.changes_session = batch.changes_session || changes_session(redis_command_name(args))
         self.state.set(batch)
         return Ok(void)
     }
@@ -183,14 +183,17 @@ impl RedisClient {
         }
     }
 
-    fn read_reply(self, wire: RedisWire) -> Result[RedisValue, RedisErr] {
+    fn read_reply(self, wire: RedisWire, subscription_ack: String) -> Result[RedisValue, RedisErr] {
         while true {
             let before = self.reader.state.get().remaining
             let aggregates = self.reader.state.get().aggregates
             let tag = try self.reader.byte(wire)
             let reply = try self.reader.value(wire, tag, 0, true)
             match reply.data() {
-                RedisValue.Push(_) => {
+                RedisValue.Push(items) => {
+                    if subscription_ack != "" && redis_subscription_reply(items, subscription_ack) {
+                        return Ok(reply)
+                    }
                     let mut state = self.state.get()
                     state.push_bytes += before - self.reader.state.get().remaining
                     state.push_aggregates += self.reader.state.get().aggregates - aggregates
@@ -218,11 +221,11 @@ impl RedisClient {
         return Ok(void)
     }
 
-    fn exchange(self, request: ByteBuffer) -> Result[RedisValue, RedisErr] {
+    fn exchange(self, request: ByteBuffer, subscription_ack: String) -> Result[RedisValue, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
         let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
         try self.write(wire, request)
-        let reply = self.read_reply(wire) catch |error| {
+        let reply = self.read_reply(wire, subscription_ack) catch |error| {
             self.close()
             return Err(error)
         }
@@ -246,7 +249,7 @@ impl RedisClient {
         }
         let items = Vec[RedisValue].with_capacity(batch.count)
         while items.len() < batch.count {
-            let reply = self.read_reply(wire) catch |error| {
+            let reply = self.read_reply(wire, "") catch |error| {
                 destroy_values(items)
                 self.close()
                 return Err(error)
@@ -261,8 +264,9 @@ impl RedisClient {
         let request = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
         defer request.destroy()
         try encode_args(request, args)
-        if changes_session(args) { self.mark_session_changed() }
-        return self.exchange(request)
+        let name = redis_command_name(args)
+        if changes_session(name) { self.mark_session_changed() }
+        return self.exchange(request, redis_subscription_ack(name))
     }
 
     fn request(self, name: String, args: [3]RedisArg, count: i64) -> Result[RedisValue, RedisErr] {
@@ -277,7 +281,7 @@ impl RedisClient {
             i += 1
         }
         if name == "AUTH" { self.mark_session_changed() }
-        return self.exchange(request)
+        return self.exchange(request, "")
     }
 
     pub fn ping(self) -> Result[String, RedisErr] {
@@ -367,21 +371,42 @@ impl RedisClient {
     }
 }
 
-// Any attempt to change connection-local state retires the connection at
-// release, including commands queued in a pipeline whose replies may differ.
-fn changes_session(args: Vec[RedisArg]) -> bool {
-    let command = args.get(0) orelse { return false }
-    let name = match command {
+fn redis_command_name(args: Vec[RedisArg]) -> ByteString {
+    let command = args.get(0) orelse { return ByteString.from_str("") }
+    return match command {
         RedisArg.Text(text) => ByteString.from_str(text),
         RedisArg.Binary(bytes) => ByteString.from_bytes(bytes),
     }
-    return redis_command_is(name, "MULTI") || redis_command_is(name, "WATCH") ||
-        redis_command_is(name, "SUBSCRIBE") || redis_command_is(name, "PSUBSCRIBE") ||
-        redis_command_is(name, "SSUBSCRIBE") || redis_command_is(name, "MONITOR") ||
+}
+
+// Any attempt to change connection-local state retires the connection at
+// release, including commands queued in a pipeline whose replies may differ.
+fn changes_session(name: ByteString) -> bool {
+    return redis_subscription_ack(name) != "" || redis_command_is(name, "MULTI") ||
+        redis_command_is(name, "WATCH") || redis_command_is(name, "MONITOR") ||
         redis_command_is(name, "HELLO") || redis_command_is(name, "AUTH") ||
         redis_command_is(name, "SELECT") || redis_command_is(name, "CLIENT") ||
         redis_command_is(name, "READONLY") || redis_command_is(name, "READWRITE") ||
         redis_command_is(name, "ASKING") || redis_command_is(name, "QUIT")
+}
+
+// In RESP3, the subscription acknowledgement is itself a push. Other
+// pushes still belong to the asynchronous queue.
+fn redis_subscription_ack(name: ByteString) -> String {
+    for command in ["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
+                    "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"] {
+        if redis_command_is(name, command) { return command }
+    }
+    return ""
+}
+
+fn redis_subscription_reply(items: Vec[RedisValue], command: String) -> bool {
+    let first = items.get(0) orelse { return false }
+    return match first.data() {
+        RedisValue.Simple(text) => redis_command_is(ByteString.from_str(text), command),
+        RedisValue.Bulk(bytes) => redis_command_is(ByteString.from_bytes(bytes), command),
+        _ => false,
+    }
 }
 
 fn redis_command_is(name: ByteString, upper: String) -> bool {
