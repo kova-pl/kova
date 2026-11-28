@@ -149,11 +149,13 @@ static int64_t copy_string_out(const char* value, char* buf, uint64_t cap, uint6
     return 0;
 }
 
+#if !defined(_WIN32)
 static int64_t timespec_to_ns(int64_t seconds, int64_t nanoseconds) {
     if (seconds > INT64_MAX / INT64_C(1000000000)) return INT64_MAX;
     if (seconds < INT64_MIN / INT64_C(1000000000)) return INT64_MIN;
     return seconds * INT64_C(1000000000) + nanoseconds;
 }
+#endif
 
 int64_t keel_host_open(const char* path, uint64_t flags, uint64_t mode) {
     if (!path || !*path || !(flags & (KEEL_HOST_OPEN_READ | KEEL_HOST_OPEN_WRITE))) {
@@ -166,6 +168,7 @@ int64_t keel_host_open(const char* path, uint64_t flags, uint64_t mode) {
         return -1;
     }
 #if defined(_WIN32)
+    (void)mode;
     wchar_t* wide = widen_utf8(path, "open");
     if (!wide) return -1;
     DWORD access = 0;
@@ -194,29 +197,34 @@ int64_t keel_host_open(const char* path, uint64_t flags, uint64_t mode) {
     if (truncate_append) {
         disposition = flags & KEEL_HOST_OPEN_CREATE ? OPEN_ALWAYS : OPEN_EXISTING;
     }
-    HANDLE handle = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE handle = CreateFileW(wide, access, share, NULL, disposition, FILE_ATTRIBUTE_NORMAL,
+                                NULL);
     if (handle == INVALID_HANDLE_VALUE) {
         set_windows_error("open");
         free(wide);
         return -1;
     }
+    free(wide);
     if (truncate_append) {
-        HANDLE truncator =
-            CreateFileW(wide, GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                        TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        DWORD error = truncator == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-        if (truncator != INVALID_HANDLE_VALUE) CloseHandle(truncator);
+        HANDLE truncator = ReOpenFile(handle, GENERIC_WRITE, share, 0);
+        FILE_END_OF_FILE_INFO eof = {0};
+        DWORD error = ERROR_SUCCESS;
+        if (truncator == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+        } else {
+            if (!SetFileInformationByHandle(truncator, FileEndOfFileInfo, &eof, sizeof(eof))) {
+                error = GetLastError();
+            }
+            CloseHandle(truncator);
+        }
         if (error != ERROR_SUCCESS) {
             CloseHandle(handle);
-            free(wide);
             set_windows_error_code("open", error);
             return -1;
         }
     }
-    free(wide);
-    if (flags & KEEL_HOST_OPEN_APPEND) {
+    if ((flags & KEEL_HOST_OPEN_APPEND) && (flags & KEEL_HOST_OPEN_READ)) {
         LARGE_INTEGER end = {0};
         if (!SetFilePointerEx(handle, end, NULL, FILE_END)) {
             set_windows_error("open");

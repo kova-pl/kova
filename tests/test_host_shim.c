@@ -462,6 +462,18 @@ int main(int argc, char** argv) {
     check(handle >= 0 && keel_host_close(handle) == 0,
           "append and truncate closes its read handle");
 
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_READ | KEEL_HOST_OPEN_WRITE |
+                                             KEEL_HOST_OPEN_APPEND | KEEL_HOST_OPEN_TRUNCATE,
+                            0);
+    check(handle >= 0 && keel_host_read(handle, append_contents, sizeof(append_contents)) == 0,
+          "read-write append and truncate starts with an empty file");
+    check(keel_host_stat(append_path, &status) == 0 && status.size == 0,
+          "read-write append and truncate clears the existing file");
+    check(handle >= 0 && keel_host_write(handle, "new", 3) == 3,
+          "read-write append and truncate keeps an appendable handle");
+    check(handle >= 0 && keel_host_close(handle) == 0,
+          "read-write append and truncate closes its handle");
+
     int64_t directory = keel_host_opendir(root);
     check(directory >= 0, "opendir opens the root");
     int saw_file = 0;
