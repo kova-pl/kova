@@ -2411,10 +2411,11 @@ def _finalize_result(
     evidence["transcripts"] = dict(store.transcripts)
     if store.why3 is not None:
         evidence["why3"] = dict(store.why3)
+    verdict_dir = store.vc_dir / "verdict"
     paths = {
         "vc": store.vc_file,
-        "manifest": store.relative(store.vc_dir / "manifest.json"),
-        "result": store.relative(store.vc_dir / "result.json"),
+        "manifest": store.relative(verdict_dir / "manifest.json"),
+        "result": store.relative(verdict_dir / "result.json"),
     }
     evidence.update(paths)
     result = make_result(vc.id, vc.scope, status, reason, evidence)
@@ -2438,7 +2439,7 @@ def write_result_artifacts(
     profile: str | None,
     tools: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Stage both records and restore the manifest if verdict publication fails."""
+    """Publish the verdict and its manifest together in a new directory."""
     evidence = result["evidence"]
     if "manifest" not in evidence or "result" not in evidence:
         return
@@ -2463,35 +2464,21 @@ def write_result_artifacts(
             manifest[field] = evidence[field]
     manifest_path = root / evidence["manifest"]
     result_path = root / evidence["result"]
-    with (
-        tempfile.TemporaryDirectory(dir=manifest_path.parent, prefix=".publish-") as manifest_stage,
-        tempfile.TemporaryDirectory(dir=result_path.parent, prefix=".publish-") as result_stage,
-    ):
-        staged_manifest = Path(manifest_stage) / manifest_path.name
-        staged_result = Path(result_stage) / result_path.name
-        for path, record in ((staged_manifest, manifest), (staged_result, result)):
-            path.write_text(
+    verdict_dir = manifest_path.parent
+    if result_path.parent != verdict_dir:
+        raise ValueError("manifest and result must share a publication directory")
+
+    with tempfile.TemporaryDirectory(dir=verdict_dir.parent, prefix=".publish-") as stage:
+        staged_verdict = Path(stage) / verdict_dir.name
+        staged_verdict.mkdir()
+        for name, record in ((manifest_path.name, manifest), (result_path.name, result)):
+            (staged_verdict / name).write_text(
                 json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
 
-        backup = Path(manifest_stage) / f".{manifest_path.name}.previous"
-        try:
-            shutil.copy2(manifest_path, backup, follow_symlinks=False)
-        except FileNotFoundError:
-            had_manifest = False
-        else:
-            had_manifest = True
-
-        staged_manifest.replace(manifest_path)
-        try:
-            staged_result.replace(result_path)
-        except OSError:
-            if had_manifest:
-                backup.replace(manifest_path)
-            else:
-                manifest_path.unlink(missing_ok=True)
-            raise
+        # A published directory is nonempty, so a second rename cannot overwrite it.
+        staged_verdict.rename(verdict_dir)
 
 
 def check_vc(

@@ -542,49 +542,92 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
 
 
 class ResultArtifactPublicationTests(unittest.TestCase):
-    def test_result_failure_preserves_previous_publication(self):
-        vc = program_vc("result-publication-failure", [], goal=["bool", True])
-        result = artifact_result(vc)
-        result["evidence"].update(vc="vc.json", manifest="manifest.json", result="result.json")
-        tools = {"z3": SOLVER}
-        write_text = Path.write_text
-        replace_path = Path.replace
+    def setUp(self):
+        vc = program_vc("result-publication", [], goal=["bool", True])
+        self.result = artifact_result(vc)
+        self.result["evidence"].update(
+            vc="vc.json",
+            manifest="verdict/manifest.json",
+            result="verdict/result.json",
+        )
+        self.profile = vc["profile"]
 
-        for failure in ("write", "replace"):
+    def publish(self, root, result):
+        vc_backends.write_result_artifacts(result, root, self.profile, {"z3": SOLVER})
+
+    def test_verdict_is_published_in_one_rename(self):
+        rename_path = Path.rename
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+
+            def observe_rename(path, destination):
+                self.assertEqual(destination, root / "verdict")
+                self.assertFalse(destination.exists())
+                self.assertCountEqual(
+                    (record.name for record in path.iterdir()),
+                    ["manifest.json", "result.json"],
+                )
+                return rename_path(path, destination)
+
+            with mock.patch.object(Path, "rename", autospec=True, side_effect=observe_rename) as rename:
+                self.publish(root, self.result)
+            rename.assert_called_once()
+
+            manifest_path = root / self.result["evidence"]["manifest"]
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["result"], self.result["evidence"]["result"])
+            self.assertEqual(manifest["reason"], self.result["reason"])
+            result_path = root / manifest["result"]
+            self.assertEqual(json.loads(result_path.read_text(encoding="utf-8")), self.result)
+
+            with self.assertRaises(OSError):
+                self.publish(root, {**self.result, "reason": "replacement verdict"})
+            self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8")), manifest)
+            self.assertEqual(json.loads(result_path.read_text(encoding="utf-8")), self.result)
+
+    def test_publication_failure_preserves_previous_verdict_without_restore(self):
+        write_text = Path.write_text
+        rename_path = Path.rename
+
+        for failure in ("write", "rename"):
             for existing in (False, True):
                 with self.subTest(failure=failure, existing=existing), tempfile.TemporaryDirectory() as tempdir:
                     root = Path(tempdir)
-                    manifest_path = root / "manifest.json"
-                    result_path = root / "result.json"
+                    verdict_dir = root / "verdict"
                     if existing:
-                        vc_backends.write_result_artifacts(
-                            {**result, "reason": "previous verdict"}, root, vc["profile"], tools,
-                        )
-                    previous = {path: path.read_bytes() for path in root.iterdir()}
+                        self.publish(root, {**self.result, "reason": "previous verdict"})
+                    previous = {path: path.read_bytes() for path in verdict_dir.glob("*.json")}
 
-                    def fail_result_write(path, data, **kwargs):
-                        if path.name == result_path.name:
+                    def write_record(path, data, **kwargs):
+                        if failure == "write" and path.name == "result.json":
                             write_text(path, data[:20], **kwargs)
                             raise OSError("injected result write failure")
                         return write_text(path, data, **kwargs)
 
-                    def fail_result_replace(path, destination):
-                        if destination == result_path:
-                            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                            self.assertEqual(manifest["reason"], result["reason"])
-                            raise OSError("injected result replace failure")
-                        return replace_path(path, destination)
+                    def rename_verdict(path, destination):
+                        if failure == "rename" and destination == verdict_dir:
+                            self.assertEqual(
+                                {record: record.read_bytes() for record in verdict_dir.glob("*.json")},
+                                previous,
+                            )
+                            raise OSError("injected result rename failure")
+                        return rename_path(path, destination)
 
-                    operation, inject = (
-                        ("write_text", fail_result_write) if failure == "write"
-                        else ("replace", fail_result_replace)
-                    )
-                    with mock.patch.object(Path, operation, inject), self.assertRaisesRegex(
-                        OSError, f"injected result {failure} failure",
+                    with (
+                        mock.patch.object(Path, "write_text", write_record),
+                        mock.patch.object(Path, "rename", rename_verdict),
+                        mock.patch.object(
+                            Path, "replace", side_effect=OSError("injected manifest restore failure"),
+                        ) as restore,
+                        self.assertRaisesRegex(OSError, f"injected result {failure} failure"),
                     ):
-                        vc_backends.write_result_artifacts(result, root, vc["profile"], tools)
-                    self.assertCountEqual(root.iterdir(), previous)
-                    self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+                        self.publish(root, self.result)
+                    restore.assert_not_called()
+                    self.assertCountEqual(root.iterdir(), [verdict_dir] if existing else [])
+                    self.assertEqual(
+                        {path: path.read_bytes() for path in verdict_dir.glob("*.json")},
+                        previous,
+                    )
 
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")

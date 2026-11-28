@@ -1295,13 +1295,14 @@ class SolverRunnerCLITests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("backend disagreement", result["reason"])
         artifact_result = json.loads(
-            (out / "differential_case" / "result.json").read_text()
+            (out / result["evidence"]["result"]).read_text()
         )
-        self.assertEqual(artifact_result["status"], "error")
+        self.assertEqual(artifact_result, result)
         artifact_manifest = json.loads(
-            (out / "differential_case" / "manifest.json").read_text()
+            (out / result["evidence"]["manifest"]).read_text()
         )
         self.assertEqual(artifact_manifest["status"], "error")
+        self.assertEqual(artifact_manifest["result"], result["evidence"]["result"])
 
     def test_cvc5_malformed_response_fails_differential(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -1346,9 +1347,9 @@ print("unexpected trailing response data")
         self.assertFalse(differential["available"])
         self.assertEqual(differential["checks"], [])
         artifact_result = json.loads(
-            (out / "differential_unavailable" / "result.json").read_text()
+            (out / result["evidence"]["result"]).read_text()
         )
-        self.assertEqual(artifact_result["status"], "unknown")
+        self.assertEqual(artifact_result, result)
 
 
 if __name__ == "__main__":
