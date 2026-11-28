@@ -54,6 +54,14 @@ int64_t dwu066_name_view(void) {
     return (int64_t)(intptr_t)&view;
 }
 
+int64_t dwu066_raw_name(void) {
+    static const uint8_t bytes[] = "long-file-name-with-a-raw-\xff-byte";
+    static keel_str_t name;
+    bool ok = keel_str_try_value_copy(&name, bytes, sizeof(bytes) - 1, false);
+    assert(ok);
+    return (int64_t)(intptr_t)&name;
+}
+
 static int64_t handle_reallocations;
 
 void *dwu066_realloc(void *storage, size_t size) {

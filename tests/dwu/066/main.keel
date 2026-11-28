@@ -26,6 +26,7 @@ extern "c" fn dwu066_handle_reallocations() -> i64
 extern "c" fn dwu066_begin_file_batch() -> void
 extern "c" fn dwu066_end_file_batch() -> void
 extern "c" fn dwu066_name_view() -> i64
+extern "c" fn dwu066_raw_name() -> i64
 extern "c" fn dwu066_reject_next_dir_sync(test_case: i32) -> void
 extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
@@ -651,6 +652,30 @@ fn check_snapshot_name_view() -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_raw_snapshot_name() -> Result[void, FsError] {
+    let name = unsafe { ptr_load[String](dwu066_raw_name(), 0) }
+    let mut builder = try ReadDirBuilder.create(1)
+    assert_eq(builder.try_push(DirEntry { name: name, kind: FileKind.File }), true)
+    let mut snapshot = builder.finish()
+    defer snapshot.destroy()
+
+    let quota = QuotaArenaMgr.create(0)
+    defer quota.destroy()
+    let rejected = with (mem: quota) { snapshot.next() }
+    expect_error(move rejected, FsError.LimitExceeded)
+    assert_eq(quota.quota_exceeded_count(), 1)
+    assert_eq(snapshot.remaining(), 1)
+
+    let arena = ArenaMgr.create(4096)
+    let yielded = with (mem: arena) { snapshot.next() }
+    arena.destroy()
+    let entry = (try yielded) orelse { return Err(FsError.Io) }
+    assert_eq(snapshot.remaining(), 0)
+    try snapshot.close()
+    assert_eq(entry.name, name)
+    return Ok(void)
+}
+
 fn check_owned_snapshot(fs: OsFs) -> Result[void, FsError] {
     let dir = try fs.open_dir(PathView.posix("data/nested/snapshot"))
     defer fs.close_dir(dir) catch |_| {}
@@ -813,6 +838,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
     try check_snapshot_name_view()
+    try check_raw_snapshot_name()
     try check_owned_snapshot(fs)
     try check_zero_size_read(fs)
     try check_proc_read()

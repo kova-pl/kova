@@ -12,11 +12,15 @@ package std.fs.capability
 
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{Vec}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new}
 import std.mem.{__with_default_mem}
 import std.path.components.{PathView}
 
-extern "c" fn keel_buf_push_span(buffer: i64, data: *mut u8, length: usize) -> void
+extern "c" fn keel_str_try_value_copy(
+    out: *mut String,
+    data: *u8,
+    length: usize,
+    require_backing: u32,
+) -> bool
 
 pub enum FsError {
     NotFound,
@@ -301,27 +305,29 @@ fn destroy_snapshot_entries(entries: Vec[SnapshotEntry]) -> void {
 
 // Preserve raw filename bytes for backends that expose non-UTF-8 components.
 fn copy_raw_name(name: ByteBuffer) -> Result[String, FsError] {
-    let buffer = unsafe { keel_buf_new() }
-    if buffer == 0 {
+    // Reserve the output slot in the caller's scope and copy the bytes into
+    // process text storage so the resulting String can outlive that scope.
+    let scratch = Bytes.with_capacity(sizeof[String]()) catch |_| {
         return Err(FsError.LimitExceeded)
     }
-    defer unsafe { keel_buf_free(buffer) }
-    let length = name.len()
-    unsafe { keel_buf_push_span(buffer, name.as_mut_ptr(), length as usize) }
-    let borrowed = unsafe { keel_buf_as_str(buffer) }
-    if borrowed.len != length {
+    defer scratch.destroy()
+    let out = unsafe { scratch.as_mut_ptr() as *mut String }
+    let copy = move |bytes: ByteBuffer| -> bool {
+        return unsafe {
+            keel_str_try_value_copy(out, bytes.as_mut_ptr() as *u8, bytes.len() as usize, 0)
+        }
+    }
+    if !__with_default_mem(name, copy) {
         return Err(FsError.LimitExceeded)
     }
-    return Ok(__with_default_mem(borrowed, |text: String| -> String {
-        return byte_slice_raw(text, 0, text.len())
-    }))
+    return Ok(unsafe { *out })
 }
 
 fn copy_snapshot_name(name: ByteBuffer) -> Result[String, FsError] {
-    let text = __with_default_mem(name, |bytes: ByteBuffer| -> Result[String, BytesErr] {
+    let to_text = |bytes: ByteBuffer| -> Result[String, BytesErr] {
         return bytes.to_str()
-    })
-    return match text {
+    }
+    return match __with_default_mem(name, to_text) {
         Ok(value) => Ok(value),
         Err(BytesErr.InvalidText) => copy_raw_name(name),
         Err(_) => Err(FsError.LimitExceeded),
