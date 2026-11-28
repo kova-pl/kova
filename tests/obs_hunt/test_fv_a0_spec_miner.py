@@ -1,0 +1,125 @@
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+from scripts.obs_hunt.invariant_templates import (
+    DynamicInvariantMiner,
+    FieldSpec,
+    SemanticDim,
+    infer_semantic_dim,
+)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PRELUDE = REPO_ROOT / "std" / "verify" / "keel_prelude.mlw"
+
+
+class PreludeSlotMapSpecTests(unittest.TestCase):
+    def test_slotmap_retirement_and_frame_spec(self):
+        prelude = PRELUDE.read_text(encoding="utf-8")
+        self.assertIn("constant u32_max : int = 4294967295", prelude)
+        self.assertIn("val slot_bump", prelude)
+        self.assertIn("(if h.h_gen = 4294967295 then 0 else h.h_gen + 1)", prelude)
+        self.assertIn("slot_retired result h.h_idx = (h.h_gen = 4294967295)", prelude)
+        self.assertIn("forall i: int. i <> h.h_idx ->", prelude)
+        self.assertIn("Fmap.find i result.slots = Fmap.find i m.slots", prelude)
+
+    @unittest.skipUnless(shutil.which("why3"), "why3 is not available in PATH")
+    def test_prelude_typechecks_with_why3(self):
+        completed = subprocess.run(
+            [shutil.which("why3"), "prove", str(PRELUDE)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"why3 rejected keel_prelude.mlw\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
+
+class InvariantTemplateRegressionTests(unittest.TestCase):
+    def test_paid_dimension_is_money_not_opaque_id(self):
+        self.assertEqual(infer_semantic_dim("a_paid"), SemanticDim.MONEY_AMOUNT)
+        self.assertEqual(infer_semantic_dim("user_id"), SemanticDim.OPAQUE_ID)
+        self.assertEqual(infer_semantic_dim("id"), SemanticDim.OPAQUE_ID)
+
+    def test_t5_requires_an_acyclic_state_graph(self):
+        fields = [
+            FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+        ]
+        miner = DynamicInvariantMiner(min_support=4)
+        acyclic_samples = [
+            {"in": {"state": 0}, "out": {"state": 1}},
+            {"in": {"state": 1}, "out": {"state": 2}},
+            {"in": {"state": 0}, "out": {"state": 2}},
+            {"in": {"state": 1}, "out": {"state": 2}},
+        ]
+        cyclic_samples = [
+            {"in": {"state": 0}, "out": {"state": 1}},
+            {"in": {"state": 1}, "out": {"state": 0}},
+            {"in": {"state": 0}, "out": {"state": 2}},
+            {"in": {"state": 1}, "out": {"state": 2}},
+        ]
+
+        acyclic = miner.mine_postconditions(fields, acyclic_samples)
+        cyclic = miner.mine_postconditions(fields, cyclic_samples)
+
+        t5 = next(invariant for invariant in acyclic if invariant.template_id == "T5_LegalStateDAG")
+        self.assertTrue(t5.check_fn({"state": 0}, {"state": 1}))
+        self.assertFalse(t5.check_fn({"state": 2}, {"state": 0}))
+        self.assertFalse(any(invariant.template_id == "T5_LegalStateDAG" for invariant in cyclic))
+
+    def test_t7_mines_replay_convergence(self):
+        fields = [
+            FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+        ]
+        samples = [
+            {"in": {"request_id": 100, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 100, "state": 1}, "out": {"state": 1}},
+            {"in": {"request_id": 200, "state": 0}, "out": {"state": 2}},
+            {"in": {"request_id": 200, "state": 2}, "out": {"state": 2}},
+            {"in": {"request_id": 300, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 300, "state": 1}, "out": {"state": 1}},
+        ]
+
+        mined = DynamicInvariantMiner(min_support=6).mine_postconditions(fields, samples)
+
+        t7 = next(invariant for invariant in mined if invariant.template_id.startswith("T7"))
+        self.assertEqual(t7.keel_expr, "res.state == state")
+        self.assertTrue(t7.check_fn({"state": 1}, {"state": 1}))
+        self.assertFalse(t7.check_fn({"state": 1}, {"state": 2}))
+        self.assertNotIn("request_id", t7.keel_expr)
+
+    def test_t10_guards_generation_match_by_slot_occupancy(self):
+        fields = [
+            FieldSpec("handle_gen", SemanticDim.HANDLE_GEN, "in"),
+            FieldSpec("slot_gen", SemanticDim.HANDLE_GEN, "in"),
+            FieldSpec("slot_occupied", SemanticDim.QUOTA_COUNT, "in"),
+        ]
+        samples = [
+            {"in": {"handle_gen": 7, "slot_gen": 7, "slot_occupied": 1}, "out": {}},
+            {"in": {"handle_gen": 8, "slot_gen": 8, "slot_occupied": 1}, "out": {}},
+            {"in": {"handle_gen": 6, "slot_gen": 9, "slot_occupied": 0}, "out": {}},
+            {"in": {"handle_gen": 9, "slot_gen": 6, "slot_occupied": 0}, "out": {}},
+        ]
+
+        mined = DynamicInvariantMiner(min_support=4).mine_postconditions(fields, samples)
+
+        t10 = next(invariant for invariant in mined if invariant.template_id == "T10_HandleGenMatch")
+        self.assertIn("slot_occupied", t10.keel_expr)
+        self.assertTrue(t10.check_fn(
+            {"handle_gen": 1, "slot_gen": 9, "slot_occupied": 0}, {}))
+        self.assertFalse(t10.check_fn(
+            {"handle_gen": 1, "slot_gen": 9, "slot_occupied": 1}, {}))
+        self.assertTrue(t10.check_fn(
+            {"handle_gen": 9, "slot_gen": 9, "slot_occupied": 1}, {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

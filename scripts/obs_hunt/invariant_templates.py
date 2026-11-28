@@ -99,6 +99,46 @@ def _contains_expression(expr, needle):
     return False
 
 
+def _name_tokens(name):
+    return {token for token in name.lower().replace("-", "_").split("_") if token}
+
+
+def _is_acyclic(edges):
+    nodes = {node for edge in edges for node in edge}
+    incoming = {node: 0 for node in nodes}
+    outgoing = {node: [] for node in nodes}
+    for source, target in edges:
+        outgoing[source].append(target)
+        incoming[target] += 1
+    ready = [node for node in nodes if incoming[node] == 0]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        for target in outgoing[node]:
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                ready.append(target)
+    return visited == len(nodes)
+
+
+def _is_occupancy_name(name):
+    return bool(_name_tokens(name) & {"occupied", "occupancy", "live", "alive", "valid"})
+
+
+def _is_live(value):
+    return value is True or (isinstance(value, int) and value != 0)
+
+
+def _select_occupancy(generation_names, occupancy_names):
+    for generation in generation_names:
+        prefix = generation.lower().split("_", 1)[0]
+        for name in occupancy_names:
+            if name.lower().split("_", 1)[0] == prefix:
+                return name
+    return occupancy_names[0] if occupancy_names else None
+
+
 def establishment_vc(candidate, compiler_vc):
     """Use an independently produced program VC's context to test a conjecture.
 
@@ -144,7 +184,7 @@ def infer_semantic_dim(name: str, explicit: Optional[SemanticDim] = None) -> Sem
     if explicit is not None:
         return explicit
     lower = name.lower()
-    if lower.endswith(("_id", "_uid", "id")):
+    if lower == "id" or lower.endswith(("_id", "_uid")):
         return SemanticDim.OPAQUE_ID
     if any(tok in lower for tok in ("cents", "price", "paid", "voucher", "coupon", "fee", "balance", "refund", "total")):
         return SemanticDim.MONEY_AMOUNT
@@ -375,7 +415,7 @@ class DynamicInvariantMiner:
         if state_ins and state_outs:
             si, so = state_ins[0], state_outs[0]
             observed_edges = {(s["in"][si], s["out"][so]) for s in ok_samples if si in s["in"] and so in s["out"]}
-            if len(observed_edges) >= 2:
+            if len(observed_edges) >= 2 and _is_acyclic(observed_edges):
                 edges_txt = ", ".join(f"{u}->{v}" for u, v in sorted(observed_edges))
                 why_disj = " \\/ ".join(
                     f"(Int64.to_int {si} = {u} /\\ Int64.to_int result.{so} = {v})"
@@ -395,6 +435,76 @@ class DynamicInvariantMiner:
                     check_fn=lambda inp, out, k_in=si, k_out=so, allowed=observed_edges: (
                         (inp[k_in], out[k_out]) in allowed
                     ),
+                ))
+
+        idempotency_tokens = {
+            "idempotency", "idempotent", "request", "req", "dedup", "message",
+            "msg", "operation", "op", "correlation", "key", "token",
+        }
+        opaque_inputs = [
+            f.name for f in fields
+            if f.role in ("in", "pre_state") and f.dim == SemanticDim.OPAQUE_ID
+        ]
+        key_candidates = sorted(
+            dict.fromkeys(opaque_inputs),
+            key=lambda name: (0 if _name_tokens(name) & idempotency_tokens else 1, opaque_inputs.index(name)),
+        )
+        replay_key = None
+        replay_samples = []
+        for key in key_candidates:
+            if not _name_tokens(key) & idempotency_tokens:
+                continue
+            groups: Dict[Any, List[Dict[str, Any]]] = {}
+            for sample in ok_samples:
+                if key in sample["in"]:
+                    groups.setdefault(sample["in"][key], []).append(sample)
+            repeated = [group for group in groups.values() if len(group) > 1]
+            if repeated:
+                replay_key = key
+                replay_samples = [sample for group in repeated for sample in group[1:]]
+                break
+        if replay_key is None:
+            replay_markers = [
+                f.name for f in fields
+                if f.role in ("in", "pre_state")
+                and _name_tokens(f.name) & {"replay", "replayed", "retry", "retried", "attempt", "duplicate"}
+            ]
+            marked = [
+                sample for sample in ok_samples
+                if any(_is_live(sample["in"].get(marker)) for marker in replay_markers)
+            ]
+            if replay_markers and marked:
+                replay_key = replay_markers[0]
+                replay_samples = marked
+        if replay_key is not None and replay_samples:
+            in_dims = {
+                f.name: f.dim for f in fields
+                if f.role in ("in", "pre_state") and f.dim != SemanticDim.OPAQUE_ID
+            }
+            convergent_fields = list(dict.fromkeys(
+                f.name for f in fields
+                if f.role in ("out", "post_state")
+                and f.name in in_dims
+                and f.dim == in_dims[f.name]
+                and f.dim != SemanticDim.OPAQUE_ID
+            ))
+            for name in convergent_fields:
+                rows = [
+                    (sample["in"][name], sample["out"][name])
+                    for sample in replay_samples
+                    if name in sample["in"] and name in sample["out"]
+                ]
+                if len(rows) != len(replay_samples) or not all(source == result for source, result in rows):
+                    continue
+                discovered.append(MinedInvariant(
+                    template_id="T7_IdempotentReplay",
+                    domain="state",
+                    expl_tag=f"idempotent_replay_{name}",
+                    keel_expr=f"res.{name} == {name}",
+                    whyml_expr=f"Int64.to_int result.{name} = Int64.to_int {name}",
+                    expr=["eq", _out(name), _in(name)],
+                    priority=86,
+                    check_fn=lambda inp, out, key=name: out[key] == inp[key],
                 ))
 
         err_samples = [s for s in samples if s.get("status") == "Err"]
@@ -456,31 +566,108 @@ class DynamicInvariantMiner:
 
         hgen_ins = in_by_dim.get(SemanticDim.HANDLE_GEN, [])
         hgen_outs = out_by_dim.get(SemanticDim.HANDLE_GEN, [])
+        occupancy_ins = [
+            f.name for f in fields
+            if f.role in ("in", "pre_state") and _is_occupancy_name(f.name)
+        ]
+        occupancy_outs = [
+            f.name for f in fields
+            if f.role in ("out", "post_state") and _is_occupancy_name(f.name)
+        ]
         if len(hgen_ins) >= 2:
             ha, hb = hgen_ins[0], hgen_ins[1]
-            if all(s["in"][ha] == s["in"][hb] for s in ok_samples):
+            occ = _select_occupancy((ha, hb), occupancy_ins)
+            occ_section = "in"
+            if occ is None:
+                occ = _select_occupancy((ha, hb), occupancy_outs)
+                occ_section = "out"
+            eligible = [
+                sample for sample in ok_samples
+                if ha in sample["in"] and hb in sample["in"]
+                and (occ is None or occ in sample[occ_section])
+            ]
+            live = [
+                sample for sample in eligible
+                if occ is None or _is_live(sample[occ_section][occ])
+            ]
+
+            def handle_gen_match(inp, out, left=ha, right=hb, occupancy=occ, section=occ_section):
+                if occupancy is not None and _is_live((inp if section == "in" else out).get(occupancy)):
+                    return inp[left] == inp[right]
+                return occupancy is not None or inp[left] == inp[right]
+
+            if live and all(sample["in"][ha] == sample["in"][hb] for sample in live):
+                if occ is None:
+                    keel_expr = f"{ha} == {hb}"
+                    whyml_expr = f"Int64.to_int {ha} = Int64.to_int {hb}"
+                    expr = ["eq", _in(ha), _in(hb)]
+                else:
+                    access = _in if occ_section == "in" else _out
+                    prefix = "" if occ_section == "in" else "result."
+                    keel_expr = f"{occ} == 0 || {ha} == {hb}" if occ_section == "in" else f"res.{occ} == 0 || {ha} == {hb}"
+                    whyml_expr = (
+                        f"Int64.to_int {prefix}{occ} = 0 \\/ "
+                        f"Int64.to_int {ha} = Int64.to_int {hb}"
+                    )
+                    expr = ["or", ["eq", access(occ), _integer(0)], ["eq", _in(ha), _in(hb)]]
                 discovered.append(MinedInvariant(
                     template_id="T10_HandleGenMatch",
                     domain="collection",
-                    expl_tag=f"handle_gen_match_{ha}_{hb}",
-                    keel_expr=f"{ha} == {hb}",
-                    whyml_expr=f"Int64.to_int {ha} = Int64.to_int {hb}",
-                    expr=["eq", _in(ha), _in(hb)],
+                    expl_tag=f"handle_gen_match_{ha}_{hb}" + (f"_when_{occ}" if occ else ""),
+                    keel_expr=keel_expr,
+                    whyml_expr=whyml_expr,
+                    expr=expr,
                     priority=89,
-                    check_fn=lambda inp, out, a=ha, b=hb: inp[a] == inp[b],
+                    check_fn=handle_gen_match,
                 ))
         elif hgen_ins and hgen_outs:
             hi, ho = hgen_ins[0], hgen_outs[0]
-            if all(s["out"][ho] >= s["in"][hi] for s in ok_samples):
+            occ = _select_occupancy((ho,), occupancy_outs)
+            occ_section = "out"
+            if occ is None:
+                occ = _select_occupancy((ho,), occupancy_ins)
+                occ_section = "in"
+            eligible = [
+                sample for sample in ok_samples
+                if hi in sample["in"] and ho in sample["out"]
+                and (occ is None or occ in sample[occ_section])
+            ]
+            live = [
+                sample for sample in eligible
+                if occ is None or _is_live(sample[occ_section][occ])
+            ]
+
+            def handle_gen_monotonic(inp, out, source=hi, target=ho, occupancy=occ, section=occ_section):
+                if occupancy is not None and _is_live((inp if section == "in" else out).get(occupancy)):
+                    return out[target] >= inp[source]
+                return occupancy is not None or out[target] >= inp[source]
+
+            if live and all(sample["out"][ho] >= sample["in"][hi] for sample in live):
+                if occ is None:
+                    keel_expr = f"res.{ho} >= {hi}"
+                    whyml_expr = f"Int64.to_int result.{ho} >= Int64.to_int {hi}"
+                    expr = ["le", _in(hi), _out(ho)]
+                else:
+                    access = _in if occ_section == "in" else _out
+                    prefix = "" if occ_section == "in" else "result."
+                    keel_expr = (
+                        f"{occ} == 0 || res.{ho} >= {hi}"
+                        if occ_section == "in" else f"res.{occ} == 0 || res.{ho} >= {hi}"
+                    )
+                    whyml_expr = (
+                        f"Int64.to_int {prefix}{occ} = 0 \\/ "
+                        f"Int64.to_int result.{ho} >= Int64.to_int {hi}"
+                    )
+                    expr = ["or", ["eq", access(occ), _integer(0)], ["le", _in(hi), _out(ho)]]
                 discovered.append(MinedInvariant(
                     template_id="T10_HandleGenMonotonic",
                     domain="collection",
-                    expl_tag=f"handle_gen_mono_{ho}",
-                    keel_expr=f"res.{ho} >= {hi}",
-                    whyml_expr=f"Int64.to_int result.{ho} >= Int64.to_int {hi}",
-                    expr=["le", _in(hi), _out(ho)],
+                    expl_tag=f"handle_gen_mono_{ho}" + (f"_when_{occ}" if occ else ""),
+                    keel_expr=keel_expr,
+                    whyml_expr=whyml_expr,
+                    expr=expr,
                     priority=87,
-                    check_fn=lambda inp, out, ki=hi, ko=ho: out[ko] >= inp[ki],
+                    check_fn=handle_gen_monotonic,
                 ))
 
         # ── Domain D: Version / Epoch Monotonicity (T12) ──────────────────────
@@ -518,7 +705,6 @@ class DynamicInvariantMiner:
                 or any(not isinstance(ref, str) or not ref for ref in event_ids)
                 or len(set(event_ids)) != len(event_ids)):
             raise ValueError("each sample needs a unique event ID and capture provenance")
-        fields = [f for f in fields if f.dim != SemanticDim.OPAQUE_ID]
         samples = [
             {
                 "status": sample.get("status", "Ok"),
