@@ -517,11 +517,7 @@ class McpServer:
                 result = self.engine.run(record)
             except Exception as error:  # pragma: no cover - defensive boundary
                 self._log_exception(f"tool execution failed: {error}")
-                result = self.engine.internal_error(record.request)
-                with self.engine.lock:
-                    record.result = copy.deepcopy(result)
-                    if record.state != "cancelled":
-                        record.state = "completed"
+                result = self.engine.complete_internal_error(record)
         finally:
             if rpc_key_value is not None:
                 with self.rpc_lock:

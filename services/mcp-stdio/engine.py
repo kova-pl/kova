@@ -707,6 +707,13 @@ class CompilerQueryEngine:
         record.result = result
         return result
 
+    def complete_internal_error(self, record: OperationRecord) -> dict[str, Any]:
+        """Finalize an unexpected failure using the normal cancellation rules."""
+
+        with self.lock:
+            result = self._error(record.request, "E_INTERNAL", details=None)
+            return copy.deepcopy(self._complete(record, result))
+
     def run_tool_call(self, request: Any, *, delay_ms: int | None = None) -> dict[str, Any]:
         """Convenience path used for synchronous tools such as ``cancel``."""
 
@@ -841,10 +848,6 @@ class CompilerQueryEngine:
             revision=snapshot["revision"] if snapshot is not None else None,
             published_revision=published_revision,
         )
-
-    def internal_error(self, request: Any) -> dict[str, Any]:
-        with self.lock:
-            return self._error(request, "E_INTERNAL", details=None)
 
     def request_error(
         self,
