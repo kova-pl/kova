@@ -39,6 +39,12 @@ enum class StepKind : uint8_t {
     CompileBench,
     GenerateDocs,
     Aggregate,
+    SystemCommand,
+};
+
+struct NativeSource {
+    LazyPath path;
+    std::vector<std::string> flags;
 };
 
 struct BuildStep {
@@ -56,6 +62,9 @@ struct BuildStep {
     std::map<std::string, LazyPath> modules{};
     std::map<std::string, std::string> generated_files{};
     std::map<std::string, std::string> package_dependencies{};
+    std::vector<NativeSource> native_sources{};
+    std::vector<LazyPath> include_paths{};
+    std::vector<std::string> system_libraries{};
 };
 
 // Sealed Step DAG engine (`std.build` / `BuildEvalDomain`) with cycle detection,
@@ -71,6 +80,9 @@ public:
     void add_module(StepId id, std::string alias, const LazyPath& path);
     void add_file(StepId id, const LazyPath& path, std::string bytes);
     void add_package_dependency(StepId id, std::string alias, std::string package);
+    void add_native_source(StepId id, const LazyPath& path, const std::vector<std::string>& flags);
+    void add_include_path(StepId id, const LazyPath& path);
+    void link_system_library(StepId id, std::string name);
 
     // Validates: no cycles, no install path conflicts, and Install cannot depend on UpdateSourceFiles.
     [[nodiscard]] bool validate(std::string& err) const;
@@ -103,7 +115,10 @@ struct BuildEvalResult {
     StepId default_target = kInvalidStep;
     std::string entry_source;
     std::map<std::string, StepId> targets;
+    StepId entry_step = kInvalidStep;
 };
+
+[[nodiscard]] bool valid_system_library(std::string_view name);
 
 // Executes a finite allowlist of build graph operations against in-memory inputs.
 struct BuildEvalDomain {

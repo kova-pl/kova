@@ -187,6 +187,29 @@ void StepDag::add_package_dependency(StepId id, std::string alias, std::string p
     if (!inserted && found->second != package) wiring_error_ = "conflicting package dependency on build step";
 }
 
+void StepDag::add_native_source(StepId id, const LazyPath& path, const std::vector<std::string>& flags) {
+    consume_lazy_path(id, path);
+    if (id < steps_.size()) steps_[id].native_sources.push_back({path, flags});
+}
+
+void StepDag::add_include_path(StepId id, const LazyPath& path) {
+    consume_lazy_path(id, path);
+    if (id < steps_.size()) steps_[id].include_paths.push_back(path);
+}
+
+bool valid_system_library(std::string_view name) {
+    if (name.starts_with("framework:")) name.remove_prefix(10);
+    else if (name.ends_with(".framework")) name.remove_suffix(10);
+    return !name.empty() && name.front() != '-' && std::ranges::all_of(name, [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '-' || c == '+' || c == '.';
+    });
+}
+
+void StepDag::link_system_library(StepId id, std::string name) {
+    if (id >= steps_.size() || !valid_system_library(name)) wiring_error_ = "invalid system library";
+    else steps_[id].system_libraries.push_back(std::move(name));
+}
+
 bool StepDag::validate(std::string& err) const {
     err = wiring_error_;
     if (!err.empty()) return false;
@@ -315,7 +338,8 @@ struct BuilderHandle {};
 struct OptionsHandle { size_t index; };
 struct PackageHandle { std::string name; };
 using Value = std::variant<std::monostate, bool, int64_t, std::string, EnumOptionValue, LazyPath,
-                           StepId, TargetTriple, BuilderHandle, OptionsHandle, PackageHandle>;
+                           StepId, TargetTriple, BuilderHandle, OptionsHandle, PackageHandle,
+                           std::vector<std::string>, std::vector<LazyPath>>;
 
 constexpr size_t kMaxBuildSource = 256 * 1024;
 constexpr size_t kMaxDepth = 128;
@@ -382,7 +406,7 @@ bool build_method(std::string_view method) {
         "add_update_source_files", "install_artifact", "add_install_file", "step",
         "default_step", "depend_on", "emitted_bin", "add_file_arg", "add_arg", "add_output_file",
         "add_generated_module", "add_options", "add", "dependency", "build_dependency", "dev_dependency",
-        "add_dep",
+        "add_dep", "add_c_source_files", "add_include_path", "link_system_library", "add_system_cmd",
     };
     return methods.contains(method);
 }
@@ -458,6 +482,9 @@ public:
         if (result_.default_target == kInvalidStep && first_compile_ != kInvalidStep) {
             result_.default_target = first_compile_;
         }
+        if (result_.default_target == kInvalidStep && result_.entry_step != kInvalidStep) {
+            result_.default_target = result_.entry_step;
+        }
         return dag_.validate(err_);
     }
 
@@ -499,6 +526,7 @@ private:
                          std::holds_alternative<StringExpr>(node) || std::holds_alternative<VoidExpr>(node) ||
                          std::holds_alternative<IdentExpr>(node) || std::holds_alternative<FieldExpr>(node) ||
                          std::holds_alternative<IndexExpr>(node) || std::holds_alternative<IfExpr>(node) ||
+                         std::holds_alternative<ArrayLitExpr>(node) ||
                          std::holds_alternative<UnaryExpr>(node) || std::holds_alternative<BinaryExpr>(node) ||
                          std::holds_alternative<InferredVariantExpr>(node))) {
                 return fail(expression.span, "expression is outside the build domain");
@@ -562,6 +590,23 @@ private:
         const auto span = expression.span;
         if (depth > kMaxDepth) return reject(span, "expression nesting limit exceeded");
         if (const auto* string = std::get_if<StringExpr>(&node)) return decode_string_literal(string->text);
+        if (const auto* array = std::get_if<ArrayLitExpr>(&node)) {
+            std::vector<std::string> strings;
+            std::vector<LazyPath> paths;
+            if (array->reflected_fields || array->elems.size() > 256) return reject(span, "invalid build list");
+            for (auto item : array->elems) {
+                auto value = eval(item, depth + 1);
+                if (!value) return std::nullopt;
+                if (auto* str = std::get_if<std::string>(&*value); str && paths.empty()) {
+                    if (str->find('\0') != std::string::npos) return reject(span, "NUL in build list");
+                    strings.push_back(std::move(*str));
+                } else if (auto* path = std::get_if<LazyPath>(&*value); path && strings.empty()) {
+                    paths.push_back(std::move(*path));
+                } else return reject(span, "expected a list of Strings or LazyPaths");
+            }
+            if (!paths.empty()) return paths;
+            return strings;
+        }
         if (const auto* boolean = std::get_if<BoolExpr>(&node)) return boolean->value;
         if (const auto* number = std::get_if<IntExpr>(&node)) return integer(number->text, false, span);
         if (const auto* tag = std::get_if<InferredVariantExpr>(&node)) return EnumOptionValue{tag->name};
@@ -731,6 +776,10 @@ private:
                            (kind == StepKind::CompileLib ? ".a" : "");
         if (first_compile_ == kInvalidStep && (kind == StepKind::CompileExe || kind == StepKind::CompileLib)) {
             first_compile_ = static_cast<StepId>(dag_.steps().size());
+            result_.entry_step = first_compile_;
+            result_.entry_source = root.rel_path;
+        } else if (result_.entry_step == kInvalidStep) {
+            result_.entry_step = static_cast<StepId>(dag_.steps().size());
             result_.entry_source = root.rel_path;
         }
         for (const auto& [alias, dep] : manifest_.deps) node.package_dependencies.emplace(alias, dep.package);
@@ -748,6 +797,7 @@ private:
         if ((node.kind == StepKind::CompileExe && !installed_exe_) ||
             (node.kind == StepKind::CompileLib && !installed_lib_ && !installed_exe_)) {
             result_.entry_source = node.inputs.front().rel_path;
+            result_.entry_step = artifact;
             installed_exe_ = node.kind == StepKind::CompileExe;
             installed_lib_ = node.kind == StepKind::CompileLib;
         }
@@ -810,6 +860,16 @@ private:
             dag_.consume_lazy_path(run, command);
             return run;
         }
+        if (name == "add_system_cmd" && args.size() == 1) {
+            const auto* argv = arg<std::vector<std::string>>(args, 0);
+            if (!argv || argv->empty() || argv->front().empty())
+                return reject(span, "expected a nonempty command argv");
+            if (std::ranges::find(manifest_.capabilities, "proc") == manifest_.capabilities.end())
+                return reject(span, "add_system_cmd requires the .proc capability in keel.mod");
+            const auto run = step("system:" + std::to_string(dag_.steps().size()), StepKind::SystemCommand, {}, true);
+            for (const auto& token : *argv) dag_.add_arg(run, token);
+            return run;
+        }
         if (name == "add_write_files" && args.empty()) {
             return step("write:" + std::to_string(dag_.steps().size()), StepKind::WriteFiles);
         }
@@ -862,17 +922,42 @@ private:
             return LazyPath{id, dag_.steps()[id].output_path, true};
         }
         const auto* text = arg<std::string>(args, 0);
-        if (method == "add_arg" && kind == StepKind::Run && args.size() == 1 && text) {
+        if (method == "add_c_source_files" && is_compile(kind) && args.size() == 2) {
+            const auto* paths = arg<std::vector<LazyPath>>(args, 0);
+            const auto* flags = arg<std::vector<std::string>>(args, 1);
+            const auto* empty = arg<std::vector<std::string>>(args, 0);
+            if (!flags || (!paths && (!empty || !empty->empty())))
+                return reject(span, "expected native source LazyPaths and String flags");
+            if (!paths) return Value{};
+            for (const auto& path : *paths) {
+                const auto ext = fs::path(path.rel_path).extension();
+                if (ext != ".c" && ext != ".cpp" && ext != ".cc" && ext != ".mm" && ext != ".m")
+                    return reject(span, "unsupported native source extension in " + path.rel_path);
+                dag_.add_native_source(id, path, *flags);
+            }
+            return Value{};
+        }
+        if (method == "add_include_path" && is_compile(kind) && args.size() == 1 && arg<LazyPath>(args, 0)) {
+            dag_.add_include_path(id, *arg<LazyPath>(args, 0));
+            return Value{};
+        }
+        if (method == "link_system_library" && is_compile(kind) && args.size() == 1 && text) {
+            if (!valid_system_library(*text)) return reject(span, "invalid system library name");
+            dag_.link_system_library(id, *text);
+            return Value{};
+        }
+        const bool command_step = kind == StepKind::Run || kind == StepKind::SystemCommand;
+        if (method == "add_arg" && command_step && args.size() == 1 && text && text->find('\0') == std::string::npos) {
             dag_.add_arg(id, *text);
             return Value{};
         }
-        if (method == "add_file_arg" && kind == StepKind::Run && args.size() == 1 && arg<LazyPath>(args, 0)) {
+        if (method == "add_file_arg" && command_step && args.size() == 1 && arg<LazyPath>(args, 0)) {
             const auto& input = *arg<LazyPath>(args, 0);
             dag_.consume_lazy_path(id, input);
             dag_.add_arg(id, input.rel_path);
             return Value{};
         }
-        if (method == "add_output_file" && kind == StepKind::Run && args.size() == 1 && text) {
+        if (method == "add_output_file" && command_step && args.size() == 1 && text) {
             if (auto relative = build_path(*text)) {
                 (void)dag_.set_cacheable(id);
                 auto generated = dag_.make_generated_output(id, ".keel-cache/gen/" + std::to_string(id) + "/" + *relative);

@@ -732,6 +732,30 @@ void test_build_graph() {
     check(dag.steps()[0].target != "wasm32-wasi-none" && dag.steps()[1].target == "wasm32-wasi-none",
           "legacy evaluator uses the native build host for tools during cross builds");
 
+    auto native_mod = mod;
+    native_mod.capabilities.push_back("proc");
+    check(evaluate_build_keel(R"(pub fn build(mut b: Build) -> void {
+        let codegen = b.add_system_cmd(["generator", "two words"])
+        let generated = codegen.add_output_file("generated.cc")
+        let lib = b.add_lib("codec", b.path("src/lib.keel"))
+        lib.add_c_source_files([b.path("native/decode.c"), generated], ["-DTEST=1"])
+        lib.add_include_path(b.path("headers"))
+        lib.link_system_library("z")
+        lib.link_system_library("framework:Foundation")
+    })", native_mod, "aarch64-macos-none", dag, options, result, err), err);
+    const auto& native = dag.steps()[result.entry_step];
+    check(native.kind == StepKind::CompileLib && native.native_sources.size() == 2 &&
+          native.native_sources[1].flags == std::vector<std::string>{"-DTEST=1"} &&
+          native.include_paths.front().rel_path == "headers" &&
+          native.system_libraries == std::vector<std::string>{"z", "framework:Foundation"} &&
+          dag.prune_and_schedule(result.default_target) == std::vector<StepId>{0, 1} &&
+          dag.steps()[0].kind == StepKind::SystemCommand && dag.steps()[0].args[1] == "two words",
+          "native artifact methods record ordered inputs, flags, libraries and codegen dependencies");
+    check(!evaluate_build_keel(R"(pub fn build(mut b: Build) -> void {
+        b.add_system_cmd(["generator"])
+    })", mod, "aarch64-macos-none", dag, options, result, err) &&
+          err.find(".proc") != std::string::npos, "host command requires manifest permission");
+
     TempDir tmp;
     write_file(tmp.path / "src/main.keel", "");
     write_file(tmp.path / "src/lib.keel", "");
