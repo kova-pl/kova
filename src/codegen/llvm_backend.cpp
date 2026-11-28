@@ -12,6 +12,7 @@
 #include "../driver/c_interop.hpp"
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include "keel/ir/analysis.hpp"
@@ -5262,7 +5263,15 @@ std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
     std::string line;
     while (std::getline(input, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) libraries.push_back(std::move(line));
+        if (line.empty()) continue;
+        if (line.front() == '"') {
+            std::istringstream entry(line);
+            std::string argument;
+            if (!(entry >> std::quoted(argument))) return {};
+            libraries.push_back(std::move(argument));
+        } else {
+            libraries.push_back(std::move(line));
+        }
     }
     return libraries;
 }
