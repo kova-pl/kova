@@ -1601,6 +1601,38 @@ fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: 
     check_call_effects(st, pos, name, effects - effects % 2)
 }
 
+extern "c" fn keel_host_frontend_builtin_fallback(name: String)
+
+fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
+    return str_eq(name, "assert") || str_eq(name, "assert_msg") || is_integer_operation(name) ||
+        (type_args == 0 && (str_eq(name, "assert_eq") || str_eq(name, "eprintln")))
+}
+
+fn frontend_shadowed_builtins(st: CompilerState) -> String {
+    let names = svec_new()
+    collect_shadowed_builtins(st.fn_names, names)
+    collect_shadowed_builtins(st.fn_template_names, names)
+    return bmeta_cache_quoted(names)
+}
+
+fn collect_shadowed_builtins(table: i64, names: i64) {
+    let mut i = 0
+    while i < svec_len(table) {
+        let name = svec_get(table, i)
+        if (has_builtin_call_fallback(name, 0) || str_eq(name, "freeze")) &&
+            find_member_name(names, name) < 0 {
+            let _name = svec_push(names, name)
+        }
+        i += 1
+    }
+}
+
+fn note_builtin_call_fallback(st: CompilerState, name: String) {
+    if read_state_cell(st.frontend_caching) != 0 {
+        unsafe { keel_host_frontend_builtin_fallback(name) }
+    }
+}
+
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool) -> String {
     if str_eq(package_name(st, pos), "std.sync") && str_starts_with(name, "__keel_channel_") {
         return parse_channel_slot_call(st, pos, name, type_args)
@@ -1629,6 +1661,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     let template: i64 = lookup_function_template(st, name)
     if str_eq(name, "freeze") && template == 0 && type_args == 0 && lookup_fn(st, name) < 0 &&
         lookup_aggregate_template(st, "MutIsland") != 0 {
+        note_builtin_call_fallback(st, name)
         return parse_island_freeze(st, pos)
     }
     if template != 0 {
@@ -1638,16 +1671,13 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if type_args != 0 {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     }
-    if id < 0 && (str_eq(name, "assert") || str_eq(name, "assert_msg")) {
-        return parse_assertion(st, pos, name, operands)
-    }
-    if id < 0 && type_args == 0 && str_eq(name, "assert_eq") {
-        return parse_builtin_assert_eq(st, pos)
-    }
-    if id < 0 && type_args == 0 && str_eq(name, "eprintln") {
-        return parse_builtin_eprintln(st, pos)
-    }
-    if id < 0 && is_integer_operation(name) {
+    if id < 0 && has_builtin_call_fallback(name, type_args) {
+        note_builtin_call_fallback(st, name)
+        if str_eq(name, "assert") || str_eq(name, "assert_msg") {
+            return parse_assertion(st, pos, name, operands)
+        }
+        if str_eq(name, "assert_eq") { return parse_builtin_assert_eq(st, pos) }
+        if str_eq(name, "eprintln") { return parse_builtin_eprintln(st, pos) }
         return parse_integer_operation(st, pos, name, operands)
     }
     let mut params: i64 = 0

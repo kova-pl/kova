@@ -407,6 +407,38 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["kir_deserialize_us"] == 0, (timings, trace)
 
 
+def test_package_patch_builtin_shadowing(work, env):
+    root = work / "builtin-shadowing"
+    write(root / "keel.mod", '.{ name: "builtin_shadowing", }\n')
+    write(root / "src/main.keel", """
+package builtin_shadowing
+import caller
+import sibling
+fn main() -> i64 { return caller_value() + sibling_value() }
+""")
+    caller = root / "src/caller/caller.keel"
+    sibling = root / "src/sibling/sibling.keel"
+    write(caller, "package caller\npub fn caller_value() -> i64 { return 1 }\n")
+    write(sibling, """
+package sibling
+fn assert(value: bool) -> i64 { return if value { 2 } else { 0 } }
+pub fn sibling_value() -> i64 { return assert(true) }
+""")
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
+    command = [compiler, "build", root, "--format=json"]
+    run(command, work, env)
+    write(caller, caller.read_text().replace("return 1", "assert(true)\n    return 1"))
+    write(sibling, sibling.read_text().replace("{ 2 }", "{ 3 }"))
+
+    warm = run(command, work, env, expect=1)
+    cold = run(command, work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    assert "package patch candidate: caller" in warm.stderr, warm.stderr
+    assert "package patch candidate: sibling" in warm.stderr, warm.stderr
+    assert "program-wide declaration shadows builtin assert" in warm.stderr, warm.stderr
+    assert warm.stdout == cold.stdout, (warm.stdout, cold.stdout)
+    assert '"E0211"' in warm.stdout, warm.stdout
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -419,3 +451,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)
     test_incremental_package_cache(work, env)
+    test_package_patch_builtin_shadowing(work, env)

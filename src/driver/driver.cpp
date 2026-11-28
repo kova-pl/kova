@@ -3062,6 +3062,7 @@ struct FrontendCacheEntry {
     std::vector<std::pair<std::string, std::string>> files;
     std::vector<std::string> loaded;
     std::vector<FrontendCachePackage> packages;
+    std::vector<std::string> shadowed_builtins;
     std::string kir_digest;
     std::string kir;
     bool patchable = true;
@@ -3107,6 +3108,7 @@ struct FrontendCacheSession {
     int mode = 0;  // 0 = miss, 1 = whole KIR available, 2 = package patch
     std::vector<FrontendPatch> patches;
     size_t next_patch = 0;
+    bool patch_used_shadowed_builtin = false;
     uint64_t whole_hits = 0;
     uint64_t patch_hits = 0;
     uint64_t package_hits = 0;
@@ -3799,7 +3801,14 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
     }
     out += "],\"patchable\":";
     out += entry.patchable ? "1" : "0";
-    out += ",\"packages\":[";
+    out += ",\"shadowed_builtins\":[";
+    first = true;
+    for (const auto& name : entry.shadowed_builtins) {
+        if (!first) out.push_back(',');
+        first = false;
+        render_json_string(out, name);
+    }
+    out += "],\"packages\":[";
     first = true;
     for (const auto& package : entry.packages) {
         if (!first) out.push_back(',');
@@ -3851,7 +3860,10 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
         }
         entry.key = root.at("key").text();
         entry.kir_digest = root.at("kir").text();
-        entry.patchable = root.at("patchable").number<int64_t>().value_or(0) == 1;
+        const auto& shadowed_builtins = root.at("shadowed_builtins");
+        entry.patchable = std::holds_alternative<sema::Json::Array>(shadowed_builtins.value) &&
+            root.at("patchable").number<int64_t>().value_or(0) == 1;
+        entry.shadowed_builtins = json_strings(shadowed_builtins);
         entry.loaded = json_strings(root.at("loaded"));
         if (entry.loaded.empty()) return false;
         for (const auto& item : root.at("files").items())
@@ -4813,7 +4825,7 @@ bool store_frontend_package(const char* name, const char* files_json,
     return true;
 }
 
-bool store_frontend_session(std::string_view kir, bool patchable) {
+bool store_frontend_session(std::string_view kir, bool patchable, const char* shadowed_builtins) {
     if (!frontend_session || !frontend_session->cacheable || frontend_session->mode == 1) return false;
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&](const char* label) {
@@ -4825,6 +4837,11 @@ bool store_frontend_session(std::string_view kir, bool patchable) {
     };
     FrontendCacheEntry entry;
     entry.patchable = patchable && !kir.contains("\n; @file ");
+    try {
+        entry.shadowed_builtins = json_strings(sema::JsonReader(shadowed_builtins).read());
+    } catch (const std::exception&) {
+        return false;
+    }
     for (const auto& path : frontend_session->project->loaded_paths) {
         const auto found = frontend_session->source_ids.find(path);
         if (found == frontend_session->source_ids.end()) return false;
@@ -4860,6 +4877,7 @@ int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json
     if (!frontend_session || frontend_session->mode != 2 || !frontend_session->base_valid)
         return 0;
     auto& session = *frontend_session;
+    if (session.patch_used_shadowed_builtin) return 0;
     // A partial frontend can omit imports represented by cached metadata.
     // Resolve the full import graph again whenever it can affect native linkage.
     const auto native_path = [&](const std::string& path) {
@@ -5186,9 +5204,20 @@ extern "C" void keel_host_frontend_record_surface(const char* file, const char* 
     }
 }
 
-extern "C" int64_t keel_host_frontend_store(const char* kir, int64_t patchable) {
-    if (!kir) return 0;
-    return store_frontend_session(kir, patchable != 0) ? 1 : 0;
+extern "C" int64_t keel_host_frontend_store(const char* kir, int64_t patchable,
+                                            const char* shadowed_builtins) {
+    if (!kir || !shadowed_builtins) return 0;
+    return store_frontend_session(kir, patchable != 0, shadowed_builtins) ? 1 : 0;
+}
+
+extern "C" void keel_host_frontend_builtin_fallback(const char* name) {
+    if (!frontend_session || frontend_session->mode != 2) return;
+    auto& session = *frontend_session;
+    if (std::ranges::find(session.base.shadowed_builtins, std::string_view(name)) !=
+        session.base.shadowed_builtins.end()) {
+        frontend_debug(std::string("patch: program-wide declaration shadows builtin ") + name);
+        session.patch_used_shadowed_builtin = true;
+    }
 }
 
 extern "C" int64_t keel_host_frontend_store_package(const char* name, const char* files_json,
