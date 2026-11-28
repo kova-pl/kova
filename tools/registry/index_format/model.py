@@ -23,6 +23,8 @@ _FEATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$", re.ASCII)
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,255}$", re.ASCII)
 _SHA256_RE = re.compile(r"^(?:sha256:)?([0-9a-fA-F]{64})$", re.ASCII)
 _GIT_REVISION_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.ASCII)
+_BAD_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})", re.ASCII)
+_PERCENT_CONTROL_RE = re.compile(r"%(?:0[0-9A-Fa-f]|1[0-9A-Fa-f]|7[Ff])", re.ASCII)
 _MAX_URL_LENGTH = 2048
 _MAX_YANK_REASON_LENGTH = 1024
 
@@ -141,6 +143,15 @@ def _list(value: Any, path: str) -> list[Any]:
     return value
 
 
+def _collection(value: Any, path: str, noun: str) -> tuple[Any, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Iterable):
+        raise _fail(f"expected a collection of {noun}", path, "invalid_type")
+    try:
+        return tuple(value)
+    except TypeError as error:
+        raise _fail(f"expected a collection of {noun}", path, "invalid_type") from error
+
+
 def validate_package_name(name: str, *, path: str = "name") -> str:
     _string(name, path, "invalid_package_name")
     if name == "_" or _PACKAGE_NAME_RE.fullmatch(name) is None:
@@ -245,6 +256,18 @@ def validate_source(source: Source, *, path: str = "source") -> Source:
             path + ".url",
             "invalid_source",
         )
+    if _BAD_PERCENT_ESCAPE_RE.search(url):
+        raise _fail(
+            "source URL contains an invalid percent escape",
+            path + ".url",
+            "invalid_source",
+        )
+    if _PERCENT_CONTROL_RE.search(url):
+        raise _fail(
+            "source URL contains a percent-encoded control character",
+            path + ".url",
+            "invalid_source",
+        )
     try:
         parsed = urlsplit(url)
         hostname = parsed.hostname
@@ -324,7 +347,8 @@ def validate_dependency(
     ).text
     features: list[str] = []
     seen: set[str] = set()
-    for index, feature in enumerate(dependency.features):
+    values = _collection(dependency.features, path + ".features", "features")
+    for index, feature in enumerate(values):
         feature_path = f"{path}.features[{index}]"
         value = validate_feature_name(feature, path=feature_path)
         if value in seen:
@@ -349,9 +373,11 @@ def validate_dependencies(
         raise _fail("expected a Dependencies value", path, "invalid_type")
     groups: dict[str, tuple[Dependency, ...]] = {}
     for kind in ("normal", "dev", "build"):
-        values = getattr(dependencies, kind)
-        if not isinstance(values, tuple):
-            values = tuple(values)
+        values = _collection(
+            getattr(dependencies, kind),
+            f"{path}.{kind}",
+            f"{kind} dependencies",
+        )
         validated: list[Dependency] = []
         seen_names: set[str] = set()
         for index, dependency in enumerate(values):
@@ -411,7 +437,8 @@ def validate_snapshot(snapshot: Snapshot, *, path: str = "snapshot") -> Snapshot
     epoch = validate_epoch(snapshot.epoch, path=path + ".epoch")
     packages: list[PackageRecord] = []
     versions: set[tuple[str, str]] = set()
-    for index, record in enumerate(snapshot.packages):
+    values = _collection(snapshot.packages, path + ".packages", "package records")
+    for index, record in enumerate(values):
         item = validate_package(record, path=f"{path}.packages[{index}]")
         key = (item.name, item.version)
         if key in versions:
@@ -500,7 +527,7 @@ def source_from_mapping(value: Any, *, path: str = "source") -> Source:
         ),
         revision=(
             _string(obj["revision"], path + ".revision", "invalid_source")
-            if "revision" in obj and obj["revision"] is not None
+            if "revision" in obj
             else None
         ),
     )
@@ -563,9 +590,11 @@ def package_from_mapping(value: Any, *, path: str = "package") -> PackageRecord:
         if "dependencies" in obj
         else Dependencies()
     )
-    reason_value = obj.get("yanked_reason")
-    if reason_value is not None:
-        reason_value = _string(reason_value, path + ".yanked_reason", "invalid_yank_metadata")
+    reason_value = (
+        _string(obj["yanked_reason"], path + ".yanked_reason", "invalid_yank_metadata")
+        if "yanked_reason" in obj
+        else None
+    )
     record = PackageRecord(
         name=_string(obj["name"], path + ".name", "invalid_package_name"),
         version=_string(obj["version"], path + ".version", "invalid_semver"),
