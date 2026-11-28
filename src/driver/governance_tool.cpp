@@ -11,8 +11,8 @@ namespace keel::driver {
 namespace {
 
 namespace fs = std::filesystem;
-using sema::Json;
-using sema::JsonReader;
+using common::Json;
+using common::JsonReader;
 
 std::string environment(const char* key) {
     const auto* value = std::getenv(key);

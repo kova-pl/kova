@@ -2,12 +2,6 @@
 
 #include "keel/driver/stage1_bridge.hpp"
 
-#if !KEEL_HOST_ONLY
-#include "keel/common/diag.hpp"
-#include "keel/common/source.hpp"
-#include "keel/frontend/formatter.hpp"
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -56,15 +50,6 @@ inline bool read_file(const std::filesystem::path& path, std::string& contents) 
 inline std::optional<std::string> format_source(const std::string& path,
                                                 const std::string& source,
                                                 std::ostream& err) {
-#if !KEEL_HOST_ONLY
-    if (!has_stage1_formatter()) {
-        const SourceFile file(path, source);
-        DiagEngine diagnostics;
-        auto formatted = Formatter::format(file, diagnostics);
-        if (!formatted) diagnostics.emit_human(file, err);
-        return formatted;
-    }
-#endif
     const auto formatted = format_with_stage1(path, source);
     if (!formatted.ok) {
         err << "error: " << formatted.error << '\n';

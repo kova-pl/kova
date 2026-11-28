@@ -85,8 +85,9 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
                       const fs::path& project_root,
                       const build::WasmChunkCompiler& compile, bool app_only,
                       build::WasmStaticManifest* manifest) {
-    build::ActionCache global(build::resolve_global_cache_root());
-    build::ActionCache local(build::resolve_local_cache_root(project_root) / "wasm");
+    const auto zones = build::resolve_cache_zones(project_root);
+    build::ActionCache global(zones.hot_exec);
+    build::ActionCache local(zones.local_cache / "wasm");
     const bool trace = std::getenv("KEEL_DEBUG_WASM_CACHE") != nullptr;
     for (const auto& package : plan.materialized_order()) {
         const auto& chunk = plan.chunks.at(package);
@@ -220,7 +221,7 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, [[maybe_unused]] const bui
             error = "cannot compile bundled `" + name + "` with the Stage-1 frontend";
             return false;
         }
-        sema::TypePool types;
+        kir::TypePool types;
         ir::IrModule module;
         codegen::KirSourceLocationTable locations;
         if (!codegen::deserialize_kir_module(read_wasm_input(kir_path), types, module, error, &locations))
@@ -262,7 +263,7 @@ void build_wasm_trace(const ir::IrModule& program, build::WasmTraceSymbols& symb
     const auto output = opts.output_specified ? fs::path(opts.output_path) : fs::path("a.wasm");
     const auto trace_library = codegen::wasm_runtime_pack(opts.target_triple, "trace", false);
     if (trace_library.empty()) throw std::runtime_error("WASM trace runtime archive is unavailable");
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-trace-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-trace-");
     const auto object = (scratch.path / "trace.o").string();
     const auto baseline = (scratch.path / "baseline.wasm").string();
     auto libraries = opts.extra_libs;
@@ -360,7 +361,7 @@ std::unordered_map<std::string, std::string> prepare_wasm_chunk_abi(
 void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
                         const WasmChunkSymbols& symbols, const fs::path& destination, const fs::path& root,
                         const WasmBaseInputs& base, const Options& opts, codegen::KirModuleContracts effects = {}) {
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-");
     const auto lazy_modules = prepare_wasm_chunk_abi(plan, program, symbols, effects);
     emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
                                                   std::string& bytes, std::string& error) {
@@ -476,7 +477,7 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
         }
     }
 
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule program;
     codegen::KirModuleContracts effects;
     codegen::KirSourceLocationTable locations;
@@ -535,7 +536,7 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
     if (opts.wasm_trace) {
         populate_trace_layout(trace, plan);
         if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
-            const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
+            const ScratchDirectory baseline(build::current_cache_zones().scratch, "keel-wasm-trace-layout-");
             build_wasm_program(plan, program, symbols, baseline.path, trace_root, base, opts, effects);
             measure_trace_layout(trace, plan, baseline.path);
         }
@@ -575,7 +576,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
                            const SourceOverlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
                            const codegen::KirSourceLocationTable* locations = nullptr) {
     const auto snapshot = observation_snapshot(opts.input_path, overlay);
-    const auto sema = sema::JsonReader(snapshot).read();
+    const auto sema = common::JsonReader(snapshot).read();
     for (const auto& diagnostic : sema.at("diagnostics").items())
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
     const auto root = wasm_project_root(opts.input_path, project);
@@ -625,7 +626,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
         const auto specialization = std::string_view(frame.generic_specialization);
         const auto name = specialization.empty() ? std::string_view(frame.symbol)
                                                  : specialization.substr(0, specialization.find('['));
-        const auto symbol = std::ranges::find_if(symbols, [&](const sema::Json& row) {
+        const auto symbol = std::ranges::find_if(symbols, [&](const common::Json& row) {
             if (row.at("kind").text() != "fn") return false;
             if (row.at("qualified_name").text() == frame.symbol) return true;
             if (row.at("name").text() != name) return false;
@@ -673,11 +674,11 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     return passed ? 0 : 1;
 }
 
-build::ProbeScalar probe_scalar(const sema::TypePool& types, sema::SemTypeId id, bool& is_signed) {
-    if (id == sema::kInvalidType) return build::ProbeScalar::unsupported;
-    const auto* primitive = std::get_if<sema::PrimType>(&types.get(id).kind);
+build::ProbeScalar probe_scalar(const kir::TypePool& types, kir::SemTypeId id, bool& is_signed) {
+    if (id == kir::kInvalidType) return build::ProbeScalar::unsupported;
+    const auto* primitive = std::get_if<kir::PrimType>(&types.get(id).kind);
     if (!primitive) return build::ProbeScalar::unsupported;
-    using Kind = sema::PrimType::Kind;
+    using Kind = kir::PrimType::Kind;
     switch (primitive->kind) {
     case Kind::Bool: return build::ProbeScalar::boolean;
     case Kind::U8: case Kind::U16: case Kind::U32: return build::ProbeScalar::integer;
@@ -693,11 +694,11 @@ struct BoundProbeSymbol {
     std::unordered_map<std::string, codegen::ProbeArgument> arguments;
 };
 
-BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePool& types,
+BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const kir::TypePool& types,
                                    std::string target, const std::string& key,
-                                   const sema::Json::Array& declarations) {
+                                   const common::Json::Array& declarations) {
     BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
-    const auto field = [&](std::string name, sema::SemTypeId type, unsigned argument,
+    const auto field = [&](std::string name, kir::SemTypeId type, unsigned argument,
                            std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
         bool is_signed = false;
         const auto scalar = probe_scalar(types, type, is_signed);
@@ -707,12 +708,12 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
     };
     for (unsigned argument = 0; argument < fn.params.size(); ++argument) {
         const auto& parameter = fn.params[argument];
-        if (parameter.type == sema::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
+        if (parameter.type == kir::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
         auto name = std::string_view(parameter.name);
         if (const auto suffix = name.rfind('.'); suffix != name.npos &&
             build::parse_cli_uint(name.substr(suffix + 1))) name = name.substr(0, suffix);
         field(std::string(name), parameter.type, argument, std::nullopt);
-        const auto* structure = std::get_if<sema::StructTypeSem>(&types.get(parameter.type).kind);
+        const auto* structure = std::get_if<kir::StructTypeSem>(&types.get(parameter.type).kind);
         if (!structure || structure->transparent || structure->is_unique || structure->is_view) continue;
         const auto type = std::string_view(structure->name);
         const auto base = type.substr(0, type.find('$'));
@@ -743,7 +744,7 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
                       bool self_link, bool release_symbols) {
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule module;
     codegen::KirModuleContracts contracts;
     codegen::KirSourceLocationTable locations;
@@ -751,19 +752,22 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
     std::string error;
     if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
         throw std::runtime_error(error);
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-observed-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-observed-");
     const auto object = *keep_object ? std::string(keep_object) : (scratch.path / "program.o").string();
     auto link = self_link ? codegen::LlvmBackend::bootstrap_link_libraries() : std::vector<std::string>{};
     std::istringstream requested(libraries);
     for (std::string library; std::getline(requested, library);)
         if (!library.empty()) link.push_back(std::move(library));
 #if defined(__linux__)
-    link.emplace_back("--build-id");
+    link.emplace_back(options.native_linker == build::NativeLinker::Mold ? "-Wl,--build-id" : "--build-id");
 #endif
     codegen::LlvmBackend backend;
-    const codegen::CodegenOptions codegen_options{.opt_level = options.opt_level, .verify_llvm = true,
+    const codegen::CodegenOptions codegen_options{.release_opt = options.release_opt,
+        .opt_level = options.opt_level, .verify_llvm = true,
         .contracts = &contracts, .release_symbols = release_symbols ? codegen::CodegenOptions::ReleaseSymbols::LineTables :
-            codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames};
+            codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames,
+        .linkage = self_link ? codegen::LinkageMode::Static : options.linkage,
+        .use_mold = options.native_linker == build::NativeLinker::Mold};
     if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
         !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
         throw std::runtime_error(error);
@@ -788,12 +792,12 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
         }
         if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
         const auto snapshot = observation_snapshot(input, &overlay);
-        const auto semantic = sema::JsonReader(snapshot).read();
+        const auto semantic = common::JsonReader(snapshot).read();
         const auto& declarations = semantic.at("symbols").items();
         const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
             return item.at("kind").text() == "fn" && item.at("qualified_name").text() == spec->target();
         });
-        sema::TypePool types;
+        kir::TypePool types;
         ir::IrModule module;
         codegen::KirSourceLocationTable locations;
         codegen::KirModuleContracts contracts;
@@ -830,7 +834,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
             return 1;
         }
 
-        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-probe-");
+        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-probe-");
         const auto object = (scratch.path / "probe.o").string();
         const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
         const auto hits_path = (scratch.path / "hits").string();

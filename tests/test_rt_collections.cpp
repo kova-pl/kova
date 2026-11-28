@@ -139,7 +139,7 @@ void test_audit_oom() {
     for (const auto create : {keel_bytes_create, +[](int64_t cap) { return keel_typed_buf_create(8, 8, cap); }}) {
         const AuditBaseline before;
         keel_rt_audit_oom_arm(1);
-        check(keel_rt_audit_oom_hits() == 0 && !create(8) && keel_rt_audit_oom_hits() == 1 &&
+        check(keel_rt_audit_oom_hits() == 0 && !create(32) && keel_rt_audit_oom_hits() == 1 &&
                   keel_rt_audit_alloc_total() == before.attempts + 2, "the second attempt fails payload allocation");
         before.check_live("payload allocation failure rolls back the header");
     }
@@ -339,6 +339,37 @@ void test_bytes_zero_initialized_capacity() {
         check(keel_bytes_at(arena, i) == 0, "grown arena Bytes capacity is zero-initialized");
 }
 
+void test_inline_bytes() {
+    const AuditBaseline baseline;
+    const auto buffer = keel_bytes_create_owned(1);
+    check(buffer && keel_rt_audit_alloc_total() == baseline.attempts + 1 &&
+              address(keel_bytes_inline_address(buffer)) == keel_bytes_data(buffer),
+          "short Bytes allocate their header and payload together");
+    const AuditBaseline before_growth;
+    keel_bytes_data(buffer)[0] = 'x';
+    keel_bytes_commit(buffer, 1);
+    check(keel_bytes_reserve(buffer, 23) && keel_bytes_capacity(buffer) == 24 &&
+              keel_rt_audit_alloc_total() == before_growth.attempts &&
+              address(keel_bytes_inline_address(buffer)) == keel_bytes_data(buffer),
+          "growth up to the inline limit keeps the allocation and address");
+    keel_bytes_data(buffer)[23] = 'y';
+    keel_rt_audit_oom_arm(0);
+    check(!keel_bytes_reserve(buffer, 24) && keel_bytes_capacity(buffer) == 24 &&
+              keel_bytes_len(buffer) == 1 && keel_rt_audit_oom_hits() == 1,
+          "failed spill preserves the inline buffer");
+    before_growth.check_live("failed spill owns no additional storage");
+    keel_rt_audit_oom_disarm();
+    check(keel_bytes_reserve(buffer, 24) &&
+              address(keel_bytes_inline_address(buffer)) != keel_bytes_data(buffer),
+          "growth past the inline limit spills to external storage");
+    keel_bytes_commit(buffer, 25);
+    check(keel_bytes_at(buffer, 0) == 'x' && keel_bytes_at(buffer, 23) == 'y' &&
+              keel_bytes_at(buffer, 24) == 0,
+          "spill preserves raw writes beyond the old length and zeros new storage");
+    keel_bytes_destroy(buffer);
+    baseline.check_live("destroy releases both the spilled payload and inline header");
+}
+
 void test_nested_bytes() {
     const auto heap = keel_bytes_from_str("heap");
     ScopedArena outer;
@@ -389,15 +420,13 @@ void test_owned_bytes_in_scoped_arena() {
         };
 
         for (const auto make : create) {
-            for (int64_t fail_after : {0, 1}) {
-                const AuditBaseline before;
-                keel_rt_audit_oom_arm(fail_after);
-                check(!make(source, text) && keel_rt_audit_oom_hits() == 1 &&
-                          keel_rt_audit_alloc_total() == before.attempts + fail_after + 1,
-                      "owned Bytes allocation reports header and payload OOM inside an arena");
-                keel_rt_audit_oom_disarm();
-                before.check_live("owned Bytes OOM leaves no audited storage");
-            }
+            const AuditBaseline before;
+            keel_rt_audit_oom_arm(0);
+            check(!make(source, text) && keel_rt_audit_oom_hits() == 1 &&
+                      keel_rt_audit_alloc_total() == before.attempts + 1,
+                  "owned inline Bytes allocation reports OOM inside an arena");
+            keel_rt_audit_oom_disarm();
+            before.check_live("owned Bytes OOM leaves no audited storage");
             const auto handle = make(source, text);
             check(handle && !keel_bytes_is_arena_backed(handle) && !scope.owns(address(handle)) &&
                       !scope.owns(keel_bytes_data(handle)) &&
@@ -596,6 +625,7 @@ int main() {
 #endif
     test_heap_bytes();
     test_bytes_zero_initialized_capacity();
+    test_inline_bytes();
     test_heap_typed_buffers();
 #if defined(KEEL_TEST_ASAN_HEAP_HOOKS)
     count_heap_calls.store(false, std::memory_order_relaxed);

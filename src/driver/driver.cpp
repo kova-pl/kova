@@ -4,6 +4,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/ai_context.hpp"
 #include "keel/codegen/debug_decode.hpp"
+#include "keel/codegen/llvm_backend.hpp"
 #include "check_tool.hpp"
 #include "c_bindgen.hpp"
 #include "doc_tool.hpp"
@@ -20,6 +21,8 @@
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
+#include "keel/build/virtual_workspace.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -29,20 +32,6 @@
 #include "keel/build/wasm_split.hpp"
 #include "keel/driver/project_import_context.hpp"
 #include "keel/driver/stage1_bridge.hpp"
-
-#if !KEEL_HOST_ONLY
-#include "c_interop.hpp"
-#include "keel/build/ephemeral_probe.hpp"
-#include "keel/codegen/llvm_backend.hpp"
-#include "semantic_tooling.hpp"
-#include "keel/comptime/eval.hpp"
-#include "keel/driver/query_session.hpp"
-#include "keel/frontend/formatter.hpp"
-#include "keel/ir/analysis.hpp"
-#include "keel/ir/lower.hpp"
-#include "keel/sema/bmeta.hpp"
-#include "keel/sema/checker.hpp"
-#endif
 
 #include "keel/common/json.hpp"
 #include "keel/runtime/rt_mem.h"
@@ -64,7 +53,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <random>
 #include <ranges>
 #include <set>
 #include <sstream>
@@ -165,17 +153,6 @@ bool has_cli_option(int argc, char** argv, std::string_view option) {
     return false;
 }
 
-#if !KEEL_HOST_ONLY
-bool has_probe_option(int argc, char** argv) {
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        if (arg == "--") break;
-        if (arg == "--probe" || arg.starts_with("--probe=")) return true;
-    }
-    return false;
-}
-#endif
-
 bool check_uses_host_tool(int argc, char** argv) {
     bool watch_or_all = false;
     int positionals = 0;
@@ -192,7 +169,8 @@ bool check_uses_host_tool(int argc, char** argv) {
             argument.starts_with("--watch-cycles=") || argument == "..." ||
             argument.ends_with("/..."))
             watch_or_all = true;
-        if (argument == "-o" || argument == "--format") {
+        if (argument == "-o" || argument == "--format" || argument == "--io-profile" ||
+            argument == "--global-cache-dir") {
             ++i;
             continue;
         }
@@ -213,143 +191,6 @@ std::string dispatch_executable_path(int argc, char** argv) {
     if (actual.empty()) return {};
     return actual;
 }
-
-#if !KEEL_HOST_ONLY
-// A dereference is an access to a one-field record at offset zero. Apply that
-// view only at the access itself so nullable pointers keep their own layout
-// in aggregates such as Option[*T].
-void prepare_pointer_lowering(AstContext& ast, sema::SemaResult& semantics) {
-    auto& types = semantics.types;
-    const auto original_size = types.size();
-    std::vector<sema::SemTypeId> deref_view(original_size, sema::kInvalidType);
-    for (sema::SemTypeId id = 0; id < original_size; ++id) {
-        const auto* pointer = types.raw_pointer(id);
-        if (!pointer) continue;
-        const auto pointee = pointer->pointee;
-        types.get(id).kind = sema::HeapRefSem{pointee, true};
-        if (pointee == types.void_type()) continue;
-        sema::StructTypeSem storage;
-        storage.name = "__keel_deref_" + std::to_string(id);
-        storage.fields.push_back({"value", pointee, true});
-        deref_view[id] = types.make_heap_ref(types.add({std::move(storage)}));
-    }
-    const auto original_exprs = ast.exprs.size();
-    for (uint32_t i = 0; i < original_exprs; ++i) {
-        const auto& expr = ast.exprs.get(i);
-        const auto* unary = std::get_if<UnaryExpr>(&expr.kind);
-        if (!unary || unary->op != TokenKind::Star) continue;
-        const auto operand = unary->operand;
-        const auto view = ast.add_expr({expr.span, CastExpr{operand, {}}});
-        const auto record_view = [&](auto& expression_types) {
-            const auto source = expression_types.find(operand.index);
-            if (source != expression_types.end() && source->second < deref_view.size() &&
-                deref_view[source->second] != sema::kInvalidType)
-                expression_types[view.index] = deref_view[source->second];
-        };
-        record_view(semantics.expr_types);
-        for (auto& [name, expression_types] : semantics.mono_expr_types) record_view(expression_types);
-        ast.exprs.get(i).kind = FieldExpr{view, "value", {}};
-    }
-}
-
-void synthesize_test_runner(LoadedProgram& prog) {
-    std::vector<DeclId> extra_decls;
-    std::vector<StmtId> main_stmts;
-    struct CollectedTest { std::string name; ExprId body; Span span; };
-    std::vector<CollectedTest> collected;
-    for (auto did : prog.merged_file.decls) {
-        const auto& d = prog.ast.decls.get(did.index);
-        if (auto* td = std::get_if<TestDecl>(&d.kind)) {
-            collected.push_back(CollectedTest{td->name, td->body, d.span});
-        }
-    }
-    for (const auto& ct : collected) {
-        std::string fn_name = "__keel_test_" + std::to_string(extra_decls.size());
-        FnDecl tf;
-        tf.is_pub = false;
-        tf.name = fn_name;
-        tf.body = ct.body;
-        DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", "", std::nullopt});
-        extra_decls.push_back(tfd);
-        ExprId callee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{fn_name}, {}}});
-        ExprId call = prog.ast.add_expr(ExprNode{ct.span, CallExpr{callee, {}}});
-        main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{call}}));
-        ExprId pcallee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{"println"}, {}}});
-        ExprId msg = prog.ast.add_expr(ExprNode{ct.span, StringExpr{"\"[PASS] " + ct.name + "\""}});
-        ExprId pcall = prog.ast.add_expr(ExprNode{ct.span, CallExpr{pcallee, {msg}}});
-        main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{pcall}}));
-    }
-    for (auto ed : extra_decls) prog.merged_file.decls.push_back(ed);
-    // Add the synthetic runner entry point.
-    ExprId zero = prog.ast.add_expr(ExprNode{Span{}, IntExpr{"0"}});
-    main_stmts.push_back(prog.ast.add_stmt(StmtNode{Span{}, ReturnStmt{zero}}));
-    ExprId mblk = prog.ast.add_expr(ExprNode{Span{}, BlockExpr{false, std::move(main_stmts), ExprId{}}});
-    TypeId i64_ty = prog.ast.add_type(TypeNode{Span{}, NamedType{{"i64"}, {}}});
-    FnDecl mfn;
-    mfn.name = "main";
-    mfn.ret_type = i64_ty;
-    mfn.body = mblk;
-    prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn), "", "", std::nullopt}));
-}
-
-comptime::ComptimeConfig semantic_config() {
-    comptime::ComptimeConfig config;
-    if (const auto* previews = std::getenv("KEEL_PREVIEWS")) {
-        std::string_view enabled(previews);
-        while (!enabled.empty()) {
-            const auto comma = enabled.find(',');
-            if (const auto item = enabled.substr(0, comma); !item.empty())
-                config.enabled_previews.emplace(item);
-            if (comma == std::string_view::npos) break;
-            enabled.remove_prefix(comma + 1);
-        }
-    }
-    return config;
-}
-
-void append_framed(std::string& bytes, std::string_view value) {
-    bytes += std::to_string(value.size()) + ":";
-    bytes += value;
-}
-
-sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const SemanticQueryOptions& options) {
-    const auto& program = analysis.program;
-    sema::InputHashes inputs;
-    for (const auto& source : program.sources)
-        inputs.emplace("file:" + source->path(), sema::content_hash(source->text()));
-
-    // Import resolution is rechecked against the filesystem for each request.
-    // Record the merge order and any failed lookups as part of the dependency key.
-    std::string resolution;
-    append_framed(resolution, std::to_string(program.loaded_paths.size()));
-    for (const auto& path : program.loaded_paths) append_framed(resolution, path);
-    append_framed(resolution, std::to_string(analysis.diagnostics.diagnostics().size()));
-    for (const auto& diagnostic : analysis.diagnostics.diagnostics()) {
-        append_framed(resolution, diagnostic.code);
-        append_framed(resolution, diagnostic.message);
-        append_framed(resolution, diagnostic.hint);
-        append_framed(resolution, std::to_string(diagnostic.span.offset));
-        append_framed(resolution, std::to_string(diagnostic.span.length));
-        append_framed(resolution, std::to_string(static_cast<unsigned>(diagnostic.severity)));
-    }
-    inputs.emplace("imports", sema::content_hash(resolution));
-
-    std::string config;
-    for (const bool flag : {options.syntax_only, options.dump_ast, options.synthesize_tests, options.local_lints})
-        config += flag ? '1' : '0';
-    append_framed(config, options.target_triple);
-    append_framed(config, options.config.target_os);
-    append_framed(config, options.config.target_arch);
-    append_framed(config, std::to_string(options.config.pointer_width));
-    append_framed(config, std::to_string(options.config.max_steps));
-    append_framed(config, std::to_string(options.config.max_depth));
-    std::vector<std::string_view> previews(options.config.enabled_previews.begin(), options.config.enabled_previews.end());
-    std::ranges::sort(previews);
-    for (const auto preview : previews) append_framed(config, preview);
-    inputs.emplace("options", sema::content_hash(config));
-    return inputs;
-}
-#endif
 
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
@@ -373,7 +214,7 @@ void print_usage(std::ostream& out) {
         << "                [--ack <finding_id> --reason \"...\"] [--ack-all --reason \"...\"]\n"
         << "                [--update-baseline] [--show-acked]\n"
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
-        << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
+        << "  keelc cache   [info|gc|verify|clean|seal|push|pull] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
@@ -391,18 +232,11 @@ void print_usage(std::ostream& out) {
         << "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --opt=0/2/3/s/z.\n"
         << "Coroutines: --coro-mode=auto|stackful|stackless (default auto: stackful at -O0,\n"
         << "            stackless at -O2/-O3/--release; KEEL_CORO_MODE is the env fallback).\n"
+        << "  --linkage=auto|dynamic|static selects native linkage. --linker=lld|mold selects the Linux static linker.\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
 }
 
 namespace fs = std::filesystem;
-
-#if !KEEL_HOST_ONLY
-int execute_impl(const Options& options, const SourceOverlay* overlay,
-                 build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
-                 const ProjectImportContext& project = {}, std::string_view stage1_kir = {},
-                 const WasmSplitBuild* split = nullptr, const NativeProject* native = nullptr,
-                 build::StepId selected = build::kInvalidStep, bool finish_script = false);
-#endif
 
 int run_wasm_cli(int argc, char** argv);
 
@@ -419,9 +253,6 @@ int run_bench(const Options& opts, const std::string& compiler);
 int run_profile(const Options& opts, const std::string& compiler);
 int run_test_json(int argc, char** argv);
 bool set_process_env(const char* key, const char* value);
-#if !KEEL_HOST_ONLY
-int run_test_program(const Options& opts, const std::string& executable);
-#endif
 
 void print_bench_usage(std::ostream& out) {
     out << "Usage: keelc bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N]"
@@ -527,22 +358,7 @@ int debug_cli(Options opts, int argc, char** argv) {
 // that forward work to nested compiler passes).
 std::string g_coro_mode_flag;
 
-#if !KEEL_HOST_ONLY
-codegen::CoroMode selected_coro_mode() {
-    if (!g_coro_mode_flag.empty()) {
-        if (const auto parsed = codegen::parse_coro_mode(g_coro_mode_flag)) return *parsed;
-    }
-    if (const char* env = std::getenv("KEEL_CORO_MODE")) {
-        if (const auto parsed = codegen::parse_coro_mode(env)) return *parsed;
-    }
-    return codegen::CoroMode::Auto;
-}
-#endif
-
 std::string_view selected_coro_mode_name() {
-#if !KEEL_HOST_ONLY
-    return codegen::coro_mode_name(selected_coro_mode());
-#else
     if (!g_coro_mode_flag.empty()) {
         if (const auto mode = canonical_coro_mode(g_coro_mode_flag)) return *mode;
     }
@@ -550,7 +366,6 @@ std::string_view selected_coro_mode_name() {
         if (const auto mode = canonical_coro_mode(env)) return *mode;
     }
     return "auto";
-#endif
 }
 
 int fetch_cli(int argc, char** argv) {
@@ -604,7 +419,10 @@ SourceOverlay dependency_overlay(const fs::path& project,
         overlay.emplace(alias, std::move(text).str());
     };
     for (const auto& dep : dependencies) {
-        if (native) native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+        if (native) {
+            native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+            native->dependency_lock_digests.try_emplace(dep.root, dep.lock_digest);
+        }
         const auto source = dep.root / "src";
         if (fs::is_directory(source)) {
             for (const auto& file : fs::recursive_directory_iterator(source)) {
@@ -635,7 +453,6 @@ SourceOverlay load_project_overlay(const fs::path& root, build::Manifest& manife
 
 std::string format_generated_source(const std::string& path, std::string source,
                                     [[maybe_unused]] bool fix_return_arrows = false) {
-#if KEEL_HOST_ONLY
     if (!has_stage1_formatter()) return source;
     auto candidate = source;
     if (fix_return_arrows) {
@@ -655,9 +472,6 @@ std::string format_generated_source(const std::string& path, std::string source,
     }
     auto formatted = format_with_stage1(path, candidate);
     return formatted.ok ? std::move(formatted.output) : std::move(source);
-#else
-    return Formatter::insert_return_arrows(SourceFile(path, std::move(source)));
-#endif
 }
 
 void init_project(const Options& options) {
@@ -763,10 +577,11 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
             std::cout << build_options.render_help();
             return {};
         }
-        fs::create_directories(root / ".keel-cache");
-        write_interop_output((root / ".keel-cache/build_cfg.keel").string(), format_generated_source(
+        const auto local_cache = build::resolve_cache_zones(root).local_cache;
+        fs::create_directories(local_cache);
+        write_interop_output((local_cache / "build_cfg.keel").string(), format_generated_source(
             "build_cfg.keel", build_options.emit_build_cfg_keel()));
-        write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
+        write_interop_output((local_cache / "graph.key").string(), evaluation.graph_key.to_hex() + "\n");
         if (evaluation.entry_step != build::kInvalidStep) {
             const auto& artifact = script.dag.steps()[evaluation.entry_step];
             entry.input = {script.source(artifact.id).generic_string(), artifact.id};
@@ -790,92 +605,13 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
     return entry;
 }
 
-#if !KEEL_HOST_ONLY
-int execute_project(Options options, const fs::path& root, build::WasmChunkMode wasm_chunks) {
-    NativeProject native;
-    auto& mod = native.manifest;
-    const auto overlay = load_project_overlay(root, mod, &native);
-    native.flags.insert(options.define_opts.begin(), options.define_opts.end());
-    const ProjectImportContext project{root.string(), mod.has_dependency_alias("x")};
-
-    // Build scripts and applications use paths relative to the project root.
-    struct RestoreDirectory {
-        fs::path path = fs::current_path();
-        ~RestoreDirectory() { std::error_code ec; fs::current_path(path, ec); }
-    } restore;
-    if (options.output_specified || options.output_path != "a.out")
-        options.output_path = fs::absolute(options.output_path).string();
-    if (!options.c_header_path.empty()) options.c_header_path = fs::absolute(options.c_header_path).string();
-    if (!options.wasm_split_plan.empty()) options.wasm_split_plan = fs::absolute(options.wasm_split_plan).string();
-    fs::current_path(root);
-    const auto layout = build::synthesize_default_dag(".", mod);
-    const NativeBuild::Compile compile = [&](const auto& artifact, const auto& source, const auto& output) {
-        Options prerequisite;
-        prerequisite.command = Options::Command::Build;
-        prerequisite.input_path = source.string();
-        prerequisite.output_path = output.string();
-        prerequisite.output_specified = true;
-        prerequisite.target_triple = artifact.target;
-        prerequisite.opt_level = native_artifact_opt_level(artifact);
-        prerequisite.shared_library = artifact.shared_library;
-        prerequisite.static_library = artifact.kind == build::StepKind::CompileLib && !artifact.shared_library;
-        if (execute_impl(prerequisite, &overlay, build::WasmChunkMode::Single, project, {}, nullptr, &native, artifact.id) != 0)
-            throw std::runtime_error("failed to compile build prerequisite " + artifact.name);
-    };
-    if (options.command == Options::Command::Test) {
-        auto tests = script_test_inputs(options, ".", native, compile);
-        if (tests.empty()) {
-            for (const auto& test : layout.test_files) tests.push_back({test});
-        }
-        if (tests.empty()) throw std::runtime_error("no tests/*_test.keel files found");
-        int result = 0;
-        for (const auto& test : tests) {
-            options.input_path = test.source;
-            if (const auto status = execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, test.step);
-                status != 0) result = status;
-        }
-        return result;
-    }
-    const auto entry = resolve_project_entry(options, ".", native, layout, compile);
-    options.input_path = entry.input.source;
-    if (options.input_path.empty()) return 0;
-    if (options.command == Options::Command::Build && !options.shared_library && !entry.library_file.empty()) {
-        options.shared_library = entry.shared;
-        options.static_library = !entry.shared;
-        if (!options.output_specified && options.output_path == "a.out") {
-            fs::create_directories("keel-out/lib");
-            options.output_path = "keel-out/lib/" + entry.library_file;
-            options.output_specified = true;
-        }
-    }
-    if (wasm_chunks == build::WasmChunkMode::Single &&
-        options.command == Options::Command::Build && options.output_path == "a.out" &&
-        !options.output_specified && !options.shared_library) {
-        fs::create_directories("keel-out/bin");
-        options.output_path = "keel-out/bin/" + mod.name;
-        if (options.target_triple.starts_with("wasm")) options.output_path += ".wasm";
-#if defined(_WIN32)
-        else options.output_path += ".exe";
-#endif
-    }
-    return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, entry.input.step, true);
-}
-#endif
-
 std::optional<int> execute_local_tool(const Options& opts) {
     if (opts.command == Options::Command::Lsp) {
 #if defined(_WIN32)
         const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
         const auto output_mode = _setmode(_fileno(stdout), _O_BINARY);
 #endif
-#if KEEL_HOST_ONLY
         const auto result = LanguageServer(std::cin, std::cout).run();
-#else
-        SemanticQueryOptions query;
-        query.config = semantic_config();
-        query.target_triple = opts.target_triple;
-        const auto result = LanguageServer(std::cin, std::cout, std::move(query)).run();
-#endif
 #if defined(_WIN32)
         if (input_mode != -1) _setmode(_fileno(stdin), input_mode);
         if (output_mode != -1) _setmode(_fileno(stdout), output_mode);
@@ -918,64 +654,6 @@ bool check_uses_host_tool_cli(int argc, char** argv) {
     return check_uses_host_tool(argc, argv);
 }
 
-#if !KEEL_HOST_ONLY
-const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
-    if (!semantics || diagnostics.has_errors()) return nullptr;
-    std::call_once(bmeta_once_, [&] {
-        bmeta_.emplace(sema::BmetaEmitter::emit(program.merged_file, program.ast, *semantics));
-    });
-    return &*bmeta_;
-}
-
-SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
-    const std::string& entry, SemanticQueryOptions options, std::stop_token subscriber,
-    const SourceOverlay* overlay) {
-    if (subscriber.stop_requested()) return {};
-    const auto revision = engine_.reserve_revision();
-    auto pending = std::make_shared<SemanticAnalysis>();
-    ModuleLoader loader(pending->diagnostics, subscriber, overlay, options.project);
-    (void)loader.load(entry, pending->program);
-    if (subscriber.stop_requested()) return {};
-
-    const auto& sources = pending->program.sources;
-    const auto& primary = sources.empty() ? entry : sources.front()->path();
-    auto inputs = semantic_inputs(*pending, options);
-    inputs.emplace("entry", sema::content_hash(primary));
-    std::vector<std::string> dependencies;
-    for (const auto& input : inputs) dependencies.push_back(input.first);
-    auto snapshot = engine_.capture(revision, std::move(inputs));
-    const auto key = "sema:" + primary;
-
-    const auto analysis = engine_.query(snapshot, key, dependencies,
-        [pending = std::move(pending), options = std::move(options)](const sema::QuerySnapshot&) mutable {
-            auto& program = pending->program;
-            auto& diagnostics = pending->diagnostics;
-            if (options.dump_ast) {
-                std::ostringstream out;
-                dump_ast(program.ast, program.merged_file, out);
-                pending->parsed_ast = std::move(out).str();
-            }
-            if (!diagnostics.has_errors() && !options.syntax_only) {
-                DiagEngine annotations;
-                comptime::ComptimeEngine ct(program.ast, annotations, std::move(options.config));
-                ct.run_annotation_pipeline(program.merged_file);
-                append_annotation_diagnostics(diagnostics, annotations);
-                if (!diagnostics.has_errors()) {
-                    if (options.synthesize_tests) synthesize_test_runner(program);
-                    sema::Checker checker(program.ast, diagnostics, options.local_lints);
-                    for (const auto& head : program.imported_impls) checker.register_external_impl(head);
-                    pending->semantics.emplace(checker.check(program.merged_file));
-                }
-            }
-            return std::shared_ptr<const SemanticAnalysis>(std::move(pending));
-        }, subscriber);
-
-    if (!analysis || subscriber.stop_requested()) return {};
-    engine_.publish(snapshot, analysis);
-    return {std::move(snapshot), analysis};
-}
-#endif
-
 int run_cli(int argc, char** argv) {
     if (argc < 2) {
         print_usage(std::cerr);
@@ -993,17 +671,6 @@ int run_cli(int argc, char** argv) {
     if (sub == "wasm") return run_wasm_cli(argc, argv);
     if (sub == "obs") return run_obs_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
-#if !KEEL_HOST_ONLY
-    if ((sub == "run" || sub == "test") && has_probe_option(argc, argv)) {
-        const auto companion = wasm_stage1_compiler();
-        if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
-            std::cerr << "ephemeral probes require the Stage-1 frontend\n";
-            return 2;
-        }
-        std::vector<const char*> arguments(argv + 1, argv + argc);
-        return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
-    }
-#endif
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
@@ -1011,16 +678,7 @@ int run_cli(int argc, char** argv) {
         std::string_view(argv[2] ? argv[2] : "") == "ai-context") {
         return run_inspect_ai_context_cli(argc, argv);
     }
-#if KEEL_HOST_ONLY
     if (sub == "lint") return run_lint_cli(argc, argv);
-#else
-    if (sub == "lint") {
-        const auto executable = dispatch_executable_path(argc, argv);
-        std::error_code error;
-        if (!executable.empty() && std::filesystem::is_regular_file(executable, error))
-            return run_lint_cli(argc, argv);
-    }
-#endif
     if (sub == "test") {
         bool doc_test = false;
         for (int i = 2; i < argc; ++i) {
@@ -1034,13 +692,8 @@ int run_cli(int argc, char** argv) {
     }
     if (sub == "check" && has_cli_option(argc, argv, "--ci-governance"))
         return run_ci_governance_cli(argc, argv, has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : wasm_stage1_compiler());
-#if KEEL_HOST_ONLY
     if (sub == "check") return run_check_cli(argc, argv,
         has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : std::string{});
-#else
-    if (sub == "check" && check_uses_host_tool(argc, argv))
-        return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
-#endif
     if (sub == "check") opts.command = Options::Command::Check;
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
@@ -1067,9 +720,6 @@ int run_cli(int argc, char** argv) {
     if (opts.command == Options::Command::Bench) return bench_cli(std::move(opts), argc, argv);
     if (opts.command == Options::Command::Debug) return debug_cli(std::move(opts), argc, argv);
 
-#if !KEEL_HOST_ONLY
-    auto wasm_chunks = build::WasmChunkMode::Single;
-#endif
     int start_i = 2;
     if (argc >= 3 && std::string_view(argv[2]).size() > 0 && argv[2][0] != '-') {
         opts.input_path = argv[2];
@@ -1077,7 +727,16 @@ int run_cli(int argc, char** argv) {
     }
     for (int i = start_i; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--syntax-only") {
+        if (arg == "--io-profile" || arg.starts_with("--io-profile=")) {
+            const auto value = arg.starts_with("--io-profile=") ? arg.substr(13)
+                : i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{};
+            const auto profile = build::parse_io_profile(value);
+            if (!profile) {
+                std::cerr << "error: invalid --io-profile\n";
+                return 2;
+            }
+            build::set_cli_io_profile(*profile);
+        } else if (arg == "--syntax-only") {
             opts.syntax_only = true;
         } else if (arg == "--format=json" || arg == "--json") {
             opts.json_diag = true;
@@ -1118,6 +777,20 @@ int run_cli(int argc, char** argv) {
             opts.emit_mgr_graph = std::string(arg.substr(17));
         } else if (arg == "--eject-build") {
             opts.eject_build = true;
+        } else if (arg.starts_with("--linkage=")) {
+            const auto linkage = build::parse_linkage_mode(arg.substr(10));
+            if (!linkage) {
+                std::cerr << "invalid --linkage (expected auto|dynamic|static)\n";
+                return 2;
+            }
+            opts.linkage = *linkage;
+        } else if (arg.starts_with("--linker=")) {
+            const auto linker = build::parse_native_linker(arg.substr(9));
+            if (!linker) {
+                std::cerr << "invalid --linker (expected lld|mold)\n";
+                return 2;
+            }
+            opts.native_linker = *linker;
         } else if (arg == "--release") {
             opts.release_opt = true;
         } else if (arg.starts_with("--coro-mode=")) {
@@ -1174,16 +847,6 @@ int run_cli(int argc, char** argv) {
             opts.apply_plan = true;
         } else if (arg == "--dry-run") {
             opts.dry_run = true;
-#if !KEEL_HOST_ONLY
-        } else if (arg.starts_with("--wasm-chunks=")) {
-            const auto mode = arg.substr(14);
-            if (mode == "layered") wasm_chunks = build::WasmChunkMode::Layered;
-            else if (mode == "single") wasm_chunks = build::WasmChunkMode::Single;
-            else {
-                std::cerr << "invalid --wasm-chunks (expected single|layered)\n";
-                return 2;
-            }
-#endif
         } else if (arg.starts_with("--link-lib=")) {
             opts.extra_libs.push_back(std::string(arg.substr(11)));
         } else if (arg.starts_with("-D") && arg.size() > 2) {
@@ -1209,7 +872,6 @@ int run_cli(int argc, char** argv) {
             return 2;
         }
     }
-#if KEEL_HOST_ONLY
     if (const auto status = execute_local_tool(opts)) return *status;
     if (opts.command == Options::Command::Inspect) {
         const auto snapshot = raw_stage1_snapshot(opts.input_path, nullptr, true);
@@ -1223,82 +885,20 @@ int run_cli(int argc, char** argv) {
     }
     std::cerr << "error: compiler commands require the Stage-1 frontend\n";
     return 2;
-#else
-    if (!opts.wasm_split_plan.empty()) {
-        const auto companion = wasm_stage1_compiler();
-        if (has_stage1_analyzer() || !fs::is_regular_file(companion)) {
-            std::cerr << "WASM split plans require the Stage-1 frontend\n";
-            return 2;
-        }
-        std::vector<const char*> arguments(argv + 1, argv + argc);
-        return static_cast<int>(keel_backend_run(companion.c_str(), arguments.data(), arguments.size()));
-    }
-    return execute_impl(opts, nullptr, wasm_chunks);
-#endif
 }
 
 namespace {
 
-#if !KEEL_HOST_ONLY
-bool is_wasm_target(const build::TargetTriple& target) {
-    return target.arch == "wasm32" || target.arch == "wasm64";
-}
-
-struct WasmPackageInput {
-    build::WasmPackage package;
-    FileAst metadata_ast;
-};
-#endif
-
 fs::path wasm_core_source() {
     return fs::path(keel_backend_source_root()) / "std/internal/rt/rt.keel";
 }
-
-#if !KEEL_HOST_ONLY
-std::string wasm_import_package(const SourceImports& source, const ImportDecl& import,
-                                const std::map<fs::path, std::string>& owners,
-                                const std::map<std::string, WasmPackageInput>& packages) {
-    FileAst imported;
-    imported.package_path = import.path;
-    const auto name = package_name(imported);
-    fs::path path = fs::path(source.source_path).parent_path();
-    for (const auto& part : import.path) path /= part;
-    for (const auto extension : {".keel", ".bmeta"}) {
-        const auto found = owners.find(path.string() + extension);
-        if (found != owners.end()) return found->second;
-    }
-    if (packages.contains(name)) return name;
-    if (name == wasm_core_package) return std::string(build::WasmChunkPlan::std_core);
-    if (name == "std.io" || name == "std.build" || name == "std.meta")
-        return std::string(build::WasmChunkPlan::std_core);
-    // Package files can be reached by an import path whose final segment
-    // names the file, even when the declaration names an enclosing package.
-    std::string found;
-    for (const auto& [file, owner] : owners) {
-        if (file.stem() != import.path.back()) continue;
-        if (!found.empty() && found != owner)
-            throw std::runtime_error("ambiguous chunk owner for import `" + name + "`");
-        found = owner;
-    }
-    if (!found.empty()) return found;
-    throw std::runtime_error("no chunk owner for import `" + name + "`");
-}
-#endif
 
 }  // namespace
 
 namespace host_detail {
 
 ScratchDirectory::ScratchDirectory(const fs::path& parent, std::string_view prefix) {
-    std::random_device random;
-    for (int i = 0; i < 16; ++i) {
-        auto candidate = parent / (std::string(prefix) + std::to_string(random()));
-        if (fs::create_directory(candidate)) {
-            path = std::move(candidate);
-            return;
-        }
-    }
-    throw std::runtime_error("cannot create temporary directory under " + parent.string());
+    path = build::create_cache_scratch_directory(parent, prefix);
 }
 
 ScratchDirectory::~ScratchDirectory() {
@@ -1340,21 +940,6 @@ std::string_view wasm_helper_pack(std::string_view name) {
 bool wasm_gc_method(std::string_view name) {
     return name.starts_with("LocalGcMgr__") || name.starts_with("$method.LocalGcMgr.");
 }
-
-}  // namespace host_detail
-
-namespace {
-
-#if !KEEL_HOST_ONLY
-struct WasmProgramPlan {
-    build::WasmChunkPlan chunks;
-    std::map<std::string, build::WasmMonoHome> specializations;
-};
-#endif
-
-}  // namespace
-
-namespace host_detail {
 
 fs::path wasm_project_root(std::string_view input, const ProjectImportContext& project) {
     return fs::weakly_canonical(project.root.empty() ? fs::absolute(input).parent_path() : fs::path(project.root));
@@ -1524,283 +1109,8 @@ void measure_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChu
     if (loader && host) symbols.layered_loader_gzip_bytes = *loader + *host;
 }
 
-}  // namespace host_detail
-
-namespace {
-
-#if !KEEL_HOST_ONLY
-void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& program,
-                            const sema::SemaResult& sema, const std::map<fs::path, std::string>& source_owners) {
-    auto& plan = program_plan.chunks;
-    const auto package_for = [&](std::string_view name) {
-        if (name.empty()) return plan.entry;
-        if (name == wasm_core_package) return std::string(build::WasmChunkPlan::std_core);
-        return std::string(name);
-    };
-    std::set<std::pair<std::string, std::string>> public_types;
-    for (const auto id : program.merged_file.decls) {
-        const auto& decl = program.ast.decls.get(id.index);
-        const auto owner = source_owners.find(decl.source_path);
-        if (owner == source_owners.end()) continue;
-        if (const auto* type = std::get_if<StructDecl>(&decl.kind); type && type->is_pub)
-            public_types.emplace(owner->second, type->name);
-        if (const auto* type = std::get_if<EnumDecl>(&decl.kind); type && type->is_pub)
-            public_types.emplace(owner->second, type->name);
-    }
-    std::map<std::string, std::set<std::string>> callers;
-    const auto record_callers = [&](const auto& calls) {
-        for (const auto& [id, name] : calls) {
-            const auto scope = program.ast.exprs.get(id).import_scope;
-            if (scope) {
-                const auto& path = program.ast.source_imports[scope - 1].source_path;
-                if (const auto found = source_owners.find(path); found != source_owners.end())
-                    callers[name].insert(found->second);
-            }
-        }
-    };
-    record_callers(sema.resolved_calls);
-    for (const auto& [_, calls] : sema.mono_resolved_calls) record_callers(calls);
-
-    std::map<std::string, std::map<std::string, std::string>> additions;
-    for (const auto& mono : sema.mono_fns) {
-        if (!mono.ast_fn || mono.ast_fn->is_extern || mono.ast_fn->from_metadata ||
-            std::ranges::none_of(mono.type_subst, [](const auto& item) { return item.first != "Self"; }))
-            continue;
-        const auto* symbol = sema.symbols.lookup_fn(mono.mangled_name);
-        const auto definition = package_for(symbol->defining_pkg);
-
-        std::vector<build::WasmTypeOwner> types;
-        std::unordered_set<sema::SemTypeId> visited;
-        const auto collect = [&](auto&& self, sema::SemTypeId id) -> void {
-            if (id >= sema.types.size() || !visited.insert(id).second) return;
-            std::visit([&](const auto& type) {
-                using T = std::decay_t<decltype(type)>;
-                if constexpr (std::is_same_v<T, sema::StructTypeSem> || std::is_same_v<T, sema::EnumTypeSem>) {
-                    const auto owner = package_for(type.defining_pkg);
-                    const auto& name = type.generic_name.empty() ? type.name : type.generic_name;
-                    if (plan.chunks.contains(owner)) {
-                        const auto visibility = owner == build::WasmChunkPlan::std_core || owner.starts_with("std.")
-                            ? build::WasmTypeVisibility::Standard
-                            : public_types.contains({owner, name}) ? build::WasmTypeVisibility::Public
-                                                                  : build::WasmTypeVisibility::Private;
-                        types.push_back({owner, visibility});
-                    }
-                    for (auto arg : type.type_arguments) self(self, arg);
-                } else if constexpr (std::is_same_v<T, sema::HeapRefSem> || std::is_same_v<T, sema::OptionTypeSem>) {
-                    self(self, type.inner);
-                } else if constexpr (std::is_same_v<T, sema::SliceTypeSem> || std::is_same_v<T, sema::FixedArraySem>) {
-                    self(self, type.element);
-                } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
-                    self(self, type.pointee);
-                } else if constexpr (std::is_same_v<T, sema::ResultTypeSem>) {
-                    self(self, type.ok);
-                    self(self, type.err);
-                } else if constexpr (std::is_same_v<T, sema::KeyTypeSem>) {
-                    self(self, type.payload);
-                } else if constexpr (std::is_same_v<T, sema::FnTypeSem>) {
-                    for (auto arg : type.params) self(self, arg);
-                    self(self, type.ret);
-                } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
-                    for (auto member : type.members) self(self, member);
-                } else if constexpr (std::is_same_v<T, sema::DynTraitSem>) {
-                    for (auto arg : type.arguments) self(self, arg);
-                    for (const auto& [_, member] : type.associated) self(self, member);
-                }
-            }, sema.types.get(id).kind);
-        };
-        for (const auto& [name, type] : mono.type_subst)
-            if (name != "Self") collect(collect, type);
-        std::ranges::sort(types, {}, &build::WasmTypeOwner::package);
-
-        auto callers_of_mono = callers.find(mono.mangled_name);
-        if (callers_of_mono == callers.end()) {
-            // Trait witnesses can instantiate a body without a direct call.
-            // Keep that case local to the chunk whose vtable references it.
-            program_plan.specializations.emplace(mono.mangled_name, build::WasmMonoHome{definition, true});
-            continue;
-        }
-        if (build::is_wasm_standard_package(definition)) {
-            // A client can instantiate a template with new type arguments.
-            // Keep these bodies in their users instead of changing a base pack.
-            program_plan.specializations.emplace(mono.mangled_name, build::WasmMonoHome{definition, true});
-            for (const auto& caller : callers_of_mono->second)
-                if (!plan.chunks.at(caller).is_base())
-                    additions[caller].emplace(mono.mangled_name, plan.chunks.at(definition).key);
-            continue;
-        }
-        std::optional<build::WasmMonoHome> home;
-        for (const auto& caller : callers_of_mono->second) {
-            auto candidate = build::WasmChunkPlanner::assign_mono_home(plan, definition, types, caller);
-            if (!home || !candidate.internal) home = std::move(candidate);
-        }
-        program_plan.specializations.emplace(mono.mangled_name, *home);
-        if (home->internal) continue;
-
-        // The specialization's body travels with its home. Include its
-        // defining sources in the key without changing logical import IDs.
-        const auto& defining_chunk = plan.chunks.at(definition);
-        auto& keys = additions[home->package];
-        keys.emplace(mono.mangled_name, defining_chunk.key);
-        if (home->package == build::WasmChunkPlan::std_core && home->package != definition) {
-            for (const auto& [name, chunk] : plan.chunks) {
-                if (std::ranges::find(defining_chunk.preload, chunk.logical_id) != defining_chunk.preload.end())
-                    keys.emplace("source:" + name, chunk.key);
-            }
-        }
-    }
-    for (auto& [name, keys] : additions) {
-        auto& chunk = plan.chunks.at(name);
-        keys.emplace("base", chunk.key);
-        chunk.key = build::WasmChunkPlanner::chunk_key(plan.target_abi_fingerprint,
-            chunk.optimization(plan.opt_level), keys, {});
-        const auto suffix = chunk.url.find('.');
-        chunk.url.replace(suffix + 1, 16, chunk.key.substr(0, 16));
-    }
-}
-
-WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
-                                 WasmBaseInputs& base, const Options& options,
-                                 build::WasmTraceSymbols* trace = nullptr, const fs::path& root = {}) {
-    const int opt_level = options.opt_level >= 0 ? options.opt_level : options.release_opt ? 3 : 0;
-    std::map<std::string, WasmPackageInput> packages;
-    const std::string std_core(build::WasmChunkPlan::std_core);
-    packages[std_core].package = base.standard_package(std_core);
-    const auto& std_source = packages.at(std_core).package.sources.at("rt.keel");
-    std::map<fs::path, std::string> owners;
-    std::map<std::string_view, const SourceImports*> source_imports;
-    for (const auto& source : program.ast.source_imports) source_imports[source.source_path] = &source;
-    for (const auto& file : program.sources) {
-        const fs::path path(file->path());
-        FileAst metadata_ast;
-        std::string semantic_fp;
-        if (const auto it = source_imports.find(file->path()); it != source_imports.end()) {
-            metadata_ast.package_path = it->second->package_path;
-        } else if (path.extension() == ".bmeta") {
-            build::HostBmeta metadata;
-            std::string error;
-            if (!build::parse_bmeta_json(file->text(), metadata, error)) throw std::runtime_error(error);
-            semantic_fp = std::move(metadata.semantic_fingerprint);
-            std::stringstream parts(metadata.pkg_name);
-            for (std::string part; std::getline(parts, part, '.');) metadata_ast.package_path.push_back(part);
-        }
-        auto name = package_name(metadata_ast);
-        if (name == wasm_core_package && file->text() == std_source) {
-            owners.emplace(path, std_core);
-            continue;
-        }
-        if (name.empty()) {
-            name = path.stem().string();
-            std::ranges::replace_if(name, [](char c) {
-                return !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9');
-            }, '_');
-            metadata_ast.package_path = {name};
-        }
-        owners.emplace(path, name);
-        if (trace && !build::is_wasm_base_package(name)) {
-            const auto relative = trace_source_path(path, root);
-            if (!relative.empty()) trace->source_hashes[relative] = build::blake3_hex(file->text());
-        }
-        auto& input = packages[name];
-        input.package.name = name;
-        if (!semantic_fp.empty()) input.package.semantic_fingerprint = std::move(semantic_fp);
-        if (!input.package.sources.emplace(path.filename().generic_string(), file->text()).second)
-            throw std::runtime_error("duplicate source name in chunk `" + name + "`");
-        input.metadata_ast.package_path = std::move(metadata_ast.package_path);
-    }
-    for (const auto id : program.merged_file.decls) {
-        const auto& declaration = program.ast.decls.get(id.index);
-        if (const auto owner = owners.find(declaration.source_path); owner != owners.end())
-            packages.at(owner->second).metadata_ast.decls.push_back(id);
-        else if (const auto owner = packages.find(declaration.package_name); owner != packages.end())
-            owner->second.metadata_ast.decls.push_back(id);
-    }
-    for (const auto& source : program.ast.source_imports) {
-        const auto owner = owners.find(source.source_path);
-        if (owner == owners.end()) continue;
-        auto& package = packages.at(owner->second).package;
-        for (const auto& import : source.imports) {
-            if (import.path.empty()) continue;
-            auto dependency = wasm_import_package(source, import, owners, packages);
-            if (dependency == owner->second) continue;
-            if (trace) trace->imports.push_back({trace_source_path(source.source_path, root),
-                                               owner->second, dependency, import.is_lazy});
-            auto& dependencies = import.is_lazy ? package.lazy_imports : package.eager_imports;
-            dependencies.push_back(std::move(dependency));
-        }
-    }
-    std::map<std::string, build::WasmPackage> standard;
-    std::vector<std::string> runtime_packs;
-    const auto references = [&](const auto& calls, const auto& predicate) {
-        return std::ranges::any_of(calls, [&](const auto& call) {
-            const auto scope = program.ast.exprs.get(call.first).import_scope;
-            return predicate(call.second) && scope &&
-                !build::is_wasm_base_package(owners.at(program.ast.source_imports[scope - 1].source_path));
-        });
-    };
-    for (const auto pack : {"gc", "debug"}) {
-        if (!base.archives.contains(pack)) continue;
-        const bool gc = std::string_view(pack) == "gc";
-        const auto uses_pack = [&](std::string_view name) {
-            return gc ? wasm_gc_method(name) || name.starts_with("keel_local_gc_") :
-                name == "keel_async_backtrace_format" || name.starts_with("keel_rt_audit_");
-        };
-        if ((!gc && options.wasm_debug) || references(sema.resolved_calls, uses_pack) ||
-            std::ranges::any_of(sema.mono_resolved_calls, [&](const auto& calls) {
-                return references(calls.second, uses_pack);
-            }))
-            runtime_packs.push_back("keel_rt_" + std::string(pack));
-    }
-    std::vector<build::WasmPackage> inputs;
-    for (auto& [name, input] : packages) {
-        if (build::is_wasm_standard_package(name)) {
-            const auto& bundled = base.standard_package(name);
-            for (const auto& [file, source] : input.package.sources) {
-                const auto found = bundled.sources.find(file);
-                if (found == bundled.sources.end() || found->second != source)
-                    throw std::runtime_error("modified bundled WASM package `" + name + "`");
-            }
-            base.add_standard(name, standard);
-            continue;
-        }
-        input.package.eager_imports.insert(input.package.eager_imports.end(), runtime_packs.begin(), runtime_packs.end());
-        if (options.wasm_debug) input.package.sources.emplace("@wasm-debug", "1");
-        if (input.package.semantic_fingerprint.empty()) {
-            const auto metadata = sema::BmetaEmitter::emit(input.metadata_ast, program.ast, sema);
-            build::HostBmeta contract;
-            std::string error;
-            if (!build::parse_bmeta_json(metadata.canonical_json, contract, error)) throw std::runtime_error(error);
-            input.package.semantic_fingerprint = std::move(contract.semantic_fingerprint);
-        }
-        inputs.push_back(std::move(input.package));
-    }
-    for (auto& [_, package] : standard) inputs.push_back(std::move(package));
-    inputs.push_back(base.runtime(build::WasmChunkPlan::runtime));
-    for (const auto& pack : runtime_packs) inputs.push_back(base.runtime(pack));
-    WasmProgramPlan result{build::WasmChunkPlanner::plan(
-        owners.at(program.sources.front()->path()), base.abi, opt_level, std::move(inputs)), {}};
-    assign_wasm_mono_homes(result, program, sema, owners);
-    if (!options.wasm_static_manifest.empty()) {
-        const auto manifest = build::WasmStaticManifest::parse(read_wasm_input(options.wasm_static_manifest));
-        result.chunks.apply_static_manifest(manifest, base.target, options.wasm_base_url);
-    }
-    return result;
-}
-#endif
-
-#if !KEEL_HOST_ONLY
-bool needs_stage1_wasm_frontend(std::string_view name) {
-    return name == "std.alloc" || name == "std.iter" || name == "std.text" || name == "std.compress";
-}
-#endif
-
-}  // namespace
-
-namespace host_detail {
-
 std::string wasm_stage1_compiler() {
-#if KEEL_HOST_ONLY
     if (has_stage1_analyzer()) return current_executable_path(nullptr);
-#endif
     auto path = fs::path(backend_executable_directory()) / "keelc";
 #if defined(_WIN32)
     path += ".exe";
@@ -1809,12 +1119,6 @@ std::string wasm_stage1_compiler() {
 }
 
 }  // namespace host_detail
-
-#if !KEEL_HOST_ONLY
-#define KEEL_DRIVER_LEGACY_CODEGEN
-#include "host_codegen.inc"
-#undef KEEL_DRIVER_LEGACY_CODEGEN
-#endif
 
 namespace {
 
@@ -1964,7 +1268,7 @@ int run_wasm_cli(int argc, char** argv) {
         for (auto& [_, package] : standard) inputs.push_back(std::move(package));
         const auto plan = build::WasmChunkPlanner::plan({}, base.abi, build::opt_min_size, std::move(inputs));
         build::WasmStaticManifest manifest{target, base.abi, base_url, {}};
-        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-base-");
+        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-base-");
         emit_wasm_chunks(plan, output, output, [&](const auto& chunk, auto& bytes, auto& error) {
             return link_wasm_base_chunk(base, plan, chunk, scratch, bytes, error);
         }, false, &manifest);
@@ -1982,14 +1286,7 @@ namespace host_detail {
 std::string observation_snapshot(const std::string& input, const SourceOverlay* overlay) {
     auto snapshot = raw_stage1_snapshot(input, overlay);
     if (!snapshot.empty()) return snapshot;
-#if KEEL_HOST_ONLY
     throw std::runtime_error(std::string(stage1_analysis_error()));
-#else
-    const auto report = detail::run_process(wasm_stage1_compiler(), {"check", fs::absolute(input).string(), "--emit-sema-json"});
-    if (report.status != 0 || report.out.empty())
-        throw std::runtime_error("could not collect Stage-1 semantic evidence\n" + report.err);
-    return report.out;
-#endif
 }
 
 std::string build_opt_name(int level) {
@@ -1999,506 +1296,6 @@ std::string build_opt_name(int level) {
 }
 
 }  // namespace host_detail
-
-namespace {
-
-#if !KEEL_HOST_ONLY
-void build_wasm_chunks(WasmProgramPlan& program_plan, const ir::IrModule& program,
-                       const sema::SemaResult& sema, const fs::path& destination, const fs::path& root,
-                       const WasmBaseInputs& base, const Options& opts) {
-    auto& plan = program_plan.chunks;
-    WasmChunkSymbols symbols;
-    auto& owners = symbols.owners;
-    for (const auto& fn : program.functions) {
-        if (fn.is_extern || (base.archives.contains("gc") && wasm_gc_method(fn.name))) continue;
-        const std::string owner = fn.package_name == wasm_core_package && !plan.chunks.contains(fn.package_name)
-            ? std::string(build::WasmChunkPlan::std_core) : fn.package_name;
-        owners.emplace(fn.name, owner.empty() ? plan.entry : owner);
-    }
-
-    for (const auto& [name, home] : program_plan.specializations) {
-        for (const auto& symbol : {name, name + ".$place"}) {
-            const auto owner = owners.find(symbol);
-            if (owner == owners.end()) continue;
-            if (home.internal) {
-                owners.erase(owner);
-            } else {
-                if (home.package != owner->second)
-                    symbols.relocated_definitions[home.package].insert(owner->second);
-                owner->second = home.package;
-                symbols.published.insert(symbol);
-            }
-        }
-    }
-    for (const auto& [name, _] : owners) {
-        const auto symbol_name = std::string_view(name).ends_with(".$place")
-            ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
-        if (const auto* symbol = sema.symbols.lookup_fn(symbol_name); symbol && symbol->is_pub)
-            symbols.published.insert(name);
-    }
-    if (opts.command == Options::Command::Check) {
-        codegen::KirModuleContracts effects;
-        prepare_wasm_chunk_abi(plan, program, symbols, effects);
-        std::cout << plan.importmap_json();
-        return;
-    }
-    build_wasm_program(plan, program, symbols, destination, root, base, opts);
-}
-#endif
-
-#if !KEEL_HOST_ONLY
-int execute_impl(const Options& opts, const SourceOverlay* overlay,
-                 build::WasmChunkMode wasm_chunks,
-                 const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
-                 const NativeProject* native, build::StepId selected, bool finish_script) {
-    const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
-    build::TargetTriple target;
-    const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
-    const bool observe = opts.verify_perf_lock || !opts.obs_anchors.empty();
-    if (!opts.obs_anchors.empty() && !validate_obs_anchors(opts.obs_anchors)) return 2;
-    if (observe && (is_wasm || opts.shared_library || opts.command != Options::Command::Build)) {
-        std::cerr << "--obs-anchors and --verify-perf-lock require a native executable build\n";
-        return 2;
-    }
-    if (opts.wasm_trace && (layered || opts.command != Options::Command::Build ||
-        (opts.target_triple != wasm32_target_triple && opts.target_triple != "wasm64-unknown-unknown"))) {
-        std::cerr << "--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build\n";
-        return 2;
-    }
-    if ((!opts.wasm_split_plan.empty() && (!layered || opts.command != Options::Command::Build)) ||
-        ((opts.apply_plan || opts.dry_run) && opts.wasm_split_plan.empty())) {
-        std::cerr << "--wasm-split-plan requires a layered WASM build and is required by --apply-plan and --dry-run\n";
-        return 2;
-    }
-    if (is_wasm && (opts.command == Options::Command::Run || opts.command == Options::Command::Test ||
-                    opts.shared_library)) {
-        std::cerr << "use keelc build with a WebAssembly target and run the output in a WebAssembly host\n";
-        return 2;
-    }
-    if (layered && (opts.target_triple != wasm32_target_triple ||
-        (opts.command != Options::Command::Build && opts.command != Options::Command::Check))) {
-        std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
-        return 2;
-    }
-    if ((!opts.wasm_static_manifest.empty() && !layered) ||
-        (!opts.wasm_base_url.empty() && opts.wasm_static_manifest.empty())) {
-        std::cerr << "--wasm-static-manifest requires layered WASM and --wasm-base-url requires a manifest\n";
-        return 2;
-    }
-    if (const auto status = execute_local_tool(opts)) return *status;
-    const bool has_output = opts.output_specified || opts.output_path != "a.out";
-    if (opts.command == Options::Command::EmitHeader && (!has_output || opts.input_path.empty())) {
-        print_usage(std::cerr);
-        return 2;
-    }
-    try {
-        const bool project_command = layered || opts.command == Options::Command::Build ||
-            opts.command == Options::Command::Run || opts.command == Options::Command::Test;
-        if (project_command && !overlay) {
-            const bool directory = opts.input_path.empty() || fs::is_directory(opts.input_path);
-            const auto input = opts.input_path.empty() ? fs::current_path() : fs::weakly_canonical(opts.input_path);
-            auto root = directory ? input : fs::absolute(input).parent_path();
-            for (;;) {
-                if (fs::is_regular_file(root / "keel.mod")) {
-                    if (directory) return execute_project(opts, root, wasm_chunks);
-                    NativeProject project_native;
-                    project_native.flags.insert(opts.define_opts.begin(), opts.define_opts.end());
-                    const auto project_overlay = load_project_overlay(root, project_native.manifest, &project_native);
-                    return execute_impl(opts, &project_overlay, wasm_chunks,
-                                        {root.string(), project_native.manifest.has_dependency_alias("x")},
-                                        {}, nullptr, &project_native);
-                }
-                if (root == root.parent_path()) break;
-                root = root.parent_path();
-            }
-            if (directory) throw std::runtime_error("no keel.mod found");
-        }
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 1;
-    }
-    if (!opts.wasm_split_plan.empty() && !split) {
-        std::cerr << "WASM split plans require the Stage-1 frontend\n";
-        return 2;
-    }
-    if (split && !stage1_kir.empty()) {
-        try {
-            return execute_wasm_stage1(opts, overlay, project, stage1_kir, split);
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-    Options eff = opts;
-    if (is_wasm && eff.command == Options::Command::Build && !eff.output_specified && eff.output_path == "a.out") {
-        eff.output_path = "a.wasm";
-    } else if (eff.command == Options::Command::Build && eff.shared_library && !eff.output_specified) {
-        const auto stem = fs::path(eff.input_path).stem().string();
-#if defined(_WIN32)
-        eff.output_path = stem + ".dll";
-#elif defined(__APPLE__)
-        eff.output_path = "lib" + stem + ".dylib";
-#else
-        eff.output_path = "lib" + stem + ".so";
-#endif
-    }
-    if (eff.command == Options::Command::Fmt) {
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(eff.input_path, error)) {
-            std::cerr << "error: cannot read source file `" << eff.input_path << "`\n";
-            return 2;
-        }
-        std::ifstream ifs(eff.input_path, std::ios::binary);
-        if (!ifs) { std::cerr << "error: cannot open `" << eff.input_path << "`\n"; return 2; }
-        std::string orig;
-        char bytes[8192];
-        while (ifs.read(bytes, sizeof(bytes)) || ifs.gcount()) orig.append(bytes, ifs.gcount());
-        if (!ifs.eof() || ifs.bad()) {
-            std::cerr << "error: cannot read `" << eff.input_path << "`\n";
-            return 2;
-        }
-        auto formatted = fmt_detail::format_source(eff.input_path, orig, std::cerr);
-        if (!formatted) {
-            return 2;
-        }
-        if (*formatted == orig) return 0;
-        if (opts.fmt_check) return 1;
-        std::ofstream ofs(eff.input_path, std::ios::binary);
-        ofs << *formatted;
-        ofs.close();
-        if (!ofs) {
-            std::cerr << "error: cannot write `" << eff.input_path << "`\n";
-            return 2;
-        }
-        return 0;
-    }
-    SemanticQueryOptions query;
-    query.config = semantic_config();
-    if (is_wasm) {
-        query.config.target_os = target.os;
-        query.config.target_arch = target.arch;
-        query.config.pointer_width = target.arch == "wasm32" ? 32 : 64;
-    }
-    query.target_triple = eff.target_triple;
-    query.syntax_only = opts.syntax_only;
-    query.dump_ast = opts.dump_ast;
-    query.synthesize_tests = eff.command == Options::Command::Test ||
-        (native && native->script && selected != build::kInvalidStep &&
-         native->script->dag.steps()[selected].kind == build::StepKind::CompileTest);
-    query.local_lints = eff.command == Options::Command::Lint || eff.command == Options::Command::Inspect;
-    query.project = project;
-    static SemanticQuerySession compiler;
-    const auto [snapshot, analysis] = compiler.analyze(eff.input_path, std::move(query), {}, overlay);
-    const auto& prog = analysis->program;
-    DiagEngine diag = analysis->diagnostics;
-    const SourceFile fallback_src(eff.input_path, "");
-    const SourceFile& primary_src = prog.sources.empty() ? fallback_src : *prog.sources.front();
-    const auto report_diagnostics = [&] {
-        emit_diagnostics(prog, primary_src, diag, opts.json_diag, opts.json_diag ? std::cout : std::cerr);
-    };
-
-    if (opts.dump_ast) std::cout << analysis->parsed_ast;
-    if (eff.command == Options::Command::Inspect) {
-        const auto* sema = analysis->semantics ? &*analysis->semantics : nullptr;
-        SemanticTooling(prog, sema, primary_src).inspect(std::cout, diag, snapshot->id);
-        return diag.has_errors() ? 1 : 0;
-    }
-    if (!analysis->semantics || diag.has_errors()) {
-        if (layered && !split && !opts.emit_bmeta && (!stage1_kir.empty() || std::ranges::any_of(prog.sources, [](const auto& source) {
-                const auto directory = fs::path(source->path()).parent_path();
-                return std::ranges::any_of(build::wasm_standard_packages, [&](std::string_view name) {
-                    return needs_stage1_wasm_frontend(name) && directory == wasm_standard_source(name).parent_path();
-                });
-            }))) {
-            try {
-                return execute_wasm_stage1(opts, overlay, project, stage1_kir);
-            } catch (const std::exception& error) {
-                std::cerr << "error: " << error.what() << '\n';
-                return 1;
-            }
-        }
-        if (opts.json_diag || diag.has_errors()) report_diagnostics();
-        return diag.has_errors() ? 1 : 0;
-    }
-    const auto& sema_res = *analysis->semantics;
-
-    if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
-
-    if (eff.command == Options::Command::Doc) {
-        const SemanticTooling tooling(prog, &sema_res, primary_src);
-        try {
-            if (has_output) {
-                std::ostringstream docs;
-                tooling.doc(docs, opts.json_diag);
-                write_interop_output(opts.output_path, docs.str());
-            } else {
-                tooling.doc(std::cout, opts.json_diag);
-            }
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    if (eff.command == Options::Command::EmitHeader || !eff.c_header_path.empty()) {
-        try {
-            const auto& path = eff.c_header_path.empty() ? eff.output_path : eff.c_header_path;
-            write_interop_output(path, CHeader(sema_res.types).emit(prog, sema_res));
-            if (eff.command == Options::Command::EmitHeader || !eff.shared_library) return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    if (opts.emit_bmeta) {
-        if (const auto* summary = analysis->bmeta()) std::cout << summary->canonical_json;
-    }
-
-    // Native pointer lowering uses a private copy of the checked snapshot.
-    std::optional<AstContext> native_ast;
-    std::optional<sema::SemaResult> native_sema;
-    for (sema::SemTypeId type = 0; type < sema_res.types.size(); ++type) {
-        if (!sema_res.types.raw_pointer(type)) continue;
-        native_ast.emplace(prog.ast);
-        native_sema.emplace(sema_res);
-        prepare_pointer_lowering(*native_ast, *native_sema);
-        break;
-    }
-    ir::Lowerer lowerer(native_ast ? *native_ast : prog.ast, native_sema ? *native_sema : sema_res);
-    auto ir_mod = lowerer.lower(prog.merged_file);
-    for (auto& fn : ir_mod.functions) {
-        const auto* symbol = sema_res.symbols.lookup_fn(fn.name);
-        if (fn.from_metadata && symbol && symbol->extern_abi == "c") fn.from_metadata = false;
-    }
-
-    if (layered && eff.command == Options::Command::Check && !opts.emit_bmeta) {
-        try {
-            WasmBaseInputs base(eff.target_triple);
-            auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
-            build_wasm_chunks(plan, ir_mod, sema_res, {}, {}, base, opts);
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    if (opts.dump_ir) {
-        ir::dump_ir(ir_mod, std::cout);
-    }
-
-    // 3.5 TIR Static Analysis Gate (Last-Use, CFG, local sub_mgr escape E0240, mgr-graph)
-    {
-        ir::TirAnalyzer tir_analyzer(diag);
-        auto tir_res = tir_analyzer.analyze(ir_mod);
-        if (!opts.emit_mgr_graph.empty()) {
-            if (opts.emit_mgr_graph == "json") std::cout << tir_res.mgr_graph.to_json();
-            else if (opts.emit_mgr_graph == "dot") std::cout << tir_res.mgr_graph.to_dot();
-            else std::cout << tir_res.mgr_graph.to_mermaid();
-        }
-        if (diag.has_errors()) {
-            report_diagnostics();
-            return 1;
-        }
-    }
-
-    // 4. Static LLVM 23 + Embedded LLD 23 Backend
-    codegen::LlvmBackend backend;
-    std::vector<codegen::CoroFrameEvidence> coro_frames;
-    codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt,
-                                       .opt_level = opts.opt_level,
-                                       .coro_mode = selected_coro_mode(),
-                                       .shared_library = eff.shared_library,
-                                       .target_triple = is_wasm ? eff.target_triple : std::string{},
-                                       .wasm_debug = opts.wasm_debug};
-    if (opts.release_symbols == build::ReleaseSymbols::LineTables)
-        codegen_opts.release_symbols = codegen::CodegenOptions::ReleaseSymbols::LineTables;
-    if (observe) codegen_opts.coro_frame_evidence = &coro_frames;
-    if (opts.emit_llvm) {
-        std::string llvm_ir;
-        std::string err;
-        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err, codegen_opts)) {
-            std::cerr << "error[E0300]: " << err << "\n";
-            return 1;
-        }
-        std::cout << llvm_ir;
-    }
-
-    if (opts.command == Options::Command::Check || opts.command == Options::Command::Lint) {
-        if (opts.json_diag) report_diagnostics();
-        return 0;
-    }
-
-    if (opts.wasm_trace) {
-        try {
-            build::WasmTraceSymbols trace;
-            const auto root = wasm_project_root(opts.input_path, project);
-            WasmBaseInputs base(eff.target_triple);
-            auto plan = plan_wasm_chunks(prog, sema_res, base, opts, &trace, root);
-            populate_trace_layout(trace, plan.chunks);
-            if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
-                const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
-                build_wasm_chunks(plan, ir_mod, sema_res, baseline.path, root, base, opts);
-                measure_trace_layout(trace, plan.chunks, baseline.path);
-            }
-            std::map<std::pair<std::string, uint32_t>, const DeclNode*> declarations;
-            for (const auto id : prog.merged_file.decls) {
-                const auto& decl = prog.ast.decls.get(id.index);
-                declarations.emplace(std::pair{decl.package_name, decl.span.offset}, &decl);
-            }
-            for (const auto& fn : ir_mod.functions) {
-                if (fn.is_extern || fn.from_metadata) continue;
-                auto package = fn.package_name.empty() ? trace.entry : fn.package_name;
-                if (package == wasm_core_package) package = build::WasmChunkPlan::std_core;
-                if (!plan.chunks.chunks.contains(package)) continue;
-                build::WasmTraceFunction symbol{.name = fn.name, .package = std::move(package)};
-                if (const auto* fn_symbol = sema_res.symbols.lookup_fn(fn.name)) {
-                    symbol.is_pub = fn_symbol->is_pub;
-                    symbol.no_suspend = (fn_symbol->effects & NoSuspend) != 0;
-                    if (const auto decl = declarations.find({fn.package_name, fn_symbol->span.offset});
-                        decl != declarations.end()) {
-                        const auto& path = decl->second->source_path;
-                        symbol.file = trace_source_path(path, root);
-                        if (symbol.file.empty()) symbol.file = fs::path(path).filename().generic_string();
-                        for (const auto& source : prog.sources) {
-                            if (source->path() != path) continue;
-                            symbol.line = source->line_col(decl->second->span.offset).line;
-                            break;
-                        }
-                    }
-                }
-                trace.functions.push_back(std::move(symbol));
-            }
-            build_wasm_trace(ir_mod, trace, eff, codegen_opts);
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    if (layered) {
-        try {
-            if (eff.target_triple != wasm32_target_triple)
-                throw std::runtime_error("layered linking requires wasm32-unknown-unknown");
-            const auto root = project.root.empty() ? fs::current_path() : fs::path(project.root);
-            WasmBaseInputs base(eff.target_triple);
-            auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
-            const auto destination = has_output ? fs::path(eff.output_path) : root / "keel-out/wasm";
-            if (split) apply_wasm_split_layout(plan.chunks, *split);
-            build_wasm_chunks(plan, ir_mod, sema_res, destination, root, base, opts);
-            return split ? finish_wasm_split(plan.chunks, destination, *split) : 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    const bool launch = eff.command == Options::Command::Run || eff.command == Options::Command::Test;
-    std::optional<ScratchDirectory> scratch;
-    if (launch) {
-        try {
-            scratch.emplace(fs::current_path(), ".keel-run-");
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-    const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
-    std::string err;
-    std::vector<std::string> archive_members;
-    if (!is_wasm) {
-        try {
-            const NativeProject empty_project;
-            const auto inputs = resolve_native_inputs(project.root, native ? *native : empty_project,
-                prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
-                build::resolve_global_cache_root(), selected);
-            if (eff.static_library) archive_members = inputs.objects;
-            else {
-                eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());
-                eff.extra_libs.insert(eff.extra_libs.end(), inputs.libraries.begin(), inputs.libraries.end());
-            }
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-#if defined(__linux__)
-    if (observe) eff.extra_libs.emplace_back("--build-id");
-#endif
-    if (is_wasm) codegen::append_wasm_runtime_libraries(eff.target_triple, eff.extra_libs);
-    if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
-        std::cerr << "error[E0301]: " << err << "\n";
-        return 1;
-    }
-
-    std::string bin_path = eff.output_path;
-    if (launch) {
-#if defined(_WIN32)
-        bin_path = (scratch->path / "program.exe").string();
-#else
-        bin_path = (scratch->path / "program").string();
-#endif
-    }
-
-    if (std::ranges::any_of(ir_mod.functions, [](const auto& fn) {
-            return fn.is_extern && (fn.name == "keel_backend_compile_kir" || fn.name == "keel_backend_link_kir");
-        })) {
-        for (auto& lib : codegen::LlvmBackend::bootstrap_link_libraries()) {
-            if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
-        }
-    }
-    if (eff.static_library) archive_members.insert(archive_members.begin(), obj_path.string());
-    const bool linked = eff.static_library ? codegen::LlvmBackend::archive_objects(archive_members, bin_path, err)
-        : is_wasm
-        ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
-        : eff.shared_library
-        ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
-        : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts);
-    std::error_code ec;
-    fs::remove(obj_path, ec);
-    if (!linked) {
-        std::cerr << "error[E0302]: " << err << "\n";
-        return 1;
-    }
-    if (observe) {
-        try {
-            eff.target_triple.clear();
-            if (const auto status = finish_observed_build(eff, bin_path, project, overlay, coro_frames); status != 0)
-                return status;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
-    if (eff.command == Options::Command::Test) return run_test_program(eff, bin_path);
-    if (launch) {
-        const int rc = codegen::LlvmBackend::run_executable(bin_path, err);
-        if (rc < 0 && !err.empty()) std::cerr << "error: " << err << '\n';
-        return rc == 0 ? 0 : 1;
-    }
-    if (finish_script && native->script && selected != build::kInvalidStep && eff.command == Options::Command::Build) {
-        try {
-            native->script->finish(selected, bin_path);
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-    return 0;
-}
-#endif
-
-}  // namespace
-
-#if !KEEL_HOST_ONLY
-int execute(const Options& opts) {
-    return execute_impl(opts, nullptr);
-}
-#endif
 
 namespace {
 
@@ -2512,6 +1309,7 @@ struct HostProject {
     SourceOverlay overlay;
     NativeProject native;
     std::vector<std::string> loaded_paths;
+    build::WorkspaceDirectoryIndex source_directories;
     std::string native_link_args;
     int64_t library_output = 0;
     std::optional<WasmSplitBuild> wasm_split;
@@ -2570,6 +1368,7 @@ struct FrontendCacheSession {
     HostProject* project = nullptr;
     std::filesystem::path root;
     std::filesystem::path local_root;
+    std::unique_ptr<build::VirtualWorkspaceTree> hashes;
     std::string options_key;
     std::string compiler_fingerprint;
     std::string all_key;
@@ -2577,7 +1376,7 @@ struct FrontendCacheSession {
     std::vector<std::filesystem::path> absolute_files;
     std::unordered_map<std::string, std::string> source_ids;
     std::unordered_map<std::string, std::string> source_paths;
-    std::unordered_set<std::string> fingerprinted_sources;
+    std::unordered_map<std::string, std::string> fingerprinted_sources;
     FrontendCacheEntry base;
     bool base_valid = false;
     bool cacheable = true;
@@ -2620,26 +1419,8 @@ namespace {
 
 std::optional<std::string> hash_file_contents(const std::filesystem::path& path,
                                               std::string& error) {
-    constexpr uint64_t kLimit = 512ull * 1024 * 1024;
-    std::error_code status_error;
-    const auto size = std::filesystem::file_size(path, status_error);
-    if (status_error || size > kLimit) {
-        error = "cannot size frontend source " + path.string();
-        return std::nullopt;
-    }
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        error = "cannot open frontend source " + path.string();
-        return std::nullopt;
-    }
-    std::string bytes(static_cast<size_t>(size), '\0');
-    if (!bytes.empty()) input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if ((!bytes.empty() && static_cast<size_t>(input.gcount()) != bytes.size()) ||
-        input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
-        error = "cannot read frontend source " + path.string();
-        return std::nullopt;
-    }
-    return build::blake3_hex(bytes);
+    build::WorkspaceHashIndex index({});
+    return index.hash_file(path, error);
 }
 
 bool set_process_env(const char* key, const char* value) {
@@ -2740,26 +1521,10 @@ void record_test_image(const std::string& executable) {
     }
 }
 
-#if !KEEL_HOST_ONLY
-int run_test_program(const Options& opts, const std::string& executable) {
-    try {
-        ScopedEnvironment env;
-        const auto seed = opts.test_seed ? std::to_string(*opts.test_seed) : std::string{};
-        set_test_environment(env, opts.test_sim, seed.c_str(), opts.test_shrink,
-                             opts.track_alloc.c_str(), opts.sanitize_quarantine);
-        record_test_image(executable);
-        return run_child(executable) == 0 ? 0 : 1;
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 1;
-    }
-}
-#endif
-
 using BenchCounter = std::variant<uint64_t, int64_t>;
 using BenchCounters = std::map<std::string, BenchCounter, std::less<>>;
 
-BenchCounters read_bench_counters(const sema::Json& json) {
+BenchCounters read_bench_counters(const common::Json& json) {
     BenchCounters result;
     const auto read = [&]<class T>(std::string_view name) {
         const auto value = json.at(name).number<T>();
@@ -2805,7 +1570,7 @@ int run_test_json(int argc, char** argv) {
     bool output_truncated = false;
     bool evidence_truncated = false;
     try {
-        ScratchDirectory scratch(fs::temp_directory_path(), "keel-test-json-");
+        ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-test-json-");
         const auto stdout_path = (scratch.path / "stdout").string();
         const auto ids_path = (scratch.path / "build-ids").string();
         const auto evidence_path = (scratch.path / "evidence.jsonl").string();
@@ -2832,7 +1597,7 @@ int run_test_json(int argc, char** argv) {
             if (!records) throw std::runtime_error("cannot open test evidence");
             std::string line;
             const auto keep_record = [&] {
-                if (!std::holds_alternative<sema::Json::Object>(sema::JsonReader(line).read().value))
+                if (!std::holds_alternative<common::Json::Object>(common::JsonReader(line).read().value))
                     throw std::runtime_error("invalid test evidence record");
                 evidence.push_back(std::move(line));
                 line.clear();
@@ -2904,11 +1669,11 @@ struct BenchResult {
 
 std::string compare_bench_baseline(const Options& opts, BenchResult& result) {
     const auto text = read_binary_file(opts.bench_baseline, 1024 * 1024);
-    const auto baseline = sema::JsonReader(text).read();
+    const auto baseline = common::JsonReader(text).read();
     const auto& metadata = baseline.at("data");
-    const bool envelope = std::holds_alternative<sema::Json::Object>(metadata.value);
+    const bool envelope = std::holds_alternative<common::Json::Object>(metadata.value);
     const auto& limits = envelope ? metadata.at("logical_counters") : baseline.at("logical_counters");
-    const auto* fields = std::get_if<sema::Json::Object>(&limits.value);
+    const auto* fields = std::get_if<common::Json::Object>(&limits.value);
     if (!fields || fields->empty()) throw std::runtime_error("baseline requires a logical_counters object");
     if (envelope && (baseline.at("schema_version").number<int>() != 1 ||
                      metadata.at("fixture_digest").text() != result.fixture_digest ||
@@ -3035,7 +1800,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
         const auto fingerprint = hash_file_contents(fixture, hash_error);
         if (!fingerprint) throw std::runtime_error(hash_error);
         result.fixture_digest = *fingerprint;
-        ScratchDirectory scratch(fs::temp_directory_path(), "keel-bench-");
+        ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-bench-");
         const auto program = (scratch.path / program_name).string();
         const auto counters = (scratch.path / "counters.json").string();
         const auto compile_output = (scratch.path / "compile.out").string();
@@ -3073,7 +1838,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
             result.latency.push_back(static_cast<uint64_t>(elapsed));
             try {
                 const auto snapshot = read_binary_file(counters, 64 * 1024);
-                const auto json = sema::JsonReader(snapshot).read();
+                const auto json = common::JsonReader(snapshot).read();
                 auto sample = read_bench_counters(json.at("logical_counters"));
                 if (result.logical_samples++ == 0) result.counters = std::move(sample);
                 else {
@@ -3181,66 +1946,13 @@ int run_profile(const Options& opts, const std::string& compiler) {
 
 namespace host_detail {
 
-static uint64_t current_process_id() {
-#if defined(_WIN32)
-    return static_cast<uint64_t>(GetCurrentProcessId());
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
-}
-
-static std::string random_hex_suffix() {
-    static thread_local std::mt19937_64 generator([] {
-        std::random_device device;
-        return std::mt19937_64{device() ^ static_cast<uint64_t>(current_process_id())};
-    }());
-    static std::atomic<uint64_t> counter{0};
-    const auto sequence = counter.fetch_add(1, std::memory_order_relaxed);
-    std::ostringstream out;
-    out << std::hex << generator() << generator() << sequence;
-    return out.str();
-}
-
 bool write_atomic(const std::filesystem::path& path, std::string_view bytes) {
-    std::error_code error;
-    if (std::filesystem::is_regular_file(path, error) &&
-        std::filesystem::file_size(path, error) == bytes.size()) {
-        const auto existing = read_binary_file(path, bytes.size());
-        if (existing == bytes) return true;
-    }
-    error.clear();
-    if (!path.parent_path().empty()) {
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) return false;
-    }
-    const auto temporary = path.string() + ".tmp." +
-        std::to_string(current_process_id()) + "." + random_hex_suffix();
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) return false;
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output.good()) {
-            output.close();
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
-        output.close();
-        if (!output) {
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
-    }
-#if defined(_WIN32)
-    std::filesystem::remove(path, error);
-    error.clear();
-#endif
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        std::filesystem::remove(temporary, error);
+    try {
+        build::publish_cache_file(path, bytes, false);
+        return true;
+    } catch (const std::exception&) {
         return false;
     }
-    return true;
 }
 
 }  // namespace host_detail
@@ -3343,7 +2055,7 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
     return out;
 }
 
-std::vector<std::string> json_strings(const sema::Json& value) {
+std::vector<std::string> json_strings(const common::Json& value) {
     std::vector<std::string> out;
     for (const auto& item : value.items()) out.push_back(item.text());
     return out;
@@ -3351,7 +2063,7 @@ std::vector<std::string> json_strings(const sema::Json& value) {
 
 bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, std::string& error) {
     try {
-        const auto root = sema::JsonReader(bytes).read();
+        const auto root = common::JsonReader(bytes).read();
         if (root.at("format").text() != "keel.frontend.v1") {
             error = "unsupported frontend cache manifest";
             return false;
@@ -3359,7 +2071,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
         entry.key = root.at("key").text();
         entry.kir_digest = root.at("kir").text();
         const auto& shadowed_builtins = root.at("shadowed_builtins");
-        entry.patchable = std::holds_alternative<sema::Json::Array>(shadowed_builtins.value) &&
+        entry.patchable = std::holds_alternative<common::Json::Array>(shadowed_builtins.value) &&
             root.at("patchable").number<int64_t>().value_or(0) == 1;
         entry.shadowed_builtins = json_strings(shadowed_builtins);
         entry.loaded = json_strings(root.at("loaded"));
@@ -3387,9 +2099,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
 }
 
 std::filesystem::path frontend_root() {
-    if (const auto* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache)
-        return std::filesystem::path(cache).lexically_normal();
-    return build::resolve_global_cache_root();
+    return build::current_cache_zones().hot_exec;
 }
 
 std::filesystem::path frontend_entry_path(const std::filesystem::path& root,
@@ -3405,13 +2115,22 @@ std::filesystem::path frontend_blob_path(const std::filesystem::path& root,
         (std::string(digest) + std::string(extension));
 }
 
+std::string read_frontend_cache_file(const fs::path& root, const fs::path& path, uint64_t limit) {
+    auto bytes = read_binary_file(path, limit);
+    if (bytes.empty()) {
+        const auto base = build::find_base_cache_entry(path.lexically_relative(root).generic_string());
+        if (base && base->size() <= limit) bytes.assign(*base);
+    }
+    return bytes;
+}
+
 bool load_frontend_entry(const std::filesystem::path& root, const std::string& key,
                          FrontendCacheEntry& entry) {
     std::string error;
-    const auto manifest = read_binary_file(frontend_entry_path(root, key), 128ull * 1024 * 1024);
+    const auto manifest = read_frontend_cache_file(root, frontend_entry_path(root, key), 128ull * 1024 * 1024);
     if (manifest.empty() || !parse_frontend_manifest(manifest, entry, error)) return false;
     if (entry.key != key || entry.kir_digest.size() != 64) return false;
-    entry.kir = read_binary_file(
+    entry.kir = read_frontend_cache_file(root,
         frontend_blob_path(root, "kir", entry.kir_digest, ".kir"), 512ull * 1024 * 1024);
     return !entry.kir.empty() && build::blake3_hex(entry.kir) == entry.kir_digest;
 }
@@ -3584,9 +2303,9 @@ std::string fingerprint_frontend_inputs(FrontendCacheSession& session) {
                                bool bundled) {
         for (const auto& [label, digest] : tree.links) entries.emplace_back(prefix + label, digest);
         for (const auto& source : tree.files) {
-            const auto digest = hash_file_contents(source.absolute, error);
+            const auto digest = session.hashes->hash_file(source.absolute, error);
             if (!digest) return false;
-            session.fingerprinted_sources.insert(source.absolute.generic_string());
+            session.fingerprinted_sources.emplace(source.absolute.generic_string(), *digest);
             if (bundled || source.aliased) {
                 entries.emplace_back(prefix + source.relative, *digest);
                 record_source(source.absolute.generic_string(), prefix + source.relative);
@@ -4140,7 +2859,7 @@ bool read_frontend_bmeta(const std::filesystem::path& root, std::string_view dig
                          std::string& json) {
     if (digest.size() != 64) return false;
     const auto bytes =
-        read_binary_file(frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
+        read_frontend_cache_file(root, frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
     if (bytes.empty() || build::blake3_hex(bytes) != digest) return false;
     build::HostBmeta meta;
     std::string error;
@@ -4218,7 +2937,10 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     auto session = std::make_unique<FrontendCacheSession>();
     session->project = project;
     session->root = frontend_root();
-    session->local_root = std::filesystem::path(project->root) / ".keel-cache";
+    session->local_root = build::current_cache_zones().local_cache;
+    session->hashes = std::make_unique<build::VirtualWorkspaceTree>(build::current_cache_zones());
+    std::string index_error;
+    (void)session->hashes->index().load(index_error);
     session->options_key = std::string(options_key);
     const auto started = std::chrono::steady_clock::now();
     const auto open_ms = [&](const char* label) {
@@ -4233,6 +2955,10 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     open_ms("compiler");
 
     const auto dependency = fingerprint_frontend_inputs(*session);
+    auto& io = build::cache_io_stats();
+    io.source_files_read += session->hashes->index().full_reads();
+    io.stat_count += session->hashes->stat_count();
+    (void)session->hashes->index().save(index_error);
     if (dependency.empty()) return false;
     session->options_key += "\ndeps=" + dependency;
     open_ms("hash-sources");
@@ -4287,7 +3013,7 @@ bool store_frontend_package(const char* name, const char* files_json,
     if (package.name.empty()) return false;
     try {
         std::unordered_set<std::string> seen_files;
-        for (const auto& item : sema::JsonReader(files_json).read().items()) {
+        for (const auto& item : common::JsonReader(files_json).read().items()) {
             auto file = canonical_package_file(*frontend_session, item.text());
             if (!file.empty() && seen_files.insert(file).second) {
                 const auto surface = frontend_session->surfaces_by_source.find(file);
@@ -4296,7 +3022,7 @@ bool store_frontend_package(const char* name, const char* files_json,
                 package.files.push_back(std::move(file));
             }
         }
-        for (const auto& item : sema::JsonReader(functions_json).read().items())
+        for (const auto& item : common::JsonReader(functions_json).read().items())
             package.functions.push_back(item.text());
     } catch (const std::exception&) {
         return false;
@@ -4336,7 +3062,7 @@ bool store_frontend_session(std::string_view kir, bool patchable, const char* sh
     FrontendCacheEntry entry;
     entry.patchable = patchable && !kir.contains("\n; @file ");
     try {
-        entry.shadowed_builtins = json_strings(sema::JsonReader(shadowed_builtins).read());
+        entry.shadowed_builtins = json_strings(common::JsonReader(shadowed_builtins).read());
     } catch (const std::exception&) {
         return false;
     }
@@ -4511,11 +3237,6 @@ void prepare_stage1_cli() {
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     try {
-#if !KEEL_HOST_ONLY
-        const std::string_view command = argv[1];
-        if (command == "check" && !has_cli_option(argc, argv, "--ci-governance"))
-            return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
-#endif
         return run_cli(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
@@ -4531,7 +3252,14 @@ namespace {
 thread_local std::optional<build::BuildTimingsReport> build_timings;
 }
 
+extern "C" const char* keel_host_cache_io_json() {
+    thread_local std::string json;
+    json = build::cache_zones_json(build::current_cache_zones(), build::cache_io_stats());
+    return json.c_str();
+}
+
 extern "C" void keel_host_begin_build_timings() {
+    build::cache_io_stats() = {};
     build_timings.emplace();
 }
 
@@ -4560,6 +3288,7 @@ extern "C" int64_t keel_host_finish_build_timings(const char* chrome, int64_t fo
     report.record_phase(BuildPhase::LlvmCodegen, codegen);
     report.record_phase(BuildPhase::LldLink, link);
     report.record_cgus(hits, misses);
+    report.record_cache_io(build::current_cache_zones(), build::cache_io_stats());
     report.finish_at(wall);
     if (format == 1) std::cerr << report.to_human();
     if (format == 2) std::cout << report.to_json();
@@ -4908,6 +3637,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
             root = root.parent_path();
         }
         if (root.empty() && directory) throw std::runtime_error("no keel.mod found");
+        build::set_cache_workspace(root.empty() ? path.parent_path() : root);
         auto& manifest = project->native.manifest;
         if (!root.empty()) project->overlay = load_project_overlay(root, manifest, &project->native);
         project->root = root.generic_string();
@@ -5021,7 +3751,6 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
         options.output_specified = true;
     }
     const auto& project = host_project(handle);
-#if KEEL_HOST_ONLY
     if (options.target_triple != wasm32_target_triple) {
         std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
         return 2;
@@ -5038,10 +3767,6 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
-#else
-    return execute_impl(options, &project.overlay, build::WasmChunkMode::Layered,
-                        {project.root, project.x_dependency}, stage1_kir, project.wasm_split ? &*project.wasm_split : nullptr);
-#endif
 }
 
 extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
@@ -5069,9 +3794,13 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
     }
 }
 
-extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    const char* anchors, int64_t verify_lock, int64_t release_symbols, int64_t release,
+    const char* linkage, const char* linker) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
     if (*anchors && !validate_obs_anchors(anchors)) return 2;
     const auto& project = host_project(handle);
     try {
@@ -5081,12 +3810,23 @@ extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, c
         options.obs_anchors = anchors;
         options.verify_perf_lock = verify_lock != 0;
         options.opt_level = static_cast<int>(opt);
+        options.release_opt = release != 0;
+        options.linkage = *mode;
+        options.native_linker = *selected;
         return link_observed_kir(options, {project.root, project.x_dependency}, project.overlay,
                                  kir, output, keep_object, libraries, self_link != 0, release_symbols != 0);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
+}
+
+// Keep the original entry point for the checked-in bootstrap KIR.
+extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    return keel_host_observed_build_ex(handle, input, kir, output, keep_object, opt, libraries, self_link,
+                                      anchors, verify_lock, release_symbols, 0, "auto", "lld");
 }
 
 extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,
@@ -5124,6 +3864,52 @@ extern "C" void keel_host_reset_loaded_sources(int64_t handle) {
 
 extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path) {
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
+}
+
+extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
+    return handle != 0 && !host_project(handle).native.dependency_lock_digests.empty();
+}
+
+extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output, const char* object,
+                                             int64_t opt, int64_t self_link, const char* libraries,
+                                             int64_t verify_llvm, int64_t retain, int64_t shared,
+                                             int64_t line_tables, int64_t release, const char* linkage,
+                                             const char* linker, int64_t handle, int64_t index,
+                                             const char* global_cache) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
+    codegen::CodegenOptions options{
+        .release_opt = release != 0, .opt_level = static_cast<int>(opt), .verify_llvm = verify_llvm != 0,
+        .shared_library = shared != 0,
+        .release_symbols = line_tables && (opt == 2 || opt == 3)
+            ? codegen::CodegenOptions::ReleaseSymbols::LineTables : codegen::CodegenOptions::ReleaseSymbols::None,
+        .linkage = *mode, .use_mold = *selected == build::NativeLinker::Mold};
+    codegen::NativeDependencyLink dependencies;
+    if (handle && !shared && !self_link && codegen::LlvmBackend::wants_dynamic_runtime(options)) {
+        const auto& project = host_project(handle);
+        const auto entry_dir = fs::weakly_canonical(project.inputs.at(static_cast<size_t>(index)).source).parent_path();
+        dependencies.cache_root = fs::absolute(*global_cache ? fs::path(global_cache) : frontend_root());
+        for (const auto& [mounted, paths] : project.native.overlay_sources) {
+            const auto& root = paths.first;
+            const auto digest = project.native.dependency_lock_digests.find(root);
+            if (digest == project.native.dependency_lock_digests.end() || digest->second.empty()) continue;
+            const auto display = fs::path(mounted).lexically_relative(entry_dir).generic_string();
+            const auto& manifest = project.native.dependency_manifests.at(root);
+            dependencies.sources.emplace(display, codegen::NativeDependencySource{manifest.name, digest->second});
+        }
+        if (!dependencies.sources.empty()) {
+            for (const auto& loaded : project.loaded_paths) {
+                const auto path = fs::path(loaded);
+                const auto relative = path.lexically_relative(project.root);
+                if (relative.empty() || *relative.begin() == "..") continue;
+                auto display = path.lexically_relative(entry_dir).generic_string();
+                if (!dependencies.sources.contains(display)) dependencies.workspace_sources.insert(std::move(display));
+            }
+            options.native_dependencies = &dependencies;
+        }
+    }
+    return codegen::link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
 }
 
 extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, const char* target,
@@ -5262,64 +4048,106 @@ extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
 }
 
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
-    if (!handle) return "";
+    if (!candidate || !*candidate) return "";
     thread_local std::string path;
+    thread_local build::WorkspaceDirectoryIndex bundled;
+    auto& index = handle ? host_project(handle).source_directories : bundled;
     std::error_code error;
-    auto absolute = fs::weakly_canonical(candidate, error);
+    auto input = fs::absolute(candidate, error).lexically_normal();
     if (error) return "";
-    const auto& project = host_project(handle);
-    const auto key = absolute.make_preferred().string();
-    if (!project.overlay.contains(key) &&
-        (!project.analysis_sources || !project.analysis_sources->overlays.contains(key))) return "";
+    if (handle) {
+        const auto& project = host_project(handle);
+        if (!project.root.empty() && input.parent_path() == fs::path(project.root) / ".keel-cache")
+            input = build::current_cache_zones().local_cache / input.filename();
+        const auto key = input.make_preferred().string();
+        if (project.overlay.contains(key) ||
+            (project.analysis_sources && project.analysis_sources->overlays.contains(key))) {
+            path = input.generic_string();
+            return path.c_str();
+        }
+    }
+    if (!index.may_contain(input)) return "";
+    ++build::cache_io_stats().stat_count;
+    if (!fs::is_regular_file(input, error)) return "";
+    const auto absolute = fs::canonical(input, error);
+    if (error) return "";
     path = absolute.generic_string();
     return path.c_str();
 }
 
+extern "C" int64_t keel_host_set_io_profile(const char* value) {
+    const auto profile = build::parse_io_profile(value ? value : "");
+    if (!profile) return 1;
+    build::set_cli_io_profile(*profile);
+    return 0;
+}
+
+extern "C" const char* keel_host_cache_scratch() {
+    try {
+        thread_local std::string path;
+        path = build::create_cache_scratch_directory(build::current_cache_zones().scratch,
+                                                     "keel-stage1-").generic_string();
+        return path.c_str();
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return "";
+    }
+}
+
+namespace {
+thread_local bool source_read_failed;
+}
+
+extern "C" int64_t keel_host_source_read_failed() { return source_read_failed ? 1 : 0; }
+
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
-    if (!path) return "";
+    source_read_failed = false;
+    if (!path) {
+        source_read_failed = true;
+        return "";
+    }
     auto* project = handle ? &host_project(handle) : nullptr;
     const auto key = fs::path(path).make_preferred().string();
     if (project && project->analysis_sources && project->analysis_sources->overlays.contains(key))
         return project->analysis_sources->read(key, project->overlay);
-    if (frontend_session && frontend_session->cacheable && path) {
+    if (project) {
+        const auto found = project->overlay.find(key);
+        if (found != project->overlay.end()) return found->second.c_str();
+    }
+    thread_local std::string result;
+    std::string error;
+    auto bytes = build::read_workspace_source(path, error);
+    if (!bytes) {
+        source_read_failed = true;
+        if (frontend_session) frontend_session->cacheable = false;
+        return "";
+    }
+    if (frontend_session && frontend_session->cacheable) {
         // Relative imports from a resolved link can reach files outside the
         // walked trees. Only publish entries whose source reads were covered.
         std::string resolved(path);
 #if defined(_WIN32)
-        // Stage-1's realpath uses _fullpath on Windows, which preserves links.
-        std::error_code error;
-        const auto canonical = fs::canonical(path, error).generic_string();
-        if (!error) resolved = canonical;
+        std::error_code canonical_error;
+        const auto canonical = fs::canonical(path, canonical_error);
+        if (!canonical_error) resolved = canonical.generic_string();
 #endif
-        if (!frontend_session->fingerprinted_sources.contains(resolved) &&
-            !frontend_session->project->overlay.contains(fs::path(path).make_preferred().string())) {
-            frontend_debug("source outside frontend fingerprint; disabling cache storage");
+        const auto found = frontend_session->fingerprinted_sources.find(resolved);
+        if (found == frontend_session->fingerprinted_sources.end() || build::blake3_hex(*bytes) != found->second) {
+            frontend_debug("source changed or was outside the frontend fingerprint");
             frontend_session->cacheable = false;
         }
     }
-    if (path && fs::path(path).extension() == ".bmeta") {
-        // The loader supplies the resolved absolute path even when its
-        // diagnostics use a path relative to the program entry.
-        thread_local std::string metadata;
-        constexpr uint64_t metadata_limit = 64ull * 1024 * 1024;
+    if (fs::path(path).extension() == ".bmeta") {
         const auto asset_path = fs::path(path).replace_extension(".comptime");
-        const auto asset = read_binary_file(asset_path, metadata_limit);
-        if (!asset.empty()) {
-            metadata = read_binary_file(path, metadata_limit);
-            std::string_view header(metadata);
-            if (header.ends_with('\n')) header.remove_suffix(1);
-            if (header.ends_with('\r')) header.remove_suffix(1);
-            const auto prefix = build::blake3_hex(header) + "\n";
-            if (asset.starts_with(prefix)) metadata = asset.substr(prefix.size());
-            return metadata.c_str();
-        }
+        const auto asset = read_binary_file(asset_path, 64ull * 1024 * 1024);
+        std::string_view header(*bytes);
+        if (header.ends_with('\n')) header.remove_suffix(1);
+        if (header.ends_with('\r')) header.remove_suffix(1);
+        const auto prefix = build::blake3_hex(header) + "\n";
+        if (asset.starts_with(prefix)) bytes = asset.substr(prefix.size());
     }
-    if (!project) return "";
-    const auto& overlay = project->overlay;
-    if (project->analysis_sources)
-        return project->analysis_sources->read(key, overlay);
-    const auto found = overlay.find(key);
-    return found == overlay.end() ? "" : found->second.c_str();
+    result = std::move(*bytes);
+    return result.c_str();
 }
 
 extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t source) {
@@ -5345,13 +4173,13 @@ const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const 
 
 namespace {
 
-const std::string& worker_string(const sema::Json& value, std::string_view field) {
+const std::string& worker_string(const common::Json& value, std::string_view field) {
     if (const auto* text = std::get_if<std::string>(&value.value);
         text && text->find('\0') == std::string::npos) return *text;
     throw std::runtime_error(std::string(field) + " must be a string without NUL bytes");
 }
 
-std::string worker_option(const sema::Json& request, std::string_view field) {
+std::string worker_option(const common::Json& request, std::string_view field) {
     const auto& value = request.at(field);
     return value.source.empty() ? std::string{} : worker_string(value, field);
 }
@@ -5376,7 +4204,7 @@ fs::path worker_project_root(const fs::path& entry, const std::string& requested
 
 class AnalysisWorker {
 public:
-    std::string check(const sema::Json& request) {
+    std::string check(const common::Json& request) {
         const auto started = std::chrono::steady_clock::now();
         const auto entry = fs::weakly_canonical(worker_path(worker_option(request, "entry"), "entry"));
         if (fs::is_directory(entry)) throw std::runtime_error("entry must be a source file");
@@ -5393,7 +4221,7 @@ public:
         SourceOverlay overlays;
         const auto& overlay_value = request.at("overlays");
         if (!overlay_value.source.empty()) {
-            const auto* files = std::get_if<sema::Json::Object>(&overlay_value.value);
+            const auto* files = std::get_if<common::Json::Object>(&overlay_value.value);
             if (!files) throw std::runtime_error("overlays must be an object");
             for (const auto& [path, text] : *files) {
                 if (path.find('\0') != std::string::npos) throw std::runtime_error("overlay path contains a NUL byte");
@@ -5405,7 +4233,7 @@ public:
         std::vector<std::string> changed;
         const auto& changed_value = request.at("changed");
         if (!changed_value.source.empty()) {
-            const auto* files = std::get_if<sema::Json::Array>(&changed_value.value);
+            const auto* files = std::get_if<common::Json::Array>(&changed_value.value);
             if (!files) throw std::runtime_error("changed must be an array");
             for (const auto& file : *files) {
                 const auto path = worker_path(worker_string(file, "changed path"), "changed path");
@@ -5440,7 +4268,7 @@ public:
         sources_.overlays.clear();
         if (!diagnostics.empty() || document.empty()) restore_graph();
         if (!diagnostics.empty()) {
-            const auto report = sema::JsonReader(diagnostics).read();
+            const auto report = common::JsonReader(diagnostics).read();
             const auto& items = report.at("diagnostics");
             std::string error = "analysis failed";
             for (const auto& item : items.items()) {
@@ -5531,8 +4359,8 @@ extern "C" int64_t keel_host_run_analysis_worker() {
         std::string response;
         bool shutdown = false;
         try {
-            const auto request = sema::JsonReader(line).read();
-            if (!std::holds_alternative<sema::Json::Object>(request.value))
+            const auto request = common::JsonReader(line).read();
+            if (!std::holds_alternative<common::Json::Object>(request.value))
                 throw std::runtime_error("request must be a JSON object");
             if (!request.at("id").source.empty()) id = request.at("id").source;
             const auto command = worker_option(request, "cmd");

@@ -2,6 +2,7 @@
 #include "keel/codegen/debug_decode.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/kir/ir.hpp"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_debug.h"
 
@@ -160,7 +161,7 @@ void test_external_source_paths(const fs::path& root) {
                                 .release_symbols = CodegenOptions::ReleaseSymbols::LineTables,
                                 .path_virtualizer = &paths};
     const auto emit = [&](const std::string& first, const std::string& second) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         KirSourceLocationTable locations;
         std::string error, ir;
@@ -183,7 +184,7 @@ void test_external_source_paths(const fs::path& root) {
 
 std::string test_release_metadata(const fs::path& root, const fs::path& object) {
     const auto kir = nested_kir(root);
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     KirSourceLocationTable locations;
     std::string error, ir;

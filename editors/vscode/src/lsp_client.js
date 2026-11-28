@@ -14,6 +14,7 @@ class LspClient extends EventEmitter {
         this.pending = new Map();
         this.buffer = Buffer.alloc(0);
         this.contentLength = undefined;
+        this.stopping = false;
         this.child = spawn(executable, ['lsp'], { cwd, stdio: 'pipe', windowsHide: true });
         this.exited = new Promise((resolve) => {
             this.child.once('close', (code, signal) => {
@@ -30,6 +31,7 @@ class LspClient extends EventEmitter {
         this.child.stdout.on('error', (error) => this.fail(error));
         this.child.stderr.setEncoding('utf8');
         this.child.stderr.on('data', (data) => this.emit('stderr', data));
+        this.child.stderr.on('error', (error) => this.fail(error));
     }
 
     async initialize(params = {}) {
@@ -149,11 +151,12 @@ class LspClient extends EventEmitter {
     }
 
     stop() {
-        this.stopping ??= this.stopGracefully();
+        if (!this.stopping) this.stopping = this.stopGracefully();
         return this.stopping;
     }
 
     async stopGracefully() {
+        this.stopping = true;
         if (this.status || this.failure) return this.exited;
         let timer;
         try {

@@ -1,14 +1,14 @@
 # B11 · WASM runtime execution and cold instantiation
 
-Dedicated WebAssembly benchmark for Node.js V8. It compares Keel `-O3`/`-Oz`,
-Rust `opt-level=3`/`opt-level=z`, and a native JavaScript baseline on identical
-deterministic workloads.
+WebAssembly benchmark for Node.js V8 and Wasmtime. Both runtimes execute Keel
+`-O3`/`-Oz` and Rust `opt-level=3`/`opt-level=z` modules on the same deterministic
+workloads. V8 also runs a native JavaScript baseline.
 
 ## Workloads
 
 | Workload | What it measures |
 | --- | --- |
-| A · Cold startup | `WebAssembly.compile` + `WebAssembly.instantiate` in a fresh Node.js subprocess for a minimal `return 42` export and for the full B+C module. Also records raw and gzip artifact bytes. |
+| A · Cold startup | Node.js V8 records compile, instantiate, and subprocess wall times for the minimal and B+C modules. Wasmtime measures fresh CLI invocation of `run` on the minimal module and `math_kernel(0)` on the B+C module. Also records raw and gzip artifact bytes. |
 | B · Crypto + automata | A 32-byte SHA-256 chain, Thompson NFA membership for `^(a+)+b$` / `^(ab\|a)c$`, and a wrapping 64-bit LCG recurrence. Every profile must produce the exact same signed 64-bit checksum. |
 | C · Binary64 math | `sin`, `cos`, `exp`, `log`, `sqrt`, and `pow` accumulation through Keel's freestanding `rt_wasm_math.c`, Rust's `f64` implementations, and JavaScript `Math.*`. Results must agree within `1e-9` relative tolerance. |
 
@@ -47,9 +47,12 @@ round. `--out-dir` defaults to this folder. `--verify-sync` re-renders the
 complete Markdown report from `results.json` and requires byte-exact equality
 with `results.md`.
 
-`wasmtime` and `tinygo` are detected in `PATH`. Missing tools are recorded as
-`skipped` and do not fail the run; optional Wasmtime checks are included when
-the CLI is available.
+The Wasmtime section reports all four profiles when `wasmtime` is in `PATH`.
+An absent CLI is recorded as `skipped` with the reason. Each Wasmtime timing
+includes launch, compilation, instantiation, and the export call, with
+compilation caching disabled. Wasmtime B and C throughput therefore includes
+that overhead. The V8 B and C tables time calls inside a loaded process.
+TinyGo presence is recorded in the toolchain provenance.
 
 ## Fairness and hygiene
 
@@ -62,8 +65,8 @@ the CLI is available.
   workloads B and C but not the A compile/instantiate comparison.
 - Node benchmark subprocesses run without inherited V8 coverage or compile-cache
   artifacts, and warmup arguments are prepared before timed execution.
-- Optional Wasmtime checks are recorded as `ok` only when they print a single
-  signed checksum matching the verified V8 Workload B result.
+- The Wasmtime comparison checks the signed checksum exactly and verifies the
+  finite binary64 result against the same V8 reference and tolerance.
 - Reports are staged and published under an advisory lock, then replaced
   atomically. The suite intentionally does not commit smoke or loaded
   `results.json` / `results.md`; canonical results are generated unloaded by the

@@ -155,7 +155,7 @@ inline bool atomic_write(const fs::path& path, std::string_view content, std::st
     return true;
 }
 
-inline int json_integer(const sema::Json& value, std::string_view key, int fallback = 0) {
+inline int json_integer(const common::Json& value, std::string_view key, int fallback = 0) {
     return static_cast<int>(value.at(key).number<int64_t>().value_or(fallback));
 }
 
@@ -272,8 +272,8 @@ struct BaselineLedger {
     text << input.rdbuf();
     const auto contents = text.str();
     try {
-        const auto root = sema::JsonReader(contents).read();
-        if (!std::holds_alternative<sema::Json::Object>(root.value)) {
+        const auto root = common::JsonReader(contents).read();
+        if (!std::holds_alternative<common::Json::Object>(root.value)) {
             error = path.string() + ": baseline root must be a JSON object";
             return false;
         }

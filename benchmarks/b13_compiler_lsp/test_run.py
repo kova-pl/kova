@@ -69,7 +69,11 @@ def sample_report():
                 "lsp_iterations": 10,
                 "lsp_sessions": 1,
                 "lsp_warmup_sessions": 0,
+                "low_hit_query": RUN.LOW_HIT_SYMBOL_QUERY,
+                "low_hit_budget_ms": RUN.LOW_HIT_BUDGET_MS,
+                "workspace_symbol_low_hit_count": 0,
                 "workspace_symbol_count": 100,
+                "workspace_symbol_package_coverage_count": 3,
                 "lsp_assertions": {
                     "clean_shutdown": True,
                     "completion_non_empty_with_members": True,
@@ -77,6 +81,9 @@ def sample_report():
                     "diagnostics_empty": True,
                     "hover_non_empty": True,
                     "initialize_capabilities": True,
+                    "workspace_symbol_low_hit_empty": True,
+                    "workspace_symbol_low_hit_within_budget": True,
+                    "workspace_symbol_package_coverage": True,
                     "workspace_symbol_non_empty": True,
                 },
             },
@@ -142,6 +149,9 @@ def sample_report():
                 "diagnostics_empty": True,
                 "hover_non_empty": True,
                 "initialize_capabilities": True,
+                "workspace_symbol_low_hit_empty": True,
+                "workspace_symbol_low_hit_within_budget": True,
+                "workspace_symbol_package_coverage": True,
                 "workspace_symbol_non_empty": True,
             },
             "agent_query_json_deterministic": True,
@@ -191,6 +201,8 @@ class CLITest(unittest.TestCase):
         self.assertEqual(RUN.FULL_PACKAGES, 500)
         self.assertEqual(RUN.SMOKE_PACKAGES, 30)
         self.assertGreater(RUN.FULL_LSP_ITERATIONS, RUN.SMOKE_LSP_ITERATIONS)
+        self.assertEqual(RUN.LOW_HIT_SYMBOL_QUERY, "qzxqzx_b13_no_such_symbol_9377")
+        self.assertGreater(RUN.LOW_HIT_BUDGET_MS, 0)
 
     def test_verify_sync_cli(self):
         report = sample_report()
@@ -325,6 +337,7 @@ class ParsingTest(unittest.TestCase):
                 }
                 for name in (
                     "initialize",
+                    "workspace_symbol_low_hit",
                     "workspace_symbol",
                     "startup",
                     "did_open_diagnostics",
@@ -335,9 +348,35 @@ class ParsingTest(unittest.TestCase):
             },
         }
         rows = RUN.lsp_metric_rows(result)
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 8)
         self.assertEqual(rows[0]["query"], "initialize")
+        self.assertEqual(rows[1]["query"], "workspace_symbol_low_hit")
         self.assertEqual(rows[-1]["latency_ms"]["median"], 2.0)
+
+    def test_lsp_metric_rows_require_low_hit_measurement(self):
+        samples = [1.0]
+        result = {
+            "sessions": 1,
+            "metrics": {
+                name: {
+                    "samples_ms": samples,
+                    "p50_ms": 1.0,
+                    "p95_ms": 1.0,
+                    "p99_ms": 1.0,
+                }
+                for name in (
+                    "initialize",
+                    "workspace_symbol",
+                    "startup",
+                    "did_open_diagnostics",
+                    "completion",
+                    "definition",
+                    "hover",
+                )
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "workspace_symbol_low_hit"):
+            RUN.lsp_metric_rows(result)
 
 
 class ProcessGroupTest(unittest.TestCase):

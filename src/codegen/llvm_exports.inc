@@ -17,12 +17,12 @@
         unsigned floating = 8;
     };
 
-    static bool aggregate_abi(const sema::TypePool& types, sema::SemTypeId type) {
-        return std::holds_alternative<sema::StructTypeSem>(types.get(type).kind);
+    static bool aggregate_abi(const kir::TypePool& types, kir::SemTypeId type) {
+        return std::holds_alternative<kir::StructTypeSem>(types.get(type).kind);
     }
 
-    sema::SemTypeId transparent_field(sema::SemTypeId id) {
-        const auto* type = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind);
+    kir::SemTypeId transparent_field(kir::SemTypeId id) {
+        const auto* type = std::get_if<kir::StructTypeSem>(&tp_.get(id).kind);
         if (type && type->transparent) {
             for (const auto& field : type->fields) {
                 auto* field_type = llvm_type(field.type);
@@ -52,10 +52,10 @@
         return offset;
     }
 
-    void c_abi_leaves(sema::SemTypeId id, uint64_t offset, std::vector<CAbiPiece>& leaves) {
+    void c_abi_leaves(kir::SemTypeId id, uint64_t offset, std::vector<CAbiPiece>& leaves) {
         if (aggregate_abi(tp_, id)) {
             auto* type = llvm_type(id);
-            const auto& fields = std::get<sema::StructTypeSem>(tp_.get(id).kind).fields;
+            const auto& fields = std::get<kir::StructTypeSem>(tp_.get(id).kind).fields;
             for (unsigned i = 0; i < fields.size(); ++i)
                 c_abi_leaves(fields[i].type, offset + field_offset(type, i), leaves);
         } else if (id != tp_.void_type()) {
@@ -63,7 +63,7 @@
         }
     }
 
-    CAbiArgument c_abi_argument(sema::SemTypeId id, bool result, CAbiRegisters& registers) {
+    CAbiArgument c_abi_argument(kir::SemTypeId id, bool result, CAbiRegisters& registers) {
         const auto& platform = llvm_mod_->getTargetTriple();
         const bool arm = platform.isAArch64();
         const bool windows = platform.isOSWindows();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure WebAssembly cold startup and execution throughput under Node.js V8."""
+"""Measure WebAssembly startup and execution under Node.js V8 and Wasmtime."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -427,32 +428,41 @@ def measure_execution(
         result = execution_samples(profile, artifacts, workload, iterations, rounds, warmup)
         samples = result.get("samples")
         require(isinstance(samples, list) and len(samples) == rounds, f"{profile} returned wrong sample count")
-        values = [sample["value"] for sample in samples]
-        require(all(value == values[0] for value in values), f"{profile} rounds disagree on workload {workload}")
-        durations = [float(sample["execution_ms"]) for sample in samples]
-        throughput = [
-            iterations / (max(duration, 1e-9) / 1000.0)
-            for duration in durations
-        ]
-        row = {
-            "profile": profile,
-            "runtime": "node-v8",
-            "iterations": iterations,
-            "execution_ms": metric(durations),
-            "iterations_per_second": metric(throughput),
-        }
+        row = execution_row(profile, "node-v8", workload, iterations, samples, "execution_ms")
         if profile == "js-v8":
             script = JS_COMPUTE.read_bytes()
             row["script_raw_bytes"] = len(script)
             row["script_gzip_bytes"] = len(gzip.compress(script, compresslevel=9, mtime=0))
-        if workload == "b":
-            require(isinstance(values[0], str), f"{profile} workload B checksum is not an integer string")
-            row["checksum"] = values[0]
-        else:
-            require(isinstance(values[0], (int, float)), f"{profile} workload C result is not finite")
-            row["value"] = float(values[0])
         rows.append(row)
     return rows
+
+
+def execution_row(
+    profile: str, runtime: str, workload: str, iterations: int, samples: list[dict], timing: str
+) -> dict:
+    label = f"{runtime} {profile}"
+    values = [sample["value"] for sample in samples]
+    if workload == "b":
+        require(
+            all(isinstance(value, str) and re.fullmatch(r"[-+]?[0-9]+", value) for value in values),
+            f"{label} workload B did not return a single signed integer",
+        )
+        values = [str(int(value)) for value in values]
+    else:
+        require(
+            all(isinstance(value, (int, float)) and math.isfinite(value) for value in values),
+            f"{label} workload C did not return a finite binary64 value",
+        )
+    require(all(value == values[0] for value in values), f"{label} rounds disagree on workload {workload}")
+    durations = [float(sample[timing]) for sample in samples]
+    return {
+        "profile": profile,
+        "runtime": runtime,
+        "iterations": iterations,
+        timing: metric(durations),
+        "iterations_per_second": metric([iterations * 1000.0 / max(ms, 1e-9) for ms in durations]),
+        "checksum" if workload == "b" else "value": values[0],
+    }
 
 
 def verify_parity(b_rows: list[dict], c_rows: list[dict]) -> dict:
@@ -511,67 +521,78 @@ def verify_parity(b_rows: list[dict], c_rows: list[dict]) -> dict:
     }
 
 
-def wasmtime_checks(
-    toolchains: dict,
-    artifacts: dict[str, dict[str, Path]],
-    iterations: int,
-    expected_checksum: str,
-) -> dict:
-    wasmtime = toolchains["wasmtime"]
-    if not wasmtime.get("available"):
-        return {"status": "skipped", "reason": wasmtime.get("reason", "not available")}
-    checks = []
-    for profile in ("keel-o3", "rust-o3"):
-        module = artifacts[profile]["compute"]
+def wasmtime_sample(cli: str, module: Path, export: str, *arguments: str) -> dict:
+    args = [cli, "run", "-C", "cache=n", "--invoke", export, str(module), *arguments]
+    started = time.perf_counter()
+    output = run_capture(args, timeout=180)
+    wall_ms = (time.perf_counter() - started) * 1000.0
+    value = output.strip()
+    if export == "math_kernel":
         try:
-            output = run_capture(
-                [
-                    wasmtime["path"],
-                    "run",
-                    "--invoke",
-                    "compute",
-                    str(module),
-                    str(iterations),
-                ],
-                timeout=180,
-            )
+            value = float(value)
         except ValueError as error:
-            checks.append({"profile": profile, "status": "skipped", "reason": str(error)[-1000:]})
-            continue
-        match = re.fullmatch(r"\s*([-+]?\d+)\s*", output)
-        require(
-            match is not None,
-            f"wasmtime {profile} did not print a single signed integer",
-        )
-        checksum = match.group(1)
-        require(
-            int(checksum) == int(expected_checksum),
-            f"wasmtime {profile} checksum {checksum} does not match {expected_checksum}",
-        )
-        checks.append(
-            {
-                "profile": profile,
-                "status": "ok",
-                "checksum": checksum,
-            }
-        )
-    return {"status": "available", "checks": checks}
+            raise ValueError(f"wasmtime {module.name} returned invalid binary64 output: {value!r}") from error
+        require(math.isfinite(value), f"wasmtime {module.name} returned non-finite binary64 output")
+    return {"value": value, "subprocess_wall_ms": wall_ms}
 
 
-def optional_engines(
-    toolchains: dict,
+def measure_wasmtime(
+    tool: dict,
     artifacts: dict[str, dict[str, Path]],
-    iterations: int,
-    expected_checksum: str,
+    rounds: int,
+    warmup: int,
+    b_reference: dict,
+    c_reference: dict,
 ) -> dict:
-    tinygo = toolchains["tinygo"]
+    if not tool["available"]:
+        return {"status": "skipped", "reason": tool["reason"]}
+    require(tool["status"] == "available", tool.get("reason", "Wasmtime version probe failed"))
+    cli = tool["path"]
+    a_rows, b_rows, c_rows = [], [], []
+    timing = "subprocess_wall_ms"
+    for profile in WASM_PROFILES:
+        print(f"B11 Wasmtime {profile}", file=sys.stderr, flush=True)
+        for artifact, export, args, expected in (
+            ("minimal", "run", (), "42"),
+            ("compute", "math_kernel", ("0",), 0.0),
+        ):
+            samples = [
+                wasmtime_sample(cli, artifacts[profile][artifact], export, *args)
+                for _ in range(warmup + rounds)
+            ]
+            require(
+                all(sample["value"] == expected for sample in samples),
+                f"wasmtime {profile} {artifact} cold probe did not return {expected}",
+            )
+            a_rows.append({
+                "profile": profile,
+                "artifact": artifact,
+                timing: metric([sample[timing] for sample in samples[warmup:]]),
+            })
+        for workload, export, reference, rows in (
+            ("b", "compute", b_reference, b_rows),
+            ("c", "math_kernel", c_reference, c_rows),
+        ):
+            iterations = reference["iterations"]
+            samples = [
+                wasmtime_sample(cli, artifacts[profile]["compute"], export, str(iterations))
+                for _ in range(warmup + rounds)
+            ]
+            rows.append(execution_row(profile, "wasmtime", workload, iterations, samples[warmup:], timing))
+    # V8 has already verified all four modules and the native JS reference.
+    parity = verify_parity([b_reference, *b_rows], [c_reference, *c_rows])
+    parity["workload_b"]["profiles"] = parity["workload_b"]["profiles"][1:]
+    parity["workload_c"]["profiles"] = parity["workload_c"]["profiles"][1:]
     return {
-        "wasmtime": wasmtime_checks(toolchains, artifacts, iterations, expected_checksum),
-        "tinygo": {
-            "status": "detected" if tinygo.get("available") else "skipped",
-            "reason": tinygo.get("reason", "optional TinyGo comparison not selected"),
-            "version": tinygo.get("version"),
+        "status": "ok",
+        "reference_runtime": "node-v8",
+        "timing_scope": "Fresh CLI subprocess with compilation cache disabled",
+        "metrics": {
+            "a_cold_start": a_rows,
+            "b_crypto_automata": b_rows,
+            "c_math_kernel": c_rows,
         },
+        "verification": parity,
     }
 
 
@@ -712,8 +733,17 @@ def render_markdown(report: dict, json_sha256: str) -> str:
             f"- Workload C reference `{c['reference_profile']}` = `{c['reference_value']:.17g}`; "
             f"max relative error `{c['max_relative_error']:.3e}` "
             f"(limit `{c['tolerance_relative']:.1e}`), bit-exact `{str(c['bit_exact']).lower()}`",
-            f"- Optional engines: wasmtime `{report['optional_engines']['wasmtime']['status']}`, "
-            f"tinygo `{report['optional_engines']['tinygo']['status']}`",
+        ]
+    )
+    optional = report["optional_engines"]
+    if "wasmtime" in report:
+        lines.append(f"- Optional engine: tinygo `{optional['tinygo']['status']}`")
+        lines.extend(render_wasmtime(report["wasmtime"], metrics["a_cold_start"]))
+    else:
+        lines.append(f"- Optional engines: wasmtime `{optional['wasmtime']['status']}`, "
+                     f"tinygo `{optional['tinygo']['status']}`")
+    lines.extend(
+        [
             "",
             "## Provenance",
             "",
@@ -726,6 +756,47 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+def render_wasmtime(comparison: dict, v8_cold: list[dict]) -> list[str]:
+    lines = ["", "## Wasmtime", ""]
+    if comparison["status"] == "skipped":
+        return [*lines, f"Skipped: {comparison['reason']}"]
+
+    metrics = comparison["metrics"]
+    lines.extend([
+        "Each Wasmtime sample includes process startup, compilation, instantiation, and invocation. "
+        "The Wasmtime compilation cache is disabled. The V8 workload B and C tables show in-process execution.",
+        "",
+        "| Profile | Artifact | Wasmtime cold invocation ms | V8 cold subprocess ms |",
+        "| --- | --- | ---: | ---: |",
+    ])
+    v8_wall = {(row["profile"], row["artifact"]): row["subprocess_wall_ms"]["median"] for row in v8_cold}
+    for row in metrics["a_cold_start"]:
+        profile, artifact = row["profile"], row["artifact"]
+        lines.append(
+            f"| {PROFILE_LABELS[profile]} | {artifact} | "
+            f"{format_number(row['subprocess_wall_ms']['median'])} | "
+            f"{format_number(v8_wall[profile, artifact])} |"
+        )
+
+    verification = comparison["verification"]
+    c_errors = {row["profile"]: row["relative_error"] for row in verification["workload_c"]["profiles"]}
+    lines.extend([
+        "",
+        "| Workload | Profile | Iterations | Invocation ms | Throughput | Result | Rel. error vs V8 |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: |",
+    ])
+    for workload, key in (("B", "b_crypto_automata"), ("C", "c_math_kernel")):
+        for row in metrics[key]:
+            result = row["checksum"] if workload == "B" else format(row["value"], ".17g")
+            error = "Exact" if workload == "B" else f"{c_errors[row['profile']]:.3e}"
+            lines.append(
+                f"| {workload} | {PROFILE_LABELS[row['profile']]} | {row['iterations']:,} | "
+                f"{format_number(row['subprocess_wall_ms']['median'])} | "
+                f"{format_throughput(row['iterations_per_second']['median'])} | `{result}` | {error} |"
+            )
+    return lines
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -829,12 +900,8 @@ def execution_report(
         b_rows = measure_execution("b", b_iterations, rounds, warmup, artifacts)
         c_rows = measure_execution("c", c_iterations, rounds, warmup, artifacts)
         verification = verify_parity(b_rows, c_rows)
-        optional = optional_engines(
-            toolchains,
-            artifacts,
-            b_iterations,
-            verification["workload_b"]["checksum"],
-        )
+        wasmtime = measure_wasmtime(toolchains["wasmtime"], artifacts, rounds, warmup, b_rows[0], c_rows[0])
+    tinygo = toolchains["tinygo"]
     return {
         "schema_version": "1.0",
         "suite": "b11_wasm_runtime",
@@ -860,7 +927,14 @@ def execution_report(
             "c_math_kernel": c_rows,
         },
         "verification": verification,
-        "optional_engines": optional,
+        "wasmtime": wasmtime,
+        "optional_engines": {
+            "tinygo": {
+                "status": "detected" if tinygo.get("available") else "skipped",
+                "reason": tinygo.get("reason", "optional TinyGo comparison not selected"),
+                "version": tinygo.get("version"),
+            },
+        },
     }
 
 

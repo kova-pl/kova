@@ -234,6 +234,9 @@ public:
     // addresses the compiled bytes in the existing global CAS.
     [[nodiscard]] bool run_wasm_chunk(const WasmChunk& chunk, const WasmChunkCompiler& compile,
                                       std::string& wasm_digest, std::string& err);
+    // Cache a PIC package archive and its binary public/link interface in CAS.
+    [[nodiscard]] bool run_native_package(const std::string& key, const Executor& compile,
+                                          CachedActionResult& result, std::string& error);
     [[nodiscard]] bool read_blob(std::string_view digest, std::string& out) const;
     // Retain up to max_actions in descending key order and reclaim unreferenced blobs.
     [[nodiscard]] bool trim(size_t max_actions, std::string& err);

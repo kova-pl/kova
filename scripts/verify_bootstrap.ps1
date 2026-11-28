@@ -58,8 +58,14 @@ $obj2 = Join-Path $BuildDir 'stage2.o'
 $obj3 = Join-Path $BuildDir 'stage3.o'
 $compilerSource = Join-Path $rootDir 'stage1/keelc_s1.keel'
 $hello = Join-Path $rootDir 'examples/hello.keel'
+$optFlag = '--release'
+$cache = Join-Path $BuildDir 'CMakeCache.txt'
+if ((Test-Path -LiteralPath $cache -PathType Leaf) -and
+    (Select-String -LiteralPath $cache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -CaseSensitive -Quiet)) {
+    $optFlag = '--opt=0'
+}
 
-Write-Host '[1/5] keelc-bootstrap -> public keelc (Stage-1)'
+Write-Host '[1/5] Build public keelc (Stage-1)'
 Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'keelc')
 Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 
@@ -67,8 +73,10 @@ $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
 $priorTmp = $env:TMP
 $priorTemp = $env:TEMP
+$priorRsp = $env:KEEL_BACKEND_RSP
 $env:TMP = $workDir
 $env:TEMP = $workDir
+$env:KEEL_BACKEND_RSP = Join-Path $BuildDir 'keel_backend_libs.rsp'
 Push-Location -LiteralPath $workDir
 try {
     Write-Host '[2/5] Functional check of public keelc'
@@ -86,11 +94,11 @@ try {
 
     Write-Host '[3/5] public keelc (Stage-1) -> keelc-stage2'
     Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $stage2,
-        "--emit-kir=$kir2", "--keep-obj=$obj2", '--self-link')
+        "--emit-kir=$kir2", "--keep-obj=$obj2", $optFlag, '--self-link')
 
     Write-Host '[4/5] keelc-stage2 -> keelc-stage3'
     Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $stage3,
-        "--emit-kir=$kir3", "--keep-obj=$obj3", '--self-link')
+        "--emit-kir=$kir3", "--keep-obj=$obj3", $optFlag, '--self-link')
     Assert-Hello $stage3 $hello
 
     Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
@@ -101,6 +109,7 @@ finally {
     Pop-Location
     $env:TMP = $priorTmp
     $env:TEMP = $priorTemp
+    $env:KEEL_BACKEND_RSP = $priorRsp
     Remove-Item -LiteralPath $workDir -Recurse -Force
 }
 

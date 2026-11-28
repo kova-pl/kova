@@ -34,6 +34,8 @@ SMOKE_PACKAGES = 30
 FULL_LSP_ITERATIONS = 50
 SMOKE_LSP_ITERATIONS = 10
 SECRET_BIAS_SYMBOLS_PER_PACKAGE = 10
+LOW_HIT_SYMBOL_QUERY = "qzxqzx_b13_no_such_symbol_9377"
+LOW_HIT_BUDGET_MS = 5000
 FULL_STAGE1_ENTRY = ROOT / "stage1" / "keelc_s1.keel"
 SMOKE_STAGE1_ENTRY = ROOT / "stage1" / "tests" / "struct_handle_mutation.keel"
 
@@ -721,6 +723,7 @@ def run_lsp_bench(
     target: Path,
     definition_target: Path,
     prefix: str,
+    expected_workspace_files: int,
     work: Path,
     *,
     rounds: int,
@@ -742,6 +745,12 @@ def run_lsp_bench(
         str(definition_target),
         "--prefix",
         prefix,
+        "--low-hit-query",
+        LOW_HIT_SYMBOL_QUERY,
+        "--low-hit-budget-ms",
+        str(LOW_HIT_BUDGET_MS),
+        "--expected-workspace-files",
+        str(expected_workspace_files),
         "--sessions",
         str(rounds),
         "--warmup-sessions",
@@ -775,6 +784,34 @@ def run_lsp_bench(
         raise ValueError(f"lsp_bench.mjs emitted invalid JSON: {completed.stdout[-2000:]}") from error
     require(isinstance(result, dict), "lsp_bench.mjs result is not an object")
     require(result.get("sessions") == rounds, "LSP benchmark ran the wrong number of sessions")
+    require(result.get("low_hit_query") == LOW_HIT_SYMBOL_QUERY,
+            "LSP benchmark did not run the configured low-hit query")
+    require(result.get("low_hit_budget_ms") == LOW_HIT_BUDGET_MS,
+            "LSP benchmark did not report the low-hit latency budget")
+    require(result.get("workspace_file_count") == expected_workspace_files,
+            "LSP benchmark did not scan the generated workspace file set")
+    require(result.get("workspace_symbol_low_hit_count") == 0,
+            "LSP low-hit workspace/symbol query unexpectedly returned symbols")
+    assertions = result.get("assertions")
+    require(isinstance(assertions, dict), "LSP benchmark result lacks assertions")
+    for name in (
+        "initialize_capabilities",
+        "workspace_symbol_low_hit_empty",
+        "workspace_symbol_low_hit_within_budget",
+        "workspace_symbol_package_coverage",
+        "workspace_symbol_non_empty",
+        "diagnostics_empty",
+        "completion_non_empty_with_members",
+        "definition_exact_declaration",
+        "hover_non_empty",
+        "clean_shutdown",
+    ):
+        require(assertions.get(name) is True, f"LSP assertion failed: {name}")
+    coverage = result.get("workspace_symbol_package_coverage")
+    require(isinstance(coverage, list) and len(coverage) >= 2,
+            "LSP benchmark did not verify first and subsequent package coverage")
+    require(result.get("workspace_symbol_package_coverage_count") == len(coverage),
+            "LSP benchmark package coverage count is inconsistent")
     return result
 
 
@@ -782,6 +819,7 @@ def lsp_metric_rows(result: dict) -> list[dict]:
     rows = []
     expected = (
         "initialize",
+        "workspace_symbol_low_hit",
         "workspace_symbol",
         "startup",
         "did_open_diagnostics",
@@ -921,6 +959,7 @@ def measure_workspace_queries(
         target,
         definition_target,
         prefix,
+        len(all_files),
         work,
         rounds=rounds,
         warmup=warmup,
@@ -957,7 +996,12 @@ def measure_workspace_queries(
         "lsp_iterations": iterations,
         "lsp_sessions": rounds,
         "lsp_warmup_sessions": warmup,
+        "low_hit_query": LOW_HIT_SYMBOL_QUERY,
+        "low_hit_budget_ms": LOW_HIT_BUDGET_MS,
+        "workspace_symbol_low_hit_count": lsp_result.get("workspace_symbol_low_hit_count"),
         "workspace_symbol_count": lsp_result.get("workspace_symbol_count"),
+        "workspace_symbol_package_coverage_count":
+            lsp_result.get("workspace_symbol_package_coverage_count"),
         "lsp_assertions": lsp_result.get("assertions"),
     }
     return lsp_rows, agent_rows, details
@@ -1115,8 +1159,10 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         "## Workload B · Persistent LSP latency",
         "",
         "P50/P95/P99 are computed from the measured samples across persistent "
-        "stdio sessions. `startup` spans process spawn through the first "
-        "`workspace/symbol` response.",
+        "stdio sessions. Each cold session first performs a zero-hit full-repo "
+        "`workspace/symbol` query, exact declaration probes for the first, middle, "
+        "and last generated packages, then a capped high-hit query. `startup` spans "
+        "process spawn through those responses.",
         "",
         "| Query | Samples | P50 ms | P95 ms | P99 ms |",
         "| --- | ---: | ---: | ---: | ---: |",
@@ -1148,6 +1194,11 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         f"- Agent-query JSON deterministic across measured rounds: "
         f"`{str(report['verification']['agent_query_json_deterministic']).lower()}`",
         f"- LSP assertions: `{assertions}`",
+        f"- The cold zero-hit `workspace/symbol` query `{workspace['low_hit_query']}` "
+        f"returned no matches within its `{workspace['low_hit_budget_ms']} ms` budget.",
+        f"- Exact `workspace/symbol` probes resolved declarations in "
+        f"{workspace['workspace_symbol_package_coverage_count']} packages spanning the "
+        "first, middle, and last generated package files, with matching URIs.",
         "- A clean `textDocument/didOpen` produced an empty diagnostics array.",
         "- Completion contained `total` and `count`; definition resolved to the "
         "exact declaration; hover returned non-empty contents.",

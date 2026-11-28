@@ -13,10 +13,10 @@ extern "c" fn keel_bytes_from_str(text: String) -> i64
 extern "c" fn keel_bytes_from_str_owned(text: String) -> i64
 extern "c" fn keel_bytes_evacuate(handle: BytesWord) -> i64
 extern "c" fn keel_bytes_destroy(handle: BytesWord) -> void
-extern "c" fn keel_bytes_capacity(handle: BytesWord) -> i64
+extern "c" fn keel_bytes_inline_address(handle: BytesWord) -> i64
+extern "c" fn keel_bytes_owner(handle: BytesWord) -> i64
 extern "c" fn keel_bytes_clear(handle: BytesWord) -> void
 extern "c" fn keel_bytes_reserve(handle: BytesWord, extra: i64) -> i32
-extern "c" fn keel_bytes_is_arena_backed(handle: BytesWord) -> i32
 extern "c" fn keel_bytes_push(handle: BytesWord, byte: i64) -> i32
 extern "c" fn keel_bytes_append(handle: BytesWord, source: i64) -> i32
 extern "c" fn keel_bytes_append_str(handle: BytesWord, text: String) -> i32
@@ -38,11 +38,15 @@ pub enum BytesErr {
     OutOfMemory,
 }
 
-// Copies of the handle alias the same buffer. Destroy heap-backed buffers once,
-// after all uses. Arena-backed buffers live until their creation arena is destroyed.
-// Operations on a buffer must be serialized, including socket I/O.
+// A 24-byte descriptor with a shared mutable header and two stable fields.
+// Short payloads share the header allocation. Copies see the same length and
+// backing storage, including after a copy or a native I/O call grows it.
+// Destroy heap-backed buffers once after the last use of every copy. Serialize
+// all access to the buffer, including socket I/O.
 pub struct Bytes {
     handle: BytesWord,
+    inline_address: i64,
+    owner: i64,
 }
 
 // An annotation name for callers on Stage-0, where bare Bytes is built in.
@@ -75,7 +79,11 @@ impl Bytes {
 
     fn from_runtime(handle: BytesWord) -> Result[Bytes, BytesErr] {
         if handle == 0 { return Err(BytesErr.OutOfMemory) }
-        return Ok(Bytes { handle: handle })
+        return Ok(Bytes {
+            handle: handle,
+            inline_address: unsafe { keel_bytes_inline_address(handle) },
+            owner: unsafe { keel_bytes_owner(handle) },
+        })
     }
 
     // Borrow for a runtime call. The buffer must outlive the call.
@@ -97,10 +105,14 @@ impl Bytes {
         unsafe { keel_bytes_commit(self.handle, length) }
     }
 
-    pub fn len(self) -> i64 { return unsafe { keel_bytes_len(self.handle) } }
-    pub fn capacity(self) -> i64 { return unsafe { keel_bytes_capacity(self.handle) } }
-    pub fn is_empty(self) -> bool { return self.len() == 0 }
-    pub fn is_arena_backed(self) -> bool { return unsafe { keel_bytes_is_arena_backed(self.handle) } == 1 }
+    // The runtime exposes three fixed-width words: external address, length,
+    // and capacity with the allocation flag in its high bit.
+    @no_suspend pub fn len(self) -> i64 { return unsafe { ptr_load[i64](self.handle, 1) } }
+    @no_suspend pub fn capacity(self) -> i64 {
+        return unsafe { ptr_load[i64](self.handle, 2) } & 9223372036854775807
+    }
+    @no_suspend pub fn is_empty(self) -> bool { return self.len() == 0 }
+    @no_suspend pub fn is_arena_backed(self) -> bool { return self.owner != 0 }
 
     pub fn clear(self) -> void {
         unsafe { keel_bytes_clear(self.handle) }
@@ -128,10 +140,11 @@ impl Bytes {
         return Ok(void)
     }
 
-    pub fn at(self, index: i64) -> Option[u8] {
-        let value = unsafe { keel_bytes_at(self.handle, index) }
-        if value < 0 { return None }
-        return Some(value as u8)
+    @no_suspend pub fn at(self, index: i64) -> Option[u8] {
+        if (index as u64) >= (self.len() as u64) { return None }
+        let external = unsafe { ptr_load[i64](self.handle, 0) }
+        let data = if external == 0 { self.inline_address } else { external }
+        return Some(unsafe { ptr_load[u8](data, index) })
     }
 
     pub fn set(self, index: i64, byte: u8) -> Result[void, BytesErr] {

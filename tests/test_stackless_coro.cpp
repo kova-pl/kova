@@ -4,6 +4,7 @@
 // 10k-task sleep/wake path, the switched-resume {resume, destroy} ABI, and an
 // end-to-end stackful/stackless parity run of the demo fixture.
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/kir/ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
@@ -47,7 +48,7 @@ RET (int 42)
 ENDFN
 ATTR fn once may_suspend
 )KIR";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     KirModuleContracts contracts;
     std::string error, ir;

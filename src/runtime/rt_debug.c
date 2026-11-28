@@ -48,7 +48,9 @@ extern char** environ;
 #include <limits.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#if !defined(KEEL_RT_SHARED)
 extern const unsigned char __ehdr_start[];
+#endif
 #endif
 
 _Static_assert(sizeof(keel_crash_packet_t) == 632, "fixed in-memory crash packet");
@@ -438,10 +440,8 @@ static uint64_t thread_id(void) {
 }
 
 static uint64_t executable_base(void) {
-#if defined(__APPLE__)
-    /* The runtime can also be embedded in a dylib, where the executable's
-     * header symbol is unavailable. Discovery publishes the main image in
-     * normal context before either crash track can run. */
+#if defined(__APPLE__) || (defined(__linux__) && defined(KEEL_RT_SHARED))
+    /* Discovery publishes the main image before crash handlers run. */
     uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
     if (count > KEEL_CRASH_MAX_IMAGES) count = KEEL_CRASH_MAX_IMAGES;
     for (uint32_t i = 0; i < count; ++i) {
@@ -452,6 +452,8 @@ static uint64_t executable_base(void) {
     return 0;
 #elif defined(__linux__)
     return (uintptr_t)__ehdr_start;
+#elif defined(_WIN32) && defined(KEEL_RT_SHARED)
+    return (uintptr_t)GetModuleHandleW(NULL);
 #elif defined(_WIN32)
     extern IMAGE_DOS_HEADER __ImageBase;
     return (uintptr_t)&__ImageBase;

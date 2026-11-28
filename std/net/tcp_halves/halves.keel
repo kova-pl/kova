@@ -1,0 +1,59 @@
+//! Aggregate returned by splitting one TCP stream.
+
+package std.net.tcp_halves
+
+import std.net.{TcpStream}
+
+import control
+import read_half
+import write_half
+
+// Consumes the stream's ownership. The caller must not retain or close the
+// original handle after this call.
+pub fn split(move stream: TcpStream) -> Result[TcpHalves, TcpHalfErr] {
+    return TcpHalves.from_owned_fd(stream.fd)
+}
+
+@unique
+pub struct TcpHalves {
+    pub read: TcpReadHalf,
+    pub write: TcpWriteHalf,
+}
+
+impl TcpHalves {
+    // Consumes the stream's ownership. The caller must not retain or close
+    // the original handle after this call.
+    pub fn split(move stream: TcpStream) -> Result[TcpHalves, TcpHalfErr] {
+        return split(move stream)
+    }
+
+    // Transfers ownership of an already-open socket descriptor. The caller
+    // must not close or otherwise use the descriptor after this call. The
+    // socket is configured nonblocking before it can be used by either half.
+    pub fn from_owned_fd(fd: i64) -> Result[TcpHalves, TcpHalfErr] {
+        if !tcp_half_valid_fd(fd) {
+            return Err(TcpHalfErr.InvalidFd)
+        }
+        if !tcp_half_set_nonblocking(fd) {
+            unsafe { keel_tcp_close(fd) }
+            return Err(TcpHalfErr.IoFailed)
+        }
+        let shared = TcpHalfControl.try_create(fd) orelse {
+            unsafe { keel_tcp_close(fd) }
+            return Err(TcpHalfErr.OutOfMemory)
+        }
+        return Ok(TcpHalves {
+            read: TcpReadHalf { control: shared },
+            write: TcpWriteHalf { control: shared },
+        })
+    }
+
+    // Closes both roles. The final release wakes pending I/O and closes the
+    // descriptor exactly once; after both roles close, the coordination cell
+    // is reclaimed as well.
+    pub fn close(move self) -> void {
+        let TcpHalves { read: move read_half, write: move write_half } = move self
+        read_half.close()
+        write_half.close()
+    }
+}
