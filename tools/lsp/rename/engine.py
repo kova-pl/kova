@@ -450,7 +450,9 @@ class Index:
 
     def type_of(self, binding):
         value = self.value_type(binding)
-        return value.result_type if value and value.kind == "ref_type" else value
+        while value and value.kind == "ref_type":
+            value = value.result_type
+        return value
 
     def value_type(self, binding):
         binding = self.follow(binding)
