@@ -118,6 +118,9 @@ int64_t keel_buf_data_address(int64_t h);
 /* Ensure writable room for bytes beyond the current length. */
 int64_t keel_buf_reserve_address(int64_t h, int64_t bytes);
 void keel_buf_reset(int64_t h);
+/* Consume validated UTF-8 bytes and store the String value in buffer storage.
+ * The returned address is valid until the next write or free. */
+int64_t keel_buf_take_text_value(int64_t h);
 /* Borrow a keel_str_t at value_address for the duration of this append. */
 void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key);
 void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);

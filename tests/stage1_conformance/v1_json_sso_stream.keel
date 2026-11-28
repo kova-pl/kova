@@ -15,10 +15,25 @@ fn write_record(mut builder: JsonBuilder, inline: String, long: String, escaped:
     builder.end_object()
 }
 
+fn read_record(arena: ArenaMgr) -> i64 {
+    let cursor = JsonCursor.create("{\"key\":\"abcdefghijklmnopqrstué\"}")
+    let used = arena.used()
+    cursor.expect_object_start() catch |_| { return 1 }
+    let key = (cursor.next_object_field() catch |_| { return 1 }) orelse { return 1 }
+    let value = cursor.read_string() catch |_| { return 1 }
+    assert_msg(key == "key" && value == "abcdefghijklmnopqrstué", "unescaped JSON spans")
+    assert_eq(value.len(), 23)
+    assert_eq(arena.used(), used)
+    assert_msg((cursor.next_object_field() catch |_| { return 1 }).is_none(), "object complete")
+    cursor.expect_eof() catch |_| { return 1 }
+    return 0
+}
+
 fn main() -> i64 {
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
     with (mem: arena) {
+        assert_eq(read_record(arena), 0)
         let inline = "abcdefghijklmnopqrstu" ++ "é"
         let long = inline ++ "!"
         let escaped = JsonCursor.create("\"猫🐈\\\"\\\\\\b\\f\\n\\r\\t\\u0001\"").read_string() catch |_| { return 1 }
@@ -42,6 +57,21 @@ fn main() -> i64 {
         builder.elem_str("")
         assert_msg(builder.finish() == "\"\"", "empty root string")
         assert_msg(first == expected, "earlier finish survives reuse")
+
+        let nul_text = "{\"\\u0000\":\"abcdefghijklmnopqrstué\\u0000tail\"}"
+        let cursor = JsonCursor.create(nul_text)
+        cursor.expect_object_start() catch |_| { return 1 }
+        let nul_key = (cursor.next_object_field() catch |_| { return 1 }) orelse { return 1 }
+        let nul_value = cursor.read_string() catch |_| { return 1 }
+        assert_eq(nul_key.len(), 1)
+        assert_eq(nul_key[0] as i64, 0)
+        assert_eq(nul_value.len(), 28)
+        assert_eq(nul_value[23] as i64, 0)
+        builder.reset()
+        builder.begin_object()
+        builder.field_str(nul_key, nul_value)
+        builder.end_object()
+        assert_msg(builder.finish() == nul_text, "embedded NUL escapes round-trip")
 
         let mut legacy = json_builder_new()
         defer legacy.close()

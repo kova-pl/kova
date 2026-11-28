@@ -435,6 +435,18 @@ KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     b->data[0] = '\0';
 }
 
+KEEL_WASM_ABI int64_t keel_buf_take_text_value(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return 0;
+    keel_str_t text;
+    keel_str_value_copy(&text, (const uint8_t*)b->data, b->len, false);
+    /* Leave the empty buffer's terminator ahead of the aligned value. */
+    keel_buf_reset(h);
+    char* slot = b->data + _Alignof(keel_str_t);
+    memcpy(slot, &text, sizeof(text));
+    return (int64_t)(uintptr_t)slot;
+}
+
 static char json_escape(uint8_t byte) {
     switch (byte) {
         case '"': case '\\': return (char)byte;
