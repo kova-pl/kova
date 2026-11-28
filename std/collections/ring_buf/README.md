@@ -17,6 +17,9 @@ and pops across the physical end preserve logical front-to-back order.
 - `push_overwrite_front` keeps the new value at the front and evicts the old
   front value when full.
 - `pop_front`, `pop_back`, `peek_front`, and `peek_back` use logical order.
+- `set(index, value)` replaces an element in logical order and transfers the
+  previous element to the caller as `Some`. An out-of-bounds index returns
+  `None` and leaves ownership of the supplied value with the caller.
 - `len`, `capacity`, `remaining`, `is_empty`, and `is_full` report bounded
   state.
 - `drain` returns a `Vec[T]` in front-to-back order. `clear` drops the logical
@@ -24,8 +27,8 @@ and pops across the physical end preserve logical front-to-back order.
   every live element and return the exact release count.
 - `destroy` releases the fixed storage and bookkeeping allocation.
 
-Kovar has no user-defined implicit destructor. Evicted or drained resources are
-therefore transferred explicitly: use the `Option[T]` returned by an overwrite,
+Kovar has no user-defined implicit destructor. Replaced, evicted, or drained
+resources are transferred explicitly: use the `Option[T]` returned by `set` or an overwrite,
 the `Vec[T]` returned by `drain`, or a `*_with` release callback. This keeps the
 release count exact and avoids hidden double-drops.
 
