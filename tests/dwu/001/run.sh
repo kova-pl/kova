@@ -58,6 +58,9 @@ else
     fi
 fi
 
+# Resolve relative paths and symlinks before leaving the caller's directory.
+compiler="$(realpath -- "$compiler")"
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/dwu-001.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
@@ -70,11 +73,24 @@ if [[ "$mode" == bootstrap || "$mode" == both ]]; then
 fi
 
 if [[ "$mode" == standard || "$mode" == both ]]; then
-    mkdir standard toolchain
-    mkdir toolchain/bin
+    mkdir -p standard toolchain/bin
     ln -s "$root/std" toolchain/std
+    runtime_dir="$(dirname "$(dirname "$compiler")")/lib"
+    if [[ -f "$runtime_dir/libkeel_rt.a" ]]; then
+        ln -s "$runtime_dir" toolchain/lib
+    fi
     staged_compiler="toolchain/bin/$(basename "$compiler")"
     cp "$compiler" "$staged_compiler"
     cp "$here"/standard.keel "$here"/*_cases.keel standard/
-    "$staged_compiler" test standard/standard.keel
+
+    standard_args=(test standard/standard.keel)
+    if [[ -f "$runtime_dir/libkeel_rt.a" ]]; then
+        # A baked-in build path can mask a missing staged archive during linking.
+        if [[ ! -f toolchain/lib/libkeel_rt.a ]]; then
+            echo "error: staged compiler is missing the installed runtime archive" >&2
+            exit 1
+        fi
+        standard_args+=(--linkage=static)
+    fi
+    "$staged_compiler" "${standard_args[@]}"
 fi
