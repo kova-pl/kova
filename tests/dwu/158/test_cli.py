@@ -115,6 +115,53 @@ class CliTests(support.ToolTestCase):
                 "wasi:cli/command@0.2.0",
             )
 
+    def test_generate_removes_only_previous_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dwu-158-cleanup-") as temporary:
+            directory = Path(temporary)
+            generate = ["generate", "--wit", str(support.WIT_ROOT), "--out", temporary]
+            command = directory / "wasi-cli-command-0.2.0"
+            proxy = directory / "wasi-http-proxy-0.2.0"
+            unrelated = {
+                directory / "notes.txt": b"user notes",
+                directory / "custom" / "bindings.h": b"user header",
+                command / "notes.txt": b"command notes",
+                proxy / "bindings.h.tmp": b"proxy notes",
+            }
+            for path, data in unrelated.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+            result = support.run_cli([*generate, "--world", "command"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in support.ARTIFACT_NAMES:
+                self.assertTrue((command / name).is_file(), name)
+
+            result = support.run_cli([*generate, "--world", "proxy"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in support.ARTIFACT_NAMES:
+                self.assertFalse((command / name).exists(), name)
+                self.assertTrue((proxy / name).is_file(), name)
+            for path, data in unrelated.items():
+                self.assertEqual(path.read_bytes(), data, path)
+
+    def test_generate_cleanup_does_not_follow_stale_world_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dwu-158-cleanup-link-") as temporary:
+            directory = Path(temporary)
+            output = directory / "output"
+            outside = directory / "outside"
+            generate = ["generate", "--wit", str(support.WIT_ROOT), "--out", str(output)]
+            result = support.run_cli([*generate, "--world", "command"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            command = output / "wasi-cli-command-0.2.0"
+            command.rename(outside)
+            command.symlink_to(outside, target_is_directory=True)
+
+            result = support.run_cli([*generate, "--world", "proxy"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(command.is_symlink())
+            for name in support.ARTIFACT_NAMES:
+                self.assertTrue((outside / name).is_file(), name)
+
     def test_unknown_world_is_a_usage_error(self) -> None:
         result = support.run_cli(
             [

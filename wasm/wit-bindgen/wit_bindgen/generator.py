@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 from . import __version__
 from .lowering import (
@@ -839,20 +840,66 @@ def generate_registry(
     return dict(sorted(output.items()))
 
 
+def _previous_artifacts(output: Path) -> set[str]:
+    path = output / "generation.json"
+    if path.is_symlink() or not path.is_file():
+        return set()
+    try:
+        document = json.loads(path.read_bytes())
+    except ValueError:
+        return set()
+    if (
+        not isinstance(document, dict)
+        or document.get("schema_version") != 1
+        or document.get("format") != "keel-wit-bindgen-generation"
+        or not isinstance(document.get("worlds"), list)
+    ):
+        return set()
+    paths = set()
+    for world in document["worlds"]:
+        if not isinstance(world, dict):
+            continue
+        slug = world.get("slug")
+        artifacts = world.get("artifacts")
+        if (
+            not isinstance(slug, str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", slug)
+            or not isinstance(artifacts, list)
+            or (output / slug).is_symlink()
+        ):
+            continue
+        for artifact in artifacts:
+            if isinstance(artifact, dict):
+                name = artifact.get("path")
+                if name in (*WORLD_ARTIFACTS, "SHA256SUMS"):
+                    paths.add(f"{slug}/{name}")
+    return paths
+
+
 def write_generation(output: Path, files: dict[str, bytes]) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    expected = set(files)
-    for path in sorted(output.rglob("*")):
-        if path.is_file() and path.relative_to(output).as_posix() not in expected:
-            if path.name.endswith(".pyc") or "__pycache__" in path.parts:
-                continue
-            path.unlink()
-    for relative, data in files.items():
-        path = output / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_bytes(data)
-        temporary.replace(path)
+    stale = _previous_artifacts(output) - files.keys()
+    with TemporaryDirectory(dir=output) as temporary:
+        staging = Path(temporary)
+        for relative, data in files.items():
+            destination = output / relative
+            if destination.parent != output and destination.parent.is_symlink():
+                raise ValueError(f"generated directory is a symlink: {destination.parent}")
+            path = staging / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        manifest = "generation.json"
+        for relative in sorted(files.keys() - {manifest}):
+            destination = output / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (staging / relative).replace(destination)
+        for relative in sorted(stale):
+            path = output / relative
+            if path.is_file() and not path.is_symlink():
+                path.unlink(missing_ok=True)
+        # Keep the old manifest available for cleanup if any earlier step fails.
+        if manifest in files:
+            (staging / manifest).replace(output / manifest)
 
 
 def compare_generation(output: Path, files: dict[str, bytes]) -> list[str]:
