@@ -1472,10 +1472,6 @@ private:
         return word == "f" || word == "sql" || word == "cmd" || word == "log";
     }
 
-    static std::size_t skip_index_quoted(std::string_view source, std::size_t& line, std::size_t start);
-    static std::size_t skip_index_template_hole(std::string_view source, std::size_t& line, std::size_t start);
-    static std::size_t skip_index_template(std::string_view source, std::size_t& line, std::size_t start);
-
     static std::size_t skip_index_quoted(std::string_view source, std::size_t& line, std::size_t start) {
         const char quote = source[start];
         std::size_t i = start + 1;
