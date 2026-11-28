@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 
 namespace {
 
@@ -55,9 +54,9 @@ keel_stage1_analyze_fn effective_analyzer() {
 }
 
 struct OverlayView {
-    std::unordered_map<std::string, std::string> files;
+    keel::driver::SourceOverlay files;
 
-    explicit OverlayView(const keel::driver::ModuleLoader::Overlay& source) {
+    explicit OverlayView(const keel::driver::SourceOverlay& source) {
         files.reserve(source.size());
         for (const auto& [path, text] : source) files.emplace(normalize(path), text);
     }
@@ -335,6 +334,13 @@ bool has_stage1_analyzer() {
 #endif
 }
 
+std::string_view stage1_analysis_error() {
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) return "Stage-1 analyzer is not linked";
+#endif
+    return "Stage-1 analysis did not return a semantic snapshot";
+}
+
 bool has_stage1_formatter() {
 #if defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_format_available != nullptr &&
@@ -375,7 +381,7 @@ Stage1FormatResult format_with_stage1(const std::string& path,
 }
 
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
-                                                  const ModuleLoader::Overlay* source,
+                                                  const SourceOverlay* source,
                                                   bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
@@ -389,7 +395,7 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
     return parse_snapshot(json ? json : "");
 }
 
-std::string raw_stage1_snapshot(const std::string& entry_path, const ModuleLoader::Overlay* source,
+std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
                                 bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};
