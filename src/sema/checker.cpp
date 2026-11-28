@@ -1281,7 +1281,8 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
         symbol.effect_parameters = effect_parameters(*method, &symbol.param_types);
         inst.ret_type = symbol.ret_type;
         res_.symbols.define_fn(std::move(symbol));
-        if (!symbolic) {
+        // A method with its own type parameters has no concrete body here.
+        if (!symbolic && (!implementation.trait.empty() || method->type_params.empty())) {
             mono_fn_cache_[mangled] = res_.mono_fns.size();
             res_.mono_fns.push_back(std::move(inst));
         }
@@ -3093,7 +3094,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         std::string tname = res_.types.mangle(method_self);
                         std::string mangled;
                         if (auto im = impl_methods_.find(tname); im != impl_methods_.end()) {
-                            if (im->second.contains(fe->field)) mangled = tname + "__" + fe->field;
+                            if (const auto method = im->second.find(fe->field); method != im->second.end()) {
+                                if (!method->second->type_params.empty()) {
+                                    diag_.error("E0202", node.span, "generic methods on concrete types require the self-hosted compiler");
+                                    return res_.types.error_type();
+                                }
+                                mangled = tname + "__" + fe->field;
+                            }
                         }
                         if (mangled.empty()) mangled = instantiate_generic_impl_method(method_self, fe->field);
                         if (mangled.empty()) {

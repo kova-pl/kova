@@ -5,7 +5,7 @@ package x.sql
 import pool_state
 import std.collections.{Vec}
 import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate,
-    keel_borrow_write_begin_ref, keel_borrow_write_end}
+    keel_borrow_write_begin_ref, keel_borrow_write_end, keel_sync_mutex_create, keel_sync_mutex_destroy}
 import std.task.{is_canceled, monotonic_now_ns}
 
 pub enum RecycleAction { Keep, Discard, }
@@ -80,52 +80,62 @@ pub struct SqlConnPool[C, E] {
     max_size: i64,
 }
 
-fn manager_connect[C, E, M: ConnManager](address: i64) -> Result[C, E] {
+// The public constructor checks the trait bound. These callbacks type-check
+// the associated connection and error types after the manager is specialized.
+fn manager_connect[C, E, M](address: i64) -> Result[C, E] {
     let manager = unsafe { ptr_load[M](address, 0) }
     return manager.connect()
 }
 
-fn manager_broken[C, M: ConnManager](address: i64, conn: C) -> bool {
+fn manager_broken[C, M](address: i64, conn: C) -> bool {
     let manager = unsafe { ptr_load[M](address, 0) }
     return manager.is_broken(conn)
 }
 
-fn manager_recycle[C, M: ConnManager](address: i64, conn: C) -> RecycleAction {
+fn manager_recycle[C, M](address: i64, conn: C) -> RecycleAction {
     let manager = unsafe { ptr_load[M](address, 0) }
     return manager.recycle(conn)
 }
 
-fn manager_close[C, M: ConnManager](address: i64, conn: C) -> void {
+fn manager_close[C, M](address: i64, conn: C) -> void {
     let manager = unsafe { ptr_load[M](address, 0) }
     manager.close(conn)
 }
 
-impl[C, E] SqlConnPool[C, E] {
-    // The pool owns its copy of the manager. Resources referenced by that
-    // copy must remain valid until the pool is destroyed. Callbacks can run
-    // concurrently on different connections.
-    pub fn open[M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
-        if !config.valid() { return Err(PoolErr[E].InvalidConfig) }
-        let budget = sizeof[M]().checked_add(4096) orelse { return Err(PoolErr[E].OutOfMemory) }
-        let arena = unsafe { keel_chunk_mgr_create(budget) }
-        if arena == 0 { return Err(PoolErr[E].OutOfMemory) }
-        let size = sizeof[M]()
-        let stored = unsafe { keel_chunk_mgr_alloc(arena, (if size == 0 { 1 } else { size }) as usize) }
-        if stored.address == 0 {
-            unsafe { keel_chunk_mgr_dispose(arena) }
-            return Err(PoolErr[E].OutOfMemory)
-        }
-        let address = stored.address as i64
-        unsafe { ptr_store[M](address, 0, manager) }
+// Resources referenced by the manager must remain valid until destroy.
+// The callbacks can run concurrently on different connections.
+pub fn sql_pool_open[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
+    return open_sql_pool[C, E, M](manager, config)
+}
 
-        let ops = ManagerOps[C, E] {
-            context: address,
-            connect: |ctx| manager_connect[C, E, M](ctx),
-            is_broken: |ctx, conn| manager_broken[C, M](ctx, conn),
-            recycle: |ctx, conn| manager_recycle[C, M](ctx, conn),
-            close: |ctx, conn| manager_close[C, M](ctx, conn),
-        }
-        return SqlConnPool[C, E].open_owned(arena, ops, config)
+fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
+    if !config.valid() { return Err(PoolErr[E].InvalidConfig) }
+    let budget = sizeof[M]().checked_add(4096) orelse { return Err(PoolErr[E].OutOfMemory) }
+    let arena = unsafe { keel_chunk_mgr_create(budget) }
+    if arena == 0 { return Err(PoolErr[E].OutOfMemory) }
+    let size = sizeof[M]() as usize
+    let storage_size = if size == 0 { 1 as usize } else { size }
+    let stored = unsafe { keel_chunk_mgr_alloc(arena, storage_size) }
+    if stored.address == 0 {
+        unsafe { keel_chunk_mgr_dispose(arena) }
+        return Err(PoolErr[E].OutOfMemory)
+    }
+    let address = stored.address as i64
+    unsafe { ptr_store[M](address, 0, manager) }
+
+    let ops = ManagerOps[C, E] {
+        context: address,
+        connect: |ctx| manager_connect[C, E, M](ctx),
+        is_broken: |ctx, conn| manager_broken[C, M](ctx, conn),
+        recycle: |ctx, conn| manager_recycle[C, M](ctx, conn),
+        close: |ctx, conn| manager_close[C, M](ctx, conn),
+    }
+    return SqlConnPool[C, E].open_owned(arena, ops, config)
+}
+
+impl[C, E] SqlConnPool[C, E] {
+    pub fn open[M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
+        return sql_pool_open[C, E, M](manager, config)
     }
 
     fn open_owned(arena: usize, ops: ManagerOps[C, E], config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
@@ -202,15 +212,9 @@ impl[C, E] SqlConnPool[C, E] {
         return state.acquire_slot(index)
     }
 
-    // Use the connection for the duration of the callback. The lease
-    // cannot be released, discarded, or used concurrently during the call.
+    // Use the connection only for the duration of the callback.
     pub fn with_conn[R](self, lease: Pooled[C, E], use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
-        let state = try self.enter()
-        defer state.leave()
-        let slot = try state.checkout(lease)
-        defer state.checkin(lease.slot_index)
-        let conn = slot.conn orelse { return Err(PoolErr[E].InvalidLease) }
-        return Ok(use_conn(conn))
+        return sql_pool_with_conn[C, E, R](self, lease, use_conn)
     }
 
     pub fn release(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
@@ -266,7 +270,7 @@ impl[C, E] SqlConnPool[C, E] {
     pub fn close(self) -> Result[void, PoolErr[E]] {
         let state = self.enter() catch |error| {
             return match error {
-                PoolErr[E].Closed => Ok(void),
+                PoolErr.Closed => Ok(void),
                 _ => Err(error),
             }
         }
@@ -304,4 +308,15 @@ impl[C, E] SqlConnPool[C, E] {
         }
         return Ok(void)
     }
+}
+
+// The lease cannot be released, discarded, or used concurrently during the call.
+pub fn sql_pool_with_conn[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
+                                  use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
+    let state = try pool.enter()
+    defer state.leave()
+    let slot = try state.checkout(lease)
+    defer state.checkin(lease.slot_index)
+    let conn = slot.conn orelse { return Err(PoolErr[E].InvalidLease) }
+    return Ok(use_conn(conn))
 }

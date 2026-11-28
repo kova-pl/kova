@@ -3,20 +3,13 @@
 package x.sql
 
 import std.collections.{Vec}
-import std.internal.rt.{ManagedRef}
+import std.internal.rt.{ManagedRef, keel_sync_mutex_lock, keel_sync_mutex_unlock,
+    keel_sync_completion_create, keel_sync_completion_complete, keel_sync_completion_destroy, keel_task_ambient_cancel}
 import std.task.{is_canceled, monotonic_now_ns}
 
 // These are the runtime primitives behind CoMutex and Completion. The
 // checked constructors and the absolute-deadline wait are needed here.
-extern "c" fn keel_sync_mutex_create() -> i64
-extern "c" fn keel_sync_mutex_lock(mutex: i64) -> i64
-extern "c" fn keel_sync_mutex_unlock(mutex: i64) -> void
-extern "c" fn keel_sync_mutex_destroy(mutex: i64) -> void
-extern "c" fn keel_sync_completion_create() -> i64
-extern "c" fn keel_sync_completion_complete(completion: i64) -> void
-extern "c" fn keel_sync_completion_destroy(completion: i64) -> void
 extern "c" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
-extern "c" fn keel_task_ambient_cancel() -> *mut void
 
 extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
 extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
@@ -69,6 +62,11 @@ struct ManagerOps[C, E] {
     is_broken: fn(i64, C) -> bool,
     recycle: fn(i64, C) -> RecycleAction,
     close: fn(i64, C) -> void,
+}
+
+struct PoolReservation {
+    index: i64,
+    counters: PoolCounters,
 }
 
 struct SqlPoolState[C, E] {
@@ -146,10 +144,10 @@ impl[C, E] SqlPoolState[C, E] {
         return counters
     }
 
-    fn reserve_slot(self, mut counters: PoolCounters) -> (i64, PoolCounters) {
+    fn reserve_slot(self, mut counters: PoolCounters) -> PoolReservation {
         if counters.idle_head != NO_SLOT {
             let index = counters.idle_head
-            return (index, self.reserve_idle(index, counters))
+            return PoolReservation { index: index, counters: self.reserve_idle(index, counters) }
         }
         let index = counters.free_head
         let mut slot = self.slots.index_get(index)
@@ -157,7 +155,7 @@ impl[C, E] SqlPoolState[C, E] {
         counters.active += 1
         slot.phase = SlotPhase.Reserved
         let _ = self.slots.set(index, slot)
-        return (index, counters)
+        return PoolReservation { index: index, counters: counters }
     }
 
     fn has_slot(self, counters: PoolCounters) -> bool {
@@ -178,9 +176,9 @@ impl[C, E] SqlPoolState[C, E] {
                 waiter.grant = WAIT_EXPIRED
             } else {
                 if !self.has_slot(counters) { break }
-                let (index, reserved) = self.reserve_slot(counters)
-                waiter.grant = index
-                counters = reserved
+                let reserved = self.reserve_slot(counters)
+                waiter.grant = reserved.index
+                counters = reserved.counters
             }
             counters.waiting -= 1
             let _ = self.waiters.set(i, waiter)
@@ -236,10 +234,10 @@ impl[C, E] SqlPoolState[C, E] {
             return Err(PoolErr[E].Canceled)
         }
         if self.has_slot(counters) {
-            let (index, reserved) = self.reserve_slot(counters)
-            self.update(reserved)
+            let reserved = self.reserve_slot(counters)
+            self.update(reserved.counters)
             self.unlock()
-            return Ok(index)
+            return Ok(reserved.index)
         }
         if self.config.acquire_timeout_ms == 0 {
             self.unlock()
