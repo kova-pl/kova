@@ -2061,6 +2061,74 @@ fn test_goaway_drain_and_shutdown() -> void {
     require("shutdown drains after stream close", second_poll)
 }
 
+fn test_directional_goaway() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let admitted = try client.open_stream_ends(request_headers("/admitted"))
+    let request = try client.take_output()
+    defer request.destroy()
+    destroy_events(try server.feed(request))
+    try server.send_headers(admitted, response_headers(), false)
+    try server.queue_text(admitted, "ok", true)
+
+    let late = try client.open_stream(request_headers("/racing-goaway"))
+    try client.queue_text(late, "ignore", false)
+    require_eq("racing request sends its DATA", try client.pump(6), 6)
+    let inflight = try client.take_output()
+    defer inflight.destroy()
+    try server.begin_goaway(H2_NO_ERROR)
+    let ignored = try server.feed(inflight)
+    defer destroy_events(ignored)
+    require_eq("racing request has no application events", ignored.len(), 0)
+    require_eq("racing DATA is credited", server.connection_recv_window(), 65535)
+    require_eq("only the admitted request stays active", server.active_stream_count(), 1)
+
+    try client.begin_goaway(H2_NO_ERROR)
+    let client_goaway = try client.take_output()
+    defer client_goaway.destroy()
+    destroy_events(try server.feed(client_goaway))
+    require_eq(
+        "client GOAWAY keeps peer-initiated response queued",
+        server.stream_queued_bytes(admitted) orelse - 1,
+        2,
+    )
+    require_eq("admitted response can still drain", try server.pump(2), 2)
+    try server.finish_goaway(H2_NO_ERROR)
+
+    let server_wire = try server.take_output()
+    defer server_wire.destroy()
+    let events = try client.feed(server_wire)
+    defer destroy_events(events)
+    let mut goaway_count = 0
+    let mut body_bytes = 0
+    for event in events {
+        match event {
+            H2Event.GoAway(goaway) => {
+                require_eq(
+                    "server GOAWAY cutoff stays at admitted request",
+                    goaway.last_stream_id,
+                    admitted,
+                )
+                goaway_count += 1
+            },
+            H2Event.Data(data) => {
+                require(
+                    "admitted response ends normally",
+                    data.stream_id == admitted && data.end_stream,
+                )
+                body_bytes += data.data.len()
+            },
+            _ => {},
+        }
+    }
+    require_eq("both server GOAWAY frames received", goaway_count, 2)
+    require_eq("admitted response body delivered", body_bytes, 2)
+    require("both endpoints drained", client.is_drained() && server.is_drained())
+    return Ok(void)
+}
+
 fn test_preface_failure() -> void {
     let mut server = H2Connection.server() catch |_| {
         require("create bad preface server", false)
@@ -2104,6 +2172,7 @@ fn main() -> void {
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     test_rapid_reset_defense()
     test_goaway_drain_and_shutdown()
+    test_directional_goaway() catch |_| { require("directional GOAWAY exchange", false) }
     test_preface_failure()
     println("DWU 073 engine PASS")
 }

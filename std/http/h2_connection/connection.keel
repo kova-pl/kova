@@ -129,9 +129,8 @@ pub struct H2Connection {
     expect_peer_settings: bool,
     peer_settings_received: bool,
     reset_guard: H2ResetGuard,
-    draining: bool,
-    goaway_sent: bool,
-    goaway_received: bool,
+    sent_goaway_cutoff: Option[i64],
+    received_goaway_cutoff: Option[i64],
     failed: bool,
     shutdown_code: i64,
     shutdown_requested: bool,
@@ -178,10 +177,6 @@ fn connection_push_event(events: Vec[H2Event], event: H2Event) -> Result[void, H
 
 fn connection_min(left: i64, right: i64) -> i64 {
     return if left < right { left } else { right }
-}
-
-fn connection_max(left: i64, right: i64) -> i64 {
-    return if left > right { left } else { right }
 }
 
 fn connection_header_fragment(
@@ -274,9 +269,8 @@ impl H2Connection {
             expect_peer_settings: true,
             peer_settings_received: false,
             reset_guard: guard,
-            draining: false,
-            goaway_sent: false,
-            goaway_received: false,
+            sent_goaway_cutoff: None,
+            received_goaway_cutoff: None,
             failed: false,
             shutdown_code: H2_NO_ERROR,
             shutdown_requested: false,
@@ -319,8 +313,12 @@ impl H2Connection {
     }
 
     fn queue_goaway(mut self, code: i64) -> Result[void, H2Error] {
-        let payload = try connection_u32_pair(self.last_processed_peer_stream_id, code)
-        return self.queue_frame(H2_FRAME_GOAWAY, 0, 0, payload)
+        let previous = self.sent_goaway_cutoff orelse H2_MAX_WINDOW
+        let cutoff = connection_min(previous, self.last_processed_peer_stream_id)
+        let payload = try connection_u32_pair(cutoff, code)
+        try self.queue_frame(H2_FRAME_GOAWAY, 0, 0, payload)
+        self.sent_goaway_cutoff = Some(cutoff)
+        return Ok(void)
     }
 
     fn queue_local_settings(mut self, settings_to_send: H2Settings) -> Result[void, H2Error] {
@@ -440,11 +438,11 @@ impl H2Connection {
     }
 
     pub fn is_draining(self) -> bool {
-        return self.draining
+        return self.failed || self.sent_goaway_cutoff != None || self.received_goaway_cutoff != None
     }
 
     pub fn is_drained(self) -> bool {
-        return (self.goaway_sent || self.goaway_received) && self.active_stream_count() == 0
+        return self.is_draining() && self.active_stream_count() == 0
     }
 
     pub fn failed(self) -> bool {
@@ -499,11 +497,7 @@ impl H2Connection {
     }
 
     fn terminate(mut self, error: H2Error) -> Result[Vec[H2Event], H2Error] {
-        if !self.goaway_sent {
-            self.queue_goaway(error.code) catch |_| {}
-            self.goaway_sent = true
-        }
-        self.draining = true
+        self.queue_goaway(error.code) catch |_| {}
         self.failed = true
         return Err(error)
     }
@@ -607,6 +601,11 @@ impl H2Connection {
         if header.kind == H2_FRAME_HEADERS {
             return self.process_headers(header, view, events)
         }
+        if self.above_sent_goaway_cutoff(header.stream_id) &&
+        (header.kind == H2_FRAME_RST_STREAM || header.kind == H2_FRAME_WINDOW_UPDATE ||
+            header.kind == H2_FRAME_PRIORITY) {
+                return Ok(void)
+            }
         if header.kind == H2_FRAME_PRIORITY {
             if header.stream_id == 0 {
                 return Err(h2_protocol_error(header.stream_id))
@@ -767,7 +766,9 @@ impl H2Connection {
         if header.length < 8 {
             return Err(h2_frame_size_error(0))
         }
-        let last_stream_id = (try frame_payload_u32(payload, 0)) & H2_MAX_WINDOW
+        let advertised_cutoff = (try frame_payload_u32(payload, 0)) & H2_MAX_WINDOW
+        let previous_cutoff = self.received_goaway_cutoff orelse H2_MAX_WINDOW
+        let last_stream_id = connection_min(advertised_cutoff, previous_cutoff)
         let error_code = try frame_payload_u32(payload, 4)
         let complete = payload.to_bytes() catch |_| { return Err(h2_out_of_memory()) }
         let debug_data = complete.slice(8, complete.len()) catch |_| {
@@ -775,12 +776,12 @@ impl H2Connection {
             return Err(h2_out_of_memory())
         }
         complete.destroy()
-        self.goaway_received = true
-        self.draining = true
+        self.received_goaway_cutoff = Some(last_stream_id)
         let mut index = 0
         while index < self.streams.len() {
             let mut stream = self.streams.get(index) orelse { break }
-            if stream.id > last_stream_id && stream.state != H2StreamState.Closed {
+            if self.locally_initiated(stream.id) && stream.id > last_stream_id &&
+            stream.state != H2StreamState.Closed {
                 stream.clear_queue()
                 stream.close()
                 let _ = self.streams.set(index, stream)
@@ -895,10 +896,9 @@ impl H2Connection {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
         }
-        let index = self.find_stream(header.stream_id) orelse {
-            return Err(h2_protocol_error(header.stream_id))
-        }
-        let mut stream = self.streams.get(index) orelse {
+        let ignored = self.above_sent_goaway_cutoff(header.stream_id)
+        let index = self.find_stream(header.stream_id) orelse - 1
+        if index < 0 && !ignored {
             return Err(h2_protocol_error(header.stream_id))
         }
         let mut start = 0
@@ -916,6 +916,12 @@ impl H2Connection {
         }
         self.conn_recv_window.receive(header.length) catch |error| {
             return Err(error)
+        }
+        if ignored {
+            return self.return_receive_credit(0, header.length)
+        }
+        let mut stream = self.streams.get(index) orelse {
+            return Err(h2_protocol_error(header.stream_id))
         }
         if stream.remote_closed() {
             try self.fail_stream(index, H2_STREAM_CLOSED)
@@ -964,11 +970,17 @@ impl H2Connection {
         if closed {
             try connection_push_event(events, H2Event.StreamClosed(stream_id))
         }
-        self.last_processed_peer_stream_id = connection_max(
-            self.last_processed_peer_stream_id,
-            stream_id,
-        )
         return Ok(void)
+    }
+
+    fn locally_initiated(self, stream_id: i64) -> bool {
+        let odd = (stream_id & 1) == 1
+        return odd == (self.role == H2Role.Client)
+    }
+
+    fn above_sent_goaway_cutoff(self, stream_id: i64) -> bool {
+        let cutoff = self.sent_goaway_cutoff orelse { return false }
+        return stream_id > cutoff && !self.locally_initiated(stream_id)
     }
 
     fn peer_parity_valid(self, stream_id: i64) -> bool {
@@ -988,6 +1000,9 @@ impl H2Connection {
     }
 
     fn admit_headers(mut self, stream_id: i64, events: Vec[H2Event]) -> Result[void, H2Error] {
+        if self.above_sent_goaway_cutoff(stream_id) {
+            return Ok(void)
+        }
         if let Some(index) = self.find_stream(stream_id) {
             let stream = self.streams.get(index) orelse { return Ok(void) }
             if stream.remote_closed() {
@@ -995,7 +1010,7 @@ impl H2Connection {
             }
             return Ok(void)
         }
-        if self.draining || !self.peer_parity_valid(stream_id) || stream_id <= self.last_peer_stream_id {
+        if !self.peer_parity_valid(stream_id) || stream_id <= self.last_peer_stream_id {
             return Err(h2_protocol_error(stream_id))
         }
         self.last_peer_stream_id = stream_id
@@ -1015,6 +1030,7 @@ impl H2Connection {
             return Err(h2_out_of_memory())
         }
         self.streams.push(stream)
+        self.last_processed_peer_stream_id = stream_id
         return connection_push_event(events, H2Event.StreamOpened(stream_id))
     }
 
@@ -1140,10 +1156,6 @@ impl H2Connection {
             trailers: trailers,
         }),
         )
-        self.last_processed_peer_stream_id = connection_max(
-            self.last_processed_peer_stream_id,
-            stream_id,
-        )
         if closed {
             try connection_push_event(events, H2Event.StreamClosed(stream_id))
         }
@@ -1248,7 +1260,7 @@ impl H2Connection {
         if self.role != H2Role.Client {
             return Err(h2_protocol_error(0))
         }
-        if self.draining || self.goaway_received || self.failed {
+        if self.is_draining() {
             return Err(h2_error(H2Err.GoAway, H2_NO_ERROR, 0))
         }
         if self.peer_settings.max_concurrent_streams >= 0 &&
@@ -1532,19 +1544,14 @@ impl H2Connection {
     }
 
     pub fn begin_goaway(mut self, code: i64) -> Result[void, H2Error] {
-        if !self.goaway_sent {
-            try self.queue_goaway(code)
-            self.goaway_sent = true
+        if self.sent_goaway_cutoff == None {
+            return self.queue_goaway(code)
         }
-        self.draining = true
         return Ok(void)
     }
 
     pub fn finish_goaway(mut self, code: i64) -> Result[void, H2Error] {
-        try self.queue_goaway(code)
-        self.goaway_sent = true
-        self.draining = true
-        return Ok(void)
+        return self.queue_goaway(code)
     }
 
     pub fn request_shutdown(mut self, code: i64) {
@@ -1555,7 +1562,7 @@ impl H2Connection {
     // Polls the injected shutdown token and starts a graceful GOAWAY exactly
     // once. The returned boolean becomes true after all admitted streams close.
     pub fn poll_shutdown(mut self) -> Result[bool, H2Error] {
-        if self.shutdown_requested && !self.goaway_sent {
+        if self.shutdown_requested && self.sent_goaway_cutoff == None {
             try self.begin_goaway(self.shutdown_code)
         }
         return Ok(self.is_drained())
