@@ -41,6 +41,19 @@ OPS = (
     "cancel",
 )
 
+OPS_SET = frozenset(OPS)
+CHECK_MODES = ("full", "syntax", "types")
+CANCELLABLE_OPS = frozenset(
+    {
+        "open_snapshot",
+        "update_overlay",
+        "check",
+        "hover_or_symbols",
+        "run_test",
+    }
+)
+MAX_SNAPSHOT_FILES = 100000
+
 SEVERITY_RANK = {
     "error": 0,
     "warning": 1,
@@ -534,6 +547,16 @@ class Corpus:
                 isinstance(diagnostic.get("message"), str) and diagnostic["message"],
                 f"{file}: diagnostic message is invalid",
             )
+            modes = diagnostic.get("modes", list(CHECK_MODES))
+            require(
+                isinstance(modes, list)
+                and modes
+                and modes == sorted(modes)
+                and len(modes) == len(set(modes))
+                and all(mode in CHECK_MODES for mode in modes),
+                f"{file}: diagnostic modes are invalid",
+            )
+            diagnostic["modes"] = modes
             start = diagnostic.get("start_byte")
             end = diagnostic.get("end_byte")
             require(isinstance(start, int) and isinstance(end, int), f"{file}: diagnostic span is invalid")
@@ -720,6 +743,13 @@ class Model:
                 details={"supported_major": 1, "supported_minor": 0},
             )
         try:
+            self.validator.validate_def(request, "request_envelope_base")
+        except ValidationError:
+            return self._error(request, "E_INVALID_REQUEST", details={"reason": "schema"})
+        operation = request["op"]
+        if operation not in OPS_SET:
+            return self._error(request, "E_UNKNOWN_OP", details=None)
+        try:
             self.validator.validate_def(request, "request_envelope")
         except ValidationError:
             return self._error(request, "E_INVALID_REQUEST", details={"reason": "schema"})
@@ -733,9 +763,7 @@ class Model:
             "run_test": self._run_test,
             "cancel": self._cancel,
         }
-        handler = handlers.get(request.get("op"))
-        if handler is None:
-            return self._error(request, "E_UNKNOWN_OP", details=None)
+        handler = handlers[operation]
         try:
             return handler(request)
         except ProtocolError as error:
@@ -805,6 +833,18 @@ class Model:
 
     # -- snapshot helpers -------------------------------------------------
 
+    def _install_snapshot(
+        self, snapshot: dict[str, Any], files: dict[str, str]
+    ) -> None:
+        snapshot_id = snapshot["snapshot_id"]
+        existing = self.snapshots.get(snapshot_id)
+        require(
+            existing is None or existing == snapshot,
+            f"snapshot {snapshot_id!r} was already registered with different inputs",
+        )
+        self.snapshots[snapshot_id] = snapshot
+        self.snapshot_texts[snapshot_id] = dict(files)
+
     def _make_snapshot(
         self,
         *,
@@ -816,7 +856,6 @@ class Model:
         options: dict[str, Any],
         files: dict[str, str],
         dependencies: list[dict[str, Any]] | None = None,
-        register: bool = True,
     ) -> dict[str, Any]:
         normalized_options = {
             "profile": options["profile"],
@@ -863,9 +902,6 @@ class Model:
             "dependencies": normalized_dependencies,
             "input_digest": "sha256:" + hexdigest,
         }
-        if register:
-            self.snapshots[snapshot_id] = snapshot
-            self.snapshot_texts[snapshot_id] = dict(files)
         return snapshot
 
     def _head(self) -> dict[str, Any] | None:
@@ -941,7 +977,10 @@ class Model:
             diagnostic["hint"] = template["hint"]
         return diagnostic
 
-    def diagnostics_for(self, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    def diagnostics_for(
+        self, snapshot: dict[str, Any], mode: str = "full"
+    ) -> list[dict[str, Any]]:
+        require(mode in CHECK_MODES, f"invalid check mode {mode!r}")
         files = self.snapshot_texts[snapshot["snapshot_id"]]
         diagnostics: list[dict[str, Any]] = []
         for file in sorted(files):
@@ -949,6 +988,8 @@ class Model:
             if variant is None:
                 continue
             for template in variant["diagnostics"]:
+                if mode not in template["modes"]:
+                    continue
                 diagnostics.append(
                     self._diagnostic(template, files[file], file, snapshot["revision"])
                 )
@@ -992,7 +1033,6 @@ class Model:
                     "head_snapshot_id": self.head_snapshot_id,
                 },
             )
-        self.workspace_revision = requested_revision
         features = payload["options"]["features"]
         if features != sorted(features):
             raise ProtocolError("E_INVALID_REQUEST", details={"reason": "unsorted features"})
@@ -1035,6 +1075,8 @@ class Model:
             files=files,
             dependencies=payload.get("dependencies"),
         )
+        self._install_snapshot(snapshot, files)
+        self.workspace_revision = requested_revision
         self.head_snapshot_id = snapshot["snapshot_id"]
         return self._ok(request, {"snapshot": copy.deepcopy(snapshot)}, snapshot=snapshot)
 
@@ -1068,6 +1110,11 @@ class Model:
                     raise ProtocolError("E_INVALID_REQUEST", details={"reason": "overlay digest"})
                 files[path] = mutation["text"]
 
+        if len(files) > MAX_SNAPSHOT_FILES:
+            raise ProtocolError(
+                "E_LIMIT_EXCEEDED",
+                details={"resource": "snapshot_files", "limit": MAX_SNAPSHOT_FILES},
+            )
         new_snapshot = self._make_snapshot(
             workspace_revision=snapshot["workspace_revision"],
             overlay_revision=snapshot["overlay_revision"] + 1,
@@ -1078,6 +1125,7 @@ class Model:
             files=files,
             dependencies=snapshot["dependencies"],
         )
+        self._install_snapshot(new_snapshot, files)
         self.head_snapshot_id = new_snapshot["snapshot_id"]
         applied = [
             {
@@ -1096,7 +1144,7 @@ class Model:
     def _check(self, request: dict[str, Any]) -> dict[str, Any]:
         payload = request["payload"]
         snapshot = self._snapshot_for(payload)
-        diagnostics = self.diagnostics_for(snapshot)
+        diagnostics = self.diagnostics_for(snapshot, payload["mode"])
         summary = severity_summary(diagnostics)
         digest = semantic_digest(snapshot["target"], snapshot["options"], diagnostics, summary)
         published = False
@@ -1236,6 +1284,20 @@ class Model:
         if test_id not in self.corpus.tests:
             raise ProtocolError("E_TEST_NOT_FOUND", details={"test_id": test_id})
         files = self.snapshot_texts[snapshot["snapshot_id"]]
+        file, separator, test_name = test_id.partition("::")
+        test_variant = (
+            self._variant_for_text(files[file])
+            if separator and file in files
+            else None
+        )
+        if test_variant is None or not any(
+            symbol["kind"] == "test" and symbol["name"] == test_name
+            for symbol in test_variant["symbols"]
+        ):
+            raise ProtocolError(
+                "E_TEST_NOT_FOUND",
+                details={"test_id": test_id, "reason": "test is absent from snapshot"},
+            )
         main_text = files.get("src/main.kova")
         variant_name = (
             self.corpus.variant_name_by_digest.get(text_digest(main_text))
@@ -1291,7 +1353,9 @@ class Model:
         if target["cancellation_token"] != payload["target_cancellation_token"]:
             raise ProtocolError("E_CANCEL_TOKEN_MISMATCH", details={"target_request_id": target_id})
         state = target["state"]
-        if state == "cancelled":
+        if target["request"].get("op") not in CANCELLABLE_OPS:
+            ack = "not_cancellable"
+        elif state == "cancelled":
             ack = "already_cancelled"
         elif state == "completed":
             ack = "too_late"
@@ -1313,6 +1377,11 @@ class Model:
 
     def assert_state(self, expectations: dict[str, Any]) -> None:
         head = self._head()
+        if "workspace_revision" in expectations:
+            require(
+                self.workspace_revision == expectations["workspace_revision"],
+                "workspace revision assertion failed",
+            )
         if "head_revision" in expectations:
             require(
                 head is not None and head["revision"] == expectations["head_revision"],
@@ -1541,6 +1610,15 @@ def validate_result_semantics(
 
     if result["op"] in {"check", "diagnostics"}:
         diagnostics = payload["diagnostics"]
+        if result["op"] == "check":
+            expected = model.diagnostics_for(
+                model.snapshots[snapshot_id],
+                request["payload"]["mode"],
+            )
+            require(
+                diagnostics == expected,
+                "check diagnostics do not match the requested mode",
+            )
         audit = _validate_diagnostics_for_result(model, snapshot_id, diagnostics)
         require(
             payload["summary"]
@@ -1648,8 +1726,9 @@ def run_scenario(
             validate_result_semantics(validator, model, result, request)
             require("expect" in step, f"{prefix}: expected result is missing")
             compare_values(step["expect"], result, f"{prefix}.expect")
-            ops.add(request.get("op"))
-            if result["status"] == "ok":
+            if request.get("op") in OPS_SET:
+                ops.add(request["op"])
+            if result["status"] == "ok" and request.get("op") in OPS_SET:
                 ok_ops.add(request.get("op"))
             checks += 1
         elif kind == "defer":
@@ -1658,7 +1737,8 @@ def run_scenario(
             validator.validate_def(request, "request_envelope", f"{prefix}.request")
             phase = step.get("phase")
             model.defer(request, phase)
-            ops.add(request.get("op"))
+            if request.get("op") in OPS_SET:
+                ops.add(request["op"])
             checks += 1
         elif kind == "deliver":
             request_id = step.get("request_id")
@@ -1667,7 +1747,7 @@ def run_scenario(
             result = model.deliver(request_id)
             validate_result_semantics(validator, model, result, request)
             compare_values(step.get("expect"), result, f"{prefix}.expect")
-            if result["status"] == "ok":
+            if result["status"] == "ok" and request.get("op") in OPS_SET:
                 ok_ops.add(request.get("op"))
             checks += 1
         elif kind == "assert":
@@ -1677,6 +1757,82 @@ def run_scenario(
             raise CheckFailure(f"{prefix}: unknown step kind {kind!r}")
 
     return model, ops, ok_ops, checks
+
+
+def run_directed_checks(validator: SchemaValidator, corpus: Corpus) -> int:
+    checks = 0
+    model = Model(corpus, validator)
+    text = "generated\n"
+    digest = text_digest(text)
+    sources = [
+        {
+            "path": f"src/generated_{index:06d}.kova",
+            "text": text,
+            "text_sha256": digest,
+        }
+        for index in range(MAX_SNAPSHOT_FILES)
+    ]
+    open_request = {
+        "schema": SCHEMA_NAME,
+        "schema_major": 1,
+        "schema_minor": 0,
+        "kind": "request",
+        "request_id": "req:limit-open",
+        "cancellation_token": "ct:" + "0" * 31 + "1",
+        "op": "open_snapshot",
+        "payload": {
+            "workspace_id": corpus.workspace_id,
+            "workspace_revision": corpus.workspace_revision,
+            "target": corpus.target,
+            "options": corpus.options,
+            "sources": sources,
+        },
+    }
+    open_result = model.execute(open_request)
+    validate_result_semantics(validator, model, open_result, open_request)
+    require(open_result["status"] == "ok", "file-limit fixture could not open its root snapshot")
+    root_snapshot_id = open_result["snapshot_id"]
+    require(
+        len(model.snapshot_texts[root_snapshot_id]) == MAX_SNAPSHOT_FILES,
+        "file-limit fixture did not reach the snapshot file cap",
+    )
+    checks += 1
+
+    write_text = "overflow\n"
+    overlay_request = {
+        "schema": SCHEMA_NAME,
+        "schema_major": 1,
+        "schema_minor": 0,
+        "kind": "request",
+        "request_id": "req:limit-overflow",
+        "cancellation_token": "ct:" + "0" * 31 + "2",
+        "op": "update_overlay",
+        "payload": {
+            "snapshot_id": root_snapshot_id,
+            "expected_revision": corpus.workspace_revision,
+            "mutations": [
+                {
+                    "path": "src/overflow.kova",
+                    "text": write_text,
+                    "text_sha256": text_digest(write_text),
+                }
+            ],
+        },
+    }
+    overlay_result = model.execute(overlay_request)
+    validate_result_semantics(validator, model, overlay_result, overlay_request)
+    require(
+        overlay_result["status"] == "error"
+        and overlay_result["error"]["code"] == "E_LIMIT_EXCEEDED",
+        "overlay exceeding the snapshot file cap was not rejected with E_LIMIT_EXCEEDED",
+    )
+    require(
+        model.head_snapshot_id == root_snapshot_id,
+        "rejected oversize overlay changed the head snapshot",
+    )
+    require(len(model.snapshots) == 1, "rejected oversize overlay registered a snapshot")
+    checks += 1
+    return checks
 
 
 def _load_source_map(source_map: dict[str, str]) -> dict[str, str]:
@@ -1794,6 +1950,15 @@ def check_schema_catalog(validator: SchemaValidator) -> None:
     schema = validator.root
     require(schema.get("$schema") == "https://json-schema.org/draft/2020-12/schema", "unexpected schema draft")
     require(isinstance(schema.get("$defs"), dict), "schema definitions are missing")
+    require(
+        schema["$defs"]["operation"]["enum"] == list(OPS),
+        "operation enum must list exactly the seven operations",
+    )
+    require(
+        schema["$defs"]["snapshot"]["properties"]["files"]["maxItems"]
+        == MAX_SNAPSHOT_FILES,
+        "snapshot file limit drifts from the verifier",
+    )
     for operation in OPS:
         require(
             f"{operation}_request" in schema["$defs"],
@@ -1805,6 +1970,9 @@ def check_schema_catalog(validator: SchemaValidator) -> None:
         )
     for shared in (
         "request_envelope",
+        "request_envelope_base",
+        "request_operation",
+        "result_operation",
         "result_envelope",
         "snapshot",
         "diagnostic",
@@ -1859,6 +2027,9 @@ def main() -> int:
         require(ok_ops == set(OPS), f"successful coverage is incomplete: {sorted(set(OPS) - ok_ops)}")
         print("PASS coverage: all seven operations have request/result fixtures")
 
+        directed_checks = run_directed_checks(validator, corpus)
+        print(f"PASS limits: snapshot file cap rejection is atomic ({directed_checks} checks)")
+
         parity_paths = sorted(PARITY_DIR.glob("*.json"))
         require(parity_paths, "no parity fixtures found")
         differing_revisions = False
@@ -1869,7 +2040,7 @@ def main() -> int:
         require(differing_revisions, "parity fixtures do not exercise revision pinning")
         print("PASS parity: one-shot and warm results share semantic diagnostics and digests")
 
-        total = 4 + scenario_checks + len(parity_paths)
+        total = 4 + scenario_checks + directed_checks + len(parity_paths)
         print(f"PASS compiler-query v1 contract ({total} checks, 100%)")
         return 0
     except CheckFailure as error:

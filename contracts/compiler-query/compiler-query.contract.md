@@ -76,6 +76,14 @@ return the cached result.
 error. An `error` result has a null payload and a non-null error. Cancellation
 is an error result with code `E_CANCELLED`.
 
+An unknown operation is rejected with an `error` result that echoes the
+unknown `op` string, uses code `E_UNKNOWN_OP`, and carries null `snapshot_id`,
+`revision`, `published_revision`, and `payload`. This is the only result for
+which `op` is not one of the seven fixed operation names. The server classifies
+the operation after validating the common envelope shape but before validating
+an operation-specific payload, so an unknown operation cannot be reported as
+`E_INVALID_REQUEST` or echoed into an invalid result.
+
 `snapshot_id` and `revision` in the result identify the immutable snapshot the
 request was evaluated against, or are null when no snapshot was resolved.
 `published_revision` is the workspace's current publication pointer for
@@ -135,7 +143,9 @@ be greater than or equal to the last observed revision for that workspace.
 Opening revision `r` while the workspace head is `h > r` is
 `E_STALE_REVISION`; here "workspace head" means `workspace_revision`, not the
 logical overlay revision. The server MUST NOT silently substitute its current
-workspace revision.
+workspace revision. The workspace revision advances only when the snapshot is
+successfully committed; a rejected open changes neither the workspace revision
+nor the snapshot head.
 
 ### 2.2 Overlay updates and isolation
 
@@ -146,6 +156,9 @@ workspace revision.
   are rejected with `E_STALE_REVISION`;
 - all mutations are validated before any is applied;
 - a failed or cancelled update creates no snapshot and changes no head;
+- the final inventory is checked against the 100000-file snapshot limit before
+  the new snapshot is registered; an oversized result is `E_LIMIT_EXCEEDED`
+  and no snapshot or head change is committed;
 - an accepted update creates a new immutable snapshot whose parent is the old
   snapshot; the old snapshot remains readable until it is explicitly evicted.
 
@@ -245,12 +258,15 @@ Cancellation is linearized at the publication commit:
 | already cancelled | `already_cancelled` | unchanged |
 | `committed` / completed | `too_late` | original successful result |
 | unknown or evicted request | `not_found` | none |
+| target operation is not cancellable | `not_cancellable` | unchanged |
 
 `E_CANCELLED` is the deterministic `Cancelled` error code. It always has
 message `"request cancelled"` and `retryable: false`. A token mismatch is
 `E_CANCEL_TOKEN_MISMATCH` and has no effect on the target. Repeated
 cancellation is idempotent and returns the same terminal acknowledgement. The
-cancel operation itself is not cancellable.
+cancel operation itself is not cancellable. Cancelling a `diagnostics` request
+or a `cancel` request, including a cancel that targets its own request ID and
+token, returns `not_cancellable` and leaves the target state unchanged.
 
 Cancelling `open_snapshot` or `update_overlay` before commit creates no
 snapshot and does not advance the workspace head. Cancelling `run_test`
@@ -297,7 +313,11 @@ result became the published revision, and a `semantic_digest`. `semantic_digest`
 is SHA-256 over canonical JSON containing the domain marker
 `"kovar.compiler-query.parity.v1"`, `target`, `options`, `summary`, and the
 diagnostics with each diagnostic's `revision` removed. It is the one-shot/warm
-parity anchor.
+parity anchor. `syntax` reports only syntax-phase diagnostics, `types` adds
+name-resolution and type diagnostics, and `full` adds lint and migration
+diagnostics. A mode request MUST NOT return or publish diagnostics from a later
+phase; publishing stores exactly the diagnostics produced by the selected mode
+for the pinned snapshot.
 
 ### 5.4 `diagnostics`
 
@@ -326,6 +346,9 @@ seed and timeout. Tests are isolated from the workspace and from each other.
 measurement data and is excluded from semantic parity. A timed-out test is
 `outcome: "timed_out"`; a cancellation is `E_CANCELLED`. Output truncation, if
 any, is deterministic and reported by `stdout_truncated` / `stderr_truncated`.
+The test ID's source file and test symbol MUST exist in the pinned snapshot;
+otherwise the result is `E_TEST_NOT_FOUND`, even if a same-named test exists in
+the fixture corpus or the workspace head.
 
 ### 5.7 `cancel`
 
@@ -396,9 +419,13 @@ fresh snapshot. `E_CANCELLED` is never retryable as-is.
 - schema and tool-catalog structure for exactly the seven operations;
 - every scenario request and result envelope;
 - snapshot isolation, positive revision monotonicity, stale rejection, and
-  no stale publication;
+  no stale publication, including rejected-open and oversize-overlay atomicity;
+- mode-aware check results and publication, including syntax-only checks that
+  must not publish name-resolution diagnostics;
 - cooperative and preemptive cancellation transitions, token binding, and
-  idempotence;
+  idempotence, including `not_cancellable` targets;
+- `run_test` resolution against the pinned source inventory;
+- schema-valid `E_UNKNOWN_OP` results for unknown operation names;
 - cold one-shot versus warm overlay parity, including fix ordering.
 
 Run:

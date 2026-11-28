@@ -21,7 +21,8 @@ consumed by daemon, MCP, playground, and parity work before those modules land.
   symbols, hovers, and tests.
 - `fixtures/project/` - the fixture sources and unsaved overlay variants.
 - `fixtures/scenarios/` - executable snapshot isolation, workspace-reopen
-  monotonicity, cancellation, protocol-error, and seven-operation
+  monotonicity, cancellation (including non-cancellable targets), protocol-error,
+  check-mode publication, pinned test resolution, and seven-operation
   request/result trajectories.
 - `fixtures/parity/` - cold one-shot versus warm overlay result fixtures.
 - `verify.py` - standard-library reference validator and state machine.
@@ -53,6 +54,9 @@ failure. It exercises only files in this directory and uses no network.
   nothing.
 - Requests carry client-generated request IDs and cancellation tokens.
   Cooperative and preemptive cancellation have identical observable outcomes.
+- Unknown operations return a schema-valid `E_UNKNOWN_OP` result that preserves
+  the unknown operation name; non-cancellable targets acknowledge
+  `not_cancellable` without changing state.
 - The seven operations are `open_snapshot`, `update_overlay`, `check`,
   `diagnostics`, `hover_or_symbols`, `run_test`, and `cancel`.
 - Cold one-shot output and warm daemon/MCP output share a semantic digest that
