@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -27,6 +30,9 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/wait.h>
+#endif
 #include <unistd.h>
 #define TEST_GETPID getpid
 #endif
@@ -111,6 +117,45 @@ static void remove_path(const char* path) {
 }
 
 #if !defined(_WIN32)
+#if defined(__linux__)
+static void test_partial_pipe_write(void) {
+    int64_t read_fd;
+    int64_t write_fd;
+    int created = keel_host_pipe(&read_fd, &write_fd) == 0;
+    check(created, "partial pipe write test creates a pipe");
+    if (!created) return;
+
+    int capacity = fcntl((int)write_fd, F_GETPIPE_SZ);
+    size_t length = capacity > 0 ? (size_t)capacity + 1 : 0;
+    char* bytes = length ? calloc(length, 1) : NULL;
+    check(bytes != NULL, "partial pipe write test allocates more than the pipe capacity");
+    pid_t reader = bytes ? fork() : -1;
+    if (reader == 0) {
+        close((int)write_fd);
+        char byte;
+        ssize_t count = read((int)read_fd, &byte, 1);
+        close((int)read_fd);
+        _exit(count == 1 ? 0 : 1);
+    }
+    close((int)read_fd);
+    check(reader > 0, "partial pipe write test starts a reader");
+    if (reader > 0) {
+        int64_t count = keel_host_write(write_fd, bytes, length);
+        check(count > 0 && (uint64_t)count < length,
+              "partial pipe write survives the reader closing and reports the bytes written");
+        int status;
+        pid_t waited;
+        do {
+            waited = waitpid(reader, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        check(waited == reader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "partial pipe write reader reads a byte and exits");
+    }
+    close((int)write_fd);
+    free(bytes);
+}
+#endif
+
 static void test_broken_pipe_write(void) {
     struct sigaction action;
     struct sigaction previous_action;
@@ -139,9 +184,26 @@ static void test_broken_pipe_write(void) {
         sigset_t pending;
         check(sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 0,
               "broken-pipe write does not leave SIGPIPE pending");
+        int blocked = pthread_sigmask(SIG_BLOCK, &sigpipe, NULL) == 0;
+        check(blocked, "test blocks SIGPIPE before making it pending");
+        if (blocked) {
+            check(raise(SIGPIPE) == 0, "test queues SIGPIPE before writing");
+            check(keel_host_write(write_fd, "broken", 6) < 0, "blocked broken-pipe write fails");
+            int still_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+            check(still_pending, "broken-pipe write preserves an already pending SIGPIPE");
+            if (still_pending) {
+                int signal;
+                check(sigwait(&sigpipe, &signal) == 0 && signal == SIGPIPE,
+                      "test consumes its pending SIGPIPE");
+            }
+            check(pthread_sigmask(SIG_UNBLOCK, &sigpipe, NULL) == 0, "test unblocks SIGPIPE again");
+        }
         check(keel_host_close(write_fd) == 0, "test closes the pipe writer");
     }
 
+#if defined(__linux__)
+    test_partial_pipe_write();
+#endif
     check(pthread_sigmask(SIG_SETMASK, &previous_mask, NULL) == 0,
           "test restores the signal mask");
     check(sigaction(SIGPIPE, &previous_action, NULL) == 0,

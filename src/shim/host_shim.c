@@ -291,10 +291,8 @@ static int sigpipe_is_pending(void) {
 
 static void discard_pending_sigpipe(const sigset_t* set) {
 #if defined(__APPLE__)
-    if (sigpipe_is_pending()) {
-        int signal = 0;
-        (void)sigwait(set, &signal);
-    }
+    int signal = 0;
+    (void)sigwait(set, &signal);
 #else
     const struct timespec timeout = {0, 0};
     while (sigtimedwait(set, NULL, &timeout) < 0 && errno == EINTR) {}
@@ -317,7 +315,8 @@ static ssize_t write_without_sigpipe(int fd, const void* buf, size_t len) {
         count = write(fd, buf, len);
     } while (count < 0 && errno == EINTR);
     const int saved_errno = errno;
-    if (count < 0 && saved_errno == EPIPE && !was_pending) {
+    /* Linux can queue SIGPIPE after transferring part of the buffer. */
+    if (!was_pending && sigpipe_is_pending()) {
         discard_pending_sigpipe(&set);
     }
     (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
