@@ -24,6 +24,25 @@ static bool yielded_entry;
 static bool occupy_rename;
 static bool move_parent;
 
+// Give many logical file handles a single real descriptor to test table capacity.
+static FILE *shared_file;
+
+void dwu066_begin_file_batch(void) {
+    assert(!shared_file);
+    shared_file = tmpfile();
+    assert(shared_file);
+}
+
+void dwu066_end_file_batch(void) {
+    assert(fclose(shared_file) == 0);
+    shared_file = NULL;
+}
+
+int dwu066_close(int fd) {
+    if (shared_file && fd == fileno(shared_file)) return 0;
+    return close(fd);
+}
+
 int64_t dwu066_name_view(void) {
     static const char text[] = "prefix/long-file-name-that-exceeds-inline-storage/suffix";
     static keel_str_t view;
@@ -121,6 +140,7 @@ static void occupy_destination(int dir, const char *name) {
 #if defined(__APPLE__)
 int dwu066_openat(int root, const char *path, int flags, ...) {
     move_open_parent(root, path);
+    if (shared_file && (flags & O_NONBLOCK)) return fileno(shared_file);
     if (!(flags & O_CREAT)) return openat(root, path, flags);
     va_list args;
     va_start(args, flags);
@@ -144,6 +164,7 @@ long dwu066_syscall(long number, ...) {
         size_t size = va_arg(args, size_t);
         va_end(args);
         if (!(how->flags & O_PATH)) move_open_parent(from_dir, from);
+        if (shared_file && (how->flags & O_NONBLOCK)) return fileno(shared_file);
         return syscall(number, from_dir, from, how, size);
     }
     assert(number == SYS_renameat2);

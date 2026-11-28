@@ -25,11 +25,17 @@
 // Values shared with entry_kind in os.keel.
 enum { ENTRY_FILE = 1, ENTRY_DIRECTORY, ENTRY_SYMLINK, ENTRY_OTHER };
 
-// Positive tokens pack the backend ID, slot generation, and slot index.
-enum { SLOT_BITS = 16, GENERATION_BITS = 27, SLOT_COUNT = 1U << SLOT_BITS };
+// The token carries its kind even after the slot is reused by another kind.
+enum {
+    SLOT_BITS = 16,
+    GENERATION_BITS = 26,
+    KIND_SHIFT = SLOT_BITS,
+    GENERATION_SHIFT = KIND_SHIFT + 1,
+    BACKEND_SHIFT = GENERATION_SHIFT + GENERATION_BITS,
+    SLOT_COUNT = 1U << SLOT_BITS,
+};
 static const uint32_t max_generation = (1U << GENERATION_BITS) - 1;
-static const int64_t max_backend_id = INT64_MAX >> (SLOT_BITS + GENERATION_BITS);
-enum { FILE_HANDLE, DIR_HANDLE, HANDLE_KINDS };
+static const int64_t max_backend_id = INT64_MAX >> BACKEND_SHIFT;
 
 struct handle {
     int fd;
@@ -46,8 +52,7 @@ struct backend {
     struct handle *handles;
     uint32_t len;
     uint32_t capacity;
-    uint32_t free_head[HANDLE_KINDS];
-    bool exhausted[HANDLE_KINDS];
+    uint32_t free_head;
 };
 
 // The registry lets copies check liveness before touching backend state.
@@ -59,7 +64,7 @@ static int64_t last_id;
 int64_t keel_confined_fs_register(void) {
     struct backend *entry = calloc(1, sizeof(*entry));
     if (!entry) return 0;
-    for (size_t i = 0; i < HANDLE_KINDS; ++i) entry->free_head[i] = SLOT_COUNT;
+    entry->free_head = SLOT_COUNT;
 
     pthread_mutex_lock(&backend_lock);
     if (last_id == max_backend_id) {
@@ -106,10 +111,9 @@ static int fail(int error) {
 }
 
 // Make space before any OS open that can create or truncate a file.
-static bool reserve_handle(struct backend *backend, bool directory) {
-    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
-    if (backend->free_head[kind] != SLOT_COUNT) return true;
-    if (backend->exhausted[kind] || backend->len == SLOT_COUNT) return false;
+static bool reserve_handle(struct backend *backend) {
+    if (backend->free_head != SLOT_COUNT) return true;
+    if (backend->len == SLOT_COUNT) return false;
     if (backend->len < backend->capacity) return true;
 
     uint32_t capacity = backend->capacity ? backend->capacity * 2 : 8;
@@ -122,30 +126,32 @@ static bool reserve_handle(struct backend *backend, bool directory) {
 
 static int64_t install_handle(struct backend *backend, int fd, bool directory,
                               bool readable, bool writable) {
-    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
-    uint32_t index = backend->free_head[kind];
+    uint32_t index = backend->free_head;
     uint32_t generation = 1;
     if (index == SLOT_COUNT) {
         index = backend->len++;
     } else {
         struct handle *previous = &backend->handles[index];
-        backend->free_head[kind] = previous->next_free;
+        backend->free_head = previous->next_free;
         generation = previous->generation + 1;
     }
     backend->handles[index] = (struct handle){
         .fd = fd, .generation = generation, .directory = directory,
         .readable = readable, .writable = writable,
     };
-    return (backend->id << (SLOT_BITS + GENERATION_BITS)) | ((int64_t)generation << SLOT_BITS) | index;
+    return (backend->id << BACKEND_SHIFT) | ((int64_t)generation << GENERATION_SHIFT) |
+           ((int64_t)directory << KIND_SHIFT) | index;
 }
 
 static struct handle *find_handle(struct backend *backend, int64_t token, bool directory) {
-    if (token > 0 && (token >> (SLOT_BITS + GENERATION_BITS)) == backend->id) {
+    if (token > 0 && (token >> BACKEND_SHIFT) == backend->id &&
+        ((token >> KIND_SHIFT) & 1) == directory) {
         uint32_t index = (uint32_t)token & (SLOT_COUNT - 1);
-        uint32_t generation = (uint32_t)(token >> SLOT_BITS) & max_generation;
-        if (index < backend->len) {
+        uint32_t generation = (uint32_t)(token >> GENERATION_SHIFT) & max_generation;
+        if (index < backend->len && generation != 0) {
             struct handle *handle = &backend->handles[index];
-            if (handle->directory == directory && generation != 0 && generation <= handle->generation) {
+            if (generation < handle->generation ||
+                (generation == handle->generation && handle->directory == directory)) {
                 if (generation == handle->generation && handle->fd >= 0) return handle;
                 errno = EBADF;
                 return NULL;
@@ -171,13 +177,10 @@ int32_t keel_confined_fs_close_handle(int64_t address, int64_t token, bool direc
     if (!handle) return errno == EBADF ? 0 : -1;
     close(handle->fd);
     handle->fd = -1;
-    int kind = directory ? DIR_HANDLE : FILE_HANDLE;
-    if (handle->generation == max_generation) {
-        // A generation must never wrap, and churn must stop growing the table.
-        backend->exhausted[kind] = true;
-    } else {
-        handle->next_free = backend->free_head[kind];
-        backend->free_head[kind] = (uint32_t)(handle - backend->handles);
+    // Retire slots whose generations would wrap on reuse.
+    if (handle->generation < max_generation) {
+        handle->next_free = backend->free_head;
+        backend->free_head = (uint32_t)(handle - backend->handles);
     }
     return 0;
 }
@@ -327,7 +330,7 @@ int32_t keel_confined_fs_root(const char *root) {
 
 int64_t keel_confined_fs_open_dir(int64_t address, int32_t root, const char *path) {
     struct backend *backend = (struct backend *)(intptr_t)address;
-    if (!reserve_handle(backend, true)) return fail(EMFILE);
+    if (!reserve_handle(backend)) return fail(EMFILE);
     int fd = resolve(root, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;
     return install_handle(backend, fd, true, false, false);
@@ -370,7 +373,7 @@ int32_t keel_confined_fs_metadata(int32_t root, const char *path, uint8_t *size)
 int64_t keel_confined_fs_open_file(int64_t address, int32_t root, const char *path,
                                   bool read, bool write, bool create, bool exclusive, bool truncate) {
     struct backend *backend = (struct backend *)(intptr_t)address;
-    if (!reserve_handle(backend, false)) return fail(EMFILE);
+    if (!reserve_handle(backend)) return fail(EMFILE);
     struct entry_info entry;
     if (path_info(root, path, &entry) == 0) {
         if (entry.kind == ENTRY_SYMLINK) return fail(ELOOP);

@@ -23,6 +23,8 @@ import std.os.{env_get, pid}
 import std.path.components.{PathView}
 
 extern "c" fn dwu066_handle_reallocations() -> i64
+extern "c" fn dwu066_begin_file_batch() -> void
+extern "c" fn dwu066_end_file_batch() -> void
 extern "c" fn dwu066_name_view() -> i64
 extern "c" fn dwu066_reject_next_dir_sync(test_case: i32) -> void
 extern "c" fn dwu066_read_zero_size_fixture() -> void
@@ -514,6 +516,45 @@ fn check_handle_reuse(root: String) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_cross_type_handle_reuse(root: String) -> Result[void, FsError] {
+    unsafe { dwu066_begin_file_batch() }
+    defer unsafe { dwu066_end_file_batch() }
+    let fs = try OsFs.rooted(root)
+    defer fs.destroy()
+    let path = PathView.posix("stable.txt")
+    let options = OpenOptions.read_only()
+    let files = Vec[File].create()
+    defer files.destroy()
+    let capacity = 65536
+    let mut index = 0
+    while index < capacity {
+        files.push(try fs.open(path, options))
+        index += 1
+    }
+    expect_error(fs.open(path, options), FsError.LimitExceeded)
+
+    let stale_file = files.index_get(capacity - 1)
+    index = 0
+    while index < capacity {
+        try fs.close_file(files.index_get(index))
+        index += 1
+    }
+
+    let dir = try fs.open_dir(PathView.posix("data"))
+    expect_error(fs.read_at(stale_file, 0, 1), FsError.Closed)
+    expect_error(fs.read_dir(Dir.from_token(stale_file.token()), 16), FsError.InvalidHandle)
+    expect_error(fs.close_file(File.from_token(dir.token())), FsError.InvalidHandle)
+    try fs.close_file(stale_file)
+    let entries = try fs.read_dir(dir, 16)
+    entries.destroy()
+    try fs.close_dir(dir)
+
+    let file = try fs.open(path, options)
+    expect_error(fs.read_dir(dir, 16), FsError.Closed)
+    try fs.close_file(file)
+    return Ok(void)
+}
+
 struct ReentrantAllocator {
     quota: QuotaArenaMgr,
     probe: OsFs,
@@ -769,6 +810,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_errors(fs)
     try check_backend_lifetime(root)
     try check_handle_reuse(root)
+    try check_cross_type_handle_reuse(root)
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
     try check_snapshot_name_view()
