@@ -79,6 +79,30 @@ def write_executable(path, body):
     return path
 
 
+def _ensure_writable_tmpdir():
+    try:
+        with tempfile.TemporaryDirectory(prefix="rfc12-test-probe-"):
+            return
+    except OSError:
+        pass
+
+    for candidate in ("/tmp", "/var/tmp"):
+        try:
+            with tempfile.TemporaryDirectory(
+                dir=candidate,
+                prefix="rfc12-test-probe-",
+            ):
+                pass
+        except OSError:
+            continue
+        os.environ["TMPDIR"] = candidate
+        tempfile.tempdir = candidate
+        return
+
+
+_ensure_writable_tmpdir()
+
+
 class VCSchemaTests(unittest.TestCase):
     def assert_invalid(self, vc, fragment):
         with self.assertRaises(VCValidationError) as ctx:
