@@ -11,6 +11,7 @@ from tools.registry.solver import (
     InvalidRequestError,
     InvalidSnapshotError,
     MissingPackageError,
+    SolverLimitError,
     UnsatisfiableError,
     solve,
 )
@@ -79,6 +80,29 @@ class ConflictExplanationTests(unittest.TestCase):
                 "cycle_root": "1.0.0",
             },
         )
+
+    def test_cycle_retries_count_against_search_budget(self) -> None:
+        snapshot = support.snapshot(
+            support.package(
+                "a",
+                "1.0.0",
+                normal=(support.dependency("b", "*"),),
+            ),
+            *(
+                support.package(
+                    "b",
+                    version,
+                    normal=(support.dependency("a", "*"),),
+                )
+                for version in ("1.0.0", "2.0.0", "3.0.0")
+            ),
+        )
+        with self.assertRaises(SolverLimitError) as raised:
+            solve(snapshot, {"a": "*"}, max_steps=2)
+        self.assertEqual(raised.exception.code, "solver_limit")
+
+        with self.assertRaises(DependencyCycleError):
+            solve(snapshot, {"a": "*"}, max_steps=4)
 
     def test_cycle_constraint_conflict_prefers_version_explanation(self) -> None:
         snapshot = support.snapshot(

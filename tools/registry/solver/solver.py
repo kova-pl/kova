@@ -1294,6 +1294,12 @@ class Solver:
         self,
         frame: _SearchFrame,
     ) -> tuple[str, _State | None, _Failure | None]:
+        if self._steps >= self._max_steps:
+            raise SolverLimitError(
+                f"resolution exceeded {self._max_steps} search steps",
+                code="solver_limit",
+            )
+        self._steps += 1
         version = frame.candidates[frame.next_index]
         frame.next_index += 1
         branch = frame.state.copy()
@@ -1321,13 +1327,6 @@ class Solver:
 
         while True:
             if failure is None:
-                self._steps += 1
-                if self._steps > self._max_steps:
-                    raise SolverLimitError(
-                        f"resolution exceeded {self._max_steps} search steps",
-                        code="solver_limit",
-                    )
-
                 try:
                     self._validate_selected(current)
                 except _Failure as selected_failure:
