@@ -26,7 +26,7 @@ bool external_place(const Json& place, const Scope& scope, bool projected = fals
                           || type.starts_with("slice_mut:"));
     }
     if (op == "field" || op == "deref" || op == "SLICE_BYTE" || op == "SLICE_INDEX"
-        || op == "ARRAY_INDEX" || op == "index" || op == "REF_ADDR")
+        || op == "ARRAY_INDEX" || op == "index" || op == "REF_ADDR" || op == "PTR_PLACE")
         return external_place(operand(place, 1), scope, true);
     return op == "global" || op == "GLOBAL";
 }
@@ -49,7 +49,7 @@ public:
         if (span_.file.empty()) span_ = source_span(marker->at("span"));
         checked_closures_.clear();
         if (const auto* effects = annotation(view, "effects_of"))
-            add("E0802", "`@effects_of` is incompatible with `@view`", source_span(effects->at("span")));
+            add("E0802", "`@view` requires unconditional `@no_suspend`", source_span(effects->at("span")));
         check_function(view, {}, false);
     }
 
@@ -111,7 +111,8 @@ private:
 
     bool writes_external(const Json& call, const Scope& scope) const {
         const auto identity = call.at("callee").text();
-        if (identity.starts_with("x.ui.WriteCtx.")) return true;
+        const auto link = call.at("link_name").text();
+        if (identity.starts_with("x.ui.WriteCtx.") && link.ends_with(".$place")) return true;
         auto found = identities_.find(identity);
         if (found == identities_.end()) return false;
         const auto& term = call.at("term");
@@ -122,8 +123,7 @@ private:
                 && (type.ends_with("WriteCtx") || external_place(operand(term, i + 2), scope, true)))
                 return true;
         }
-        return call.at("link_name").text().ends_with(".$place")
-            && external_place(operand(term, 2), scope, true);
+        return link.ends_with(".$place") && external_place(operand(term, 2), scope, true);
     }
 
     void check_closure(const Json& term, const Scope& scope) {
@@ -150,6 +150,8 @@ private:
         const auto op = operand(term, 0).text();
         if (op == "CLOSURE" || op == "FN_ADDR") return;
         if ((op == "set" || op == "SET") && external_place(operand(term, 1), scope))
+            subset("a write to external mutable state");
+        if ((op == "update" || op == "UPDATE") && external_place(operand(term, 2), scope))
             subset("a write to external mutable state");
         if (op == "call") {
             const auto link = operand(term, 1).text();
