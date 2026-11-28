@@ -2,13 +2,10 @@
 
 package dwu.w1_009
 
-import std.net.address.{AddrErr, AddrPort, IpAddr, Ipv4Addr, Ipv6Addr}
+import std.net.address.{AddrErr, AddrPort, IpAddr, IpPrefix, Ipv4Addr, Ipv6Addr}
 
 fn require(label: String, passed: bool) -> void {
-    if !passed {
-        println("FAIL: " ++ label)
-    }
-    assert_eq(if passed { 1 } else { 0 }, 1)
+    assert_msg(passed, label)
 }
 
 fn invalid_v4(text: String) -> bool {
@@ -318,11 +315,149 @@ fn test_addr_port() -> void {
     }
 }
 
+fn test_ip_prefix() -> void {
+    let inputs: [15]String = [
+        "0.0.0.0/0",
+        "10.0.0.0/8",
+        "10.1.2.3/8",
+        "192.168.255.255/16",
+        "192.0.2.129/25",
+        "203.0.113.7/32",
+        "255.255.255.255/0",
+        "::/0",
+        "2001:db8::/32",
+        "2001:db8:abcd:1234::1/32",
+        "2001:db8::1/128",
+        "::ffff:192.0.2.129/120",
+        "fe80::1/64",
+        "2001:db8:1234:5678:9abc:def0:1234:5678/64",
+        "::1/127",
+    ]
+    let expected: [15]String = [
+        "0.0.0.0/0",
+        "10.0.0.0/8",
+        "10.0.0.0/8",
+        "192.168.0.0/16",
+        "192.0.2.128/25",
+        "203.0.113.7/32",
+        "0.0.0.0/0",
+        "::/0",
+        "2001:db8::/32",
+        "2001:db8::/32",
+        "2001:db8::1/128",
+        "::ffff:192.0.2.0/120",
+        "fe80::/64",
+        "2001:db8:1234:5678::/64",
+        "::/127",
+    ]
+    let mut index = 0
+    while index < 15 {
+        let parsed = IpPrefix.parse(inputs[index]) catch |_| {
+            return require("IpPrefix parse " ++ inputs[index], false)
+        }
+        require("IpPrefix canonical " ++ inputs[index], parsed.to_string() == expected[index])
+        index += 1
+    }
+
+    let class_a = IpPrefix.parse("10.1.2.3/8") catch |_| IpPrefix {
+        addr: IpAddr.V4(Ipv4Addr.new(0, 0, 0, 0)), prefix_len: 0,
+    }
+    require("IpPrefix parsed fields", class_a.prefix_len == 8 && class_a.host_bits() == 24 &&
+        !class_a.is_host() && class_a.network().to_string() == "10.0.0.0")
+    require("IPv4 masks", class_a.mask().to_string() == "255.0.0.0" &&
+        (IpPrefix.parse("0.0.0.0/0") catch |_| class_a).mask().to_string() == "0.0.0.0" &&
+        (IpPrefix.parse("192.0.2.1/32") catch |_| class_a).mask().to_string() == "255.255.255.255")
+
+    let v6_32 = IpPrefix.parse("2001:db8::/32") catch |_| class_a
+    let v6_64 = IpPrefix.parse("2001:db8::/64") catch |_| class_a
+    let v6_128 = IpPrefix.parse("2001:db8::/128") catch |_| class_a
+    require("IPv6 masks", v6_32.mask().to_string() == "ffff:ffff::" &&
+        v6_64.mask().to_string() == "ffff:ffff:ffff:ffff::" &&
+        v6_128.mask().to_string() == "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" &&
+        (IpPrefix.parse("::/0") catch |_| class_a).mask().to_string() == "::")
+
+    require("IPv4 containment", class_a.contains_v4(Ipv4Addr.new(10, 255, 255, 255)) &&
+        !class_a.contains_v4(Ipv4Addr.new(11, 0, 0, 0)) &&
+        class_a.contains(IpAddr.parse("10.9.8.7") catch |_| class_a.addr) &&
+        !class_a.contains(IpAddr.parse("::1") catch |_| class_a.addr))
+    let v4_zero = IpPrefix.parse("0.0.0.0/0") catch |_| class_a
+    require("IPv4 /0 containment", v4_zero.contains_v4(Ipv4Addr.new(255, 255, 255, 255)) &&
+        !v4_zero.contains_v6(Ipv6Addr.new([0 as u16; 8])))
+
+    let quarter = IpPrefix.parse("192.0.2.128/25") catch |_| class_a
+    require("IPv4 prefix boundary", !quarter.contains_v4(Ipv4Addr.new(192, 0, 2, 127)) &&
+        quarter.contains_v4(Ipv4Addr.new(192, 0, 2, 128)) &&
+        quarter.contains_v4(Ipv4Addr.new(192, 0, 2, 255)) &&
+        !quarter.contains_v4(Ipv4Addr.new(192, 0, 3, 0)))
+
+    let v6_named = IpPrefix.parse("2001:db8::/32") catch |_| class_a
+    require("IPv6 containment", v6_named.contains_v6(Ipv6Addr.parse("2001:db8:ffff::1") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        v6_named.contains(IpAddr.parse("2001:db8::1%eth0") catch |_| class_a.addr) &&
+        !v6_named.contains_v6(Ipv6Addr.parse("2001:db9::1") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        !v6_named.contains_v4(Ipv4Addr.new(10, 0, 0, 1)))
+
+    let host = IpPrefix.parse("203.0.113.9/32") catch |_| class_a
+    require("host prefix", host.is_host() && host.contains_v4(Ipv4Addr.new(203, 0, 113, 9)) &&
+        !host.contains_v4(Ipv4Addr.new(203, 0, 113, 10)))
+
+    let raw = IpPrefix { addr: IpAddr.parse("10.9.8.7") catch |_| class_a.addr, prefix_len: 8 }
+    require("lazy prefix canonicalization", raw.to_string() == "10.0.0.0/8" &&
+        raw.canonical().to_string() == "10.0.0.0/8" && raw.contains_v4(Ipv4Addr.new(10, 9, 8, 7)))
+
+    let zoned = IpAddr.parse("fe80::1%eth0") catch |_| class_a.addr
+    require("prefix rejects zones", match IpPrefix.new(zoned, 64) {
+        Err(AddrErr.InvalidPrefix) => true,
+        _ => false,
+    })
+
+    let invalid: [30]String = [
+        "",
+        "/8",
+        "10.0.0.0",
+        "10.0.0.0/",
+        "10.0.0.0/-1",
+        "10.0.0.0/+8",
+        "10.0.0.0/33",
+        "10.0.0.0/128",
+        "10.0.0.0/08",
+        "10.0.0.0/0008",
+        "10.0.0.0/8/9",
+        "10.0.0.0 /8",
+        "10.0.0.0/ 8",
+        "10.0.0.0/8x",
+        "01.2.3.4/8",
+        "::/129",
+        "::1/12g",
+        "2001:db8::/32/64",
+        "2001:db8::%eth0/32",
+        "fe80::1%eth0/64",
+        "2001:db8::/999",
+        "1.2.3.4/999",
+        "1.2.3.4/32x",
+        "1.2.3.4/3 2",
+        "[::1]/128",
+        "::ffff:192.0.2.1/129",
+        "1.2.3.4/000",
+        "::/00",
+        " 10.0.0.0/8",
+        "10.0.0.0/8 ",
+    ]
+    index = 0
+    while index < 30 {
+        require("reject IpPrefix " ++ invalid[index], match IpPrefix.parse(invalid[index]) {
+            Err(_) => true,
+            Ok(_) => false,
+        })
+        index += 1
+    }
+}
+
 fn main() -> i64 {
     test_ipv4()
     test_ipv6()
     test_ip_addr()
     test_addr_port()
-    println("DWU 009 IP address and port corpus PASS")
+    test_ip_prefix()
+    println("DWU 009 IP address corpus PASS")
     return 0
 }
