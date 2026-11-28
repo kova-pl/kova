@@ -115,29 +115,43 @@ pub fn decode(input: ByteString, limits: GzipLimits) -> Result[ByteBuffer, GzipE
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
     }
-    let head = try read_header(input, 0, limits)
+    if input.len() == 0 {
+        return Err(GzipError.TruncatedHeader)
+    }
     let output = Bytes.with_capacity(0) catch |_| { return Err(GzipError.AllocationFailed) }
-    let member = append_stored_blocks(input, head.next_offset, output, 0, limits) catch |error| {
-        output.destroy()
-        return Err(error)
-    }
-    if available(input, member.next_offset) < 8 {
-        output.destroy()
-        return Err(GzipError.TruncatedTrailer)
-    }
-    let expected_crc = try read_u32_le(input, member.next_offset)
-    let expected_size = try read_u32_le(input, member.next_offset + 4)
-    if expected_crc != member.crc {
-        output.destroy()
-        return Err(GzipError.Crc32Mismatch)
-    }
-    if expected_size != member.size as u32 {
-        output.destroy()
-        return Err(GzipError.IsizeMismatch)
-    }
-    if member.next_offset + 8 != input.len() {
-        output.destroy()
-        return Err(GzipError.BadMagic)
+    let mut offset = 0
+    let mut expanded = 0
+    while offset < input.len() {
+        let head = read_header(input, offset, limits) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        let member = append_stored_blocks(
+            input,
+            head.next_offset,
+            output,
+            expanded,
+            limits,
+        ) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        if available(input, member.next_offset) < 8 {
+            output.destroy()
+            return Err(GzipError.TruncatedTrailer)
+        }
+        let expected_crc = try read_u32_le(input, member.next_offset)
+        let expected_size = try read_u32_le(input, member.next_offset + 4)
+        if expected_crc != member.crc {
+            output.destroy()
+            return Err(GzipError.Crc32Mismatch)
+        }
+        if expected_size != member.size as u32 {
+            output.destroy()
+            return Err(GzipError.IsizeMismatch)
+        }
+        expanded += member.size
+        offset = member.next_offset + 8
     }
     return Ok(output)
 }
