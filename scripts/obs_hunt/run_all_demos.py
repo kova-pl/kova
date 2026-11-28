@@ -438,14 +438,21 @@ def _solve_vc(
     validate_vc_v1(vc)
     directory = out_dir / _safe_component(vc["id"])
     directory.mkdir(parents=True, exist_ok=True)
-    premise_base, symbols = _premise_script(vc)
-    refutation_base, _ = _refutation_script(vc)
-
     evidence: dict[str, Any] = {
         "solver": copy.deepcopy(solver.identity),
         "smt_error": False,
         "timeout": False,
     }
+    if vc["scope"] == "trace" and vc["origin"].get("complete") is not True:
+        return _result(
+            vc,
+            "unknown",
+            "incomplete trace capture cannot support a conclusive bounded result",
+            evidence,
+        )
+
+    premise_base, symbols = _premise_script(vc)
+    refutation_base, _ = _refutation_script(vc)
 
     feasibility, feasibility_query, feasibility_transcript = _run_query(
         solver,

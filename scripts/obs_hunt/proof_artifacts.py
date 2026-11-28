@@ -1232,6 +1232,16 @@ def _validate_conclusive_evidence(
     result: Mapping[str, Any],
     vc: Mapping[str, Any] | None,
 ) -> None:
+    if (
+        vc is not None
+        and vc["scope"] == "trace"
+        and vc["origin"].get("complete") is not True
+        and result["status"] in TRACE_STATUSES
+    ):
+        _fail(
+            "ResultV1.status",
+            "incomplete trace captures cannot support conclusive trace results",
+        )
     evidence = result.get("evidence")
     if not isinstance(evidence, Mapping) or not evidence:
         _fail("ResultV1.evidence", "conclusive results require non-empty evidence")

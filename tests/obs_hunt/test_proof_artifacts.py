@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.obs_hunt import proof_artifacts as artifacts
+from scripts.obs_hunt import run_all_demos as demo
 
 
 SOLVER = {
@@ -741,6 +742,21 @@ class ProofCacheTests(unittest.TestCase):
         moved["origin"]["source"] = {"producer": "flight-recorder", "event": "e2"}
         self.assertIsNotNone(self.cache.get(moved))
 
+    def test_incomplete_trace_negative_results_are_never_published(self):
+        vc = trace_vc()
+        vc["origin"]["complete"] = False
+        result = result_for(vc, "no_witness_within_bound")
+        self.assertFalse(artifacts.is_cacheable_result(result, vc=vc))
+        self.assertIsNone(self.cache.put(vc, result))
+        self.assertFalse(self.cache.path_for(vc).exists())
+
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(),
+            )
+
     def test_origin_span_fallback_is_remapped(self):
         vc = program_vc()
         vc["origin"].pop("source")
@@ -999,6 +1015,22 @@ class DemoRunnerTests(unittest.TestCase):
         self.assertIsNone(
             re.search(r"(?m)^\s*(?:import\s+z3|from\s+z3\b)", source)
         )
+
+    def test_incomplete_trace_fails_closed_before_solver_execution(self):
+        vc = next(
+            case.vc
+            for case in demo.build_demo_cases()
+            if case.name == "bounded_no_witness"
+        )
+        vc = copy.deepcopy(vc)
+        vc["origin"]["complete"] = False
+        solver = mock.Mock()
+        solver.identity = copy.deepcopy(SOLVER)
+        with tempfile.TemporaryDirectory() as directory:
+            result = demo._solve_vc(solver, vc, Path(directory))
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "no_witness_within_bound")
+        solver.run.assert_not_called()
 
     @unittest.skipUnless(
         Path(Z3_BINARY).is_file(),
