@@ -467,16 +467,18 @@ fn server_file_digests(
     size: i64,
     start: i64,
     end: i64,
+    include_etag: bool,
     chunk_bytes: i64,
     cancel: dyn CancelToken,
 ) -> Result[FileDigests, FileServerErr] {
-    let mut full = Sha256.create()
+    let mut scanned = Sha256.create()
     let mut selected = Sha256.create()
-    let partial = start != 0 || end != size - 1
-    let mut offset = 0
-    while offset < size {
+    let hash_selection = include_etag && (start != 0 || end != size - 1)
+    let scan_end = if include_etag { size } else { end + 1 }
+    let mut offset = if include_etag { 0 } else { start }
+    while offset < scan_end {
         if cancel.canceled() { return Err(FileServerErr.Canceled) }
-        let remaining = size - offset
+        let remaining = scan_end - offset
         let want = server_min(chunk_bytes, remaining)
         let chunk = match fs.read_at(file, offset as u64, want) {
             Ok(value) => value,
@@ -487,8 +489,8 @@ fn server_file_digests(
             chunk.destroy()
             return Err(FileServerErr.Fs(FsError.Io))
         }
-        full.update(ByteString.from_bytes(chunk).reader())
-        if partial && offset <= end && offset + received > start {
+        scanned.update(ByteString.from_bytes(chunk).reader())
+        if hash_selection && offset <= end && offset + received > start {
             let first = if offset < start { start - offset } else { 0 }
             let last = server_min(received, end - offset + 1)
             if first == 0 && last == received {
@@ -507,10 +509,10 @@ fn server_file_digests(
     }
     if cancel.canceled() { return Err(FileServerErr.Canceled) }
     try server_check_file_len(fs, file, size)
-    let full_digest = full.finish_hex()
+    let digest = scanned.finish_hex()
     return Ok(FileDigests {
-        etag: "\"" ++ full_digest ++ "-" ++ fmt_i64(size) ++ "\"",
-        body: if partial { selected.finish_hex() } else { full_digest },
+        etag: if include_etag { "\"" ++ digest ++ "-" ++ fmt_i64(size) ++ "\"" } else { "" },
+        body: if hash_selection { selected.finish_hex() } else { digest },
     })
 }
 
@@ -604,7 +606,7 @@ impl FileBody {
         }
         if cancel.canceled() { return Err(FileServerErr.Canceled) }
         try server_check_file_len(self.fs, self.file, self.file_len)
-        if self.body_digest != "" && sha256_hex_bytes_buf(output) != self.body_digest {
+        if sha256_hex_bytes_buf(output) != self.body_digest {
             return Err(FileServerErr.Fs(FsError.Io))
         }
         return server_raw_body(output)
@@ -639,16 +641,14 @@ impl FileBody {
                 chunk.destroy()
                 return Err(FileServerErr.Fs(FsError.Io))
             }
-            if self.body_digest != "" {
-                digest.update(ByteString.from_bytes(chunk).reader())
-            }
+            digest.update(ByteString.from_bytes(chunk).reader())
             // If the representation changed, leave the advertised body incomplete.
             if offset + received > self.end {
                 server_check_file_len(self.fs, self.file, self.file_len) catch |error| {
                     chunk.destroy()
                     return Err(error)
                 }
-                if self.body_digest != "" && digest.finish_hex() != self.body_digest {
+                if digest.finish_hex() != self.body_digest {
                     chunk.destroy()
                     return Err(FileServerErr.Fs(FsError.Io))
                 }
@@ -934,14 +934,15 @@ impl FileServer {
 
         let mut etag = ""
         let mut body_digest = ""
-        // Unconditional ranges avoid scanning the full representation.
-        if condition != None || status == 200 {
+        // An unconditional range hashes only its selected bytes.
+        if condition != None || status != 416 {
             let digests = try server_file_digests(
                 self.fs,
                 file,
                 size,
                 start,
                 end,
+                condition != None || status == 200,
                 chunk_bytes,
                 cancel,
             )
