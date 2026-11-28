@@ -1083,7 +1083,16 @@ int run_cli(int argc, char** argv) {
     }
     for (int i = start_i; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--syntax-only") {
+        if (arg == "--io-profile" || arg.starts_with("--io-profile=")) {
+            const auto value = arg.starts_with("--io-profile=") ? arg.substr(13)
+                : i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{};
+            const auto profile = build::parse_io_profile(value);
+            if (!profile) {
+                std::cerr << "error: invalid --io-profile\n";
+                return 2;
+            }
+            build::set_cli_io_profile(*profile);
+        } else if (arg == "--syntax-only") {
             opts.syntax_only = true;
         } else if (arg == "--format=json" || arg == "--json") {
             opts.json_diag = true;
@@ -2049,6 +2058,9 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
                  const NativeProject* native, build::StepId selected, bool finish_script) {
+    const auto input_directory = opts.input_path.empty() ? fs::current_path() : fs::absolute(opts.input_path);
+    build::set_cache_workspace(!project.root.empty() ? fs::path(project.root) :
+        fs::is_directory(input_directory) ? input_directory : input_directory.parent_path());
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
@@ -2398,7 +2410,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
     std::optional<ScratchDirectory> scratch;
     if (launch) {
         try {
-            scratch.emplace(fs::current_path(), ".keel-run-");
+            scratch.emplace(build::current_cache_zones().scratch, "keel-run-");
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -2412,7 +2424,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
             const NativeProject empty_project;
             const auto inputs = resolve_native_inputs(project.root, native ? *native : empty_project,
                 prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
-                build::resolve_global_cache_root(), selected);
+                build::current_cache_zones().hot_exec, selected);
             if (eff.static_library) archive_members = inputs.objects;
             else {
                 eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());

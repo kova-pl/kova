@@ -142,6 +142,7 @@ void test_zones(const Commands& cmd) {
     std::string source = "package project\nfn main() -> i64 { return value0() }\n";
     for (int i = 0; i < 32; ++i)
         source += "fn value" + std::to_string(i) + "() -> i64 { return 0 }\n";
+    source += "test \"workspace smoke\" { assert_eq(value0(), 0) }\n";
     write(project / "src/main.keel", source);
     const auto zones = resolve_cache_zones(project);
     check(zones.profile == IoProfile::HddSequential && zones.workspace == project &&
@@ -166,8 +167,9 @@ void test_zones(const Commands& cmd) {
 
     cmd.keel({"check", project.string(), "--io-profile", "network-low-io"});
     cmd.keel({"run", project.string(), "--io-profile=network-low-io"});
+    cmd.keel({"test", project.string(), "--io-profile=network-low-io"});
     check(!fs::exists(project / ".keel-cache") && !fs::exists(project / "keel-out"),
-          "check and run leave the workspace untouched");
+          "check, run and test leave the workspace untouched");
     const auto output = project / "program";
     const auto build = [&] {
         return timing_json(cmd.keel({"build", project.string(), "-o", output.string(), "--timings",
@@ -410,6 +412,8 @@ void test_bundles(const Commands& cmd) {
               "--global-cache-dir", cli_pull.string()});
     check(load(cli_pull / "ac/ab/record") == "round trip", "public push/pull round trip");
     cmd.keel({"cache", "gc", "--max-age", "0"});
+    check(std::distance(fs::directory_iterator(archive / "bundles"), fs::directory_iterator()) == 9,
+          "gc preserves all nine live bundles and removes old generations");
     auto name = pushed;
     while (!name.empty() && (name.back() == '\r' || name.back() == '\n')) name.pop_back();
     const auto file = archive / "bundles" / name;

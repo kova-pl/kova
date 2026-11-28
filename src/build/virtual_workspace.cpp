@@ -174,7 +174,7 @@ bool configured_transforms(const GitPaths& git, std::string config) {
     std::error_code error;
     if (fs::exists(git.common / "info/attributes", error)) return true;
     if (std::getenv("GIT_CONFIG_COUNT") || std::getenv("GIT_CONFIG_PARAMETERS") ||
-        std::getenv("GIT_ATTR_SOURCE")) return true;
+        std::getenv("GIT_ATTR_SOURCE") || std::getenv("GIT_INDEX_FILE")) return true;
     const char* home = std::getenv("HOME");
     fs::path global;
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) global = xdg;

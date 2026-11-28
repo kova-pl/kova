@@ -233,7 +233,7 @@ CacheIoStats& cache_io_stats() {
 }
 
 fs::path create_cache_scratch_directory(const fs::path& root, std::string_view prefix) {
-    fs::create_directories(root);
+    ensure_cache_directory(root);
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto path = root / (std::string(prefix) + cache_random_suffix());
         if (fs::create_directory(path)) return path;

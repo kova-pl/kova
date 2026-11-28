@@ -100,7 +100,7 @@ MappedCacheFile::~MappedCacheFile() {
 
 bool is_shareable_cache_path(std::string_view relative) {
     if (relative.empty() || relative.size() > 4096 || relative.back() == '/' ||
-        relative.find_first_of("\\:") != std::string_view::npos ||
+        relative.find_first_of("\\:\"|<>?*") != std::string_view::npos ||
         std::ranges::any_of(relative, [](unsigned char c) { return c < 32 || c == 127; })) return false;
     auto slash = relative.find('/');
     if (slash == std::string_view::npos ||
@@ -109,7 +109,7 @@ bool is_shareable_cache_path(std::string_view relative) {
         relative.remove_prefix(slash + 1);
         slash = relative.find('/');
         const auto part = relative.substr(0, slash);
-        if (part.empty() || part == "." || part == ".." || part.ends_with(".tmp") ||
+        if (part.empty() || part.back() == '.' || part.back() == ' ' || part.ends_with(".tmp") ||
             part.ends_with(".tmp.o")) return false;
     }
     return true;

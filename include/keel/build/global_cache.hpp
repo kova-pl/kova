@@ -24,6 +24,7 @@ public:
     CacheTempFile& operator=(const CacheTempFile&) = delete;
 
     void write(std::string_view bytes);
+    bool reflink_from(const std::filesystem::path& source);
     bool commit(const std::filesystem::path& destination, bool immutable,
                 std::filesystem::perms mode = std::filesystem::perms::unknown);
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
@@ -40,11 +41,13 @@ private:
 // Install already-flushed data staged on the destination filesystem.
 bool install_cache_file(const std::filesystem::path& staged, const std::filesystem::path& destination,
                         bool immutable);
+void sync_cache_file(const std::filesystem::path& path);
+void ensure_cache_directory(const std::filesystem::path& path);
 [[nodiscard]] std::string cache_random_suffix();
 void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true,
                         std::filesystem::perms mode = std::filesystem::perms::unknown);
 
-// Deliver a completed artifact via a single sequential copy with atomic visibility.
+// Deliver a completed artifact with atomic visibility and return its logical size.
 [[nodiscard]] uint64_t deliver_cache_file(const std::filesystem::path& source,
                                           const std::filesystem::path& destination);
 

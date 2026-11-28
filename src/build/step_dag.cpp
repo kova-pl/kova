@@ -2408,7 +2408,8 @@ std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::
         const auto bytes = read_source_bytes(file, before->size, error);
         std::string stat_error;
         auto after = stat_file(file, stat_error);
-        if (attempt == 0 && env_value("KEEL_TEST_FORCE_TORN_READ") && after)
+        if (const auto* forced = env_value("KEEL_TEST_FORCE_TORN_READ");
+            attempt == 0 && forced && std::string_view(forced) == "1" && after)
             after->mtime_ns ^= 1;
         if (after != before) continue;
         if (!error.empty()) return std::nullopt;
@@ -2521,10 +2522,11 @@ SingleflightLock::SingleflightLock(std::filesystem::path lock_path)
             error == std::errc::function_not_supported || error == std::errc::read_only_file_system;
     };
     std::error_code error;
-    fs::create_directories(path_.parent_path(), error);
-    if (error) {
-        if (unavailable(error)) { degraded_ = true; return; }
-        throw fs::filesystem_error("create cache lock directory", path_, error);
+    try {
+        ensure_cache_directory(path_.parent_path());
+    } catch (const fs::filesystem_error& failure) {
+        if (unavailable(failure.code())) { degraded_ = true; return; }
+        throw;
     }
 #ifdef _WIN32
     const auto unsupported_lock = [](DWORD failure) {

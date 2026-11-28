@@ -8957,7 +8957,7 @@ public:
         namespace fs = std::filesystem;
         try {
             const auto parent = enabled() ? final_path.parent_path() : zones_.scratch;
-            fs::create_directories(parent);
+            build::ensure_cache_directory(parent);
             const auto name = enabled() ? final_path.filename().string() : "keel-cgu.o";
             const auto path = parent / (name + "." + build::cache_random_suffix() +
                                         (enabled() ? ".tmp" : ".tmp.o"));
@@ -9041,25 +9041,16 @@ private:
     static bool publish_file(const std::filesystem::path& temp, const std::filesystem::path& path,
                              std::string& stat, std::string& error) {
         try {
-            const auto buffer = llvm::MemoryBuffer::getFile(temp.string(), false, false);
-            if (!buffer) {
-                error = "cannot read CGU temporary file: " + buffer.getError().message();
-                return false;
-            }
-            // A CGU path is keyed by compilation inputs. Atomic replacement
-            // allows repair after a corrupt artifact, while open readers retain
-            // their previous inode.
-            build::CacheTempFile publication(path);
-            publication.write((*buffer)->getBuffer());
-            stat = cgu_stat_digest(publication.path());
-            publication.commit(path, false);
+            build::sync_cache_file(temp);
+            stat = cgu_stat_digest(temp);
+            // CGUs are keyed by compilation inputs. Atomic replacement
+            // supports repair without invalidating readers of the old inode.
+            build::install_cache_file(temp, path, false);
+            return true;
         } catch (const std::exception& failure) {
             error = failure.what();
             return false;
         }
-        std::error_code ignored;
-        std::filesystem::remove(temp, ignored);
-        return true;
     }
 
     build::CacheZones zones_;
@@ -9386,8 +9377,13 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
 #if defined(__APPLE__) || defined(__linux__)
     const auto libraries = zones.hot_exec / "lib";
     std::error_code lib_error;
-    if (!wasm && !archive && std::filesystem::is_directory(libraries, lib_error))
+    if (!wasm && !archive && std::filesystem::is_directory(libraries, lib_error)) {
+#ifdef __APPLE__
         extra_libs.push_back("-Wl,-rpath," + libraries.string());
+#else
+        extra_libs.push_back("--rpath=" + libraries.string());
+#endif
+    }
 #endif
     const auto link = [&](const std::vector<std::string>& objects) {
         namespace fs = std::filesystem;

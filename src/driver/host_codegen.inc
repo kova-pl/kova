@@ -85,8 +85,9 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
                       const fs::path& project_root,
                       const build::WasmChunkCompiler& compile, bool app_only,
                       build::WasmStaticManifest* manifest) {
-    build::ActionCache global(build::resolve_global_cache_root());
-    build::ActionCache local(build::resolve_cache_zones(project_root).local_cache / "wasm");
+    const auto zones = build::resolve_cache_zones(project_root);
+    build::ActionCache global(zones.hot_exec);
+    build::ActionCache local(zones.local_cache / "wasm");
     const bool trace = std::getenv("KEEL_DEBUG_WASM_CACHE") != nullptr;
     for (const auto& package : plan.materialized_order()) {
         const auto& chunk = plan.chunks.at(package);

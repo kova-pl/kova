@@ -18,10 +18,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
 #include <stdio.h>
+#include <sys/clonefile.h>
 #endif
 #endif
 
@@ -61,8 +64,27 @@ namespace {
 
 } // namespace
 
+void ensure_cache_directory(const fs::path& path) {
+    if (path.empty()) return;
+#ifndef _WIN32
+    // The default per-user root lives in a world-writable directory.
+    const auto root = fs::path("/var/tmp") / ("keel-" + std::to_string(::getuid()));
+    const auto relative = fs::absolute(path).lexically_normal().lexically_relative(root);
+    if (!relative.empty() && *relative.begin() != "..") {
+        if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST)
+            file_error(root, "create private cache directory");
+        struct stat info{};
+        if (::lstat(root.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+            info.st_uid != ::getuid() || (info.st_mode & 0022) != 0) {
+            throw std::runtime_error("unsafe per-user cache directory: " + root.string());
+        }
+    }
+#endif
+    fs::create_directories(path);
+}
+
 CacheTempFile::CacheTempFile(const fs::path& destination) {
-    if (!destination.parent_path().empty()) fs::create_directories(destination.parent_path());
+    ensure_cache_directory(destination.parent_path());
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         path_ = destination;
         path_ += "." + cache_random_suffix() + ".tmp";
@@ -115,8 +137,59 @@ void CacheTempFile::write(std::string_view bytes) {
     }
 }
 
+bool CacheTempFile::reflink_from(const fs::path& source) {
+#if defined(__linux__)
+    const auto fd = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    const auto cloned = ::ioctl(fd_, FICLONE, fd) == 0;
+    ::close(fd);
+    return cloned;
+#elif defined(__APPLE__)
+    auto clone = path_;
+    clone += ".clone.tmp";
+    if (::clonefile(source.c_str(), clone.c_str(), CLONE_NOFOLLOW) != 0) return false;
+    const auto fd = ::open(clone.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0 && ::rename(clone.c_str(), path_.c_str()) == 0) {
+        ::close(std::exchange(fd_, fd));
+        return true;
+    }
+    if (fd >= 0) ::close(fd);
+    (void)::unlink(clone.c_str());
+    return false;
+#else
+    (void)source;
+    return false;
+#endif
+}
+
+void sync_cache_file(const fs::path& path) {
+#ifdef _WIN32
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) file_error(path, "open cache file for flush");
+    const bool flushed = FlushFileBuffers(file);
+    const auto error = GetLastError();
+    if (!CloseHandle(file) && flushed) file_error(path, "close cache file");
+    if (!flushed) {
+        SetLastError(error);
+        file_error(path, "flush cache file");
+    }
+#else
+    const auto fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) file_error(path, "open cache file for flush");
+    int result;
+    do { result = ::fsync(fd); } while (result != 0 && errno == EINTR);
+    const auto error = errno;
+    if (::close(fd) != 0 && result == 0) file_error(path, "close cache file");
+    if (result != 0) {
+        errno = error;
+        file_error(path, "flush cache file");
+    }
+#endif
+}
+
 bool install_cache_file(const fs::path& staged, const fs::path& destination, bool immutable) {
-    if (!destination.parent_path().empty()) fs::create_directories(destination.parent_path());
+    ensure_cache_directory(destination.parent_path());
 #ifdef _WIN32
     if (!immutable) {
         // Windows treats the read-only attribute as a restriction on replacement.
@@ -177,9 +250,14 @@ void publish_cache_file(const fs::path& path, std::string_view bytes, bool immut
 
 uint64_t deliver_cache_file(const fs::path& source, const fs::path& destination) {
     const auto mode = fs::status(source).permissions();
+    CacheTempFile temp(destination);
+    if (temp.reflink_from(source)) {
+        const auto bytes = fs::file_size(temp.path());
+        temp.commit(destination, false, mode);
+        return bytes;
+    }
     std::ifstream input(source, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open artifact " + source.string());
-    CacheTempFile temp(destination);
     std::vector<char> buffer(4 * 1024 * 1024);
     uint64_t bytes = 0;
     while (input) {
