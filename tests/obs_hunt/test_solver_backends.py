@@ -1111,6 +1111,25 @@ class SolverRunnerCLITests(unittest.TestCase):
         )
         self.assertEqual(artifact_manifest["status"], "error")
 
+    def test_explicit_differential_without_cvc5_is_unknown(self):
+        completed, out = self.run_cli(
+            base_vc(id="differential_unavailable"),
+            "--differential",
+            env_extra={"RFC12_CVC5": "/nonexistent/cvc5"},
+        )
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertIn("cvc5 is unavailable", result["reason"])
+        differential = result["evidence"]["differential"]
+        self.assertFalse(differential["available"])
+        self.assertEqual(differential["checks"], [])
+        artifact_result = json.loads(
+            (out / "differential_unavailable" / "result.json").read_text()
+        )
+        self.assertEqual(artifact_result["status"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -387,11 +387,34 @@ def _apply_cvc5_differential(
         "requested": True,
         "available": bool(cvc5.get("available")),
         "solver": dict(cvc5),
+        "why3": {
+            "available": bool(tools["why3"].get("available")),
+            "solver": dict(tools["why3"]),
+        },
         "checks": [],
     }
     evidence["differential"] = differential
     if not cvc5.get("available"):
-        return result
+        status = str(result.get("status"))
+        error_kind = evidence.get("kind")
+        if status == "error" and error_kind in {"validation", "configuration"}:
+            differential["reason"] = (
+                "differential not attempted for invalid input"
+            )
+            return result
+        if status in {"error", "unknown"}:
+            differential["reason"] = "required cvc5 prover is unavailable"
+            return result
+        return make_result(
+            str(result["vc_id"]),
+            str(result["scope"]),
+            "unknown",
+            (
+                "differential proof was requested but cvc5 is unavailable: "
+                f"{cvc5.get('error') or cvc5.get('path') or 'not found'}"
+            ),
+            evidence,
+        )
 
     queries = evidence.get("queries", {})
     for phase in ("feasibility", "refutation"):
@@ -425,6 +448,20 @@ def _apply_cvc5_differential(
                 ),
                 evidence,
             )
+    if not differential["checks"] and result.get("status") in {
+        "proved",
+        "countermodel",
+        "witness",
+        "no_witness_within_bound",
+        "infeasible",
+    }:
+        return make_result(
+            str(result["vc_id"]),
+            str(result["scope"]),
+            "unknown",
+            "differential proof was requested but no cross-check was possible",
+            evidence,
+        )
     return result
 
 
