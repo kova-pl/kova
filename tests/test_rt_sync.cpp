@@ -63,6 +63,63 @@ static int64_t after(int64_t ns) {
     return static_cast<int64_t>(keel_monotonic_now_ns()) + ns;
 }
 
+struct ShutdownPublicationPause {
+    std::binary_semaphore sampled{0};
+    std::binary_semaphore resume{0};
+    int64_t sampled_at_ns = 0;
+};
+
+static thread_local ShutdownPublicationPause* shutdown_publication_pause;
+
+extern "C" uint64_t keel_test_sync_monotonic_now_ns(void) {
+    const auto now = keel_monotonic_now_ns();
+    if (auto* pause = shutdown_publication_pause) {
+        shutdown_publication_pause = nullptr;
+        pause->sampled_at_ns = static_cast<int64_t>(now);
+        pause->sampled.release();
+        pause->resume.acquire();
+    }
+    return now;
+}
+
+static void test_shutdown_poll_during_publication() {
+    keel_shutdown_t shutdown;
+    keel_shutdown_init(&shutdown);
+
+    ShutdownPublicationPause pause;
+    std::thread trigger([&] {
+        shutdown_publication_pause = &pause;
+        keel_shutdown_trigger(&shutdown);
+    });
+    check(pause.sampled.try_acquire_for(std::chrono::seconds(5)),
+          "trigger sampled the clock while holding the publication gate");
+
+    // The carrier must finish the poll before the trigger can resume.
+    std::binary_semaphore polled{0};
+    std::thread carrier([&] {
+        auto* local = keel_local_sched_create(0);
+        check(local, "create shutdown poll carrier");
+        const auto poll = +[](void* arg) {
+            auto* latch = static_cast<keel_shutdown_t*>(arg);
+            check(!keel_shutdown_is_triggered(latch, 0), "poll observes unpublished shutdown as open");
+        };
+        check(keel_local_sched_spawn(local, poll, &shutdown) == KEEL_SPAWN_OK, "spawn shutdown poll");
+        check(keel_local_sched_wait_idle(local, after(5 * second)), "shutdown poll carrier drains");
+        keel_local_sched_destroy(local);
+        polled.release();
+    });
+    check(polled.try_acquire_for(std::chrono::seconds(5)), "shutdown poll completes during publication");
+
+    pause.resume.release();
+    trigger.join();
+    carrier.join();
+    check(keel_shutdown_is_triggered(&shutdown, 0), "poll observes published shutdown as closed");
+    check(keel_shutdown_wait(&shutdown, nullptr, pause.sampled_at_ns + 1) == KEEL_WAIT_OK,
+          "shutdown before the deadline wins even when published after expiry");
+    check(keel_shutdown_wait(&shutdown, nullptr, pause.sampled_at_ns) == KEEL_SYNC_WAIT_TIMED_OUT,
+          "shutdown at the deadline times out");
+}
+
 static void test_shutdown_deadline_order() {
     keel_shutdown_t early, late;
     keel_shutdown_init(&early);
@@ -2476,6 +2533,7 @@ int main() {
     test_shared_lock_auto_poisoning();
 #endif
     test_cancel_subscriptions();
+    test_shutdown_poll_during_publication();
     test_shutdown_deadline_order();
     test_sticky_cancel_and_shields();
     test_cancel_subscription_outlives_task();

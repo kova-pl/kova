@@ -908,6 +908,10 @@ endfunction()
 keel_add_runtime_test(carrier_sched)
 set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
+# Link an instrumented sync object in place of the corresponding static archive member.
+target_sources(keelc_rt_sync_tests PRIVATE src/runtime/rt_sync.c)
+target_compile_definitions(keelc_rt_sync_tests PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:keel_monotonic_now_ns=keel_test_sync_monotonic_now_ns>)
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(net_tls)
 keel_add_runtime_test(http_tls)
