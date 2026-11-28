@@ -356,81 +356,86 @@ class CompileTests(unittest.TestCase):
         self.assertFalse(decision.allowed)
         self.assertEqual(decision.reason.code, "host_grant_missing")
 
-    def test_wildcard_host_requirement_intersects_cidr_deny(self):
-        manifest = authority.Manifest.from_dict(
-            {
-                "schema": authority.MANIFEST_SCHEMA,
-                "name": "wildcard_net",
-                "version": "1.0.0",
-                "capabilities": [".net"],
-                "requires": {
+    def test_host_wildcard_and_cidr_deny_agree_across_checks(self):
+        for wildcard, cidr, deny_port, host, reason in (
+            ("*", "203.0.113.0/24", 9443, "203.0.113.7", "explicit_denial"),
+            ("*.0.113.7", "203.0.113.7/32", 9443, "203.0.113.7", "explicit_denial"),
+            ("*.0.113.7", "202.0.0.0/7", 9443, "203.0.113.7", "explicit_denial"),
+            ("*.0.113.7", "203.0.113.8/29", 9443, "203.0.113.7", None),
+            ("*.0.113.7", "203.0.113.7/32", 443, "203.0.113.7", None),
+            ("*.0.113.7", "::/0", 9443, "203.0.113.7", None),
+            ("*.0.113.7", "::/0", 9443, "fe80::1%zone.0.113.7", "static_requirement_missing"),
+            ("*.00.113.7", "0.0.0.0/0", 9443, "203.00.113.7", None),
+            ("*.example.com", "0.0.0.0/0", 9443, "api.example.com", None),
+        ):
+            with self.subTest(wildcard=wildcard, cidr=cidr, deny_port=deny_port, host=host):
+                scope = {
                     "net": [
                         {
                             "actions": ["connect"],
-                            "hosts": ["*"],
+                            "hosts": [wildcard],
                             "ports": [9443],
                         }
                     ]
-                },
-            }
-        )
-        grant = grant_from(
-            {
-                "schema": authority.GRANT_SCHEMA,
-                "id": "wildcard-net-host",
-                "boundaries": ["mcp_test"],
-                "allow": {
-                    "net": [
-                        {
-                            "actions": ["connect"],
-                            "hosts": ["*"],
-                            "ports": [9443],
-                        }
-                    ]
-                },
-                "deny": [
+                }
+                manifest = authority.Manifest.from_dict(
                     {
-                        "id": "deny-cidr",
-                        "domain": "net",
-                        "actions": ["connect"],
-                        "cidrs": ["203.0.113.0/24"],
-                        "ports": [9443],
+                        "schema": authority.MANIFEST_SCHEMA,
+                        "name": "wildcard_net",
+                        "version": "1.0.0",
+                        "capabilities": [".net"],
+                        "requires": scope,
                     }
-                ],
-            }
-        )
-        graph = authority.PackageGraph(
-            manifest.name, {manifest.name: manifest}
-        )
-        result = authority.compile_check(graph, grant, "mcp_test")
-        self.assertFalse(result.ok)
-        self.assertIn(
-            "explicit_denial",
-            {
-                issue.code
-                for issue in result.issues
-                if issue.capability is not None
-            },
-        )
-
-        decision = authority.evaluate_request(
-            {
-                "schema": authority.REQUEST_SCHEMA,
-                "boundary": "mcp_test",
-                "package": manifest.name,
-                "domain": "net",
-                "action": "connect",
-                "resource": {
-                    "type": "host",
-                    "host": "203.0.113.7",
-                    "port": 9443,
-                },
-            },
-            manifest,
-            grant,
-        )
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason.code, "explicit_denial")
+                )
+                graph = authority.PackageGraph(manifest.name, {manifest.name: manifest})
+                requested_data = {
+                    "schema": authority.GRANT_SCHEMA,
+                    "id": "requested-wildcard-net",
+                    "boundaries": ["mcp_test"],
+                    "allow": scope,
+                }
+                grant = grant_from(
+                    {
+                        **requested_data,
+                        "id": "wildcard-net-host",
+                        "deny": [
+                            {
+                                "id": "deny-cidr",
+                                "domain": "net",
+                                "actions": ["connect"],
+                                "cidrs": [cidr],
+                                "ports": [deny_port],
+                            }
+                        ],
+                    }
+                )
+                decision = authority.evaluate_request(
+                    {
+                        "schema": authority.REQUEST_SCHEMA,
+                        "boundary": "mcp_test",
+                        "package": manifest.name,
+                        "domain": "net",
+                        "action": "connect",
+                        "resource": {"type": "host", "host": host, "port": 9443},
+                    },
+                    manifest,
+                    grant,
+                )
+                compiled = authority.compile_check(graph, grant, "mcp_test")
+                delegated = authority.delegate_grant(
+                    grant, grant_from(requested_data), "mcp_test"
+                )
+                self.assertEqual(decision.allowed, reason is None)
+                if reason is not None:
+                    self.assertEqual(decision.reason.code, reason)
+                denied = reason == "explicit_denial"
+                self.assertEqual(compiled.ok, not denied)
+                self.assertEqual(delegated.allowed, not denied)
+                if denied:
+                    self.assertEqual(
+                        [issue.code for issue in compiled.issues], ["explicit_denial"]
+                    )
+                    self.assertEqual(delegated.reason.code, "explicit_denial")
 
 
 class RequestMatrixTests(unittest.TestCase):

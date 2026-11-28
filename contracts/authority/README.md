@@ -57,8 +57,9 @@ and fail-closed:
 
 The effective authority is always an allow-set minus explicit denies. A deny
 intersects both concrete requests and broad requirements; it is never bypassed
-by a wider allow. A wildcard host selector intersects a CIDR deny when their
-ports match.
+by a wider allow. At the same port, `*` intersects every CIDR. A single-label
+host wildcard intersects an IPv4 CIDR if an address in that CIDR matches the
+wildcard's suffix, as `203.0.113.7` matches `*.0.113.7`.
 
 ## `kovar.mod` declarations
 

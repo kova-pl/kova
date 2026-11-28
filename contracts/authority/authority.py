@@ -279,7 +279,7 @@ def _host_covers(parent: str, child: str) -> bool:
         if not child.endswith(suffix):
             return False
         label = child[: -len(suffix)]
-        return bool(label) and "." not in label
+        return _DNS_LABEL_RE.fullmatch(label) is not None
     return parent == child
 
 
@@ -290,11 +290,17 @@ def _host_intersects(left: str, right: str) -> bool:
 def _host_network_intersects(host: str, network: str) -> bool:
     if host == "*":
         return True
-    if host.startswith("*."):
-        return False
     try:
-        address = ipaddress.ip_address(host)
-        return address in ipaddress.ip_network(network)
+        subnet = ipaddress.ip_network(network)
+        if host.startswith("*."):
+            if subnet.version != 4:
+                return False
+            # A numeric suffix fixes the last three octets. The subnet
+            # either fixes the first octet or includes its entire /8.
+            first_octet = subnet.network_address.packed[0]
+            address = ipaddress.IPv4Address(f"{first_octet}{host[1:]}")
+            return address in subnet and _host_covers(host, str(address))
+        return ipaddress.ip_address(host) in subnet
     except ValueError:
         return False
 
