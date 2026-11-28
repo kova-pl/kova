@@ -640,6 +640,49 @@ fn gov_error(message: String) -> i64 {
     return 2
 }
 
+fn gov_semantic_location(entry: String, issue: String) -> String {
+    if driver_file_kind(entry) != 2 { return lint_location(issue, entry) }
+    let reported = driver_json_string(issue, "file")
+    let mut path = entry
+    if !str_eq(reported, "") {
+        if str_starts_with(reported, "/") || has_drive_root(reported) { path = reported }
+        else {
+            let direct = path_join(entry, reported)
+            let source = path_join(path_join(entry, "src"), reported)
+            path = if driver_file_kind(source) == 1 { source } else { direct }
+        }
+    }
+    return path ++ ":" ++ i64_text(driver_json_int(issue, "line", 1)) ++ ":" ++
+        i64_text(driver_json_int(issue, "col", 1))
+}
+
+fn gov_semantic_check(entry: String, findings: i64) {
+    let report = driver_snapshot(entry)
+    let before = svec_len(findings)
+    let size = str_len(report.out)
+    let mut first = 0
+    while first < size {
+        let newline = driver_find(report.out, "\n", first)
+        let end = if newline < 0 { size } else { newline }
+        let rows = driver_json_array(driver_json_raw(str_slice(report.out, first, end), "diagnostics"))
+        first = end + 1
+        let mut i = 0
+        while i < svec_len(rows) {
+            let issue = svec_get(rows, i)
+            i += 1
+            if str_eq(driver_json_string(issue, "severity"), "error") {
+                gov_finding(findings, driver_json_string(issue, "code"), gov_semantic_location(entry, issue),
+                    driver_json_string(issue, "message"))
+            }
+        }
+    }
+    if report.status != 0 && svec_len(findings) == before {
+        let error = driver_trim(report.err)
+        let detail = if str_eq(error, "") { "compiler exited with status " ++ i64_text(report.status) } else { error }
+        gov_finding(findings, "E0151", entry, "semantic governance check failed: " ++ detail)
+    }
+}
+
 fn driver_gov(args: i64) -> i64 {
     let mut base = driver_env_or("KOVAR_CI_GOVERNANCE_BASE", driver_env("GITHUB_BASE_SHA"))
     if str_eq(base, "") {
@@ -715,26 +758,22 @@ fn driver_gov(args: i64) -> i64 {
     let package_root = lint_root(path_join(directory, "_entry"))
     gov_read_policy(path_join(package_root, "kovar.mod"), findings)
     gov_read_policy(path_join(package_root, "kovar.lock"), findings)
-    let mut work = directory
-    while true {
-        let manifest = path_join(work, "kovar.work")
-        if driver_file_kind(manifest) == 1 { gov_read_policy(manifest, findings); break }
-        let parent = path_dirname(work)
-        if str_eq(parent, work) { break }
-        work = parent
-    }
+    let work = gov_workspace_root(entry)
+    if !str_eq(work, "") { gov_read_policy(path_join(work, "kovar.work"), findings) }
     if driver_source(entry) {
-        let report = driver_snapshot(entry)
-        let rows = driver_json_array(driver_json_raw(report.out, "diagnostics"))
+        gov_semantic_check(entry, findings)
+    } else if !str_eq(work, "") && str_len(work) >= str_len(package_root) {
+        let members = gov_workspace_members(work, findings)
         i = 0
-        while i < svec_len(rows) {
-            let issue = svec_get(rows, i)
+        while i < svec_len(members) {
+            let member = svec_get(members, i)
             i += 1
-            if str_eq(driver_json_string(issue, "severity"), "error") {
-                gov_finding(findings, driver_json_string(issue, "code"), lint_location(issue, entry), driver_json_string(issue, "message"))
+            if str_eq(member, directory) || str_starts_with(member, path_join(directory, "")) {
+                gov_semantic_check(member, findings)
             }
         }
-        if report.status != 0 && svec_len(rows) == 0 { return gov_error("semantic governance check failed: " ++ driver_trim(report.err)) }
+    } else if explicit || !str_eq(gov_project_manifest(package_root), "") {
+        gov_semantic_check(if driver_file_kind(entry) == 2 { package_root } else { entry }, findings)
     }
     if str_eq(diff, "") && str_eq(base, "") && svec_len(findings) == 0 {
         return gov_error("governance base is required on a clean checkout; pass --governance-base=<ref> or set KOVAR_CI_GOVERNANCE_BASE")
