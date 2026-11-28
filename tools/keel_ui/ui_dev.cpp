@@ -17,6 +17,10 @@ namespace keel::ui_tool {
 namespace fs = std::filesystem;
 namespace {
 
+// Stage 1 matches this filter against both the legacy builtin and the x.ui schema.
+// The lowerer checks the resolved identity before treating a function as a view.
+constexpr std::string_view view_filter = "view";
+
 volatile std::sig_atomic_t stop_requested = 0;
 
 void request_stop(int) { stop_requested = 1; }
@@ -37,7 +41,7 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
                                           const std::vector<fs::path>& changed = {}) {
     std::map<uint64_t, dev::DevViewInput> views;
     for (const auto& entry : entries) {
-        const auto checked = worker.check(entry, analysis, "x.ui.view", overlays, changed);
+        const auto checked = worker.check(entry, analysis, view_filter, overlays, changed);
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
@@ -70,7 +74,7 @@ fs::path project_entry(const KeelcClient& client, const fs::path& workspace,
 
     // A build script can choose a nonstandard entry. Ask keelc to resolve it,
     // then locate the entry by the filename and digest in the analysis export.
-    const auto checked = client.check(workspace, analysis, {}, "x.ui.view");
+    const auto checked = client.check(workspace, analysis, {}, view_filter);
     if (checked.status != 0 || !fs::is_regular_file(analysis)) return workspace;
     const auto bytes = read_file(analysis);
     const auto document = sema::JsonReader(bytes).read();
