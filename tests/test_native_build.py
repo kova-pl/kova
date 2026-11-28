@@ -180,6 +180,28 @@ test "native source on test artifact" {
     run([compiler, "test", root], work, env)
 
 
+def test_command_only_install(work, env):
+    root = work / "command_install"
+    write(root / "keel.mod", '.{ name: "command_install", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let command = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let output = command.add_output_file("payload.txt")
+    b.add_install_file(output, "share/payload.txt")
+}}
+""")
+    write(root / "generate.py", """
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text(Path("input.txt").read_text())
+""")
+    installed = root / "keel-out/share/payload.txt"
+    for payload in ["first build\n", "second build\n"]:
+        write(root / "input.txt", payload)
+        run([compiler, "build", root], work, env)
+        assert installed.read_text() == payload
+
+
 def test_shared_test_root(work, env):
     root = work / "shared_test_root"
     write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
@@ -240,5 +262,6 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    test_command_only_install(work, env)
     test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)

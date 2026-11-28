@@ -134,7 +134,7 @@ std::vector<fs::path> runtime_includes() {
 }
 
 void generate_inputs(const fs::path& root, const fs::path& generated, const build::StepDag& dag,
-                     build::StepId artifact, std::set<build::StepId>& completed) {
+                     build::StepId artifact, std::set<build::StepId>& completed, bool install = false) {
     for (const auto id : dag.prune_and_schedule(artifact)) {
         const auto& node = dag.steps()[id];
         if (!completed.insert(id).second) continue;
@@ -163,6 +163,11 @@ void generate_inputs(const fs::path& root, const fs::path& generated, const buil
                 if (!fs::is_regular_file(generated / output))
                     throw std::runtime_error(node.name + " did not produce " + output);
             }
+        } else if (install && node.kind == build::StepKind::Install) {
+            const auto source = input_path(root, generated, node.inputs.front());
+            const auto output = root / node.output_path;
+            fs::create_directories(output.parent_path());
+            fs::copy_file(source, output, fs::copy_options::overwrite_existing);
         }
     }
 }
@@ -412,7 +417,7 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
 void run_build_commands(const fs::path& root, const build::StepDag& dag, build::StepId target) {
     NativeScratch scratch(fs::absolute(root) / ".keel-cache/native");
     std::set<build::StepId> completed;
-    generate_inputs(fs::absolute(root), scratch.path, dag, target, completed);
+    generate_inputs(fs::absolute(root), scratch.path, dag, target, completed, true);
 }
 
 }  // namespace keel::driver
