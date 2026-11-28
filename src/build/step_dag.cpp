@@ -1,6 +1,7 @@
 #include "keel/build/step_dag.hpp"
 
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -1179,6 +1180,7 @@ constexpr std::string_view kRecordHeaderV2 = "keel.action.v2";
 constexpr std::string_view kRecordHeaderV3 = "keel.action.v3";
 constexpr std::string_view kEarlyRecordHeader = "keel.early.v1";
 constexpr std::string_view kUsedSymbolsMarker = "@used-symbols";
+constexpr auto kRecordMode = fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read;
 constexpr std::string_view kStatIndexHeader = "stat-index.v1";
 constexpr std::string_view kStepDagSnapshot = "step_dag.v1";
 
@@ -1249,14 +1251,38 @@ bool load_cache_file(const fs::path& path, size_t limit, std::string& out) {
     return true;
 }
 
+bool load_cache_or_base(const fs::path& path, size_t limit, std::string& out) {
+    if (load_cache_file(path, limit, out)) return true;
+    // Cache records and artifacts use a three-component shard path.
+    const auto entry = path.parent_path().parent_path().filename() / path.parent_path().filename() /
+                       path.filename();
+    if (const auto bytes = find_base_cache_entry(entry.generic_string()); bytes && bytes->size() <= limit) {
+        out.assign(*bytes);
+        return true;
+    }
+    return false;
+}
+
 bool read_cas(const GlobalCacheLayout& layout, std::string_view digest, std::string& out) {
     if (!valid_digest(digest)) return false;
-    std::string bytes;
-    if (!load_cache_file(layout.cas_path(digest), kCasBlobLimit, bytes) || blake3_hex(bytes) != digest) {
-        return false;
+    const auto path = layout.cas_path(digest);
+    try {
+        const MappedCacheFile mapping(path);
+        const auto bytes = mapping.bytes();
+        if (bytes.size() <= kCasBlobLimit && blake3_hex(bytes) == digest) {
+            out.assign(bytes);
+            return true;
+        }
+    } catch (const std::exception&) {
+        // Continue with the read-only cache tiers.
     }
-    out = std::move(bytes);
-    return true;
+    const auto relative = path.lexically_relative(layout.root()).generic_string();
+    if (const auto bytes = find_base_cache_entry(relative);
+        bytes && bytes->size() <= kCasBlobLimit && blake3_hex(*bytes) == digest) {
+        out.assign(*bytes);
+        return true;
+    }
+    return false;
 }
 
 void make_writable(const fs::path& path) noexcept {
@@ -1389,7 +1415,7 @@ bool declared_outputs(const BuildStep& step, const CachedActionResult& result) {
 
 bool load_action(const fs::path& path, CachedActionResult& result) {
     std::string record;
-    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    if (!load_cache_or_base(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
     std::istringstream input(std::move(record));
     std::string line;
     if (!std::getline(input, line)) return false;
@@ -1551,7 +1577,7 @@ std::string render_early_record(const std::string& previous_action_key,
 bool parse_early_record(const fs::path& path, std::string& previous_action_key,
                         std::map<std::string, HostBmeta>& upstreams) {
     std::string record;
-    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    if (!load_cache_or_base(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
     std::istringstream input(std::move(record));
     std::string line;
     if (!std::getline(input, line) || line != kEarlyRecordHeader) return false;
@@ -1775,10 +1801,10 @@ bool ActionCache::try_early_cutoff(const BuildStep& step, const ActionSpec& spec
     // the early index forward so later runs hit the exact record directly.
     CachedActionResult result = prior;
     try {
-        publish_cache_file(action_path, render_action_record(result), false);
+        publish_cache_file(action_path, render_action_record(result), false, kRecordMode);
         publish_cache_file(
             early_path,
-            render_early_record(action_path.filename().string(), spec.upstreams), false);
+            render_early_record(action_path.filename().string(), spec.upstreams), false, kRecordMode);
     } catch (const std::exception&) {
         return false;
     }
@@ -1980,15 +2006,16 @@ bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
 
         lock.lock();
         const auto save_blob = [&](const std::string& digest, std::string_view bytes) {
-            std::string previous;
-            if (!read_cas(layout, digest, previous)) publish_cache_file(layout.cas_path(digest), bytes);
+            const auto path = layout.cas_path(digest);
+            std::error_code error;
+            if (!fs::is_regular_file(fs::symlink_status(path, error))) publish_cache_file(path, bytes);
         };
         for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
         if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
         if (cacheable) {
-            publish_cache_file(action, record, false);
+            publish_cache_file(action, record, false, kRecordMode);
             if (!spec.upstreams.empty())
-                publish_cache_file(early, render_early_record(key, spec.upstreams), false);
+                publish_cache_file(early, render_early_record(key, spec.upstreams), false, kRecordMode);
         }
         out = std::move(result);
         return true;
@@ -2107,7 +2134,7 @@ std::filesystem::path GlobalCacheLayout::kir_manifest_path(std::string_view key)
 std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
     constexpr size_t row_size = 65;  // 64 hex digits and a newline
     std::string bytes;
-    if (!load_cache_file(path, kActionRecordLimit, bytes) ||
+    if (!load_cache_or_base(path, kActionRecordLimit, bytes) ||
         bytes.size() < 2 * row_size || bytes.size() % row_size != 0 ||
         bytes[64] != '\n' ||
         bytes.compare(0, 64, blake3_hex(path.filename().string() + bytes.substr(row_size))) != 0) {
@@ -2671,7 +2698,12 @@ bool verify_cas(const std::filesystem::path& global_root, const CachedActionResu
             }
             return true;
         }
-        return stat_size_matches(layout.cas_path(digest), size, error);
+        const auto path = layout.cas_path(digest);
+        if (stat_size_matches(path, size, error)) return true;
+        std::string bytes;
+        if (!read_cas(layout, digest, bytes) || (size && bytes.size() != *size)) return false;
+        error.clear();
+        return true;
     };
     if (result.public_bmeta && !check(*result.public_bmeta, result.public_bmeta_size)) return false;
     for (const auto& [name, digest] : result.artifacts) {
@@ -2776,6 +2808,7 @@ namespace {
 struct CacheCliArguments {
     std::string command;
     bool json = false;
+    fs::path output;
     std::optional<fs::path> global;
     std::optional<fs::path> local;
     fs::path project{"."};
@@ -2807,7 +2840,7 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
         const std::string_view arg(argv[i]);
         if (arg == "cache") continue;
         std::string value;
-        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean") {
+        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean" || arg == "seal") {
             if (!out.command.empty() && out.command != arg) {
                 error = "conflicting cache subcommands";
                 return false;
@@ -2842,6 +2875,8 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
                 error = "invalid --max-age";
                 return false;
             }
+        } else if (out.command == "seal" && out.output.empty() && !arg.empty() && arg.front() != '-') {
+            out.output = fs::path(arg);
         } else if (!arg.empty() && arg.front() == '-') {
             error = "unknown cache option " + std::string(arg);
             return false;
@@ -2866,6 +2901,20 @@ int run_cache_cli(int argc, char** argv) {
     roots.global = zones.hot_exec;
     roots.local = zones.local_cache;
     const GlobalCacheLayout layout(roots.global);
+
+    if (args.command == "seal") {
+        if (args.output.empty()) {
+            std::cerr << "usage: keelc cache seal <out.kpk>\n";
+            return 2;
+        }
+        try {
+            seal_cache_pack(zones, args.output);
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << "keelc cache: " << failure.what() << '\n';
+            return 1;
+        }
+    }
 
     if (args.command == "info") {
         const auto info = inspect_global_cache(roots.global, roots.local);

@@ -38,7 +38,8 @@ private:
 };
 
 [[nodiscard]] std::string cache_random_suffix();
-void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true);
+void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true,
+                        std::filesystem::perms mode = std::filesystem::perms::unknown);
 
 // Deliver a completed artifact via a single sequential copy with atomic visibility.
 [[nodiscard]] uint64_t deliver_cache_file(const std::filesystem::path& source,

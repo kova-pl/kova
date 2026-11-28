@@ -91,6 +91,11 @@ CacheTempFile::~CacheTempFile() {
     if (fd_ >= 0) ::close(fd_);
 #endif
     std::error_code ignored;
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path_.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(path_.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+#endif
     fs::remove(path_, ignored);
 }
 
@@ -112,10 +117,20 @@ void CacheTempFile::write(std::string_view bytes) {
 
 bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perms mode) {
 #ifdef _WIN32
-    (void)mode;
     if (!FlushFileBuffers(handle_)) file_error(path_, "flush cache temporary file");
     const auto handle = std::exchange(handle_, nullptr);
     if (!CloseHandle(handle)) file_error(path_, "close cache temporary file");
+    const bool readonly = immutable || (mode != fs::perms::unknown &&
+        (mode & fs::perms::owner_write) == fs::perms::none);
+    if (readonly && !SetFileAttributesW(path_.c_str(), FILE_ATTRIBUTE_READONLY))
+        file_error(path_, "set cache file permissions");
+    if (!immutable) {
+        // Windows treats the read-only attribute as a restriction on replacement.
+        // Mutable records can still be exchanged atomically.
+        const auto previous = GetFileAttributesW(destination.c_str());
+        if (previous != INVALID_FILE_ATTRIBUTES && (previous & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(destination.c_str(), previous & ~FILE_ATTRIBUTE_READONLY);
+    }
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (immutable ? 0 : MOVEFILE_REPLACE_EXISTING);
     if (MoveFileExW(path_.c_str(), destination.c_str(), flags)) return true;
 #else
@@ -147,10 +162,10 @@ bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perm
     file_error(destination, "publish cache file");
 }
 
-void publish_cache_file(const fs::path& path, std::string_view bytes, bool immutable) {
+void publish_cache_file(const fs::path& path, std::string_view bytes, bool immutable, fs::perms mode) {
     CacheTempFile temp(path);
     temp.write(bytes);
-    temp.commit(path, immutable);
+    temp.commit(path, immutable, mode);
 }
 
 uint64_t deliver_cache_file(const fs::path& source, const fs::path& destination) {

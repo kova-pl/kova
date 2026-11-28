@@ -20,6 +20,7 @@
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -373,7 +374,7 @@ void print_usage(std::ostream& out) {
         << "                [--ack <finding_id> --reason \"...\"] [--ack-all --reason \"...\"]\n"
         << "                [--update-baseline] [--show-acked]\n"
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
-        << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
+        << "  keelc cache   [info|gc|verify|clean|seal] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
@@ -3328,13 +3329,22 @@ std::filesystem::path frontend_blob_path(const std::filesystem::path& root,
         (std::string(digest) + std::string(extension));
 }
 
+std::string read_frontend_cache_file(const fs::path& root, const fs::path& path, uint64_t limit) {
+    auto bytes = read_binary_file(path, limit);
+    if (bytes.empty()) {
+        const auto base = build::find_base_cache_entry(path.lexically_relative(root).generic_string());
+        if (base && base->size() <= limit) bytes.assign(*base);
+    }
+    return bytes;
+}
+
 bool load_frontend_entry(const std::filesystem::path& root, const std::string& key,
                          FrontendCacheEntry& entry) {
     std::string error;
-    const auto manifest = read_binary_file(frontend_entry_path(root, key), 128ull * 1024 * 1024);
+    const auto manifest = read_frontend_cache_file(root, frontend_entry_path(root, key), 128ull * 1024 * 1024);
     if (manifest.empty() || !parse_frontend_manifest(manifest, entry, error)) return false;
     if (entry.key != key || entry.kir_digest.size() != 64) return false;
-    entry.kir = read_binary_file(
+    entry.kir = read_frontend_cache_file(root,
         frontend_blob_path(root, "kir", entry.kir_digest, ".kir"), 512ull * 1024 * 1024);
     return !entry.kir.empty() && build::blake3_hex(entry.kir) == entry.kir_digest;
 }
@@ -4063,7 +4073,7 @@ bool read_frontend_bmeta(const std::filesystem::path& root, std::string_view dig
                          std::string& json) {
     if (digest.size() != 64) return false;
     const auto bytes =
-        read_binary_file(frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
+        read_frontend_cache_file(root, frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
     if (bytes.empty() || build::blake3_hex(bytes) != digest) return false;
     build::HostBmeta meta;
     std::string error;

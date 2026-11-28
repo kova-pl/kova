@@ -5,6 +5,7 @@
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
@@ -8939,7 +8940,7 @@ public:
         const auto path = layout_.cgu_object_path(key);
         const auto digests = build::read_cgu_cache_index(digest_path_for(key));
         const size_t count = split_dwarf_ ? 2 : 1;
-        if (digests.size() != count && digests.size() != 2 * count) return std::nullopt;
+        if (digests.size() != count && digests.size() != 2 * count) return lookup_base(key);
         const auto valid = [&](const auto& artifact, size_t i, bool allow_empty) {
             if (digests.size() == 2 * count && cgu_stat_digest(artifact) != digests[count + i])
                 return false;
@@ -8947,7 +8948,7 @@ public:
                 cache_file_digest(artifact, allow_empty) == digests[i];
         };
         if (!valid(path, 0, false) || (split_dwarf_ && !valid(dwo_path_for(key), 1, true)))
-            return std::nullopt;
+            return lookup_base(key);
         return path;
     }
 
@@ -9000,6 +9001,37 @@ public:
     }
 
 private:
+    [[nodiscard]] std::optional<std::filesystem::path> lookup_base(const std::string& key) const {
+        if (zones_.read_only_base_dirs.empty()) return std::nullopt;
+        const auto object = layout_.cgu_object_path(key);
+        const auto dwo = dwo_path_for(key);
+        const auto find = [&](const auto& path) {
+            return build::find_base_cache_entry(path.lexically_relative(layout_.root()).generic_string(),
+                                                zones_.read_only_base_dirs);
+        };
+        const auto object_bytes = find(object);
+        if (!object_bytes || object_bytes->empty()) return std::nullopt;
+        const auto dwo_bytes = split_dwarf_ ? find(dwo) : std::optional<std::string_view>{};
+        if (split_dwarf_ && !dwo_bytes) return std::nullopt;
+        try {
+            std::vector<std::string> digests{kir_cache_digest(*object_bytes)};
+            if (dwo_bytes) digests.push_back(kir_cache_digest(*dwo_bytes));
+            const auto hydrate = [&](const auto& path, std::string_view bytes) {
+                build::CacheTempFile temp(path);
+                temp.write(bytes);
+                digests.push_back(cgu_stat_digest(temp.path()));
+                temp.commit(path, false);
+                build::cache_io_stats().sequential_bytes += bytes.size();
+            };
+            hydrate(object, *object_bytes);
+            if (dwo_bytes) hydrate(dwo, *dwo_bytes);
+            build::write_cgu_cache_index(digest_path_for(key), digests);
+            return object;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     [[nodiscard]] std::filesystem::path digest_path_for(std::string_view key) const {
         auto path = layout_.cgu_object_path(key);
         path += ".digests";
