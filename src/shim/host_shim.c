@@ -44,6 +44,42 @@
 #define KEEL_HOST_TLS _Thread_local
 #endif
 
+const char* keel_host_executable_suffix(void) {
+#if defined(_WIN32)
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+const char* keel_host_os(void) {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+const char* keel_host_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#else
+    return "x86_64";
+#endif
+}
+
+static KEEL_HOST_TLS int64_t stage1_pointer_width = 64;
+
+int64_t keel_host_pointer_width(void) { return stage1_pointer_width; }
+
+int64_t keel_host_set_pointer_width(int64_t width) {
+    int64_t previous = stage1_pointer_width;
+    stage1_pointer_width = width;
+    return previous;
+}
+
 static KEEL_HOST_TLS char host_error[512];
 
 static void set_error_detail(const char* context, const char* detail) {

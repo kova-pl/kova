@@ -590,7 +590,7 @@ set(_keel_host_driver_sources
     src/driver/governance_tool.cpp
 )
 add_library(keel_host_driver STATIC ${_keel_host_driver_sources})
-target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs)
+target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs keel_host_shim)
 
 if(APPLE)
     target_compile_definitions(keel_host_driver PRIVATE

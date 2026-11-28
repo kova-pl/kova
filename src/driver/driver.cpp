@@ -3524,42 +3524,6 @@ extern "C" const char* keel_host_frontend_stat(const char* name) {
     return result.c_str();
 }
 
-extern "C" const char* keel_host_executable_suffix() {
-#if defined(_WIN32)
-    return ".exe";
-#else
-    return "";
-#endif
-}
-
-// Legacy Stage-1 layout helpers lack a CompilerState parameter. Bind their
-// pointer width for the current compiler invocation on this thread.
-static thread_local int64_t stage1_pointer_width = 64;
-
-extern "C" int64_t keel_host_pointer_width() { return stage1_pointer_width; }
-
-extern "C" int64_t keel_host_set_pointer_width(int64_t width) {
-    return std::exchange(stage1_pointer_width, width);
-}
-
-extern "C" const char* keel_host_os() {
-#if defined(_WIN32)
-    return "windows";
-#elif defined(__APPLE__)
-    return "macos";
-#else
-    return "linux";
-#endif
-}
-
-extern "C" const char* keel_host_arch() {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return "aarch64";
-#else
-    return "x86_64";
-#endif
-}
-
 extern "C" int64_t keel_host_create_output_directory(const char* path) {
     std::error_code error;
     fs::create_directories(fs::path(path).parent_path(), error);

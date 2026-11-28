@@ -81,6 +81,14 @@ uint64_t keel_host_monotonic_ns(void);
 /* Returns 1 for a terminal, 0 otherwise, and -1 on an error. */
 int64_t keel_host_isatty(int64_t handle);
 
+const char* keel_host_executable_suffix(void);
+const char* keel_host_os(void);
+const char* keel_host_arch(void);
+/* Legacy pointer-sized scalar helpers bind the target width on the compiler
+ * thread. The setter returns the previous width so callers can restore it. */
+int64_t keel_host_pointer_width(void);
+int64_t keel_host_set_pointer_width(int64_t width);
+
 #ifdef __cplusplus
 }
 #endif

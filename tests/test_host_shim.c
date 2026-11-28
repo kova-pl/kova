@@ -483,6 +483,17 @@ int main(int argc, char** argv) {
         return child_mode(argc, argv);
     }
 
+    check(keel_host_os()[0] != '\0', "host OS is available");
+    check(keel_host_arch()[0] != '\0', "host architecture is available");
+#if defined(_WIN32)
+    check(strcmp(keel_host_executable_suffix(), ".exe") == 0, "Windows executable suffix");
+#else
+    check(keel_host_executable_suffix()[0] == '\0', "Unix executable suffix");
+#endif
+    check(keel_host_set_pointer_width(32) == 64, "compiler starts with the native pointer width");
+    check(keel_host_pointer_width() == 32, "compiler can select a 32-bit target");
+    check(keel_host_set_pointer_width(64) == 32, "compiler can restore its pointer width");
+
     char initial_cwd[1024];
     uint64_t initial_length = 0;
     check(keel_host_getcwd(initial_cwd, sizeof(initial_cwd), &initial_length) == 0,
