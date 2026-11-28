@@ -30,6 +30,7 @@ struct AnalysisIndex {
     nominal_names: i64,
     declarations: i64,
     bodies: i64,
+    effect_proofs: i64,
     symbols: i64,
     symbol_index: i64,
     aliases: i64,
@@ -68,7 +69,7 @@ fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
     let index = AnalysisIndex {
         files: sym_index_new(), used_files: ivec_new(), used_packages: sym_index_new(),
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
-        declarations: sym_index_new(), bodies: sym_index_new(),
+        declarations: sym_index_new(), bodies: sym_index_new(), effect_proofs: ivec_new(),
         symbols: svec_new(), symbol_index: sym_index_new(),
         aliases: ivec_new(), alias_index: sym_index_new(), aggregate_origins: sym_index_new(),
     }
@@ -98,6 +99,7 @@ fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
         i += 1
     }
     analysis_index_bodies(index.bodies, kir)
+    analysis_compute_effect_proofs(st, index)
     return index
 }
 
@@ -387,12 +389,79 @@ fn analysis_may_suspend(st: CompilerState, id: i64) -> bool {
     return id >= 0 && (contains_number(st.suspend_roots, id) || is_suspend_primitive(svec_get(st.fn_names, id)))
 }
 
+fn analysis_checked_function(st: CompilerState, index: AnalysisIndex, id: i64) -> bool {
+    if id < 0 || id >= svec_len(st.fn_names) { return false }
+    let pos = ivec_get(st.fn_positions, id)
+    if pos < 0 || is_extern_c(ivec_get(st.fn_flags, id)) { return false }
+    return sym_index_find(index.bodies, svec_get(st.fn_names, id)) >= 0
+}
+
+fn analysis_declared_effect_bits(flags: i64) -> i64 {
+    let mut bits = 0
+    if has_decl_flag(flags, 32) { bits += 32 }
+    if has_decl_flag(flags, 64) { bits += 64 }
+    if has_decl_flag(flags, 128) { bits += 128 }
+    return bits
+}
+
+fn analysis_effect_dependency(st: CompilerState, index: AnalysisIndex, id: i64, proof: i64) -> i64 {
+    let sites = analysis_sites(st, id)
+    let mut result = proof
+    let mut i = 0
+    while i < ivec_len(sites) {
+        let site = st.analysis_sites.index_get(ivec_get(sites, i))
+        if site.kind == ANALYSIS_CALL {
+            let callee = site.target
+            result = if callee < 0 || callee >= ivec_len(index.effect_proofs) {
+                0
+            } else {
+                result & ivec_get(index.effect_proofs, callee)
+            }
+        } else if site.kind == ANALYSIS_INDIRECT || site.kind == ANALYSIS_CLOSURE ||
+            site.kind == ANALYSIS_DYN {
+            return 0
+        }
+        i += 1
+    }
+    return result
+}
+
+fn analysis_compute_effect_proofs(st: CompilerState, index: AnalysisIndex) {
+    let proofs = index.effect_proofs
+    let mut i = 0
+    while i < svec_len(st.fn_names) {
+        let proof = if analysis_checked_function(st, index, i) {
+            analysis_declared_effect_bits(ivec_get(st.fn_flags, i))
+        } else {
+            0
+        }
+        let _entry = ivec_push(proofs, proof)
+        i += 1
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        i = 0
+        while i < ivec_len(proofs) {
+            let proof = ivec_get(proofs, i)
+            if proof != 0 {
+                let next = analysis_effect_dependency(st, index, i, proof)
+                if next != proof {
+                    ivec_set(proofs, i, next)
+                    changed = true
+                }
+            }
+            i += 1
+        }
+    }
+}
+
 fn analysis_effect_proof(st: CompilerState, subject: i64, name: String, verified: bool) -> String {
     let declared = subject >= 0 && annotation_named(st, subject, name) != 0
     return "{\"declared\":" ++ bmeta_bool(declared) ++ ",\"verified\":" ++ bmeta_bool(verified) ++ "}"
 }
 
-fn analysis_effects(st: CompilerState, subject: i64, flags: i64, checked: bool, suspends: bool,
+fn analysis_effects(st: CompilerState, subject: i64, flags: i64, proof: i64, suspends: bool,
                     loops: i64, blocks: i64, ffi: i64) -> String {
     let pure = has_decl_flag(flags, 32)
     let no_alloc = has_decl_flag(flags, 64)
@@ -401,9 +470,9 @@ fn analysis_effects(st: CompilerState, subject: i64, flags: i64, checked: bool, 
         ",\"no_alloc\":" ++ bmeta_bool(no_alloc) ++
         ",\"no_suspend\":" ++ bmeta_bool(no_suspend) ++
         ",\"may_suspend\":" ++ bmeta_bool(suspends) ++
-        ",\"proofs\":{\"pure\":" ++ analysis_effect_proof(st, subject, "pure", checked && pure) ++
-        ",\"no_alloc\":" ++ analysis_effect_proof(st, subject, "no_alloc", checked && no_alloc) ++
-        ",\"no_suspend\":" ++ analysis_effect_proof(st, subject, "no_suspend", checked && no_suspend && !suspends) ++ "}" ++
+        ",\"proofs\":{\"pure\":" ++ analysis_effect_proof(st, subject, "pure", has_decl_flag(proof, 32)) ++
+        ",\"no_alloc\":" ++ analysis_effect_proof(st, subject, "no_alloc", has_decl_flag(proof, 64)) ++
+        ",\"no_suspend\":" ++ analysis_effect_proof(st, subject, "no_suspend", has_decl_flag(proof, 128) && !suspends) ++ "}" ++
         ",\"has_unsafe\":" ++ bmeta_bool(svec_len(blocks) > 0) ++
         ",\"has_while\":" ++ bmeta_bool(svec_len(loops) > 0) ++
         ",\"has_extern_c\":" ++ bmeta_bool(svec_len(ffi) > 0) ++
@@ -689,9 +758,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let calls = if body { analysis_calls(st, index, id, loops, blocks, ffi) } else { "[]" }
     let refs = if body { analysis_references(st, index, id) } else { "[]" }
     if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
-    // A successful typed frontend emits a definition only after checking its
-    // body under the function's effect flags. The export filter can hide it.
-    let checked = id >= 0 && start >= 0 && !is_extern_c(flags) && sym_index_find(index.bodies, name) >= 0
+    let proof = if id >= 0 { ivec_get(index.effect_proofs, id) } else { 0 }
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
     return "{\"qualified_name\":" ++ bmeta_quote(identity) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
@@ -700,7 +767,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
         ",\"file\":" ++ bmeta_quote(svec_get(st.tok_files, pos)) ++ ",\"span\":" ++ span ++
         ",\"annotations\":" ++ analysis_annotations(st, index, subject) ++
         ",\"pub\":" ++ bmeta_bool(has_decl_flag(flags, 16)) ++ ",\"is_generic\":" ++ bmeta_bool(id < 0) ++
-        ",\"effects\":" ++ analysis_effects(st, subject, flags, checked, analysis_may_suspend(st, id), loops, blocks, ffi) ++
+        ",\"effects\":" ++ analysis_effects(st, subject, flags, proof, analysis_may_suspend(st, id), loops, blocks, ffi) ++
         ",\"params\":" ++ analysis_params(st, index, sig) ++
         ",\"return_type\":" ++ bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) ++
         ",\"return_type_alias_refs\":" ++ analysis_alias_refs(st, index, ivec_get(sig, 5), ivec_get(sig, 9)) ++
@@ -1078,7 +1145,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
             let ffi = svec_new()
             calls = analysis_calls(st, index, -2 - id, loops, blocks, ffi)
             refs = analysis_references(st, index, -2 - id)
-            effects = analysis_effects(st, -1, 0, false, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
+            effects = analysis_effects(st, -1, 0, 0, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
         }
     }
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
