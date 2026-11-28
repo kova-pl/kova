@@ -204,20 +204,39 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn remove(self, key: K) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let mut state = map_load_header(self.header.raw())
+        let state = map_load_header(self.header.raw())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
+        return Some(self.remove_bucket(state, bucket, dense))
+    }
+
+    // Remove by the current iter_get index without invoking HashKey methods.
+    // The last entry may move into index, as with remove(key).
+    pub fn remove_at(self, index: i64) -> Option[V] {
+        let state = map_load_header(self.header.raw())
+        if index < 0 || index >= state.length { return None }
+        let entry = map_entry_at[K, V](state.entries, index)
+        let bucket = self.bucket_for_entry(state, index, entry.hash)
+        return Some(self.remove_bucket(state, bucket, index))
+    }
+
+    fn bucket_for_entry(self, state: MapHeader, dense: i64, hash: i64) -> i64 {
+        let mask = state.capacity - 1
+        let mut bucket = hash & mask
+        while map_read_slot(state.slots, bucket) != dense {
+            bucket = (bucket + 1) & mask
+        }
+        return bucket
+    }
+
+    fn remove_bucket(self, mut state: MapHeader, bucket: i64, dense: i64) -> V {
         let entry = map_entry_at[K, V](state.entries, dense)
         let last = unsafe { keel_typed_buf_len(state.entries) } - 1
         if dense != last {
             let moved = map_entry_at[K, V](state.entries, last)
             map_store_entry[K, V](state.entries, dense, moved)
-            let mask = state.capacity - 1
-            let mut moved_bucket = moved.hash & mask
-            while map_read_slot(state.slots, moved_bucket) != last {
-                moved_bucket = (moved_bucket + 1) & mask
-            }
+            let moved_bucket = self.bucket_for_entry(state, last, moved.hash)
             map_write_slot(state.slots, moved_bucket, dense)
         }
         unsafe { keel_typed_buf_set_len(state.entries, last) }
@@ -228,7 +247,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             state.used = 0
         }
         map_store_header(self.header.raw(), state)
-        return Some(entry.value)
+        return entry.value
     }
 
     pub fn clear(self) -> void {
