@@ -611,6 +611,30 @@ void ring_reservation_and_release() {
     CHECK(reused.lease_id == lease.lease_id + 1);
     CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
 }
+
+void expired_lease_reclaimed_by_health() {
+    Clock clock;
+    auto cfg = config_for(clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    constexpr std::size_t slack = 1024 * 1024;
+    const auto ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    auto stub = init(cfg);
+    const auto idle = resident_memory_bytes();
+    const auto lease = open(stub, cfg, 71, 500);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+
+    // No worker events or client requests may run before the health sample.
+    clock.advance(500);
+    CHECK(keel_obs_health(stub.get(), 0) == KEEL_OBS_CLOSED);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    clock.advance(cfg.budget_window_ns);
+    const auto fresh = open(stub, cfg, 72);
+    CHECK(fresh.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+}
 #endif
 
 #ifndef _WIN32
@@ -818,6 +842,7 @@ int main() {
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
 #if defined(__APPLE__) || defined(__linux__)
         {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},
+        {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
 #endif
 #ifndef _WIN32
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},

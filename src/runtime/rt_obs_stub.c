@@ -403,6 +403,8 @@ static void trip(keel_obs_stub_t *stub, uint64_t now) {
 
 keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure) {
     const uint64_t now = obs_now(stub);
+    if (atomic_load(&stub->active_site) && now >= stub->expires)
+        retire(stub);
     const uint32_t soft = stub->config.soft_pressure;
     const uint32_t hard = stub->config.hard_pressure;
     const bool probe_exhausted = stub->probe_until &&
