@@ -44,7 +44,15 @@ static int64_t write_all(int64_t handle, const char* text) {
 }
 
 static int child_mode(int argc, char** argv) {
-    if (argc < 2 || strcmp(argv[1], "--host-shim-child") != 0) return 0;
+    if (argc < 2) return 0;
+    if (strcmp(argv[1], "--host-shim-redirect-child") == 0) {
+        if (write_all(keel_host_stdout_fd(), "stdout\n") != 0 ||
+            write_all(keel_host_stderr_fd(), "stderr\n") != 0) {
+            return 23;
+        }
+        return 0;
+    }
+    if (strcmp(argv[1], "--host-shim-child") != 0) return 0;
     char cwd[1024];
     uint64_t cwd_length = 0;
     if (keel_host_getcwd(cwd, sizeof(cwd), &cwd_length) != 0) return 20;
@@ -132,16 +140,122 @@ static void test_broken_pipe_write(void) {
     check(sigaction(SIGPIPE, &previous_action, NULL) == 0,
           "test restores the SIGPIPE action");
 }
+
+static void test_crossed_stdio_redirect(const char* executable) {
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    int saved_stdout = dup(STDOUT_FILENO);
+    int saved_stderr = dup(STDERR_FILENO);
+    int created = saved_stdout >= 0 && saved_stderr >= 0 && pipe(stdout_pipe) == 0 &&
+                  pipe(stderr_pipe) == 0;
+    check(created, "crossed-stdio test creates its pipes");
+    if (!created) {
+        if (stdout_pipe[0] >= 0) close(stdout_pipe[0]);
+        if (stdout_pipe[1] >= 0) close(stdout_pipe[1]);
+        if (stderr_pipe[0] >= 0) close(stderr_pipe[0]);
+        if (stderr_pipe[1] >= 0) close(stderr_pipe[1]);
+        if (saved_stdout >= 0) close(saved_stdout);
+        if (saved_stderr >= 0) close(saved_stderr);
+        return;
+    }
+
+    fflush(NULL);
+    int redirected = dup2(stdout_pipe[1], STDOUT_FILENO) == STDOUT_FILENO &&
+                     dup2(stderr_pipe[1], STDERR_FILENO) == STDERR_FILENO;
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+
+    const char* args[] = {executable, "--host-shim-redirect-child", NULL};
+    keel_host_spawn_opts_t options = {
+        args, NULL, NULL, KEEL_HOST_INHERIT_FD, STDERR_FILENO, STDOUT_FILENO,
+    };
+    int64_t process = redirected ? keel_host_spawn(&options) : -1;
+
+    check(dup2(saved_stdout, STDOUT_FILENO) == STDOUT_FILENO,
+          "crossed-stdio test restores stdout");
+    check(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO,
+          "crossed-stdio test restores stderr");
+    close(saved_stdout);
+    close(saved_stderr);
+
+    check(redirected, "crossed-stdio test redirects both streams");
+    check(process >= 0, "crossed-stdio spawn starts a child");
+    char stdout_output[64] = {0};
+    char stderr_output[64] = {0};
+    int64_t stdout_length =
+        process >= 0 ? read_all(stdout_pipe[0], stdout_output, sizeof(stdout_output)) : -1;
+    int64_t stderr_length =
+        process >= 0 ? read_all(stderr_pipe[0], stderr_output, sizeof(stderr_output)) : -1;
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+    int64_t exit_code = -1;
+    check(process >= 0 && keel_host_wait(process, &exit_code) == 0,
+          "crossed-stdio wait reaps the child");
+    check(exit_code == 0, "crossed-stdio child exits successfully");
+    check(stdout_length >= 0 && strcmp(stdout_output, "stderr\n") == 0,
+          "stdout source survives a crossed stderr redirect");
+    check(stderr_length >= 0 && strcmp(stderr_output, "stdout\n") == 0,
+          "stderr source survives a crossed stdout redirect");
+}
+
+static void test_relative_path_from_cwd(const char* executable, const char* root) {
+    char bin_dir[1200];
+    char probe_path[1200];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/path-bin", root);
+    snprintf(probe_path, sizeof(probe_path), "%s/keel-host-shim-path-child", bin_dir);
+    check(keel_host_mkdir_p(bin_dir) == 0, "PATH test creates a child-relative bin directory");
+    int linked = symlink(executable, probe_path) == 0;
+    check(linked, "PATH test links the child executable");
+    if (!linked) {
+        (void)keel_host_rmdir(bin_dir);
+        return;
+    }
+
+    int64_t pipe_read = -1;
+    int64_t pipe_write = -1;
+    check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "PATH test creates an output pipe");
+    const char* args[] = {
+        "keel-host-shim-path-child", "--host-shim-child", "from-relative-path", NULL,
+    };
+    const char* environment[] = {"PATH=path-bin", NULL};
+    keel_host_spawn_opts_t options = {
+        args, environment, root, KEEL_HOST_INHERIT_FD, pipe_write, KEEL_HOST_INHERIT_FD,
+    };
+    int64_t process = pipe_write >= 0 ? keel_host_spawn(&options) : -1;
+    check(process >= 0, "PATH test spawns a bare executable name");
+    if (pipe_write >= 0) check(keel_host_close(pipe_write) == 0, "PATH test closes its writer");
+    char output[4096] = {0};
+    int64_t output_length =
+        process >= 0 && pipe_read >= 0 ? read_all(pipe_read, output, sizeof(output)) : -1;
+    if (pipe_read >= 0) check(keel_host_close(pipe_read) == 0, "PATH test closes its reader");
+    int64_t exit_code = -1;
+    check(process >= 0 && keel_host_wait(process, &exit_code) == 0, "PATH test reaps the child");
+    check(exit_code == 0, "PATH test child exits successfully");
+    check(output_length >= 0 && contains(output, "arg=from-relative-path\n"),
+          "PATH test finds the executable from the requested cwd");
+
+    check(keel_host_unlink(probe_path) == 0, "PATH test removes its executable link");
+    check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
+}
 #endif
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && strcmp(argv[1], "--host-shim-child") == 0) return child_mode(argc, argv);
+    if (argc >= 2 && (strcmp(argv[1], "--host-shim-child") == 0 ||
+                      strcmp(argv[1], "--host-shim-redirect-child") == 0)) {
+        return child_mode(argc, argv);
+    }
 
     char initial_cwd[1024];
     uint64_t initial_length = 0;
     check(keel_host_getcwd(initial_cwd, sizeof(initial_cwd), &initial_length) == 0,
           "getcwd succeeds");
     check(initial_length == strlen(initial_cwd), "getcwd reports its length");
+
+    char test_executable[1024];
+    uint64_t test_executable_length = 0;
+    check(keel_host_realpath(argv[0], test_executable, sizeof(test_executable),
+                             &test_executable_length) == 0,
+          "test resolves its own executable");
 
     char root[1024];
     snprintf(root, sizeof(root), "%s/keel-host-shim-%ld-%llu", initial_cwd,
@@ -272,6 +386,11 @@ int main(int argc, char** argv) {
     char cwd_line[1200];
     snprintf(cwd_line, sizeof(cwd_line), "cwd=%s\n", resolved);
     check(contains(output, cwd_line), "spawn applies the requested working directory");
+
+#if !defined(_WIN32)
+    test_crossed_stdio_redirect(test_executable);
+    test_relative_path_from_cwd(test_executable, resolved);
+#endif
 
     check(keel_host_isatty(keel_host_stdin_fd()) >= 0, "isatty accepts stdin");
     check(keel_host_isatty(keel_host_stdout_fd()) >= 0, "isatty accepts stdout");

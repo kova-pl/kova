@@ -847,6 +847,16 @@ static int duplicate_inheritable(HANDLE source, HANDLE* out) {
                : -1;
 }
 #else
+static pthread_mutex_t host_pipe_fork_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_pipe_fork(void) {
+    (void)pthread_mutex_lock(&host_pipe_fork_lock);
+}
+
+static void unlock_pipe_fork(void) {
+    (void)pthread_mutex_unlock(&host_pipe_fork_lock);
+}
+
 static int set_fd_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     return flags < 0 ? -1 : fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
@@ -875,7 +885,39 @@ fail:
     return -1;
 }
 
-static char* find_executable(const char* name, const char* const* envp) {
+static char* join_paths(const char* left, const char* right) {
+    size_t left_length = strlen(left);
+    size_t right_length = strlen(right);
+    int add_separator = left_length > 0 && left[left_length - 1] != '/';
+    if (left_length > SIZE_MAX - right_length - (size_t)add_separator - 1) return NULL;
+    size_t capacity = left_length + (size_t)add_separator + right_length + 1;
+    char* joined = malloc(capacity);
+    if (!joined) return NULL;
+    size_t at = 0;
+    if (left_length) {
+        memcpy(joined, left, left_length);
+        at = left_length;
+    }
+    if (add_separator) joined[at++] = '/';
+    memcpy(joined + at, right, right_length + 1);
+    return joined;
+}
+
+static char* child_search_base(const char* cwd) {
+    if (cwd && cwd[0] == '/') {
+        size_t length = strlen(cwd);
+        char* absolute = malloc(length + 1);
+        if (absolute) memcpy(absolute, cwd, length + 1);
+        return absolute;
+    }
+    char* parent = getcwd(NULL, 0);
+    if (!parent || !cwd) return parent;
+    char* base = join_paths(parent, cwd);
+    free(parent);
+    return base;
+}
+
+static char* find_executable(const char* name, const char* const* envp, const char* cwd) {
     if (strchr(name, '/')) return NULL;
     const char* search = NULL;
     if (envp) {
@@ -889,35 +931,57 @@ static char* find_executable(const char* name, const char* const* envp) {
         search = getenv("PATH");
     }
     if (!search) search = "/usr/bin:/bin";
-    const size_t name_length = strlen(name);
+    char* base = child_search_base(cwd);
     for (const char* part = search;; ++part) {
         const char* end = strchr(part, ':');
         size_t directory_length = end ? (size_t)(end - part) : strlen(part);
-        size_t capacity = (directory_length ? directory_length + 1 : 0) + name_length + 1;
-        char* candidate = malloc(capacity);
-        if (!candidate) {
+        char* directory = NULL;
+        if (directory_length > 0 && part[0] == '/') {
+            directory = malloc(directory_length + 1);
+            if (directory) {
+                memcpy(directory, part, directory_length);
+                directory[directory_length] = '\0';
+            }
+        } else if (directory_length > 0 && base) {
+            char* relative = malloc(directory_length + 1);
+            if (relative) {
+                memcpy(relative, part, directory_length);
+                relative[directory_length] = '\0';
+                directory = join_paths(base, relative);
+                free(relative);
+            }
+        } else if (base) {
+            size_t base_length = strlen(base);
+            directory = malloc(base_length + 1);
+            if (directory) memcpy(directory, base, base_length + 1);
+        }
+        if (!directory) {
+            free(base);
             set_error_detail("spawn", "out of memory");
             return NULL;
         }
-        size_t at = 0;
-        if (directory_length) {
-            memcpy(candidate, part, directory_length);
-            at = directory_length;
-            candidate[at++] = '/';
+        char* candidate = join_paths(directory, name);
+        free(directory);
+        if (!candidate) {
+            free(base);
+            set_error_detail("spawn", "out of memory");
+            return NULL;
         }
-        memcpy(candidate + at, name, name_length + 1);
         if (access(candidate, X_OK) == 0) {
             char* resolved = realpath(candidate, NULL);
             if (resolved) {
                 free(candidate);
+                free(base);
                 return resolved;
             }
+            free(base);
             return candidate;
         }
         free(candidate);
         if (!end) break;
         part = end;
     }
+    free(base);
     return NULL;
 }
 
@@ -936,6 +1000,28 @@ static void child_fail(int fd, int stage) {
     child_failure_t failure = {stage, errno};
     (void)write(fd, &failure, sizeof(failure));
     _exit(127);
+}
+
+static void redirect_child_stdio(const keel_host_spawn_opts_t* opts, int error_fd) {
+    const int64_t requested[3] = {opts->stdin_fd, opts->stdout_fd, opts->stderr_fd};
+    int sources[3] = {-1, -1, -1};
+    int temporary[3] = {-1, -1, -1};
+    for (int i = 0; i < 3; ++i) {
+        if (requested[i] < 0) continue;
+        int source = (int)requested[i];
+        if (source <= STDERR_FILENO) {
+            source = fcntl(source, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (source < 0) child_fail(error_fd, CHILD_FAIL_REDIRECT);
+            temporary[i] = source;
+        }
+        sources[i] = source;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (sources[i] >= 0 && dup2(sources[i], i) < 0) child_fail(error_fd, CHILD_FAIL_REDIRECT);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (temporary[i] >= 0) (void)close(temporary[i]);
+    }
 }
 #endif
 
@@ -967,10 +1053,13 @@ int64_t keel_host_pipe(int64_t* read_fd, int64_t* write_fd) {
     return 0;
 #else
     int ends[2] = {-1, -1};
+    lock_pipe_fork();
     if (make_pipe_cloexec(ends) != 0) {
+        unlock_pipe_fork();
         set_errno_error("pipe");
         return -1;
     }
+    unlock_pipe_fork();
     *read_fd = ends[0];
     *write_fd = ends[1];
     return 0;
@@ -1038,7 +1127,7 @@ done:
     char* owned_executable = NULL;
     const char* executable = opts->argv[0];
     if (!strchr(executable, '/')) {
-        owned_executable = find_executable(executable, opts->envp);
+        owned_executable = find_executable(executable, opts->envp, opts->cwd);
         if (!owned_executable) {
             set_error_detail("spawn", "executable not found in PATH");
             return -1;
@@ -1046,13 +1135,16 @@ done:
         executable = owned_executable;
     }
     int errors[2] = {-1, -1};
+    lock_pipe_fork();
     if (make_pipe_cloexec(errors) != 0) {
+        unlock_pipe_fork();
         set_errno_error("spawn");
         free(owned_executable);
         return -1;
     }
     pid_t child = fork();
     if (child < 0) {
+        unlock_pipe_fork();
         set_errno_error("spawn");
         close(errors[0]);
         close(errors[1]);
@@ -1062,11 +1154,7 @@ done:
     if (child == 0) {
         close(errors[0]);
         if (opts->cwd && chdir(opts->cwd) != 0) child_fail(errors[1], CHILD_FAIL_CHDIR);
-        if ((opts->stdin_fd >= 0 && dup2((int)opts->stdin_fd, STDIN_FILENO) < 0) ||
-            (opts->stdout_fd >= 0 && dup2((int)opts->stdout_fd, STDOUT_FILENO) < 0) ||
-            (opts->stderr_fd >= 0 && dup2((int)opts->stderr_fd, STDERR_FILENO) < 0)) {
-            child_fail(errors[1], CHILD_FAIL_REDIRECT);
-        }
+        redirect_child_stdio(opts, errors[1]);
         if (opts->envp) {
             execve(executable, (char* const*)opts->argv, (char* const*)opts->envp);
         } else {
@@ -1075,6 +1163,7 @@ done:
         child_fail(errors[1], CHILD_FAIL_EXEC);
     }
     close(errors[1]);
+    unlock_pipe_fork();
     child_failure_t failure = {0, 0};
     ssize_t count;
     do {
