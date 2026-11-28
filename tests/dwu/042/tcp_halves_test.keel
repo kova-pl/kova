@@ -1,0 +1,267 @@
+//! Kovar DWU w3-042 acceptance corpus for split TCP stream ownership.
+
+package dwu.w3_042
+
+import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn io_error() -> TcpHalfErr {
+    return TcpHalfErr.IoFailed
+}
+
+fn loopback_pair() -> Result[(TcpStream, TcpStream), TcpHalfErr] {
+    let mut listener = tcp_listen_loopback() catch |_| { return Err(io_error()) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch |_| { return Err(io_error()) }
+    let server = listener.accept() catch |_| {
+        client.close()
+        return Err(io_error())
+    }
+    return Ok((client, server))
+}
+
+fn split_pair() -> Result[(TcpStream, TcpReadHalf, TcpWriteHalf), TcpHalfErr] {
+    let (mut client, server) = try loopback_pair()
+    let halves = TcpHalves.split(move server) catch |error| {
+        client.close()
+        return Err(error)
+    }
+    return Ok((client, halves.read, halves.write))
+}
+
+fn read_text(read: TcpReadHalf, max_bytes: i64) -> Result[String, TcpHalfErr] {
+    let chunk = (try read.recv_bytes(max_bytes)) orelse { return Err(io_error()) }
+    defer chunk.destroy()
+    let text = chunk.to_str() catch |_| { return Err(io_error()) }
+    return Ok(text)
+}
+
+fn expect_eof(read: TcpReadHalf) -> Result[void, TcpHalfErr] {
+    return match try read.recv_bytes(1) {
+        None => Ok(void),
+        Some(chunk) => {
+            chunk.destroy()
+            Err(io_error())
+        },
+    }
+}
+
+fn test_bidirectional_split() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer client.close()
+    defer read.close()
+    defer write.close()
+
+    require("split starts with two owners", read.live_halves() == 2)
+    try write.send("server-to-client")
+    require("write half reaches peer", client.recv_bounded(16) == "server-to-client")
+
+    let _sent = client.send("client-to-server") catch |_| { return Err(io_error()) }
+    require("read half receives peer data", (try read_text(read, 16)) == "client-to-server")
+    return Ok(void)
+}
+
+fn test_shutdown_write_half_close() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer read.close()
+    defer write.close()
+
+    try write.send("before-fin")
+    require("bidirectional data before FIN", client.recv_bounded(10) == "before-fin")
+    try write.shutdown_write()
+    try write.shutdown_write()
+    require("write half reports FIN sent", !write.is_write_open())
+    require("write after FIN is rejected", match write.send("late") {
+        Err(TcpHalfErr.WriteShutdown) => true,
+        _ => false,
+    },
+    )
+    require("peer observes EOF after FIN", client.recv_bounded(1) == "")
+
+    let _sent = client.send("after-fin") catch |_| { return Err(io_error()) }
+    require("read half survives peer-visible FIN", (try read_text(read, 16)) == "after-fin")
+    client.close()
+    require("read half observes peer EOF", match try read.recv_bytes(1) {
+        None => true,
+        Some(chunk) => {
+            chunk.destroy()
+            false
+        },
+    },
+    )
+    return Ok(void)
+}
+
+fn test_read_eof() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer read.close()
+    defer write.close()
+    client.close()
+    try expect_eof(read)
+    require("negative read limit is rejected", match read.recv_bytes(-1) {
+        Err(TcpHalfErr.InvalidLimit) => true,
+        _ => false,
+    },
+    )
+    require("zero read limit is rejected", match read.recv_bytes(0) {
+        Err(TcpHalfErr.InvalidLimit) => true,
+        _ => false,
+    },
+    )
+    require("oversized read limit is rejected", match read.recv_bytes(16777217) {
+        Err(TcpHalfErr.InvalidLimit) => true,
+        _ => false,
+    },
+    )
+    return Ok(void)
+}
+
+fn test_close_read_before_write() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer client.close()
+    defer write.close()
+    read.close()
+    require("closing read leaves one owner", write.live_halves() == 1)
+    try write.send("write-survives")
+    require("fd stays live after read close", client.recv_bounded(14) == "write-survives")
+    require("closed read copy rejects I/O", match read.recv_bytes(1) {
+        Err(TcpHalfErr.ReadClosed) => true,
+        _ => false,
+    },
+    )
+    write.close()
+    require("final close reaches peer EOF", client.recv_bounded(1) == "")
+    return Ok(void)
+}
+
+fn test_close_write_before_read() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer client.close()
+    defer read.close()
+    write.close()
+    require("closing write leaves one owner", read.live_halves() == 1)
+    let _sent = client.send("read-survives") catch |_| { return Err(io_error()) }
+    require("fd stays live after write close", (try read_text(read, 14)) == "read-survives")
+    require("closed write copy rejects I/O", match write.send("late") {
+        Err(TcpHalfErr.WriteClosed) => true,
+        _ => false,
+    },
+    )
+    read.close()
+    require("read close releases the connection", !read.is_read_open())
+    return Ok(void)
+}
+
+fn test_pending_read_cancellation() -> Result[void, TcpHalfErr] {
+    let (mut client, read, write) = try split_pair()
+    defer client.close()
+    defer write.close()
+
+    let marker = Mutex[i64].create(0)
+    defer marker.destroy()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        marker.set(1)
+        match read.recv_bytes(8) {
+            Err(TcpHalfErr.Canceled) => { marker.set(2) },
+            Err(_) => { marker.set(3) },
+            Ok(None) => { marker.set(4) },
+            Ok(Some(chunk)) => {
+                chunk.destroy()
+                marker.set(5)
+            },
+        }
+        read.close()
+    }) catch |_| { return Err(io_error()) }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while marker.get() == 0 && monotonic_now_ns() < deadline {}
+    if marker.get() != 1 {
+        return Err(io_error())
+    }
+    scope.cancel()
+    require("canceled scope reports cancellation", scope.join() == -1)
+    require("pending half-read maps cancellation", marker.get() == 2)
+    return Ok(void)
+}
+
+fn test_invalid_constructor() -> Result[void, TcpHalfErr] {
+    require("negative owned fd is rejected", match TcpHalves.from_owned_fd(-1) {
+        Err(TcpHalfErr.InvalidFd) => true,
+        Ok(halves) => {
+            halves.close()
+            false
+        },
+        Err(_) => false,
+    },
+    )
+    return Ok(void)
+}
+
+fn test_aggregate_close() -> Result[void, TcpHalfErr] {
+    let (mut client, server) = try loopback_pair()
+    defer client.close()
+    let halves = TcpHalves.split(move server) catch |error| { return Err(error) }
+    halves.close()
+    require("aggregate close closes both roles", client.recv_bounded(1) == "")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_bidirectional_split() catch |error| {
+        println("bidirectional split failed: " ++ match error {
+            TcpHalfErr.Canceled => "canceled",
+            TcpHalfErr.WriteShutdown => "write shutdown",
+            TcpHalfErr.WriteClosed => "write closed",
+            TcpHalfErr.ReadClosed => "read closed",
+            TcpHalfErr.InvalidFd => "invalid fd",
+            TcpHalfErr.InvalidLimit => "invalid limit",
+            TcpHalfErr.OutOfMemory => "out of memory",
+            TcpHalfErr.IoFailed => "I/O failure",
+        })
+        return 1
+    }
+    test_shutdown_write_half_close() catch |_| {
+        println("shutdown_write half-close failed")
+        return 2
+    }
+    test_read_eof() catch |_| {
+        println("EOF handling failed")
+        return 3
+    }
+    test_close_read_before_write() catch |_| {
+        println("close read before write failed")
+        return 4
+    }
+    test_close_write_before_read() catch |_| {
+        println("close write before read failed")
+        return 5
+    }
+    test_pending_read_cancellation() catch |_| {
+        println("pending read cancellation failed")
+        return 6
+    }
+    test_invalid_constructor() catch |_| {
+        println("constructor validation failed")
+        return 7
+    }
+    test_aggregate_close() catch |_| {
+        println("aggregate close failed")
+        return 8
+    }
+    println("DWU 042 TCP halves PASS")
+    return 0
+}
