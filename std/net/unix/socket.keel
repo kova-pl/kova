@@ -1024,11 +1024,25 @@ fn unix_publish_path(
     }
 
     let staging_name = try unix_create_staging(parent)
-    defer { let _removed = unsafe { unlinkat(parent, staging_name, flags.remove) } }
-    let staging = try unix_open_staging(parent, staging_name, flags.open | flags.nofollow)
-    defer { unix_close_fd(staging) }
+    let staging = unix_open_staging(
+        parent,
+        staging_name,
+        flags.open | flags.nofollow,
+    ) catch |error| {
+        let _removed = unsafe { unlinkat(parent, staging_name, flags.remove) }
+        return Err(error)
+    }
+    defer {
+        let _removed_socket = unsafe { unlinkat(staging, STAGED_SOCKET, 0) }
+        // If waiting failed, the helper can bind once between unlink and rmdir.
+        // A successful rmdir prevents a later bind even through the pinned fd.
+        let removed_directory = unsafe { unlinkat(parent, staging_name, flags.remove) }
+        if removed_directory != 0 && unsafe { unlinkat(staging, STAGED_SOCKET, 0) } == 0 {
+            let _removed_directory = unsafe { unlinkat(parent, staging_name, flags.remove) }
+        }
+        unix_close_fd(staging)
+    }
 
-    defer { let _removed = unsafe { unlinkat(staging, STAGED_SOCKET, 0) } }
     try unix_bind_staged(fd, staging)
     let identity = match try unix_path_state_at(staging, STAGED_SOCKET) {
         UnixPathState.SocketEntry(entry) => entry,

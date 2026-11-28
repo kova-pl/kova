@@ -288,6 +288,28 @@ fn test_bind_without_procfs() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_wait_denied() -> Result[void, UnixError] {
+    let parent = test_root() ++ "/wait-denied"
+    require("create wait denial directory", unsafe { mkdir(parent, 448) } == 0)
+    let addr = try UnixAddr.from_path(parent ++ "/endpoint")
+    require("force the relative bind helper", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
+    require("simulate waitpid denial", unsafe { setenv("DWU041_WAIT_DENIED", "1", 1) } == 0)
+    let bound = UnixListener.bind_cleanup(addr)
+    let _cleared_denial = unsafe { unsetenv("DWU041_WAIT_DENIED") }
+    let _cleared_proc = unsafe { unsetenv("DWU041_NO_PROC") }
+    require("waitpid denial preserves the error", match bound {
+        Err(UnixError.PermissionDenied) => true,
+        Err(_) => false,
+        Ok(move listener) => {
+            listener.close()
+            false
+        },
+    },
+    )
+    require("rollback removes a socket bound after the first unlink", unsafe { rmdir(parent) } == 0)
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -339,6 +361,7 @@ fn main() {
             reject("parent rename after native bind", error)
             assert(false)
         }
+        test_wait_denied() catch |_| { assert(false) }
         if unix_supports_abstract() {
             test_bind_without_procfs() catch |error| {
                 reject("bind without procfs", error)

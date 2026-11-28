@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -8,11 +9,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __linux__
 #include <sys/vfs.h>
-#include <sys/wait.h>
 #endif
 
 #ifdef __APPLE__
@@ -63,6 +64,9 @@ INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
     return CALL_REAL(mkdirat, parent, path, mode);
 }
 
+static int rollback_pipe[2] = {-1, -1};
+static pid_t rollback_child;
+
 #ifdef __linux__
 static pid_t inherited_child;
 
@@ -73,9 +77,11 @@ INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
         status->f_type = 0xef53; // ext4
     return result;
 }
+#endif
 
 INTERPOSE(pid_t, fork, (void))
 {
+#ifdef __linux__
     if (getenv("DWU041_HELPER_DIES")) {
         // Simulate a concurrent fork that inherits the parent's open descriptors.
         inherited_child = CALL_REAL(fork);
@@ -91,9 +97,51 @@ INTERPOSE(pid_t, fork, (void))
         // Fail the test if bind waits for the unrelated child to exit.
         alarm(5);
     }
-    return CALL_REAL(fork);
+#endif
+    if (!getenv("DWU041_WAIT_DENIED"))
+        return CALL_REAL(fork);
+
+    if (pipe(rollback_pipe) != 0 || (rollback_child = CALL_REAL(fork)) < 0) {
+        perror("create rollback test helper");
+        abort();
+    }
+    close(rollback_pipe[rollback_child == 0 ? 1 : 0]);
+    return rollback_child;
 }
 
+INTERPOSE(pid_t, waitpid, (pid_t child, int *status, int options))
+{
+    if (rollback_child > 0 && child == rollback_child) {
+        errno = EPERM;
+        return -1;
+    }
+    return CALL_REAL(waitpid, child, status, options);
+}
+
+INTERPOSE(int, unlinkat, (int directory, const char *path, int flags))
+{
+    int result = CALL_REAL(unlinkat, directory, path, flags);
+    if (rollback_child > 0 && flags == 0 && strcmp(path, "s") == 0) {
+        if (result != -1 || errno != ENOENT) {
+            fputs("expected staged path to be absent on the first unlink\n", stderr);
+            abort();
+        }
+        // Release the helper after unlink, and ensure it binds before rmdir.
+        close(rollback_pipe[1]);
+        while (CALL_REAL(waitpid, rollback_child, NULL, 0) < 0 && errno == EINTR) {}
+        struct stat status;
+        if (fstatat(directory, path, &status, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISSOCK(status.st_mode)) {
+            fputs("expected the helper to bind during rollback\n", stderr);
+            abort();
+        }
+        rollback_child = 0;
+        rollback_pipe[0] = rollback_pipe[1] = -1;
+        errno = ENOENT;
+    }
+    return result;
+}
+
+#ifdef __linux__
 INTERPOSE(int, unsetenv, (const char *name))
 {
     if (strcmp(name, "DWU041_HELPER_DIES") == 0) {
@@ -153,6 +201,18 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
         }
     }
 #endif
+    if (rollback_child == 0 && rollback_pipe[0] >= 0) {
+        char unused;
+        ssize_t result;
+        do {
+            result = read(rollback_pipe[0], &unused, 1);
+        } while (result < 0 && errno == EINTR);
+        if (result != 0 || CALL_REAL(bind, fd, address, length) != 0) {
+            perror("bind during rollback");
+            abort();
+        }
+        return 0;
+    }
     const char *from = getenv("DWU041_RENAME_FROM");
     const char *to = getenv("DWU041_RENAME_TO");
     int move_parent = address->sa_family == AF_UNIX && from && to;
