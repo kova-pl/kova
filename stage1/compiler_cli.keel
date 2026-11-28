@@ -48,14 +48,12 @@ extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, prob
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_host_run_analysis_worker() -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
-extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
+extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_end()
-extern "c" fn keel_host_frontend_mode() -> i64
-extern "c" fn keel_host_frontend_kir() -> String
 extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
 extern "c" fn keel_host_frontend_store_package(name: String, files: String, functions: String,
                                                main: i64, body: String) -> i64
-extern "c" fn keel_host_frontend_patch(kir: String, bmeta: String) -> i64
+extern "c" fn keel_host_frontend_patch_input(kir: String, bmeta: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_disable_patch()
 extern "c" fn keel_host_frontend_stat(name: String) -> String
 
@@ -817,11 +815,19 @@ fn wasm_package_contracts(st: CompilerState) -> String {
     return buf_as_str(out)
 }
 
+fn frontend_cache_input(mode: i64, fields: i64) -> FrontendCacheInput {
+    if mode == 1 { return FrontendCacheInput { mode: mode, kir: svec_get(fields, 0) } }
+    if mode == 2 {
+        return FrontendCacheInput { mode: mode, patch_file: svec_get(fields, 0), changed_package: svec_get(fields, 1) }
+    }
+    return FrontendCacheInput { mode: mode }
+}
+
 fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64, patch_diagnostics: i64) -> String {
+                 frontend: FrontendCacheInput, patch_diagnostics: i64) -> String {
     let st: CompilerState = st_new(testing)
-    let patching = cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2
-    write_state_cell(st.frontend_caching, cache_open)
+    let patching = frontend.mode == 2
+    write_state_cell(st.frontend_caching, flag(frontend.mode >= 0))
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
     if !str_eq(opts.analysis_path, "") {
@@ -835,7 +841,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
     let previous_width: i64 = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
-    if load_program(st, in_path, starts, project) {
+    if load_program(st, in_path, starts, project, frontend) {
         if timings != 0 { timing_mark(timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
@@ -862,7 +868,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " ++ diagnostic_json(st, in_path)) }
         }
         unsafe { keel_host_frontend_disable_patch() }
-        return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
+        return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -870,15 +876,15 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
-    if cache_open != 0 && !str_eq(kir, "") {
-        let mode: i64 = unsafe { keel_host_frontend_mode() }
-        if mode == 2 {
-            let changed: String = unsafe { keel_host_frontend_changed_package() }
-            let changed_meta: String = canonical_bmeta_for(st, changed)
-            let patched = unsafe { keel_host_frontend_patch(kir, changed_meta) }
+    if frontend.mode >= 0 && !str_eq(kir, "") {
+        if patching {
+            let changed_meta = canonical_bmeta_for(st, frontend.changed_package)
+            let fields = svec_new()
+            let patched = unsafe { keel_host_frontend_patch_input(kir, changed_meta, fields) }
+            let next_input = frontend_cache_input(patched, fields)
             if patched == 0 {
                 unsafe { keel_host_frontend_disable_patch() }
-                return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
+                return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
@@ -886,13 +892,13 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
             if patched == 2 {
-                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics)
+                return compile_input(in_path, project, testing, opts, timings, next_input, diagnostics)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" ++ bmeta_join(diagnostics, ",") ++ "]"))
             }
-            kir = unsafe { keel_host_frontend_kir() }
-        } else if mode == 0 {
+            kir = next_input.kir
+        } else if frontend.mode == 0 {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
@@ -972,18 +978,14 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    let mut cache_open: i64 = 0
-    if frontend_cache_eligible(command, opts) {
-        cache_open = unsafe {
-            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts, resolved.source.root, input))
-        }
-    }
-    let mut kir: String = ""
-    if cache_open != 0 && unsafe { keel_host_frontend_mode() } == 1 {
-        kir = unsafe { keel_host_frontend_kir() }
-    } else {
-        kir = compile_input(input, resolved.source, testing, opts, timings, cache_open, 0)
-    }
+    let frontend = if frontend_cache_eligible(command, opts) {
+        let fields = svec_new()
+        let key = frontend_cache_options_key(command, opts, resolved.source.root, input)
+        let mode = unsafe { keel_host_frontend_begin_input(project, key, fields) }
+        frontend_cache_input(mode, fields)
+    } else { FrontendCacheInput {} }
+    let kir = if frontend.mode == 1 { frontend.kir }
+        else { compile_input(input, resolved.source, testing, opts, timings, frontend, 0) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
@@ -1131,7 +1133,7 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, include_lints)
     let starts: i64 = ivec_new()
-    if load_program(st, entry_path, starts, SourceProject {}) {
+    if load_program(st, entry_path, starts, SourceProject {}, FrontendCacheInput {}) {
         if error_count(st) == 0 {
             let _kir: String = compile_program_to_kir(st, starts, 0)
         }
@@ -1162,7 +1164,7 @@ fn stage1_analysis_document(input: String, handle: i64, target: String, filter: 
     let starts = ivec_new()
     let previous_width = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
     defer { let _width = unsafe { keel_host_set_pointer_width(previous_width) } }
-    if load_program(st, input, starts, project) && error_count(st) == 0 {
+    if load_program(st, input, starts, project, FrontendCacheInput {}) && error_count(st) == 0 {
         let kir = compile_program_to_kir(st, starts, 0)
         if error_count(st) == 0 && !str_eq(kir, "") {
             let document = analysis_document(st, kir, path, filter, stage1_version())
@@ -1178,7 +1180,7 @@ fn stage1_compile_build_artifact(input: String, handle: i64, target: String, tes
     let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
     let mut opts = default_cli_options(0)
     opts.target = target
-    return compile_input(input, project, testing != 0, opts, 0, 0, 0)
+    return compile_input(input, project, testing != 0, opts, 0, FrontendCacheInput {}, 0)
 }
 
 @export(symbol: "keel_stage1_verify_split_sources_ex")
@@ -1192,7 +1194,7 @@ fn stage1_verify_split_sources(entry_path: String, handle: i64, target: String,
     let starts: i64 = ivec_new()
     let previous_width: i64 = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
-    if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
+    if load_program(st, entry_path, starts, project, FrontendCacheInput {}) && error_count(st) == 0 {
         kir = compile_program_to_kir(st, starts, 0)
     }
     let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }

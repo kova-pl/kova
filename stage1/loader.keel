@@ -12,13 +12,19 @@ extern "c" fn keel_host_read_source(project: i64, path: String, origin: *mut i64
 extern "c" fn keel_host_frontend_bmeta(path: String) -> String
 extern "c" fn keel_host_frontend_imports(path: String) -> String
 extern "c" fn keel_host_frontend_record_imports(path: String, display: String, imports: String)
-extern "c" fn keel_host_frontend_patch_file() -> String
-extern "c" fn keel_host_frontend_changed_package() -> String
 
 struct SourceProject {
     handle: i64 = 0,
     root: String = "",
     x_dependency: bool = false,
+}
+
+struct FrontendCacheInput {
+    // -1 is disabled, 0 is a miss, 1 is a whole hit, and 2 is a package patch.
+    mode: i64 = -1,
+    kir: String = "",
+    patch_file: String = "",
+    changed_package: String = "",
 }
 
 // Token streams are appended as files are discovered. The loader returns
@@ -186,7 +192,8 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
-fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, file: String, logical_name: String) -> bool {
+fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, file: String,
+               logical_name: String, patching: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -203,7 +210,7 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let mut from_overlay = 0
     let mut from_metadata = 0
     let overlay_handle = read_state_cell(st.overlay_handle)
-    if unsafe { keel_host_frontend_mode() } == 2 {
+    if patching {
         source = unsafe { keel_host_frontend_bmeta(file) }
         if !str_eq(source, "") {
             from_metadata = 1
@@ -404,7 +411,7 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
         } else {
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !load_module(st, loader, root_project, root, resolved, name) {
+                if !load_module(st, loader, root_project, root, resolved, name, patching) {
                     return false
                 }
                 set_pos(st, next)
@@ -428,21 +435,8 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     return true
 }
 
-// Patch mode compiles the changed package as the program root. Imported
-// modules are pulled in lazily by `load_module` and served from KBM2 metadata,
-// which keeps the work proportional to the changed package's import closure
-// instead of the whole repository.
-fn cache_patch_entry(st: CompilerState, loader: i64, root_project: SourceProject, root: String, entry: String,
-                     logical_name: String) -> bool {
-    let changed = unsafe { keel_host_frontend_patch_file() }
-    let changed_package = unsafe { keel_host_frontend_changed_package() }
-    if str_eq(changed, "") || str_eq(changed_package, "") {
-        return load_module(st, loader, root_project, root, entry, logical_name)
-    }
-    return load_module(st, loader, root_project, root, changed, changed_package)
-}
-
-fn load_program(st: CompilerState, entry: String, starts: i64, root_project: SourceProject) -> bool {
+fn load_program(st: CompilerState, entry: String, starts: i64, root_project: SourceProject,
+                frontend: FrontendCacheInput) -> bool {
     let file = source_candidate(st, root_project.handle, entry)
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
@@ -461,27 +455,26 @@ fn load_program(st: CompilerState, entry: String, starts: i64, root_project: Sou
     if end > 0 && (source_has_extension(leaf, ".keel") || source_has_extension(leaf, ".kova")) {
         logical_name = str_slice(leaf, 0, end)
     }
-    // A one-package patch only needs the changed package plus the packages it
-    // actually imports. Every imported module is loaded from its cached KBM2
-    // metadata, so the untouched remainder of the program is never lexed.
-    if unsafe { keel_host_frontend_mode() } == 2 &&
-        !cache_patch_entry(st, loader, root_project, root, file, logical_name) {
-        return false
-    }
-    if unsafe { keel_host_frontend_mode() } != 2 &&
-        !load_module(st, loader, root_project, root, file, logical_name) {
+    // Edit only the changed package in patch mode. Its imports can use
+    // cached metadata, so untouched packages need not be lexed.
+    let patching = frontend.mode == 2
+    if patching && frontend.patch_file != "" && frontend.changed_package != "" {
+        if !load_module(st, loader, root_project, root, frontend.patch_file, frontend.changed_package, patching) {
+            return false
+        }
+    } else if !load_module(st, loader, root_project, root, file, logical_name, patching) {
         return false
     }
     let json_derive: i64 = derive_recipe_token(st, "Json")
     if json_derive >= 0 &&
-        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json") {
+        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json", patching) {
         return false
     }
     return true
 }
 
 fn load_derive_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, token: i64, recipe: String,
-                      relative: String, leaf: String, logical: String) -> bool {
+                      relative: String, leaf: String, logical: String, patching: bool) -> bool {
     let mut path: String = resolve_bundled_import(st, 0, root, relative, leaf, ".keel", "")
     if str_eq(path, "") { path = resolve_bundled_import(st, 0, root, relative, leaf, ".kova", "") }
     if str_eq(path, "") {
@@ -489,7 +482,7 @@ fn load_derive_module(st: CompilerState, loader: i64, root_project: SourceProjec
         return false
     }
     if find_indexed_loaded_path(ivec_get(loader, 3), ivec_get(loader, 0), path) >= 0 { return true }
-    return load_module(st, loader, root_project, root, path, logical)
+    return load_module(st, loader, root_project, root, path, logical, patching)
 }
 
 fn derive_recipe_token(st: CompilerState, recipe: String) -> i64 {

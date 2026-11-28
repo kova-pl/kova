@@ -3366,6 +3366,30 @@ extern "C" int64_t keel_host_frontend_begin(int64_t handle, const char* options_
     return begin_frontend_cache(handle, options_key ? options_key : "") ? 1 : 0;
 }
 
+namespace {
+
+bool copy_frontend_input(int64_t fields) {
+    const auto& session = *frontend_session;
+    if (session.mode == 1) return keel_svec_push(fields, session.base.kir.c_str()) >= 0;
+    if (session.mode == 2) {
+        const auto& patch = session.patches[session.next_patch];
+        return keel_svec_push(fields, patch.absolute.c_str()) >= 0 &&
+            keel_svec_push(fields, patch.package->name.c_str()) >= 0;
+    }
+    return true;
+}
+
+}  // namespace
+
+// fields holds the whole KIR on a hit, or the file and package for a patch.
+extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields) {
+    if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
+    if (copy_frontend_input(fields)) return frontend_session->mode;
+    frontend_session->project->loaded_paths.clear();
+    frontend_session.reset();
+    return -1;
+}
+
 extern "C" void keel_host_frontend_end() { frontend_session.reset(); }
 
 extern "C" int64_t keel_host_frontend_mode() {
@@ -3460,6 +3484,11 @@ extern "C" int64_t keel_host_frontend_store_package(const char* name, const char
 extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_json) {
     if (!kir || !bmeta_json) return 0;
     return patch_frontend_session(kir, bmeta_json);
+}
+
+extern "C" int64_t keel_host_frontend_patch_input(const char* kir, const char* bmeta_json, int64_t fields) {
+    const auto status = keel_host_frontend_patch(kir, bmeta_json);
+    return status != 0 && copy_frontend_input(fields) ? status : 0;
 }
 
 extern "C" const char* keel_host_package_fingerprint(const char* package) {
