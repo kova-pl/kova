@@ -346,10 +346,12 @@ def _run_cvc5_check(
         )
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "reason": "cvc5 timed out"}
-    except OSError as exc:
+    except Exception as exc:
         return {"status": "error", "reason": f"failed to run cvc5: {exc}"}
 
-    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    combined = stdout + "\n" + stderr
     if "(error" in combined:
         return {"status": "error", "reason": "cvc5 emitted an SMT error"}
     if completed.returncode != 0:
@@ -357,16 +359,22 @@ def _run_cvc5_check(
             "status": "error",
             "reason": f"cvc5 exited with status {completed.returncode}",
         }
-    tokens = re.findall(
-        r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$",
-        completed.stdout or "",
-    )
-    if len(tokens) != 1:
+    if stderr.strip():
+        return {
+            "status": "error",
+            "reason": "cvc5 wrote unrecognized data to stderr",
+        }
+    lines = [
+        line.strip()
+        for line in stdout.splitlines()
+        if line.strip() and not line.lstrip().startswith(";")
+    ]
+    if len(lines) != 1 or lines[0] not in {"sat", "unsat", "unknown"}:
         return {
             "status": "error",
             "reason": "cvc5 emitted no unique sat/unsat result",
         }
-    return {"status": tokens[0], "reason": f"cvc5 returned {tokens[0]}"}
+    return {"status": lines[0], "reason": f"cvc5 returned {lines[0]}"}
 
 
 def _apply_cvc5_differential(

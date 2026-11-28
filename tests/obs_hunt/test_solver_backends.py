@@ -698,6 +698,26 @@ raise SystemExit(9)
         self.assertNotEqual(result["status"], "proved")
         self.assertIn("exited with status 9", result["reason"])
 
+    def test_missing_z3_is_a_solver_failure(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            tools = {
+                name: {
+                    "name": name,
+                    "path": None,
+                    "available": False,
+                    "version": None,
+                }
+                for name in ("z3", "why3", "cvc5", "alt-ergo")
+            }
+            result = check_vc(
+                base_vc(id="missing_z3"),
+                Path(tempdir) / "out",
+                tools=tools,
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertIn("not installed", result["reason"])
+        self.assertEqual(result_exit_code(result), 3)
+
     def test_unrecognized_stderr_fails_closed(self):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
@@ -788,6 +808,35 @@ else:
         )
         self.assertEqual(result["status"], "unknown")
         self.assertIn("unexpected definition", result["reason"])
+
+    def test_model_rejects_foreign_assertion_labels(self):
+        vc = base_vc(
+            id="foreign_assertion_label",
+            symbols={"i": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-model)" in data:
+    print("sat")
+    print("((define-fun i () Int 0) (define-fun rfc12_premise_9 () Bool true))")
+elif "(assert (! (not " in data:
+    print("sat")
+else:
+    print("sat")
+""",
+            vc=vc,
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("rfc12_premise_9", result["reason"])
 
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
@@ -1136,6 +1185,34 @@ class SolverRunnerCLITests(unittest.TestCase):
             (out / "differential_case" / "manifest.json").read_text()
         )
         self.assertEqual(artifact_manifest["status"], "error")
+
+    def test_cvc5_malformed_response_fails_differential(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            fake = write_executable(
+                Path(tempdir) / "cvc5",
+                """
+import sys
+
+if "--version" in sys.argv:
+    print("cvc5 fake 1.0")
+    raise SystemExit(0)
+
+query_path = sys.argv[-1]
+status = "sat" if "feasibility" in query_path else "unsat"
+print(status)
+print("unexpected trailing response data")
+""",
+            )
+            completed, _ = self.run_cli(
+                base_vc(id="differential_malformed"),
+                "--differential",
+                env_extra={"RFC12_CVC5": str(fake)},
+            )
+        self.assertEqual(completed.returncode, 3, msg=completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "error")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertIn("backend disagreement", result["reason"])
 
     def test_explicit_differential_without_cvc5_is_unknown(self):
         completed, out = self.run_cli(

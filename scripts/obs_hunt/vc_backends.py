@@ -544,7 +544,8 @@ def _validate_established_proof_result(
     path: str,
 ) -> None:
     result = _expect_mapping(result, f"{path}.result")
-    if result.get("version") != RESULT_VERSION:
+    version = result.get("version")
+    if type(version) is not int or version != RESULT_VERSION:
         _fail("proof dependency result must be ResultV1", f"{path}.result")
     if result.get("vc_id") != dependency.id:
         _fail(
@@ -657,14 +658,11 @@ def _resolve_proved_dependency(
         )
 
     dependency_stack = proof_stack + (checked.id, ref)
-    if isinstance(raw_dependency, ValidatedVC):
-        dependency = raw_dependency
-    else:
-        dependency = validate_vc(
-            raw_dependency,
-            proof_registry=proof_registry,
-            _proof_stack=dependency_stack,
-        )
+    dependency = validate_vc(
+        raw_dependency,
+        proof_registry=proof_registry,
+        _proof_stack=dependency_stack,
+    )
     if dependency.id != ref:
         _fail(
             "proof dependency key does not match its VCV1 id",
@@ -1555,7 +1553,7 @@ def run_z3(
             status, _payload = _validate_z3_response(
                 stdout, expected_request
             )
-        except SolverOutputError as exc:
+        except (SolverOutputError, RecursionError) as exc:
             status = "unknown"
             reason = f"malformed Z3 response: {exc}"
         else:
@@ -1857,17 +1855,6 @@ def parse_unsat_core(stdout: str) -> tuple[str, ...]:
     return tuple(str(label) for label in core)
 
 
-def _walk_define_funs(node: Any) -> list[list[Any]]:
-    definitions: list[list[Any]] = []
-    if isinstance(node, list):
-        if node and node[0] == "define-fun":
-            definitions.append(node)
-        else:
-            for child in node:
-                definitions.extend(_walk_define_funs(child))
-    return definitions
-
-
 def _parse_model_value(value: Any, sort: str) -> Any:
     if sort == "Bool":
         if value == "true":
@@ -1906,12 +1893,18 @@ def parse_model(
         checked = symbols
         symbol_map = _smt_symbol_map(checked)
         sorts = dict(checked.symbols)
+        allowed_assertions = {
+            *(f"rfc12_premise_{index}" for index in range(len(checked.premises))),
+            GOAL_ASSERTION_NAME,
+        }
     elif symbols is not None:
         symbol_map = dict(symbols)
         sorts = {}
+        allowed_assertions = None
     else:
         symbol_map = {}
         sorts = {}
+        allowed_assertions = None
 
     status, raw_definitions = _validate_z3_response(stdout, "get-model")
     if status != "sat":
@@ -1937,11 +1930,12 @@ def parse_model(
             if not name.startswith("rfc12_premise_")
             and name != GOAL_ASSERTION_NAME
         }
-    unexpected = {
-        name
-        for name in set(definitions) - set(reverse_map)
-        if not _is_z3_assertion_name(name)
-    }
+    unexpected: set[str] = set()
+    for name in set(definitions) - set(reverse_map):
+        if not _is_z3_assertion_name(name):
+            unexpected.add(name)
+        elif allowed_assertions is not None and name not in allowed_assertions:
+            unexpected.add(name)
     if unexpected:
         raise SolverOutputError(
             "Z3 model contained unexpected definition(s): "
@@ -2496,16 +2490,14 @@ def check_vc(
     z3_info = tool_map["z3"]
     if not z3_info.get("available"):
         if z3_info.get("path") is None:
-            status = "unsupported"
             reason = "Z3 CLI is not installed or discoverable"
         else:
-            status = "error"
             reason = (
                 "Z3 CLI failed its version probe: "
                 f"{z3_info.get('error') or z3_info.get('version')}"
             )
         return _finalize_result(
-            checked, store, status, reason, evidence, tool_map
+            checked, store, "error", reason, evidence, tool_map
         )
 
     session = _SolverSession(checked, store, z3_info, timeout)
