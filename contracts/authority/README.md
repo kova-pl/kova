@@ -31,7 +31,7 @@ Capability = (domain, action, scoped-resource)
 | Domain | Actions | Scoped resource |
 | --- | --- | --- |
 | `fs` | `read`, `write` | absolute path, or a terminal `/**` subtree |
-| `net` | `connect`, `listen`, `resolve` | host / CIDR plus an optional port |
+| `net` | `connect`, `listen`, `resolve` | host / CIDR with a required port for `connect` and `listen` |
 | `proc` | `spawn` | bare program name, absolute path, or `/path/**` |
 | `env` | `read` | case-sensitive key, `*`, or a prefix ending in `*` |
 
@@ -304,6 +304,13 @@ Schemas:
 
 ```sh
 python3 contracts/authority/verify.py
+```
+
+With Python's `jsonschema` package installed, run the Draft 2020-12 schema
+tests:
+
+```sh
+python3 -m unittest discover -s contracts/authority -v
 ```
 
 The suite proves:

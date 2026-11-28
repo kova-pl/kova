@@ -1185,6 +1185,8 @@ def evaluate_request(
     resource = _resource_from_dict(
         domain, data.get("resource"), "request.resource", concrete=True
     )
+    if domain == "net" and action in ("connect", "listen") and resource.port is None:
+        _fail("request.resource.port", f"is required for net.{action}")
     return authorize_capability(
         manifest=manifest,
         grant=grant,

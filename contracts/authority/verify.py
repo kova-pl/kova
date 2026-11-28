@@ -1056,6 +1056,29 @@ class ValidationTests(unittest.TestCase):
                 self.assertIsNone(re.search(pattern, value))
         self.assertIsNotNone(re.search(pattern, "/workspace/src/main.keel"))
 
+    def test_connect_and_listen_without_ports_fail_before_authorization(self):
+        for action, host in (("connect", "api.kavar.dev"), ("listen", "127.0.0.1")):
+            with self.subTest(action=action):
+                request = {
+                    "schema": authority.REQUEST_SCHEMA,
+                    "boundary": "mcp_test",
+                    "package": AuthorityFixture.probe.name,
+                    "domain": "net",
+                    "action": action,
+                    "resource": {"type": "host", "host": host},
+                }
+                audit = authority.AuditLog()
+                with self.assertRaisesRegex(
+                    authority.AuthorityError, r"^request\.resource\.port:"
+                ):
+                    authority.evaluate_request(
+                        request,
+                        AuthorityFixture.probe,
+                        AuthorityFixture.host_grant,
+                        auditor=audit,
+                    )
+                self.assertEqual(audit.events, [])
+
     def test_grant_schema_requires_ports_for_connect_and_listen_denies(self):
         schema = json.loads(
             (HERE / "grant.schema.json").read_text(encoding="utf-8")
