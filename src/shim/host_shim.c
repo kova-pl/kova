@@ -651,6 +651,28 @@ static int path_is_directory(const char* path) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static int unc_root_is_directory(const char* path) {
+    wchar_t* wide = widen_utf8(path, "mkdir");
+    if (!wide) return 0;
+    /* GetFileAttributesW cannot query a share root. */
+    HANDLE handle = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        set_windows_error("mkdir");
+        free(wide);
+        return 0;
+    }
+    free(wide);
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL queried = GetFileInformationByHandle(handle, &info);
+    if (!queried) set_windows_error("mkdir");
+    CloseHandle(handle);
+    if (!queried) return 0;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 1;
+    set_error_detail("mkdir", "path component is not a directory");
+    return 0;
+}
+
 static int path_separator(char c) { return c == '/' || c == '\\'; }
 
 static int ascii_letter(char c) {
@@ -663,16 +685,22 @@ static int ascii_equal_ignoring_case(char left, char right) {
     return left == right;
 }
 
+static size_t windows_unc_prefix_length(const char* path) {
+    if (!path_separator(path[0]) || !path_separator(path[1])) return 0;
+    if ((path[2] != '?' && path[2] != '.') || !path_separator(path[3])) return 2;
+    if (strlen(path) >= 8 && ascii_equal_ignoring_case(path[4], 'U') &&
+        ascii_equal_ignoring_case(path[5], 'N') && ascii_equal_ignoring_case(path[6], 'C') &&
+        path_separator(path[7])) {
+        return 8;
+    }
+    return 0;
+}
+
 static size_t windows_path_root_end(const char* path) {
     size_t length = strlen(path);
     if (length >= 2 && path_separator(path[0]) && path_separator(path[1])) {
-        size_t at = 2;
-        if (length >= 8 && (path[2] == '?' || path[2] == '.') && path_separator(path[3]) &&
-            ascii_equal_ignoring_case(path[4], 'U') &&
-            ascii_equal_ignoring_case(path[5], 'N') &&
-            ascii_equal_ignoring_case(path[6], 'C') && path_separator(path[7])) {
-            at = 8;
-        }
+        size_t at = windows_unc_prefix_length(path);
+        if (!at) at = 2;
         size_t server_start = at;
         while (at < length && !path_separator(path[at])) ++at;
         if (at == server_start || at == length) return 0;
@@ -707,7 +735,7 @@ int64_t keel_host_mkdir_p(const char* path) {
         return -1;
     }
     size_t length = strlen(path);
-    char* copy = malloc(length + 1);
+    char* copy = malloc(length + 2);
     if (!copy) {
         set_error_detail("mkdir", "out of memory");
         return -1;
@@ -721,8 +749,15 @@ int64_t keel_host_mkdir_p(const char* path) {
     while (start < length && path_separator(copy[start])) ++start;
     if (start == 0) start = 1;
     if (root_end > 0 && start >= length) {
-        int exists = path_is_directory(copy);
-        if (!exists) set_error_detail("mkdir", "path component is not a directory");
+        int exists;
+        if (windows_unc_prefix_length(copy)) {
+            copy[length] = '\\';
+            copy[length + 1] = '\0';
+            exists = unc_root_is_directory(copy);
+        } else {
+            exists = path_is_directory(copy);
+            if (!exists) set_error_detail("mkdir", "path component is not a directory");
+        }
         free(copy);
         return exists ? 0 : -1;
     }
