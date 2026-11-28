@@ -194,10 +194,23 @@ fn serve_mysql(listener: TcpListener) -> void {
         send_hex(peer, "490000000a382e342e300001000000313233343536373800098a2d02002f0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")
         mysql_recv(peer, data, 1)
         send_hex(peer, "0700000200000002000000")
+        if session == 0 {
+            for _ in 0..2049 {
+                mysql_recv(peer, data, 0)
+                assert_eq(byte_at(data, 0), 31)
+                send_hex(peer, "0700000100000002000000")
+            }
+        }
         mysql_recv(peer, data, 0)
         assert_eq(byte_at(data, 0), 3)
-        expect_text(data, 1, "START TRANSACTION")
-        send_hex(peer, "0700000100000003000000")
+        if session == 0 {
+            expect_text(data, 1, "SET autocommit=0")
+            // Neither SERVER_STATUS_IN_TRANS nor SERVER_STATUS_AUTOCOMMIT is set.
+            send_hex(peer, "0700000100000000000000")
+        } else {
+            expect_text(data, 1, "START TRANSACTION")
+            send_hex(peer, "0700000100000003000000")
+        }
         mysql_recv(peer, data, 0)
         assert_eq(byte_at(data, 0), 31)
         if session == 0 {
@@ -230,7 +243,10 @@ fn exercise_mysql(port: i64, config: PoolConfig, scope: TaskScope) -> void {
         checked_mysql_pool(pool.release(lease), "return MySQL client")
     })
     let first = checked_mysql_pool(pool.acquire(), "acquire MySQL client")
-    checked_out_mysql(pool, first)
+    checked_mysql_pool(pool.with_conn[void](first, |client| {
+        let _ = checked_mysql(client.exec("SET autocommit=0"), "disable MySQL autocommit")
+        assert_eq(client.transaction_status(), MysqlTxStatus.Idle)
+    }), "change idle MySQL session")
     let done = Channel.create(1)
     defer done.destroy()
     checked(scope.spawn(move || {
