@@ -31,7 +31,7 @@ resolve links or establish confinement.
 
 - rooted `open` and `open_dir`
 - bounded `read_dir`, returning an owning `ReadDir` iterator
-- metadata and mutation operations
+- path metadata, open-file length, and mutation operations
 - offset-based `read_at` and `write_at`
 - file and directory sync, handle close, and capability discovery
 
@@ -44,6 +44,8 @@ Call `ReadDir.destroy` to consume the iterator, whether it is open or closed.
 Positional I/O never changes a shared file cursor. `read_at` returns a newly
 owned `ByteBuffer` limited by the explicit `max_bytes`; `write_at` writes all
 provided bytes at the requested offset and returns the byte count.
+`file_len` reads the length through a live file handle. It continues to
+describe that file after the original path is renamed or replaced.
 
 ## Capability Discovery
 

@@ -643,17 +643,20 @@ impl FileServer {
         return self.config
     }
 
-    fn open_file(self, relative: String, len: u64, content_type: String) -> Target {
-        let size = if len > 9223372036854775807 {
-            return Target.Response(server_internal_error())
-        } else {
-            len as i64
-        }
+    fn open_file(self, relative: String, content_type: String) -> Target {
         let file = match self.fs.open(PathView.posix(relative), OpenOptions.read_only()) {
             Ok(value) => value,
             Err(error) => { return Target.Response(server_fs_response(error)) },
         }
-        return Target.File(TargetFile { file: file, len: size, content_type: content_type })
+        let size = self.fs.file_len(file) catch |error| {
+            self.fs.close_file(file) catch |_| {}
+            return Target.Response(server_fs_response(error))
+        }
+        if size > 9223372036854775807 {
+            self.fs.close_file(file) catch |_| {}
+            return Target.Response(server_internal_error())
+        }
+        return Target.File(TargetFile { file: file, len: size as i64, content_type: content_type })
     }
 
     fn try_index(
@@ -670,7 +673,7 @@ impl FileServer {
         return match self.fs.metadata(PathView.posix(candidate), false) {
             Ok(metadata) => {
                 if metadata.kind == FileKind.File {
-                    Ok(Some(self.open_file(candidate, metadata.len, mime_type(candidate))))
+                    Ok(Some(self.open_file(candidate, mime_type(candidate))))
                 } else {
                     Ok(None)
                 }
@@ -732,7 +735,7 @@ impl FileServer {
         match self.fs.metadata(PathView.posix(fallback), false) {
             Ok(metadata) => {
                 if metadata.kind == FileKind.File {
-                    return Ok(self.open_file(fallback, metadata.len, mime_type(fallback)))
+                    return Ok(self.open_file(fallback, mime_type(fallback)))
                 }
                 return Ok(Target.Response(server_not_found()))
             },
@@ -753,7 +756,6 @@ impl FileServer {
                 return match metadata.kind {
                     FileKind.File => Ok(self.open_file(
                         decoded.relative,
-                        metadata.len,
                         mime_type(decoded.relative),
                     )),
                     FileKind.Directory => self.resolve_directory(decoded, request, cancel),
@@ -840,10 +842,6 @@ impl FileServer {
         let file = target.file
         errdefer self.fs.close_file(file) catch |_| {}
         let size = target.len
-        if size < 0 {
-            self.fs.close_file(file) catch |_| {}
-            return Ok(Prepared.Response(server_internal_error()))
-        }
         let chunk_bytes = server_chunk_bytes(self.config)
         let condition = server_header_field(request.headers, "If-None-Match")
         let value = match condition {

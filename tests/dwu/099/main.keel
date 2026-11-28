@@ -58,6 +58,7 @@ extern "c" fn keel_str_try_value_copy(
     require_backing: u32,
 ) -> bool
 extern "c" fn truncate(path: String, length: i64) -> i32
+extern "c" fn rename(from: String, to: String) -> i32
 
 const BIG_TEXT: String = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -261,6 +262,7 @@ pub struct CountingFs {
     inner: OsFs,
     reads: Vec[i64],
     inflate_file_len: i64,
+    swap_root: String,
 }
 
 impl Fs for CountingFs {
@@ -269,6 +271,12 @@ impl Fs for CountingFs {
     }
 
     pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        if self.swap_root != "" && path.as_str() == "swap.txt" {
+            let replaced = unsafe {
+                rename(self.swap_root ++ "/swap-new.txt", self.swap_root ++ "/swap.txt")
+            }
+            if replaced != 0 { return Err(FsError.Io) }
+        }
         return self.inner.open(path, options)
     }
 
@@ -285,13 +293,11 @@ impl Fs for CountingFs {
         path: PathView,
         follow_symlinks: bool,
     ) -> Result[Metadata, FsError] {
-        let metadata = try self.inner.metadata(path, follow_symlinks)
-        let len = if metadata.kind == FileKind.File && self.inflate_file_len > 0 {
-            metadata.len + self.inflate_file_len as u64
-        } else {
-            metadata.len
-        }
-        return Ok(Metadata { kind: metadata.kind, len: len })
+        return self.inner.metadata(path, follow_symlinks)
+    }
+
+    pub fn file_len(self, file: File) -> Result[u64, FsError] {
+        return Ok((try self.inner.file_len(file)) + self.inflate_file_len as u64)
     }
 
     pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
@@ -1181,7 +1187,12 @@ fn check_buffer_limit(fs: OsFs, root: String) -> void {
     defer reads.destroy()
     reads.push(0)
     reads.push(0)
-    let server = FileServer.new(CountingFs { inner: fs, reads: reads, inflate_file_len: 0 })
+    let server = FileServer.new(CountingFs {
+        inner: fs,
+        reads: reads,
+        inflate_file_len: 0,
+        swap_root: "",
+    })
     let baseline = unsafe { keel_rt_audit_live_handles() }
 
     expect_buffer_limit(server, request("GET", "/oversized.bin"))
@@ -1207,6 +1218,29 @@ fn check_buffer_limit(fs: OsFs, root: String) -> void {
     assert_eq(byte_len(exact.response.body), 1048576)
     assert_eq(header(exact, "Content-Range"), "bytes 0-1048575/1048577")
     assert_eq(reads.get(0) orelse - 1, 1048576)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+}
+
+fn check_replaced_file(fs: OsFs, root: String) -> void {
+    let reads = Vec[i64].create()
+    defer reads.destroy()
+    reads.push(0)
+    reads.push(0)
+    let swapping = FileServer.new(CountingFs {
+        inner: fs,
+        reads: reads,
+        inflate_file_len: 0,
+        swap_root: root,
+    })
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let partial = expect_status(
+        swapping.handle(request_headers("GET", "/swap.txt", "Range: bytes=2-5")),
+        206,
+        "range uses the replacement opened after path metadata",
+    )
+    assert_eq(header(partial, "Content-Range"), "bytes 2-5/10")
+    expect_body(partial, "2345", "replacement range body")
+    assert_eq(reads.get(0) orelse - 1, 4)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
 }
 
@@ -1246,7 +1280,7 @@ fn check_os_symlinks(root: String) -> void {
     let reads = Vec[i64].create()
     reads.push(0)
     reads.push(0)
-    let counting = CountingFs { inner: fs, reads: reads, inflate_file_len: 0 }
+    let counting = CountingFs { inner: fs, reads: reads, inflate_file_len: 0, swap_root: "" }
     let counting_server = FileServer.new(counting)
     let ranged = expect_status(
         counting_server.handle(request_headers("GET", "/hello.txt", "Range: bytes=2-3")),
@@ -1264,6 +1298,7 @@ fn check_os_symlinks(root: String) -> void {
         inner: fs,
         reads: lying_reads,
         inflate_file_len: 1,
+        swap_root: "",
     }
     let lying_server = FileServer.new(lying)
     match lying_server.handle(request("GET", "/hello.txt")) {
@@ -1528,6 +1563,7 @@ fn main() {
     defer os_fs.destroy()
     run_suite(os_fs, "os")
     check_buffer_limit(os_fs, root)
+    check_replaced_file(os_fs, root)
     check_os_symlinks(root)
 
     let embed_fs = match EmbedFs.from_entries(assets()) {

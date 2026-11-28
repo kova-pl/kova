@@ -194,6 +194,8 @@ cc_bin="${CC:-cc}"
 start_race() {
     rm -f "$scratch/stop-race" "$scratch/root/race.new"
     printf 'inside' >"$scratch/root/race.txt"
+    printf 'old' >"$scratch/root/swap.txt"
+    printf '0123456789' >"$scratch/root/swap-new.txt"
     (
         while [[ ! -e "$scratch/stop-race" ]]; do
             ln -sfn ../outside/secret.txt "$scratch/root/race.txt"
