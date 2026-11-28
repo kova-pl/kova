@@ -1,0 +1,102 @@
+//! DWU w3-041 live bind/connect, echo, EOF, and shutdown checks.
+
+package dwu.w3_041_socket
+
+import std.fmt.{fmt_i64}
+import std.net.unix.{Shutdown, UnixAddr, UnixError, UnixListener, UnixStream,
+    unix_supports_abstract,
+}
+import std.os.{pid}
+
+fn require(label: String, passed: bool) -> void {
+    assert_msg(passed, label)
+}
+
+fn test_addr(label: String) -> Result[UnixAddr, UnixError] {
+    let path = "/tmp/keel-dwu041-" ++ label ++ "-" ++ fmt_i64(pid()) ++ ".sock"
+    return UnixAddr.from_path(path)
+}
+
+fn echo_session(addr: UnixAddr) -> Result[void, UnixError] {
+    let listener = try UnixListener.bind_reclaim(addr)
+    defer listener.close()
+    let client = try UnixStream.connect(addr)
+    defer client.close()
+    let server = try listener.accept()
+    defer server.close()
+
+    let sent = try client.write("hello ")
+    require("write reports the accepted byte count", sent == 6)
+    try client.write_all("unix")
+    let request = try server.read(64)
+    require("client to server payload", request == "hello unix")
+
+    try server.write_all("echo:" ++ request)
+    let reply = try client.read(64)
+    require("server to client payload", reply == "echo:hello unix")
+
+    try client.shutdown(Shutdown.Write)
+    require("peer write shutdown reports EOF", (try server.read(32)) == "")
+    try server.write_all("after-eof")
+    require("half-close keeps the reverse direction", (try client.read(32)) == "after-eof")
+
+    try server.shutdown(Shutdown.Both)
+    require("both-direction shutdown reports EOF", (try client.read(32)) == "")
+    return Ok(void)
+}
+
+fn test_echo() -> Result[void, UnixError] {
+    let addr = try test_addr("echo")
+    try echo_session(addr)
+    let again = try UnixListener.bind_cleanup(addr)
+    again.close()
+    return Ok(void)
+}
+
+fn test_abstract() -> Result[void, UnixError] {
+    if !unix_supports_abstract() {
+        return Ok(void)
+    }
+    let addr = try UnixAddr.from_abstract("keel-dwu041-" ++ fmt_i64(pid()))
+    let listener = try UnixListener.bind_cleanup(addr)
+    defer listener.close()
+    let client = try UnixStream.connect(addr)
+    defer client.close()
+    let server = try listener.accept()
+    defer server.close()
+    try client.write_all("abstract")
+    require("abstract endpoint echo", (try server.read(32)) == "abstract")
+    return Ok(void)
+}
+
+fn main() {
+    test_echo() catch |error| {
+        println("echo failure: " ++ match error {
+            UnixError.Unsupported => "unsupported",
+            UnixError.InvalidArgument => "invalid-argument",
+            UnixError.InvalidAddr => "invalid-address",
+            UnixError.NulByte => "nul-byte",
+            UnixError.PathTooLong => "path-too-long",
+            UnixError.NameTooLong => "name-too-long",
+            UnixError.AddrInUse => "address-in-use",
+            UnixError.PermissionDenied => "permission-denied",
+            UnixError.NotFound => "not-found",
+            UnixError.ConnectionRefused => "connection-refused",
+            UnixError.ConnectionReset => "connection-reset",
+            UnixError.BrokenPipe => "broken-pipe",
+            UnixError.NotConnected => "not-connected",
+            UnixError.WouldBlock => "would-block",
+            UnixError.Interrupted => "interrupted",
+            UnixError.TimedOut => "timed-out",
+            UnixError.TooManyOpenFiles => "too-many-open-files",
+            UnixError.NoSpace => "no-space",
+            UnixError.Closed => "closed",
+            UnixError.IoFailed => "io-failed",
+            UnixError.OutOfMemory => "out-of-memory",
+            UnixError.InvalidUtf8 => "invalid-utf8",
+        })
+        assert(false)
+    }
+    test_abstract() catch |_| { assert(false) }
+    println("DWU 041 Unix stream PASS")
+}

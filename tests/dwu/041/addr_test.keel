@@ -1,0 +1,90 @@
+//! DWU w3-041 Unix address representation and length-bound checks.
+
+package dwu.w3_041_addr
+
+import std.net.unix.{UnixAddr, UnixAddrKind, UnixError, unix_abstract_max, unix_path_max,
+    unix_supported, unix_supports_abstract,
+}
+
+fn require(label: String, passed: bool) -> void {
+    assert_msg(passed, label)
+}
+
+fn repeat(text: String, count: i64) -> String {
+    let mut output = ""
+    let mut index = 0
+    while index < count {
+        output = output ++ text
+        index += 1
+    }
+    return output
+}
+
+fn test_path_values() -> void {
+    require("Unix sockets supported on the host", unix_supported())
+    require("path limit is positive", unix_path_max() > 0)
+
+    let address = UnixAddr.from_path("/tmp/keel-dwu041.example") catch |_| {
+        return require("valid pathname constructor", false)
+    }
+    require("pathname kind", address.kind() == UnixAddrKind.Path && address.is_path())
+    require("pathname payload", address.as_path() == Some("/tmp/keel-dwu041.example"))
+    require("pathname string", address.to_string() == "/tmp/keel-dwu041.example")
+    require("pathname length", address.len() == 24)
+    require(
+        "pathname equality",
+        address.eq(UnixAddr.path("/tmp/keel-dwu041.example") catch |_| address),
+    )
+
+    require("empty pathname rejected", match UnixAddr.from_path("") {
+        Err(UnixError.InvalidAddr) => true,
+        _ => false,
+    },
+    )
+
+    let maximum = unix_path_max()
+    let exact = "/" ++ repeat("a", maximum - 1)
+    require("maximum pathname accepted", match UnixAddr.from_path(exact) {
+        Ok(value) => value.len() == maximum,
+        Err(_) => false,
+    },
+    )
+    let oversized = "/" ++ repeat("a", maximum)
+    require("oversized pathname rejected", match UnixAddr.from_path(oversized) {
+        Err(UnixError.PathTooLong) => true,
+        _ => false,
+    },
+    )
+}
+
+fn test_abstract_and_unnamed() -> void {
+    let abstract = UnixAddr.from_abstract("keel-dwu041")
+    if unix_supports_abstract() {
+        require("Linux abstract limit", unix_abstract_max() > 0)
+        let address = abstract catch |_| {
+            return require("abstract constructor", false)
+        }
+        require("abstract kind and payload", address.is_abstract() &&
+            address.as_abstract() == Some("keel-dwu041") && address.to_string() == "@keel-dwu041",
+        )
+        require("abstract length", address.len() == 11)
+    } else {
+        require("abstract reported unsupported", match abstract {
+            Err(UnixError.Unsupported) => true,
+            _ => false,
+        },
+        )
+    }
+
+    let unnamed = UnixAddr.unnamed()
+    require("unnamed representation", unnamed.is_unnamed() && unnamed.as_path() == None &&
+        unnamed.as_abstract() == None && unnamed.len() == 0 && unnamed.to_string() == "<unnamed>",
+    )
+    require("unnamed is not a path", !unnamed.is_path() && !unnamed.is_abstract())
+}
+
+fn main() {
+    test_path_values()
+    test_abstract_and_unnamed()
+    println("DWU 041 Unix address PASS")
+}
