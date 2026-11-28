@@ -337,8 +337,12 @@ target_link_libraries(keel_sema PUBLIC keel_frontend)
 keel_enable_warnings(keel_sema)
 
 # 4. ir: Typed Mid-level IR, LIFO defer/context lowering & error union widening
-add_library(keel_ir STATIC src/ir/lower.cpp src/ir/analysis.cpp)
-target_link_libraries(keel_ir PUBLIC keel_sema)
+add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
+target_link_libraries(keel_ir_analysis PUBLIC keel_common)
+keel_enable_warnings(keel_ir_analysis)
+
+add_library(keel_ir STATIC src/ir/lower.cpp)
+target_link_libraries(keel_ir PUBLIC keel_ir_analysis keel_sema)
 keel_enable_warnings(keel_ir)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
@@ -347,7 +351,7 @@ add_library(keel_codegen STATIC
     src/codegen/llvm_stackless.cpp
     src/codegen/debug_decode.cpp
 )
-target_link_libraries(keel_codegen PUBLIC keel_ir)
+target_link_libraries(keel_codegen PUBLIC keel_ir_analysis)
 target_link_libraries(keel_codegen PRIVATE keel_rt)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
@@ -525,7 +529,7 @@ if(UNIX)
 endif()
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp src/driver/host_process.cpp
     src/driver/native_build.cpp src/driver/stage1_bridge.cpp src/driver/obs_tool.cpp src/driver/governance_tool.cpp)
-target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime PRIVATE keel_obs)
+target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_ir keel_comptime PRIVATE keel_obs)
 if(APPLE)
     target_compile_definitions(keel_driver PRIVATE
         KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}")

@@ -92,11 +92,13 @@ Current target graph:
 keel_frontend -> keel_common
 keel_comptime -> keel_frontend
 keel_sema -> keel_frontend keel_build
-keel_ir -> keel_sema
-keel_codegen -> keel_ir keel_build keel_rt
+keel_ir_analysis -> keel_common
+keel_ir -> keel_ir_analysis keel_sema
+keel_codegen -> keel_ir_analysis keel_build keel_rt
 keel_build -> keel_frontend
-keel_driver -> keel_codegen keel_build keel_comptime
+keel_driver -> keel_codegen keel_build keel_ir keel_comptime
 keelc-bootstrap -> keel_driver
+keelc-seed-boot -> keel_driver
 ```
 
 The public `keelc` self-link path obtains `keel_backend_libs.rsp` from the
@@ -108,7 +110,7 @@ link closure.
 | :--- | :--- |
 | `keel_build -> keel_frontend` | Route manifest, dependency, import discovery, and `build_cfg` readers through Stage-1 |
 | `keel_driver -> keel_comptime -> keel_frontend` and driver/tool fallbacks | Keep the C++ evaluator, loader, and lexer/parser/checker/lowerer entry points in the private seed link closure |
-| `keel_codegen -> keel_ir -> keel_sema` | Give codegen a backend-owned KIR and type model, and link only that model from public `keelc` |
+| `keel_codegen -> keel_ir_analysis` | Link IR analysis independently of the legacy lowering archive |
 | JSON and C ABI readers in the shared host libraries | Extract the JSON reader and the KIR/ABI metadata they need into neutral targets |
 
 Exit when public `keelc` built via `-DKEELC_BOOTSTRAP` links without
