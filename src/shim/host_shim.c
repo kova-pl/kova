@@ -28,6 +28,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -257,6 +258,49 @@ int64_t keel_host_read(int64_t handle, void* buf, uint64_t len) {
 #endif
 }
 
+#if !defined(_WIN32)
+static int sigpipe_is_pending(void) {
+    sigset_t pending;
+    return sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+}
+
+static void discard_pending_sigpipe(const sigset_t* set) {
+#if defined(__APPLE__)
+    if (sigpipe_is_pending()) {
+        int signal = 0;
+        (void)sigwait(set, &signal);
+    }
+#else
+    const struct timespec timeout = {0, 0};
+    while (sigtimedwait(set, NULL, &timeout) < 0 && errno == EINTR) {}
+#endif
+}
+
+static ssize_t write_without_sigpipe(int fd, const void* buf, size_t len) {
+    sigset_t set;
+    sigset_t previous;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    int mask_error = pthread_sigmask(SIG_BLOCK, &set, &previous);
+    if (mask_error != 0) {
+        errno = mask_error;
+        return -1;
+    }
+    const int was_pending = sigpipe_is_pending();
+    ssize_t count;
+    do {
+        count = write(fd, buf, len);
+    } while (count < 0 && errno == EINTR);
+    const int saved_errno = errno;
+    if (count < 0 && saved_errno == EPIPE && !was_pending) {
+        discard_pending_sigpipe(&set);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = saved_errno;
+    return count;
+}
+#endif
+
 int64_t keel_host_write(int64_t handle, const void* buf, uint64_t len) {
     if (handle < 0 || (!buf && len != 0) || len > SIZE_MAX) {
         set_error_detail("write", "invalid handle or buffer");
@@ -272,10 +316,7 @@ int64_t keel_host_write(int64_t handle, const void* buf, uint64_t len) {
     }
     return (int64_t)count;
 #else
-    ssize_t count;
-    do {
-        count = write((int)handle, buf, (size_t)len);
-    } while (count < 0 && errno == EINTR);
+    ssize_t count = write_without_sigpipe((int)handle, buf, (size_t)len);
     if (count < 0) set_errno_error("write");
     return (int64_t)count;
 #endif

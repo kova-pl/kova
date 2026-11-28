@@ -7,6 +7,7 @@
 
 #include "keel/shim/host_shim.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,9 @@
 #include <process.h>
 #define TEST_GETPID _getpid
 #else
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 #define TEST_GETPID getpid
 #endif
@@ -90,6 +94,45 @@ static int set_test_env(const char* name, const char* value) {
 static void remove_path(const char* path) {
     if (path && *path) keel_host_unlink(path);
 }
+
+#if !defined(_WIN32)
+static void test_broken_pipe_write(void) {
+    struct sigaction action;
+    struct sigaction previous_action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    check(sigaction(SIGPIPE, &action, &previous_action) == 0,
+          "test enables the default SIGPIPE action");
+
+    sigset_t sigpipe;
+    sigset_t previous_mask;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    check(pthread_sigmask(SIG_UNBLOCK, &sigpipe, &previous_mask) == 0,
+          "test unblocks SIGPIPE");
+
+    int64_t read_fd = -1;
+    int64_t write_fd = -1;
+    check(keel_host_pipe(&read_fd, &write_fd) == 0, "broken-pipe test creates a pipe");
+    if (read_fd >= 0) check(keel_host_close(read_fd) == 0, "test closes the pipe reader");
+    if (write_fd >= 0) {
+        errno = 0;
+        int64_t written = keel_host_write(write_fd, "broken", 6);
+        check(written < 0, "write to a broken pipe reports an error");
+        check(errno == EPIPE, "write to a broken pipe reports EPIPE");
+        sigset_t pending;
+        check(sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 0,
+              "broken-pipe write does not leave SIGPIPE pending");
+        check(keel_host_close(write_fd) == 0, "test closes the pipe writer");
+    }
+
+    check(pthread_sigmask(SIG_SETMASK, &previous_mask, NULL) == 0,
+          "test restores the signal mask");
+    check(sigaction(SIGPIPE, &previous_action, NULL) == 0,
+          "test restores the SIGPIPE action");
+}
+#endif
 
 int main(int argc, char** argv) {
     if (argc >= 2 && strcmp(argv[1], "--host-shim-child") == 0) return child_mode(argc, argv);
@@ -185,6 +228,12 @@ int main(int argc, char** argv) {
     int64_t pipe_write = -1;
     check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "pipe creates both ends");
     check(pipe_read >= 0 && pipe_write >= 0, "pipe handles are live");
+#if !defined(_WIN32)
+    check(pipe_read >= 0 && (fcntl((int)pipe_read, F_GETFD) & FD_CLOEXEC) != 0,
+          "pipe read end is close-on-exec");
+    check(pipe_write >= 0 && (fcntl((int)pipe_write, F_GETFD) & FD_CLOEXEC) != 0,
+          "pipe write end is close-on-exec");
+#endif
     check(pipe_write >= 0 && keel_host_write(pipe_write, "pipe", 4) == 4, "pipe write succeeds");
     char pipe_bytes[8] = {0};
     check(pipe_read >= 0 && keel_host_read(pipe_read, pipe_bytes, sizeof(pipe_bytes)) == 4,
@@ -192,6 +241,10 @@ int main(int argc, char** argv) {
     check(strcmp(pipe_bytes, "pipe") == 0, "pipe preserves bytes");
     check(pipe_read >= 0 && keel_host_close(pipe_read) == 0, "pipe read end closes");
     check(pipe_write >= 0 && keel_host_close(pipe_write) == 0, "pipe write end closes");
+
+#if !defined(_WIN32)
+    test_broken_pipe_write();
+#endif
 
     pipe_read = pipe_write = -1;
     check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "spawn pipe is created");
