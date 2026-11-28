@@ -48,8 +48,13 @@ fn kir_text_quote(value: String) -> String {
     return buf_as_str(out)
 }
 
+fn kir_text_decl_name(decl: KirDecl) -> String {
+    return if decl.kind == KIR_DECL_EXTERN && !str_eq(decl.link_name, "") { decl.link_name }
+        else { decl.bridge_name }
+}
+
 fn kir_text_name(text: KirText, id: SymbolId) -> String {
-    return text.mod.declarations.index_get(kir_decl_slot(text.mod, id)).bridge_name
+    return kir_text_decl_name(text.mod.declarations.index_get(kir_decl_slot(text.mod, id)))
 }
 
 fn kir_text_array_name(text: KirText, id: TypeId) -> String {
@@ -476,7 +481,7 @@ fn kir_text_term(body: KirTextBody, term: KirTerminator) {
 
 fn kir_text_signature(text: KirText, decl: KirDecl, prefix: String, names: bool) {
     let out = buf_new()
-    buf_push_str(out, prefix ++ decl.bridge_name ++ " " ++ kir_text_type(text, decl.signature.result))
+    buf_push_str(out, prefix ++ kir_text_decl_name(decl) ++ " " ++ kir_text_type(text, decl.signature.result))
     let mut i = 0
     while i < decl.signature.params.len() {
         let name = if names { "$arg" ++ i64_text(i) ++ ":" } else { "" }
@@ -614,17 +619,18 @@ fn kir_text_declaration(text: KirText, decl: KirDecl) {
         kir_text_line(text, "; kovar_global " ++ decl.bridge_name ++ " " ++ kir_text_type(text, decl.ty))
     }
     if kir_callable(decl) {
+        let name = kir_text_decl_name(decl)
         let abi = decl.signature.abi
         if abi.variadic || !str_eq(abi.import_module, "") || decl.linkage == KIR_LINK_WEAK {
             let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_CALL_ABI", decl.symbol, decl.span)
         }
         let effect = if (decl.signature.effects & KIR_EFFECT_SUSPEND) != 0 { "may_suspend" } else { "no_suspend" }
         if decl.kind == KIR_DECL_FUNCTION || (decl.signature.effects & KIR_EFFECT_SUSPEND) != 0 {
-            kir_text_line(text, "ATTR fn " ++ decl.bridge_name ++ " " ++ effect)
+            kir_text_line(text, "ATTR fn " ++ name ++ " " ++ effect)
         }
-        if abi.borrowed_receiver { kir_text_line(text, "ATTR fn " ++ decl.bridge_name ++ " borrow_mut_self") }
+        if abi.borrowed_receiver { kir_text_line(text, "ATTR fn " ++ name ++ " borrow_mut_self") }
         if !str_eq(abi.export_name, "") {
-            kir_text_line(text, "ATTR fn " ++ decl.bridge_name ++ " export " ++ kir_text_quote(abi.export_name))
+            kir_text_line(text, "ATTR fn " ++ name ++ " export " ++ kir_text_quote(abi.export_name))
         }
     }
 }
@@ -684,11 +690,20 @@ fn kir_project_text(verified: KirVerified) -> KirTextProjection {
     kir_text_line(text, "PACKAGE " ++ kir_text_quote(text.mod.package_name))
     kir_text_arrays(text)
     let order = kir_decl_order(text.mod)
+    let callable_names = HashMap[String, i64].new()
+    defer callable_names.destroy()
     let mut i = 0
     let mut declared_cancel = false
     while i < order.len() {
         let decl = text.mod.declarations.index_get(order.index_get(i))
-        if str_eq(decl.bridge_name, "keel_task_cancel_current") && kir_callable(decl) { declared_cancel = true }
+        if kir_callable(decl) {
+            let name = kir_text_decl_name(decl)
+            if callable_names.contains(name) {
+                let _issue = kir_issue(text.diagnostics, "KIR_BRIDGE_CALL_NAME", decl.symbol, decl.span)
+            }
+            let _recorded = callable_names.insert(name, i)
+            if str_eq(name, "keel_task_cancel_current") { declared_cancel = true }
+        }
         kir_text_declaration(text, decl)
         i += 1
     }
