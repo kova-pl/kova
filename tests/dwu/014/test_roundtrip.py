@@ -117,6 +117,20 @@ class GoldenSnapshotTests(unittest.TestCase):
             with self.subTest(parser=parser.__name__):
                 self.assertEqual(parser(encoded), empty)
 
+    def test_ndjson_accepts_crlf_record_separators(self) -> None:
+        payload = self.golden_ndjson.replace(b"\n", b"\r\n")
+        self.assertEqual(parse_ndjson(payload), self.snapshot)
+        self.assertEqual(parse_auto(payload), self.snapshot)
+
+    def test_ndjson_round_trips_unicode_line_separators_in_yank_reason(self) -> None:
+        reason = "superseded\u2028by net_core 2.0"
+        snapshot = support.snapshot(
+            support.package(yanked=True, yanked_reason=reason)
+        )
+        encoded = serialize_ndjson(snapshot)
+        self.assertIn(reason, encoded)
+        self.assertEqual(parse_ndjson(encoded), snapshot)
+
     def test_package_records_are_immutable_values(self) -> None:
         record = self.snapshot.packages[0]
         self.assertIsInstance(record, PackageRecord)

@@ -192,7 +192,15 @@ class VersionRequirement:
                 path=path,
                 code="invalid_version_requirement",
             )
-        return cls(" || ".join(clauses))
+        canonical = " || ".join(clauses)
+        if len(canonical) > _MAX_REQUIREMENT_LENGTH:
+            raise ValidationError(
+                f"dependency requirement must contain 1-{_MAX_REQUIREMENT_LENGTH} "
+                "characters after normalization",
+                path=path,
+                code="invalid_version_requirement",
+            )
+        return cls(canonical)
 
     def __str__(self) -> str:
         return self.text
@@ -225,6 +233,12 @@ def _parse_requirement_term(term: str, path: str) -> str:
         if operator:
             raise ValidationError(
                 "the '*' requirement cannot have an operator",
+                path=path,
+                code="invalid_version_requirement",
+            )
+        if prerelease or build:
+            raise ValidationError(
+                "the '*' requirement cannot have prerelease or build metadata",
                 path=path,
                 code="invalid_version_requirement",
             )

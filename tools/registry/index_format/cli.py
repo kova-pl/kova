@@ -75,11 +75,14 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "digest":
             print(parse_auto(payload).digest)
             return 0
-        output = canonicalize(payload, ndjson=arguments.format == "ndjson")
+        output = canonicalize(
+            payload,
+            ndjson=arguments.format == "ndjson",
+        ).encode("utf-8")
         if arguments.output:
-            Path(arguments.output).write_bytes(output.encode("utf-8"))
+            Path(arguments.output).write_bytes(output)
         else:
-            sys.stdout.write(output)
+            sys.stdout.buffer.write(output)
         return 0
     except (IndexFormatError, OSError) as error:
         code = error.code if isinstance(error, IndexFormatError) else "io_error"

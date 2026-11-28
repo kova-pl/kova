@@ -80,6 +80,8 @@ class SourceIdentityTests(unittest.TestCase):
             "https://pkg.example\\@evil/demo.tar.zst",
             "https://pkg.example/%0a/demo.tar.zst",
             "https://pkg.example/%zz/demo.tar.zst",
+            "https://pkg.example/demo.tar.zst?",
+            "https://pkg.example/demo.tar.zst#",
         ):
             with self.subTest(url=url):
                 with self.assertRaises(IndexFormatError) as raised:
@@ -159,6 +161,17 @@ class YankedTests(unittest.TestCase):
         parsed = parse_snapshot(serialize_snapshot(support.snapshot(record)))
         self.assertEqual(parsed.packages[0].dependencies.normal[0].name, "bytes_core")
         self.assertEqual(parsed.packages[0].source.signature_key_id, "ed25519:demo")
+
+    def test_yanked_reason_rejects_non_scalar_unicode(self) -> None:
+        reason = "bad\ud800reason"
+        with self.assertRaises(IndexFormatError) as raised:
+            validate_yanked(True, reason)
+        self.assertEqual(raised.exception.code, "invalid_unicode")
+        self.assertEqual(raised.exception.path, "yanked_reason")
+
+        record = support.package(yanked=True, yanked_reason=reason)
+        with self.assertRaises(IndexFormatError):
+            serialize_snapshot(support.snapshot(record))
 
 
 if __name__ == "__main__":

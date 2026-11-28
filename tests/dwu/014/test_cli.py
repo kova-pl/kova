@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import support
+from tools.registry.index_format import serialize_snapshot
 
 
 class CLITests(unittest.TestCase):
@@ -23,11 +24,14 @@ class CLITests(unittest.TestCase):
         *arguments: str,
         stdin: bytes | None = None,
         seed: str | None = None,
+        pythonioencoding: str | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         if seed is not None:
             environment["PYTHONHASHSEED"] = seed
+        if pythonioencoding is not None:
+            environment["PYTHONIOENCODING"] = pythonioencoding
         return subprocess.run(
             [sys.executable, "-B", "-m", "tools.registry.index_format", *arguments],
             cwd=support.REPO_ROOT,
@@ -73,6 +77,31 @@ class CLITests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr.decode())
             outputs.append(completed.stdout)
         self.assertEqual(outputs, [self.json_bytes] * len(outputs))
+
+    def test_canonicalize_writes_utf8_regardless_of_stdio_encoding(self) -> None:
+        record = support.package(
+            name="cafe",
+            yanked=True,
+            yanked_reason="café",
+        )
+        payload = serialize_snapshot(support.snapshot(record)).encode("utf-8")
+        completed = self.run_cli(
+            "canonicalize",
+            "-",
+            stdin=payload,
+            pythonioencoding="cp1252",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode())
+        self.assertEqual(completed.stdout, payload)
+
+    def test_deeply_nested_input_reports_a_parse_error(self) -> None:
+        depth = sys.getrecursionlimit() + 100
+        payload = ("[" * depth + "0" + "]" * depth).encode("ascii")
+        completed = self.run_cli("canonicalize", "-", stdin=payload)
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, b"")
+        self.assertIn(b"malformed_json", completed.stderr)
+        self.assertNotIn(b"Traceback", completed.stderr)
 
     def test_invalid_input_exits_nonzero_without_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kovar-dwu014-") as directory:

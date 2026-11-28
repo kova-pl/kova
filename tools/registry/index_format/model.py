@@ -236,6 +236,14 @@ def validate_yanked(
             path + "_reason",
             "invalid_yank_metadata",
         )
+    try:
+        reason.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise _fail(
+            "yanked_reason must contain Unicode scalar values",
+            path + "_reason",
+            "invalid_unicode",
+        ) from error
     return True, reason
 
 
@@ -254,6 +262,12 @@ def validate_source(source: Source, *, path: str = "source") -> Source:
     if "\\" in url:
         raise _fail(
             "source URL must not contain backslashes",
+            path + ".url",
+            "invalid_source",
+        )
+    if "?" in url or "#" in url:
+        raise _fail(
+            "source URL must not contain query or fragment delimiters",
             path + ".url",
             "invalid_source",
         )
