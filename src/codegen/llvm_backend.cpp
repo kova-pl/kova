@@ -5268,10 +5268,25 @@ std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
             std::istringstream entry(line);
             std::string argument;
             if (!(entry >> std::quoted(argument))) return {};
-            libraries.push_back(std::move(argument));
-        } else {
-            libraries.push_back(std::move(line));
+            line = std::move(argument);
         }
+        if (!libraries.empty()) {
+            auto& previous = libraries.back();
+            // The legacy source driver deduplicates entries before passing them to LLD.
+            if (previous == "-rpath") {
+#if defined(__APPLE__)
+                previous = "-Wl,-rpath," + line;
+#else
+                previous = "--rpath=" + line;
+#endif
+                continue;
+            }
+            if (previous == "-L" || previous == "-l" || previous == "-F") {
+                previous += line;
+                continue;
+            }
+        }
+        libraries.push_back(std::move(line));
     }
     return libraries;
 }
