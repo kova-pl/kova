@@ -38,12 +38,21 @@ cd "$root"
     "$root/std/fs/capability/capability.keel" \
     "$root/std/fs/embed/embed.keel" \
     "$here/main.keel" \
-    "$here/read_dir_copy.keel"
+    "$here/read_dir_copy.keel" \
+    "$here/builder_ownership.keel"
 "$compiler" check "$here/main.keel"
 if "$compiler" check "$here/read_dir_copy.keel" >"$scratch/read-dir-copy.log" 2>&1 ||
     ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `snapshot`' "$scratch/read-dir-copy.log"; then
     cat "$scratch/read-dir-copy.log" >&2
     printf 'expected the compiler to reject copying ReadDir\n' >&2
+    exit 1
+fi
+if "$compiler" check "$here/builder_ownership.keel" >"$scratch/builder-ownership.log" 2>&1 ||
+    ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `copied_builder`' "$scratch/builder-ownership.log" ||
+    ! grep -Fq 'error[E0208]: use of moved value `built_builder`' "$scratch/builder-ownership.log" ||
+    ! grep -Fq 'error[E0208]: use of moved value `destroyed_builder`' "$scratch/builder-ownership.log"; then
+    cat "$scratch/builder-ownership.log" >&2
+    printf 'expected the compiler to reject copying or reusing EmbedFsBuilder\n' >&2
     exit 1
 fi
 TMPDIR="$scratch" "$compiler" run "$here/main.keel" >"$scratch/stdout"

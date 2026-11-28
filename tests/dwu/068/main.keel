@@ -20,6 +20,7 @@ import std.fs.capability.{
     ReadDir,
 }
 import std.fs.embed.{EmbedEntry, EmbedFs, EmbedFsBuilder}
+import std.mem.{ArenaMgr}
 import std.path.components.{PathView}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -31,7 +32,7 @@ fn dwu068_assets() -> Vec[EmbedEntry] {
     entries.push(EmbedEntry.directory("empty"))
     entries.push(EmbedEntry.file("zeta.txt", "last"))
     entries.push(EmbedEntry.file("index.html", "hello embedded"))
-    entries.push(EmbedEntry.file("data/beta.bin", "ABC"))
+    entries.push(EmbedEntry.file("data/beta.bin", "A\0B\0C"))
     entries.push(EmbedEntry.file("data/alpha.txt", "0123456789"))
     entries.push(EmbedEntry.file("data/nested/gamma.txt", "gamma"))
     entries.push(EmbedEntry.directory("data/empty-child"))
@@ -220,19 +221,21 @@ fn dwu068_check_reads(fs: EmbedFs) -> Result[void, FsError] {
 
     let binary = try fs.open(PathView.posix("data/beta.bin"), OpenOptions.read_only())
     defer fs.close_file(binary) catch |_| {}
-    let binary_bytes = match fs.read_at(binary, 0, 8) {
-        Ok(value) => value,
-        Err(_) => { return Err(FsError.Io) },
-    }
+    let binary_meta = try fs.metadata(PathView.posix("data/beta.bin"), false)
+    assert_eq(binary_meta.len, 5)
+    let binary_bytes = try fs.read_at(binary, 0, 8)
     defer binary_bytes.destroy()
-    assert_eq(binary_bytes.len(), 3)
+    assert_eq(binary_bytes.len(), 5)
     assert_eq(binary_bytes.at(0) orelse 0, 65)
-    assert_eq(binary_bytes.at(1) orelse 0, 66)
-    assert_eq(binary_bytes.at(2) orelse 0, 67)
-    let middle = try fs.read_at(binary, 1, 1)
+    assert_eq(binary_bytes.at(1) orelse 1, 0)
+    assert_eq(binary_bytes.at(2) orelse 0, 66)
+    assert_eq(binary_bytes.at(3) orelse 1, 0)
+    assert_eq(binary_bytes.at(4) orelse 0, 67)
+    let middle = try fs.read_at(binary, 1, 2)
     defer middle.destroy()
-    assert_eq(middle.len(), 1)
-    assert_eq(middle.at(0) orelse 1, 66)
+    assert_eq(middle.len(), 2)
+    assert_eq(middle.at(0) orelse 1, 0)
+    assert_eq(middle.at(1) orelse 0, 66)
 
     let file_meta = dwu068_expect_metadata(fs.metadata(
         PathView.posix("data/alpha.txt"),
@@ -418,6 +421,38 @@ fn dwu068_check_read_dir(fs: EmbedFs) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn dwu068_check_snapshot_allocations() -> Result[void, FsError] {
+    let parent = "a-directory-name-longer-than-inline-text"
+    let name = "a-file-name-longer-than-inline-text.txt"
+    let assets = Vec[EmbedEntry].create()
+    assets.push(EmbedEntry.directory("empty"))
+    assets.push(EmbedEntry.file(parent ++ "/" ++ name, "data"))
+    let fs = try EmbedFs.from_entries(assets)
+    defer fs.destroy()
+    let empty = try fs.open_dir(PathView.posix("empty"))
+    let populated = try fs.open_dir(PathView.posix(parent))
+    defer fs.close_dir(empty) catch |_| {}
+    defer fs.close_dir(populated) catch |_| {}
+
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let used = arena.used()
+    with (mem: arena) {
+        let mut count = 0
+        while count < 32 {
+            let empty_entries = try fs.read_dir(empty, 0)
+            assert_eq(empty_entries.remaining(), 0)
+            empty_entries.destroy()
+            let mut entries = try fs.read_dir(populated, 1)
+            dwu068_expect_entry(entries.next(), name, FileKind.File)
+            entries.destroy()
+            count += 1
+        }
+    }
+    assert_eq(arena.used(), used)
+    return Ok(void)
+}
+
 fn dwu068_check_mutations(fs: EmbedFs) -> Result[void, FsError] {
     let file = try fs.open(PathView.posix("index.html"), OpenOptions.read_only())
     defer fs.close_file(file) catch |_| {}
@@ -496,8 +531,69 @@ fn dwu068_check_issuer_isolation() -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn dwu068_check_replacement() -> Result[void, FsError] {
+    let file_path = PathView.posix("index.html")
+    let dir_path = PathView.posix("empty")
+    let mut stale_file = File.from_token(0)
+    let mut stale_dir = Dir.from_token(0)
+    {
+        let first = try EmbedFs.from_entries(dwu068_assets())
+        defer first.destroy()
+        stale_file = try first.open(file_path, OpenOptions.read_only())
+        stale_dir = try first.open_dir(dir_path)
+        try first.close_file(stale_file)
+        try first.close_dir(stale_dir)
+    }
+    let replacement = try EmbedFs.from_entries(dwu068_assets())
+    defer replacement.destroy()
+    let file = try replacement.open(file_path, OpenOptions.read_only())
+    let dir = try replacement.open_dir(dir_path)
+    defer replacement.close_file(file) catch |_| {}
+    defer replacement.close_dir(dir) catch |_| {}
+    dwu068_expect_error(replacement.read_at(stale_file, 0, 5), FsError.InvalidHandle)
+    dwu068_expect_error(replacement.close_file(stale_file), FsError.InvalidHandle)
+    dwu068_expect_error(replacement.read_dir(stale_dir, 0), FsError.InvalidHandle)
+    dwu068_expect_error(replacement.close_dir(stale_dir), FsError.InvalidHandle)
+    dwu068_expect_bytes_text(replacement.read_at(file, 0, 5), "hello")
+    try replacement.sync_dir(dir)
+    return Ok(void)
+}
+
+fn dwu068_check_handle_reuse(fs: EmbedFs) -> Result[void, FsError] {
+    let file_path = PathView.posix("index.html")
+    let dir_path = PathView.posix("empty")
+    let old_file = try fs.open(file_path, OpenOptions.read_only())
+    let old_dir = try fs.open_dir(dir_path)
+    let live_file = try fs.open(file_path, OpenOptions.read_only())
+    let live_dir = try fs.open_dir(dir_path)
+    defer fs.close_file(live_file) catch |_| {}
+    defer fs.close_dir(live_dir) catch |_| {}
+    try fs.close_file(old_file)
+    try fs.close_dir(old_dir)
+
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let mut count = 0
+    while count < 256 {
+        let file = try fs.open(file_path, OpenOptions.read_only())
+        let dir = try fs.open_dir(dir_path)
+        assert_msg(file.token() > old_file.token(), "file token recycled")
+        assert_msg(dir.token() > old_dir.token(), "directory token recycled")
+        try fs.close_file(file)
+        try fs.close_dir(dir)
+        count += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    dwu068_expect_error(fs.read_at(old_file, 0, 1), FsError.Closed)
+    dwu068_expect_error(fs.read_dir(old_dir, 0), FsError.Closed)
+    try fs.close_file(old_file)
+    try fs.close_dir(old_dir)
+    dwu068_expect_bytes_text(fs.read_at(live_file, 0, 5), "hello")
+    try fs.sync_dir(live_dir)
+    return Ok(void)
+}
+
 fn dwu068_check_builder() -> Result[void, FsError] {
-    let mut builder: EmbedFsBuilder = EmbedFs.builder()
+    using let mut builder: EmbedFsBuilder = EmbedFs.builder()
     try builder.add_file("nested/child/deep.txt", "nested")
     try builder.add_dir("empty")
     let built = try builder.build()
@@ -515,7 +611,7 @@ fn dwu068_check_builder() -> Result[void, FsError] {
         "nested",
     )
 
-    let mut duplicate = EmbedFs.builder()
+    using let mut duplicate = EmbedFs.builder()
     try duplicate.add_file("a/./b.txt", "one")
     dwu068_expect_error(
         duplicate.add_file("a/b.txt", "two"),
@@ -544,10 +640,12 @@ fn dwu068_check_builder() -> Result[void, FsError] {
     )
     invalid.destroy()
 
-    let mut conflict = EmbedFs.builder()
+    let before_conflict = unsafe { keel_rt_audit_live_bytes() }
+    using let mut conflict = EmbedFs.builder()
     try conflict.add_file("tree", "file")
     try conflict.add_file("tree/child", "child")
     dwu068_expect_error(conflict.build(), FsError.NotADirectory)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, before_conflict)
 
     let duplicate_entries = Vec[EmbedEntry].create()
     duplicate_entries.push(EmbedEntry.file("same.txt", "one"))
@@ -595,8 +693,11 @@ fn dwu068_run() -> Result[void, FsError] {
     try dwu068_check_reads(fs)
     dwu068_check_paths(fs)
     try dwu068_check_read_dir(fs)
+    try dwu068_check_snapshot_allocations()
     try dwu068_check_mutations(fs)
     try dwu068_check_issuer_isolation()
+    try dwu068_check_replacement()
+    try dwu068_check_handle_reuse(fs)
     try dwu068_check_builder()
     return Ok(void)
 }
