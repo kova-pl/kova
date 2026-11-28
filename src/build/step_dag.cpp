@@ -2942,8 +2942,8 @@ int run_cache_cli(int argc, char** argv) {
         std::cerr << "keelc cache: " << error << '\n';
         return 2;
     }
-    auto roots = resolve_cache_roots(args.project, args.global, args.local);
     const auto zones = resolve_cache_zones(args.project, args.profile, args.global, args.local);
+    auto roots = resolve_cache_roots(args.project, args.global, zones.local_cache);
     if (zones.hot_exec != roots.global) roots.global_source = "hot_exec";
     roots.global = zones.hot_exec;
     roots.local = zones.local_cache;

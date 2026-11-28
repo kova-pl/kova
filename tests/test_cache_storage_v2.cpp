@@ -202,6 +202,18 @@ void test_zones(const Commands& cmd) {
               "real compiler loads frontend and CGU hits from KPK1");
     }
 
+    cmd.keel({"cache", "push", "--workspace", "compiler", "--branch", "main", "--client", "writer"});
+    {
+        const Environment pulled_hot("KEEL_HOT_CACHE_DIR", cmd.folder / "pulled-hot");
+        cmd.keel({"cache", "pull", "--workspace", "compiler", "--branch", "main"});
+        const auto pulled_json = build();
+        const auto pulled = keel::sema::JsonReader(pulled_json).read();
+        check(pulled.at("frontend_whole_hits").number<uint64_t>().value_or(0) == 1 &&
+              pulled.at("cgu_hits").number<uint64_t>().value_or(0) == 4 &&
+              pulled.at("cgu_misses").number<uint64_t>().value_or(1) == 0,
+              "pulled cache reuses frontend and CGU artifacts on the destination filesystem");
+    }
+
     write(project / "zones.keel", "scratch = \"../config-scratch\"\nio_profile = overlay-sandbox\n");
     const Environment no_scratch("KEEL_SCRATCH_DIR", nullptr);
     const Environment no_profile("KEEL_IO_PROFILE", nullptr);

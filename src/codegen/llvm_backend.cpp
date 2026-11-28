@@ -8938,17 +8938,33 @@ public:
     [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
         if (!enabled()) return std::nullopt;
         const auto path = layout_.cgu_object_path(key);
-        const auto digests = build::read_cgu_cache_index(digest_path_for(key));
+        const auto index = digest_path_for(key);
+        const auto digests = build::read_cgu_cache_index(index);
         const size_t count = split_dwarf_ ? 2 : 1;
         if (digests.size() != count && digests.size() != 2 * count) return lookup_base(key);
+        const bool indexed = digests.size() == 2 * count;
+        bool refresh = !indexed;
+        const auto dwo = dwo_path_for(key);
+        std::string metadata[2];
         const auto valid = [&](const auto& artifact, size_t i, bool allow_empty) {
-            if (digests.size() == 2 * count && cgu_stat_digest(artifact) != digests[count + i])
-                return false;
-            return (!full_verify_ && digests.size() == 2 * count) ||
-                cache_file_digest(artifact, allow_empty) == digests[i];
+            metadata[i] = cgu_stat_digest(artifact);
+            if (metadata[i].empty()) return false;
+            const bool matches = indexed && metadata[i] == digests[count + i];
+            if (!full_verify_ && matches) return true;
+            if (cache_file_digest(artifact, allow_empty) != digests[i] ||
+                cgu_stat_digest(artifact) != metadata[i]) return false;
+            refresh |= !matches;
+            return true;
         };
-        if (!valid(path, 0, false) || (split_dwarf_ && !valid(dwo_path_for(key), 1, true)))
+        if (!valid(path, 0, false) || (split_dwarf_ && !valid(dwo, 1, true)))
             return lookup_base(key);
+        if (refresh) {
+            // Pulling a bundle or copying an older cache changes file metadata.
+            // Recheck content once, then reuse the normalized local metadata.
+            std::vector<std::string> updated(digests.begin(), digests.begin() + count);
+            updated.insert(updated.end(), metadata, metadata + count);
+            build::write_cgu_cache_index(index, updated);
+        }
         return path;
     }
 
