@@ -1,0 +1,170 @@
+//! Strict IPv4 value type for Kovar's pure-value network address layer.
+
+package std.net.address
+
+import std.fmt.{fmt_i64}
+
+@pure @no_alloc @no_suspend extern "c" fn keel_str_byte_at(text: String, index: i64) -> i64
+
+pub enum AddrErr {
+    Empty,
+    InvalidIpv4,
+    InvalidIpv6,
+    InvalidPort,
+    InvalidPrefix,
+    InvalidZone,
+}
+
+pub struct Ipv4Addr {
+    pub octets: [4]u8,
+}
+
+impl Ipv4Addr {
+    @pure @no_alloc
+    pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        return Ipv4Addr { octets: [a, b, c, d] }
+    }
+
+    @pure @no_alloc
+    pub fn from_octets(octets: [4]u8) -> Ipv4Addr {
+        return Ipv4Addr { octets: octets }
+    }
+
+    @pure @no_alloc
+    pub fn from_u32(value: u32) -> Ipv4Addr {
+        return Ipv4Addr {
+            octets: [
+                ((value >> 24) & 255) as u8,
+                ((value >> 16) & 255) as u8,
+                ((value >> 8) & 255) as u8,
+                (value & 255) as u8,
+            ],
+        }
+    }
+
+    // RFC 3986 dotted-decimal parsing is deliberately stricter than most
+    // libc parsers: exactly four decimal octets, no signs, and no leading
+    // zeroes except for the single digit `0`.
+    @pure
+    pub fn parse(text: String) -> Result[Ipv4Addr, AddrErr] {
+        let size = text.len
+        if size == 0 {
+            return Err(AddrErr.Empty)
+        }
+        let mut octets: [4]u8 = [0 as u8; 4]
+        let mut part = 0
+        let mut index = 0
+        while part < 4 {
+            let start = index
+            let mut value = 0
+            let mut digits = 0
+            while index < size {
+                let ch = unsafe { keel_str_byte_at(text, index) }
+                if ch == 46 {
+                    break
+                }
+                if ch < 48 || ch > 57 {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+                if digits == 0 && ch == 48 && index + 1 < size &&
+                    unsafe { keel_str_byte_at(text, index + 1) } != 46 {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+                value = value * 10 + ch - 48
+                if value > 255 {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+                digits += 1
+                if digits > 3 {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+                index += 1
+            }
+            if digits == 0 || index == start {
+                return Err(AddrErr.InvalidIpv4)
+            }
+            octets[part] = value as u8
+            part += 1
+            if part < 4 {
+                if index >= size || unsafe { keel_str_byte_at(text, index) } != 46 {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+                index += 1
+                if index >= size {
+                    return Err(AddrErr.InvalidIpv4)
+                }
+            } else if index != size {
+                return Err(AddrErr.InvalidIpv4)
+            }
+        }
+        return Ok(Ipv4Addr { octets: octets })
+    }
+
+    @pure
+    pub fn to_string(self) -> String {
+        return fmt_i64(self.octets[0] as i64) ++ "." ++
+            fmt_i64(self.octets[1] as i64) ++ "." ++
+            fmt_i64(self.octets[2] as i64) ++ "." ++
+            fmt_i64(self.octets[3] as i64)
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    @pure @no_alloc
+    pub fn to_u32(self) -> u32 {
+        return ((self.octets[0] as u32) << 24) |
+            ((self.octets[1] as u32) << 16) |
+            ((self.octets[2] as u32) << 8) |
+            (self.octets[3] as u32)
+    }
+
+    @pure @no_alloc
+    pub fn octet(self, index: i64) -> Option[u8] {
+        if index < 0 || index >= 4 {
+            return None
+        }
+        return Some(self.octets[index])
+    }
+
+    @pure @no_alloc
+    pub fn eq(self, other: Ipv4Addr) -> bool {
+        return self.octets[0] == other.octets[0] &&
+            self.octets[1] == other.octets[1] &&
+            self.octets[2] == other.octets[2] &&
+            self.octets[3] == other.octets[3]
+    }
+
+    @pure @no_alloc
+    pub fn is_unspecified(self) -> bool {
+        return self.eq(Ipv4Addr.new(0, 0, 0, 0))
+    }
+
+    @pure @no_alloc
+    pub fn is_loopback(self) -> bool {
+        return self.octets[0] == 127
+    }
+
+    @pure @no_alloc
+    pub fn is_private(self) -> bool {
+        if self.octets[0] == 10 {
+            return true
+        }
+        if self.octets[0] == 172 && self.octets[1] >= 16 && self.octets[1] <= 31 {
+            return true
+        }
+        return self.octets[0] == 192 && self.octets[1] == 168
+    }
+
+    @pure @no_alloc
+    pub fn is_multicast(self) -> bool {
+        return self.octets[0] >= 224 && self.octets[0] <= 239
+    }
+
+    @pure @no_alloc
+    pub fn is_broadcast(self) -> bool {
+        return self.eq(Ipv4Addr.new(255, 255, 255, 255))
+    }
+}
