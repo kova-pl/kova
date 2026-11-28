@@ -316,7 +316,8 @@ KeelcAnalysisWorker::KeelcAnalysisWorker(const KeelcClient& client) : client_(cl
 KeelcAnalysisWorker::~KeelcAnalysisWorker() = default;
 
 ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& output,
-                                         std::string_view filter, const SourceOverlays& overlays) {
+                                         std::string_view filter, const SourceOverlays& overlays,
+                                         const std::vector<fs::path>& changed) {
     const auto one_shot = [&] {
         auto result = client_.check(entry, output, {}, filter);
         if (result.status != 0 || filter != "x.ui.view" || !fs::is_regular_file(output)) return result;
@@ -348,11 +349,17 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
         fs::remove(output);
         using obs::JsonValue;
         JsonValue::Object sources;
-        for (const auto& [path, text] : overlays) sources.emplace_back(path, JsonValue::string(text));
+        for (const auto& [path, text] : overlays)
+            sources.emplace_back(fs::absolute(path).string(), JsonValue::string(text));
+        JsonValue::Array invalidated;
+        for (const auto& path : changed)
+            invalidated.push_back(JsonValue::string(fs::absolute(path).string()));
+        const auto output_path = fs::absolute(output).string();
         const auto id = ++session_->id;
         const auto request = JsonValue::object({{"id", JsonValue::integer(id)},
-            {"entry", JsonValue::string(entry.string())}, {"filter", JsonValue::string(std::string(filter))},
-            {"output", JsonValue::string(output.string())}, {"overlays", JsonValue::object(std::move(sources))}});
+            {"entry", JsonValue::string(fs::absolute(entry).string())},
+            {"filter", JsonValue::string(std::string(filter))}, {"output", JsonValue::string(output_path)},
+            {"overlays", JsonValue::object(std::move(sources))}, {"changed", JsonValue::array(std::move(invalidated))}});
         const auto line = session_->exchange(request.serialize() + '\n');
         try {
             const auto response = sema::JsonReader(line).read();
@@ -360,7 +367,7 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             if (response.at("id").number<uint64_t>() == id && std::holds_alternative<bool>(ok.value)) {
                 if (!ok.flag())
                     return {1, {}, line + '\n'};
-                if (fs::is_regular_file(output)) return {0, {}, {}};
+                if (response.at("output").text() == output_path && fs::is_regular_file(output)) return {0, {}, {}};
             }
         } catch (const std::runtime_error&) {
             // Older compilers may print usage instead of an NDJSON response.

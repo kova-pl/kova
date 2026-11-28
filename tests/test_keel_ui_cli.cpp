@@ -83,8 +83,18 @@ int mock_keelc(std::string_view command, const Arguments& args) {
             const auto entry = request.at("entry").text();
             const auto overlay = request.at("overlays").at(entry).text();
             require(request.at("filter").text() == "x.ui.view", "worker filter");
-            if (!overlay.empty()) write_file(request.at("output").text(), std::to_string(id) + overlay);
-            std::cout << "{\"id\":" << id << ",\"ok\":" << (overlay.empty() ? "false" : "true") << "}" << std::endl;
+            const auto& changed = request.at("changed").items();
+            require(changed.size() == 1 && changed.front().text() == entry, "worker changed path");
+            const auto output = request.at("output").text();
+            require(fs::path(entry).is_absolute() && fs::path(output).is_absolute(), "worker absolute paths");
+            std::cout << "{\"id\":" << id;
+            if (overlay.empty()) {
+                std::cout << ",\"ok\":false,\"error\":\"missing source\",\"diagnostics\":[]";
+            } else {
+                write_file(output, std::to_string(id) + overlay);
+                std::cout << ",\"ok\":true,\"output\":" << json_quote(output) << ",\"elapsed_ms\":0";
+            }
+            std::cout << "}" << std::endl;
         }
         return 0;
     }
@@ -525,11 +535,13 @@ void test_worker(const fs::path& fixture) {
     const auto entry = fixture / "sema.keel";
     const auto output = fixture / "analysis.json";
     KeelcAnalysisWorker worker(client);
-    status(worker.check(entry, output, "x.ui.view", {{entry.string(), "first edit"}}), 0);
+    status(worker.check(entry, output, "x.ui.view", {{entry.string(), "first edit"}}, {entry}), 0);
     require(read_file(output) == "1first edit", "worker did not receive the first overlay");
-    status(worker.check(entry, output, "x.ui.view"), 1);
+    const auto failed = worker.check(entry, output, "x.ui.view", {}, {entry});
+    status(failed, 1);
+    require(JsonReader(failed.err).read().at("error").text() == "missing source", "worker error lost");
     require(!fs::exists(output), "failed check reused a stale analysis file");
-    status(worker.check(entry, output, "x.ui.view", {{entry.string(), "second edit"}}), 0);
+    status(worker.check(entry, output, "x.ui.view", {{entry.string(), "second edit"}}, {entry}), 0);
     require(read_file(output) == "3second edit", "worker session did not survive a check error");
 
     const Environment fallback("KEEL_UI_TEST_FALLBACK");

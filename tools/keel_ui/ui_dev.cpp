@@ -33,10 +33,11 @@ struct SignalHandlers {
 
 std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const std::set<fs::path>& entries,
                                           const fs::path& analysis, const dev::DevCompileTarget& target,
-                                          const SourceOverlays& overlays = {}) {
+                                          const SourceOverlays& overlays = {},
+                                          const std::vector<fs::path>& changed = {}) {
     std::map<uint64_t, dev::DevViewInput> views;
     for (const auto& entry : entries) {
-        const auto checked = worker.check(entry, analysis, "x.ui.view", overlays);
+        const auto checked = worker.check(entry, analysis, "x.ui.view", overlays, changed);
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
@@ -128,7 +129,7 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
         }
         SourceOverlays overlays;
         if (edit.contents) overlays.emplace(path.string(), *edit.contents);
-        return lower_views(worker, sources, analysis, edit.target, overlays);
+        return lower_views(worker, sources, analysis, edit.target, overlays, {path});
     };
 
     dev::DevPatchEngine engine(std::move(watcher), std::move(options));

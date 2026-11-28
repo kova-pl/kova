@@ -54,7 +54,8 @@ public:
     explicit KeelcAnalysisWorker(const KeelcClient& client);
     ~KeelcAnalysisWorker();
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
-                        std::string_view filter, const SourceOverlays& overlays = {});
+                        std::string_view filter, const SourceOverlays& overlays = {},
+                        const std::vector<std::filesystem::path>& changed = {});
 
 private:
     struct Session;
