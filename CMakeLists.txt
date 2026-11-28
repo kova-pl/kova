@@ -776,6 +776,42 @@ else()
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 
+# The Bridge driver uses the host shim from the integration branch. A driver
+# worktree can also build against a checkout of that shim.
+if(NOT TARGET keel_host_shim)
+    set(KEEL_HOST_SHIM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
+        "Source tree containing the Bridge host shim")
+    if(EXISTS "${KEEL_HOST_SHIM_ROOT}/src/shim/host_shim.c")
+        add_library(keel_host_shim STATIC "${KEEL_HOST_SHIM_ROOT}/src/shim/host_shim.c")
+        target_include_directories(keel_host_shim PRIVATE "${KEEL_HOST_SHIM_ROOT}/include")
+        if(NOT WIN32)
+            target_link_libraries(keel_host_shim PRIVATE Threads::Threads)
+        endif()
+    endif()
+endif()
+if(TARGET keel_host_shim)
+    set(_kovar_exe "${_keel_stage1_dir}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_kovar_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${_kovar_exe}"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}"
+                build stage1/driver_cli.keel -o "${_kovar_exe}" --self-link
+                "--link-lib=$<TARGET_FILE:keel_host_shim>"
+                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS ${_keel_stage1_sources} "${_keel_stage1_exe}" "${_keel_backend_rsp}" keel_host_shim
+        VERBATIM
+        COMMENT "Building the Kovar Bridge driver"
+    )
+    add_custom_target(kovar ALL
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_kovar_exe}" "${_kovar_public_exe}"
+        DEPENDS "${_kovar_exe}"
+        VERBATIM
+    )
+    add_dependencies(kovar keelc)
+    install(PROGRAMS "${_kovar_exe}" DESTINATION bin)
+endif()
+
 install(TARGETS keel_rt_shared LIBRARY DESTINATION lib RUNTIME DESTINATION lib ARCHIVE DESTINATION lib)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
