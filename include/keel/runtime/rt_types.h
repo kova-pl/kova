@@ -69,6 +69,7 @@ bool keel_str_is_island(keel_str_t s);
 /* Compiler entry points use explicit addresses on every target. */
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
 void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
+bool keel_str_try_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
 void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
 bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
@@ -79,6 +80,7 @@ void keel_str_value_borrow_cstr(keel_str_t* out, const char* s);
 const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]);
 /* Address-taking FFI can hold the pointer beyond a single call. */
 const char* keel_str_value_address(const keel_str_t* s);
+void keel_bytes_to_text_value(keel_str_t* out, int64_t handle);
 
 /* Arbitrary bytes. An invalid span or allocation failure traps. */
 keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len);

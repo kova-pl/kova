@@ -1622,6 +1622,10 @@ private:
                 {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
+        } else if (fn.name == "keel_bytes_to_str" && text_result &&
+                   kir_type->getNumParams() == 1 && kir_type->getParamType(0) == i64_ty()) {
+            // Construct the String directly, avoiding an owning C string temporary.
+            builder_.CreateRet(string_result("keel_bytes_to_text_value", {adapter->getArg(0)}));
         } else {
             llvm::SmallVector<llvm::Value*> args, scratch;
             for (auto& arg : adapter->args()) {
