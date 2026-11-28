@@ -1,0 +1,349 @@
+//! Fixed-capacity circular buffers with explicit eviction ownership.
+
+package std.collections.ring_buf
+
+import std.collections.{Vec}
+import std.internal.opaque.{OpaqueHandle}
+
+extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
+@no_suspend extern "c" fn keel_typed_buf_data(buffer: i64) -> i64
+@no_suspend extern "c" fn keel_typed_buf_set_len(buffer: i64, new_len: i64) -> void
+extern "c" fn keel_typed_buf_destroy(buffer: i64) -> void
+
+struct RingStorageTag {}
+
+struct RingState {
+    storage: i64,
+    capacity: i64,
+    head: i64,
+    length: i64,
+}
+
+@no_suspend fn ring_load_state(header: i64) -> RingState {
+    return unsafe { ptr_load[RingState](keel_typed_buf_data(header), 0) }
+}
+
+@no_suspend fn ring_store_state(header: i64, state: RingState) -> void {
+    unsafe { ptr_store[RingState](keel_typed_buf_data(header), 0, state) }
+}
+
+fn ring_element_size[T]() -> i64 {
+    let size = sizeof[T]()
+    return if size > 0 { size } else { 1 }
+}
+
+fn ring_element_align[T]() -> i64 {
+    let alignment = alignof[T]()
+    return if alignment > 0 { alignment } else { 1 }
+}
+
+fn ring_element_stride[T]() -> i64 {
+    let size = ring_element_size[T]()
+    let alignment = ring_element_align[T]()
+    return ((size + alignment - 1) / alignment) * alignment
+}
+
+fn ring_storage_create[T](capacity: i64) -> i64 {
+    let handle = unsafe {
+        keel_typed_buf_create(ring_element_stride[T](), ring_element_align[T](), capacity)
+    }
+    assert_msg(handle != 0, "RingBuf storage allocation failed")
+    return handle
+}
+
+@no_suspend fn ring_storage_read[T](handle: i64, index: i64) -> T {
+    return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
+}
+
+@no_suspend fn ring_storage_write[T](handle: i64, index: i64, value: T) -> void {
+    unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
+}
+
+@no_suspend fn ring_physical(state: RingState, index: i64) -> i64 {
+    if state.capacity == 0 {
+        return 0
+    }
+    return (state.head + index) % state.capacity
+}
+
+@no_suspend fn ring_read[T](state: RingState, index: i64) -> T {
+    return ring_storage_read[T](state.storage, ring_physical(state, index))
+}
+
+@no_suspend fn ring_write[T](state: RingState, index: i64, value: T) -> void {
+    ring_storage_write[T](state.storage, ring_physical(state, index), value)
+}
+
+// The head and length live in one opaque header allocation so mutating methods
+// retain the same `let`-binding ergonomics as the other standard collections.
+// The element buffer never reallocates: capacity is fixed for its lifetime.
+pub struct RingBuf[T] {
+    header: OpaqueHandle[RingStorageTag],
+}
+
+impl[T] RingBuf[T] {
+    pub fn with_capacity(capacity: i64) -> RingBuf[T] {
+        assert_msg(capacity >= 0, "RingBuf capacity must be non-negative")
+        let storage = ring_storage_create[T](capacity)
+        let header = unsafe {
+            keel_typed_buf_create(sizeof[RingState](), alignof[RingState](), 1)
+        }
+        assert_msg(header != 0, "RingBuf state allocation failed")
+        unsafe { keel_typed_buf_set_len(header, 1) }
+        ring_store_state(header, RingState {
+            storage: storage,
+            capacity: capacity,
+            head: 0,
+            length: 0,
+        },
+        )
+        return RingBuf[T] { header: OpaqueHandle[RingStorageTag].from_raw(header) }
+    }
+
+    pub fn new(capacity: i64) -> RingBuf[T] {
+        return RingBuf[T].with_capacity(capacity)
+    }
+
+    pub fn create(capacity: i64) -> RingBuf[T] {
+        return RingBuf[T].with_capacity(capacity)
+    }
+
+    @no_suspend fn state(self) -> RingState {
+        return ring_load_state(self.header.raw())
+    }
+
+    @no_suspend fn store(self, state: RingState) -> void {
+        ring_store_state(self.header.raw(), state)
+    }
+
+    @no_suspend pub fn len(self) -> i64 {
+        return self.state().length
+    }
+
+    @no_suspend pub fn capacity(self) -> i64 {
+        return self.state().capacity
+    }
+
+    @no_suspend pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    @no_suspend pub fn is_full(self) -> bool {
+        let state = self.state()
+        return state.length == state.capacity
+    }
+
+    @no_suspend pub fn remaining(self) -> i64 {
+        let state = self.state()
+        return state.capacity - state.length
+    }
+
+    @no_suspend pub fn push_back(self, value: T) -> void {
+        let mut state = self.state()
+        assert_msg(state.length < state.capacity, "RingBuf.push_back on a full buffer")
+        ring_write[T](state, state.length, value)
+        state.length += 1
+        self.store(state)
+    }
+
+    @no_suspend pub fn push_front(self, value: T) -> void {
+        let mut state = self.state()
+        assert_msg(state.length < state.capacity, "RingBuf.push_front on a full buffer")
+        state.head = if state.head == 0 { state.capacity - 1 } else { state.head - 1 }
+        ring_write[T](state, 0, value)
+        state.length += 1
+        self.store(state)
+    }
+
+    @no_suspend pub fn try_push_back(self, value: T) -> bool {
+        if self.is_full() {
+            return false
+        }
+        self.push_back(value)
+        return true
+    }
+
+    @no_suspend pub fn try_push_front(self, value: T) -> bool {
+        if self.is_full() {
+            return false
+        }
+        self.push_front(value)
+        return true
+    }
+
+    // On a full buffer, the oldest element is removed from the front and new
+    // elements append at the back. The returned value transfers ownership of
+    // the evicted element to the caller; None means no eviction occurred.
+    @no_suspend pub fn push_overwrite(self, value: T) -> Option[T] {
+        let mut state = self.state()
+        if state.capacity == 0 {
+            return Some(value)
+        }
+        if state.length < state.capacity {
+            ring_write[T](state, state.length, value)
+            state.length += 1
+            self.store(state)
+            return None
+        }
+        let evicted = ring_read[T](state, 0)
+        ring_write[T](state, 0, value)
+        state.head = (state.head + 1) % state.capacity
+        self.store(state)
+        return Some(evicted)
+    }
+
+    @no_suspend pub fn push_overwrite_back(self, value: T) -> Option[T] {
+        return self.push_overwrite(value)
+    }
+
+    // Front overwrite keeps the new element at the front and evicts the old
+    // front element. It is useful for newest-first bounded windows.
+    @no_suspend pub fn push_overwrite_front(self, value: T) -> Option[T] {
+        let state = self.state()
+        if state.capacity == 0 {
+            return Some(value)
+        }
+        if state.length < state.capacity {
+            self.push_front(value)
+            return None
+        }
+        let evicted = ring_read[T](state, 0)
+        ring_write[T](state, 0, value)
+        return Some(evicted)
+    }
+
+    @no_suspend pub fn pop_front(self) -> Option[T] {
+        let mut state = self.state()
+        if state.length == 0 {
+            return None
+        }
+        let value = ring_read[T](state, 0)
+        if state.length == 1 {
+            state.head = 0
+        } else {
+            state.head = (state.head + 1) % state.capacity
+        }
+        state.length -= 1
+        self.store(state)
+        return Some(value)
+    }
+
+    @no_suspend pub fn pop_back(self) -> Option[T] {
+        let mut state = self.state()
+        if state.length == 0 {
+            return None
+        }
+        let value = ring_read[T](state, state.length - 1)
+        state.length -= 1
+        if state.length == 0 {
+            state.head = 0
+        }
+        self.store(state)
+        return Some(value)
+    }
+
+    @no_suspend pub fn peek_front(self) -> Option[T] {
+        let state = self.state()
+        if state.length == 0 {
+            return None
+        }
+        return Some(ring_read[T](state, 0))
+    }
+
+    @no_suspend pub fn peek_back(self) -> Option[T] {
+        let state = self.state()
+        if state.length == 0 {
+            return None
+        }
+        return Some(ring_read[T](state, state.length - 1))
+    }
+
+    @no_suspend pub fn get(self, index: i64) -> Option[T] {
+        let state = self.state()
+        if index < 0 || index >= state.length {
+            return None
+        }
+        return Some(ring_read[T](state, index))
+    }
+
+    @no_suspend pub fn set(self, index: i64, value: T) -> bool {
+        let state = self.state()
+        if index < 0 || index >= state.length {
+            return false
+        }
+        ring_write[T](state, index, value)
+        return true
+    }
+
+    // Plain values need no per-element cleanup. Use drain() first when T owns
+    // an external resource that requires explicit destruction.
+    @no_suspend pub fn clear(self) -> void {
+        let mut state = self.state()
+        state.head = 0
+        state.length = 0
+        self.store(state)
+    }
+
+    // Release every live element in front-to-back order and return how many
+    // callbacks ran. This is the explicit cleanup path for resource-like T.
+    pub fn clear_with(self, release: fn(T) -> void) -> i64 {
+        let mut released = 0
+        while !self.is_empty() {
+            match self.pop_front() {
+                Some(value) => {
+                    release(value)
+                    released += 1
+                },
+                None => { return released },
+            }
+        }
+        return released
+    }
+
+    // Remove all elements in front-to-back order. Ownership of every element
+    // moves into the returned vector.
+    pub fn drain(self) -> Vec[T] {
+        let output = Vec[T].with_capacity(self.len())
+        while !self.is_empty() {
+            match self.pop_front() {
+                Some(value) => { output.push(value) },
+                None => { return output },
+            }
+        }
+        return output
+    }
+
+    pub fn drain_with(self, release: fn(T) -> void) -> i64 {
+        let mut released = 0
+        while !self.is_empty() {
+            match self.pop_front() {
+                Some(value) => {
+                    release(value)
+                    released += 1
+                },
+                None => { return released },
+            }
+        }
+        return released
+    }
+
+    @no_suspend pub fn iter_len(self) -> i64 {
+        return self.len()
+    }
+
+    @no_suspend pub fn iter_get(self, index: i64) -> T {
+        let state = self.state()
+        if index < 0 || index >= state.length {
+            assert_msg(false, "RingBuf index out of bounds")
+        }
+        return ring_read[T](state, index)
+    }
+
+    pub fn destroy(self) -> void {
+        let state = self.state()
+        unsafe {
+            keel_typed_buf_destroy(state.storage)
+            keel_typed_buf_destroy(self.header.raw())
+        }
+    }
+}
