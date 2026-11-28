@@ -8,8 +8,8 @@
 #include "keel/build/step_dag.hpp"
 #include "keel/build/tidy.hpp"
 #include "keel/build/wasm_chunks.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/parser.hpp"
+
+#include "../src/build/build_script.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -342,12 +342,12 @@ void test_options() {
     check(module.find("Option_backend.remote") != std::string::npos &&
           module.find(R"("\"quoted\"\\directory\nline\r\t")") != std::string::npos,
           "build_cfg preserves typed enum and escaped string values");
-    keel::SourceFile file("build_cfg.keel", module);
-    keel::DiagEngine diag;
-    auto tokens = keel::Lexer(file, diag).tokenize();
-    keel::AstContext ast;
-    (void)keel::Parser(file, tokens, ast, diag).parse_file();
-    check(!diag.has_errors(), "generated build_cfg parses as Keel");
+    const auto scanned = detail::BuildLexer(module).scan();
+    check(!scanned.invalid, "generated build_cfg tokenizes as Keel");
+    detail::build_script::BuildScript config;
+    detail::build_script::ScriptReader(module, scanned.tokens, config).read();
+    check(config.package_path == std::vector<std::string>{"build_cfg"} && config.decls.size() == 5,
+          "generated build_cfg parses with all typed declarations");
 }
 
 void test_phase0_option_values() {
@@ -721,6 +721,29 @@ void test_build_graph() {
         check(!evaluate_build_keel(unsafe, mod, "x86_64-linux-gnu", dag, options, result, err) &&
               err.find("BuildEvalDomain") != std::string::npos && result.graph_key.to_hex() == prior_key, unsafe);
     }
+    check(!evaluate_build_keel(R"(pub fn build(b: Build) {
+    if false { let msg = f"{foreign()}" }
+})", mod, "x86_64-linux-gnu", dag, options, result, err) &&
+          err == "build.keel:2:29: BuildEvalDomain: call is outside the std.build allowlist" &&
+          result.graph_key.to_hex() == prior_key, "forbidden template call retains its source location");
+
+    check(evaluate_build_keel(R"(//! Build the legacy options.
+        package build
+        lazy import std.build.{Build as Builder}
+        enum Flavor { dev(), release }
+        pub comptime fn build(own mut b: (i64),) -> (void) {
+            using let mut label: String = "before"
+            label = if true { "build" ++ "-label" } else { "other" }
+            const signed = -0x8_0
+            if false { let value = missing[0].another }
+            b
+                .path(root: "src/main.keel")
+        }
+    )", mod, "x86_64-linux-gnu", dag, options, result, err) &&
+          std::get<std::string>(options.find("label")->current_value) == "before" &&
+          std::get<int64_t>(options.find("signed")->current_value) == -128,
+          err.empty() ? "typed legacy bindings and grouped syntax must preserve their values" : err);
+
     check(evaluate_build_keel("pub fn build(mut b: i64) -> void { let enable_tls = false }",
                              mod, "x86_64-linux-gnu", dag, options, result, err) &&
           options.find("enable_tls") && result.entry_source == "src/main.keel", "legacy build script fixture");

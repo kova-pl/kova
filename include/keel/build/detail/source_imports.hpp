@@ -67,10 +67,6 @@ public:
         do {
             advance();
             expect(TokenKind::Ident);
-            while (at(TokenKind::Dot) && peek(1).kind == TokenKind::Ident) {
-                advance();
-                advance();
-            }
             if (match(TokenKind::LParen)) {
                 size_t depth = 1;
                 while (depth != 0) {

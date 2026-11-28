@@ -11,8 +11,9 @@ namespace keel::build::detail {
 
 // Tokenize build data and scripts without constructing compiler tokens or syntax trees.
 enum class TokenKind : uint8_t {
-    Eof, Invalid, Semi, DocComment, Ident, IntLit, FloatLit,
-    StringLit, CharLit, TemplateEnd, KwPackage, KwImport, KwLazy, KwPub,
+    Eof, Invalid, Newline, Semi, DocComment, Ident, IntLit, FloatLit,
+    StringLit, CharLit, TemplateStart, TemplateHole, TemplateSpec, TemplateClose, TemplateEnd,
+    KwPackage, KwImport, KwLazy, KwPub,
     KwStruct, KwEnum, KwTrait, KwImpl, KwFn, KwType, KwComptime,
     KwLet, KwConst, KwRef, KwMut, KwMove, KwNew, KwReturn,
     KwIf, KwElse, KwMatch, KwSelect, KwFor, KwIn, KwWhile,
@@ -30,8 +31,8 @@ enum class TokenKind : uint8_t {
 
 inline constexpr std::string_view token_kind_name(TokenKind kind) {
     constexpr std::string_view names[] = {
-        "EOF", "INVALID", ";", "DOC", "IDENT", "INT", "FLOAT", "STRING", "CHAR",
-        "end of template", "package", "import", "lazy", "pub", "struct", "enum", "trait", "impl",
+        "EOF", "INVALID", "NEWLINE", ";", "DOC", "IDENT", "INT", "FLOAT", "STRING", "CHAR",
+        "template", "template hole", "format specification", "end of template hole", "end of template", "package", "import", "lazy", "pub", "struct", "enum", "trait", "impl",
         "fn", "type", "comptime", "let", "const", "ref", "mut", "move", "new",
         "return", "if", "else", "match", "select", "for", "in", "while", "break",
         "continue", "defer", "errdefer", "using", "with", "try", "catch", "orelse", "context",
@@ -178,7 +179,7 @@ inline constexpr bool continues_statement(TokenKind kind) {
     using enum TokenKind;
     switch (kind) {
         case Dot: case KwCatch: case KwOrelse: case KwElse: case Semi:
-        case RBrace: case RParen: case RBracket: case Comma:
+        case RBrace: case RParen: case RBracket: case Comma: case TemplateClose: case TemplateSpec:
             return true;
         default:
             return false;
@@ -203,22 +204,26 @@ public:
             result_.invalid = true;
             return std::move(result_);
         }
+        while (!at_end()) scan_token(0);
+
+        // Replace line breaks with implicit semicolons where needed.
         std::optional<uint32_t> newline;
-        while (!at_end()) {
-            const auto start = position_;
-            if (consume('\n')) {
-                if (!newline) newline = start;
+        std::vector<Token> with_semis;
+        with_semis.reserve(tokens.size() + 1);
+        for (auto token : tokens) {
+            if (token.kind == Newline) {
+                if (!newline) newline = token.offset;
                 continue;
             }
-            const auto kind = next(0);
-            if (!kind) continue;
-            if (newline && !tokens.empty() && can_end_statement(tokens.back().kind) &&
-                !continues_statement(*kind)) {
-                tokens.push_back({Semi, true, *newline, 0});
+            if (newline && !with_semis.empty() && can_end_statement(with_semis.back().kind) &&
+                !continues_statement(token.kind)) {
+                with_semis.push_back({Semi, true, *newline, 0});
             }
-            tokens.push_back({*kind, false, start, position_ - start, newline.has_value()});
+            token.after_newline = newline.has_value();
+            with_semis.push_back(token);
             newline.reset();
         }
+        tokens = std::move(with_semis);
         if (newline && !tokens.empty() && can_end_statement(tokens.back().kind))
             tokens.push_back({Semi, true, *newline, 0});
         tokens.push_back({Eof, false, position_, 0});
@@ -246,11 +251,18 @@ private:
         return TokenKind::Invalid;
     }
 
+    void scan_token(size_t template_depth) {
+        const auto start = position_;
+        if (const auto kind = next(template_depth))
+            result_.tokens.push_back({*kind, false, start, position_ - start});
+    }
+
     std::optional<TokenKind> next(size_t template_depth) {
         using enum TokenKind;
         const auto start = position_;
         const auto ch = peek();
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+        if (consume('\n')) return Newline;
+        if (ch == ' ' || ch == '\t' || ch == '\r') {
             ++position_;
             return std::nullopt;
         }
@@ -286,7 +298,9 @@ private:
                     result_.nesting_limit = true;
                     return invalid();
                 }
-                return scan_template(template_depth + 1);
+                result_.tokens.push_back({TemplateStart, false, start, position_ - start});
+                scan_template(template_depth + 1);
+                return std::nullopt;
             }
             if (name == "lazy") {
                 auto following = remaining();
@@ -395,47 +409,61 @@ private:
         return invalid();
     }
 
-    // Templates lie outside the build expression domain. Scan them as a unit
-    // so source discovery never interprets their text or holes as imports.
-    TokenKind scan_template(size_t depth) {
+    // A build template is rejected by the evaluator. Keep its expression
+    // holes so syntax and allowlist violations inside them are diagnosed too.
+    void scan_template(size_t depth) {
         using enum TokenKind;
         ++position_;
         while (!at_end()) {
+            const auto start = position_;
             const auto ch = peek();
-            if (consume('"')) return TemplateEnd;
+            if (consume('"')) {
+                result_.tokens.push_back({TemplateEnd, false, start, 1});
+                return;
+            }
             if (ch == '\n' || ch == '\r') break;
             if (ch == '\\' && peek(1) != '{' && peek(1) != '}' && remaining().size() > 1) {
                 position_ += 2;
             } else if ((ch == '{' || ch == '}') && peek(1) == ch) {
                 position_ += 2;
             } else if (consume('{')) {
+                result_.tokens.push_back({TemplateHole, false, start, 1});
                 if (!scan_template_hole(depth)) break;
             } else {
                 if (ch == '}') result_.invalid = true;
                 ++position_;
             }
         }
-        return invalid();
+        result_.invalid = true;
     }
 
     bool scan_template_hole(size_t depth) {
         using enum TokenKind;
         std::vector<TokenKind> closes;
         bool has_expression = false;
+        auto& tokens = result_.tokens;
         while (!at_end()) {
             if (closes.empty() && peek() == ':' && peek(1) != ':') {
                 const auto start = ++position_;
                 while (!at_end() && peek() != '}' && peek() != '"' && peek() != '\n') ++position_;
                 if (!valid_format(text_.substr(start, position_ - start))) result_.invalid = true;
+                tokens.push_back({TemplateSpec, false, start, position_ - start});
                 if (peek() != '}') return false;
             }
             if (closes.empty() && consume('}')) {
                 if (!has_expression) result_.invalid = true;
+                tokens.push_back({TemplateClose, false, position_ - 1, 1});
                 return true;
             }
+            const auto start = position_;
+            const auto before = tokens.size();
             const auto kind = next(depth);
-            if (!kind) continue;
-            has_expression = true;
+            if (!kind) {
+                if (tokens.size() != before) has_expression = true;
+                continue;
+            }
+            tokens.push_back({*kind, false, start, position_ - start});
+            if (*kind != Newline) has_expression = true;
             switch (*kind) {
                 case LParen: closes.push_back(RParen); break;
                 case LBracket: closes.push_back(RBracket); break;

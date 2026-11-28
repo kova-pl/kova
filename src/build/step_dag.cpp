@@ -5,10 +5,8 @@
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/wasm_chunks.hpp"
-#include "keel/common/diag.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/literals.hpp"
-#include "keel/frontend/parser.hpp"
+
+#include "build_script.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -334,6 +332,13 @@ std::string GraphKey::to_hex() const {
 
 namespace {
 
+using namespace detail::build_script;
+using detail::BuildLexer;
+using detail::InvalidBuildSyntax;
+using detail::TokenKind;
+using detail::decode_string_literal;
+using detail::parse_integer_magnitude;
+
 struct BuilderHandle {};
 struct OptionsHandle { size_t index; };
 struct PackageHandle { std::string name; };
@@ -342,7 +347,7 @@ using Value = std::variant<std::monostate, bool, int64_t, std::string, EnumOptio
                            std::vector<std::string>, std::vector<LazyPath>>;
 
 constexpr size_t kMaxBuildSource = 256 * 1024;
-constexpr size_t kMaxDepth = 128;
+constexpr size_t kMaxDepth = detail::kMaxBuildNesting;
 
 void pack(std::string& key, std::string_view value) {
     key += std::to_string(value.size());
@@ -388,11 +393,11 @@ std::optional<OptionValue> eval_to_option(const Value& value) {
 struct BuildCall {
     ExprId base;
     std::string_view method;
-    std::vector<TypeId> types;
+    std::span<const BuildType> types;
 };
 
-std::optional<BuildCall> build_call(const AstContext& ast, const CallExpr& call) {
-    const auto& callee = ast.exprs.get(call.callee.index).kind;
+std::optional<BuildCall> build_call(const BuildScript& script, const CallExpr& call) {
+    const auto& callee = script.exprs.get(call.callee.index).kind;
     if (const auto* field = std::get_if<FieldExpr>(&callee)) {
         return BuildCall{field->base, field->field, field->type_args};
     }
@@ -413,30 +418,29 @@ bool build_method(std::string_view method) {
 
 class GraphEvaluator {
 public:
-    GraphEvaluator(const BuildEvalDomain& domain, const SourceFile& source, const AstContext& ast,
+    GraphEvaluator(const BuildEvalDomain& domain, const SourceFile& source, const BuildScript& script,
                    const Manifest& manifest, std::string& error)
-        : domain_(domain), source_(source), ast_(ast), manifest_(manifest), err_(error) {}
+        : domain_(domain), source_(source), script_(script), manifest_(manifest), err_(error) {}
 
-    bool run(const FileAst& file) {
-        if (!file.package_annotations.empty()) return fail({}, "build package annotations are unsupported");
-        if (!file.package_path.empty() && file.package_path != std::vector<std::string>{"build"}) {
+    bool run() {
+        if (script_.package_annotated) return fail({}, "build package annotations are unsupported");
+        if (!script_.package_path.empty() && script_.package_path != std::vector<std::string>{"build"}) {
             return fail({}, "expected package build");
         }
-        for (const auto& import : file.imports) {
+        for (const auto& import : script_.imports) {
             if (import.path != std::vector<std::string>{"std", "build"}) {
                 return fail(import.span, "only std.build may be imported");
             }
         }
         const FnDecl* entry = nullptr;
-        for (auto id : file.decls) {
-            const auto& decl = ast_.decls.get(id.index);
+        for (const auto& decl : script_.decls) {
             if (const auto* definition = std::get_if<EnumDecl>(&decl.kind)) {
-                if (!definition->type_params.empty() || !definition->annotations.empty() ||
+                if (definition->generic || definition->annotated ||
                     !enums_.try_emplace(definition->name).second) {
                     return fail(decl.span, "expected a unique, payload-free option enum");
                 }
                 for (const auto& tag : definition->variants) {
-                    if (!tag.tuple_fields.empty() || !tag.struct_fields.empty() || !tag.annotations.empty()) {
+                    if (tag.payload || tag.annotated) {
                         return fail(tag.span, "option enum variants cannot carry payloads or annotations");
                     }
                     enums_.at(definition->name).push_back(tag.name);
@@ -444,22 +448,21 @@ public:
                 continue;
             }
             const auto* fn = std::get_if<FnDecl>(&decl.kind);
-            if (entry || !fn || fn->name != "build" || fn->is_extern || fn->is_generator ||
-                !fn->type_params.empty() || !fn->annotations.empty() || fn->params.size() != 1 || !fn->body) {
+            if (entry || !fn || fn->name != "build" || fn->is_extern ||
+                fn->generic || fn->annotated || fn->params.size() != 1 || !fn->body) {
                 return fail(decl.span, "expected one build function and optional enum declarations");
             }
             entry = fn;
         }
         if (!entry) return fail({}, "missing build function");
         const auto& param = entry->params.front();
-        if (!param.type) return fail(param.span, "expected Build parameter");
-        const auto* type = std::get_if<NamedType>(&ast_.types.get(param.type.index).kind);
-        if (!type || !type->type_args.empty()) return fail(param.span, "expected Build parameter");
+        const auto& type = param.type;
+        if (!type || type->shape != BuildType::Named || type->generic) return fail(param.span, "expected Build parameter");
         legacy_ = type->path == std::vector<std::string>{"i64"};
         if (!legacy_ && (type->path.empty() || type->path.back() != "Build")) {
             return fail(param.span, "expected Build parameter");
         }
-        if (entry->ret_type && !std::holds_alternative<VoidType>(ast_.types.get(entry->ret_type.index).kind)) {
+        if (entry->ret_type && entry->ret_type->shape != BuildType::Void) {
             return fail({}, "build function must return void");
         }
         if (!allowed_expressions()) return false;
@@ -529,30 +532,21 @@ private:
     }
 
     bool allowed_expressions() {
-        for (const auto& expression : ast_.exprs.all()) {
+        for (const auto& expression : script_.exprs.all()) {
             const auto& node = expression.kind;
             if (const auto* call = std::get_if<CallExpr>(&node)) {
-                const auto method = build_call(ast_, *call);
+                const auto method = build_call(script_, *call);
                 if (!method || !build_method(method->method)) {
                     return fail(expression.span, "call is outside the std.build allowlist");
                 }
             } else if (const auto* block = std::get_if<BlockExpr>(&node)) {
                 if (block->is_unsafe) return fail(expression.span, "unsafe block is forbidden");
-            } else if (!(std::holds_alternative<BoolExpr>(node) || std::holds_alternative<IntExpr>(node) ||
-                         std::holds_alternative<StringExpr>(node) || std::holds_alternative<VoidExpr>(node) ||
-                         std::holds_alternative<IdentExpr>(node) || std::holds_alternative<FieldExpr>(node) ||
-                         std::holds_alternative<IndexExpr>(node) || std::holds_alternative<IfExpr>(node) ||
-                         std::holds_alternative<ArrayLitExpr>(node) ||
-                         std::holds_alternative<UnaryExpr>(node) || std::holds_alternative<BinaryExpr>(node) ||
-                         std::holds_alternative<InferredVariantExpr>(node))) {
+            } else if (std::holds_alternative<Unsupported>(node)) {
                 return fail(expression.span, "expression is outside the build domain");
             }
         }
-        for (const auto& statement : ast_.stmts.all()) {
-            const auto& kind = statement.kind;
-            if (!statement.annotations.empty() ||
-                !(std::holds_alternative<LetStmt>(kind) || std::holds_alternative<AssignStmt>(kind) ||
-                  std::holds_alternative<ExprStmt>(kind))) {
+        for (const auto& statement : script_.stmts.all()) {
+            if (statement.annotated || std::holds_alternative<Unsupported>(statement.kind)) {
                 return fail(statement.span, "statement is outside the build domain");
             }
         }
@@ -567,9 +561,9 @@ private:
     }
 
     bool statement(StmtId id, size_t depth) {
-        const auto& stmt = ast_.stmts.get(id.index);
+        const auto& stmt = script_.stmts.get(id.index);
         if (const auto* let = std::get_if<LetStmt>(&stmt.kind)) {
-            if (!let->init || !let->tuple_bindings.empty() || !valid_package_name(let->name)) {
+            if (!let->init || let->tuple || !valid_package_name(let->name)) {
                 return fail(stmt.span, "expected a named binding with an initializer");
             }
             auto value = eval(let->init, depth + 1);
@@ -589,8 +583,8 @@ private:
             return true;
         }
         if (const auto* assign = std::get_if<AssignStmt>(&stmt.kind)) {
-            const auto* ident = std::get_if<IdentExpr>(&ast_.exprs.get(assign->target.index).kind);
-            auto* binding = ident && ident->path.size() == 1 ? lookup(ident->path.front()) : nullptr;
+            const auto* ident = std::get_if<IdentExpr>(&script_.exprs.get(assign->target.index).kind);
+            auto* binding = ident ? lookup(ident->name) : nullptr;
             if (assign->op != TokenKind::Eq || !binding || !binding->mut) {
                 return fail(stmt.span, "only mutable build locals may be assigned");
             }
@@ -605,7 +599,7 @@ private:
 
     std::optional<Value> eval(ExprId id, size_t depth) {
         if (!id) return Value{};
-        const auto& expression = ast_.exprs.get(id.index);
+        const auto& expression = script_.exprs.get(id.index);
         const auto& node = expression.kind;
         const auto span = expression.span;
         if (depth > kMaxDepth) return reject(span, "expression nesting limit exceeded");
@@ -613,7 +607,7 @@ private:
         if (const auto* array = std::get_if<ArrayLitExpr>(&node)) {
             std::vector<std::string> strings;
             std::vector<LazyPath> paths;
-            if (array->reflected_fields || array->elems.size() > 256) return reject(span, "invalid build list");
+            if (array->elems.size() > 256) return reject(span, "invalid build list");
             for (auto item : array->elems) {
                 auto value = eval(item, depth + 1);
                 if (!value) return std::nullopt;
@@ -632,15 +626,15 @@ private:
         if (const auto* tag = std::get_if<InferredVariantExpr>(&node)) return EnumOptionValue{tag->name};
         if (std::holds_alternative<VoidExpr>(node)) return Value{};
         if (const auto* ident = std::get_if<IdentExpr>(&node)) {
-            if (ident->path.size() == 1 && ident->type_args.empty()) {
-                if (const auto* binding = lookup(ident->path.front())) return binding->value;
+            if (!ident->generic) {
+                if (const auto* binding = lookup(ident->name)) return binding->value;
             }
             return reject(span, "unknown build identifier");
         }
         if (const auto* field = std::get_if<FieldExpr>(&node)) {
-            const auto& root = ast_.exprs.get(field->base.index).kind;
-            if (const auto* ident = std::get_if<IdentExpr>(&root); ident && ident->path.size() == 1) {
-                const auto type = enums_.find(ident->path.front());
+            const auto& root = script_.exprs.get(field->base.index).kind;
+            if (const auto* ident = std::get_if<IdentExpr>(&root)) {
+                const auto type = enums_.find(ident->name);
                 if (type != enums_.end() && std::ranges::find(type->second, field->field) != type->second.end()) {
                     return EnumOptionValue{field->field};
                 }
@@ -657,7 +651,7 @@ private:
         }
         if (const auto* unary = std::get_if<UnaryExpr>(&node)) {
             if (unary->op == TokenKind::Minus) {
-                const auto& operand = ast_.exprs.get(unary->operand.index).kind;
+                const auto& operand = script_.exprs.get(unary->operand.index).kind;
                 if (const auto* number = std::get_if<IntExpr>(&operand)) return integer(number->text, true, span);
             }
             if (unary->op == TokenKind::Bang) {
@@ -700,9 +694,9 @@ private:
 
     std::optional<Value> binary_value(const BinaryExpr& binary, Span span, size_t depth) {
         if (binary.op == TokenKind::KwOrelse) {
-            const auto* call = std::get_if<CallExpr>(&ast_.exprs.get(binary.lhs.index).kind);
+            const auto* call = std::get_if<CallExpr>(&script_.exprs.get(binary.lhs.index).kind);
             if (call) {
-                const auto method = build_call(ast_, *call);
+                const auto method = build_call(script_, *call);
                 if (method && method->method == "option") return call_value(*call, span, depth, binary.rhs);
             }
             return reject(span, "orelse is supported only for a build option default");
@@ -741,8 +735,8 @@ private:
             !std::holds_alternative<std::string>(args[0]) || !std::holds_alternative<std::string>(args[1])) {
             return reject(span, "expected b.option[T](name, description) orelse default");
         }
-        const auto* type = std::get_if<NamedType>(&ast_.types.get(method.types.front().index).kind);
-        if (!type || type->path.size() != 1 || !type->type_args.empty()) {
+        const auto& type = method.types.front();
+        if (type.shape != BuildType::Named || type.path.size() != 1 || type.generic) {
             return reject(span, "unsupported build option type");
         }
         const auto fallback_value = fallback ? eval(fallback, depth + 1) : std::optional<Value>(args[2]);
@@ -751,7 +745,7 @@ private:
         if (!scalar) return reject(span, "build option default must be a scalar");
         const auto& name = std::get<std::string>(args[0]);
         BuildOptionDef definition{name, std::get<std::string>(args[1]), *scalar, *scalar, {}, false};
-        const auto& type_name = type->path.front();
+        const auto& type_name = type.path.front();
         if (type_name == "bool" && std::holds_alternative<bool>(*scalar)) {}
         else if (type_name == "i64" && std::holds_alternative<int64_t>(*scalar)) {}
         else if (type_name == "String" && std::holds_alternative<std::string>(*scalar)) {}
@@ -1034,7 +1028,7 @@ private:
     }
 
     std::optional<Value> call_value(const CallExpr& call, Span span, size_t depth, ExprId fallback = {}) {
-        const auto method = build_call(ast_, call);
+        const auto method = build_call(script_, call);
         if (!method) return reject(span, "expected std.build method call");
         auto receiver = eval(method->base, depth + 1);
         if (!receiver) return std::nullopt;
@@ -1078,7 +1072,7 @@ public:
 private:
     const BuildEvalDomain& domain_;
     const SourceFile& source_;
-    const AstContext& ast_;
+    const BuildScript& script_;
     const Manifest& manifest_;
     std::string& err_;
     TargetTriple target_;
@@ -1102,8 +1096,12 @@ bool BuildEvalDomain::evaluate(const std::string& source, const Manifest& mod, S
         return false;
     }
     const SourceFile file("build.keel", source);
-    DiagEngine diagnostics;
-    const auto tokens = Lexer(file, diagnostics).tokenize();
+    const auto scanned = BuildLexer(file.text()).scan();
+    const auto& tokens = scanned.tokens;
+    if (scanned.nesting_limit) {
+        err = "BuildEvalDomain: build.keel exceeds nesting limit";
+        return false;
+    }
     size_t nesting = 0, unary = 0;
     for (const auto& token : tokens) {
         if (token.kind == TokenKind::LBrace || token.kind == TokenKind::LBracket || token.kind == TokenKind::LParen) {
@@ -1120,20 +1118,24 @@ bool BuildEvalDomain::evaluate(const std::string& source, const Manifest& mod, S
             return false;
         }
     }
-    if (diagnostics.has_errors()) {
+    if (scanned.invalid) {
         err = "syntax error in build.keel";
         return false;
     }
-    AstContext ast;
-    const auto script = Parser(file, tokens, ast, diagnostics).parse_file();
-    if (diagnostics.has_errors()) {
+    BuildScript script;
+    try {
+        ScriptReader(file.text(), tokens, script).read();
+    } catch (const ParseLimit&) {
+        err = "BuildEvalDomain: build.keel exceeds nesting limit";
+        return false;
+    } catch (const InvalidBuildSyntax&) {
         err = "syntax error in build.keel";
         return false;
     }
     auto effective = *this;
     if (effective.host_triple.empty()) effective.host_triple = native_host_triple();
-    GraphEvaluator evaluator(effective, file, ast, mod, err);
-    if (!evaluator.targets() || !evaluator.run(script)) return false;
+    GraphEvaluator evaluator(effective, file, script, mod, err);
+    if (!evaluator.targets() || !evaluator.run()) return false;
     std::string key = "keel.graph.v1";
     pack(key, mod.name);
     pack(key, mod.version);
