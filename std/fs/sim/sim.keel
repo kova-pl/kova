@@ -1105,23 +1105,21 @@ fn sim_pending_write_destroy(record: SimPendingWrite) -> void {
     record.sectors.destroy()
 }
 
-fn sim_note_write(
+fn sim_prepare_write(
     fs: SimFs,
     step: i64,
-    node: SimNode,
+    node_id: i64,
+    data: ByteBuffer,
     start: i64,
     size: i64,
     length_after: i64,
-) -> Result[void, FsError] {
-    if size <= 0 {
-        return Ok(void)
-    }
+) -> Result[SimPendingWrite, FsError] {
     let sectors = Vec[SimSector].create()
     let first = start / SECTOR_BYTES
     let last = (start + size - 1) / SECTOR_BYTES
     let mut index = first
     while index <= last {
-        let sector = sim_capture_sector(node.data, index) catch |error| {
+        let sector = sim_capture_sector(data, index) catch |error| {
             let mut cleanup = 0
             while cleanup < sectors.len() {
                 match sectors.get(cleanup) {
@@ -1136,15 +1134,14 @@ fn sim_note_write(
         sectors.push(sector)
         index += 1
     }
-    fs.pending_writes.push(SimPendingWrite {
+    return Ok(SimPendingWrite {
         step: step,
         tx: sim_next_tx(fs),
-        node_id: node.id,
+        node_id: node_id,
         length_after: length_after,
         truncate: false,
         sectors: sectors,
     })
-    return Ok(void)
 }
 
 fn sim_note_truncate(fs: SimFs, step: i64, node: SimNode) -> void {
@@ -1741,35 +1738,57 @@ fn sim_write_at_impl(
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
-    if start > node.data.len() {
-        let old_len = node.data.len()
-        node.data.reserve(start - old_len + size) catch |_| {
+    let mut updated = try sim_copy_bytes(node.data)
+    let old_len = updated.len()
+    if end > old_len {
+        updated.reserve(end - old_len) catch |_| {
+            updated.destroy()
             return Err(FsError.LimitExceeded)
         }
-        node.data.set_len(start)
+        updated.set_len(end)
+    }
+    if start > old_len {
         let mut hole = old_len
         while hole < start {
-            node.data.set(hole, 0) catch |_| { return Err(FsError.Io) }
+            updated.set(hole, 0) catch |_| {
+                updated.destroy()
+                return Err(FsError.Io)
+            }
             hole += 1
         }
-    }
-    if end > node.data.len() {
-        node.data.reserve(end - node.data.len()) catch |_| {
-            return Err(FsError.LimitExceeded)
-        }
-        node.data.set_len(end)
     }
     let mut position = 0
     while position < size {
         let byte = match data.at(position) {
             Some(value) => value,
-            None => { return Err(FsError.InvalidOptions) },
+            None => {
+                updated.destroy()
+                return Err(FsError.InvalidOptions)
+            },
         }
-        node.data.set(start + position, byte) catch |_| { return Err(FsError.Io) }
+        updated.set(start + position, byte) catch |_| {
+            updated.destroy()
+            return Err(FsError.Io)
+        }
         position += 1
     }
+    let record = sim_prepare_write(
+        fs,
+        step,
+        node.id,
+        updated,
+        start,
+        size,
+        updated.len(),
+    ) catch |error| {
+        updated.destroy()
+        return Err(error)
+    }
+    fs.pending_writes.push(record)
+    let previous = node.data
+    node.data = updated
     let _ = fs.nodes.set(index, node)
-    try sim_note_write(fs, step, node, start, size, node.data.len())
+    previous.destroy()
     return Ok(size)
 }
 
