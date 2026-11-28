@@ -378,6 +378,96 @@ fn tar_valid_type_size(kind: TarType, size: i64) -> bool {
     }
 }
 
+fn tar_path_dotdot(path: String, start: i64, end: i64) -> bool {
+    return end - start == 2 && byte_at(path, start) == 46 && byte_at(path, start + 1) == 46
+}
+
+// Archive paths are relative to the extraction root and cannot contain a
+// parent-directory component. Empty components and single dots are harmless.
+pub fn tar_path_safe(path: String) -> bool {
+    let size = byte_len(path)
+    if size == 0 || byte_at(path, 0) == 47 {
+        return false
+    }
+    let mut start = 0
+    let mut index = 0
+    while index <= size {
+        let at_end = index == size
+        let octet = if at_end { 0 } else { byte_at(path, index) }
+        if !at_end && octet == 0 {
+            return false
+        }
+        if at_end || octet == 47 {
+            if tar_path_dotdot(path, start, index) {
+                return false
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    return true
+}
+
+// Resolve a symlink target lexically from the entry's containing directory.
+// Parent components are allowed only while they stay at or below the root.
+pub fn tar_link_target_safe(path: String, target: String) -> bool {
+    let target_size = byte_len(target)
+    if target_size == 0 || byte_at(target, 0) == 47 {
+        return false
+    }
+    let path_size = byte_len(path)
+    let mut depth = 0
+    let mut start = 0
+    let mut index = 0
+    while index < path_size {
+        let octet = byte_at(path, index)
+        if octet == 0 {
+            return false
+        }
+        if octet == 47 {
+            if index > start {
+                depth += 1
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    start = 0
+    index = 0
+    while index <= target_size {
+        let at_end = index == target_size
+        let octet = if at_end { 0 } else { byte_at(target, index) }
+        if !at_end && octet == 0 {
+            return false
+        }
+        if at_end || octet == 47 {
+            let width = index - start
+            if tar_path_dotdot(target, start, index) {
+                depth -= 1
+                if depth < 0 {
+                    return false
+                }
+            } else if width > 0 && !(width == 1 && byte_at(target, start) == 46) {
+                depth += 1
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    return true
+}
+
+pub fn tar_entry_paths_valid(path: String, link_path: String, kind: TarType) -> bool {
+    if !tar_path_safe(path) {
+        return false
+    }
+    return match kind {
+        TarType.Symlink => tar_link_target_safe(path, link_path),
+        TarType.HardLink => tar_path_safe(link_path),
+        _ => true,
+    }
+}
+
 pub fn tar_encode_header(header: TarHeader) -> Result[ByteBuffer, TarErr] {
     if !tar_valid_type_size(header.kind, header.size) {
         return Err(TarErr.InvalidSize)
