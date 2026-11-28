@@ -1061,6 +1061,7 @@ verify_s1_sound_ergo() {
     verify_stage1_v02_case check s1_neg_catch_match_unhandled.keel E0846
     verify_stage1_v02_case check s1_neg_catch_match_unreachable.keel E0847
     verify_stage1_v02_case check s1_neg_catch_match_void_result.keel E0202
+    verify_stage1_v02_case run s1_pos_catch_match_island.keel
     verify_s1_sound_ergo_demo
 }
 

@@ -3327,10 +3327,18 @@ fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand
         " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " (wrap err " ++ shape ++ " " ++ conversion ++ ")))"
 }
 
-fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
+fn active_island_return(st: CompilerState) -> i64 {
     let activation = read_state_cell(st.island_return)
     if activation != 0 && read_state_cell(st.return_ty) != -2 &&
         !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+        return activation
+    }
+    return 0
+}
+
+fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
+    let activation = active_island_return(st)
+    if activation != 0 {
         return lower_activation_try(st, activation, pos, operand_pos, operand, true)
     }
     let ty: i64 = get_last_ty(st)
@@ -3367,9 +3375,8 @@ fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
 }
 
 fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
-    let activation = read_state_cell(st.island_return)
-    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
-        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+    let activation = active_island_return(st)
+    if activation != 0 {
         return lower_activation_try(st, activation, pos, pos, operand, false)
     }
     let ty: i64 = get_last_ty(st)
@@ -4988,9 +4995,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     if at_kw(st, "return") {
         let pos: i64 = cur_pos(st)
         advance(st)
-        let activation = read_state_cell(st.island_return)
-        if activation != 0 && read_state_cell(st.return_ty) != -2 &&
-            !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+        let activation = active_island_return(st)
+        if activation != 0 {
             parse_activation_return(st, activation, pos)
             return ""
         }
@@ -6382,7 +6388,12 @@ fn parse_catch_match(st: CompilerState, pos: i64, lhs: String, ty: i64) -> Strin
     flow_pattern_match_end(st, match_flow, routes)
     flow_join(st, ok_flow)
 
-    let ret: i64 = read_state_cell(st.return_ty)
+    let activation = active_island_return(st)
+    let ret: i64 = if activation != 0 {
+        island_return_state(activation).ty
+    } else {
+        read_state_cell(st.return_ty)
+    }
     if aggregate_kind(st, ret) != 5 {
         report_error_at(st, pos, "E0846",
             "non-exhaustive `catch match`; unhandled error `" ++ missing ++ "` requires a `Result` return type")
