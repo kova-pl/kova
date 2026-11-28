@@ -175,6 +175,21 @@ class ConflictExplanationTests(unittest.TestCase):
             "invalid_version_requirement",
         )
 
+    def test_mixed_type_requirement_keys_are_input_errors(self) -> None:
+        snapshot = support.ecosystem_snapshot()
+        malformed = {"requirement": "^1", 1: "*", "unknown": True}
+        cases = (
+            ({"app": "^1", 1: "*"}, "requirements"),
+            ({"app": malformed}, "requirements.app"),
+            ([{"name": "app", **malformed}], "requirements.app"),
+        )
+        for requirements, path in cases:
+            with self.subTest(requirements=requirements):
+                with self.assertRaises(InvalidRequestError) as raised:
+                    solve(snapshot, requirements)
+                self.assertEqual(raised.exception.code, "invalid_request")
+                self.assertEqual(raised.exception.path, path)
+
     def test_malformed_or_conflicting_options_fail_closed(self) -> None:
         snapshot = support.ecosystem_snapshot()
         cases = (
