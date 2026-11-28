@@ -1051,6 +1051,62 @@ def run_fail_closed_controls(solver: Z3CLI) -> list[dict[str, Any]]:
     return checks
 
 
+def run_suite_2_predictive_deadlock() -> None:
+    """Run the original synthetic lock-order fixtures through Track A."""
+    from scripts.obs_hunt.predictive_concurrency_hunter import (
+        KeelObsEventKind,
+        KeelObsEventRec,
+        predict_lock_deadlocks_z3,
+    )
+
+    print("\n" + "=" * 74)
+    print("[Suite 2] Normal Contention-Free Trace -> Z3 Lock-Order Deadlock Prediction")
+    print("=" * 74)
+
+    normal_trace = [
+        KeelObsEventRec(0, 1_000_000, 100, 1, 900, 0, KeelObsEventKind.TASK_SPAWN, target_id=101),
+        KeelObsEventRec(1, 1_010_000, 100, 1, 901, 0, KeelObsEventKind.TASK_SPAWN, target_id=102),
+        KeelObsEventRec(2, 1_100_000, 101, 1, 1001, 1, KeelObsEventKind.LOCK_ACQUIRE, target_id=1),
+        KeelObsEventRec(3, 1_200_000, 101, 1, 1002, 1, KeelObsEventKind.LOCK_ACQUIRE, target_id=2),
+        KeelObsEventRec(4, 1_300_000, 101, 1, 1003, 1, KeelObsEventKind.LOCK_RELEASE, target_id=2),
+        KeelObsEventRec(5, 1_400_000, 101, 1, 1004, 1, KeelObsEventKind.LOCK_RELEASE, target_id=1),
+        KeelObsEventRec(6, 11_100_000, 102, 1, 2001, 2, KeelObsEventKind.LOCK_ACQUIRE, target_id=2),
+        KeelObsEventRec(7, 11_200_000, 102, 1, 2002, 2, KeelObsEventKind.LOCK_ACQUIRE, target_id=1),
+        KeelObsEventRec(8, 11_300_000, 102, 1, 2003, 2, KeelObsEventKind.LOCK_RELEASE, target_id=1),
+        KeelObsEventRec(9, 11_400_000, 102, 1, 2004, 2, KeelObsEventKind.LOCK_RELEASE, target_id=2),
+    ]
+
+    t0 = time.perf_counter()
+    deadlocks = predict_lock_deadlocks_z3(normal_trace)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(deadlocks) == 1, f"Expected 1 predicted deadlock, got {len(deadlocks)}"
+    dl = deadlocks[0]
+    print(f"Z3 solved causal reordering in {dt_ms:.2f} ms -> PREDICTED DEADLOCK FOUND!")
+    print(
+        f"  - Cycle: Fiber {dl.fiber_a} holds Lock({dl.lock_held_by_a}) waiting for Lock({dl.lock_wanted_by_a}) @site={dl.site_a_wait}\n"
+        f"           Fiber {dl.fiber_b} holds Lock({dl.lock_held_by_b}) waiting for Lock({dl.lock_wanted_by_b}) @site={dl.site_b_wait}"
+    )
+    for step, fid, kind, target, site in dl.witness_schedule:
+        print(f"      step {step}: Fiber {fid} -> {kind:<22} target={target} (site_id={site})")
+
+    gated_trace = [
+        KeelObsEventRec(0, 1_000_000, 101, 1, 1000, 1, KeelObsEventKind.LOCK_ACQUIRE, target_id=99),
+        KeelObsEventRec(1, 1_100_000, 101, 1, 1001, 1, KeelObsEventKind.LOCK_ACQUIRE, target_id=1),
+        KeelObsEventRec(2, 1_200_000, 101, 1, 1002, 1, KeelObsEventKind.LOCK_ACQUIRE, target_id=2),
+        KeelObsEventRec(3, 1_300_000, 101, 1, 1003, 1, KeelObsEventKind.LOCK_RELEASE, target_id=2),
+        KeelObsEventRec(4, 1_400_000, 101, 1, 1004, 1, KeelObsEventKind.LOCK_RELEASE, target_id=1),
+        KeelObsEventRec(5, 1_500_000, 101, 1, 1005, 1, KeelObsEventKind.LOCK_RELEASE, target_id=99),
+        KeelObsEventRec(6, 9_000_000, 102, 1, 2000, 2, KeelObsEventKind.LOCK_ACQUIRE, target_id=99),
+        KeelObsEventRec(7, 9_100_000, 102, 1, 2001, 2, KeelObsEventKind.LOCK_ACQUIRE, target_id=2),
+        KeelObsEventRec(8, 9_200_000, 102, 1, 2002, 2, KeelObsEventKind.LOCK_ACQUIRE, target_id=1),
+        KeelObsEventRec(9, 9_300_000, 102, 1, 2003, 2, KeelObsEventKind.LOCK_RELEASE, target_id=1),
+        KeelObsEventRec(10, 9_400_000, 102, 1, 2004, 2, KeelObsEventKind.LOCK_RELEASE, target_id=2),
+        KeelObsEventRec(11, 9_500_000, 102, 1, 2005, 2, KeelObsEventKind.LOCK_RELEASE, target_id=99),
+    ]
+    assert predict_lock_deadlocks_z3(gated_trace) == [], "Gatelock soundness check failed: expected UNSAT!"
+    print("  - Soundness check (common gate lock 99): UNSAT (0 false positives)")
+
+
 def _optional_module(name: str) -> tuple[Any | None, bool, str]:
     path = SCRIPT_DIR / f"{name}.py"
     if not path.is_file():
