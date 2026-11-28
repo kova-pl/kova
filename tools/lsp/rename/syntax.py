@@ -218,7 +218,7 @@ class Syntax:
                     self.parse(i + 1, close, scope)
                 else:
                     if word == "(" and prev == i - 1 and (identifier(self.word(prev))
-                            or self.word(prev) in ("self", ")", "]", "}")):
+                            or self.word(prev) in ("new", "self", ")", "]", "}")):
                         self.ignored.update(self.named_arguments(i, close))
                     self.parse(i + 1, close, self.scope(scope) if word == "{" else scope)
                 next_i = close + 1
