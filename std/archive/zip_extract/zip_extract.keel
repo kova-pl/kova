@@ -177,6 +177,7 @@ struct ZipDirectory {
     start: i64,
     end: i64,
     entry_count: i64,
+    disk_error: Option[ExtractError],
 }
 
 struct ZipEntry {
@@ -507,16 +508,10 @@ fn zip_eocd_directory(input: ByteBuffer, eocd: i64) -> Result[ZipDirectory, Extr
     let total_entries = try zip_u16(input, eocd + 10)
     let cd_size = try zip_u32(input, eocd + 12)
     let cd_offset = try zip_u32(input, eocd + 16)
-    if disk_number == 0xffff ||
-    cd_disk == 0xffff ||
-    entries_on_disk == 0xffff ||
-    total_entries == 0xffff ||
+    if total_entries == 0xffff ||
     cd_size == 0xffffffff ||
     cd_offset == 0xffffffff {
         return Err(ExtractError.Zip64Unsupported)
-    }
-    if disk_number != 0 || cd_disk != 0 || entries_on_disk != total_entries {
-        return Err(ExtractError.MultiDiskUnsupported)
     }
     if cd_offset > eocd || cd_size > eocd - cd_offset || total_entries * ZIP_CENTRAL_BYTES > cd_size {
         return Err(ExtractError.TruncatedArchive)
@@ -536,7 +531,19 @@ fn zip_eocd_directory(input: ByteBuffer, eocd: i64) -> Result[ZipDirectory, Extr
     if cursor != eocd {
         return Err(ExtractError.InvalidArchive)
     }
-    return Ok(ZipDirectory { start: cd_offset, end: eocd, entry_count: total_entries })
+    let disk_error: Option[ExtractError] = if disk_number == 0xffff || cd_disk == 0xffff || entries_on_disk == 0xffff {
+        Some(ExtractError.Zip64Unsupported)
+    } else if disk_number != 0 || cd_disk != 0 || entries_on_disk != total_entries {
+        Some(ExtractError.MultiDiskUnsupported)
+    } else {
+        None
+    }
+    return Ok(ZipDirectory {
+        start: cd_offset,
+        end: eocd,
+        entry_count: total_entries,
+        disk_error: disk_error,
+    })
 }
 
 fn zip_find_eocd(input: ByteBuffer) -> Result[ZipDirectory, ExtractError] {
@@ -579,7 +586,10 @@ fn zip_find_eocd(input: ByteBuffer) -> Result[ZipDirectory, ExtractError] {
         offset -= 1
     }
     return match found {
-        Some(directory) => Ok(directory),
+        Some(directory) => match directory.disk_error {
+            Some(error) => Err(error),
+            None => Ok(directory),
+        },
         None => Err(candidate_error orelse ExtractError.InvalidArchive),
     }
 }
