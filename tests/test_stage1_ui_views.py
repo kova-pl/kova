@@ -416,13 +416,16 @@ def check_bare_view_refresh(temp):
 }
 """
     source.write_text(before)
-    with subprocess.Popen([COMPILER, "ui", "dev", project, "--agent-stream"],
+    tool = COMPILER.with_name("keel-ui" + COMPILER.suffix)
+    with subprocess.Popen([tool, "dev", project, "--agent-stream"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         line = Queue()
         reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
         reader.start()
         try:
-            ready = json.loads(line.get(timeout=30))
+            first = line.get(timeout=30)
+            assert first, process.stderr.read()
+            ready = json.loads(first)
             assert ready["event"] == "dev_ready", ready
             url = f"http://127.0.0.1:{ready['port']}/"
 
