@@ -1,0 +1,31 @@
+# DWU w1-012: bounded ring buffer
+
+This gate covers the fixed-capacity `RingBuf[T]` package under
+`std/collections/ring_buf/`.
+
+- `ring_buf_test.keel` covers zero capacity, full rejection, both endpoints,
+  indexed access, clear, drain, generic string values, and overwrite eviction.
+- `wraparound_test.keel` drives 2,000 full-capacity rotations plus partial
+  cycles, interleaving front/back pushes, pops, overwrites, drains, and refills.
+- `drop_ownership_test.keel` assigns a shared release ledger to resource-like
+  values and asserts exact release counts and sums for evicted, popped,
+  cleared, drained, and zero-capacity overwrite values.
+
+Run the gate from the repository root:
+
+```sh
+tests/dwu/012/run_tests.sh
+```
+
+The runner checks and executes every `*_test.keel` fixture with
+`/Users/jihuayu/code/keel/build/keelc` (or `KEELC`) and removes its temporary
+build directory on exit.
+
+Expected output:
+
+```text
+DWU 012 ring buffer capacity and overwrite PASS
+DWU 012 ring buffer wraparound PASS
+DWU 012 ring buffer ownership PASS
+dwu/012: all fixtures passed
+```

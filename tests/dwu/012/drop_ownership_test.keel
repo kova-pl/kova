@@ -1,0 +1,179 @@
+//! DWU 012 exact ownership-release accounting for evictions and drains.
+
+package dwu.w1_012_drop
+
+import std.collections.ring_buf.{RingBuf}
+import std.collections.{Vec}
+
+struct Ledger {
+    counts: Vec[i64],
+}
+
+impl Ledger {
+    fn create() -> Ledger {
+        let counts = Vec[i64].with_capacity(2)
+        counts.push(0)
+        counts.push(0)
+        return Ledger { counts: counts }
+    }
+
+    fn released(self) -> i64 {
+        return self.counts.index_get(0)
+    }
+
+    fn released_sum(self) -> i64 {
+        return self.counts.index_get(1)
+    }
+
+    fn release(mut self, id: i64) -> void {
+        self.counts.index_set(0, self.counts.index_get(0) + 1)
+        self.counts.index_set(1, self.counts.index_get(1) + id)
+    }
+
+    fn destroy(self) -> void {
+        self.counts.destroy()
+    }
+}
+
+struct Ticket {
+    id: i64,
+    ledger: Ledger,
+}
+
+impl Ticket {
+    fn release(mut self) -> void {
+        self.ledger.release(self.id)
+    }
+}
+
+fn release_ticket(mut ticket: Ticket) -> void {
+    ticket.release()
+}
+
+fn require(label: String, passed: bool) -> void {
+    assert_msg(passed, label)
+}
+
+fn overwrite_release_count() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(3)
+    buffer.push_back(Ticket { id: 1, ledger: ledger })
+    buffer.push_back(Ticket { id: 2, ledger: ledger })
+    buffer.push_back(Ticket { id: 3, ledger: ledger })
+
+    let first = buffer.push_overwrite(Ticket { id: 4, ledger: ledger })
+    match first {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("first eviction present", false) },
+    }
+    let second = buffer.push_overwrite(Ticket { id: 5, ledger: ledger })
+    match second {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("second eviction present", false) },
+    }
+    require("overwrite release count", ledger.released() == 2 && ledger.released_sum() == 3)
+
+    let cleared = buffer.clear_with(release_ticket)
+    require("clear_with count", cleared == 3)
+    require("clear_with releases each once", ledger.released() == 5 &&
+        ledger.released_sum() == 15,
+    )
+    require("clear_with empties", buffer.is_empty() && buffer.capacity() == 3)
+    buffer.destroy()
+    ledger.destroy()
+}
+
+fn drain_release_count() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(4)
+    buffer.push_back(Ticket { id: 2, ledger: ledger })
+    buffer.push_front(Ticket { id: 1, ledger: ledger })
+    buffer.push_back(Ticket { id: 3, ledger: ledger })
+    buffer.push_back(Ticket { id: 4, ledger: ledger })
+    let released = buffer.drain_with(release_ticket)
+    require("drain_with count", released == 4)
+    require("drain_with releases each once", ledger.released() == 4 &&
+        ledger.released_sum() == 10 && buffer.is_empty(),
+    )
+    buffer.destroy()
+    ledger.destroy()
+}
+
+fn drained_vector_ownership() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(3)
+    buffer.push_back(Ticket { id: 7, ledger: ledger })
+    buffer.push_front(Ticket { id: 6, ledger: ledger })
+    buffer.push_back(Ticket { id: 8, ledger: ledger })
+    let drained = buffer.drain()
+    require("drain transfers all", drained.len() == 3 && buffer.is_empty())
+    let mut released = 0
+    while drained.len() > 0 {
+        match drained.pop() {
+            Some(ticket) => {
+                release_ticket(ticket)
+                released += 1
+            },
+            None => { break },
+        }
+    }
+    require("drained vector release count", released == 3 && ledger.released() == 3 &&
+        ledger.released_sum() == 21,
+    )
+    drained.destroy()
+    buffer.destroy()
+    ledger.destroy()
+}
+
+fn pop_and_overwrite_accounting() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(2)
+    buffer.push_back(Ticket { id: 1, ledger: ledger })
+    buffer.push_back(Ticket { id: 2, ledger: ledger })
+    match buffer.pop_front() {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("pop ownership", false) },
+    }
+    buffer.push_back(Ticket { id: 3, ledger: ledger })
+    match buffer.push_overwrite(Ticket { id: 4, ledger: ledger }) {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("overwrite ownership", false) },
+    }
+    match buffer.pop_back() {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("pop back ownership", false) },
+    }
+    match buffer.pop_front() {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("final pop ownership", false) },
+    }
+    require("mixed release count", ledger.released() == 4 && ledger.released_sum() == 10 &&
+        buffer.is_empty(),
+    )
+    buffer.destroy()
+    ledger.destroy()
+}
+
+fn zero_capacity_ownership() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(0)
+    match buffer.push_overwrite(Ticket { id: 9, ledger: ledger }) {
+        Some(ticket) => { release_ticket(ticket) },
+        None => { require("zero capacity returns value", false) },
+    }
+    require("zero capacity release count", ledger.released() == 1 &&
+        ledger.released_sum() == 9 && buffer.is_empty(),
+    )
+    buffer.destroy()
+    ledger.destroy()
+}
+
+pub fn main() -> i64 {
+    overwrite_release_count()
+    drain_release_count()
+    drained_vector_ownership()
+    pop_and_overwrite_accounting()
+    zero_capacity_ownership()
+    println("DWU 012 ring buffer ownership PASS")
+    return 0
+}

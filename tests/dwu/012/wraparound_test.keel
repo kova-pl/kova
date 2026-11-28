@@ -1,0 +1,131 @@
+//! DWU 012 wraparound stress across many complete capacity cycles.
+
+package dwu.w1_012_wrap
+
+import std.collections.ring_buf.{RingBuf}
+
+fn require(label: String, passed: bool) -> void {
+    assert_msg(passed, label)
+}
+
+fn check_window(buffer: RingBuf[i64], head: i64) -> void {
+    let length = buffer.len()
+    let mut index = 0
+    while index < length {
+        if buffer.get(index) != Some(head + index) {
+            require("window contents", false)
+            return
+        }
+        index += 1
+    }
+    require("window endpoints", buffer.peek_front() == Some(head) &&
+        buffer.peek_back() == Some(head + length - 1),
+    )
+}
+
+fn full_cycle_stress() -> void {
+    let capacity = 7
+    let buffer = RingBuf[i64].with_capacity(capacity)
+    let mut value = 0
+    while value < capacity {
+        buffer.push_back(value)
+        value += 1
+    }
+
+    let mut head = 0
+    let mut iteration = 0
+    while iteration < 2000 {
+        require("stress starts full", buffer.is_full() && buffer.len() == capacity)
+        check_window(buffer, head)
+
+        require("front rotation", buffer.pop_front() == Some(head))
+        head += 1
+        require("back rotation", buffer.try_push_back(value))
+        value += 1
+
+        if iteration % 2 == 0 {
+            let back = buffer.pop_back() orelse - 1
+            require("back rotation value", back == head + capacity - 1)
+            buffer.push_front(head - 1)
+            head -= 1
+            value -= 1
+        }
+
+        if iteration % 3 == 0 {
+            let evicted = buffer.push_overwrite(value) orelse - 1
+            require("overwrite rotation value", evicted == head)
+            head += 1
+            value += 1
+        }
+        iteration += 1
+    }
+
+    check_window(buffer, head)
+    let mut index = 0
+    while index < capacity {
+        require("final drain order", buffer.pop_front() == Some(head + index))
+        index += 1
+    }
+    require("final drain empty", buffer.is_empty() && buffer.peek_front() == None)
+    buffer.destroy()
+}
+
+fn partial_cycle_stress() -> void {
+    let buffer = RingBuf[i64].with_capacity(5)
+    let mut iteration = 0
+    while iteration < 1000 {
+        require("partial initial empty", buffer.is_empty())
+        buffer.push_back(iteration)
+        buffer.push_back(iteration + 1)
+        buffer.push_front(iteration - 1)
+        require("partial front", buffer.pop_front() == Some(iteration - 1))
+        require("partial middle", buffer.pop_front() == Some(iteration))
+        require("partial back", buffer.pop_back() == Some(iteration + 1))
+        require("partial empty again", buffer.is_empty())
+        iteration += 1
+    }
+    require("partial capacity unchanged", buffer.capacity() == 5)
+    buffer.destroy()
+}
+
+fn drain_and_refill() -> void {
+    let buffer = RingBuf[i64].with_capacity(4)
+    buffer.push_back(1)
+    buffer.push_back(2)
+    buffer.push_back(3)
+    let first = buffer.drain()
+    require("first drain", first.len() == 3 && first.index_get(0) == 1 &&
+        first.index_get(2) == 3 && buffer.is_empty(),
+    )
+    first.destroy()
+
+    buffer.push_back(4)
+    buffer.push_back(5)
+    buffer.push_back(6)
+    buffer.push_back(7)
+    require("refill full", buffer.is_full())
+    buffer.pop_front()
+    buffer.pop_front()
+    buffer.push_back(8)
+    buffer.push_back(9)
+    require("refill wraps", buffer.get(0) == Some(6) && buffer.get(3) == Some(9))
+    let second = buffer.drain()
+    require("second drain", second.len() == 4 && second.index_get(0) == 6 &&
+        second.index_get(3) == 9 && buffer.is_empty(),
+    )
+    second.destroy()
+
+    buffer.push_back(10)
+    require("post-drain refill", buffer.len() == 1 && buffer.peek_front() == Some(10) &&
+        buffer.peek_back() == Some(10),
+    )
+    buffer.destroy()
+}
+
+pub fn main() -> i64 {
+    full_cycle_stress()
+    partial_cycle_stress()
+    drain_and_refill()
+    println("DWU 012 ring buffer wraparound PASS")
+    return 0
+}

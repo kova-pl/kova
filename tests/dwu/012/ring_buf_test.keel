@@ -1,0 +1,122 @@
+//! DWU 012 capacity, endpoint, and overwrite acceptance.
+
+package dwu.w1_012
+
+import std.collections.ring_buf.{RingBuf}
+import std.collections.{Vec}
+
+fn require(label: String, passed: bool) -> void {
+    assert_msg(passed, label)
+}
+
+fn test_zero_capacity() -> void {
+    let buffer = RingBuf[i64].with_capacity(0)
+    require("zero capacity is empty", buffer.is_empty() && buffer.len() == 0)
+    require("zero capacity is full", buffer.is_full() && buffer.remaining() == 0)
+    require("zero capacity peeks", buffer.peek_front() == None && buffer.peek_back() == None)
+    require("zero capacity pops", buffer.pop_front() == None && buffer.pop_back() == None)
+    require("zero capacity rejects back", !buffer.try_push_back(10))
+    require("zero capacity rejects front", !buffer.try_push_front(11))
+    require("zero capacity owns overwrite", buffer.push_overwrite(12) == Some(12))
+    require("zero capacity stays empty", buffer.is_empty())
+    buffer.clear()
+    require("zero capacity clear", buffer.is_empty() && buffer.capacity() == 0)
+    buffer.destroy()
+}
+
+fn test_capacity_and_ends() -> void {
+    let buffer = RingBuf[i64].with_capacity(3)
+    require("initial capacity", buffer.capacity() == 3 && buffer.remaining() == 3)
+    require("initial emptiness", buffer.is_empty() && !buffer.is_full())
+    require("initial endpoints", buffer.peek_front() == None && buffer.peek_back() == None)
+
+    require("try push back one", buffer.try_push_back(10))
+    require("try push back two", buffer.try_push_back(20))
+    require("try push back three", buffer.try_push_back(30))
+    require("full after three", buffer.is_full() && buffer.remaining() == 0)
+    require("full rejects back", !buffer.try_push_back(40))
+    require("full rejects front", !buffer.try_push_front(5))
+    require("full endpoints", buffer.peek_front() == Some(10) && buffer.peek_back() == Some(30))
+
+    require("pop front first", buffer.pop_front() == Some(10))
+    require("pop back last", buffer.pop_back() == Some(30))
+    require("partial endpoints", buffer.peek_front() == Some(20) && buffer.peek_back() == Some(20))
+    require("try push front after pops", buffer.try_push_front(5))
+    require("try push back after pops", buffer.try_push_back(40))
+    require("wrapped order", buffer.get(0) == Some(5) && buffer.get(1) == Some(20) &&
+        buffer.get(2) == Some(40),
+    )
+    require("get bounds", buffer.get(-1) == None && buffer.get(3) == None)
+    require("set in range", buffer.set(1, 21) && buffer.get(1) == Some(21))
+    require("set out of range", !buffer.set(3, 99) && buffer.get(3) == None)
+    require("iter access", buffer.iter_len() == 3 && buffer.iter_get(0) == 5 &&
+        buffer.iter_get(2) == 40,
+    )
+    require("pop queue", buffer.pop_front() == Some(5) && buffer.pop_front() == Some(21) &&
+        buffer.pop_front() == Some(40) && buffer.pop_front() == None,
+    )
+    require("empty after pops", buffer.is_empty() && buffer.len() == 0)
+
+    buffer.push_front(1)
+    buffer.push_back(2)
+    buffer.push_front(0)
+    require("front and back interleave", buffer.peek_front() == Some(0) &&
+        buffer.peek_back() == Some(2) && buffer.len() == 3,
+    )
+    buffer.clear()
+    require("clear retains capacity", buffer.is_empty() && buffer.capacity() == 3 &&
+        buffer.remaining() == 3,
+    )
+    buffer.destroy()
+}
+
+fn test_overwrite() -> void {
+    let buffer = RingBuf[i64].with_capacity(3)
+    require("overwrite on empty does not evict", buffer.push_overwrite(1) == None)
+    require("overwrite grows without eviction", buffer.push_overwrite(2) == None &&
+        buffer.push_overwrite(3) == None,
+    )
+    require("overwrite full evicts oldest", buffer.push_overwrite(4) == Some(1))
+    require("overwrite order one", buffer.get(0) == Some(2) && buffer.get(1) == Some(3) &&
+        buffer.get(2) == Some(4),
+    )
+    require("overwrite back alias", buffer.push_overwrite_back(5) == Some(2))
+    require("overwrite order two", buffer.peek_front() == Some(3) && buffer.peek_back() == Some(5))
+    require("overwrite front full", buffer.push_overwrite_front(6) == Some(3))
+    require("overwrite front order", buffer.get(0) == Some(6) && buffer.get(1) == Some(4) &&
+        buffer.get(2) == Some(5),
+    )
+    require("overwrite front partial", buffer.pop_back() == Some(5) &&
+        buffer.push_overwrite_front(7) == None,
+    )
+    require("overwrite front partial order", buffer.peek_front() == Some(7) &&
+        buffer.peek_back() == Some(4) && buffer.len() == 3,
+    )
+    buffer.destroy()
+}
+
+fn test_generic_values() -> void {
+    let buffer = RingBuf[String].with_capacity(2)
+    buffer.push_back("alpha")
+    buffer.push_back("beta")
+    require("string eviction", buffer.push_overwrite("gamma") == Some("alpha"))
+    require("string order", buffer.peek_front() == Some("beta") &&
+        buffer.peek_back() == Some("gamma"),
+    )
+    let drained = buffer.drain()
+    require("string drain order", drained.len() == 2 && drained.index_get(0) == "beta" &&
+        drained.index_get(1) == "gamma",
+    )
+    require("buffer empty after drain", buffer.is_empty() && buffer.capacity() == 2)
+    drained.destroy()
+    buffer.destroy()
+}
+
+pub fn main() -> i64 {
+    test_zero_capacity()
+    test_capacity_and_ends()
+    test_overwrite()
+    test_generic_values()
+    println("DWU 012 ring buffer capacity and overwrite PASS")
+    return 0
+}
