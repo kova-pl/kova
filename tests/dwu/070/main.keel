@@ -56,6 +56,7 @@ struct FakeFs {
     caps: FsCapabilities,
     fail_close_after_release: bool,
     arm_oom_after_open: bool,
+    arm_oom_on_missing: bool,
     nodes: Vec[FakeNode],
     file_handles: Vec[FakeFileHandle],
     dir_handles: Vec[FakeDirHandle],
@@ -110,6 +111,7 @@ fn fake_fs(mut last_issuer: i64, caps: FsCapabilities) -> FakeFs {
         caps: caps,
         fail_close_after_release: false,
         arm_oom_after_open: false,
+        arm_oom_on_missing: false,
         nodes: nodes,
         file_handles: Vec[FakeFileHandle].create(),
         dir_handles: Vec[FakeDirHandle].create(),
@@ -250,7 +252,12 @@ fn fake_walk(fs: FakeFs, path: String) -> Result[i64, FsError] {
         }
         let node_index = match fake_find(fs, prefix) {
             Some(value) => value,
-            None => { return Err(FsError.NotFound) },
+            None => {
+                if fs.arm_oom_on_missing {
+                    unsafe { keel_rt_audit_oom_arm(0) }
+                }
+                return Err(FsError.NotFound)
+            },
         }
         let node = match fs.nodes.get(node_index) {
             Some(value) => value,
@@ -434,7 +441,7 @@ impl Fs for FakeFs {
             writable: options.write,
             close_attempts: 0,
         })
-        if self.arm_oom_after_open {
+        if self.arm_oom_after_open && options.truncate {
             unsafe { keel_rt_audit_oom_arm(0) }
         }
         return Ok(File.from_token(self.file_token_base + self.file_handles.len()))
@@ -1318,6 +1325,7 @@ fn check_open_capacity_before_mutation(mut last_issuer: i64) -> void {
 fn check_reentrant_open_uses_reserved_slot(mut last_issuer: i64) -> void {
     let mut backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     backend.add_file("file.txt", "truncate after reservation")
+    backend.arm_oom_after_open = true
     let router = expect_mount(MountFs.create(730))
     expect_void(router.mount_root(backend, false))
     expect_void(router.mount(PathView.posix("m"), router))
@@ -1338,10 +1346,9 @@ fn check_reentrant_open_uses_reserved_slot(mut last_issuer: i64) -> void {
     nested_path = nested_path ++ "/file.txt"
     let mut truncate_options = OpenOptions.write_only()
     truncate_options.truncate = true
-    backend.arm_oom_after_open = true
     let file = expect_file(router.open(PathView.posix(nested_path), truncate_options))
     unsafe { keel_rt_audit_oom_disarm() }
-    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
     assert_eq(router.live_file_handle_count(), 18)
     assert_eq(expect_metadata(backend.metadata(file_path, false)).len, 0 as u64)
 
@@ -1357,6 +1364,46 @@ fn check_reentrant_open_uses_reserved_slot(mut last_issuer: i64) -> void {
     fillers.destroy()
     assert_eq(router.live_file_handle_count(), 0)
 
+    router.destroy()
+    backend.destroy()
+}
+
+fn check_reentrant_open_rollback(mut last_issuer: i64) -> void {
+    let mut backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("file.txt", "reused")
+    backend.add_dir("directory")
+    backend.arm_oom_on_missing = true
+    let router = expect_mount(MountFs.create(731))
+    expect_void(router.mount_root(backend, false))
+    expect_void(router.mount(PathView.posix("m"), router))
+
+    let missing = PathView.posix("m/m/m/m/m/m/m/m/m/missing")
+    let failed_file = router.open(missing, OpenOptions.read_only())
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    expect_error(move failed_file, FsError.NotFound)
+    assert_eq(router.live_file_handle_count(), 0)
+    assert_eq(backend.file_handles.len(), 0)
+
+    let failed_dir = router.open_dir(missing)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    expect_error(move failed_dir, FsError.NotFound)
+    assert_eq(router.live_dir_handle_count(), 0)
+    assert_eq(backend.dir_handles.len(), 0)
+
+    let file_path = PathView.posix("m/m/m/m/m/m/m/m/m/file.txt")
+    let file = expect_file(router.open(file_path, OpenOptions.read_only()))
+    assert_eq(wrapper_handle_id(file.token()), 1)
+    assert_eq(router.live_file_handle_count(), 10)
+    expect_void(router.close_file(file))
+    assert_eq(router.live_file_handle_count(), 0)
+
+    let dir = expect_dir(router.open_dir(PathView.posix("m/m/m/m/m/m/m/m/m/directory")))
+    assert_eq(wrapper_handle_id(dir.token()), 1)
+    assert_eq(router.live_dir_handle_count(), 10)
+    expect_void(router.close_dir(dir))
+    assert_eq(router.live_dir_handle_count(), 0)
     router.destroy()
     backend.destroy()
 }
@@ -1714,6 +1761,7 @@ fn main() -> i64 {
     check_failed_open_reuses_id(mut last_issuer)
     check_open_capacity_before_mutation(mut last_issuer)
     check_reentrant_open_uses_reserved_slot(mut last_issuer)
+    check_reentrant_open_rollback(mut last_issuer)
     check_close_error_consumes_handle(mut last_issuer)
     check_destroy_closes_child_handles(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)
