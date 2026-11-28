@@ -508,10 +508,9 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
     size_t plain = json_plain_prefix(text, len, false);
 
     uint64_t needed = (uint64_t)len + 2 + key;
-    for (size_t i = plain; i < len; ++i) {
-        const uint8_t byte = text[i];
-        if (byte < 0x20) needed += json_escape(byte) ? 1 : 5;
-        else if (byte == '"' || byte == '\\') ++needed;
+    for (size_t i = plain; i < len;) {
+        needed += json_escape(text[i++]) ? 1 : 5;
+        i += json_plain_prefix(text + i, len - i, false);
     }
     if (needed > SIZE_MAX) {
         keel_trap(KEEL_RT_TRAP_TEXT("out of memory escaping JSON string"));
@@ -529,21 +528,23 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
         memcpy(out, text, plain);
         out += plain;
     }
-    for (size_t i = plain; i < len; ++i) {
+    for (size_t i = plain; i < len;) {
         static const char hex[] = "0123456789ABCDEF";
-        const uint8_t byte = text[i];
+        const uint8_t byte = text[i++];
         const char escaped = json_escape(byte);
         if (escaped) {
             *out++ = '\\';
             *out++ = escaped;
-        } else if (byte < 0x20) {
+        } else {
             memcpy(out, "\\u00", 4);
             out += 4;
             *out++ = hex[byte >> 4];
             *out++ = hex[byte & 15];
-        } else {
-            *out++ = (char)byte;
         }
+        const size_t run = json_plain_prefix(text + i, len - i, false);
+        memcpy(out, text + i, run);
+        out += run;
+        i += run;
     }
     *out++ = '"';
     if (key) *out++ = ':';
