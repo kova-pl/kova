@@ -1231,10 +1231,10 @@ fn check_destroy_closes_child_handles(mut last_issuer: i64) -> void {
     expect_void(router.mount(PathView.posix("failing"), failing))
     expect_void(router.mount(PathView.posix("healthy"), healthy))
 
-    let _ = expect_file(router.open(PathView.posix("failing/file.txt"), OpenOptions.read_only()))
     let _ = expect_file(router.open(PathView.posix("healthy/file.txt"), OpenOptions.read_only()))
-    let _ = expect_dir(router.open_dir(PathView.posix("failing")))
+    let _ = expect_file(router.open(PathView.posix("failing/file.txt"), OpenOptions.read_only()))
     let _ = expect_dir(router.open_dir(PathView.posix("healthy")))
+    let _ = expect_dir(router.open_dir(PathView.posix("failing")))
     assert_eq(router.live_file_handle_count(), 2)
     assert_eq(router.live_dir_handle_count(), 2)
 
@@ -1409,6 +1409,38 @@ fn check_nested_mount_handles(mut last_issuer: i64) -> void {
     backend.destroy()
 }
 
+fn check_self_mount_handles(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("file.txt", "self mount")
+    backend.add_dir("directory")
+    let router = expect_mount(MountFs.create(726))
+    expect_void(router.mount_root(backend, false))
+    expect_void(router.mount(PathView.posix("m"), router))
+
+    let file_path = PathView.posix("m/file.txt")
+    let dir_path = PathView.posix("m/directory")
+    let file = expect_file(router.open(file_path, OpenOptions.read_only()))
+    let dir = expect_dir(router.open_dir(dir_path))
+    assert_eq(router.live_file_handle_count(), 2)
+    assert_eq(router.live_dir_handle_count(), 2)
+    expect_void(router.sync_file(file))
+    expect_void(router.sync_dir(dir))
+    expect_void(router.close_file(file))
+    expect_void(router.close_dir(dir))
+    assert_eq(router.live_file_handle_count(), 0)
+    assert_eq(router.live_dir_handle_count(), 0)
+
+    let _ = expect_file(router.open(file_path, OpenOptions.read_only()))
+    let _ = expect_dir(router.open_dir(dir_path))
+    router.destroy()
+
+    assert_eq(backend.file_handles[0].close_attempts, 1)
+    assert_eq(backend.dir_handles[0].close_attempts, 1)
+    assert_eq(backend.file_handles[1].close_attempts, 1)
+    assert_eq(backend.dir_handles[1].close_attempts, 1)
+    backend.destroy()
+}
+
 fn check_read_dir_overlay(mut last_issuer: i64) -> void {
     let root = fake_fs(mut last_issuer, FsCapabilities.read_write())
     root.add_dir("parent")
@@ -1481,6 +1513,7 @@ fn main() -> i64 {
     check_handle_issuers(mut last_issuer)
     check_child_error_mapping(mut last_issuer)
     check_nested_mount_handles(mut last_issuer)
+    check_self_mount_handles(mut last_issuer)
     check_read_dir_overlay(mut last_issuer)
     println("dwu-070 mount routing PASS")
     return 0

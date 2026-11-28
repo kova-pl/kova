@@ -311,19 +311,23 @@ impl MountFs {
         let next_file_id = self.next_file_id
         let next_dir_id = self.next_dir_id
 
-        let mut index = 0
-        while index < file_handles.len() {
-            let handle = file_handles[index]
+        // A close can reenter this router through a self-mount and remove
+        // another record, so take each record out before delegating.
+        while true {
+            let handle = match file_handles.pop() {
+                Some(value) => value,
+                None => { break },
+            }
             let entry = mounts[handle.mount_index]
             entry.backend.close_file(handle.file) catch |_| {}
-            index += 1
         }
-        index = 0
-        while index < dir_handles.len() {
-            let handle = dir_handles[index]
+        while true {
+            let handle = match dir_handles.pop() {
+                Some(value) => value,
+                None => { break },
+            }
             let entry = mounts[handle.mount_index]
             entry.backend.close_dir(handle.dir) catch |_| {}
-            index += 1
         }
 
         file_handles.destroy()
@@ -675,13 +679,18 @@ impl Fs for MountFs {
         !self.file_handles.try_reserve(self.file_handles.len() + 1) {
             return Err(FsError.LimitExceeded)
         }
+        let _ = self.next_file_id.set(0, id + 1)
         let file = try entry.backend.open(PathView.posix(route.relative), options)
+        // A reentrant open can use the capacity reserved above.
+        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
+            entry.backend.close_file(file) catch |_| {}
+            return Err(FsError.LimitExceeded)
+        }
         self.file_handles.push(RoutedFile {
             id: id,
             mount_index: route.mount_index,
             file: file,
         })
-        let _ = self.next_file_id.set(0, id + 1)
         return Ok(File.from_token(- (self.issuer * MOUNT_HANDLE_STRIDE + id)))
     }
 
@@ -694,14 +703,18 @@ impl Fs for MountFs {
         !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
             return Err(FsError.LimitExceeded)
         }
+        let _ = self.next_dir_id.set(0, id + 1)
         let dir = try entry.backend.open_dir(PathView.posix(route.relative))
+        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
+            entry.backend.close_dir(dir) catch |_| {}
+            return Err(FsError.LimitExceeded)
+        }
         self.dir_handles.push(RoutedDir {
             id: id,
             mount_index: route.mount_index,
             dir: dir,
             path: normalized,
         })
-        let _ = self.next_dir_id.set(0, id + 1)
         return Ok(Dir.from_token(
             - (self.issuer * MOUNT_HANDLE_STRIDE + MOUNT_HANDLE_MIDPOINT + id - 1),
         ))
