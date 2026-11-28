@@ -6376,6 +6376,12 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
     if signature == 0 {
         return false
     }
+    if read_state_cell(st.frontend_caching) != 0 && !external && owner == -1 &&
+        !has_decl_flag(flags, 1024) {
+        let start = ivec_get(signature, 7)
+        let _start = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, start))
+        let _end = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, cur_pos(st) - 1) + 1)
+    }
     if is_extern_c(flags) { adapt_c_signature(st, name_pos, signature) }
     let _id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0, flags)
     return true
@@ -7584,7 +7590,10 @@ fn collect_generic_impl(st: CompilerState) -> bool {
     return valid
 }
 
+extern "c" fn keel_host_frontend_record_surface(file: String, surface: String)
+
 fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
+    let body_start = ivec_len(st.frontend_runtime_bodies)
     set_pos(st, start)
     while peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
@@ -7593,6 +7602,23 @@ fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
             }
         }
     }
+    if read_state_cell(st.frontend_caching) == 0 { return }
+    let module = token_package(st, start)
+    if module < 0 || module * 2 >= svec_len(st.frontend_sources) { return }
+    let source = svec_get(st.frontend_sources, module * 2)
+    if str_eq(source, "") { return }
+    let surface = buf_new()
+    let mut cursor = 0
+    let mut i = body_start
+    while i < ivec_len(st.frontend_runtime_bodies) {
+        let first = ivec_get(st.frontend_runtime_bodies, i)
+        buf_push_str(surface, str_slice(source, cursor, first))
+        buf_push_str(surface, "{}")
+        cursor = ivec_get(st.frontend_runtime_bodies, i + 1)
+        i += 2
+    }
+    buf_push_str(surface, str_slice(source, cursor, str_len(source)))
+    unsafe { keel_host_frontend_record_surface(svec_get(st.frontend_sources, module * 2 + 1), buf_as_str(surface)) }
 }
 
 fn collect_declaration(st: CompilerState, tests: i64) -> bool {

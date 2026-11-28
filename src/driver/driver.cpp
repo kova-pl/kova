@@ -3050,6 +3050,7 @@ struct FrontendCachePackage {
     std::string name;
     std::vector<std::string> files;
     std::string imports;
+    std::string surface_digest;
     std::string bmeta_digest;
     std::string semantic_fingerprint;
     std::vector<std::string> functions;
@@ -3063,6 +3064,7 @@ struct FrontendCacheEntry {
     std::vector<FrontendCachePackage> packages;
     std::string kir_digest;
     std::string kir;
+    bool patchable = true;
 };
 
 struct FrontendKirSegment {
@@ -3093,6 +3095,8 @@ struct FrontendCacheSession {
     bool cacheable = true;
     std::vector<FrontendCachePackage> pending_packages;
     std::unordered_map<std::string, std::string> imports_by_source;
+    std::unordered_map<std::string, std::string> surfaces_by_source;
+    std::unordered_map<std::string, std::string> source_by_display;
     int mode = 0;  // 0 = miss, 1 = whole-KIR hit, 2 = one-package patch
     std::string changed_file;
     std::string changed_absolute;
@@ -3787,7 +3791,9 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
         render_json_string(out, digest);
         out.push_back('}');
     }
-    out += "],\"packages\":[";
+    out += "],\"patchable\":";
+    out += entry.patchable ? "1" : "0";
+    out += ",\"packages\":[";
     first = true;
     for (const auto& package : entry.packages) {
         if (!first) out.push_back(',');
@@ -3803,6 +3809,8 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
         }
         out += "],\"imports\":";
         render_json_string(out, package.imports);
+        out += ",\"surface\":";
+        render_json_string(out, package.surface_digest);
         out += ",\"bmeta\":";
         render_json_string(out, package.bmeta_digest);
         out += ",\"semantic\":";
@@ -3837,6 +3845,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
         }
         entry.key = root.at("key").text();
         entry.kir_digest = root.at("kir").text();
+        entry.patchable = root.at("patchable").number<int64_t>().value_or(0) == 1;
         entry.loaded = json_strings(root.at("loaded"));
         if (entry.loaded.empty()) return false;
         for (const auto& item : root.at("files").items())
@@ -3846,6 +3855,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
             package.name = item.at("name").text();
             package.files = json_strings(item.at("files"));
             package.imports = item.at("imports").text();
+            package.surface_digest = item.at("surface").text();
             package.bmeta_digest = item.at("bmeta").text();
             package.semantic_fingerprint = item.at("semantic").text();
             package.functions = json_strings(item.at("functions"));
@@ -4584,6 +4594,8 @@ std::string normalize_frontend_path(std::string_view path) {
 // safe, while patching the wrong package is not.
 std::string canonical_package_file(const FrontendCacheSession& session,
                                    std::string_view file) {
+    if (const auto found = session.source_by_display.find(std::string(file));
+        found != session.source_by_display.end()) return found->second;
     auto normalized = normalize_frontend_path(file);
     if (normalized.empty()) return {};
     std::error_code error;
@@ -4608,16 +4620,10 @@ std::string canonical_package_file(const FrontendCacheSession& session,
     return normalized;
 }
 
-bool frontend_path_matches(std::string_view lhs, std::string_view rhs) {
-    return normalize_frontend_path(lhs) == normalize_frontend_path(rhs);
-}
-
 const FrontendCachePackage* package_for_file(const FrontendCacheEntry& entry,
                                              std::string_view relative) {
     for (const auto& package : entry.packages) {
-        for (const auto& file : package.files) {
-            if (frontend_path_matches(file, relative)) return &package;
-        }
+        if (std::ranges::find(package.files, relative) != package.files.end()) return &package;
     }
     return nullptr;
 }
@@ -4675,15 +4681,10 @@ bool read_frontend_state(const FrontendCacheSession& session, std::string& key) 
     return stored == frontend_state_key(session) && key.size() == 64;
 }
 
-std::string source_path_relative(const FrontendCacheSession& session, std::string_view path) {
-    if (path.empty()) return {};
-    std::error_code error;
-    const std::filesystem::path input(path);
-    const auto absolute = input.is_absolute() ? input : session.project->root / input;
-    auto relative = std::filesystem::relative(
-        std::filesystem::weakly_canonical(absolute, error), session.project->root, error);
-    if (error) relative = input.lexically_normal();
-    return relative.generic_string();
+const FrontendCachePackage* frontend_package_at(const FrontendCacheSession& session, const char* path) {
+    const auto source = session.source_ids.find(path);
+    if (source == session.source_ids.end()) return nullptr;
+    return package_for_file(session.base, source->second);
 }
 
 bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
@@ -4780,11 +4781,11 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
                             break;
                         }
                     }
-                    session->package_hits =
-                        session->base.packages.size() - 1;
                     session->package_misses = 1;
-                    if (session->changed_absolute.empty()) {
-                        frontend_debug("changed file has no absolute path");
+                    if (session->changed_absolute.empty() || !session->base.patchable ||
+                        package->surface_digest.empty() || package->files.size() != 1) {
+                        frontend_debug("previous entry cannot patch " + package->name);
+                        ++session->invalidations;
                         session->mode = 0;
                         session->base_valid = false;
                     } else {
@@ -4820,8 +4821,12 @@ bool store_frontend_package(const char* name, const char* files_json,
         std::unordered_set<std::string> seen_files;
         for (const auto& item : sema::JsonReader(files_json).read().items()) {
             auto file = canonical_package_file(*frontend_session, item.text());
-            if (!file.empty() && seen_files.insert(file).second)
+            if (!file.empty() && seen_files.insert(file).second) {
+                const auto surface = frontend_session->surfaces_by_source.find(file);
+                if (surface != frontend_session->surfaces_by_source.end())
+                    package.surface_digest = surface->second;
                 package.files.push_back(std::move(file));
+            }
         }
         for (const auto& item : sema::JsonReader(functions_json).read().items())
             package.functions.push_back(item.text());
@@ -4850,7 +4855,7 @@ bool store_frontend_package(const char* name, const char* files_json,
     return true;
 }
 
-bool store_frontend_session(std::string_view kir) {
+bool store_frontend_session(std::string_view kir, bool patchable) {
     if (!frontend_session || !frontend_session->cacheable || frontend_session->mode == 1) return false;
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&](const char* label) {
@@ -4861,6 +4866,7 @@ bool store_frontend_session(std::string_view kir) {
             " ms");
     };
     FrontendCacheEntry entry;
+    entry.patchable = patchable && !kir.contains("\n; @file ");
     for (const auto& path : frontend_session->project->loaded_paths) {
         const auto found = frontend_session->source_ids.find(path);
         if (found == frontend_session->source_ids.end()) return false;
@@ -4904,10 +4910,7 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
             const auto path = session.source_paths.find(id);
             return path == session.source_paths.end() || native_path(path->second);
         })) return false;
-    if (!session.cacheable) {
-        ++session.invalidations;
-        return false;
-    }
+    if (!session.cacheable) return false;
     const auto started = std::chrono::steady_clock::now();
     size_t slice_mark = 0;
     const auto slice_ms = [&](const char* label) {
@@ -4923,7 +4926,6 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
     const auto* package = package_for_file(session.base, session.changed_file);
     if (!package) {
         frontend_debug("patch: changed file does not map to a cached package");
-        ++session.invalidations;
         return false;
     }
     const std::string changed_package_name = package->name;
@@ -4931,7 +4933,11 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
     if (package->files.size() != 1 || imports == session.imports_by_source.end() ||
         imports->second != package->imports) {
         frontend_debug("patch: changed package imports changed, rebuilding");
-        ++session.invalidations;
+        return false;
+    }
+    const auto surface = session.surfaces_by_source.find(session.changed_file);
+    if (surface == session.surfaces_by_source.end() || surface->second != package->surface_digest) {
+        frontend_debug("patch: declarations changed, rebuilding");
         return false;
     }
 
@@ -4940,14 +4946,12 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
     if (!build::parse_bmeta_json(bmeta_json, updated, error) ||
         updated.semantic_fingerprint != package->semantic_fingerprint) {
         frontend_debug("patch: changed package exports changed, rebuilding");
-        ++session.invalidations;
         return false;
     }
 
     std::string patched;
     if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
         frontend_debug("patch: " + error);
-        ++session.invalidations;
         return false;
     }
     slice_ms("splice");
@@ -4963,21 +4967,23 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
         if (candidate.name != changed_package_name) continue;
         if (!store_frontend_bmeta(session.root, bmeta_json, candidate, error)) {
             frontend_debug("patch: failed to store package metadata");
-            ++session.invalidations;
             return false;
         }
     }
     slice_ms("bmeta");
     if (!store_frontend_entry(session.root, entry)) {
         frontend_debug("patch: failed to store patched entry");
-        ++session.invalidations;
         return false;
     }
     slice_ms("store");
     session.base = std::move(entry);
     session.base_valid = true;
     session.mode = 1;
+    session.package_hits = session.base.packages.size() - 1;
     ++session.patch_hits;
+    session.project->loaded_paths.clear();
+    for (const auto& id : session.base.loaded)
+        session.project->loaded_paths.push_back(session.source_paths.at(id));
     write_frontend_state(session);
     return true;
 }
@@ -5196,10 +5202,8 @@ extern "C" const char* keel_host_frontend_bmeta(const char* path) {
     thread_local std::string result;
     result.clear();
     if (!frontend_session || frontend_session->mode != 2 || !path) return result.c_str();
-    const auto relative = source_path_relative(*frontend_session, path);
-    if (relative.empty() || relative == frontend_session->changed_file) return result.c_str();
-    const auto* package = package_for_file(frontend_session->base, relative);
-    if (!package) return result.c_str();
+    const auto* package = frontend_package_at(*frontend_session, path);
+    if (!package || package->name == frontend_session->changed_package) return result.c_str();
     // `main` must stay a definition, so its package is recompiled from source.
     if (package->has_main || package->files.size() != 1) return result.c_str();
     if (!read_frontend_bmeta(frontend_session->root, package->bmeta_digest, result))
@@ -5209,21 +5213,29 @@ extern "C" const char* keel_host_frontend_bmeta(const char* path) {
 
 extern "C" const char* keel_host_frontend_imports(const char* path) {
     if (!frontend_session || frontend_session->mode != 2) return "";
-    const auto* package = package_for_file(frontend_session->base,
-                                           source_path_relative(*frontend_session, path));
+    const auto* package = frontend_package_at(*frontend_session, path);
     return package ? package->imports.c_str() : "";
 }
 
-extern "C" void keel_host_frontend_record_imports(const char* path, const char* imports) {
+extern "C" void keel_host_frontend_record_imports(const char* path, const char* display, const char* imports) {
     if (!frontend_session || !frontend_session->cacheable) return;
     auto& session = *frontend_session;
-    if (const auto source = session.source_ids.find(path); source != session.source_ids.end())
+    if (const auto source = session.source_ids.find(path); source != session.source_ids.end()) {
         session.imports_by_source.insert_or_assign(source->second, imports);
+        session.source_by_display.insert_or_assign(display, source->second);
+    }
 }
 
-extern "C" int64_t keel_host_frontend_store(const char* kir) {
+extern "C" void keel_host_frontend_record_surface(const char* file, const char* surface) {
+    if (!frontend_session || !frontend_session->cacheable) return;
+    auto& session = *frontend_session;
+    if (const auto source = session.source_ids.find(file); source != session.source_ids.end())
+        session.surfaces_by_source.insert_or_assign(source->second, build::blake3_hex(surface));
+}
+
+extern "C" int64_t keel_host_frontend_store(const char* kir, int64_t patchable) {
     if (!kir) return 0;
-    return store_frontend_session(kir) ? 1 : 0;
+    return store_frontend_session(kir, patchable != 0) ? 1 : 0;
 }
 
 extern "C" int64_t keel_host_frontend_store_package(const char* name, const char* files_json,
@@ -5273,7 +5285,11 @@ extern "C" uint64_t keel_host_float_bits(double value, int64_t width) {
 
 extern "C" void keel_host_frontend_disable_patch() {
     if (!frontend_session) return;
+    ++frontend_session->invalidations;
     frontend_session->project->loaded_paths.clear();
+    frontend_session->imports_by_source.clear();
+    frontend_session->surfaces_by_source.clear();
+    frontend_session->source_by_display.clear();
     frontend_session->mode = 0;
     frontend_session->base_valid = false;
 }
