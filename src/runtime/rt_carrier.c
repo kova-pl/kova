@@ -404,6 +404,11 @@ bool keel_task_is_canceled(void) {
     return keel_task_exec_canceled(keel_task_interruptible_exec());
 }
 
+bool keel_task_is_canceled_unshielded(void) {
+    return keel_task_exec_canceled(bound_rec) ||
+           keel_cancel_is_canceled(keel_current_frame()->cancel_state);
+}
+
 void keel_task_cancel_exec(keel_exec_rec_t* rec) {
     if (!rec || atomic_exchange_explicit(&rec->canceled, 1, memory_order_acq_rel)) return;
 

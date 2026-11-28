@@ -20,6 +20,7 @@ import std.task.{
     cancel_current,
     is_canceled,
     monotonic_now_ns,
+    with_cancel_shield,
 }
 
 type IntResult = Result[i64, i64]
@@ -672,6 +673,52 @@ fn test_cancel_during_cleanup() -> void {
     scope_ambient.destroy()
 }
 
+fn test_shielded_task_scope_cancel() -> void {
+    let manager = TaskMgr.isolated(1, 4)
+    let workers = TaskScope.create(manager, 0)
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let entered = Completion.create()
+    let release = Completion.create()
+    require("spawn shielded task", workers.spawn(move || {
+        with_cancel_shield(10000, || {
+            let during = request_isolate(scope, token, || -> IntResult {
+                entered.complete()
+                require("shielded wait succeeds", release.wait() == Ok(void))
+                require("shield masks task cancellation", !is_canceled())
+                return Ok(1)
+            },
+            )
+            expect_canceled(during, AMBIENT_CANCEL_REASON)
+
+            let before = request_isolate(scope, token, || -> IntResult {
+                assert_msg(false, "shielded canceled handler must not run")
+                return Ok(2)
+            },
+            )
+            expect_canceled(before, AMBIENT_CANCEL_REASON)
+        },
+        )
+    }).is_ok(),
+    )
+    require(
+        "shielded handler entered",
+        entered.wait_until(monotonic_now_ns() + 10000000000) == Ok(void),
+    )
+    workers.cancel()
+    release.complete()
+    require("shielded workers drained", workers.join() == -1)
+    require("shielded handler cleanup observed cancellation", scope.cleanup_canceled_count() == 1)
+    require("shielded requests canceled", scope.canceled_count() == 2)
+    expect_zero_lifecycle(scope, token)
+    workers.destroy()
+    manager.destroy()
+    entered.destroy()
+    release.destroy()
+    token.destroy()
+    scope.destroy()
+}
+
 fn test_nested_isolation_frames() -> void {
     let scope = RequestScope.create()
     let token = CancelToken.create()
@@ -1146,6 +1193,7 @@ fn main() -> i64 {
     test_cancellation_precedence()
     test_mid_handler_cancel()
     test_cancel_during_cleanup()
+    test_shielded_task_scope_cancel()
     test_nested_isolation_frames()
     test_method_spelling()
     test_any_error_disposal()

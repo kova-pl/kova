@@ -26,9 +26,9 @@ let outcome = request_isolate(scope, caller, || -> Result[Response, i64] {
 - `Ok(value)` - the handler returned `Ok` and cancellation did not win.
 - `HandlerFailed(error)` - the handler returned `Err` and cancellation did not
   win.
-- `Canceled(reason)` - a caller token, parent/child token, or carrier sticky
-  bit was closed at a boundary sample. Cancellation takes precedence over
-  handler success, failure and traps.
+- `Canceled(reason)` - a boundary sample observed a canceled caller token,
+  parent/child token, task execution, or inherited task scope. Cancellation
+  takes precedence over handler success, failure and traps.
 - `FaultIsolated(info)` - a panic, fault trap, or budget-exhaustion trap was
   contained by `std.err.isolate`; the parent and sibling requests stay live.
 
@@ -49,9 +49,9 @@ Cancellation is sampled:
 
 The final decision is serialized with `CancelToken.cancel` through a mutual
 exclusion gate. If cancellation wins that gate, `request_isolate` returns
-`Canceled` regardless of a handler value, `Err`, or `TrapInfo`. Ambient carrier
-cancellation is read from the irreversible execution bit, so a cancel shield
-cannot hide an already-canceled request.
+`Canceled` regardless of a handler value, `Err`, or `TrapInfo`. Request
+isolation samples the sticky execution bit and inherited task-scope
+cancellation even while a cancel shield is active.
 
 The success payload `T` is discarded when cancellation wins. Keep owning
 resources in handler `defer`/`errdefer` cleanup and return only plain
