@@ -643,10 +643,16 @@ fn check_boundaries(db: Tzdb, utc: ZoneId, new_york: ZoneId) -> void {
         },
         Ok(_) => { fail("invalid month day accepted") },
     }
+    match resolve(db, new_york, local(10000, 1, 1, 0, 0, 0)) {
+        Err(error) => {
+            expect_bool(error == ZonedErr.InvalidLocalDateTime, true, "recurring zone year limit")
+        },
+        Ok(_) => { fail("extended year accepted for a recurring zone") },
+    }
 }
 
-fn check_calendar_upper_boundary(db: Tzdb, utc: ZoneId) -> void {
-    let source = at_unix_secs(db, utc, 253402300800) catch |_| {
+fn check_calendar_upper_boundary(db: Tzdb, zone: ZoneId, offset: i64) -> void {
+    let source = at_unix_secs(db, zone, 253402300800 - offset) catch |_| {
         fail("year-10000 instant lookup failed")
         return
     }
@@ -667,8 +673,36 @@ fn check_calendar_upper_boundary(db: Tzdb, utc: ZoneId) -> void {
         fail("calendar arithmetic from year 10000 failed")
         return
     }
-    expect_i64(previous.unix_secs(), 253402214400, "year-9999 instant")
+    expect_i64(previous.unix_secs(), 253402214400 - offset, "year-9999 instant")
     expect_civil(previous.local, 9999, 12, 31, 0, 0, 0, "year-9999 destination")
+
+    let next = previous.plus_days(
+        db,
+        1,
+        GapPolicy.Reject,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("calendar arithmetic into year 10000 failed")
+        return
+    }
+    expect_i64(next.unix_secs(), source.unix_secs(), "year-10000 instant")
+    expect_i64(next.offset_seconds, offset, "year-10000 offset")
+    expect_str(next.abbreviation, source.abbreviation, "year-10000 abbreviation")
+    expect_civil(next.local, 10000, 1, 1, 0, 0, 0, "year-10000 destination")
+}
+
+fn check_fixed_offset_instant_limit(db: Tzdb, utc: ZoneId, seconds: i64) -> void {
+    let from_instant = at_unix_secs(db, utc, seconds) catch |_| {
+        fail("extreme instant lookup failed")
+        return
+    }
+    let resolved = require_unique(
+        db,
+        utc,
+        from_instant.local,
+        "extreme instant local resolution",
+    ) orelse { return }
+    expect_i64(resolved.unix_secs(), seconds, "extreme instant round trip")
 }
 
 fn check_metadata(db: Tzdb, reverse_db: Tzdb, alternate_db: Tzdb,
@@ -740,6 +774,10 @@ fn main() -> void {
         fail("UTC lookup failed")
         return
     }
+    let gmt_plus5 = ZoneId.lookup(db, "Etc/GMT+5") catch |_| {
+        fail("Etc/GMT+5 lookup failed")
+        return
+    }
 
     check_zone_ids(db)
     check_gap(db, new_york)
@@ -749,7 +787,10 @@ fn main() -> void {
     check_rfc3339_fallback(db, new_york)
     check_arithmetic(db, new_york)
     check_boundaries(db, utc, new_york)
-    check_calendar_upper_boundary(db, utc)
+    check_calendar_upper_boundary(db, utc, 0)
+    check_calendar_upper_boundary(db, gmt_plus5, -18000)
+    check_fixed_offset_instant_limit(db, utc, -9223372036854775808)
+    check_fixed_offset_instant_limit(db, utc, 9223372036854775807)
     check_metadata(db, reverse_db, alternate_db, new_york)
 
     alternate_db.destroy()

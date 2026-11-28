@@ -8,6 +8,7 @@
 package std.time.zoned
 
 import std.fmt.{fmt_i64}
+import std.text.{contains}
 import std.time.tzdb.{
     CivilDateTime,
     FoldInfo,
@@ -18,6 +19,9 @@ import std.time.tzdb.{
     Tzdb,
     TzdbErr,
 }
+
+const ZONED_MIN_UNIX_SECS: i64 = -9223372036854775808
+const ZONED_MAX_UNIX_SECS: i64 = 9223372036854775807
 
 pub enum ZonedErr {
     InvalidZoneName,
@@ -289,16 +293,9 @@ fn zoned_valid_civil_fields(local: CivilDateTime) -> bool {
     local.second >= 0 && local.second <= 59
 }
 
-fn zoned_valid_civil(local: CivilDateTime) -> bool {
-    if local.year < -9999 || local.year > 9999 {
-        return false
-    }
-    return zoned_valid_civil_fields(local)
-}
-
-fn zoned_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+fn zoned_days_from_civil(year: i128, month: i128, day: i128) -> i128 {
     let adjusted_year = if month <= 2 { year - 1 } else { year }
-    let era = zoned_floor_div(adjusted_year, 400)
+    let era = adjusted_year / 400 - (if adjusted_year % 400 < 0 { 1 } else { 0 })
     let year_of_era = adjusted_year - era * 400
     let march_month = if month > 2 { month - 3 } else { month + 9 }
     let day_of_year = (153 * march_month + 2) / 5 + day - 1
@@ -342,24 +339,18 @@ fn zoned_civil_from_seconds(seconds: i64) -> CivilDateTime {
     }
 }
 
-fn zoned_civil_nominal_seconds_valid_fields(local: CivilDateTime) -> Result[i64, ZonedErr] {
-    let days = zoned_days_from_civil(local.year, local.month, local.day)
-    let base = match days.checked_mul(86400) {
-        Some(value) => value,
-        None => { return Err(ZonedErr.TimeOverflow) },
-    }
+fn zoned_civil_nominal_seconds(local: CivilDateTime) -> i128 {
+    // Midnight on the earliest representable day lies below the i64 range.
+    let days = zoned_days_from_civil(local.year as i128, local.month as i128, local.day as i128)
     let clock = local.hour * 3600 + local.minute * 60 + local.second
-    return match base.checked_add(clock) {
-        Some(value) => Ok(value),
-        None => Err(ZonedErr.TimeOverflow),
-    }
+    return days * 86400 + clock as i128
 }
 
-fn zoned_civil_nominal_seconds(local: CivilDateTime) -> Result[i64, ZonedErr] {
-    if !zoned_valid_civil(local) {
-        return Err(ZonedErr.InvalidLocalDateTime)
+fn zoned_checked_seconds(seconds: i128) -> Result[i64, ZonedErr] {
+    if seconds < ZONED_MIN_UNIX_SECS as i128 || seconds > ZONED_MAX_UNIX_SECS as i128 {
+        return Err(ZonedErr.TimeOverflow)
     }
-    return zoned_civil_nominal_seconds_valid_fields(local)
+    return Ok(seconds as i64)
 }
 
 fn zoned_make(zone: ZoneId, unix_secs: i64,
@@ -392,10 +383,47 @@ fn zoned_make_fold(zone: ZoneId, fold: FoldInfo,
     return Ok(Ambiguity { earlier: earlier, later: later })
 }
 
+fn zoned_fixed_utc_offset(db: Tzdb, name: String) -> Result[i64, TzdbErr] {
+    let zone = db.zone_by_name(name) orelse { return Err(TzdbErr.UnknownZone) }
+    // A comma in the validated footer introduces recurring transition rules.
+    if contains(zone.posix_tz, ",") {
+        return Err(TzdbErr.InvalidCivilTime)
+    }
+
+    let initial = try db.offset_at(name, ZONED_MIN_UNIX_SECS)
+    let final_offset = try db.offset_at(name, ZONED_MAX_UNIX_SECS)
+    if final_offset.utc_offset != initial.utc_offset {
+        return Err(TzdbErr.InvalidCivilTime)
+    }
+    let count = try db.transition_count(name)
+    let mut index = 0
+    while index < count {
+        let transition = try db.transition_at(name, index)
+        let offset = try db.offset_at(name, transition.at_unix_secs)
+        if offset.utc_offset != initial.utc_offset {
+            return Err(TzdbErr.InvalidCivilTime)
+        }
+        index += 1
+    }
+    return Ok(initial.utc_offset)
+}
+
 pub fn resolve_zone_local(db: Tzdb, zone: ZoneId,
     local: CivilDateTime,
 ) -> Result[ZonedResolution, ZonedErr] {
     try zoned_ensure_database(zone, db)
+    if local.year < -9999 || local.year > 9999 {
+        if !zoned_valid_civil_fields(local) {
+            return Err(ZonedErr.InvalidLocalDateTime)
+        }
+        let offset = zoned_fixed_utc_offset(db, zone.name) catch |error| {
+            return Err(zoned_map_tzdb_error(error))
+        }
+        let unix_secs = try zoned_checked_seconds(
+            zoned_civil_nominal_seconds(local) - offset as i128,
+        )
+        return Ok(ZonedResolution.Unique(try at_unix_secs(db, zone, unix_secs)))
+    }
     let resolved = db.resolve_local(zone.name, local) catch |error| {
         return Err(zoned_map_tzdb_error(error))
     }
@@ -419,7 +447,7 @@ pub fn resolve_local_with(db: Tzdb, zone: ZoneId, local: CivilDateTime,
             match gap_policy {
                 GapPolicy.Reject => Err(ZonedErr.NonexistentLocalTime),
                 GapPolicy.ShiftForward => {
-                    let nominal = try zoned_civil_nominal_seconds(local)
+                    let nominal = try zoned_checked_seconds(zoned_civil_nominal_seconds(local))
                     let adjustment = match nominal.checked_sub(value.local_start_unix_secs) {
                         Some(adjustment) => adjustment,
                         None => { return Err(ZonedErr.TimeOverflow) },
@@ -600,11 +628,9 @@ impl ZonedDateTime {
         if !zoned_valid_civil_fields(self.local) {
             return Err(ZonedErr.InvalidLocalDateTime)
         }
-        let nominal = try zoned_civil_nominal_seconds_valid_fields(self.local)
-        let target = match nominal.checked_add(day_seconds) {
-            Some(value) => value,
-            None => { return Err(ZonedErr.TimeOverflow) },
-        }
+        let target = try zoned_checked_seconds(
+            zoned_civil_nominal_seconds(self.local) + day_seconds as i128,
+        )
         return resolve_local_with(
             db,
             self.zone,
