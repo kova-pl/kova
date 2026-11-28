@@ -4,6 +4,7 @@
 #include "keel/view_backend/view_hir.hpp"
 
 #include <map>
+#include <span>
 
 namespace keel::ui_tool {
 
@@ -27,6 +28,7 @@ struct LowerOptions {
     bool emit_state_schemas = true;
     bool check_policy = true;
     bool emit_view_hir_jsonl = true;
+    std::optional<std::span<const int64_t>> legacy_bundled_sources = {};
 };
 
 struct InitialViewValues {

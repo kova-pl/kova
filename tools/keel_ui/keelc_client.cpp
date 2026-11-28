@@ -1,5 +1,6 @@
 #include "keelc_client.hpp"
 
+#include "keel/common/sha256.hpp"
 #include "keel/obs/agent_stream.hpp"
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/sema/json.hpp"
@@ -320,20 +321,62 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
                                          const std::vector<fs::path>& changed) {
     const auto one_shot = [&] {
         auto result = client_.check(entry, output, {}, filter);
-        if (result.status != 0 || filter != "x.ui.view" || !fs::is_regular_file(output)) return result;
-        bool empty = false;
+        if (result.status != 0 || (filter != "x.ui.view" && filter != "x.ui.view,x.ui.state") ||
+            !fs::is_regular_file(output)) return result;
         try {
             const auto bytes = read_file(output);
             const auto document = sema::JsonReader(bytes).read();
-            empty = document.at("schema").text() == "keel.analysis.v1" &&
-                std::holds_alternative<sema::Json::Array>(document.at("functions").value) &&
-                document.at("functions").items().empty();
+            if (document.at("schema").text() != "keel.analysis.v1" ||
+                !std::holds_alternative<sema::Json::Array>(document.at("functions").value) ||
+                !document.at("functions").items().empty()) return result;
+
+            // Keep the qualified export (including state roots) unless the
+            // retry actually recovers legacy built-in function annotations.
+            const ScratchDirectory scratch;
+            const auto alternate = scratch.path() / "analysis.json";
+            auto retry = client_.check(entry, alternate, {}, "view");
+            if (retry.status != 0 || !fs::is_regular_file(alternate)) return result;
+            const auto legacy_bytes = read_file(alternate);
+            const auto legacy = sema::JsonReader(legacy_bytes).read();
+            const auto bare_view = [](const auto& function) {
+                return std::ranges::any_of(function.at("annotations").items(), [](const auto& annotation) {
+                    return annotation.at("name").text() == "view" && annotation.at("qualified_name").text() == "view";
+                });
+            };
+            if (legacy.at("schema").text() != "keel.analysis.v1" ||
+                !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
+
+            // Older exports have no bundled marker. Verify against the
+            // compiler's installed library or this checkout's bundled files.
+            std::vector<fs::path> roots{fs::weakly_canonical(client_.executable()).parent_path().parent_path()};
+#ifdef KEEL_UI_SOURCE_ROOT
+            roots.emplace_back(KEEL_UI_SOURCE_ROOT);
+#endif
+            const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
+            auto& bundled = retry.legacy_bundled_sources.emplace();
+            for (const auto& source : legacy.at("sources").items()) {
+                const auto id = source.at("id").number<int64_t>();
+                if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag()) continue;
+                std::error_code error;
+                const auto path = fs::canonical(directory / source.at("path").text(), error);
+                if (error) continue;
+                for (const auto& root : roots) {
+                    const auto library = fs::canonical(root / "x/ui", error);
+                    if (error) continue;
+                    const auto relative = path.lexically_relative(library);
+                    if (relative.empty() || *relative.begin() == "..") continue;
+                    if (common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
+                        bundled.push_back(*id);
+                        break;
+                    }
+                }
+            }
+            write_file(output, legacy_bytes);
+            return retry;
         } catch (const std::runtime_error&) {
             // Let the lowerer report invalid analysis.
         }
-        // Compilers predating resolved annotation identities export `@view`
-        // under its bare name. Try that spelling when the qualified filter is empty.
-        return empty ? client_.check(entry, output, {}, "view") : result;
+        return result;
     };
 
     // The worker takes a source file as its entry.

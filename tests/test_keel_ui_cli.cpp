@@ -100,13 +100,16 @@ int mock_keelc(std::string_view command, const Arguments& args) {
     }
     const auto emit = std::ranges::find_if(args, [](const auto& arg) { return arg.starts_with("--emit-analysis="); });
     if (emit == args.end()) return 2;
-    if (std::ranges::find(args, "--analysis-filter=x.ui.view") != args.end()) {
+    if (std::ranges::find(args, "--analysis-filter=x.ui.view") != args.end() ||
+        std::ranges::find(args, "--analysis-filter=x.ui.view,x.ui.state") != args.end()) {
         write_file(emit->substr(16), std::getenv("KEEL_UI_TEST_LEGACY_VIEW") ?
             R"({"schema":"keel.analysis.v1","functions":[]})" : "one-shot");
         return 0;
     }
     if (std::ranges::find(args, "--analysis-filter=view") != args.end()) {
-        write_file(emit->substr(16), "bare annotation");
+        write_file(emit->substr(16), R"({"schema":"keel.analysis.v1","pointer_bytes":8,"functions":[
+            {"name":"legacy_panel","annotations":[{"name":"view","qualified_name":"view"}]}
+        ]})");
         return 0;
     }
     if (fs::path(args[0]).filename() == "sema.keel" && std::getenv("KEEL_UI_TEST_EFFECT")) {
@@ -554,8 +557,11 @@ void test_worker(const fs::path& fixture) {
     require(read_file(output) == "one-shot", "unsupported worker was retried");
     const Environment legacy_view("KEEL_UI_TEST_LEGACY_VIEW");
     legacy_view.set("1");
-    status(old_compiler.check(entry, output, "x.ui.view"), 0);
-    require(read_file(output) == "bare annotation", "legacy annotation was dropped");
+    const auto recovered = old_compiler.check(entry, output, "x.ui.view,x.ui.state");
+    status(recovered, 0);
+    require(recovered.legacy_bundled_sources.has_value() &&
+            JsonReader(read_file(output)).read().at("functions").items().size() == 1,
+            "legacy annotation was dropped");
 }
 
 void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs::path& fixture) {

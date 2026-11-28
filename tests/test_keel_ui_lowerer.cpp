@@ -26,6 +26,7 @@ using namespace keel::view_backend;
 
 constexpr auto kControls = R"json({
   "schema":"keel.analysis.v1","pointer_bytes":8,
+  "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
   "functions":[{
     "name":"panel","package":"controls","link_name":"panel",
     "annotations":[{"qualified_name":"x.ui.view"}],
@@ -42,9 +43,9 @@ constexpr auto kControls = R"json({
             ["CLOSURE",["closure:",[["str"]],":",["void"]],"changed"]]]]]]]]]
   }],
   "symbols":[
-    {"name":"Column","link_name":"Column","package":"x.ui"},
-    {"name":"Image","link_name":"Image","package":"x.ui"},
-    {"name":"Input","link_name":"Input","package":"x.ui"},
+    {"name":"Column","link_name":"Column","package":"x.ui","span":{"source_id":1}},
+    {"name":"Image","link_name":"Image","package":"x.ui","span":{"source_id":1}},
+    {"name":"Input","link_name":"Input","package":"x.ui","span":{"source_id":1}},
     {"name":"changed","link_name":"changed","package":"controls","pub":true,
      "params":[{"type":"String","type_ref":"str"}],"return_type":"void","return_type_ref":"void"}
   ]
@@ -161,6 +162,17 @@ void check_controls(const LowerResult& result) {
     check(sim.layout().node(input).primitive == PrimitiveKind::Input, "SimWindow input mounted");
     sim.input_text(input, "Edited");
     check(dispatched, "SimWindow routed input event");
+}
+
+void check_legacy_view() {
+    std::string legacy = kControls;
+    constexpr std::string_view modern = R"("qualified_name":"x.ui.view")";
+    legacy.replace(legacy.find(modern), modern.size(), R"("name":"view","qualified_name":"view")");
+    constexpr std::string_view provenance = R"(,"from_bundled":true)";
+    legacy.erase(legacy.find(provenance), provenance.size());
+    check(lower_analysis_json(legacy).views.empty(), "bare identity accepted without confirmed fallback");
+    const int64_t bundled[] = {1};
+    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
 }
 
 void check_diagnostics() {
@@ -321,6 +333,7 @@ void check_oracle(const fs::path& baseline, const fs::path& analysis) {
 int main(int argc, char** argv) {
     try {
         check_controls(lower_analysis_json(kControls));
+        check_legacy_view();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

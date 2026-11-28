@@ -1,8 +1,10 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +17,8 @@ using SourceOverlays = std::map<std::string, std::string>;
 struct ProcessOutput {
     int status;
     std::string out, err;
+    // Present only when the bare-filter retry recovered legacy view functions.
+    std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
 };
 
 std::filesystem::path executable_directory(const char* argv0);

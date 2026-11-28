@@ -20,6 +20,28 @@ bool is_view(const Json& function) {
     return annotation(function, "x.ui.view");
 }
 
+void normalize_legacy_annotations(Json& document) {
+    auto& root = std::get<Json::Object>(document.value);
+    for (const auto* name : {"functions", "symbols"}) {
+        const auto table = root.find(name);
+        if (table == root.end()) continue;
+        auto* functions = std::get_if<Json::Array>(&table->second.value);
+        if (!functions) continue;
+        for (auto& function : *functions) {
+            auto* object = std::get_if<Json::Object>(&function.value);
+            if (!object) continue;
+            auto found = object->find("annotations");
+            if (found == object->end()) continue;
+            auto* annotations = std::get_if<Json::Array>(&found->second.value);
+            if (!annotations) continue;
+            for (auto& marker : *annotations) {
+                if (marker.at("name").text() == "view" && marker.at("qualified_name").text() == "view")
+                    std::get<Json::Object>(marker.value).at("qualified_name").value = std::string("x.ui.view");
+            }
+        }
+    }
+}
+
 std::string qualified(std::string_view package, std::string_view name) {
     if (package.empty()) return std::string(name);
     return std::string(package) + '.' + std::string(name);
@@ -38,7 +60,8 @@ std::string term_key(const Json& term) {
 
 class Analysis {
 public:
-    explicit Analysis(const Json& json) : abi(target_abi(json)) {
+    explicit Analysis(const Json& json, std::span<const int64_t> legacy_bundled_sources)
+        : abi(target_abi(json)), bundled_sources_(legacy_bundled_sources.begin(), legacy_bundled_sources.end()) {
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -847,11 +870,12 @@ LowerResult invalid_analysis(std::string message, std::string file = {}) {
 
 LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptions& opts) {
     try {
-        const auto doc = sema::JsonReader(analysis_json).read();
+        auto doc = sema::JsonReader(analysis_json).read();
         if (doc.at("schema").text() != "keel.analysis.v1")
             return invalid_analysis("expected keel.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
+        if (opts.legacy_bundled_sources) normalize_legacy_annotations(doc);
         LowerResult result;
         if (opts.emit_state_schemas) result.state_catalog = build_state_catalog(doc);
         if (opts.check_policy) result.diagnostics = check_ui_policy(doc);
@@ -859,7 +883,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
                                   result.state_catalog.diagnostics.end());
         if (!result.ok()) return result;
 
-        const Analysis analysis(doc);
+        const Analysis analysis(doc, opts.legacy_bundled_sources.value_or(std::span<const int64_t>{}));
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;
