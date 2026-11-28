@@ -49,6 +49,7 @@ const FAKE_HANDLE_STRIDE: i64 = 1 << 32
 struct FakeFs {
     issuer: i64,
     caps: FsCapabilities,
+    fail_close_after_release: bool,
     nodes: Vec[FakeNode],
     file_handles: Vec[FakeFileHandle],
     dir_handles: Vec[FakeDirHandle],
@@ -100,6 +101,7 @@ fn fake_fs(mut last_issuer: i64, caps: FsCapabilities) -> FakeFs {
     return FakeFs {
         issuer: last_issuer,
         caps: caps,
+        fail_close_after_release: false,
         nodes: nodes,
         file_handles: Vec[FakeFileHandle].create(),
         dir_handles: Vec[FakeDirHandle].create(),
@@ -761,6 +763,9 @@ impl Fs for FakeFs {
         }
         handle.closed = true
         self.file_handles.set(index, handle)
+        if self.fail_close_after_release {
+            return Err(FsError.Io)
+        }
         return Ok(void)
     }
 
@@ -775,6 +780,9 @@ impl Fs for FakeFs {
         }
         handle.closed = true
         self.dir_handles.set(index, handle)
+        if self.fail_close_after_release {
+            return Err(FsError.Io)
+        }
         return Ok(void)
     }
 }
@@ -1188,6 +1196,35 @@ fn check_handle_lifecycle(mut last_issuer: i64) -> void {
     backend.destroy()
 }
 
+fn check_destroy_closes_child_handles(mut last_issuer: i64) -> void {
+    let mut failing = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    failing.fail_close_after_release = true
+    failing.add_file("file.txt", "failing close")
+    let healthy = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    healthy.add_file("file.txt", "successful close")
+    let router = expect_mount(MountFs.create(724))
+    expect_void(router.mount(PathView.posix("failing"), failing))
+    expect_void(router.mount(PathView.posix("healthy"), healthy))
+
+    let _ = expect_file(router.open(PathView.posix("failing/file.txt"), OpenOptions.read_only()))
+    let _ = expect_file(router.open(PathView.posix("healthy/file.txt"), OpenOptions.read_only()))
+    let _ = expect_dir(router.open_dir(PathView.posix("failing")))
+    let _ = expect_dir(router.open_dir(PathView.posix("healthy")))
+    assert_eq(router.live_file_handle_count(), 2)
+    assert_eq(router.live_dir_handle_count(), 2)
+
+    router.destroy()
+
+    let failing_token = failing.issuer * FAKE_HANDLE_STRIDE + 1
+    let healthy_token = healthy.issuer * FAKE_HANDLE_STRIDE + 1
+    expect_error(failing.sync_file(File.from_token(failing_token)), FsError.Closed)
+    expect_error(failing.sync_dir(Dir.from_token(failing_token)), FsError.Closed)
+    expect_error(healthy.sync_file(File.from_token(healthy_token)), FsError.Closed)
+    expect_error(healthy.sync_dir(Dir.from_token(healthy_token)), FsError.Closed)
+    failing.destroy()
+    healthy.destroy()
+}
+
 fn check_mount_ancestor_mutations(mut last_issuer: i64) -> void {
     let root = fake_fs(mut last_issuer, FsCapabilities.read_write())
     root.add_dir("parent")
@@ -1413,6 +1450,7 @@ fn main() -> i64 {
     check_rename_routing(mut last_issuer)
     check_renamed_dir_handles(mut last_issuer)
     check_handle_lifecycle(mut last_issuer)
+    check_destroy_closes_child_handles(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)
     check_handle_issuers(mut last_issuer)
     check_child_error_mapping(mut last_issuer)

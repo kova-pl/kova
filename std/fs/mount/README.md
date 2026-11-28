@@ -36,10 +36,11 @@ serve as a child. Pass each handle to the filesystem that issued it. A token
 with the wrong router issuer or handle kind fails with `FsError.InvalidHandle`.
 
 Handle IDs are issued monotonically and only live records are stored. Closing
-removes a record; a later operation on that token fails with `FsError.Closed`,
-while closing it again remains idempotent. The router stores child capabilities
-but does not own their host resources or provide backend teardown; callers must
-keep children alive until the router and its handles are no longer used.
+removes a record. A later operation on that token fails with `FsError.Closed`,
+and closing it again is safe. `destroy` attempts to close every live child
+handle once and discards any close errors before freeing the router records.
+Call `close_file` or `close_dir` directly to inspect a close error. Callers own
+the child backends and must keep them alive through router destruction.
 
 ## Mutation and Cross-Mount Errors
 
