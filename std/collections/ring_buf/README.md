@@ -4,6 +4,8 @@
 the Kovar standard library. Storage is allocated once by `with_capacity` and
 never grows. Head and tail positions wrap modulo the fixed capacity, so pushes
 and pops across the physical end preserve logical front-to-back order.
+Buffers created in an arena borrow its lifetime. The compiler rejects
+`arena.evacuate(buffer)` with `E0905`.
 
 ## API
 
