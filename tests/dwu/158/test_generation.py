@@ -312,6 +312,30 @@ class BindingContentTests(support.ToolTestCase):
             self.assertNotIn("\r", imports)
             self.assertNotIn("\r", exports)
 
+    def test_scalar_alias_parameter_widths_match_in_c_and_keel(self) -> None:
+        cases = (
+            ("wasi-clocks-imports", "clocks_monotonic_clock", "subscribe_instant",
+             "instant", "p0_when", 64),
+            ("wasi-clocks-imports", "clocks_monotonic_clock", "subscribe_duration",
+             "duration", "p0_when", 64),
+            ("wasi-cli-command", "filesystem_types", "method_descriptor_read",
+             "filesize", "p1_offset", 64),
+            ("wasi-cli-command", "filesystem_types", "method_descriptor_read",
+             "filesize", "p2_length", 64),
+            ("wasi-http-proxy", "http_types", "method_outgoing_response_set_status_code",
+             "status_code", "p1_status_code", 16),
+        )
+        for world, interface, function, alias, param, bits in cases:
+            with self.subTest(world=world, function=function, param=param):
+                slug = f"{world}-0.2.0"
+                header = self.files[f"{slug}/bindings.h"].decode("utf-8")
+                imports = self.files[f"{slug}/imports.keel"].decode("utf-8")
+                c_alias = f"keel_wit_wasi_{interface}_0_2_0_{alias}"
+                symbol = f"keel_wit_import_wasi_{interface}_0_2_0_{function}"
+                self.assertIn(f"typedef uint{bits}_t {c_alias};", header)
+                self.assertRegex(header, rf"{symbol}\([^\n]*\b{c_alias} {param}\b")
+                self.assertRegex(imports, rf"{symbol}\([^\n]*\b{param}: u{bits}\b")
+
     def test_keel_record_fields_do_not_collide_with_keywords(self) -> None:
         imports = self.files[
             "wasi-cli-command-0.2.0/imports.keel"

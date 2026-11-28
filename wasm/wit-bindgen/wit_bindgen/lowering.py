@@ -768,11 +768,12 @@ class WorldPlan:
             named = self.registry.lookup_type(interface, expr.name or "")
             if self.registry.resource_for(named) is not None:
                 return "u32"
-            target = self.ctypes.named_ctype(named)
-            if target.kind == "enum":
+            definition = named.definition
+            if definition.kind == "alias":
+                assert definition.target is not None
+                return self._keel_abi_scalar(definition.target, named.interface)
+            if definition.kind == "enum":
                 return "u8"
-            if target.kind == "flags":
-                return "u32"
         return "u32"
 
     def keel_type(self, expr: TypeExpr, interface: InterfaceId | None) -> str:
