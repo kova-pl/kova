@@ -166,3 +166,4 @@ python3 -B -m tools.doc.site_model \
 ```
 
 Without `--model` or `--search-index`, the complete model is written to stdout.
+Stdout output is always UTF-8, independent of the process text encoding.

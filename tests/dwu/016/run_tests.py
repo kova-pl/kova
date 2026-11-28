@@ -779,6 +779,58 @@ class SiteModelAcceptance(unittest.TestCase):
                 process.stderr,
             )
 
+    def test_cli_stdout_is_utf8_independent_of_process_encoding(self) -> None:
+        document = {
+            "site_name": "Kovár 文档",
+            "packages": [],
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="kovar-doc-site-utf8-"
+        ) as temporary:
+            source = Path(temporary) / "site.json"
+            source.write_text(
+                json.dumps(document, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment["PYTHONIOENCODING"] = "ascii"
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            cases = (
+                ((), "model"),
+                (("--model", "-"), "model"),
+                (("--search-index", "-"), "search"),
+            )
+            for arguments, expected_kind in cases:
+                with self.subTest(arguments=arguments):
+                    process = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "tools.doc.site_model",
+                            "--input",
+                            str(source),
+                            *arguments,
+                        ],
+                        cwd=REPO_ROOT,
+                        env=environment,
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(
+                        process.returncode,
+                        0,
+                        process.stderr.decode("utf-8", errors="replace"),
+                    )
+                    output = json.loads(process.stdout.decode("utf-8"))
+                    if expected_kind == "model":
+                        self.assertEqual(output["site_name"], "Kovár 文档")
+                    else:
+                        self.assertEqual(
+                            output["schema"],
+                            "kovar.doc.search.v1",
+                        )
+
     def test_canonical_serialization_and_input_validation(self) -> None:
         text = self.multi.to_json()
         self.assertTrue(text.endswith("\n"))

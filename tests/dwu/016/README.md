@@ -27,6 +27,7 @@ The suite verifies:
 - byte-identical CLI output across process hash seeds;
 - top-level JSON package-list input;
 - path-aware nested type validation;
+- UTF-8 stdout behavior under an ASCII process encoding;
 - deterministic structural-duplicate handling and strict-mode failures.
 
 The fixtures are under `fixtures/`, and the expected canonical bytes are under
