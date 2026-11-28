@@ -54,10 +54,10 @@ read-only capability.
 
 `FsError` distinguishes missing entries, permission failures, read-only
 capabilities, lexical escapes, symlink escapes, mount crossings, unsupported
-operations, invalid paths and options, invalid handles, type mismatches,
-limits, and closed handles. Escapes, permission failures, and unsupported
-operations are intentionally separate so callers can make policy decisions
-without parsing messages.
+operations, invalid paths, options, and offsets, invalid handles, type
+mismatches, limits, and closed handles. Escapes, permission failures, and
+unsupported operations are intentionally separate so callers can make policy
+decisions without parsing messages.
 
 ## Example
 
