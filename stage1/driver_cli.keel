@@ -1,0 +1,753 @@
+package keelc_stage1
+
+import driver_gov
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_host_unlink(path: String) -> i64
+extern "c" fn keel_host_rmdir(path: String) -> i64
+
+const KOVAR_VERSION: String = "0.3.0"
+
+fn driver_usage() {
+    println("Usage: kovar <command> [options]")
+    println("  build [file|project] [-o <out>] [--target=<target>] [--release] [--emit-analysis=<path>]")
+    println("  run [file|project] [-- <args...>]")
+    println("  test [file|project] [--json] [--doc]")
+    println("  check [file|project] [--syntax-only] [--json] [--emit-analysis=<path>] [--ci-governance]")
+    println("  fmt [file|dir] [--check] [--diff] [--stdin]")
+    println("  lint [file|dir|./...] [--fix] [--json] [--deny-warnings]")
+    println("  doc [file|dir] [--json|--html] [-o <path|dir>]")
+    println("  lsp [--stdio]")
+    println("  init [dir] [--bin|--lib|--work]")
+    println("  ui <command> [args...]")
+    println("  dev [args...]")
+    println("  fetch [project_dir] [--update|--offline]")
+    println("  tidy [project_dir] [--check] [--json]")
+    println("  c-bindgen <file.h> [-o <output.kova|output.keel>]")
+    println("  inspect-public-api [path...] [--json]")
+    println("  obs <command> [options]")
+}
+
+fn driver_cli_error(message: String, status: i64) -> i64 {
+    unsafe { keel_eprintln("kovar: " ++ message) }
+    return status
+}
+
+fn cli_arguments(first: i64) -> i64 {
+    let args = svec_new()
+    let argc = unsafe { keel_argc() }
+    let mut i = first
+    while i < argc {
+        let _arg = svec_push(args, unsafe { keel_argv(i) })
+        i += 1
+    }
+    return args
+}
+
+fn cli_prepend(command: String, args: i64) -> i64 {
+    let result = svec_new()
+    let _command = svec_push(result, command)
+    let mut i = 0
+    while i < svec_len(args) {
+        let _arg = svec_push(result, svec_get(args, i))
+        i += 1
+    }
+    return result
+}
+
+fn cli_has(args: i64, flag: String) -> bool {
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        if str_eq(arg, "--") { break }
+        if str_eq(arg, flag) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cli_value(args: i64, flag: String) -> String {
+    let mut i = 0
+    let prefix = flag ++ "="
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        if str_eq(arg, "--") { break }
+        if str_eq(arg, flag) { return svec_get(args, i + 1) }
+        if str_starts_with(arg, prefix) { return str_slice(arg, str_len(prefix), str_len(arg)) }
+        i += 1
+    }
+    return ""
+}
+
+fn cli_position(args: i64) -> i64 {
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        if str_eq(arg, "--") { return -1 }
+        if !str_starts_with(arg, "-") { return i }
+        if driver_word_in(" -o --emit-c-header --global-cache-dir --io-profile --probe --timings-chrome --format --filter --target --seed ", arg) {
+            i += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cli_replace_input(args: i64, index: i64, input: String) -> i64 {
+    let result = svec_new()
+    if index < 0 { let _entry = svec_push(result, input) }
+    let mut i = 0
+    while i < svec_len(args) {
+        let _arg = svec_push(result, if i == index { input } else { svec_get(args, i) })
+        i += 1
+    }
+    return result
+}
+
+fn cli_bridge_environment() {
+    let keys = driver_tokens("LOCAL_CACHE_DIR GLOBAL_CACHE_DIR CACHE_DIR GLOBAL_CACHE SCRATCH_DIR BACKEND_RSP IO_PROFILE FRONTEND_CACHE CORO_MODE PREVIEWS SANITIZE_MEM SANITIZE_QUARANTINE SIM_ENABLED SIM_SEED SIM_SHRINK TRACK_ALLOC TEST_JSON TEST_EVIDENCE_OUT TEST_CAPTURE_IDS DEBUG_FRONTEND KIR_LOCS BOOTSTRAP_FROM_SEED")
+    let mut i = 0
+    while i + 1 < svec_len(keys.words) {
+        let key = driver_token(keys, i)
+        driver_bridge_env("KOVAR_" ++ key, "KEEL_" ++ key)
+        i += 1
+    }
+}
+
+fn cli_tools_name(name: String) -> bool {
+    let size = str_len(name)
+    if size == 0 || str_at(name, 0) < 97 || str_at(name, 0) > 122 { return false }
+    let mut i = 0
+    while i < size {
+        let byte = driver_byte(name, size, i)
+        if !(byte >= 97 && byte <= 122) && !driver_digit(byte) && byte != 45 && byte != 95 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn cli_external(command: String, args: i64, trace: DriverTrace) -> i64 {
+    if !cli_tools_name(command) { return driver_cli_error("unknown command '" ++ command ++ "'", 2) }
+    let name = "kovar-" ++ command
+    let mut path = driver_find_executable(name)
+    let mut forwarded = args
+    if str_eq(command, "ui") && str_eq(path, "") { path = driver_env("KOVAR_UI") }
+    if str_eq(command, "dev") && str_eq(path, "") {
+        path = driver_env_or("KOVAR_UI", driver_find_executable("kovar-ui"))
+        forwarded = cli_prepend("dev", args)
+    }
+    if str_eq(path, "") {
+        return driver_cli_error("unknown command '" ++ command ++ "' (external tool '" ++ name ++ "' not found)", 127)
+    }
+    let own_path = unsafe { keel_argv(0) }
+    let real = canonical_file(own_path)
+    let binary = if str_eq(real, "") { driver_find_executable("kovar") } else { real }
+    if !str_eq(binary, "") { unsafe { keel_rt_set_env("KOVAR_BIN", binary) } }
+    return driver_trace_process(trace, "external", path, forwarded, "")
+}
+
+fn cli_write_new(path: String, text: String) -> bool {
+    // Exclusive creation avoids an overwrite if another process initializes
+    // the same directory concurrently.
+    let stream = unsafe { keel_host_open(path, 38, 420) }
+    if stream < 0 { return false }
+    let ok = driver_write_all(stream, text)
+    let closed = unsafe { keel_host_close(stream) }
+    if !ok || closed != 0 {
+        let _removed = unsafe { keel_host_unlink(path) }
+        return false
+    }
+    return true
+}
+
+fn cli_package_name(raw: String) -> String {
+    let size = str_len(raw)
+    let out = buf_new()
+    let mut i = 0
+    while i < size {
+        let byte = driver_byte(raw, size, i)
+        buf_push_byte(out, if driver_alnum(byte) { byte } else { 95 })
+        i += 1
+    }
+    let name = buf_as_str(out)
+    if !gov_package_name(name) || driver_word_in(" fn type struct enum trait impl package import pub const context test match ", name) {
+        return "kovar_app"
+    }
+    return name
+}
+
+fn cli_fingerprint(name: String) -> String {
+    let identity = gov_fnv32(name ++ ":" ++ driver_trace_time(driver_trace_clock()))
+    let small = if identity == 0 { 2654435769 as u32 } else { identity }
+    let value = ((small as u64) << (32 as u64)) | (gov_fnv32(name) as u64)
+    let out = buf_new()
+    buf_push_str(out, "0x")
+    let mut shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        buf_push_byte(out, str_at("0123456789abcdef", ((value >> shift) & (15 as u64)) as i64))
+    }
+    return buf_as_str(out)
+}
+
+fn cli_init(args: i64) -> i64 {
+    let mut mode = ""
+    let mut path = ""
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            println("Usage: kovar init [dir] [--bin|--lib|--work]")
+            return 0
+        }
+        if driver_word_in(" --bin --lib --work ", arg) && str_eq(mode, "") { mode = arg }
+        else if !str_starts_with(arg, "-") && str_eq(path, "") { path = arg }
+        else { return driver_cli_error("invalid init argument '" ++ arg ++ "'", 2) }
+    }
+    if str_eq(path, "") { path = "." }
+    if unsafe { keel_host_mkdir_p(path) } != 0 { return driver_cli_error("cannot create " ++ path, 1) }
+    let root = unsafe { keel_path_realpath(path) }
+    if str_eq(root, "") { return driver_cli_error("cannot resolve " ++ path, 1) }
+    let name = cli_package_name(path_basename(root))
+    let outputs = svec_new()
+    let contents = svec_new()
+    if str_eq(mode, "--work") {
+        let _file = svec_push(outputs, "kovar.work")
+        let _text = svec_push(contents, "{\n    members: [\n        \"packages/app\",\n    ],\n}\n")
+    } else {
+        let _file = svec_push(outputs, "kovar.mod")
+        let _text = svec_push(contents, "{\n    name: " ++ driver_quote(name) ++
+            ",\n    version: \"0.1.0\",\n    fingerprint: " ++ cli_fingerprint(name) ++
+            ",\n    kovar: \"" ++ KOVAR_VERSION ++ "\",\n    paths: [\"src\", \"kovar.mod\"],\n    capabilities: [],\n}\n")
+        let is_library = str_eq(mode, "--lib")
+        let _source = svec_push(outputs, if is_library { "src/lib.kova" } else { "src/main.kova" })
+        let body = if is_library { "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n" }
+            else { "pub fn main() -> i64 {\n    println(" ++ driver_quote("Hello from " ++ name ++ "!") ++ ")\n    return 0\n}\n" }
+        let _body = svec_push(contents, "package " ++ name ++ "\n\n" ++ body)
+        let _tests = svec_push(outputs, "tests/main_test.kova")
+        let _test = svec_push(contents, "test \"arithmetic\" {\n    assert_eq(2 + 2, 4)\n}\n")
+    }
+    i = 0
+    while i < svec_len(outputs) {
+        let path = path_join(root, svec_get(outputs, i))
+        if driver_file_kind(path) != 0 { return driver_cli_error("package initialization would overwrite " ++ path, 1) }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(outputs) {
+        let path = path_join(root, svec_get(outputs, i))
+        if unsafe { keel_host_mkdir_p(path_dirname(path)) } != 0 || !cli_write_new(path, svec_get(contents, i)) {
+            let mut published = 0
+            while published < i {
+                let _removed = unsafe { keel_host_unlink(path_join(root, svec_get(outputs, published))) }
+                published += 1
+            }
+            return driver_cli_error("cannot create " ++ path, 1)
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn cli_lines(text: String) -> i64 {
+    let out = svec_new()
+    let size = str_len(text)
+    let mut from = 0
+    while from < size {
+        let at = driver_find(text, "\n", from)
+        let end = if at < 0 { size } else { at + 1 }
+        let _line = svec_push(out, str_slice(text, from, end))
+        from = end
+    }
+    return out
+}
+
+fn cli_diff_line(out: i64, text: String, prefix: i64) {
+    buf_push_byte(out, prefix)
+    buf_push_str(out, text)
+    if !driver_suffix(text, "\n") { buf_push_str(out, "\n\\ No newline at end of file\n") }
+}
+
+fn cli_diff(path: String, original: String, formatted: String) -> String {
+    let before = cli_lines(original)
+    let after = cli_lines(formatted)
+    let mut first = 0
+    let mut old_end = svec_len(before)
+    let mut new_end = svec_len(after)
+    while first < old_end && first < new_end && str_eq(svec_get(before, first), svec_get(after, first)) { first += 1 }
+    while old_end > first && new_end > first && str_eq(svec_get(before, old_end - 1), svec_get(after, new_end - 1)) {
+        old_end -= 1
+        new_end -= 1
+    }
+    let out = buf_new()
+    let old_line = if old_end == first { first } else { first + 1 }
+    let new_line = if new_end == first { first } else { first + 1 }
+    buf_push_str(out, "--- " ++ path ++ "\n+++ " ++ path ++ "\n@@ -" ++ i64_text(old_line) ++ "," ++
+        i64_text(old_end - first) ++ " +" ++ i64_text(new_line) ++ "," ++ i64_text(new_end - first) ++ " @@\n")
+    let mut i = first
+    while i < old_end { cli_diff_line(out, svec_get(before, i), 45); i += 1 }
+    i = first
+    while i < new_end { cli_diff_line(out, svec_get(after, i), 43); i += 1 }
+    return buf_as_str(out)
+}
+
+fn cli_fmt(args: i64, trace: DriverTrace) -> i64 {
+    let paths = svec_new()
+    let mut stdin = false
+    let mut check = false
+    let mut diff = false
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            println("Usage: kovar fmt [file|dir] [--check] [--stdin] [--diff]")
+            return 0
+        }
+        if str_eq(arg, "--stdin") { stdin = true }
+        else if str_eq(arg, "--check") { check = true }
+        else if str_eq(arg, "--diff") { diff = true }
+        else if str_starts_with(arg, "-") { return driver_cli_error("unknown fmt option '" ++ arg ++ "'", 2) }
+        else { let _path = svec_push(paths, arg) }
+    }
+    if stdin {
+        if svec_len(paths) != 0 { return driver_cli_error("--stdin cannot be combined with file paths", 2) }
+        return driver_trace_process(trace, "format.stdin", driver_legacy_compiler(), cli_prepend("fmt", args), "")
+    }
+    if svec_len(paths) == 0 { return driver_cli_error("fmt requires a file, directory, or --stdin", 2) }
+    let files = svec_new()
+    i = 0
+    while i < svec_len(paths) {
+        let input = svec_get(paths, i)
+        i += 1
+        let path = unsafe { keel_path_realpath(input) }
+        if str_eq(path, "") || !driver_collect_sources(path, files) || (driver_file_kind(path) == 1 && !driver_source(path)) {
+            return driver_cli_error("cannot format " ++ input, 2)
+        }
+    }
+    let mut changed = false
+    i = 0
+    while i < svec_len(files) {
+        let path = svec_get(files, i)
+        i += 1
+        let source = unsafe { keel_read_file(path) }
+        let result = driver_format_text(source)
+        if result.status != 0 { return driver_cli_error("cannot format " ++ path ++ ": " ++ driver_trim(result.err), 2) }
+        if str_eq(source, result.out) { continue }
+        changed = true
+        if diff { unsafe { keel_print_str(cli_diff(path, source, result.out)) } }
+        if !check && !driver_write_atomic(path, result.out) { return driver_cli_error("cannot write " ++ path, 2) }
+    }
+    return if check && changed { 1 } else { 0 }
+}
+
+fn cli_manifest_directory(path: String) -> String {
+    let mut current = if driver_file_kind(path) == 2 { path } else { path_dirname(path) }
+    while !str_eq(current, "") {
+        if driver_file_kind(path_join(current, "kovar.mod")) == 1 ||
+            driver_file_kind(path_join(current, "keel.mod")) == 1 { return current }
+        let parent = path_dirname(current)
+        if str_eq(parent, current) { break }
+        current = parent
+    }
+    return ""
+}
+
+fn cli_package_has_dependencies(document: String) -> bool {
+    let keys = driver_tokens("deps build_deps dev_deps dependencies")
+    let mut i = 0
+    while i + 1 < svec_len(keys.words) {
+        let value = driver_json_raw(document, driver_token(keys, i))
+        if !str_eq(value, "") && !str_eq(value, "{}") && !str_eq(value, "[]") { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cli_remove_tree(path: String) {
+    if driver_file_kind(path) != 2 {
+        let _removed = unsafe { keel_host_unlink(path) }
+        return
+    }
+    let names = svec_new()
+    if driver_read_dir(path, names) {
+        let mut i = 0
+        while i < svec_len(names) {
+            cli_remove_tree(path_join(path, svec_get(names, i)))
+            i += 1
+        }
+    }
+    let _removed = unsafe { keel_host_rmdir(path) }
+}
+
+fn cli_copy_source(from: String, to: String) -> bool {
+    if unsafe { keel_host_mkdir_p(path_dirname(to)) } != 0 { return false }
+    return unsafe { keel_write_file(to, keel_read_file(from)) } == 0
+}
+
+fn cli_project_sources(root: String, scratch: String) -> bool {
+    let files = svec_new()
+    if !driver_collect_sources(root, files) { return false }
+    let mut i = 0
+    while i < svec_len(files) {
+        let source = svec_get(files, i)
+        i += 1
+        let relative = path_relative(root, source)
+        if !gov_relative(relative, false) { return false }
+        let target = path_join(scratch, relative)
+        if !cli_copy_source(source, target) { return false }
+        if driver_suffix(source, ".kova") {
+            let old_name = str_slice(relative, 0, str_len(relative) - 5) ++ ".keel"
+            if driver_file_kind(path_join(root, old_name)) != 1 && !cli_copy_source(source, path_join(scratch, old_name)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn cli_render_manifest(name: String, document: String, bridge: bool) -> String {
+    let out = buf_new()
+    let version = driver_json_string(document, "version")
+    buf_push_str(out, "{\n    name: " ++ driver_quote(name) ++ ",\n    version: " ++
+        driver_quote(if str_eq(version, "") { "0.1.0" } else { version }) ++ ",\n")
+    let fingerprint = gov_evidence_item(document, "fingerprint")
+    if gov_fingerprint(fingerprint, name) { buf_push_str(out, "    fingerprint: " ++ fingerprint ++ ",\n") }
+    let minimum = driver_json_string(document, "kovar")
+    if bridge { buf_push_str(out, "    keel: \"0.2.0\",\n") }
+    else { buf_push_str(out, "    kovar: " ++ driver_quote(if str_eq(minimum, "") { "0.1.0" } else { minimum }) ++ ",\n") }
+    let paths = driver_json_array(driver_json_raw(document, "paths"))
+    let mut i = 0
+    while i < svec_len(paths) {
+        if bridge && str_eq(svec_get(paths, i), "\"kovar.mod\"") { svec_set(paths, i, "\"keel.mod\"") }
+        i += 1
+    }
+    buf_push_str(out, "    paths: [" ++ driver_join(paths, ", ") ++ "],\n    capabilities: [")
+    let capabilities = driver_json_array(driver_json_raw(document, "capabilities"))
+    i = 1
+    while i < svec_len(capabilities) {
+        let value = svec_get(capabilities, i)
+        let mut j = i
+        while j > 0 && driver_text_before(value, svec_get(capabilities, j - 1)) {
+            svec_set(capabilities, j, svec_get(capabilities, j - 1))
+            j -= 1
+        }
+        svec_set(capabilities, j, value)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(capabilities) {
+        let value = driver_json_string("[" ++ svec_get(capabilities, i) ++ "]", "0")
+        if i > 0 { buf_push_str(out, ", ") }
+        buf_push_str(out, "." ++ value)
+        i += 1
+    }
+    buf_push_str(out, "],\n")
+    let native = driver_json_string(document, "links_native")
+    if !str_eq(native, "") { buf_push_str(out, "    links_native: Some(" ++ driver_quote(native) ++ "),\n") }
+    buf_push_str(out, "}\n")
+    return buf_as_str(out)
+}
+
+fn cli_migrate_analysis(path: String) -> bool {
+    if str_eq(path, "") { return true }
+    let contents = unsafe { keel_read_file(path) }
+    let marker = "{\"schema\":\"keel.analysis.v1\""
+    if !str_starts_with(contents, marker) {
+        return str_starts_with(contents, "{\"schema\":\"kovar.analysis.v1\"")
+    }
+    return driver_write_atomic(path, "{\"schema\":\"kovar.analysis.v1\"" ++
+        str_slice(contents, str_len(marker), str_len(contents)))
+}
+
+fn cli_phase(trace: DriverTrace, command: String, program: String, args: i64, cwd: String) -> i64 {
+    let self = canonical_file(unsafe { keel_argv(0) })
+    let child = canonical_file(program)
+    if !str_eq(self, "") && str_eq(self, child) {
+        return driver_cli_error("the build driver must be a separate executable", 2)
+    }
+    let result = driver_trace_process(trace, "compiler." ++ command, program, cli_prepend(command, args), cwd)
+    if result == 0 {
+        let output = cli_value(args, "--emit-analysis")
+        let relative = !str_starts_with(output, "/") && !has_drive_root(output) && !str_starts_with(output, "\\\\")
+        let analysis = if str_eq(output, "") || str_eq(cwd, "") || !relative { output } else { path_join(cwd, output) }
+        if !str_eq(analysis, "") && !cli_migrate_analysis(analysis) {
+            return driver_cli_error("cannot publish Kovar analysis at " ++ analysis, 1)
+        }
+    }
+    return result
+}
+
+fn cli_entry_file(root: String) -> String {
+    let files = driver_tokens("main lib")
+    let mut i = 0
+    while i + 1 < svec_len(files.words) {
+        let stem = "src/" ++ driver_token(files, i)
+        if driver_file_kind(path_join(root, stem ++ ".kova")) == 1 { return stem ++ ".kova" }
+        if driver_file_kind(path_join(root, stem ++ ".keel")) == 1 { return stem ++ ".keel" }
+        i += 1
+    }
+    return ""
+}
+
+fn cli_native_output(root: String, name: String, args: i64) -> String {
+    let target = cli_value(args, "--target")
+    let own = unsafe { keel_argv(0) }
+    let suffix = if str_starts_with(target, "wasm") { ".wasm" }
+        else if driver_suffix(own, ".exe") { ".exe" } else { "" }
+    return path_join(root, "kovar-out/bin/" ++ name ++ suffix)
+}
+
+fn cli_build_default(command: String, args: i64, root: String, scratch: String, position: i64,
+                     name: String, trace: DriverTrace, program: String) -> i64 {
+    let entry = cli_entry_file(root)
+    if str_eq(entry, "") { return driver_cli_error("project has no src/main.kova or src/lib.kova", 1) }
+    if str_eq(command, "test") {
+        let folder = path_join(scratch, "tests")
+        let tests = svec_new()
+        if driver_file_kind(folder) == 2 && !driver_read_dir(folder, tests) {
+            return driver_cli_error("cannot read project tests", 1)
+        }
+        let mut i = 0
+        let mut ran = false
+        let mut status = 0
+        while i < svec_len(tests) {
+            let leaf = svec_get(tests, i)
+            i += 1
+            if !driver_suffix(leaf, "_test.keel") { continue }
+            ran = true
+            let result = cli_phase(trace, command, program, cli_replace_input(args, position, path_join(folder, leaf)), root)
+            if result != 0 { status = result }
+        }
+        if ran { return status }
+    }
+    let forwarded = cli_replace_input(args, position, path_join(scratch, entry))
+    if str_eq(command, "build") && str_eq(cli_value(args, "-o"), "") {
+        let output = cli_native_output(root, name, args)
+        if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return driver_cli_error("cannot create output directory", 1) }
+        let _out = svec_push(forwarded, "-o")
+        let _path = svec_push(forwarded, output)
+    }
+    let cwd = if str_eq(command, "run") || str_eq(command, "test") { root } else { "" }
+    return cli_phase(trace, command, program, forwarded, cwd)
+}
+
+fn cli_tidy(command: String, args: i64, root: String, manifest: String, document: String,
+            trace: DriverTrace, program: String) -> i64 {
+    let forwarded = cli_prepend(command, args)
+    let _json = svec_push(forwarded, "--json")
+    let started = driver_trace_clock()
+    let result = driver_capture(program, forwarded, "", "")
+    let _trace = driver_trace_event(trace, "compiler.tidy", "span", started, driver_trace_clock(), result.status)
+    if !json_valid(result.out) {
+        if !str_eq(result.err, "") { unsafe { keel_eprintln(driver_trim(result.err)) } }
+        return if result.status == 0 { 2 } else { result.status }
+    }
+    let canonical = cli_render_manifest(driver_json_string(document, "name"), document, false)
+    let manifest_changed = !str_eq(manifest, canonical)
+    let check = cli_has(args, "--check")
+    let lockfile_changed = driver_json_bool(result.out, "lockfile_changed")
+    let changed = manifest_changed || lockfile_changed
+    let unresolved = driver_json_raw(result.out, "unresolved_imports")
+    let added = driver_json_raw(result.out, "added_deps")
+    if !str_eq(added, "[]") { return driver_cli_error("dependency discovery requires KOVAR_BUILD_DRIVER", 2) }
+    if !check && manifest_changed {
+        let path = path_join(root, "kovar.mod")
+        if !str_eq(unsafe { keel_read_file(path) }, manifest) || !driver_write_atomic(path, canonical) {
+            return driver_cli_error("cannot update " ++ path, 1)
+        }
+    }
+    if cli_has(args, "--json") || cli_has(args, "--format=json") {
+        println("{\"root\":" ++ driver_quote(root) ++ ",\"changed\":" ++ driver_bool(changed) ++
+            ",\"manifest_changed\":" ++ driver_bool(manifest_changed) ++ ",\"lockfile_changed\":" ++
+            driver_bool(lockfile_changed) ++ ",\"added_deps\":[],\"removed_deps\":[],\"pruned_cache\":[],\"unresolved_imports\":" ++ unresolved ++ "}")
+    } else if !str_eq(unresolved, "[]") { println("tidy: unresolved imports " ++ unresolved) }
+    else if changed && check { println("tidy: " ++ root ++ " needs updates") }
+    else if changed { println("tidy: updated " ++ root) }
+    else { println("tidy: " ++ root ++ " is up to date") }
+    return if !str_eq(unresolved, "[]") || (check && changed) { 1 } else { 0 }
+}
+
+fn cli_dependency_tool(command: String, args: i64, root: String, scratch: String, position: i64,
+                       manifest: String, document: String, trace: DriverTrace, program: String) -> i64 {
+    let lock = path_join(root, "kovar.lock")
+    let shadow = path_join(scratch, "keel.lock")
+    let previous = if driver_file_kind(lock) == 1 { unsafe { keel_read_file(lock) } } else { "" }
+    if !str_eq(previous, "") && unsafe { keel_write_file(shadow, previous) } != 0 {
+        return driver_cli_error("cannot stage " ++ lock, 1)
+    }
+    let forwarded = cli_replace_input(args, position, scratch)
+    let status = if str_eq(command, "tidy") { cli_tidy(command, forwarded, root, manifest, document, trace, program) }
+        else { cli_phase(trace, command, program, forwarded, "") }
+    if status != 0 || cli_has(args, "--check") || cli_has(args, "--offline") { return status }
+    if driver_file_kind(shadow) == 1 {
+        let updated = unsafe { keel_read_file(shadow) }
+        if !str_eq(previous, updated) && (!str_eq(previous, unsafe { keel_read_file(lock) }) ||
+            !driver_write_atomic(lock, updated)) { return driver_cli_error("cannot update " ++ lock, 1) }
+    }
+    return status
+}
+
+fn cli_canonical_project(command: String, args: i64, path: String, root: String, position: i64,
+                         trace: DriverTrace, program: String) -> i64 {
+    let policy_path = path_join(root, "kovar.mod")
+    let manifest = unsafe { keel_read_file(policy_path) }
+    let document = gov_data(manifest)
+    let findings = svec_new()
+    if str_eq(document, "") { return driver_cli_error("invalid manifest " ++ policy_path, 1) }
+    gov_module(document, policy_path, findings)
+    if gov_report_if_failed(findings) { return 1 }
+    if cli_package_has_dependencies(document) {
+        return driver_cli_error("dependency builds for kovar.mod require the Kovar build driver (KOVAR_BUILD_DRIVER)", 2)
+    }
+    if str_eq(driver_env("KEEL_LOCAL_CACHE_DIR"), "") {
+        unsafe { keel_rt_set_env("KEEL_LOCAL_CACHE_DIR", path_join(root, ".kovar-cache")) }
+    }
+    let scratch = unsafe { keel_make_temp_dir("kovar-bridge-") }
+    if str_eq(scratch, "") { return driver_cli_error("cannot create Bridge scratch directory", 1) }
+    defer cli_remove_tree(scratch)
+    let name = driver_json_string(document, "name")
+    if unsafe { keel_write_file(path_join(scratch, "keel.mod"), cli_render_manifest(name, document, true)) } != 0 ||
+        !cli_project_sources(root, scratch) {
+        return driver_cli_error("cannot prepare Bridge source tree", 1)
+    }
+    let build = path_join(root, "build.kova")
+    if driver_file_kind(build) == 1 && !cli_copy_source(build, path_join(scratch, "build.keel")) {
+        return driver_cli_error("cannot stage " ++ build, 1)
+    }
+    if str_eq(command, "fetch") || str_eq(command, "tidy") {
+        return cli_dependency_tool(command, args, root, scratch, position, manifest, document, trace, program)
+    }
+    if str_eq(command, "test") && cli_has(args, "--doc") {
+        return cli_phase(trace, command, program, cli_replace_input(args, position, scratch), "")
+    }
+    if driver_file_kind(path) == 1 {
+        let copied = path_join(scratch, path_relative(root, path))
+        return cli_phase(trace, command, program, cli_replace_input(args, position, copied), "")
+    }
+    let staged_build = path_join(scratch, "build.keel")
+    let has_build = driver_file_kind(staged_build) == 1
+    if has_build || cli_has(args, "--eject-build") {
+        let forwarded = cli_replace_input(args, position, scratch)
+        if str_eq(command, "build") && str_eq(cli_value(args, "-o"), "") && !cli_has(args, "--eject-build") {
+            let output = cli_native_output(root, name, args)
+            if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return driver_cli_error("cannot create output directory", 1) }
+            let _out = svec_push(forwarded, "-o")
+            let _path = svec_push(forwarded, output)
+        }
+        let status = cli_phase(trace, command, program, forwarded, "")
+        if status == 0 && cli_has(args, "--eject-build") && !has_build {
+            let generated = unsafe { keel_read_file(staged_build) }
+            if str_eq(generated, "") || !cli_write_new(build, generated) { return driver_cli_error("cannot create " ++ build, 1) }
+        }
+        return status
+    }
+    return cli_build_default(command, args, root, scratch, position, name, trace, program)
+}
+
+fn gov_report_if_failed(findings: i64) -> bool {
+    if svec_len(findings) == 0 { return false }
+    let _status = gov_report(findings, false)
+    return true
+}
+
+fn cli_direct_source(command: String, args: i64, path: String, position: i64, trace: DriverTrace, program: String) -> i64 {
+    let root = path_dirname(path)
+    let tokens = driver_tokens(unsafe { keel_read_file(path) })
+    if cb_find(tokens.words, "import") < 0 { return cli_phase(trace, command, program, args, "") }
+    let files = svec_new()
+    if !driver_collect_sources(root, files) { return cli_phase(trace, command, program, args, "") }
+    let mut alias = false
+    let mut i = 0
+    while i < svec_len(files) {
+        let entry = svec_get(files, i)
+        i += 1
+        if str_eq(entry, path) || !driver_suffix(entry, ".kova") { continue }
+        let legacy = str_slice(entry, 0, str_len(entry) - 5) ++ ".keel"
+        if driver_file_kind(legacy) != 1 { alias = true; break }
+    }
+    if !alias { return cli_phase(trace, command, program, args, "") }
+    let scratch = unsafe { keel_make_temp_dir("kovar-source-") }
+    if str_eq(scratch, "") { return driver_cli_error("cannot create Bridge scratch directory", 1) }
+    defer cli_remove_tree(scratch)
+    if !cli_project_sources(root, scratch) { return driver_cli_error("cannot prepare Bridge source imports", 1) }
+    let copy = path_join(scratch, path_basename(path))
+    return cli_phase(trace, command, program, cli_replace_input(args, position, copy), "")
+}
+
+fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
+    if str_eq(command, "check") && cli_has(args, "--ci-governance") { return driver_gov(args) }
+    let build_driver = driver_env("KOVAR_BUILD_DRIVER")
+    if !str_eq(build_driver, "") {
+        return cli_phase(trace, command, build_driver, args, "")
+    }
+    cli_bridge_environment()
+    let bridge = driver_legacy_compiler()
+    let resolved = canonical_file(bridge)
+    let program = if str_eq(resolved, "") { bridge } else { resolved }
+    if cli_has(args, "--help") || cli_has(args, "-h") {
+        if str_eq(command, "fetch") { println("Usage: kovar fetch [project_dir] [--update] [--offline]") }
+        else if str_eq(command, "tidy") { println("Usage: kovar tidy [project_dir] [--check] [--json]") }
+        else { driver_usage() }
+        return 0
+    }
+    if str_eq(command, "check") && cli_has(args, "--analysis-worker") {
+        return cli_phase(trace, command, program, args, "")
+    }
+    let position = cli_position(args)
+    let input = if position < 0 { "." } else { svec_get(args, position) }
+    let path = unsafe { keel_path_realpath(input) }
+    if !str_eq(path, "") {
+        let root = cli_manifest_directory(path)
+        if !str_eq(root, "") && driver_file_kind(path_join(root, "kovar.mod")) == 1 {
+            return cli_canonical_project(command, args, path, root, position, trace, program)
+        }
+        if str_eq(root, "") && driver_source(path) && driver_file_kind(path) == 1 &&
+            driver_word_in(" build check run test emit-header ", command) {
+            return cli_direct_source(command, args, path, position, trace, program)
+        }
+    }
+    return cli_phase(trace, command, program, args, "")
+}
+
+fn cli_dispatch(command: String, args: i64, trace: DriverTrace) -> i64 {
+    if str_eq(command, "fmt") { return cli_fmt(args, trace) }
+    if str_eq(command, "lint") { return driver_lint(args) }
+    if str_eq(command, "doc") { return driver_doc(args) }
+    if str_eq(command, "lsp") { return driver_lsp(args) }
+    if str_eq(command, "init") { return cli_init(args) }
+    if str_eq(command, "c-bindgen") || str_eq(command, "bindgen") { return driver_bindgen(args) }
+    if str_eq(command, "inspect-public-api") { return driver_inspect_public_api(args) }
+    if str_eq(command, "obs") { return driver_obs(args, trace) }
+    if str_eq(command, "obsd") { return driver_obs_daemon(args, trace) }
+    if driver_word_in(" build run test check fetch tidy emit-header ", command) { return cli_compiler(command, args, trace) }
+    if driver_word_in(" bench profile debug inspect wasm cache ", command) {
+        cli_bridge_environment()
+        return cli_phase(trace, command, driver_legacy_compiler(), args, "")
+    }
+    return cli_external(command, args, trace)
+}
+
+fn kovar_driver_main() -> i64 {
+    let argc = unsafe { keel_argc() }
+    if argc < 2 { driver_usage(); return 2 }
+    let first = unsafe { keel_argv(1) }
+    if str_eq(first, "--version") || str_eq(first, "-V") {
+        println("kovar " ++ KOVAR_VERSION)
+        return 0
+    }
+    if driver_word_in(" --help -h help ", first) { driver_usage(); return 0 }
+    let implicit_build = driver_source(first) || str_starts_with(first, "--emit-analysis=") ||
+        str_starts_with(first, "--analysis-filter=")
+    let command = if implicit_build { "build" } else { first }
+    let args = cli_arguments(if implicit_build { 1 } else { 2 })
+    let trace = driver_trace_begin(command)
+    return driver_trace_end(trace, cli_dispatch(command, args, trace))
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) { kovar_driver_main() }
+}
