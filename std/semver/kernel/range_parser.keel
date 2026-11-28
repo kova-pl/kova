@@ -1,0 +1,219 @@
+package std.semver.kernel
+
+import range
+
+pub enum RangeError {
+    InvalidRange,
+    Overflow,
+}
+
+enum RangeOperator {
+    Bare,
+    Equal,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Caret,
+    Tilde,
+}
+
+struct OperatorScan {
+    operator: RangeOperator,
+    end: i64,
+}
+
+struct VersionPattern {
+    // A complete operand keeps its prerelease. A prefix operand begins
+    // at the lowest prerelease of its zero-filled core.
+    lower: Version,
+    precision: i64,
+}
+
+impl VersionPattern {
+    @pure fn end(self) -> Option[Version] {
+        if self.precision == 0 { return None }
+        if self.precision == 3 { return version_successor(self.lower) }
+        return next_core_floor(self.lower, self.precision)
+    }
+}
+
+struct PatternScan {
+    pattern: VersionPattern,
+    end: i64,
+}
+
+struct RangeTerm {
+    interval: Interval,
+    end: i64,
+}
+
+@pure pub fn parse_range(text: String) -> Result[Range, RangeError] {
+    let input = SemVerText.open(text)
+    let mut pos = skip_range_spaces(input, 0)
+
+    // Merge runs of equal size as clauses arrive. A Kovar String holds at
+    // most 2^32-1 bytes, and each extra union clause uses at least 3 bytes.
+    let mut runs: [32]Range = [Range.empty(); 32]
+    while true {
+        let clause = try scan_range_clause(input, pos)
+        let mut range = range_from_interval(clause.interval)
+        if range.is_satisfiable() {
+            let mut slot = 0
+            while runs[slot].is_satisfiable() {
+                range = runs[slot].union(range)
+                runs[slot] = Range.empty()
+                slot += 1
+            }
+            runs[slot] = range
+        }
+
+        if clause.end == input.len { break }
+        if input.byte(clause.end + 1) != 124 { return Err(RangeError.InvalidRange) }
+        pos = skip_range_spaces(input, clause.end + 2)
+    }
+
+    let mut result = Range.empty()
+    let mut slot = 0
+    while slot < 32 {
+        result = result.union(runs[slot])
+        slot += 1
+    }
+    return Ok(result)
+}
+
+@pure fn scan_range_clause(input: SemVerText, start: i64) -> Result[RangeTerm, RangeError] {
+    let first = try scan_range_term(input, start)
+    let mut interval = first.interval
+    let mut pos = first.end
+    while true {
+        let next = skip_range_spaces(input, pos)
+        if next == input.len || input.byte(next) == 124 {
+            return Ok(RangeTerm { interval: interval, end: next })
+        }
+        if pos == next { return Err(RangeError.InvalidRange) }
+        let term = try scan_range_term(input, next)
+        interval = intersect_intervals(interval, term.interval)
+        pos = term.end
+    }
+    return Err(RangeError.InvalidRange)
+}
+
+@pure fn scan_range_term(input: SemVerText, start: i64) -> Result[RangeTerm, RangeError] {
+    let operator = scan_range_operator(input, start)
+    let left = try scan_range_pattern(input, skip_range_spaces(input, operator.end))
+
+    if operator.end == start {
+        let dash = skip_range_spaces(input, left.end)
+        if dash > left.end && input.byte(dash) == 45 && is_range_space(input.byte(dash + 1)) {
+            let right = try scan_range_pattern(input, skip_range_spaces(input, dash + 1))
+            return Ok(RangeTerm {
+                interval: Interval { lower: left.pattern.lower, upper: right.pattern.end() },
+                end: right.end,
+            })
+        }
+    }
+
+    return Ok(RangeTerm { interval: comparator_interval(operator.operator, left.pattern), end: left.end })
+}
+
+@pure fn comparator_interval(operator: RangeOperator, pattern: VersionPattern) -> Interval {
+    let minimum = range_minimum()
+    let lower = pattern.lower
+    return match operator {
+        RangeOperator.Bare => Interval { lower: lower, upper: pattern.end() },
+        RangeOperator.Equal => Interval { lower: lower, upper: pattern.end() },
+        RangeOperator.Less => Interval { lower: minimum, upper: Some(lower) },
+        RangeOperator.LessEqual => Interval { lower: minimum, upper: pattern.end() },
+        RangeOperator.GreaterEqual => Interval { lower: lower, upper: None },
+        RangeOperator.Greater => match pattern.end() {
+            Some(end) => Interval { lower: end, upper: None },
+            None => Interval { lower: minimum, upper: Some(minimum) },
+        },
+        RangeOperator.Caret => Interval { lower: lower, upper: compatible_end(pattern) },
+        RangeOperator.Tilde => Interval { lower: lower, upper: tilde_end(pattern) },
+    }
+}
+
+@pure fn compatible_end(pattern: VersionPattern) -> Option[Version] {
+    if pattern.precision == 0 { return None }
+    let version = pattern.lower
+    if version.major != 0 || pattern.precision == 1 { return next_core_floor(version, 1) }
+    if version.minor != 0 || pattern.precision == 2 { return next_core_floor(version, 2) }
+    return next_core_floor(version, 3)
+}
+
+@pure fn tilde_end(pattern: VersionPattern) -> Option[Version] {
+    if pattern.precision == 0 { return None }
+    return next_core_floor(pattern.lower, if pattern.precision == 1 { 1 } else { 2 })
+}
+
+@pure fn scan_range_operator(input: SemVerText, pos: i64) -> OperatorScan {
+    let byte = input.byte(pos)
+    let next = pos + 1
+    let inclusive = input.byte(next) == 61
+    return match byte {
+        61 => OperatorScan { operator: RangeOperator.Equal, end: next },
+        60 => if inclusive {
+            OperatorScan { operator: RangeOperator.LessEqual, end: next + 1 }
+        } else {
+            OperatorScan { operator: RangeOperator.Less, end: next }
+        },
+        62 => if inclusive {
+            OperatorScan { operator: RangeOperator.GreaterEqual, end: next + 1 }
+        } else {
+            OperatorScan { operator: RangeOperator.Greater, end: next }
+        },
+        94 => OperatorScan { operator: RangeOperator.Caret, end: next },
+        126 => OperatorScan { operator: RangeOperator.Tilde, end: next },
+        _ => OperatorScan { operator: RangeOperator.Bare, end: pos },
+    }
+}
+
+@pure fn is_range_space(byte: i64) -> bool {
+    return byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+@pure fn skip_range_spaces(input: SemVerText, start: i64) -> i64 {
+    let mut pos = start
+    while is_range_space(input.byte(pos)) { pos += 1 }
+    return pos
+}
+
+@pure fn scan_range_pattern(input: SemVerText, start: i64) -> Result[PatternScan, RangeError] {
+    let mut end = start
+    while end < input.len && !is_range_space(input.byte(end)) && input.byte(end) != 124 { end += 1 }
+    let token = SemVerText.open(input.slice(start, end))
+    let pattern = parse_version_pattern(token) catch |error| {
+        return Err(match error {
+            SemVerError.InvalidVersion => RangeError.InvalidRange,
+            SemVerError.Overflow => RangeError.Overflow,
+        })
+    }
+    return Ok(PatternScan { pattern: pattern, end: end })
+}
+
+@pure fn prefix_ends_at(input: SemVerText, pos: i64) -> bool {
+    return pos == input.len || (pos + 2 == input.len && input.byte(pos) == 46 && input.byte(pos + 1) == 42)
+}
+
+@pure fn parse_version_pattern(input: SemVerText) -> Result[VersionPattern, SemVerError] {
+    if input.len == 1 && input.byte(0) == 42 {
+        return Ok(VersionPattern { lower: range_minimum(), precision: 0 })
+    }
+    let major = try scan_number(input, 0)
+    if prefix_ends_at(input, major.end) {
+        return Ok(VersionPattern { lower: core_floor(major.value, 0, 0), precision: 1 })
+    }
+    if input.byte(major.end) != 46 { return Err(SemVerError.InvalidVersion) }
+
+    let minor = try scan_number(input, major.end + 1)
+    if prefix_ends_at(input, minor.end) {
+        return Ok(VersionPattern { lower: core_floor(major.value, minor.value, 0), precision: 2 })
+    }
+    if input.byte(minor.end) != 46 { return Err(SemVerError.InvalidVersion) }
+
+    let patch = try scan_number(input, minor.end + 1)
+    let version = try finish_version(input, major.value, minor.value, patch)
+    return Ok(VersionPattern { lower: version_without_build(version), precision: 3 })
+}

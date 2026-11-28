@@ -1,0 +1,166 @@
+package dwu.semver
+
+fn require_range(input: String) -> Range {
+    return parse_range(input) catch |_| {
+        assert_msg(false, "expected a valid range " ++ input)
+        Range.empty()
+    }
+}
+
+fn expect_membership(input: String, version_text: String, expected: bool) {
+    let range = require_range(input)
+    let version = parse_version(version_text) catch |_| {
+        assert_msg(false, "expected a valid version " ++ version_text)
+        return
+    }
+    assert_msg(range.contains(version) == expected, f"unexpected membership for {version_text} in {input}")
+}
+
+fn expect_canonical(input: String, expected: String) {
+    let actual = require_range(input).canonical()
+    assert_msg(actual == expected, f"expected {expected} for {input}, got {actual}")
+    assert_eq(require_range(actual).canonical(), actual)
+}
+
+fn expect_range_error(input: String, overflow: bool) {
+    match parse_range(input) {
+        Err(RangeError.InvalidRange) => { assert_eq(overflow, false) },
+        Err(RangeError.Overflow) => { assert_eq(overflow, true) },
+        Ok(_) => { assert_msg(false, "accepted invalid range " ++ input) },
+    }
+}
+
+pub fn run_range_comparators() {
+    expect_membership("1.2.3+left", "1.2.3+right", true)
+    expect_membership("= 1.2.3", "1.2.3-rc", false)
+    expect_membership("<1.2.3", "1.2.3-rc", true)
+    expect_membership("<1.2.3", "1.2.3+build", false)
+    expect_membership("<=1.2.3-rc+left", "1.2.3-rc+right", true)
+    expect_membership("<=1.2.3-rc", "1.2.3-rc.0", false)
+    expect_membership(">1.2.3", "1.2.3+build", false)
+    expect_membership(">1.2.3", "1.2.4-0", true)
+    expect_membership(" \t>= 1.2.3\n  <2.0.0 \r", "2.0.0-alpha", true)
+    expect_membership(">=1.2.3 <2.0.0", "2.0.0", false)
+    expect_membership(">=1.2.3 <2.0.0", "1.2.3-alpha", false)
+    expect_membership("<2.0", "2.0.0-0", false)
+    expect_membership("<=2.0", "2.0.9223372036854775807", true)
+    expect_membership(">2.0", "2.1.0-0", true)
+    expect_membership(">=2.0", "2.0.0-0", true)
+
+    expect_membership("1.2.3 - 2.3.4", "1.2.3-0", false)
+    expect_membership("1.2.3 \t-\n 2.3.4", "2.3.4+build", true)
+    expect_membership("1.2.3 - 2.3.4", "2.3.5-0", false)
+    expect_membership("1.2.3-alpha - 1.2.3-beta", "1.2.3-alpha.1", true)
+    expect_membership("1.2 - 2.3", "2.3.99", true)
+    expect_membership("1.2 - 2.3", "2.4.0-0", false)
+    expect_membership("1.2.3-2", "1.2.3-2", true)
+    expect_membership("1.2.3 - 2.3.4 <2.0.0", "2.1.0", false)
+}
+
+pub fn run_compatibility_ranges() {
+    expect_membership("*", "0.0.0-0", true)
+    expect_membership("1.*", "1.0.0-alpha", true)
+    expect_membership("1.*", "2.0.0-alpha", false)
+    expect_membership("=1.2.*", "1.2.999", true)
+    expect_membership("1.2", "1.3.0-0", false)
+    expect_membership("^1.2.3", "1.99.0-beta", true)
+    expect_membership("^1.2.3", "2.0.0-0", false)
+    expect_membership("^0.2.3", "0.2.4", true)
+    expect_membership("^0.2.3", "0.3.0-0", false)
+    expect_membership("^0.0.3", "0.0.3+build", true)
+    expect_membership("^0.0.3", "0.0.4-0", false)
+    expect_membership("^0.0.0", "0.0.1-0", false)
+    expect_membership("^0.0", "0.0.99", true)
+    expect_membership("^0", "0.99.99", true)
+    expect_membership("^1.2.3-alpha", "1.2.3", true)
+    expect_membership("~1.2.3", "1.2.4", true)
+    expect_membership("~1.2.3", "1.2.3-rc", false)
+    expect_membership("~1.2.3", "1.3.0-0", false)
+    expect_membership("~1.2", "1.2.0-0", true)
+    expect_membership("~1", "1.99.0", true)
+    expect_membership("~1", "2.0.0-0", false)
+}
+
+pub fn run_range_normalization() {
+    expect_canonical(" 1.2.3+abc || =1.2.3+def ", "=1.2.3")
+    expect_canonical("~1.2.3", ">=1.2.3 <1.3.0-0")
+    expect_canonical("1.2.*", ">=1.2.0-0 <1.3.0-0")
+    expect_canonical("1.2.3 - 1.2.3", "=1.2.3")
+    expect_canonical("2.0.0-rc || 1.2.3||1.2.3+build", "=1.2.3 || =2.0.0-rc")
+    expect_canonical(">=2.0.0 <3.0.0 || >=1.0.0 <2.5.0", ">=1.0.0 <3.0.0")
+    expect_canonical("<1.0.0 || >=1.0.0", "*")
+    expect_canonical(">= 0.0.0-0 || 1.0.0", "*")
+    expect_canonical(">3.0.0 <1.0.0 || >=2.0.0 <2.0.0", "<0.0.0-0")
+    expect_canonical("2.0.0 - 1.0.0", "<0.0.0-0")
+    expect_canonical(">1.2.3 <1.2.4-0", "<0.0.0-0")
+    expect_canonical(">1.2.3-alpha <1.2.3-alpha.0", "<0.0.0-0")
+    expect_canonical(">1.2.3-alpha <=1.2.3-alpha.0", "=1.2.3-alpha.0")
+    expect_canonical("<0.0.0-0 || =1.0.0", "=1.0.0")
+
+    let left = require_range("^1.2.3 || >=3.0.0 <4.0.0")
+    let right = require_range(">=1.3.0 <1.4.0 || =3.2.1 || >=5.0.0")
+    let expected = ">=1.3.0 <1.4.0 || =3.2.1"
+    let intersection = left.intersection(right)
+    assert(intersection.is_satisfiable())
+    assert_eq(intersection.canonical(), expected)
+    assert_eq(right.intersection(left).canonical(), expected)
+    assert(!left.intersection(require_range("2.* || >=4.0.0")).is_satisfiable())
+
+    let mut clauses = "=64.0.0"
+    let mut canonical = "=0.0.0"
+    let mut i = 1
+    while i <= 64 {
+        let descending = 64 - i
+        clauses = clauses ++ f" || ={descending}.0.0"
+        canonical = canonical ++ f" || ={i}.0.0"
+        i += 1
+    }
+    expect_canonical(clauses, canonical)
+}
+
+pub fn run_range_limits() {
+    expect_canonical("<0.0.0-0", "<0.0.0-0")
+    expect_canonical("<=0.0.0-0", "=0.0.0-0")
+    expect_canonical("<=9223372036854775807.9223372036854775807.9223372036854775807", "*")
+    expect_canonical(">9223372036854775807.9223372036854775807.9223372036854775807", "<0.0.0-0")
+    expect_canonical(">=9223372036854775807.9223372036854775807.9223372036854775807",
+        "=9223372036854775807.9223372036854775807.9223372036854775807")
+    expect_canonical(">1.2.9223372036854775807", ">=1.3.0-0")
+    expect_canonical(">1.9223372036854775807.9223372036854775807", ">=2.0.0-0")
+    expect_canonical("~1.9223372036854775807.10", ">=1.9223372036854775807.10 <2.0.0-0")
+    expect_canonical("^0.0.9223372036854775807", "=0.0.9223372036854775807")
+    expect_canonical("^9223372036854775807.0.0", ">=9223372036854775807.0.0")
+}
+
+pub fn run_range_errors() {
+    expect_range_error("", false)
+    expect_range_error(" \t\n", false)
+    expect_range_error("||1.2.3", false)
+    expect_range_error("1.2.3 ||", false)
+    expect_range_error("1.2.3 | 2.0.0", false)
+    expect_range_error("1.2.3 ||| 2.0.0", false)
+    expect_range_error("1.2.3 || || 2.0.0", false)
+    expect_range_error("1.2.3 -", false)
+    expect_range_error("1.2.3- 2.0.0", false)
+    expect_range_error("1.2.3 -2.0.0", false)
+    expect_range_error("1.2.3 - 2.0.0 - 3.0.0", false)
+    expect_range_error(">=1.2.3 - 2.0.0", false)
+    expect_range_error("1.2.3 - <=2.0.0", false)
+    expect_range_error(">=", false)
+    expect_range_error("=>1.2.3", false)
+    expect_range_error("!=1.2.3", false)
+    expect_range_error(">=1.2.3<2.0.0", false)
+    expect_range_error(">=1.2.3, <2.0.0", false)
+    expect_range_error("1.*.3", false)
+    expect_range_error("*.2.3", false)
+    expect_range_error("1.2.*-alpha", false)
+    expect_range_error("1.2+abc", false)
+    expect_range_error("1.02.*", false)
+    expect_range_error("~1.2.3-01", false)
+    expect_range_error("=1.2.3+", false)
+    expect_range_error("=1.2.3\0junk", false)
+    expect_range_error("* || garbage", false)
+    expect_range_error(">2.0.0 <1.0.0 garbage", false)
+    expect_range_error("^9223372036854775808.2.3", true)
+    expect_range_error("* || ~1.9223372036854775808", true)
+}

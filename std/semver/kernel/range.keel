@@ -1,0 +1,302 @@
+package std.semver.kernel
+
+import version
+
+@pure extern "c" fn keel_buf_new() -> i64
+@pure extern "c" fn keel_buf_push_str_r(handle: i64, text: String) -> i64
+@pure extern "c" fn keel_buf_as_str(handle: i64) -> String
+@pure extern "c" fn keel_buf_free(handle: i64) -> void
+
+// Intervals are half-open in precedence order. None is the end of the
+// domain, just after the largest representable stable version.
+struct Interval {
+    lower: Version,
+    upper: Option[Version],
+}
+
+pub struct Range {
+    // An immutable String owns the sorted, disjoint intervals. Each line
+    // holds the lower version, a space, and the upper version (empty at the end
+    // of the version domain). All boundary versions omit build metadata.
+    intervals: String,
+}
+
+impl Range {
+    @pure pub fn empty() -> Range {
+        return Range { intervals: "" }
+    }
+
+    @pure pub fn any() -> Range {
+        return range_from_interval(Interval { lower: range_minimum(), upper: None })
+    }
+
+    @pure pub fn exact(version: Version) -> Range {
+        let lower = version_without_build(version)
+        return range_from_interval(Interval { lower: lower, upper: version_successor(lower) })
+    }
+
+    @pure pub fn is_satisfiable(self) -> bool {
+        return self.intervals != ""
+    }
+
+    @pure pub fn contains(self, version: Version) -> bool {
+        let input = SemVerText.open(self.intervals)
+        let mut pos = 0
+        while pos < input.len {
+            let entry = read_interval(input, pos)
+            if version.compare(entry.interval.lower) < 0 { return false }
+            if before_upper(version, entry.interval.upper) { return true }
+            pos = entry.end
+        }
+        return false
+    }
+
+    @pure pub fn intersection(self, other: Range) -> Range {
+        let mut left = IntervalCursor.open(self)
+        let mut right = IntervalCursor.open(other)
+        let output = RangeBuffer.open()
+        defer output.close()
+        while true {
+            let a = left.entry orelse { break }
+            let b = right.entry orelse { break }
+            let overlap = intersect_intervals(a.interval, b.interval)
+            if before_upper(overlap.lower, overlap.upper) {
+                output.append(overlap)
+            }
+
+            if compare_uppers(a.interval.upper, b.interval.upper) <= 0 {
+                left = left.advance(a.end)
+            } else {
+                right = right.advance(b.end)
+            }
+        }
+        return output.range()
+    }
+
+    @pure pub fn union(self, other: Range) -> Range {
+        if !self.is_satisfiable() { return other }
+        if !other.is_satisfiable() { return self }
+        let mut left = IntervalCursor.open(self)
+        let mut right = IntervalCursor.open(other)
+        let output = RangeBuffer.open()
+        defer output.close()
+        let mut pending: Option[Interval] = None
+        while true {
+            let interval = if starts_first(left.entry, right.entry) {
+                let entry = left.entry orelse { break }
+                left = left.advance(entry.end)
+                entry.interval
+            } else {
+                let entry = right.entry orelse { break }
+                right = right.advance(entry.end)
+                entry.interval
+            }
+
+            match pending {
+                Some(previous) => {
+                    if compare_uppers(previous.upper, Some(interval.lower)) < 0 {
+                        output.append(previous)
+                        pending = Some(interval)
+                    } else if compare_uppers(previous.upper, interval.upper) < 0 {
+                        pending = Some(Interval { lower: previous.lower, upper: interval.upper })
+                    }
+                },
+                None => { pending = Some(interval) },
+            }
+        }
+        match pending {
+            Some(last) => { output.append(last) },
+            None => {},
+        }
+        return output.range()
+    }
+
+    @pure pub fn canonical(self) -> String {
+        if !self.is_satisfiable() { return "<0.0.0-0" }
+        let input = SemVerText.open(self.intervals)
+        let output = RangeBuffer.open()
+        defer output.close()
+        let mut pos = 0
+        while pos < input.len {
+            let entry = read_interval(input, pos)
+            if pos > 0 { output.push(" || ") }
+            output.push(format_interval(entry.interval))
+            pos = entry.end
+        }
+        return output.text()
+    }
+}
+
+struct IntervalEntry {
+    interval: Interval,
+    end: i64,
+}
+
+struct IntervalCursor {
+    input: SemVerText,
+    entry: Option[IntervalEntry],
+}
+
+impl IntervalCursor {
+    @pure fn open(range: Range) -> IntervalCursor {
+        let input = SemVerText.open(range.intervals)
+        return IntervalCursor { input: input, entry: None }.advance(0)
+    }
+
+    @pure fn advance(self, pos: i64) -> IntervalCursor {
+        let entry: Option[IntervalEntry] = if pos < self.input.len { Some(read_interval(self.input, pos)) } else { None }
+        return IntervalCursor { input: self.input, entry: entry }
+    }
+}
+
+struct RangeBuffer {
+    handle: i64,
+}
+
+impl RangeBuffer {
+    @pure fn open() -> RangeBuffer {
+        let handle = unsafe { keel_buf_new() }
+        assert_msg(handle != 0, "could not allocate a SemVer range buffer")
+        return RangeBuffer { handle: handle }
+    }
+
+    @pure fn push(self, text: String) {
+        let status = unsafe { keel_buf_push_str_r(self.handle, text) }
+        assert_msg(status == 0, "could not grow a SemVer range buffer")
+    }
+
+    @pure fn append(self, interval: Interval) {
+        self.push(interval.lower.to_string())
+        self.push(" ")
+        match interval.upper {
+            Some(end) => { self.push(end.to_string()) },
+            None => {},
+        }
+        self.push("\n")
+    }
+
+    @pure fn text(self) -> String {
+        return unsafe { keel_buf_as_str(self.handle) } ++ ""
+    }
+
+    @pure fn range(self) -> Range {
+        return Range { intervals: self.text() }
+    }
+
+    @pure fn close(self) {
+        unsafe { keel_buf_free(self.handle) }
+    }
+}
+
+@pure fn read_bound(input: SemVerText, start: i64, end: i64) -> Version {
+    return parse_version(input.slice(start, end)) catch |_| {
+        assert_msg(false, "invalid internal SemVer range boundary")
+        range_minimum()
+    }
+}
+
+@pure fn read_interval(input: SemVerText, start: i64) -> IntervalEntry {
+    let mut separator = start
+    while input.byte(separator) != 32 { separator += 1 }
+    let upper_start = separator + 1
+    let mut end = upper_start
+    while input.byte(end) != 10 { end += 1 }
+
+    let lower = read_bound(input, start, separator)
+    let upper: Option[Version] = if end == upper_start { None } else { Some(read_bound(input, upper_start, end)) }
+    return IntervalEntry { interval: Interval { lower: lower, upper: upper }, end: end + 1 }
+}
+
+@pure fn version_without_build(version: Version) -> Version {
+    return Version {
+        major: version.major, minor: version.minor, patch: version.patch, prerelease: version.prerelease, build: "",
+    }
+}
+
+@pure fn core_floor(major: i64, minor: i64, patch: i64) -> Version {
+    return Version { major: major, minor: minor, patch: patch, prerelease: "0", build: "" }
+}
+
+@pure fn range_minimum() -> Version {
+    return core_floor(0, 0, 0)
+}
+
+// Advance the selected component and clear the less significant components.
+// Carry at the representation limit so the upper bound never wraps.
+@pure fn next_core_floor(version: Version, components: i64) -> Option[Version] {
+    if components == 3 && version.patch < MAX_COMPONENT {
+        return Some(core_floor(version.major, version.minor, version.patch + 1))
+    }
+    if components >= 2 && version.minor < MAX_COMPONENT {
+        return Some(core_floor(version.major, version.minor + 1, 0))
+    }
+    if version.major < MAX_COMPONENT {
+        return Some(core_floor(version.major + 1, 0, 0))
+    }
+    return None
+}
+
+// Appending the smallest identifier gives the immediate successor of any
+// prerelease. A stable version is followed by the next core's first prerelease.
+@pure fn version_successor(version: Version) -> Option[Version] {
+    if version.prerelease == "" { return next_core_floor(version, 3) }
+    return Some(Version {
+        major: version.major, minor: version.minor, patch: version.patch,
+        prerelease: version.prerelease ++ ".0", build: "",
+    })
+}
+
+@pure fn before_upper(version: Version, upper: Option[Version]) -> bool {
+    return match upper {
+        Some(end) => version.compare(end) < 0,
+        None => true,
+    }
+}
+
+@pure fn compare_uppers(left: Option[Version], right: Option[Version]) -> i64 {
+    return match left {
+        Some(a) => match right {
+            Some(b) => a.compare(b),
+            None => -1,
+        },
+        None => match right {
+            Some(_) => 1,
+            None => 0,
+        },
+    }
+}
+
+@pure fn intersect_intervals(a: Interval, b: Interval) -> Interval {
+    let lower = if a.lower.compare(b.lower) < 0 { b.lower } else { a.lower }
+    let upper = if compare_uppers(a.upper, b.upper) < 0 { a.upper } else { b.upper }
+    return Interval { lower: lower, upper: upper }
+}
+
+@pure fn starts_first(left: Option[IntervalEntry], right: Option[IntervalEntry]) -> bool {
+    let b = right orelse { return true }
+    let a = left orelse { return false }
+    return a.interval.lower.compare(b.interval.lower) <= 0
+}
+
+@pure fn range_from_interval(interval: Interval) -> Range {
+    if !before_upper(interval.lower, interval.upper) { return Range.empty() }
+    let output = RangeBuffer.open()
+    defer output.close()
+    output.append(interval)
+    return output.range()
+}
+
+@pure fn format_interval(interval: Interval) -> String {
+    if compare_uppers(version_successor(interval.lower), interval.upper) == 0 {
+        return "=" ++ interval.lower.to_string()
+    }
+
+    let lower = if interval.lower.equals(range_minimum()) { "" } else { ">=" ++ interval.lower.to_string() }
+    return match interval.upper {
+        Some(end) => {
+            let upper = "<" ++ end.to_string()
+            if lower == "" { upper } else { lower ++ " " ++ upper }
+        },
+        None => if lower == "" { "*" } else { lower },
+    }
+}

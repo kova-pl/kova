@@ -1,0 +1,197 @@
+package std.semver.kernel
+
+@pure extern "c" fn keel_str_byte_len(s: String) -> i64
+@pure extern "c" fn keel_str_byte_at(s: String, index: i64) -> i64
+@pure extern "c" fn keel_str_slice_cstr(s: String, start: i64, end: i64) -> String
+
+const MAX_COMPONENT: i64 = 9223372036854775807
+
+pub enum SemVerError {
+    InvalidVersion,
+    Overflow,
+}
+
+pub struct Version {
+    major: i64,
+    minor: i64,
+    patch: i64,
+    prerelease: String,
+    build: String,
+}
+
+impl Version {
+    @pure pub fn major(self) -> i64 { return self.major }
+    @pure pub fn minor(self) -> i64 { return self.minor }
+    @pure pub fn patch(self) -> i64 { return self.patch }
+    @pure pub fn prerelease(self) -> String { return self.prerelease }
+    @pure pub fn build(self) -> String { return self.build }
+
+    @pure pub fn to_string(self) -> String {
+        let major = self.major
+        let minor = self.minor
+        let patch = self.patch
+        let core = f"{major}.{minor}.{patch}"
+        let precedence = if self.prerelease == "" { core } else { core ++ "-" ++ self.prerelease }
+        return if self.build == "" { precedence } else { precedence ++ "+" ++ self.build }
+    }
+
+    // Return -1, 0, or 1 in SemVer precedence order.
+    @pure pub fn compare(self, other: Version) -> i64 {
+        if self.major != other.major { return compare_i64(self.major, other.major) }
+        if self.minor != other.minor { return compare_i64(self.minor, other.minor) }
+        if self.patch != other.patch { return compare_i64(self.patch, other.patch) }
+        return compare_prerelease(self.prerelease, other.prerelease)
+    }
+
+    @pure pub fn equals(self, other: Version) -> bool {
+        return self.compare(other) == 0
+    }
+}
+
+struct SemVerText {
+    text: String,
+    len: i64,
+}
+
+impl SemVerText {
+    @pure fn open(text: String) -> SemVerText {
+        return SemVerText { text: text, len: unsafe { keel_str_byte_len(text) } }
+    }
+
+    @pure fn byte(self, at: i64) -> i64 {
+        return unsafe { keel_str_byte_at(self.text, at) }
+    }
+
+    @pure fn slice(self, start: i64, end: i64) -> String {
+        return unsafe { keel_str_slice_cstr(self.text, start, end) }
+    }
+}
+
+struct NumberScan {
+    value: i64,
+    end: i64,
+}
+
+struct IdentifierScan {
+    end: i64,
+    numeric: bool,
+}
+
+@pure fn is_digit(byte: i64) -> bool {
+    return byte >= 48 && byte <= 57
+}
+
+@pure fn is_identifier_byte(byte: i64) -> bool {
+    return is_digit(byte) || byte == 45 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+@pure fn scan_number(input: SemVerText, start: i64) -> Result[NumberScan, SemVerError] {
+    let first = input.byte(start)
+    if !is_digit(first) || (first == 48 && is_digit(input.byte(start + 1))) {
+        return Err(SemVerError.InvalidVersion)
+    }
+
+    let mut value = first - 48
+    let mut pos = start + 1
+    while is_digit(input.byte(pos)) {
+        let digit = input.byte(pos) - 48
+        if value > (MAX_COMPONENT - digit) / 10 { return Err(SemVerError.Overflow) }
+        value = value * 10 + digit
+        pos += 1
+    }
+    return Ok(NumberScan { value: value, end: pos })
+}
+
+@pure fn scan_identifier(input: SemVerText, start: i64) -> IdentifierScan {
+    let mut pos = start
+    let mut numeric = true
+    while is_identifier_byte(input.byte(pos)) {
+        numeric = numeric && is_digit(input.byte(pos))
+        pos += 1
+    }
+    return IdentifierScan { end: pos, numeric: numeric }
+}
+
+@pure fn scan_identifiers(input: SemVerText, start: i64, prerelease: bool) -> Result[i64, SemVerError] {
+    let mut pos = start
+    while true {
+        let identifier = scan_identifier(input, pos)
+        if identifier.end == pos ||
+            (prerelease && identifier.numeric && identifier.end - pos > 1 && input.byte(pos) == 48) {
+            return Err(SemVerError.InvalidVersion)
+        }
+        if input.byte(identifier.end) != 46 { return Ok(identifier.end) }
+        pos = identifier.end + 1
+    }
+    return Err(SemVerError.InvalidVersion)
+}
+
+@pure pub fn parse_version(text: String) -> Result[Version, SemVerError] {
+    let input = SemVerText.open(text)
+    let major = try scan_number(input, 0)
+    if input.byte(major.end) != 46 { return Err(SemVerError.InvalidVersion) }
+    let minor = try scan_number(input, major.end + 1)
+    if input.byte(minor.end) != 46 { return Err(SemVerError.InvalidVersion) }
+    let patch = try scan_number(input, minor.end + 1)
+    return finish_version(input, major.value, minor.value, patch)
+}
+
+@pure fn finish_version(input: SemVerText, major: i64, minor: i64, patch: NumberScan) -> Result[Version, SemVerError] {
+    let mut pos = patch.end
+    let mut prerelease = ""
+    let mut build = ""
+    if input.byte(pos) == 45 {
+        let start = pos + 1
+        pos = try scan_identifiers(input, start, true)
+        prerelease = input.slice(start, pos)
+    }
+    if input.byte(pos) == 43 {
+        let start = pos + 1
+        pos = try scan_identifiers(input, start, false)
+        build = input.slice(start, pos)
+    }
+    if pos != input.len { return Err(SemVerError.InvalidVersion) }
+
+    return Ok(Version {
+        major: major, minor: minor, patch: patch.value, prerelease: prerelease, build: build,
+    })
+}
+
+@pure fn compare_i64(left: i64, right: i64) -> i64 {
+    if left < right { return -1 }
+    if left > right { return 1 }
+    return 0
+}
+
+@pure fn compare_prerelease(left: String, right: String) -> i64 {
+    if left == right { return 0 }
+    if left == "" { return 1 }
+    if right == "" { return -1 }
+
+    let lhs = SemVerText.open(left)
+    let rhs = SemVerText.open(right)
+    let mut lpos = 0
+    let mut rpos = 0
+    while lpos < lhs.len && rpos < rhs.len {
+        let a = scan_identifier(lhs, lpos)
+        let b = scan_identifier(rhs, rpos)
+        if a.numeric != b.numeric { return if a.numeric { -1 } else { 1 } }
+
+        // Numeric identifiers have no leading zeroes, so length compares
+        // magnitudes without conversion or overflow.
+        let length_order = compare_i64(a.end - lpos, b.end - rpos)
+        if a.numeric && length_order != 0 { return length_order }
+        while lpos < a.end && rpos < b.end {
+            let order = compare_i64(lhs.byte(lpos), rhs.byte(rpos))
+            if order != 0 { return order }
+            lpos += 1
+            rpos += 1
+        }
+        if length_order != 0 { return length_order }
+        lpos += 1
+        rpos += 1
+    }
+    if lpos < lhs.len { return 1 }
+    if rpos < rhs.len { return -1 }
+    return 0
+}
