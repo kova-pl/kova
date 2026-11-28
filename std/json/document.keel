@@ -241,22 +241,36 @@ fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
     return JsonNumber { end: pos, integer: integer, error: "" }
 }
 
+struct JsonInteger {
+    value: i64,
+    // On overflow, the offset of the failing digit is encoded as -offset - 1.
+    end: i64,
+}
+
 // Accumulate in the negative range so INT64_MIN never needs negating.
-fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+fn json_integer_prefix(source: JsonInput, start: i64, end: i64) -> JsonInteger {
     let mut pos = start
     let negative = source.byte(pos) == 45
     if negative { pos += 1 }
     let last_digit = if negative { 8 } else { 7 }
     let mut value = 0
     while pos < end {
-        let digit = source.byte(pos) - 48
+        let byte = source.byte(pos)
+        if !is_digit(byte) { break }
+        let digit = byte - 48
         if value < -922337203685477580 || (value == -922337203685477580 && digit > last_digit) {
-            return Err(pos)
+            return JsonInteger { value: 0, end: -pos - 1 }
         }
         value = value * 10 - digit
         pos += 1
     }
-    return Ok(if negative { value } else { -value })
+    return JsonInteger { value: if negative { value } else { -value }, end: pos }
+}
+
+fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+    let integer = json_integer_prefix(source, start, end)
+    if integer.end < 0 { return Err(-integer.end - 1) }
+    return Ok(integer.value)
 }
 
 fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[JsonData, JsonPathError] {
