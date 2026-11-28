@@ -140,10 +140,12 @@ normalized to UTC.
 ```
 
 Downloads and imports write to `<root>/.staging/.fetch-*.part` first. A commit
-flushes the file, checks the SHA-256 digest, and atomically renames it with
-`os.replace`. A mismatch, exception, or interrupted fetch removes only the
-staging file and cannot expose partial bytes at the committed content address.
-Committed objects are verified again on every read and replay.
+flushes and re-hashes the staging file itself, checks that it still matches the
+writer's stream, and atomically renames it with `os.replace`. The committed
+object is verified again and rolled back if publication changed it. A mismatch,
+exception, or interrupted fetch removes only the staging file and cannot expose
+partial bytes at the committed content address. Committed objects are verified
+again on every read and replay.
 
 `CacheMissingError.code == "cache_missing"` and
 `CacheCorruptError.code == "cache_corrupt"` distinguish absent and tampered

@@ -43,6 +43,29 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(self.cache.read(first.digest), b"idempotent")
 
+    def test_commit_rejects_staging_bytes_changed_after_write(self) -> None:
+        data = b"accepted artifact bytes"
+        expected = sha256_bytes(data)
+        writer = self.cache.atomic_writer(expected)
+        writer.write(data)
+        writer._handle.flush()
+        writer.temporary_path.write_bytes(b"tampered staging bytes")
+        with self.assertRaises(ArtifactDigestMismatchError) as raised:
+            writer.commit()
+        self.assertEqual(raised.exception.code, "artifact_digest_mismatch")
+        self.assertFalse(self.cache.has(expected))
+        self.assertEqual(self.cache.staging_files(), ())
+
+    def test_commit_rejects_changed_staging_when_digest_was_inferred(self) -> None:
+        writer = self.cache.atomic_writer()
+        writer.write(b"accepted artifact bytes")
+        writer._handle.flush()
+        writer.temporary_path.write_bytes(b"tampered staging bytes")
+        with self.assertRaises(ArtifactDigestMismatchError):
+            writer.commit()
+        self.assertEqual(self.cache.verify_all(), ())
+        self.assertEqual(self.cache.staging_files(), ())
+
     def test_expected_digest_mismatch_never_commits(self) -> None:
         expected = sha256_bytes(b"expected")
         with self.assertRaises(ArtifactDigestMismatchError) as raised:

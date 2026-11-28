@@ -200,5 +200,52 @@ class MalformedLockTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "missing_lock_target")
 
 
+class DeepGraphTests(unittest.TestCase):
+    def test_deep_acyclic_graph_parses_without_recursion(self) -> None:
+        count = 1500
+        packages = []
+        for index in range(count):
+            name = f"p{index:04d}"
+            dependencies = []
+            if index + 1 < count:
+                dependencies.append(
+                    {"name": f"p{index + 1:04d}", "version": "1.0.0"}
+                )
+            packages.append(
+                {
+                    "dependencies": dependencies,
+                    "name": name,
+                    "source": {
+                        "artifact_digest": "sha256:" + hashlib.sha256(
+                            name.encode("utf-8")
+                        ).hexdigest(),
+                        "kind": "tarball",
+                        "signature_key_id": support.KEY_ID,
+                        "url": f"https://pkg.kovar.dev/{name}-1.0.0.tar.zst",
+                    },
+                    "version": "1.0.0",
+                }
+            )
+        body = {
+            "format": "kovar.registry.lock/v1",
+            "packages": packages,
+        }
+        document = {
+            **body,
+            "digest": "sha256:" + hashlib.sha256(
+                canonical_json_bytes(body)
+            ).hexdigest(),
+        }
+        lockfile = parse_lockfile(
+            json.dumps(document),
+            require_signatures=False,
+        )
+        self.assertEqual(len(lockfile.packages), count)
+        self.assertEqual(
+            lockfile.package("p0000").dependencies,
+            (DependencyEdge("p0001", "1.0.0"),),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

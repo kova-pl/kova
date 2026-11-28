@@ -1375,7 +1375,7 @@ def verify_index(
                 )
                 signed = True
 
-    if require_all and signed:
+    if require_all:
         missing = sorted(
             f"{package.name}@{package.version}"
             for package in canonical.packages
