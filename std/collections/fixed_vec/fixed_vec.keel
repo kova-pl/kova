@@ -28,25 +28,39 @@ comptime fn check_inline_element[T]() -> Result[bool, String] {
 
 // Binding a copy of a borrowed slot makes Kovar check copyability at
 // specialization, including when a slot arrives through an array index.
-@no_alloc
+@pure @no_alloc
 fn copy_slot[T](slot: Option[T]) -> Option[T] {
     let copy = slot
     return move copy
 }
 
-@unique
+pub enum CapErr {
+    Full,
+}
+
+// Uniqueness follows the element type through the inline slots.
 pub struct FixedVec[T, const N: usize] {
     slots: [N]Option[T],
     len: i64,
     drop_element: fn(T) -> void,
 }
 
+impl[T] FixedVec[T, 8] {
+    // The compiler currently requires a literal array-repeat count. Other
+    // capacities use with_slots to provide their inline storage.
+    @pure @no_alloc
+    pub fn new() -> FixedVec[T, 8] {
+        let _copyable = copy_slot[T](None)
+        return FixedVec[T, 8].with_slots([None; 8], |value: T| {})
+    }
+}
+
 impl[T, const N: usize] FixedVec[T, N] {
     // Supply [None; <capacity>] (or [] for zero capacity). Kovar currently
     // requires a literal repeat count. Each empty slot contains no live T.
     // The callback consumes each element that the vector discards.
-    @no_alloc
-    pub fn new(move slots: [N]Option[T], drop_element: fn(T) -> void) -> FixedVec[T, N] {
+    @pure @no_alloc
+    pub fn with_slots(move slots: [N]Option[T], drop_element: fn(T) -> void) -> FixedVec[T, N] {
         let _inline = comptime check_inline_element[T]()
         let mut index = 0
         while index < (N as i64) {
@@ -58,13 +72,20 @@ impl[T, const N: usize] FixedVec[T, N] {
         return FixedVec[T, N] { slots: move slots, len: 0, drop_element: drop_element }
     }
 
-    @no_alloc pub fn len(self) -> i64 { return self.len }
+    @pure @no_alloc pub fn len(self) -> i64 { return self.len }
 
-    @no_alloc pub fn capacity(self) -> i64 { return N as i64 }
+    @pure @no_alloc pub fn capacity(self) -> i64 { return N as i64 }
+
+    @pure @no_alloc
+    pub fn try_push(mut self, value: T) -> Result[void, CapErr] {
+        let copy = value
+        self.try_push_owned(move copy) catch { return Err(CapErr.Full) }
+        return Ok()
+    }
 
     // An Err returns the rejected element to its caller.
-    @no_alloc
-    pub fn try_push(mut self, move value: T) -> Result[void, T] {
+    @pure @no_alloc
+    pub fn try_push_owned(mut self, move value: T) -> Result[void, T] {
         if self.len == self.capacity() { return Err(move value) }
         self.slots[self.len] = Some(move value)
         self.len += 1
@@ -73,7 +94,7 @@ impl[T, const N: usize] FixedVec[T, N] {
 
     @no_alloc
     pub fn push(mut self, move value: T) -> Result[void, T] {
-        return self.try_push(move value)
+        return self.try_push_owned(move value)
     }
 
     @no_alloc
