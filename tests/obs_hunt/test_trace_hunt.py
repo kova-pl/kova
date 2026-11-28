@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -406,6 +408,13 @@ def trace(*events, complete=True):
 
 
 class ConcurrencyTests(unittest.TestCase):
+    def test_legacy_predictive_deadlock_demo_is_compatible(self):
+        from scripts.obs_hunt.run_all_demos import run_suite_2_predictive_deadlock
+        with redirect_stdout(io.StringIO()) as output:
+            run_suite_2_predictive_deadlock()
+        self.assertIn("PREDICTED DEADLOCK FOUND", output.getvalue())
+        self.assertIn("UNSAT (0 false positives)", output.getvalue())
+
     def test_timestamp_permutation_and_matching_channel_receive(self):
         path = FIXTURES / "structured_trace.jsonl"
         original = load_trace(path, "std.obs.Logger")

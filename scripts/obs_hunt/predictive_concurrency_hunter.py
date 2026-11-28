@@ -663,9 +663,15 @@ class PredictedAsyncToctou:
     witness_schedule: list[tuple[int, int, str, int, int]]
 
 
-def _prototype_trace(records):
-    """Adapt the original synthetic demo records to the bounded model."""
-    events, first = [], {}
+def _prototype_trace(records, *, infer_lock_requests=False):
+    """Adapt the original synthetic demo records to the bounded model.
+
+    The legacy demo predates explicit lock-request events. For compatibility,
+    its lock-order fixtures may infer a blocked attempt immediately before an
+    acquisition made while the task already holds another lock. This inference
+    is confined to the prototype adapter; TraceV1 itself remains evidence-only.
+    """
+    events, first, held_by_task = [], {}, defaultdict(set)
     for record in sorted(records, key=lambda item: item.seq_idx):
         name = record.event_kind.name.lower()
         task = f"task:{record.entity_id}@{record.generation}"
@@ -673,8 +679,20 @@ def _prototype_trace(records):
         domain = "lock" if name in _LOCK else "handle"
         obj = f"{domain}:{record.target_id}@{record.target_gen}" if name in _LOCK | _READ | _WRITE else None
         kind = name if name in _SUPPORTED else "note"
-        events.append({"id": str(record.seq_idx), "task": task, "seq": record.seq_idx,
+        seq = record.seq_idx * 2
+        if (infer_lock_requests and name == "lock_acquire"
+                and held_by_task[task] and obj not in held_by_task[task]):
+            events.append({
+                "id": f"{record.seq_idx}:request", "task": task, "seq": seq - 1,
+                "kind": "lock_request", "object": obj, "peer": None,
+                "source": f"site:{record.site_id}",
+            })
+        events.append({"id": str(record.seq_idx), "task": task, "seq": seq,
                        "kind": kind, "object": obj, "peer": None, "source": f"site:{record.site_id}"})
+        if kind == "lock_acquire":
+            held_by_task[task].add(obj)
+        elif kind == "lock_release":
+            held_by_task[task].discard(obj)
     complete = True
     for record in records:
         if record.event_kind == KeelObsEventKind.TASK_SPAWN:
@@ -691,9 +709,9 @@ def _prototype_schedule(result, records):
     by_id = {str(record.seq_idx): record for record in records}
     schedule = []
     for step, event in enumerate(result["evidence"]["witness"]["events"]):
-        record = by_id[event["id"]]
-        kind = record.event_kind.name
-        if record.event_kind == KeelObsEventKind.LOCK_REQUEST:
+        record = by_id[event["id"].split(":", 1)[0]]
+        kind = event["kind"].upper()
+        if event["kind"] in _REQUEST:
             kind += " [BLOCKS]"
         schedule.append((step, record.entity_id, kind, record.target_id, record.site_id))
     return schedule
@@ -703,14 +721,14 @@ def predict_lock_deadlocks_z3(events: list[KeelObsEventRec]) -> list[PredictedDe
     """Return confirmed two-task deadlock witnesses for prototype fixtures."""
     records = {str(record.seq_idx): record for record in events}
     deadlocks = []
-    for report in hunt_concurrency(_prototype_trace(events)):
+    for report in hunt_concurrency(_prototype_trace(events, infer_lock_requests=True)):
         result = report["result"]
         if result["reason"] != "reachable_blocked_state":
             continue
         edges = result["evidence"]["candidate"]["lock_order"]
         if len(edges) != 2:
             continue
-        first, second = (records[edge["attempt"]] for edge in edges)
+        first, second = (records[edge["attempt"].split(":", 1)[0]] for edge in edges)
         deadlocks.append(PredictedDeadlock(
             first.entity_id, second.entity_id, second.target_id, first.target_id, first.site_id,
             first.target_id, second.target_id, second.site_id, _prototype_schedule(result, events),
