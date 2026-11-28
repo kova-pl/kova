@@ -51,3 +51,51 @@ class SchemaTests(unittest.TestCase):
                 validator.validate(
                     {**request, "resource": {**request["resource"], "port": 443}}
                 )
+
+    def test_grant_denies_validate_actions_and_selectors_for_their_domain(self):
+        validator = self.validator("grant.schema.json")
+        grant = {
+            "schema": authority.GRANT_SCHEMA,
+            "id": "domain-denies",
+            "boundaries": ["mcp_test"],
+            "allow": {},
+        }
+        selectors = {
+            "paths": ["/workspace/**"],
+            "hosts": ["api.kavar.dev"],
+            "cidrs": ["203.0.113.0/24"],
+            "ports": [443],
+            "programs": ["git"],
+            "keys": ["HOME"],
+        }
+        rules = {
+            "fs": (["read", "write"], ("paths",)),
+            "net": (["connect", "listen", "resolve"], ("hosts", "cidrs", "ports")),
+            "proc": (["spawn"], ("programs",)),
+            "env": (["read"], ("keys",)),
+        }
+        all_actions = {action for actions, _ in rules.values() for action in actions}
+        for domain, (actions, fields) in rules.items():
+            rule = {
+                "domain": domain,
+                "actions": actions,
+                **{field: selectors[field] for field in fields},
+            }
+            with self.subTest(domain=domain):
+                valid = {**grant, "deny": [rule]}
+                validator.validate(valid)
+                authority.Grant.from_dict(valid)
+            for action in sorted(all_actions.difference(actions)):
+                with self.subTest(domain=domain, foreign_action=action):
+                    invalid = {**grant, "deny": [{**rule, "actions": [*actions, action]}]}
+                    with self.assertRaises(ValidationError):
+                        validator.validate(invalid)
+                    with self.assertRaises(authority.AuthorityError):
+                        authority.Grant.from_dict(invalid)
+            for field in sorted(selectors.keys() - fields):
+                with self.subTest(domain=domain, foreign_selector=field):
+                    invalid = {**grant, "deny": [{**rule, field: selectors[field]}]}
+                    with self.assertRaises(ValidationError):
+                        validator.validate(invalid)
+                    with self.assertRaises(authority.AuthorityError):
+                        authority.Grant.from_dict(invalid)
