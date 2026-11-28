@@ -31,11 +31,26 @@ struct FakeNode {
     target: String,
     denied: bool,
     mount: bool,
+    removed: bool,
+}
+
+struct FakeFileHandle {
+    node_index: i64,
+    readable: bool,
+    writable: bool,
+    closed: bool,
+}
+
+struct FakeDirHandle {
+    node_index: i64,
+    closed: bool,
 }
 
 struct FakeFs {
     caps: FsCapabilities,
     nodes: Vec[FakeNode],
+    file_handles: Vec[FakeFileHandle],
+    dir_handles: Vec[FakeDirHandle],
 }
 
 fn fake_empty_bytes() -> ByteBuffer {
@@ -66,6 +81,7 @@ fn fake_node(path: String, kind: FileKind, target: String) -> FakeNode {
         target: target,
         denied: false,
         mount: false,
+        removed: false,
     }
 }
 
@@ -77,6 +93,7 @@ fn fake_file(path: String, content: String) -> FakeNode {
         target: "",
         denied: false,
         mount: false,
+        removed: false,
     }
 }
 
@@ -115,20 +132,30 @@ fn fake_nodes() -> Vec[FakeNode] {
 }
 
 fn fake_fs(caps: FsCapabilities) -> FakeFs {
-    return FakeFs { caps: caps, nodes: fake_nodes() }
+    return FakeFs {
+        caps: caps,
+        nodes: fake_nodes(),
+        file_handles: Vec[FakeFileHandle].create(),
+        dir_handles: Vec[FakeDirHandle].create(),
+    }
 }
 
 impl FakeFs {
     fn destroy(self) -> void {
+        let nodes = self.nodes
+        let file_handles = self.file_handles
+        let dir_handles = self.dir_handles
         let mut index = 0
-        while index < self.nodes.len() {
-            match self.nodes.get(index) {
+        while index < nodes.len() {
+            match nodes.get(index) {
                 Some(node) => node.data.destroy(),
                 None => {},
             }
             index += 1
         }
-        self.nodes.destroy()
+        file_handles.destroy()
+        dir_handles.destroy()
+        nodes.destroy()
     }
 }
 
@@ -139,7 +166,7 @@ fn fake_find(fs: FakeFs, path: String) -> Option[i64] {
             Some(value) => value,
             None => { return None },
         }
-        if node.path == path {
+        if !node.removed && node.path == path {
             return Some(index)
         }
         index += 1
@@ -274,36 +301,94 @@ fn fake_walk(
     return Err(FsError.NotFound)
 }
 
-fn fake_file_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
+fn fake_file_handle_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
     let token = file.token()
     if token <= 0 {
         return Err(FsError.InvalidHandle)
     }
     let index = token - 1
-    let node = match fs.nodes.get(index) {
+    let handle = match fs.file_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Err(FsError.Closed)
+    }
+    return Ok(index)
+}
+
+fn fake_file_node_index(
+    fs: FakeFs,
+    file: File,
+    require_read: bool,
+    require_write: bool,
+) -> Result[i64, FsError] {
+    let handle_index = try fake_file_handle_index(fs, file)
+    let handle = match fs.file_handles.get(handle_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if require_read && !handle.readable {
+        return Err(FsError.PermissionDenied)
+    }
+    if require_write && !handle.writable {
+        return Err(FsError.PermissionDenied)
+    }
+    let node = match fs.nodes.get(handle.node_index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
     if node.kind != FileKind.File {
         return Err(FsError.NotAFile)
     }
-    return Ok(index)
+    return Ok(handle.node_index)
 }
 
-fn fake_dir_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
+fn fake_dir_handle_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
     let token = dir.token()
     if token <= 0 {
         return Err(FsError.InvalidHandle)
     }
     let index = token - 1
-    let node = match fs.nodes.get(index) {
+    let handle = match fs.dir_handles.get(index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    if handle.closed {
+        return Err(FsError.Closed)
+    }
+    return Ok(index)
+}
+
+fn fake_dir_node_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
+    let handle_index = try fake_dir_handle_index(fs, dir)
+    let handle = match fs.dir_handles.get(handle_index) {
+        Some(value) => value,
+        None => { return Err(FsError.InvalidHandle) },
+    }
+    let node = match fs.nodes.get(handle.node_index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
     if node.kind != FileKind.Directory {
         return Err(FsError.NotADirectory)
     }
-    return Ok(index)
+    return Ok(handle.node_index)
+}
+
+fn fake_rewrite_path(path: String, source: String, destination: String) -> Option[String] {
+    let view = PathView.posix(path)
+    if !view.starts_with(PathView.posix(source)) {
+        return None
+    }
+    let relative = match view.strip_prefix(PathView.posix(source)) {
+        Some(value) => value.as_str(),
+        None => { return None },
+    }
+    if relative == "" {
+        return Some(destination)
+    }
+    return Some(destination ++ "/" ++ relative)
 }
 
 fn fake_offset(offset: u64) -> Result[i64, FsError] {
@@ -374,7 +459,13 @@ impl Fs for FakeFs {
                 index = self.nodes.len() - 1
             },
         }
-        return Ok(File.from_token(index + 1))
+        self.file_handles.push(FakeFileHandle {
+            node_index: index,
+            readable: options.read,
+            writable: options.write,
+            closed: false,
+        })
+        return Ok(File.from_token(self.file_handles.len()))
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
@@ -390,7 +481,11 @@ impl Fs for FakeFs {
         if node.kind != FileKind.Directory {
             return Err(FsError.NotADirectory)
         }
-        return Ok(Dir.from_token(index + 1))
+        self.dir_handles.push(FakeDirHandle {
+            node_index: index,
+            closed: false,
+        })
+        return Ok(Dir.from_token(self.dir_handles.len()))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
@@ -400,7 +495,7 @@ impl Fs for FakeFs {
         if max_entries < 0 {
             return Err(FsError.InvalidOptions)
         }
-        let dir_index = try fake_dir_index(self, dir)
+        let dir_index = try fake_dir_node_index(self, dir)
         let directory = match self.nodes.get(dir_index) {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
@@ -412,7 +507,8 @@ impl Fs for FakeFs {
                 Some(value) => value,
                 None => { break },
             }
-            if node.path != "." && fake_parent_path(node.path) == directory.path {
+            if !node.removed && node.path != "." &&
+            fake_parent_path(node.path) == directory.path {
                 entries.push(DirEntry {
                     name: fake_child_name(node.path),
                     kind: node.kind,
@@ -486,7 +582,12 @@ impl Fs for FakeFs {
         if node.kind != FileKind.File {
             return Err(FsError.NotAFile)
         }
-        let _ = self.nodes.remove(index)
+        let mut node = match self.nodes.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        node.removed = true
+        self.nodes.set(index, node)
         return Ok(void)
     }
 
@@ -515,12 +616,18 @@ impl Fs for FakeFs {
                 Some(value) => value,
                 None => { break },
             }
-            if candidate.path != relative && fake_parent_path(candidate.path) == relative {
+            if !candidate.removed && candidate.path != relative &&
+            fake_parent_path(candidate.path) == relative {
                 return Err(FsError.DirectoryNotEmpty)
             }
             child += 1
         }
-        let _ = self.nodes.remove(index)
+        let mut node = match self.nodes.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        node.removed = true
+        self.nodes.set(index, node)
         return Ok(void)
     }
 
@@ -537,7 +644,7 @@ impl Fs for FakeFs {
             Some(_) => { return Err(FsError.AlreadyExists) },
             None => {},
         }
-        let index = try fake_walk(self, source, false)
+        let _ = try fake_walk(self, source, false)
         let parent_path = fake_parent_path(destination)
         let parent_index = try fake_walk(self, parent_path, false)
         let parent = match self.nodes.get(parent_index) {
@@ -547,12 +654,23 @@ impl Fs for FakeFs {
         if parent.kind != FileKind.Directory {
             return Err(FsError.NotADirectory)
         }
-        let mut node = match self.nodes.get(index) {
-            Some(value) => value,
-            None => { return Err(FsError.InvalidHandle) },
+        let mut cursor = 0
+        while cursor < self.nodes.len() {
+            let mut node = match self.nodes.get(cursor) {
+                Some(value) => value,
+                None => { return Err(FsError.InvalidHandle) },
+            }
+            if !node.removed {
+                match fake_rewrite_path(node.path, source, destination) {
+                    Some(value) => {
+                        node.path = value
+                        self.nodes.set(cursor, node)
+                    },
+                    None => {},
+                }
+            }
+            cursor += 1
         }
-        node.path = destination
-        self.nodes.set(index, node)
         return Ok(void)
     }
 
@@ -568,7 +686,7 @@ impl Fs for FakeFs {
         if max_bytes < 0 {
             return Err(FsError.InvalidOptions)
         }
-        let index = try fake_file_index(self, file)
+        let index = try fake_file_node_index(self, file, true, false)
         let start = try fake_offset(offset)
         let node = match self.nodes.get(index) {
             Some(value) => value,
@@ -597,7 +715,7 @@ impl Fs for FakeFs {
         if !self.caps.write_at {
             return Err(FsError.Unsupported)
         }
-        let index = try fake_file_index(self, file)
+        let index = try fake_file_node_index(self, file, false, true)
         let start = try fake_offset(offset)
         let size = data.len()
         let end = match start.checked_add(size) {
@@ -643,17 +761,51 @@ impl Fs for FakeFs {
         if !self.caps.sync_file {
             return Err(FsError.Unsupported)
         }
-        let _ = try fake_file_index(self, file)
+        let _ = try fake_file_node_index(self, file, false, false)
+        return Ok(void)
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        if !self.caps.sync_dir {
+            return Err(FsError.Unsupported)
+        }
+        let _ = try fake_dir_node_index(self, dir)
         return Ok(void)
     }
 
     pub fn close_file(self, file: File) -> Result[void, FsError] {
-        let _ = try fake_file_index(self, file)
+        let token = file.token()
+        if token <= 0 {
+            return Err(FsError.InvalidHandle)
+        }
+        let index = token - 1
+        let mut handle = match self.file_handles.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        handle.closed = true
+        self.file_handles.set(index, handle)
         return Ok(void)
     }
 
     pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
-        let _ = try fake_dir_index(self, dir)
+        let token = dir.token()
+        if token <= 0 {
+            return Err(FsError.InvalidHandle)
+        }
+        let index = token - 1
+        let mut handle = match self.dir_handles.get(index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        if handle.closed {
+            return Ok(void)
+        }
+        handle.closed = true
+        self.dir_handles.set(index, handle)
         return Ok(void)
     }
 }
@@ -788,11 +940,21 @@ fn dynamic_entry_names(fs: dyn Fs, path: String, max_entries: i64) -> Result[Str
     return Ok(names)
 }
 
+fn dynamic_sync_dir(fs: dyn Fs, path: String) -> Result[void, FsError] {
+    let dir = try fs.open_dir(PathView.posix(path))
+    defer fs.close_dir(dir) catch |_| {}
+    return fs.sync_dir(dir)
+}
+
 fn check_capability_discovery() -> void {
     let read_only = FsCapabilities.read_only()
     assert_eq(read_only.is_read_only(), true)
     assert_eq(read_only.is_writable(), false)
     assert_eq(read_only.supports(FsOperation.Open), true)
+    assert_eq(read_only.supports_open(OpenOptions.read_only()), true)
+    assert_eq(read_only.supports_open(OpenOptions.read_write()), false)
+    assert_eq(read_only.supports_open(OpenOptions.write_only()), false)
+    assert_eq(read_only.supports_open(OpenOptions.create_new()), false)
     assert_eq(read_only.supports(FsOperation.ReadDir), true)
     assert_eq(read_only.supports(FsOperation.ReadAt), true)
     assert_eq(read_only.supports(FsOperation.WriteAt), false)
@@ -800,8 +962,17 @@ fn check_capability_discovery() -> void {
     let read_write = FsCapabilities.read_write()
     assert_eq(read_write.is_read_only(), false)
     assert_eq(read_write.is_writable(), true)
+    assert_eq(read_write.supports_open(OpenOptions.read_only()), true)
+    assert_eq(read_write.supports_open(OpenOptions.read_write()), true)
+    assert_eq(read_write.supports_open(OpenOptions.write_only()), true)
     assert_eq(read_write.supports(FsOperation.WriteAt), true)
     assert_eq(read_write.supports(FsOperation.CreateDir), true)
+
+    let mut read_only_opens = FsCapabilities.read_write()
+    read_only_opens.open_write = false
+    assert_eq(read_only_opens.supports(FsOperation.Open), true)
+    assert_eq(read_only_opens.supports_open(OpenOptions.read_only()), true)
+    assert_eq(read_only_opens.supports_open(OpenOptions.read_write()), false)
 
     let mut no_positional = FsCapabilities.read_write()
     no_positional.write_at = false
@@ -820,6 +991,7 @@ fn check_object_safe_dispatch() -> void {
     let text = expect_text(dynamic_entry_names(backend, "data", 16))
     assert_eq(text, "a.txt|b.txt|nested|link-up")
     expect_bytes_text(dynamic_read(backend, "alpha.txt", 4), "0123")
+    expect_void(dynamic_sync_dir(backend, "data"))
     backend.destroy()
 }
 
@@ -845,6 +1017,8 @@ fn check_read_dir() -> void {
     expect_void(entries.close())
     expect_error(entries.next(), FsError.Closed)
     expect_void(entries.close())
+    expect_void(backend.close_dir(dir))
+    expect_error(backend.read_dir(dir, 16), FsError.Closed)
     expect_void(backend.close_dir(dir))
 
     let empty = expect_dir(backend.open_dir(PathView.posix("empty")))
@@ -892,13 +1066,16 @@ fn check_positional_io() -> void {
     assert_eq(hole.at(3) orelse 0, 66)
 
     expect_void(backend.sync_file(file))
-    expect_void(backend.close_file(file))
-    expect_error(backend.read_at(File.from_token(0), 0, 8), FsError.InvalidHandle)
     expect_error(backend.read_at(file, 0, -1), FsError.InvalidOptions)
     expect_error(
         backend.read_at(file, (9223372036854775807 as u64) + 1, 1),
         FsError.InvalidOffset,
     )
+    expect_void(backend.close_file(file))
+    expect_error(backend.read_at(file, 0, 8), FsError.Closed)
+    expect_error(backend.write_at(file, 0, patch), FsError.Closed)
+    expect_void(backend.close_file(file))
+    expect_error(backend.read_at(File.from_token(0), 0, 8), FsError.InvalidHandle)
     backend.destroy()
 
     let read_only = fake_fs(FsCapabilities.read_only())
@@ -927,6 +1104,78 @@ fn check_positional_io() -> void {
     expect_error(no_positional.write_at(no_pos_file, 0, denied), FsError.Unsupported)
     expect_void(no_positional.close_file(no_pos_file))
     no_positional.destroy()
+}
+
+fn check_handle_semantics() -> void {
+    let backend = fake_fs(FsCapabilities.read_write())
+    let stable = expect_file(
+        backend.open(PathView.posix("data/a.txt"), OpenOptions.read_write()),
+    )
+    expect_void(backend.remove_file(PathView.posix("alpha.txt")))
+    expect_bytes_text(backend.read_at(stable, 0, 2), "aa")
+    let replacement = fake_bytes("zz")
+    defer replacement.destroy()
+    assert_eq(expect_i64(backend.write_at(stable, 0, replacement)), 2)
+    expect_bytes_text(backend.read_at(stable, 0, 2), "zz")
+    expect_void(backend.close_file(stable))
+    expect_error(backend.read_at(stable, 0, 2), FsError.Closed)
+    expect_error(backend.write_at(stable, 0, replacement), FsError.Closed)
+
+    let read_only_handle = expect_file(
+        backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
+    )
+    expect_bytes_text(backend.read_at(read_only_handle, 0, 2), "zz")
+    expect_error(
+        backend.write_at(read_only_handle, 0, replacement),
+        FsError.PermissionDenied,
+    )
+    expect_void(backend.close_file(read_only_handle))
+
+    let write_only_handle = expect_file(
+        backend.open(PathView.posix("data/a.txt"), OpenOptions.write_only()),
+    )
+    expect_error(
+        backend.read_at(write_only_handle, 0, 2),
+        FsError.PermissionDenied,
+    )
+    assert_eq(expect_i64(backend.write_at(write_only_handle, 0, replacement)), 2)
+    expect_void(backend.close_file(write_only_handle))
+    backend.destroy()
+
+    let dir_backend = fake_fs(FsCapabilities.read_write())
+    let dir = expect_dir(dir_backend.open_dir(PathView.posix("data")))
+    expect_void(dir_backend.close_dir(dir))
+    expect_error(dir_backend.read_dir(dir, 16), FsError.Closed)
+    expect_void(dir_backend.close_dir(dir))
+    dir_backend.destroy()
+}
+
+fn check_directory_rename() -> void {
+    let backend = fake_fs(FsCapabilities.read_write())
+    let before = expect_file(
+        backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
+    )
+    expect_void(
+        backend.rename(PathView.posix("data"), PathView.posix("moved")),
+    )
+    expect_bytes_text(backend.read_at(before, 0, 2), "aa")
+    expect_void(backend.close_file(before))
+    expect_error(backend.open_dir(PathView.posix("data")), FsError.NotFound)
+    expect_error(
+        backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    let names = expect_text(dynamic_entry_names(backend, "moved", 16))
+    assert_eq(names, "a.txt|b.txt|nested|link-up")
+    let child = expect_file(
+        backend.open(
+            PathView.posix("moved/nested/c.txt"),
+            OpenOptions.read_only(),
+        ),
+    )
+    expect_bytes_text(backend.read_at(child, 0, 2), "cc")
+    expect_void(backend.close_file(child))
+    backend.destroy()
 }
 
 fn check_confinement() -> void {
@@ -1027,6 +1276,8 @@ fn main() -> i64 {
     check_object_safe_dispatch()
     check_read_dir()
     check_positional_io()
+    check_handle_semantics()
+    check_directory_rename()
     check_confinement()
     check_open_options()
     println("dwu-037 fs capability PASS")
