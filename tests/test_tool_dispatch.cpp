@@ -385,6 +385,40 @@ void test_path_discovery(const fs::path& compiler) {
     check(record.arguments == std::vector<std::string>{"from-path"}, "forward PATH arguments");
 }
 
+void test_symlink_parent_execution(const fs::path& compiler) {
+#if defined(_WIN32)
+    (void)compiler;
+#else
+    TempDirectory temp("symlink");
+    const auto base = temp.path();
+    const auto resolved_dir = base / "real";
+    const auto lexical_decoy = base / mock_tool_filename("demo");
+    const auto resolved_mock =
+        copy_executable(self_executable, resolved_dir / mock_tool_filename("demo"));
+    copy_executable(self_executable, lexical_decoy);
+
+    std::error_code error;
+    const auto link_target = resolved_dir / "jump";
+    fs::create_directories(link_target, error);
+    check(!error, "create symlink target: " + error.message());
+    const auto link = base / "link";
+    fs::create_directory_symlink(link_target, link, error);
+    check(!error, "create directory symlink: " + error.message());
+
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.set((link / "..").string());
+    MockEnvironment mock_environment(base / "record.txt", 37);
+
+    const auto result = run_command(compiler, {"demo", "symlink-parent"});
+    check(result.status == 37, "execute the checked symlink/.. tool: " + result.err);
+    const auto record = read_mock_record(base / "record.txt");
+    check_same_path(record.argv0, resolved_mock,
+                    "execute the resolved symlink/.. candidate, not the lexical path");
+    check(record.arguments == std::vector<std::string>{"symlink-parent"},
+          "forward arguments through a symlink/.. search directory");
+#endif
+}
+
 void test_missing_tool(const fs::path& compiler) {
     TempDirectory temp("missing");
     const auto empty = temp.path() / "empty";
@@ -459,6 +493,7 @@ int main(int argc, char** argv) {
     test_tool_path_lists(compiler);
     test_sibling_discovery(compiler);
     test_path_discovery(compiler);
+    test_symlink_parent_execution(compiler);
     test_missing_tool(compiler);
     test_unsafe_names_are_rejected(compiler);
     test_unknown_flag_compatibility(compiler);

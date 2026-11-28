@@ -112,9 +112,12 @@ inline std::string quote_windows_argument(std::string_view argument) {
 inline std::optional<std::filesystem::path> canonical_candidate(
     const std::filesystem::path& candidate) {
     std::error_code error;
+    auto resolved = std::filesystem::canonical(candidate, error);
+    if (!error) return resolved;
+    error.clear();
     auto absolute = std::filesystem::absolute(candidate, error);
     if (error) return candidate;
-    return absolute.lexically_normal();
+    return absolute;
 }
 
 }  // namespace tool_dispatch_detail
