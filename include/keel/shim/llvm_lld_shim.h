@@ -44,6 +44,9 @@ int64_t keel_llvm_compile_ll_to_obj_in_process(const char* ll_ptr, size_t ll_len
 // this thread.
 const char* keel_llvm_describe_target(const char* triple);
 
+// Returns 1 when a target can run on the host and 0 otherwise.
+int64_t keel_llvm_is_host_target(const char* triple);
+
 /* Bridge entry for native position-independent IR using the specified host target. */
 int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
                                      char* error, size_t capacity);

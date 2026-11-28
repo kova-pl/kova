@@ -140,6 +140,10 @@ void test_target_description() {
             "missing little-endian native target description");
     const std::string_view wasm = keel_llvm_describe_target("wasm32-unknown-unknown");
     require(wasm.starts_with("wasm32-unknown-unknown 32 e"), "incorrect wasm32 data layout");
+    require(std::string_view(keel_llvm_describe_target("wasm32-wasip2")).starts_with("wasm32-unknown-wasip2 32 e"),
+            "WASI Preview 2 alias selected the wrong target");
+    require(keel_llvm_is_host_target("") == 1 && keel_llvm_is_host_target("wasm32-wasip2") == 0,
+            "incorrect host target compatibility");
     require(std::string_view(keel_llvm_describe_target("invalid-unknown-unknown")).empty(),
             "unsupported target returned a description");
     require(host == keel_llvm_describe_target(nullptr), "target query failed to recover");

@@ -222,14 +222,21 @@ int64_t validate_config(const char* ll_ptr, const KeelLlvmCompileConfig* cfg, co
     return 0;
 }
 
-}  // namespace
-
-const char* keel_llvm_describe_target(const char* triple) {
+llvm::Triple describe_triple(const char* triple) {
     const bool use_host = !triple || !*triple;
-    llvm::Triple target(llvm::Triple::normalize(use_host ? llvm::sys::getDefaultTargetTriple() : triple));
+    const auto name = use_host ? llvm::sys::getDefaultTargetTriple() :
+        std::strcmp(triple, "wasm32-wasip2") == 0 ? "wasm32-unknown-wasip2" : triple;
+    llvm::Triple target(llvm::Triple::normalize(name));
 #ifdef KEEL_MACOS_PROGRAM_MIN_VERSION
     if (use_host) target.setOSName("macosx" KEEL_MACOS_PROGRAM_MIN_VERSION);
 #endif
+    return target;
+}
+
+}  // namespace
+
+const char* keel_llvm_describe_target(const char* triple) {
+    const auto target = describe_triple(triple);
     thread_local std::string description;
     std::string diagnostic;
     const KeelLlvmCompileConfig cfg{.version = KEEL_LLVM_COMPILE_CONFIG_VERSION, .pic = 1};
@@ -241,6 +248,20 @@ const char* keel_llvm_describe_target(const char* triple) {
         description.clear();
     }
     return description.c_str();
+}
+
+int64_t keel_llvm_is_host_target(const char* triple) {
+    const auto requested = describe_triple(triple);
+    const auto host = describe_triple(nullptr);
+    const auto desktop_darwin = [](const llvm::Triple& target) {
+        return target.getOS() == llvm::Triple::Darwin || target.getOS() == llvm::Triple::MacOSX;
+    };
+    return requested.getArch() == host.getArch() &&
+        (requested.getOS() == host.getOS() || (desktop_darwin(requested) && desktop_darwin(host))) &&
+        (requested.getEnvironment() == llvm::Triple::UnknownEnvironment ||
+         requested.getEnvironment() == host.getEnvironment()) &&
+        (requested.getObjectFormat() == llvm::Triple::UnknownObjectFormat ||
+         requested.getObjectFormat() == host.getObjectFormat());
 }
 
 int64_t keel_llvm_compile_ll_to_obj_in_process(const char* ll_ptr, size_t ll_len,
