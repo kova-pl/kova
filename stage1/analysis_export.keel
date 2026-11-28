@@ -8,8 +8,7 @@ import snapshot_forms
 import target_layout
 import bmeta
 import bridge_codegen
-
-extern "c" fn keel_host_write_analysis(path: String, text: String) -> i64
+import build_cache_file
 
 const ANALYSIS_CALL: i64 = 1
 const ANALYSIS_WHILE: i64 = 2
@@ -1298,14 +1297,14 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: String,
     return functions
 }
 
-fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String, version: String) -> bool {
+fn analysis_document(st: CompilerState, kir: String, path: String, selection: String, version: String) -> String {
     let prefix = "@referenced-contracts:"
     let limit_contracts = str_starts_with(selection, prefix)
     let filter = if limit_contracts { str_slice(selection, str_len(prefix), str_len(selection)) } else { selection }
     let target = llvm_kir_target(svec_get(st.target_config, 3))
     if str_eq(target.triple, "") {
         report_error(st, "E0917", path, 1, 1, "analysis export needs a supported target")
-        return false
+        return ""
     }
     let pointer = i64_text(target.pointer_bits / 8)
     let little = str_starts_with(target.data_layout, "e")
@@ -1388,7 +1387,7 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String
         i += 1
     }
     let referenced = if limit_contracts { analysis_referenced_packages(st, index, roots) } else { 0 }
-    let document = "{\"schema\":\"keel.analysis.v1\",\"compiler_version\":" ++ bmeta_quote(version) ++
+    return "{\"schema\":\"keel.analysis.v1\",\"compiler_version\":" ++ bmeta_quote(version) ++
         ",\"target_triple\":" ++ bmeta_quote(target.triple) ++ ",\"pointer_bytes\":" ++ pointer ++
         ",\"byte_order\":" ++ bmeta_quote(if little { "little" } else { "big" }) ++
         ",\"sources\":" ++ analysis_sources(st, index, filter) ++ ",\"packages\":" ++ analysis_packages(st, index, referenced) ++
@@ -1396,7 +1395,12 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String
         "],\"type_aliases\":" ++ aliases ++ ",\"functions\":[" ++ bmeta_join(functions, ",") ++
         "],\"symbols\":[" ++ bmeta_join(symbols, ",") ++
         "],\"synthetic_types\":[" ++ bmeta_join(shapes, ",") ++ "]}\n"
-    if unsafe { keel_host_write_analysis(path, document) } != 0 {
+}
+
+fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String, version: String) -> bool {
+    let document = analysis_document(st, kir, path, selection, version)
+    if str_eq(document, "") { return false }
+    if !str_eq(build_publish_text(path, document, false), "") {
         report_error(st, "E0917", path, 1, 1, "failed to write analysis export")
         return false
     }

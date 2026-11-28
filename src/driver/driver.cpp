@@ -4123,12 +4123,18 @@ extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t sour
 }
 
 #if defined(_MSC_VER)
+extern "C" const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*);
 extern "C" const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*);
 extern "C" const char* keel_missing_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*) {
     return nullptr;
 }
+#pragma comment(linker, "/alternatename:keel_stage1_analysis_document=keel_missing_stage1_check_analysis")
 #pragma comment(linker, "/alternatename:keel_stage1_check_analysis=keel_missing_stage1_check_analysis")
 #else
+extern "C" __attribute__((weak))
+const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*) {
+    return nullptr;
+}
 extern "C" __attribute__((weak))
 const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*) {
     return nullptr;
@@ -4292,17 +4298,24 @@ private:
             keel_chunk_mgr_create(std::numeric_limits<int64_t>::max()), keel_chunk_mgr_dispose);
         if (!arena) throw std::bad_alloc();
         struct Scope {
-            Scope(keel_chunk_mgr_t* arena, std::string& buffer) {
-                keel_mem_push(arena);
-                analysis_worker_document = &buffer;
-            }
-            ~Scope() {
-                analysis_worker_document = nullptr;
-                keel_mem_pop();
-            }
-        } scope(arena.get(), document);
+            explicit Scope(keel_chunk_mgr_t* arena) { keel_mem_push(arena); }
+            ~Scope() { keel_mem_pop(); }
+        } scope(arena.get());
+        const auto* path = output.empty() ? entry.c_str() : output.c_str();
+        if (const auto* result = keel_stage1_analysis_document(entry.c_str(), project, target.c_str(),
+                                                               filter.c_str(), path)) {
+            if (!std::string_view(result).starts_with("{\"schema\":\"keel.analysis.v1\",")) return result;
+            document.assign(result);
+            return {};
+        }
+
+        // The KIR seed still exports the callback-based worker entry point.
+        struct LegacyOutput {
+            explicit LegacyOutput(std::string& buffer) { analysis_worker_document = &buffer; }
+            ~LegacyOutput() { analysis_worker_document = nullptr; }
+        } legacy_output(document);
         const auto* diagnostics = keel_stage1_check_analysis(entry.c_str(), project, target.c_str(),
-            filter.c_str(), output.empty() ? entry.c_str() : output.c_str());
+                                                              filter.c_str(), path);
         if (!diagnostics) throw std::runtime_error("analysis worker requires the Stage-1 compiler");
         return diagnostics;
     }
