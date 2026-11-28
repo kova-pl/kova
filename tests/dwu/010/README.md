@@ -40,5 +40,7 @@ dwu-010 tzdb transitions PASS
   gap-boundary reporting
 - Zone links, chained links, the 4,096-link limit, alias lookup, and
   sorted alias metadata
+- Read-only zone type and transition accessors that cannot invalidate
+  the model digest
 - Duplicate zones, malformed TZif, invalid names/versions, link cycles,
   unsupported TZif versions, and unknown-zone rejection

@@ -130,17 +130,17 @@ fn check_same_model(left: Tzdb, right: Tzdb) -> void {
         expect_str(left_zone.name, right_zone.name, "zone order")
         expect_str(left_zone.posix_tz, right_zone.posix_tz, "POSIX footer")
         expect_i64(left_zone.initial_type, right_zone.initial_type, "initial type")
-        expect_i64(left_zone.types.len(), right_zone.types.len(), "type count")
-        expect_i64(left_zone.transitions.len(), right_zone.transitions.len(),
+        expect_i64(left_zone.type_count(), right_zone.type_count(), "type count")
+        expect_i64(left_zone.transition_count(), right_zone.transition_count(),
             "transition count",
         )
         let mut type_index = 0
-        while type_index < left_zone.types.len() {
-            let left_type = left_zone.types.get(type_index) orelse {
+        while type_index < left_zone.type_count() {
+            let left_type = left_zone.type_at(type_index) orelse {
                 fail("missing left type")
                 return
             }
-            let right_type = right_zone.types.get(type_index) orelse {
+            let right_type = right_zone.type_at(type_index) orelse {
                 fail("missing right type")
                 return
             }
@@ -150,12 +150,12 @@ fn check_same_model(left: Tzdb, right: Tzdb) -> void {
             type_index += 1
         }
         let mut transition_index = 0
-        while transition_index < left_zone.transitions.len() {
-            let left_transition = left_zone.transitions.get(transition_index) orelse {
+        while transition_index < left_zone.transition_count() {
+            let left_transition = left_zone.transition_at(transition_index) orelse {
                 fail("missing left transition")
                 return
             }
-            let right_transition = right_zone.transitions.get(transition_index) orelse {
+            let right_transition = right_zone.transition_at(transition_index) orelse {
                 fail("missing right transition")
                 return
             }
@@ -218,8 +218,8 @@ fn check_transition_tables(db: Tzdb) -> void {
         }
         let mut previous: i64 = 0
         let mut transition_index = 0
-        while transition_index < zone.transitions.len() {
-            let transition = zone.transitions.get(transition_index) orelse {
+        while transition_index < zone.transition_count() {
+            let transition = zone.transition_at(transition_index) orelse {
                 fail("missing transition for scan")
                 return
             }
@@ -230,7 +230,7 @@ fn check_transition_tables(db: Tzdb) -> void {
             }
             previous = transition.at_unix_secs
             expect_bool(transition.type_index >= 0 &&
-                transition.type_index < zone.types.len(), true,
+                transition.type_index < zone.type_count(), true,
                 "transition type range " ++ zone.name,
             )
             transition_index += 1
@@ -242,13 +242,46 @@ fn check_transition_tables(db: Tzdb) -> void {
         fail("missing New York zone")
         return
     }
-    expect_i64(ny.types.len(), 6, "New York type count")
-    let lmt = ny.types.get(0) orelse {
+    expect_i64(ny.type_count(), 6, "New York type count")
+    let lmt = ny.type_at(0) orelse {
         fail("missing LMT type")
         return
     }
     expect_i64(lmt.utc_offset, -17762, "New York LMT offset")
     expect_str(lmt.abbreviation, "LMT", "New York LMT abbreviation")
+}
+
+fn check_read_only_zone_tables(db: Tzdb) -> void {
+    let zone = db.zone_by_name("America/New_York") orelse {
+        fail("missing zone for read-only check")
+        return
+    }
+    let digest = db.digest
+    let mut info = zone.type_at(0) orelse {
+        fail("missing type for read-only check")
+        return
+    }
+    info.utc_offset = 12345
+    let mut transition = zone.transition_at(0) orelse {
+        fail("missing transition for read-only check")
+        return
+    }
+    transition.at_unix_secs = 0
+    transition.type_index = 0
+    expect_str(db.digest, digest, "digest after zone accessor copies")
+    expect_i64((zone.type_at(0) orelse {
+        fail("missing type after read-only check")
+        return
+    }).utc_offset, -17762, "type table after accessor copy",
+    )
+    expect_i64((zone.transition_at(0) orelse {
+        fail("missing transition after read-only check")
+        return
+    }).at_unix_secs, -2717650800, "transition table after accessor copy",
+    )
+    expect_offset(db, "America/New_York", -2717650801, -17762, false, "LMT",
+        "offset after zone accessor copies",
+    )
 }
 
 fn expect_offset(db: Tzdb, zone: String, unix_secs: i64, expected: i64,
@@ -1352,6 +1385,7 @@ fn main() -> i64 {
     expect_i64(db.digest.len, 64, "SHA-256 digest width")
     check_same_model(db, reverse_db)
     check_transition_tables(db)
+    check_read_only_zone_tables(db)
     check_offsets(db)
     check_local_resolution(db)
     check_links(db)
