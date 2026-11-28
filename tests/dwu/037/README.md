@@ -31,14 +31,17 @@ dirty_files=0
 
 ## Vector Coverage
 
-- Object-safe `dyn Fs` dispatch through open, directory iteration, and
-  positional read paths
+- Object-safe `dyn Fs` dispatch through open, directory iteration, positional
+  read, and directory sync paths
 - Bounded `ReadDir` iteration, exhaustion, close idempotence, closed-iterator
   errors, empty directories, and over-limit rejection
 - Offset-based read and write without a shared cursor, short reads, zero-length
-  I/O, writes beyond EOF with zero-filled holes, and invalid offsets
+  I/O, writes beyond EOF with zero-filled holes, invalid offsets, closed
+  handles, and per-handle read/write rights
 - Capability discovery for read-only, writable, and non-positional backends,
-  including explicit `Unsupported` and `ReadOnly` failures
+  including exact `supports_open(options)` admission and explicit
+  `Unsupported` and `ReadOnly` failures
+- Stable handles across unrelated removals and nonempty directory renames
 - Rooted confinement rejection for absolute paths, parent components,
   embedded NULs, wrong path styles, symlinks, mount crossings, denied nodes,
   and non-directory traversal
