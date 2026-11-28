@@ -8,12 +8,14 @@ occurs.
 ## Compilation
 
 `TzifInput` binds a canonical zone name to a raw TZif file. `ZoneLink`
-adds an IANA alias. `compile_tzdb(version, inputs, links)` validates both
+adds an IANA alias. `compile_tzdb(tzdb_version, inputs, links)` validates both
 32-bit and 64-bit TZif headers, leap-record extents, transition ordering,
 type indices, abbreviations, and the newline-delimited POSIX footer.
 
-Zones and links are canonicalized before hashing, so input order does not
-affect either digest. `source_digest` covers the versioned raw inputs;
+The explicit `Tzdb.tzdb_version` is retained alongside the matching
+`Tzdb.version` field. Zones and links are canonicalized before hashing,
+so input order does not affect either digest. `source_digest` covers the
+versioned raw inputs;
 `digest` covers the normalized model (zone names, types, transitions, and
 resolved link aliases).
 
