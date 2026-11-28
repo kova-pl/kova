@@ -1156,14 +1156,16 @@ fn check_handle_lifecycle(mut last_issuer: i64) -> void {
     let router = expect_mount(MountFs.create(707))
     expect_void(router.mount(PathView.posix("m"), backend))
 
-    let mut previous_file = 0
+    let mut previous_file = File.from_token(0)
     let mut file_iteration = 0
     while file_iteration < 256 {
         let file = expect_file(
             router.open(PathView.posix("m/file.txt"), OpenOptions.read_only()),
         )
-        assert_msg(file.token() < previous_file, "file tokens must not be reused")
-        previous_file = file.token()
+        if file_iteration > 0 {
+            expect_error(router.read_at(previous_file, 0, 8), FsError.Closed)
+        }
+        previous_file = file
         assert_eq(router.live_file_handle_count(), 1)
         expect_void(router.close_file(file))
         assert_eq(router.live_file_handle_count(), 0)
@@ -1172,12 +1174,14 @@ fn check_handle_lifecycle(mut last_issuer: i64) -> void {
         file_iteration += 1
     }
 
-    let mut previous_dir = 0
+    let mut previous_dir = Dir.from_token(0)
     let mut dir_iteration = 0
     while dir_iteration < 256 {
         let dir = expect_dir(router.open_dir(PathView.posix("m/directory")))
-        assert_msg(dir.token() < previous_dir, "directory tokens must not be reused")
-        previous_dir = dir.token()
+        if dir_iteration > 0 {
+            expect_error(router.read_dir(previous_dir, 4), FsError.Closed)
+        }
+        previous_dir = dir
         assert_eq(router.live_dir_handle_count(), 1)
         expect_void(router.close_dir(dir))
         assert_eq(router.live_dir_handle_count(), 0)
@@ -1286,7 +1290,7 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
     let router = expect_mount(MountFs.create(710))
     expect_void(router.mount(PathView.posix("one"), first))
     expect_void(router.mount(PathView.posix("two"), second))
-    let other = expect_mount(MountFs.create(711))
+    let other = expect_mount(MountFs.create(710))
     expect_void(other.mount(PathView.posix("one"), first))
 
     let one = expect_file(
@@ -1299,6 +1303,10 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
         other.open(PathView.posix("one/file.txt"), OpenOptions.read_only()),
     )
     assert_msg(one.token() != two.token(), "mounted handles must have distinct slots")
+    assert_msg(
+        one.token() != foreign.token(),
+        "router instances must use distinct handle tags",
+    )
     assert_msg(one.token() < 0 && two.token() < 0, "router handles must use the wrapper domain")
     expect_error(other.read_at(one, 0, 8), FsError.InvalidHandle)
     expect_error(other.close_file(one), FsError.InvalidHandle)
@@ -1322,8 +1330,8 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
         dir_one.token() < 0 && dir_two.token() < 0,
         "router dirs must use the wrapper domain",
     )
-    expect_error(router.close_file(File.from_routed_token(dir_one.token())), FsError.InvalidHandle)
-    expect_error(router.close_dir(Dir.from_routed_token(two.token())), FsError.InvalidHandle)
+    expect_error(router.close_file(File.from_token(dir_one.token())), FsError.InvalidHandle)
+    expect_error(router.close_dir(Dir.from_token(two.token())), FsError.InvalidHandle)
     expect_error(other.read_dir(dir_one, 4), FsError.InvalidHandle)
     expect_void(router.close_dir(dir_one))
     expect_error(router.read_dir(dir_one, 4), FsError.Closed)
@@ -1359,14 +1367,17 @@ fn check_raw_handle_collisions(mut last_issuer: i64) -> void {
     let dir = expect_dir(router.open_dir(PathView.posix(".")))
 
     let mut child = fake_fs(mut last_issuer, FsCapabilities.read_write())
-    child.file_token_base = file.token() - 1
-    child.dir_token_base = dir.token() - 1
+    // Preserve the real handle's kind and ID while forging a different tag.
+    let forged_file_token = file.token() ^ (1 << 62)
+    let forged_dir_token = dir.token() ^ (1 << 62)
+    child.file_token_base = forged_file_token - 1
+    child.dir_token_base = forged_dir_token - 1
     child.add_file("file.txt", "negative child token")
     expect_void(router.mount(PathView.posix("child"), child))
     let raw_file = expect_file(child.open(file_path, OpenOptions.read_only()))
     let raw_dir = expect_dir(child.open_dir(PathView.posix(".")))
-    assert_eq(raw_file.token(), file.token())
-    assert_eq(raw_dir.token(), dir.token())
+    assert_eq(raw_file.token(), forged_file_token)
+    assert_eq(raw_dir.token(), forged_dir_token)
     expect_error(router.sync_file(raw_file), FsError.InvalidHandle)
     expect_error(router.sync_dir(raw_dir), FsError.InvalidHandle)
     expect_error(router.close_file(raw_file), FsError.InvalidHandle)

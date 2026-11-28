@@ -6,9 +6,9 @@ the intended Kovar source name is `mount.kova`.
 
 ## Routing Contract
 
-`MountFs.create(issuer)` creates a router whose handles are bound to that
-positive issuer. Choose an issuer distinct from other router instances and
-register child capabilities with `mount`, `mount_read_only`, or
+`MountFs.create(issuer)` creates a router with a private random handle tag.
+It accepts a positive issuer below `2^31` for API compatibility, and router
+instances may share an issuer. Register child capabilities with `mount`, `mount_read_only`, or
 `mount_with_access`. Register one optional root fallback with `mount_root` or
 `mount_root_read_only`.
 
@@ -30,10 +30,12 @@ Without a matching mount or root fallback, routing returns `FsError.NotFound`.
 
 `File` and `Dir` values returned by the router are wrapper-issued handles. Each
 one records its owning mount and delegates only to that mount's child handle.
-Router handles encode their issuer, kind, and ID as a negative `i64`. Mounted
-backends can use any `i64` for their own opaque tokens, so another `MountFs` can
-serve as a child. Pass each handle to the filesystem that issued it. A token
-with the wrong router issuer or handle kind fails with `FsError.InvalidHandle`.
+Router tokens encode a private router tag, kind, and ID as a negative
+`i64`. Mounted backends can use any `i64` for their own opaque tokens, so another
+`MountFs` can serve as a child. Pass each handle to the filesystem that issued
+it. An invalid authentication tag or handle kind returns
+`FsError.InvalidHandle`. Keep issued tokens private because a caller that knows
+the exact `i64` can reconstruct the handle.
 
 Handle IDs are issued monotonically and only live records are stored. Closing
 removes a record. A later operation on that token fails with `FsError.Closed`,
