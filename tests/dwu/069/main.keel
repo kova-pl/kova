@@ -1129,6 +1129,50 @@ fn check_arena_snapshot_cleanup() -> void {
     )
 }
 
+fn check_mixed_scope_replay(fs: SimFs) -> void {
+    let file = expect_file(fs.open(PathView.posix("data"), OpenOptions.create_new()))
+    let payload = filled_bytes(65, 128)
+    assert_eq(expect_i64(fs.write_at(file, 0, payload)), 128)
+    payload.destroy()
+
+    let inner = ArenaMgr.create(65536)
+    with (mem: inner) {
+        expect_void(fs.flush())
+    }
+    let flush_step = fs.current_step()
+    inner.destroy()
+
+    let replayed = expect_sim(fs.crash_and_replay(8145, flush_step, 0))
+    let bytes = read_whole(replayed, "data", 128)
+    assert_eq(bytes.len(), 128)
+    verify_fill(bytes, 0, 128, 65)
+    bytes.destroy()
+    replayed.destroy()
+
+    // Sync also reads the live node's durable bytes that flush replaced.
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+}
+
+fn check_mixed_scope_snapshot_cleanup() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let fs = expect_sim(SimFs.create(8145))
+    check_mixed_scope_replay(fs)
+    fs.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+
+    let outer = ArenaMgr.create(65536)
+    with (mem: outer) {
+        let scoped = expect_sim(SimFs.create_with_issuer(8146, FsCapabilities.read_write(), 43))
+        check_mixed_scope_replay(scoped)
+    }
+    outer.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+}
+
 fn check_create_snapshot_failure() -> void {
     let handles = unsafe { keel_rt_audit_live_handles() }
     // Allow the root and the filesystem and image vectors to allocate.
@@ -1246,6 +1290,7 @@ fn check_flush_snapshot_failure() -> void {
 
 fn main() -> i64 {
     check_arena_snapshot_cleanup()
+    check_mixed_scope_snapshot_cleanup()
     check_create_snapshot_failure()
     check_sync_file_snapshot_failure()
     check_sync_dir_snapshot_failure()
