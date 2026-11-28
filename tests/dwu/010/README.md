@@ -31,6 +31,7 @@ dwu-010 tzdb transitions PASS
 - UTC and fixed-offset lookups, including the low signed-`i64` boundary
 - New York spring gaps and fall folds in 2024
 - POSIX-footer gaps and folds in 2040, beyond the stored 64-bit table
+- POSIX resolution at both supported civil-year endpoints
 - Permanent DST across coincident end/start boundaries
 - A gap lookup following an `i64::MIN` table transition
 - Berlin DST and Lord Howe's thirty-minute adjustment

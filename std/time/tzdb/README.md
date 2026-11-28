@@ -39,8 +39,8 @@ Coincident DST end/start pairs are collapsed so all-year DST remains in
 effect across the year boundary.
 Gap scans are restricted to the query's possible UTC instants, so extreme
 table entries cannot overflow otherwise unrelated civil resolutions.
-Civil resolution accepts years `-9999..9999`; the POSIX evaluator uses
-adjacent-year expansion up to year `10000`.
+Civil resolution accepts years `-9999..9999`; the POSIX evaluator covers
+the adjacent UTC years `-10000..10000`.
 
 `Tzdb`, `Zone.transitions`, and `Zone.types` are shared handles. Destroy
 only the owning `Tzdb` once, after all lookups are complete.
