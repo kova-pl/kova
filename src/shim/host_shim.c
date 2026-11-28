@@ -28,6 +28,7 @@
 #include <windows.h>
 #include <direct.h>
 #include <io.h>
+#include <wchar.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -54,6 +55,10 @@ static void set_error_detail(const char* context, const char* detail) {
 }
 
 #if defined(_WIN32)
+static int ascii_letter(int c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
 static void set_windows_error_code(const char* context, DWORD code) {
     wchar_t wide[256];
     char utf8[768];
@@ -436,6 +441,32 @@ int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
 #endif
 }
 
+#if defined(_WIN32)
+static const wchar_t* windows_final_path(const wchar_t* extended, wchar_t ordinary[MAX_PATH]) {
+    if (wcsncmp(extended, L"\\\\?\\", 4) != 0) return extended;
+    const wchar_t* path = extended + 4;
+    size_t length = wcslen(path);
+    if (_wcsnicmp(path, L"UNC\\", 4) == 0) {
+        path += 4;
+        length -= 4;
+        if (length + 2 >= MAX_PATH) return extended;
+        ordinary[0] = ordinary[1] = L'\\';
+        wmemcpy(ordinary + 2, path, length + 1);
+    } else {
+        if (length < 3 || !ascii_letter(path[0]) || path[1] != L':' || path[2] != L'\\' ||
+            length >= MAX_PATH) {
+            return extended;
+        }
+        wmemcpy(ordinary, path, length + 1);
+    }
+
+    /* Ordinary Win32 paths undergo normalization, including DOS device-name handling. */
+    wchar_t normalized[MAX_PATH];
+    DWORD size = GetFullPathNameW(ordinary, MAX_PATH, normalized, NULL);
+    return size && size < MAX_PATH && wcscmp(ordinary, normalized) == 0 ? ordinary : extended;
+}
+#endif
+
 int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* out_len) {
     if (!path || !*path) {
         set_error_detail("realpath", "invalid path");
@@ -446,39 +477,37 @@ int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* 
     if (!wide) return -1;
     HANDLE handle = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    free(wide);
     if (handle == INVALID_HANDLE_VALUE) {
         set_windows_error("realpath");
+        free(wide);
         return -1;
     }
-    DWORD needed = GetFinalPathNameByHandleW(handle, NULL, 0,
-                                             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    wchar_t* resolved = needed ? malloc(((size_t)needed + 1) * sizeof(*resolved)) : NULL;
-    if (!resolved ||
-        GetFinalPathNameByHandleW(handle, resolved, needed + 1,
-                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) > needed) {
+    free(wide);
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD capacity = GetFinalPathNameByHandleW(handle, NULL, 0, flags);
+    if (!capacity) {
         set_windows_error("realpath");
+        CloseHandle(handle);
+        return -1;
+    }
+    wchar_t* resolved = malloc((size_t)capacity * sizeof(*resolved));
+    if (!resolved) {
+        set_error_detail("realpath", "out of memory");
+        CloseHandle(handle);
+        return -1;
+    }
+    DWORD length = GetFinalPathNameByHandleW(handle, resolved, capacity, flags);
+    if (!length || length >= capacity) {
+        if (!length) set_windows_error("realpath");
+        else set_error_detail("realpath", "path changed while resolving the handle");
         CloseHandle(handle);
         free(resolved);
         return -1;
     }
     CloseHandle(handle);
-    wchar_t* normalized = resolved;
-    if (wcsncmp(resolved, L"\\\\?\\UNC\\", 8) == 0) {
-        size_t length = wcslen(resolved + 8);
-        normalized = malloc((length + 3) * sizeof(*normalized));
-        if (normalized) {
-            normalized[0] = L'\\';
-            normalized[1] = L'\\';
-            memcpy(normalized + 2, resolved + 8, (length + 1) * sizeof(*normalized));
-        }
-    } else if (wcsncmp(resolved, L"\\\\?\\", 4) == 0 ||
-               wcsncmp(resolved, L"\\??\\", 4) == 0) {
-        normalized = resolved + 4;
-    }
-    char* utf8 = normalized ? narrow_utf8(normalized, "realpath") : NULL;
+    wchar_t ordinary[MAX_PATH];
+    char* utf8 = narrow_utf8(windows_final_path(resolved, ordinary), "realpath");
     int64_t result = utf8 ? copy_string_out(utf8, buf, cap, out_len, "realpath") : -1;
-    if (normalized != resolved) free(normalized);
     free(resolved);
     free(utf8);
     return result;
@@ -674,10 +703,6 @@ static int unc_root_is_directory(const char* path) {
 }
 
 static int path_separator(char c) { return c == '/' || c == '\\'; }
-
-static int ascii_letter(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
 
 static int ascii_equal_ignoring_case(char left, char right) {
     if (left >= 'A' && left <= 'Z') left = (char)(left - 'A' + 'a');

@@ -311,6 +311,70 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
 }
 #else
+static void check_realpath_reopens(const char* path, int needs_prefix) {
+    int64_t file = keel_host_open(path, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
+                                            KEEL_HOST_OPEN_EXCLUSIVE,
+                                  0);
+    check(file >= 0, "realpath test creates a file using its extended path");
+    if (file < 0) return;
+    check(keel_host_write(file, "data", 4) == 4, "realpath test writes the file");
+    check(keel_host_close(file) == 0, "realpath test closes the file");
+
+    char resolved[1600];
+    uint64_t length;
+    int found = keel_host_realpath(path, resolved, sizeof(resolved), &length) == 0;
+    check(found, "realpath resolves the extended path");
+    if (found) {
+        check(length == strlen(resolved), "extended realpath reports its length");
+        if (needs_prefix) {
+            check(strncmp(resolved, "\\\\?\\", 4) == 0, "long realpath preserves the prefix");
+        }
+        file = keel_host_open(resolved, KEEL_HOST_OPEN_READ, 0);
+        check(file >= 0, "open accepts the result of realpath");
+        if (file >= 0) {
+            char data[8];
+            check(read_all(file, data, sizeof(data)) == 4 && strcmp(data, "data") == 0,
+                  "the reopened path refers to the original file");
+            check(keel_host_close(file) == 0, "realpath test closes the reopened file");
+        }
+    }
+    check(keel_host_unlink(path) == 0, "realpath test removes its file");
+}
+
+static void test_extended_realpath(const char* root) {
+    char extended_root[1100];
+    int unc = strncmp(root, "\\\\", 2) == 0;
+    int length = snprintf(extended_root, sizeof(extended_root), "%s%s",
+                          unc ? "\\\\?\\UNC\\" : "\\\\?\\", unc ? root + 2 : root);
+    check(length > 0 && (size_t)length < sizeof(extended_root),
+          "realpath test constructs the extended path prefix");
+    if (length <= 0 || (size_t)length >= sizeof(extended_root)) return;
+    for (char* at = extended_root; *at; ++at) {
+        if (*at == '/') *at = '\\';
+    }
+
+    char exact_file[1120];
+    snprintf(exact_file, sizeof(exact_file), "%s\\trailing-dot.", extended_root);
+    check_realpath_reopens(exact_file, 0);
+
+    char component[161];
+    memset(component, 'x', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+    char outer[1280];
+    char inner[1450];
+    char long_file[1470];
+    snprintf(outer, sizeof(outer), "%s\\%s", extended_root, component);
+    snprintf(inner, sizeof(inner), "%s\\%s", outer, component);
+    snprintf(long_file, sizeof(long_file), "%s\\long-file", inner);
+    int created = keel_host_mkdir_p(inner) == 0;
+    check(created, "realpath test creates directories beyond MAX_PATH");
+    if (created) {
+        check_realpath_reopens(long_file, 1);
+        check(keel_host_rmdir(inner) == 0, "realpath test removes the inner directory");
+    }
+    check(keel_host_rmdir(outer) == 0, "realpath test removes the outer directory");
+}
+
 static void test_relative_application(const char* root) {
     char path[1200];
     snprintf(path, sizeof(path), "%s/sub/child program.exe", root);
@@ -530,6 +594,9 @@ int main(int argc, char** argv) {
     check(keel_host_realpath(root, resolved, sizeof(resolved), &resolved_length) == 0,
           "realpath resolves the root");
     check(resolved_length == strlen(resolved), "realpath reports its length");
+#if defined(_WIN32)
+    test_extended_realpath(root);
+#endif
 
     check(set_test_env("KEEL_HOST_SHIM_TEST", "present") == 0, "test environment is writable");
     char value[64];
