@@ -160,14 +160,20 @@ def agent(args, work, env):
             diagnostic = stderr.read().decode(errors="replace").strip()
             raise ValueError(f"{args[0]} refresh: {exc}" + (f"\n{diagnostic}" if diagnostic else "")) from exc
         finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+            # The dispatcher starts keel-ui as a child. Close the whole group
+            # so descendants release the event pipe before the reader is joined.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             thread.join(timeout=5)
+            if thread.is_alive() or process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+            thread.join()
             process.stdout.close()
 
 
