@@ -57,6 +57,7 @@ export TMPDIR="$BUILD_TMP"
     tests/dwu/045/fairness_test.keel \
     tests/dwu/045/noncopy_guard.keel \
     tests/dwu/045/stress_test.keel \
+    tests/dwu/045/try_upgrade_gate.keel \
     tests/dwu/045/upgradable_test.keel
 
 "$KEELC" check std/sync/rwlock/rwlock.keel
@@ -74,19 +75,27 @@ for fixture in tests/dwu/045/*_test.keel; do
     run_fixture "$fixture"
 done
 
-# Compile the same implementation with cancellation injected as the gate is
-# acquired. The fixture uses separate tasks because cancellation is sticky.
-{
-    printf 'package std.sync.rwlock\n\n'
-    sed -n '/^import /p' tests/dwu/045/admission_cancel.keel
-    awk '
-        /^package / { next }
-        { print }
-        /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
-    ' std/sync/rwlock/rwlock.keel
-    sed '/^package /d; /^import /d' tests/dwu/045/admission_cancel.keel
-} >"$BUILD_TMP/admission_cancel.keel"
-run_fixture "$BUILD_TMP/admission_cancel.keel"
+# Combine the implementation with a fixture that needs package-private access.
+run_private_fixture() {
+    source=$1
+    instrumentation=$2
+    target="$BUILD_TMP/$(basename "$source")"
+    {
+        printf 'package std.sync.rwlock\n\n'
+        sed -n '/^import /p' "$source"
+        awk "$instrumentation" std/sync/rwlock/rwlock.keel
+        sed '/^package /d; /^import /d' "$source"
+    } >"$target"
+    run_fixture "$target"
+}
+
+# Inject cancellation as the gate is acquired, after any pre-gate check.
+run_private_fixture tests/dwu/045/admission_cancel.keel '
+    /^package / { next }
+    { print }
+    /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
+'
+run_private_fixture tests/dwu/045/try_upgrade_gate.keel '/^package / { next } { print }'
 
 reject_log="$BUILD_TMP/noncopy_guard.log"
 if "$KEELC" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then

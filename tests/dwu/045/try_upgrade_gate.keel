@@ -1,0 +1,99 @@
+//! Verify a failed try_upgrade returns while another caller holds the gate.
+
+package std.sync.rwlock
+
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn await_signal(signal: Completion) -> bool {
+    return match signal.wait_until(monotonic_now_ns() + 2_000_000_000) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn attempt_upgrade(
+    lock: RwLock[i64],
+    reserved: Completion,
+    attempt: Completion,
+    done: Completion,
+) -> void {
+    match lock.try_upgradable_read() {
+        Some(move guard) => {
+            reserved.complete()
+            assert_msg(await_signal(attempt), "upgrade attempt did not start")
+            match guard.try_upgrade() {
+                None => {},
+                Some(move writer) => {
+                    writer.destroy()
+                    assert_msg(false, "try_upgrade acquired the held gate")
+                },
+            }
+        },
+        None => assert_msg(false, "fixture could not reserve the lock"),
+    }
+    done.complete()
+}
+
+fn queued_writer(lock: RwLock[i64], done: Completion) -> void {
+    match lock.write_until(monotonic_now_ns() + 5_000_000_000) {
+        Ok(move writer) => {
+            writer.destroy()
+            done.complete()
+        },
+        Err(_) => assert_msg(false, "deferred release must admit the queued writer"),
+    }
+}
+
+fn exercise_gate() -> Result[void, RwLockErr] {
+    let manager = TaskMgr.isolated(2, 0)
+    let lock = RwLock[i64].create(0)
+    let reserved = Completion.create()
+    let attempt = Completion.create()
+    let done = Completion.create()
+    let written = Completion.create()
+
+    manager.spawn(move || { attempt_upgrade(lock, reserved, attempt, done) }) catch |_| {
+        return Err(RwLockErr.Other)
+    }
+    assert_msg(await_signal(reserved), "upgrade reservation did not arrive")
+    manager.spawn(move || { queued_writer(lock, written) }) catch |_| {
+        return Err(RwLockErr.Other)
+    }
+    let deadline = monotonic_now_ns() + 2_000_000_000
+    while lock.snapshot().waiting == 0 {
+        assert_msg(monotonic_now_ns() < deadline, "writer did not queue")
+    }
+
+    lock.gate.lock()
+    attempt.complete()
+    let returned = await_signal(done)
+    lock.unlock_gate()
+    assert_msg(returned, "try_upgrade must return while another caller holds the gate")
+    assert_msg(await_signal(written), "unlocking the gate must hand off to the queued writer")
+    assert_msg(
+        manager.join(monotonic_now_ns() + 2_000_000_000),
+        "gate fixture tasks did not finish",
+    )
+
+    let state = lock.snapshot()
+    assert_msg(!state.upgrader && !state.writer && state.waiting == 0,
+        "try_upgrade must leave no admission or reservation behind",
+    )
+    written.destroy()
+    done.destroy()
+    attempt.destroy()
+    reserved.destroy()
+    lock.destroy()
+    manager.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise_gate() {
+        Ok(_) => {
+            println("DWU 045 nonblocking gate contention PASS")
+            return 0
+        },
+        Err(_) => { return 1 },
+    }
+}
