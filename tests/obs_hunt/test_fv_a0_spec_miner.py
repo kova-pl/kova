@@ -203,7 +203,7 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         self.assertEqual(t7["origin"]["event_ids"], ["b", "d"])
         self.assertEqual(t7["origin"]["replay"]["applicability"], "explicit_marker")
 
-    def test_t7_program_vc_requires_an_explicit_replay_guard(self):
+    def test_t7_program_vc_requires_the_compiler_replay_guard_as_antecedent(self):
         fields = [
             FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
             FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
@@ -227,6 +227,8 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
             )
             if candidate["id"].startswith("candidate:idempotent_replay_state")
         )
+        _, guard, consequence = candidate["goal"]
+        replay_path = {"id": "replay_branch", "basis": "path", "ref": "replay:1:true", "expr": guard}
         compiler = {
             "version": 1,
             "id": "replay_program",
@@ -236,8 +238,8 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
                 "build_id": candidate["origin"]["build_id"],
                 "input_digest": "compiler-digest",
             },
-            "symbols": dict(candidate["symbols"]),
-            "premises": [],
+            "symbols": {"in.__replay": "Int", "in.state": "Int", "out.state": "Int"},
+            "premises": [replay_path],
             "goal": ["bool", True],
             "bound": None,
         }
@@ -245,12 +247,16 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         vc = establishment_vc(candidate, compiler)
         self.assertEqual(vc["goal"], candidate["goal"])
 
-        unguarded = dict(
-            candidate,
-            goal=["eq", ["v", "out.state"], ["v", "in.state"]],
-        )
-        with self.assertRaisesRegex(ValueError, "replay guard"):
-            establishment_vc(unguarded, compiler)
+        for goal in (consequence, ["implies", ["not", guard], consequence]):
+            with self.subTest(goal=goal):
+                with self.assertRaisesRegex(ValueError, "replay guard"):
+                    establishment_vc(dict(candidate, goal=goal), compiler)
+
+        for premises in ([], [dict(replay_path, expr=["not", guard])],
+                         [dict(replay_path, basis="semantics")]):
+            with self.subTest(premises=premises):
+                with self.assertRaisesRegex(ValueError, "compiler path condition"):
+                    establishment_vc(candidate, dict(compiler, premises=premises))
 
     def test_t10_guards_generation_match_by_slot_occupancy(self):
         fields = [

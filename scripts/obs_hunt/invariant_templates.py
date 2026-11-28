@@ -159,6 +159,10 @@ _REPLAY_MARKER_TOKENS = {
 _REPLAY_FLAG = "__replay"
 
 
+def _replay_condition(field):
+    return ["not", ["eq", _in(field), _integer(0)]]
+
+
 def _replay_marker_fields(fields):
     return [
         field.name for field in fields
@@ -259,10 +263,20 @@ def establishment_vc(candidate, compiler_vc):
         raise ValueError("expected an observation and an independent program context for its build")
     replay = candidate["origin"].get("replay")
     if replay is not None:
-        if not isinstance(replay, dict) or not isinstance(replay.get("guard"), list):
+        if not isinstance(replay, dict):
             raise ValueError("replay candidates require an explicit replay guard")
-        if not _contains_expression(candidate["goal"], replay["guard"]):
-            raise ValueError("replay candidates require an explicit replay guard")
+        applicability = replay.get("applicability")
+        field = _REPLAY_FLAG if applicability == "matched_key" else replay.get("key")
+        goal = candidate["goal"]
+        if (applicability not in ("matched_key", "explicit_marker")
+                or not isinstance(field, str) or not field
+                or replay.get("guard") != _replay_condition(field)
+                or not isinstance(goal, list) or len(goal) != 3
+                or goal[:2] != ["implies", replay["guard"]]):
+            raise ValueError("replay candidates require the recorded replay guard as antecedent")
+        if not any(premise["basis"] == "path" and premise["expr"] == replay["guard"]
+                   for premise in compiler_vc["premises"]):
+            raise ValueError("the program context must bind the replay guard to a compiler path condition")
     elif "idempotent_replay" in candidate["id"]:
         raise ValueError("replay candidates require an explicit replay guard")
     variables = _variables(candidate["goal"])
@@ -556,7 +570,7 @@ class DynamicInvariantMiner:
                 sample for sample in ok_samples
                 if _is_live(sample["in"].get(replay_guard_field))
             ]
-            guard = ["not", ["eq", _in(replay_guard_field), _integer(0)]]
+            guard = _replay_condition(replay_guard_field)
             guard_keel = f"{replay_guard_field} != 0"
             guard_why = f"Int64.to_int {replay_guard_field} <> 0"
 
