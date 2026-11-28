@@ -2,8 +2,8 @@
 
 package std.net.tcp_halves
 
+import std.internal.rt.{keel_sync_mutex_create, keel_sync_mutex_destroy, keel_sync_mutex_unlock}
 import std.mem.{__alloc_state, __free_state}
-import std.sync.{CoMutex}
 import std.task.{is_canceled}
 
 // Match the bounded socket read limit enforced by std.net.
@@ -18,6 +18,9 @@ extern "c" fn keel_tcp_close(fd: i64) -> void
 extern "c" fn keel_tcp_send_str(fd: i64, text: String) -> i64
 extern "c" fn keel_net_send_buffer(fd: i64, buffer: i64) -> i64
 extern "c" fn keel_net_recv_buffer(fd: i64, buffer: i64) -> i64
+// The native sync ABI stores the mutex pointer in a 64-bit handle.
+extern "c" fn keel_comutex_try_lock(mutex: i64) -> bool
+extern "c" fn keel_coro_yield() -> void
 
 // The socket argument is wider than C `int` on Winsock. Unix forwards the low
 // 32 bits through the same native register, so one declaration is portable
@@ -132,16 +135,11 @@ struct TcpHalfState {
     closing: bool,
 }
 
-struct TcpHalfIoEnd {
-    canceled: bool,
-    closed: bool,
-}
-
 // The cell is shared by exactly the two linear half values. Each operation
 // pins it before observing `fd`; final release wakes those operations with
 // `shutdown`, and only the last unpin closes the descriptor and frees the cell.
 struct TcpHalfControl {
-    gate: CoMutex,
+    gate: i64,
     cell: i64,
 }
 
@@ -166,7 +164,8 @@ impl TcpHalfControl {
         if cell == 0 {
             return None
         }
-        let gate = CoMutex.try_create() orelse {
+        let gate = unsafe { keel_sync_mutex_create() }
+        if gate == 0 {
             __free_state(cell)
             return None
         }
@@ -183,23 +182,35 @@ impl TcpHalfControl {
         return Some(TcpHalfControl { gate: gate, cell: cell })
     }
 
+    fn lock(self) -> void {
+        // Ownership cleanup must run even with sticky task cancellation.
+        // The critical sections never park, so only contenders yield.
+        while !unsafe { keel_comutex_try_lock(self.gate) } {
+            unsafe { keel_coro_yield() }
+        }
+    }
+
+    fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.gate) }
+    }
+
     fn snapshot(self) -> TcpHalfState {
-        self.gate.lock()
+        self.lock()
         let state = tcp_half_state(self.cell)
-        self.gate.unlock()
+        self.unlock()
         return state
     }
 
     fn reclaim(self) -> void {
         let cell = self.cell
-        self.gate.destroy()
+        unsafe { keel_sync_mutex_destroy(self.gate) }
         __free_state(cell)
     }
 
     fn release_role(self, read_role: bool) -> void {
         let mut close_fd = -1
         let mut reclaim = false
-        self.gate.lock()
+        self.lock()
         let mut state = tcp_half_state(self.cell)
         if read_role {
             if state.read_open {
@@ -229,7 +240,7 @@ impl TcpHalfControl {
             }
         }
         tcp_half_store(self.cell, state)
-        self.gate.unlock()
+        self.unlock()
         if close_fd >= 0 {
             unsafe { keel_tcp_close(close_fd) }
         }
@@ -247,44 +258,43 @@ impl TcpHalfControl {
     }
 
     fn begin_io(self, read_role: bool) -> Result[i64, TcpHalfErr] {
-        self.gate.lock()
+        self.lock()
         let mut state = tcp_half_state(self.cell)
         if state.closing || state.fd < 0 {
-            self.gate.unlock()
+            self.unlock()
             return Err(if read_role { TcpHalfErr.ReadClosed } else { TcpHalfErr.WriteClosed })
         }
         if read_role && !state.read_open {
-            self.gate.unlock()
+            self.unlock()
             return Err(TcpHalfErr.ReadClosed)
         }
         if !read_role && !state.write_open {
-            self.gate.unlock()
+            self.unlock()
             return Err(TcpHalfErr.WriteClosed)
         }
         if !read_role && state.write_shutdown {
-            self.gate.unlock()
+            self.unlock()
             return Err(TcpHalfErr.WriteShutdown)
         }
         if is_canceled() {
-            self.gate.unlock()
+            self.unlock()
             return Err(TcpHalfErr.Canceled)
         }
         state.ops += 1
         let fd = state.fd
         tcp_half_store(self.cell, state)
-        self.gate.unlock()
+        self.unlock()
         return Ok(fd)
     }
 
-    fn end_io(self, read_role: bool) -> TcpHalfIoEnd {
+    fn end_io(self, read_role: bool) -> bool {
         let mut close_fd = -1
         let mut reclaim = false
-        self.gate.lock()
+        self.lock()
         let mut state = tcp_half_state(self.cell)
         if state.ops > 0 {
             state.ops -= 1
         }
-        let canceled = is_canceled()
         let closed = state.closing ||
         if read_role { !state.read_open } else { !state.write_open }
         if state.closing && state.ops == 0 && state.fd >= 0 {
@@ -293,86 +303,68 @@ impl TcpHalfControl {
             reclaim = true
         }
         tcp_half_store(self.cell, state)
-        self.gate.unlock()
+        self.unlock()
         if close_fd >= 0 {
             unsafe { keel_tcp_close(close_fd) }
         }
         if reclaim {
             self.reclaim()
         }
-        return TcpHalfIoEnd {
-            canceled: canceled,
-            closed: closed,
-        }
+        return closed
     }
 
     fn shutdown_write(self) -> Result[void, TcpHalfErr] {
-        self.gate.lock()
+        self.lock()
         let mut state = tcp_half_state(self.cell)
         if state.closing || !state.write_open || state.fd < 0 {
-            self.gate.unlock()
+            self.unlock()
             return Err(TcpHalfErr.WriteClosed)
         }
         if state.write_shutdown {
-            self.gate.unlock()
+            self.unlock()
             return Ok(void)
         }
         let status = unsafe { shutdown(state.fd, tcp_half_shutdown_write_how()) }
         if status != 0 {
-            self.gate.unlock()
+            self.unlock()
             return Err(tcp_half_error())
         }
         state.write_shutdown = true
         tcp_half_store(self.cell, state)
-        self.gate.unlock()
+        self.unlock()
         return Ok(void)
+    }
+
+    fn finish_io(self, read_role: bool, count: i64) -> Result[i64, TcpHalfErr] {
+        let closed = self.end_io(read_role)
+        // A successful socket call has already consumed or transmitted bytes.
+        if count >= 0 {
+            return Ok(count)
+        }
+        if is_canceled() {
+            return Err(TcpHalfErr.Canceled)
+        }
+        if closed {
+            return Err(if read_role { TcpHalfErr.ReadClosed } else { TcpHalfErr.WriteClosed })
+        }
+        return Err(TcpHalfErr.IoFailed)
     }
 
     fn send_text(self, text: String) -> Result[i64, TcpHalfErr] {
         let fd = try self.begin_io(false)
         let count = unsafe { keel_tcp_send_str(fd, text) }
-        let ended = self.end_io(false)
-        if ended.canceled {
-            return Err(TcpHalfErr.Canceled)
-        }
-        if ended.closed {
-            return Err(TcpHalfErr.WriteClosed)
-        }
-        if count < 0 {
-            return Err(tcp_half_error())
-        }
-        return Ok(count)
+        return self.finish_io(false, count)
     }
 
     fn send_buffer(self, data: i64) -> Result[i64, TcpHalfErr] {
         let fd = try self.begin_io(false)
         let count = unsafe { keel_net_send_buffer(fd, data) }
-        let ended = self.end_io(false)
-        if ended.canceled {
-            return Err(TcpHalfErr.Canceled)
-        }
-        if ended.closed {
-            return Err(TcpHalfErr.WriteClosed)
-        }
-        if count < 0 {
-            return Err(tcp_half_error())
-        }
-        return Ok(count)
+        return self.finish_io(false, count)
     }
 
     fn recv_buffer(self, buffer: i64) -> Result[i64, TcpHalfErr] {
         let fd = try self.begin_io(true)
         let count = unsafe { keel_net_recv_buffer(fd, buffer) }
-        let ended = self.end_io(true)
-        if ended.canceled {
-            return Err(TcpHalfErr.Canceled)
-        }
-        if ended.closed {
-            return Err(TcpHalfErr.ReadClosed)
-        }
-        if count < 0 {
-            return Err(tcp_half_error())
-        }
-        return Ok(count)
+        return self.finish_io(true, count)
     }
 }
