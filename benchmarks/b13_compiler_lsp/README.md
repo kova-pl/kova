@@ -49,10 +49,15 @@ directory using the layered/diamond dependency graph from
 `--smoke` creates 30.
 
 Package modules are written directly under `src/` so the cold
-`workspace/symbol` scan can analyze each file without project-loader
-resolution. Each package exposes ten `secret_bias` symbols so the scan
-reaches the server's 300-result cap after at most 30 files, before the
-500-package workspace exhausts the Stage-1 analyzer's 64 MiB arena.
+`workspace/symbol` scan covers every file without project-loader
+resolution. Each package exposes ten `secret_bias` symbols so the
+high-hit query reaches the server's 300-result cap. The benchmark also
+issues a deterministic zero-hit query first, which must walk the entire
+generated workspace, return `[]`, and finish within a fixed latency
+budget instead of exhausting the Stage-1 analyzer arena. It then queries
+unique declarations from the first, middle, and last generated package
+files and requires each result to point back to the expected package URI,
+so a partially indexed workspace cannot pass.
 
 `lsp_bench.mjs` is a self-contained Node.js stdio client with no npm
 dependencies. It mirrors the JSON-RPC framing used by
@@ -60,7 +65,10 @@ dependencies. It mirrors the JSON-RPC framing used by
 per session, and measures:
 
 - `initialize` handshake latency
-- workspace warm startup, including a real `workspace/symbol` scan
+- cold zero-hit full-repo `workspace/symbol` latency and empty-result
+  validation
+- workspace warm startup, including zero-hit, package-coverage, and
+  high-hit `workspace/symbol` queries
 - `textDocument/didOpen` through the matching `publishDiagnostics`
 - repeated `textDocument/completion` calls, asserting non-empty members
 - repeated `textDocument/definition` calls, asserting the exact declaration

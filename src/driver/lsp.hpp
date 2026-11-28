@@ -21,6 +21,7 @@
 #include <ios>
 #include <istream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -89,6 +90,41 @@ private:
     struct Analysis {
         std::string root;
         std::shared_ptr<Stage1Snapshot> snapshot;
+    };
+
+    struct Text;
+
+    struct WorkspaceFileState {
+        std::uintmax_t size = 0;
+        fs::file_time_type modified{};
+
+        bool operator==(const WorkspaceFileState&) const = default;
+    };
+
+    struct WorkspaceSymbolEntry {
+        std::string name;
+        std::string qualified_name;
+        std::string kind;
+        std::string owner;
+        std::string container;
+        std::string file;
+        int64_t offset = 0;
+        int64_t length = 0;
+    };
+
+    struct WorkspaceIndex {
+        std::uint64_t revision = 0;
+        std::vector<std::string> files;
+        std::vector<WorkspaceSymbolEntry> symbols;
+        std::map<std::string, std::shared_ptr<Text>> sources;
+        std::map<std::string, WorkspaceFileState> disk_files;
+    };
+
+    struct IndexToken {
+        std::string_view text;
+        std::size_t offset = 0;
+        std::size_t line = 0;
+        bool identifier = false;
     };
 
     struct Occurrence {
@@ -188,6 +224,7 @@ private:
     std::map<std::string, Document> documents_;
     std::map<std::string, std::string> original_uris_;
     std::map<std::string, CachedSnapshot> cache_;
+    std::optional<WorkspaceIndex> workspace_index_;
     std::string workspace_root_;
     std::uint64_t revision_ = 1;
 #if !KEEL_HOST_ONLY
@@ -344,17 +381,31 @@ private:
         return !relative.empty() && *relative.begin() != "..";
     }
 
-    static std::optional<std::string> text_file(const std::string& path) {
+    static std::optional<std::string> text_file(
+        const std::string& path,
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        if (error || size > max_bytes || size > std::numeric_limits<std::size_t>::max()) return std::nullopt;
         std::ifstream input(path, std::ios::binary);
         if (!input) return std::nullopt;
-        std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        if (input.bad()) return std::nullopt;
+        std::string text(static_cast<std::size_t>(size), '\0');
+        if (!text.empty()) {
+            input.read(text.data(), static_cast<std::streamsize>(text.size()));
+            if (input.gcount() != static_cast<std::streamsize>(text.size()) || input.bad())
+                return std::nullopt;
+        }
         return text;
     }
 
-    std::optional<std::string> text_for(const std::string& path) const {
-        if (const auto it = overlay_.find(path); it != overlay_.end()) return it->second;
-        return text_file(path);
+    std::optional<std::string> text_for(
+        const std::string& path,
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const {
+        if (const auto it = overlay_.find(path); it != overlay_.end()) {
+            if (it->second.size() > max_bytes) return std::nullopt;
+            return it->second;
+        }
+        return text_file(path, max_bytes);
     }
 
     // ── Stage-1 analysis cache ───────────────────────────────────────────────
@@ -1412,6 +1463,402 @@ private:
         return index == lower_query.size();
     }
 
+    static constexpr std::size_t max_workspace_files = 20000;
+    static constexpr std::size_t max_workspace_source_bytes = 256ULL * 1024 * 1024;
+    static constexpr std::size_t max_workspace_symbols = 250000;
+    static constexpr std::size_t max_workspace_tokens = 1000000;
+    static constexpr std::size_t max_workspace_tokens_per_file = 250000;
+
+    static bool index_template_tag(std::string_view word) {
+        return word == "f" || word == "sql" || word == "cmd" || word == "log";
+    }
+
+    static std::size_t skip_index_quoted(std::string_view source, std::size_t& line, std::size_t start) {
+        const char quote = source[start];
+        std::size_t i = start + 1;
+        while (i < source.size()) {
+            if (source[i] == '\\' && i + 1 < source.size()) {
+                if (source[i + 1] == '\n') ++line;
+                i += 2;
+                continue;
+            }
+            if (source[i] == '\n') ++line;
+            if (source[i] == quote) return i + 1;
+            if (quote == '"' && source[i] == '$' && i + 1 < source.size()) {
+                if (source[i + 1] == '{') {
+                    i = skip_index_template_hole(source, line, i + 2);
+                    continue;
+                }
+                if (identifier_start(static_cast<unsigned char>(source[i + 1]))) {
+                    i += 2;
+                    while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        return i;
+    }
+
+    static std::size_t skip_index_template_hole(std::string_view source, std::size_t& line, std::size_t start) {
+        std::vector<char> delimiters;
+        std::size_t i = start;
+        while (i < source.size()) {
+            const auto ch = static_cast<unsigned char>(source[i]);
+            if (ch == '\n') {
+                ++line;
+                ++i;
+                continue;
+            }
+            if (std::isspace(ch)) {
+                ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+                while (i < source.size() && source[i] != '\n') ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                int depth = 1;
+                i += 2;
+                while (i < source.size() && depth > 0) {
+                    if (source[i] == '\n') ++line;
+                    if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (source[i] == '*' && i + 1 < source.size() && source[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                continue;
+            }
+            if (identifier_start(ch)) {
+                const auto begin = i++;
+                while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                if (i < source.size() && source[i] == '"' &&
+                    index_template_tag(source.substr(begin, i - begin))) {
+                    i = skip_index_template(source, line, i);
+                }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                i = skip_index_quoted(source, line, i);
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                delimiters.push_back(static_cast<char>(ch == '(' ? ')' : ch == '[' ? ']' : '}'));
+                ++i;
+                continue;
+            }
+            if (ch == ')' || ch == ']' || ch == '}') {
+                if (delimiters.empty()) {
+                    if (ch == '}') return i + 1;
+                    ++i;
+                    continue;
+                }
+                if (delimiters.back() == static_cast<char>(ch)) delimiters.pop_back();
+                ++i;
+                continue;
+            }
+            if (ch == ':' && delimiters.empty() &&
+                (i + 1 >= source.size() || source[i + 1] != ':')) {
+                ++i;
+                while (i < source.size() && source[i] != '}' && source[i] != '\n') ++i;
+                return i < source.size() && source[i] == '}' ? i + 1 : i;
+            }
+            ++i;
+        }
+        return i;
+    }
+
+    static std::size_t skip_index_template(std::string_view source, std::size_t& line, std::size_t start) {
+        std::size_t i = start + 1;
+        while (i < source.size()) {
+            if (source[i] == '\\' && i + 1 < source.size()) {
+                if (source[i + 1] == '\n') ++line;
+                i += 2;
+                continue;
+            }
+            if (source[i] == '\n') ++line;
+            if (source[i] == '"') return i + 1;
+            if (source[i] == '{') {
+                if (i + 1 < source.size() && source[i + 1] == '{') {
+                    i += 2;
+                } else {
+                    i = skip_index_template_hole(source, line, i + 1);
+                }
+                continue;
+            }
+            if (source[i] == '$' && i + 1 < source.size()) {
+                if (source[i + 1] == '{') {
+                    i = skip_index_template_hole(source, line, i + 2);
+                    continue;
+                }
+                if (identifier_start(static_cast<unsigned char>(source[i + 1]))) {
+                    i += 2;
+                    while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        return i;
+    }
+
+    static std::vector<IndexToken> index_tokens(std::string_view source, std::size_t token_limit) {
+        std::vector<IndexToken> tokens;
+        tokens.reserve(std::min({source.size() / 5, std::size_t{65536}, token_limit}));
+        std::size_t line = 0;
+        std::size_t i = 0;
+        while (i < source.size() && tokens.size() < token_limit) {
+            const auto ch = static_cast<unsigned char>(source[i]);
+            if (ch == '\n') {
+                ++line;
+                ++i;
+                continue;
+            }
+            if (std::isspace(ch)) {
+                ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+                while (i < source.size() && source[i] != '\n') ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                int depth = 1;
+                i += 2;
+                while (i < source.size() && depth > 0) {
+                    if (source[i] == '\n') ++line;
+                    if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (source[i] == '*' && i + 1 < source.size() && source[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                i = skip_index_quoted(source, line, i);
+                continue;
+            }
+            if (identifier_start(ch)) {
+                const auto begin = i++;
+                while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                if (i < source.size() && source[i] == '"' &&
+                    index_template_tag(source.substr(begin, i - begin))) {
+                    i = skip_index_template(source, line, i);
+                    continue;
+                }
+                tokens.push_back({source.substr(begin, i - begin), begin, line, true});
+                continue;
+            }
+            tokens.push_back({source.substr(i, 1), i, line, false});
+            ++i;
+        }
+        return tokens;
+    }
+
+    static bool index_direct_scope(
+        std::size_t brace_depth,
+        const std::optional<std::pair<std::string, std::size_t>>& container) {
+        return container ? brace_depth == container->second : brace_depth == 0;
+    }
+
+    static std::size_t index_source_symbols(
+        std::string_view source,
+        const std::string& path,
+        std::vector<WorkspaceSymbolEntry>& output,
+        std::size_t token_limit) {
+        const auto tokens = index_tokens(source, token_limit);
+        struct Container {
+            std::string kind;
+            std::string name;
+            std::size_t depth = 0;
+        };
+        struct Pending {
+            std::string kind;
+            std::string name;
+        };
+        std::vector<Container> containers;
+        std::optional<Pending> pending;
+        std::string package;
+        std::size_t brace_depth = 0;
+        std::size_t paren_depth = 0;
+        bool expect_variant = false;
+        std::string enum_variant;
+
+        const auto current = [&]() -> const Container* {
+            return containers.empty() ? nullptr : &containers.back();
+        };
+        const auto current_scope = [&]() -> std::optional<std::pair<std::string, std::size_t>> {
+            if (const auto* container = current()) return std::pair{container->name, container->depth};
+            return std::nullopt;
+        };
+        const auto add_symbol = [&](std::string kind, std::string_view name, std::string_view owner,
+                                    std::size_t offset, std::size_t length) {
+            if (name.empty() || output.size() >= max_workspace_symbols) return;
+            WorkspaceSymbolEntry entry;
+            entry.name = std::string(name);
+            entry.kind = std::move(kind);
+            entry.owner = std::string(owner);
+            const auto member = entry.owner.empty() ? entry.name : entry.owner + "." + entry.name;
+            entry.qualified_name = package.empty() ? member : package + "." + member;
+            entry.container = entry.owner.empty() ? package : entry.owner;
+            entry.file = path;
+            entry.offset = static_cast<int64_t>(offset);
+            entry.length = static_cast<int64_t>(std::max<std::size_t>(length, 1));
+            output.push_back(std::move(entry));
+        };
+
+        for (std::size_t i = 0; i < tokens.size() && output.size() < max_workspace_symbols; ++i) {
+            const auto& token = tokens[i];
+            if (token.text == "{") {
+                ++brace_depth;
+                if (pending) {
+                    containers.push_back({pending->kind, pending->name, brace_depth});
+                    expect_variant = pending->kind == "enum";
+                    pending.reset();
+                } else if (const auto* container = current();
+                           container && container->kind == "enum" &&
+                           brace_depth == container->depth + 1 && !enum_variant.empty()) {
+                    containers.push_back({"enum_payload", container->name + "." + enum_variant, brace_depth});
+                    enum_variant.clear();
+                    expect_variant = false;
+                }
+                continue;
+            }
+            if (token.text == "}") {
+                if (brace_depth > 0) --brace_depth;
+                while (!containers.empty() && containers.back().depth > brace_depth) {
+                    expect_variant = false;
+                    containers.pop_back();
+                }
+                if (containers.empty() || current()->kind != "enum") enum_variant.clear();
+                continue;
+            }
+            if (token.text == "(" || token.text == "[") {
+                ++paren_depth;
+                continue;
+            }
+            if (token.text == ")" || token.text == "]") {
+                if (paren_depth > 0) --paren_depth;
+                continue;
+            }
+            const auto* container = current();
+            if (container && (container->kind == "struct" || container->kind == "enum_payload") &&
+                brace_depth == container->depth &&
+                token.text == ":" && i > 0 && tokens[i - 1].identifier) {
+                const auto& name = tokens[i - 1];
+                add_symbol("field", name.text, container->name, name.offset, name.text.size());
+                continue;
+            }
+            if (container && container->kind == "enum" && brace_depth == container->depth &&
+                paren_depth == 0) {
+                if (token.text == ",") {
+                    expect_variant = true;
+                    enum_variant.clear();
+                    continue;
+                }
+                if (token.identifier && expect_variant) {
+                    add_symbol("variant", token.text, container->name, token.offset, token.text.size());
+                    enum_variant = std::string(token.text);
+                    expect_variant = false;
+                    continue;
+                }
+            }
+            if (!token.identifier) continue;
+
+            const auto direct = index_direct_scope(brace_depth, current_scope());
+            if (token.text == "package" && brace_depth == 0 && containers.empty()) {
+                package.clear();
+                for (std::size_t next = i + 1; next < tokens.size() && tokens[next].line == token.line; ++next) {
+                    if (tokens[next].identifier || tokens[next].text == ".")
+                        package += tokens[next].text;
+                }
+                continue;
+            }
+            if (direct && token.text == "impl") {
+                std::string first;
+                std::string after_for;
+                bool saw_for = false;
+                int generic_depth = 0;
+                for (std::size_t next = i + 1; next < tokens.size(); ++next) {
+                    const auto& part = tokens[next];
+                    if (part.text == "{") break;
+                    if (part.line > token.line + 6) break;
+                    if (part.text == "[" || part.text == "<") {
+                        ++generic_depth;
+                        continue;
+                    }
+                    if (part.text == "]" || part.text == ">") {
+                        if (generic_depth > 0) --generic_depth;
+                        continue;
+                    }
+                    if (!part.identifier) continue;
+                    if (part.text == "for") {
+                        saw_for = true;
+                        continue;
+                    }
+                    if (saw_for) {
+                        if (after_for.empty()) after_for = std::string(part.text);
+                    } else if (generic_depth == 0 && first.empty()) {
+                        first = std::string(part.text);
+                    }
+                }
+                const auto name = saw_for ? after_for : first;
+                if (!name.empty()) {
+                    add_symbol("impl", name, {}, token.offset, name.size());
+                    pending = Pending{"impl", name};
+                }
+                continue;
+            }
+            if (direct && (token.text == "struct" || token.text == "enum" || token.text == "trait")) {
+                if (i + 1 < tokens.size() && tokens[i + 1].identifier) {
+                    const auto& name = tokens[i + 1];
+                    const auto* owner = current();
+                    const auto owner_name = owner ? std::string_view(owner->name) : std::string_view{};
+                    add_symbol(std::string(token.text), name.text, owner_name, name.offset, name.text.size());
+                    pending = Pending{std::string(token.text), std::string(name.text)};
+                }
+                continue;
+            }
+            if (direct && (token.text == "type" || token.text == "const")) {
+                if (i + 1 < tokens.size() && tokens[i + 1].identifier) {
+                    const auto& name = tokens[i + 1];
+                    add_symbol(std::string(token.text), name.text, {}, name.offset, name.text.size());
+                }
+                continue;
+            }
+            if (direct && token.text == "let" && i + 4 < tokens.size() &&
+                tokens[i + 1].identifier && tokens[i + 2].text == ":" &&
+                tokens[i + 3].text == "Key" && tokens[i + 4].text == "[") {
+                const auto& name = tokens[i + 1];
+                add_symbol("const", name.text, {}, name.offset, name.text.size());
+                continue;
+            }
+            if (direct && token.text == "fn" && i + 2 < tokens.size() &&
+                tokens[i + 1].identifier &&
+                (tokens[i + 2].text == "(" || tokens[i + 2].text == "[")) {
+                const auto& name = tokens[i + 1];
+                const auto* container = current();
+                const auto owner = container && (container->kind == "impl" || container->kind == "trait")
+                    ? std::string_view(container->name)
+                    : std::string_view{};
+                add_symbol("fn", name.text, owner, name.offset, name.text.size());
+                continue;
+            }
+        }
+        return tokens.size();
+    }
+
     std::vector<std::string> workspace_files() const {
         std::set<std::string> seen;
         std::vector<std::string> result;
@@ -1433,44 +1880,86 @@ private:
                 if (entry.path().extension() != ".keel") continue;
                 const auto path = normalized(entry.path().generic_string());
                 if (seen.insert(path).second) result.push_back(path);
-                if (result.size() >= 250) break;
+                if (result.size() >= max_workspace_files) break;
             }
         }
         std::ranges::sort(result);
         return result;
     }
 
+    static std::optional<WorkspaceFileState> workspace_file_state(const std::string& path) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        if (error) return std::nullopt;
+        const auto modified = fs::last_write_time(path, error);
+        if (error) return std::nullopt;
+        return WorkspaceFileState{size, modified};
+    }
+
+    bool workspace_index_current(const WorkspaceIndex& index) const {
+        if (workspace_files() != index.files) return false;
+        for (const auto& [path, expected] : index.disk_files) {
+            const auto current = workspace_file_state(path);
+            if (!current || *current != expected) return false;
+        }
+        return true;
+    }
+
+    const WorkspaceIndex& workspace_symbol_index() {
+        if (workspace_index_ && workspace_index_->revision == revision_ &&
+            workspace_index_current(*workspace_index_))
+            return *workspace_index_;
+        WorkspaceIndex index;
+        index.revision = revision_;
+        index.files = workspace_files();
+        std::size_t source_bytes = 0;
+        std::size_t token_count = 0;
+        for (const auto& path : index.files) {
+            if (index.symbols.size() >= max_workspace_symbols ||
+                source_bytes >= max_workspace_source_bytes ||
+                token_count >= max_workspace_tokens)
+                break;
+            const auto file_state = overlay_.contains(path)
+                ? std::optional<WorkspaceFileState>{}
+                : workspace_file_state(path);
+            if (!overlay_.contains(path) && !file_state) continue;
+            const auto remaining_source_bytes = max_workspace_source_bytes - source_bytes;
+            const auto remaining_tokens = max_workspace_tokens - token_count;
+            const auto text = text_for(path, remaining_source_bytes);
+            if (!text || text->size() > max_workspace_source_bytes - source_bytes) continue;
+            source_bytes += text->size();
+            const auto token_limit = std::min(remaining_tokens, max_workspace_tokens_per_file);
+            token_count += index_source_symbols(*text, path, index.symbols, token_limit);
+            auto source = std::make_shared<Text>(std::move(*text));
+            if (file_state) index.disk_files.emplace(path, *file_state);
+            index.sources.emplace(path, std::move(source));
+        }
+        workspace_index_ = std::move(index);
+        return *workspace_index_;
+    }
+
     std::string workspace_symbols(const Json& params) {
         const auto query = params.at("query").text();
-        const auto paths = workspace_files();
-        std::set<std::string> candidates;
-        for (const auto& path : paths) candidates.insert(normalized(path));
+        const auto& index = workspace_symbol_index();
         std::string output = "[";
         bool first = true;
         std::set<std::string> seen;
-        for (const auto& path : paths) {
-            const auto analysis = analyze(path);
-            if (!analysis) continue;
-            for (const auto& symbol : analysis->snapshot->symbols) {
-                if (symbol.kind == "local" || symbol.kind == "param") continue;
-                if (!fuzzy_match(symbol.name, query) && !fuzzy_match(symbol.qualified_name, query)) continue;
-                const auto file = resolve_path(analysis->root, symbol.file);
-                if (!candidates.contains(normalized(file))) continue;
-                const auto key = symbol.qualified_name + "\n" + file + "\n" + std::to_string(symbol.offset);
-                if (!seen.insert(key).second) continue;
-                const auto symbol_text = text_for(file);
-                if (!symbol_text) continue;
-                const Text source(*symbol_text);
-                if (!first) output += ',';
-                first = false;
-                const auto container = symbol.owner.empty() ? package_for(*analysis, file) : symbol.owner;
-                output += "{\"name\":" + json_string(symbol.name) + ",\"kind\":" +
-                    std::to_string(document_symbol_kind(symbol.kind,
-                                                        symbol.kind == "fn" && !symbol.owner.empty())) +
-                    ",\"containerName\":" + json_string(container) + ",\"location\":" +
-                    location_json(uri_for(file), selection_range(source, symbol)) + "}";
-                if (seen.size() >= 300) break;
-            }
+        for (const auto& symbol : index.symbols) {
+            if (!fuzzy_match(symbol.name, query) && !fuzzy_match(symbol.qualified_name, query)) continue;
+            const auto key = symbol.qualified_name + "\n" + symbol.file + "\n" +
+                std::to_string(symbol.offset);
+            if (!seen.insert(key).second) continue;
+            const auto source_entry = index.sources.find(symbol.file);
+            if (source_entry == index.sources.end() || !source_entry->second) continue;
+            const auto& source = *source_entry->second;
+            if (!first) output += ',';
+            first = false;
+            output += "{\"name\":" + json_string(symbol.name) + ",\"kind\":" +
+                std::to_string(document_symbol_kind(symbol.kind,
+                                                    symbol.kind == "fn" && !symbol.owner.empty())) +
+                ",\"containerName\":" + json_string(symbol.container) + ",\"location\":" +
+                location_json(uri_for(symbol.file),
+                              range_for(source, symbol.offset, std::max<int64_t>(symbol.length, 1))) + "}";
             if (seen.size() >= 300) break;
         }
         return output + "]";
@@ -1946,6 +2435,14 @@ private:
         diagnose_documents();
     }
 
+    void save_document(const Json& document, const Json& params) {
+        const auto path = path_for(document.at("uri").text());
+        if (path.empty()) return;
+        if (const auto* text = std::get_if<std::string>(&params.at("text").value)) overlay_[path] = *text;
+        ++revision_;
+        if (documents_.contains(path)) diagnose_documents(path);
+    }
+
     void diagnose_documents([[maybe_unused]] const std::string& path = {}) {
 #if KEEL_HOST_ONLY
         diagnose_stage1();
@@ -1956,7 +2453,8 @@ private:
     }
 
     static std::string capabilities_json() {
-        return R"({"capabilities":{"positionEncoding":"utf-16","textDocumentSync":1,)"
+        return R"({"capabilities":{"positionEncoding":"utf-16","textDocumentSync":)"
+               R"({"openClose":true,"change":1,"save":{"includeText":false}},)"
                R"("hoverProvider":true,"definitionProvider":true,"referencesProvider":true,)"
                R"("completionProvider":{"triggerCharacters":[".",":"],"resolveProvider":false},)"
                R"("signatureHelpProvider":{"triggerCharacters":["(",","]},)"
@@ -2098,6 +2596,8 @@ private:
             if (method == "textDocument/didOpen") open_document(params.at("textDocument"));
             else if (method == "textDocument/didChange")
                 change_document(params.at("textDocument"), params);
+            else if (method == "textDocument/didSave")
+                save_document(params.at("textDocument"), params);
             else if (method == "textDocument/didClose") close_document(params.at("textDocument"));
         }
         return false;

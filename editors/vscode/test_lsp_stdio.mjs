@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import clientModule from './src/lsp_client.js';
 
@@ -12,6 +13,10 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp –
 const mainPath = path.join(root, 'main – demo.keel');
 const helperPath = path.join(root, 'helper.keel');
 const lintedPath = path.join(root, 'linted.keel');
+const cachePath = path.join(root, 'cache.keel');
+const scannerPath = path.join(root, 'scanner.keel');
+const bulkDirectory = path.join(root, 'bulk');
+const bulkFiles = [];
 
 const mainText = `package demo
 
@@ -89,6 +94,30 @@ const helperText = `package helper
 /// Returns the answer.
 pub fn answer() -> i64 { 42 }
 `;
+const shiftedHelperText = `package helper
+
+
+/// Returns the shifted answer.
+pub fn answer() -> i64 { 42 }
+`;
+const replacedHelperText = `package helper
+
+pub fn externally_replaced_helper() -> i64 { 7 }
+`;
+const scannerText = `package scanner
+
+let LSP_CONTEXT: Key[i64] = Key[i64] {}
+
+pub enum Payload {
+    Named { value: i64 },
+}
+
+pub fn template_with_quoted_brace() -> String {
+    return f"{format("{")}"
+}
+
+pub fn after_template() -> i64 { 1 }
+`;
 
 const lintedText = `package linted
 
@@ -97,13 +126,40 @@ import helper
 pub fn linted() -> i64 { 1 }
 `;
 
+const bulkFileCount = 64;
+const bulkSymbol = 'bulk_part_63_symbol';
+const cacheOpeningText = `package cache
+
+pub fn opened_cache_symbol() -> i64 { 2 }
+`;
+const cacheChangedText = `package cache
+
+pub fn changed_cache_symbol() -> i64 { 3 }
+`;
+const cacheSavedText = `package cache
+
+pub fn saved_cache_symbol() -> i64 { 4 }
+`;
+
 fs.writeFileSync(mainPath, mainText);
 fs.writeFileSync(helperPath, helperText);
 fs.writeFileSync(lintedPath, lintedText);
+fs.writeFileSync(cachePath, 'package cache\n\npub fn disk_cache_before_open() -> i64 { 1 }\n');
+fs.writeFileSync(scannerPath, scannerText);
+fs.mkdirSync(bulkDirectory);
+for (let index = 0; index < bulkFileCount; ++index) {
+    const suffix = String(index).padStart(2, '0');
+    const bulkPath = path.join(bulkDirectory, `part_${suffix}.keel`);
+    fs.writeFileSync(bulkPath,
+        `package bulk.part_${suffix}\n\npub fn bulk_part_${suffix}_symbol(value: i64) -> i64 { return value + ${index} }\n`);
+    bulkFiles.push(bulkPath);
+}
 
 const mainUri = pathToFileURL(mainPath).href;
 const helperUri = pathToFileURL(helperPath).href;
 const lintedUri = pathToFileURL(lintedPath).href;
+const cacheUri = pathToFileURL(cachePath).href;
+const bulkSymbolUri = pathToFileURL(bulkFiles[bulkFileCount - 1]).href;
 const rootUri = pathToFileURL(root).href;
 
 const client = new LspClient(compiler);
@@ -181,6 +237,11 @@ try {
     assert.equal(initialized.serverInfo.version, '0.2.0');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;
+    assert.deepEqual(capabilities.textDocumentSync, {
+        openClose: true,
+        change: 1,
+        save: { includeText: false }
+    });
     for (const name of ['hoverProvider', 'definitionProvider', 'referencesProvider', 'documentSymbolProvider',
         'workspaceSymbolProvider', 'inlayHintProvider', 'documentFormattingProvider']) {
         assert.equal(capabilities[name], true, `${name} must be advertised`);
@@ -196,6 +257,57 @@ try {
     assert.deepEqual(capabilities.semanticTokensProvider.legend.tokenModifiers, [
         'declaration', 'readonly', 'defaultLibrary', 'deprecated'
     ]);
+
+    const coldLowHitStarted = performance.now();
+    const coldLowHit = await client.request('workspace/symbol', {
+        query: 'qzxqzx_e2e_no_such_symbol_9377'
+    }, 5000);
+    const coldLowHitMs = performance.now() - coldLowHitStarted;
+    assert.deepEqual(coldLowHit, []);
+    assert.ok(coldLowHitMs <= 5000,
+        `cold zero-hit workspace/symbol took ${coldLowHitMs.toFixed(1)} ms`);
+
+    fs.writeFileSync(helperPath, shiftedHelperText);
+    const shiftedHelper = await client.request('workspace/symbol', { query: 'answer' }, 5000);
+    assert.equal(shiftedHelper.length, 1, JSON.stringify(shiftedHelper));
+    assert.equal(shiftedHelper[0].location.uri, helperUri);
+    assert.deepEqual(shiftedHelper[0].location.range.start,
+        locate(shiftedHelperText, 'pub fn answer', { offset: 7 }).position,
+        'workspace/symbol reused offsets from a stale disk snapshot');
+
+    fs.writeFileSync(helperPath, replacedHelperText);
+    assert.deepEqual(await client.request('workspace/symbol', { query: 'answer' }, 5000), [],
+        'workspace/symbol retained a declaration from a replaced disk file');
+    const replacedHelper = await client.request('workspace/symbol', {
+        query: 'externally_replaced_helper'
+    }, 5000);
+    assert.equal(replacedHelper.length, 1, JSON.stringify(replacedHelper));
+    assert.equal(replacedHelper[0].location.uri, helperUri);
+
+    fs.rmSync(helperPath);
+    assert.deepEqual(await client.request('workspace/symbol', {
+        query: 'externally_replaced_helper'
+    }, 5000), [], 'workspace/symbol retained a declaration from a deleted disk file');
+    fs.writeFileSync(helperPath, helperText);
+    assert.equal((await client.request('workspace/symbol', { query: 'answer' }, 5000)).length, 1);
+
+    for (const [query, name] of [
+        ['demo.Point.sum', 'sum'],
+        ['demo.Shape.Square.side', 'side'],
+        ['scanner.LSP_CONTEXT', 'LSP_CONTEXT'],
+        ['scanner.Payload.Named.value', 'value'],
+        ['scanner.after_template', 'after_template']
+    ]) {
+        const matches = await client.request('workspace/symbol', { query }, 5000);
+        assert.equal(matches.length, 1, `${query}: ${JSON.stringify(matches)}`);
+        assert.equal(matches[0].name, name);
+    }
+
+    const bulkHit = await client.request('workspace/symbol', { query: bulkSymbol }, 5000);
+    assert.equal(bulkHit.length, 1, JSON.stringify(bulkHit));
+    assert.equal(bulkHit[0].name, bulkSymbol);
+    assert.equal(bulkHit[0].location.uri, bulkSymbolUri);
+    fs.rmSync(bulkDirectory, { recursive: true, force: true });
 
     const invalidUri = 'untitled:invalid';
     assert.deepEqual(await client.request('textDocument/semanticTokens/full', {
@@ -234,6 +346,36 @@ try {
     assert.ok(lintedDiagnostics.some((item) =>
         item.severity === 2 && item.code === 'W0101' && /unused import/.test(item.message)),
         `expected an unused-import lint: ${JSON.stringify(lintedDiagnostics)}`);
+
+    const openedCache = diagnosticsFor(cacheUri, 1);
+    client.notify('textDocument/didOpen', {
+        textDocument: { uri: cacheUri, languageId: 'keel', version: 1, text: cacheOpeningText }
+    });
+    assert.deepEqual(await openedCache, []);
+    const diskOnly = await client.request('workspace/symbol', { query: 'disk_cache_before_open' });
+    assert.deepEqual(diskOnly, [], 'didOpen did not invalidate the workspace symbol index');
+    const openedCacheSymbol = await client.request('workspace/symbol', { query: 'opened_cache_symbol' });
+    assert.equal(openedCacheSymbol.length, 1, JSON.stringify(openedCacheSymbol));
+
+    const changedCache = diagnosticsFor(cacheUri, 2);
+    client.notify('textDocument/didChange', {
+        textDocument: { uri: cacheUri, version: 2 },
+        contentChanges: [{ text: cacheChangedText }]
+    });
+    assert.deepEqual(await changedCache, []);
+    const staleOpened = await client.request('workspace/symbol', { query: 'opened_cache_symbol' });
+    assert.deepEqual(staleOpened, [], 'didChange did not invalidate the workspace symbol index');
+    const changedCacheSymbol = await client.request('workspace/symbol', { query: 'changed_cache_symbol' });
+    assert.equal(changedCacheSymbol.length, 1, JSON.stringify(changedCacheSymbol));
+
+    client.notify('textDocument/didSave', {
+        textDocument: { uri: cacheUri },
+        text: cacheSavedText
+    });
+    const staleChanged = await client.request('workspace/symbol', { query: 'changed_cache_symbol' });
+    assert.deepEqual(staleChanged, [], 'didSave did not invalidate the workspace symbol index');
+    const savedCacheSymbol = await client.request('workspace/symbol', { query: 'saved_cache_symbol' });
+    assert.equal(savedCacheSymbol.length, 1, JSON.stringify(savedCacheSymbol));
 
     const broken = diagnosticsFor(mainUri, 2);
     client.notify('textDocument/didChange', {
@@ -378,6 +520,7 @@ try {
     const mainEdits = renamed.changes[mainUri];
     assert.equal(mainEdits.length, 2, JSON.stringify(renamed));
     assert.ok(mainEdits.every((item) => item.newText === 'sum_total'));
+    for (const edit of mainEdits) assertRange(edit.range, 'rename edit range');
     const editStarts = mainEdits.map((item) => item.range.start).sort((a, b) => a.line - b.line);
     assert.deepEqual(editStarts, [
         locate(mainText, 'pub fn total', { offset: 7 }).position,
@@ -444,4 +587,4 @@ try {
 
 assert.deepEqual(exit, { code: 0, signal: null });
 assert.equal(client.failure, undefined);
-console.log('Keel LSP stdio test passed: 13 capabilities verified');
+console.log(`Keel LSP stdio test passed: 13 capabilities, ${bulkFileCount}-file workspace index, and invalidation verified`);
