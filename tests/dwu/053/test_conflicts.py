@@ -43,6 +43,43 @@ class ConflictExplanationTests(unittest.TestCase):
         self.assertEqual(mapping["code"], "unsatisfiable")
         self.assertEqual(mapping["root"]["kind"], "solve_failure")
 
+    def test_requirement_leaves_negate_allowed_target_versions(self) -> None:
+        with self.assertRaises(UnsatisfiableError) as raised:
+            solve(
+                support.unsatisfiable_snapshot(),
+                {"app": "^1", "shared": "^1"},
+                pinned={"shared": "1.0.0"},
+            )
+        leaves = {
+            leaf.message: leaf.to_mapping()["terms"]
+            for leaf in raised.exception.explanation.terminal_incompatibilities
+        }
+        cases = (
+            ("alpha 1.0.0 requires shared >=1,<2", "alpha", "1.0.0", "1.0.0"),
+            ("beta 1.0.0 requires shared >=2", "beta", "1.0.0", "2.0.0"),
+            ("root requires shared ^1", "<root>", "<root>", "1.0.0"),
+            ("pin requires shared =1.0.0", None, None, "1.0.0"),
+        )
+        for message, parent, parent_version, target_version in cases:
+            with self.subTest(message=message):
+                expected = []
+                if parent is not None:
+                    expected.append(
+                        {
+                            "package": parent,
+                            "positive": True,
+                            "versions": [parent_version],
+                        }
+                    )
+                expected.append(
+                    {
+                        "package": "shared",
+                        "positive": False,
+                        "versions": [target_version],
+                    }
+                )
+                self.assertEqual(leaves[message], expected)
+
     def test_missing_package_fails_closed_with_clear_chain(self) -> None:
         with self.assertRaises(MissingPackageError) as raised:
             solve(support.ecosystem_snapshot(), {"absent": "^1"})
