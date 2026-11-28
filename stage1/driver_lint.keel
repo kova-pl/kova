@@ -1,6 +1,6 @@
 package keelc_stage1
 
-import std.json.{json_valid, json_get_raw, json_get_string, json_get_i64, json_get_bool}
+import std.json.{json_valid, json_get_raw, json_get_string, json_get_i64, json_get_bool, JsonCursor}
 import std.mem.{ArenaMgr}
 import driver_doc
 
@@ -175,7 +175,59 @@ fn driver_snapshot(entry: String) -> DriverProcessResult {
     let _check = svec_push(args, "check")
     let _file = svec_push(args, entry)
     let _json = svec_push(args, "--emit-sema-json")
-    return driver_capture(driver_legacy_compiler(), args, "", "")
+    let dispatcher = unsafe { keel_env_get("KOVAR_ANALYSIS_DRIVER") }
+    let compiler = if str_eq(dispatcher, "") { driver_legacy_compiler() } else { dispatcher }
+    return driver_capture(compiler, args, "", "")
+}
+
+fn driver_overlay_alias(path: String) -> String {
+    if !driver_suffix(path, ".kova") { return "" }
+    let alias = str_slice(path, 0, str_len(path) - 5) ++ ".keel"
+    return if driver_file_kind(alias) == 0 { alias } else { "" }
+}
+
+fn driver_overlay_sources(entry: String, overlays: String) -> String {
+    let parsed = JsonCursor.create(overlays)
+    parsed.expect_object_start() catch |_| { return overlays }
+    let contents = svec_new()
+    let paths = svec_new()
+    let rows = svec_new()
+    let mut source = unsafe { keel_read_file(entry) }
+    while true {
+        let member = parsed.next_object_key() catch |_| { return overlays }
+        let path = member orelse { break }
+        let text = parsed.read_string() catch |_| { return overlays }
+        let _path = svec_push(paths, path)
+        let _text = svec_push(contents, text)
+        let _row = svec_push(rows, driver_quote(path) ++ ":" ++ driver_quote(text))
+        if str_eq(path, entry) { source = text }
+    }
+    let tokens = driver_tokens(source)
+    if cb_find(tokens.words, "import") < 0 { return overlays }
+    let files = svec_new()
+    let _discovered = driver_collect_sources(lint_root(entry), files)
+    let original_count = svec_len(paths)
+    let mut i = 0
+    while i < svec_len(files) {
+        let path = svec_get(files, i)
+        i += 1
+        if driver_suffix(path, ".kova") && cb_find(paths, path) < 0 {
+            let _path = svec_push(paths, path)
+        }
+    }
+    let aliases = svec_new()
+    i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        let alias = driver_overlay_alias(path)
+        if !str_eq(alias, "") && cb_find(aliases, alias) < 0 && cb_find(paths, alias) < 0 {
+            let text = if i < original_count { svec_get(contents, i) } else { unsafe { keel_read_file(path) } }
+            let _name = svec_push(aliases, alias)
+            let _row = svec_push(rows, driver_quote(alias) ++ ":" ++ driver_quote(text))
+        }
+        i += 1
+    }
+    return "{" ++ driver_join(rows, ",") ++ "}"
 }
 
 fn driver_analysis_overlay(entry: String, overlays: String) -> DriverProcessResult {
@@ -183,7 +235,7 @@ fn driver_analysis_overlay(entry: String, overlays: String) -> DriverProcessResu
     let _check = svec_push(args, "check")
     let _worker = svec_push(args, "--analysis-worker")
     return driver_capture(driver_legacy_compiler(), args, "",
-        "{\"id\":1,\"entry\":" ++ driver_quote(entry) ++ ",\"overlays\":" ++ overlays ++ "}\n")
+        "{\"id\":1,\"entry\":" ++ driver_quote(entry) ++ ",\"overlays\":" ++ driver_overlay_sources(entry, overlays) ++ "}\n")
 }
 
 fn lint_root(path: String) -> String {
@@ -210,7 +262,12 @@ fn lint_report_path(entry: String, reported: String) -> String {
     let path = if str_starts_with(reported, "/") || has_drive_root(reported) { reported }
         else { path_join(path_dirname(entry), reported) }
     let canonical = canonical_file(path)
-    return if str_eq(canonical, "") { path } else { canonical }
+    if !str_eq(canonical, "") { return canonical }
+    if driver_suffix(path, ".keel") {
+        let kovar = canonical_file(str_slice(path, 0, str_len(path) - 5) ++ ".kova")
+        if !str_eq(kovar, "") { return kovar }
+    }
+    return path
 }
 
 fn lint_location(issue: String, entry: String) -> String {
