@@ -9,7 +9,17 @@ package tests.dwu_099
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.fs.capability.{Fs}
+import std.fs.capability.{
+    Dir,
+    File,
+    FileKind,
+    Fs,
+    FsCapabilities,
+    FsError,
+    Metadata,
+    OpenOptions,
+    ReadDir,
+}
 import std.fs.embed.{EmbedEntry, EmbedFs}
 import std.fs.os.{OsFs}
 import std.http.file_server.{
@@ -19,7 +29,9 @@ import std.http.file_server.{
     FileServerConfig,
     FileServerErr,
     NeverCancel,
+    Prepared,
     StreamOutcome,
+    WriterSink,
 }
 import std.http.{
     HttpClientConn,
@@ -29,6 +41,8 @@ import std.http.{
     HttpServer,
     header_value,
 }
+import std.io.{IoErr, Writer}
+import std.path.components.{PathView}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{byte_len, contains}
 
@@ -40,6 +54,7 @@ extern "c" fn keel_str_try_value_copy(
     length: usize,
     require_backing: u32,
 ) -> bool
+extern "c" fn truncate(path: String, length: i64) -> i32
 
 const BIG_TEXT: String = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -213,12 +228,126 @@ impl CancelToken for CounterCancel {
     }
 }
 
+pub struct ShortWriter {
+    accepted: Vec[i64],
+    limit: i64,
+}
+
+impl Writer for ShortWriter {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        let count = if src.len() < self.limit { src.len() } else { self.limit }
+        if count <= 0 {
+            return Ok(0)
+        }
+        self.accepted.set(0, (self.accepted.get(0) orelse 0) + count)
+        return Ok(count)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        return Ok(void)
+    }
+}
+
+pub struct CountingFs {
+    inner: OsFs,
+    reads: Vec[i64],
+    inflate_file_len: i64,
+}
+
+impl Fs for CountingFs {
+    pub fn capabilities(self) -> FsCapabilities {
+        return self.inner.capabilities()
+    }
+
+    pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
+        return self.inner.open(path, options)
+    }
+
+    pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
+        return self.inner.open_dir(path)
+    }
+
+    pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
+        return self.inner.read_dir(dir, max_entries)
+    }
+
+    pub fn metadata(
+        self,
+        path: PathView,
+        follow_symlinks: bool,
+    ) -> Result[Metadata, FsError] {
+        let metadata = try self.inner.metadata(path, follow_symlinks)
+        let len = if metadata.kind == FileKind.File && self.inflate_file_len > 0 {
+            metadata.len + self.inflate_file_len as u64
+        } else {
+            metadata.len
+        }
+        return Ok(Metadata { kind: metadata.kind, len: len })
+    }
+
+    pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
+        return self.inner.create_dir(path)
+    }
+
+    pub fn remove_file(self, path: PathView) -> Result[void, FsError] {
+        return self.inner.remove_file(path)
+    }
+
+    pub fn remove_dir(self, path: PathView) -> Result[void, FsError] {
+        return self.inner.remove_dir(path)
+    }
+
+    pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
+        return self.inner.rename(from, to)
+    }
+
+    pub fn read_at(
+        self,
+        file: File,
+        offset: u64,
+        max_bytes: i64,
+    ) -> Result[ByteBuffer, FsError] {
+        let chunk = try self.inner.read_at(file, offset, max_bytes)
+        self.reads.set(0, (self.reads.get(0) orelse 0) + chunk.len())
+        return Ok(chunk)
+    }
+
+    pub fn write_at(
+        self,
+        file: File,
+        offset: u64,
+        data: ByteBuffer,
+    ) -> Result[i64, FsError] {
+        return self.inner.write_at(file, offset, data)
+    }
+
+    pub fn sync_file(self, file: File) -> Result[void, FsError] {
+        return self.inner.sync_file(file)
+    }
+
+    pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        return self.inner.sync_dir(dir)
+    }
+
+    pub fn close_file(self, file: File) -> Result[void, FsError] {
+        return self.inner.close_file(file)
+    }
+
+    pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
+        return self.inner.close_dir(dir)
+    }
+}
+
 fn assets() -> Vec[EmbedEntry] {
     let entries = Vec[EmbedEntry].create()
     entries.push(EmbedEntry.file("index.html", "<h1>root</h1>"))
     entries.push(EmbedEntry.file("hello.txt", "0123456789"))
     entries.push(EmbedEntry.directory("docs"))
     entries.push(EmbedEntry.file("docs/index.html", "docs index"))
+    entries.push(EmbedEntry.directory("docs space"))
+    entries.push(EmbedEntry.file("docs space/index.html", "space index"))
+    entries.push(EmbedEntry.directory("needle%dir"))
+    entries.push(EmbedEntry.file("needle%dir/index.html", "percent index"))
     entries.push(EmbedEntry.directory("listing"))
     entries.push(EmbedEntry.file("listing/a b.txt", "space"))
     entries.push(EmbedEntry.file("listing/<x>.txt", "escape"))
@@ -253,6 +382,86 @@ fn raw_binary() -> String {
     return unsafe { *out }
 }
 
+fn check_writer_sink() -> void {
+    let accepted = Vec[i64].create()
+    accepted.push(0)
+    let chunk = match Bytes.from_str("abcdef") {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL writer sink: allocate chunk")
+            assert_msg(false, "writer sink chunk")
+            return
+        },
+    }
+    let mut sink = WriterSink[ShortWriter].create(ShortWriter { accepted: accepted, limit: 2 })
+    match sink.write_chunk(chunk) {
+        Ok(_) => {},
+        Err(_) => {
+            println("FAIL writer sink: short write rejected")
+            assert_msg(false, "writer sink short write")
+        },
+    }
+    assert_eq(accepted.get(0) orelse 0, 6)
+    chunk.destroy()
+    accepted.destroy()
+
+    let zero_progress = Vec[i64].create()
+    zero_progress.push(0)
+    let zero_chunk = match Bytes.from_str("x") {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL writer sink: allocate zero chunk")
+            assert_msg(false, "writer sink zero chunk")
+            return
+        },
+    }
+    let mut zero_sink = WriterSink[ShortWriter].create(ShortWriter {
+        accepted: zero_progress,
+        limit: 0,
+    })
+    match zero_sink.write_chunk(zero_chunk) {
+        Err(FileServerErr.Io(IoErr.WriteZero)) => {},
+        _ => {
+            println("FAIL writer sink: no-progress write was not WriteZero")
+            assert_msg(false, "writer sink no progress")
+        },
+    }
+    zero_chunk.destroy()
+    zero_progress.destroy()
+}
+
+fn restore_os_file(fs: OsFs, relative: String, content: String) -> void {
+    let file = match fs.open(PathView.posix(relative), OpenOptions.read_write()) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL truncation restore: open " ++ relative)
+            assert_msg(false, "truncation restore open")
+            return
+        },
+    }
+    let bytes = match Bytes.from_str(content) {
+        Ok(value) => value,
+        Err(_) => {
+            fs.close_file(file) catch |_| {}
+            println("FAIL truncation restore: allocate " ++ relative)
+            assert_msg(false, "truncation restore allocate")
+            return
+        },
+    }
+    defer bytes.destroy()
+    let written = fs.write_at(file, 0, bytes) catch |_| {
+        fs.close_file(file) catch |_| {}
+        println("FAIL truncation restore: write " ++ relative)
+        assert_msg(false, "truncation restore write")
+        return
+    }
+    fs.close_file(file) catch |_| {}
+    if written != byte_len(content) {
+        println("FAIL truncation restore: short write " ++ relative)
+        assert_msg(false, "truncation restore short write")
+    }
+}
+
 fn check_conditional(
     server: FileServer,
     etag: String,
@@ -282,6 +491,17 @@ fn check_conditional(
         "conditional list",
     )
     expect_body(listed, "", "conditional list body")
+
+    let repeated = expect_status(
+        server.handle(request_headers(
+            "GET",
+            "/hello.txt",
+            "If-None-Match: \"other\"\r\nIf-None-Match: " ++ etag,
+        )),
+        304,
+        "conditional repeated fields",
+    )
+    expect_body(repeated, "", "conditional repeated body")
 
     let star = expect_status(
         server.handle(request_headers("GET", "/hello.txt", "If-None-Match: *")),
@@ -392,6 +612,17 @@ fn check_ranges(server: FileServer) -> void {
         "range multiple",
     )
     assert_eq(header(multiple, "Content-Range"), "bytes */10")
+
+    let repeated = expect_status(
+        server.handle(request_headers(
+            "GET",
+            "/hello.txt",
+            "Range: bytes=0-1\r\nRange: bytes=3-4",
+        )),
+        416,
+        "range repeated fields",
+    )
+    assert_eq(header(repeated, "Content-Range"), "bytes */10")
 
     let malformed = expect_status(
         server.handle(request_headers("GET", "/hello.txt", "Range: bytes=abc")),
@@ -545,6 +776,104 @@ fn run_suite[F: Fs](fs: F, label: String) -> void {
     range_capture.destroy()
     range_flag.destroy()
 
+    let listing_capture = Capture.create()
+    let listing_flag = Vec[i64].create()
+    listing_flag.push(0)
+    let listing_sink = RecordSink {
+        capture: listing_capture,
+        cancel_after: 0,
+        cancel: listing_flag,
+    }
+    let streamed_listing = match chunked.stream(
+        request("GET", "/listing/"),
+        listing_sink,
+        NeverCancel {},
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": streamed listing")
+            assert_msg(false, "streamed listing")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(streamed_listing.status, 200)
+    assert_eq(streamed_listing.content_length > 0, true)
+    assert_eq(streamed_listing.body_length, streamed_listing.content_length)
+    assert_eq(listing_capture.total_bytes(), streamed_listing.content_length)
+    listing_capture.destroy()
+    listing_flag.destroy()
+
+    let head_listing_capture = Capture.create()
+    let head_listing_flag = Vec[i64].create()
+    head_listing_flag.push(0)
+    let head_listing_sink = RecordSink {
+        capture: head_listing_capture,
+        cancel_after: 0,
+        cancel: head_listing_flag,
+    }
+    let head_listing = match chunked.stream(
+        request("HEAD", "/listing/"),
+        head_listing_sink,
+        NeverCancel {},
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": HEAD listing stream")
+            assert_msg(false, "HEAD listing stream")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(head_listing.status, 200)
+    assert_eq(head_listing.content_length > 0, true)
+    assert_eq(head_listing.body_length, 0)
+    assert_eq(head_listing_capture.chunk_count(), 0)
+    head_listing_capture.destroy()
+    head_listing_flag.destroy()
+
+    let missing_capture = Capture.create()
+    let missing_flag = Vec[i64].create()
+    missing_flag.push(0)
+    let missing_sink = RecordSink {
+        capture: missing_capture,
+        cancel_after: 0,
+        cancel: missing_flag,
+    }
+    let streamed_missing = match chunked.stream(
+        request("GET", "/missing.txt"),
+        missing_sink,
+        NeverCancel {},
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            println("FAIL " ++ label ++ ": streamed error")
+            assert_msg(false, "streamed error")
+            StreamOutcome {
+                status: 0,
+                content_type: "",
+                content_length: 0,
+                body_length: 0,
+                extra_headers: "",
+            }
+        },
+    }
+    assert_eq(streamed_missing.status, 404)
+    assert_eq(streamed_missing.body_length, 9)
+    assert_eq(missing_capture.total_bytes(), 9)
+    missing_capture.destroy()
+    missing_flag.destroy()
+
     let redirect = expect_status(server.handle(request("GET", "/docs")), 301, label ++ " redirect")
     assert_eq(header(redirect, "Location"), "/docs/")
     let redirect_query = expect_status(
@@ -553,6 +882,30 @@ fn run_suite[F: Fs](fs: F, label: String) -> void {
         label ++ " redirect query",
     )
     assert_eq(header(redirect_query, "Location"), "/docs/?x=1")
+    let canonical_redirect = expect_status(
+        server.handle(request("GET", "//docs")),
+        301,
+        label ++ " canonical redirect",
+    )
+    assert_eq(header(canonical_redirect, "Location"), "/docs/")
+    let canonical_query = expect_status(
+        server.handle(request_query("GET", "///docs", "x=1")),
+        301,
+        label ++ " canonical redirect query",
+    )
+    assert_eq(header(canonical_query, "Location"), "/docs/?x=1")
+    let encoded_redirect = expect_status(
+        server.handle(request("GET", "//docs%20space")),
+        301,
+        label ++ " encoded redirect",
+    )
+    assert_eq(header(encoded_redirect, "Location"), "/docs%20space/")
+    let encoded_percent = expect_status(
+        server.handle(request_query("GET", "//needle%25dir", "a=1")),
+        301,
+        label ++ " percent redirect",
+    )
+    assert_eq(header(encoded_percent, "Location"), "/needle%25dir/?a=1")
     let docs = expect_status(server.handle(request("GET", "/docs/")), 200, label ++ " docs index")
     expect_body(docs, "docs index", label ++ " docs index body")
 
@@ -564,6 +917,13 @@ fn run_suite[F: Fs](fs: F, label: String) -> void {
     assert_eq(listing.response.content_type, "text/html; charset=utf-8")
     assert_eq(contains(listing.response.body, "a%20b.txt"), true)
     assert_eq(contains(listing.response.body, "&lt;x&gt;.txt"), true)
+    let repeated_listing = expect_status(
+        server.handle(request("GET", "//listing/")),
+        200,
+        label ++ " canonical listing",
+    )
+    assert_eq(contains(repeated_listing.response.body, "href=\"/listing/a%20b.txt\""), true)
+    assert_eq(contains(repeated_listing.response.body, "href=\"//listing"), false)
 
     let empty_listing = expect_status(
         server.handle(request("GET", "/empty/")),
@@ -707,6 +1067,30 @@ fn run_suite[F: Fs](fs: F, label: String) -> void {
     pre_capture.destroy()
     pre_flag.destroy()
 
+    let generated_capture = Capture.create()
+    let generated_flag = Vec[i64].create()
+    generated_flag.push(1)
+    let generated_sink = RecordSink {
+        capture: generated_capture,
+        cancel_after: 0,
+        cancel: generated_flag,
+    }
+    let generated_canceled = chunked.stream(
+        request("GET", "/listing/"),
+        generated_sink,
+        CounterCancel { flag: generated_flag },
+    )
+    match generated_canceled {
+        Err(FileServerErr.Canceled) => {},
+        _ => {
+            println("FAIL " ++ label ++ ": expected generated-body cancel")
+            assert_msg(false, "generated-body cancel")
+        },
+    }
+    assert_eq(generated_capture.chunk_count(), 0)
+    generated_capture.destroy()
+    generated_flag.destroy()
+
     assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
     println("suite " ++ label ++ " PASS")
 }
@@ -743,6 +1127,95 @@ fn check_os_symlinks(root: String) -> void {
         "os lexical traversal",
     )
     expect_no_secret(traversal, "os lexical traversal")
+
+    let reads = Vec[i64].create()
+    reads.push(0)
+    let counting = CountingFs { inner: fs, reads: reads, inflate_file_len: 0 }
+    let counting_server = FileServer.new(counting)
+    let ranged = expect_status(
+        counting_server.handle(request_headers("GET", "/hello.txt", "Range: bytes=2-3")),
+        206,
+        "os range read bound",
+    )
+    expect_body(ranged, "23", "os range read body")
+    assert_eq(reads.get(0) orelse 0, 2)
+    reads.destroy()
+
+    let lying_reads = Vec[i64].create()
+    lying_reads.push(0)
+    let lying = CountingFs {
+        inner: fs,
+        reads: lying_reads,
+        inflate_file_len: 1,
+    }
+    let lying_server = FileServer.new(lying)
+    match lying_server.handle(request("GET", "/hello.txt")) {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => {
+            println("FAIL os etag truncation: premature EOF was accepted")
+            assert_msg(false, "os etag truncation")
+        },
+    }
+    lying_reads.destroy()
+
+    let read_body = match server.prepare(request("GET", "/shrink-read.txt"), NeverCancel {}) {
+        Ok(Prepared.Body(value)) => value,
+        _ => {
+            println("FAIL os read truncation: prepare")
+            assert_msg(false, "os read truncation prepare")
+            return
+        },
+    }
+    if unsafe { truncate(root ++ "/shrink-read.txt", 2) } != 0 {
+        read_body.close()
+        println("FAIL os read truncation: truncate")
+        assert_msg(false, "os read truncation truncate")
+        return
+    }
+    let short_read = read_body.read_all(NeverCancel {})
+    restore_os_file(fs, "shrink-read.txt", "0123456789")
+    match short_read {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => {
+            println("FAIL os read truncation: short read returned success")
+            assert_msg(false, "os read truncation")
+        },
+    }
+
+    let stream_body = match server.prepare(request("GET", "/shrink-stream.txt"), NeverCancel {}) {
+        Ok(Prepared.Body(value)) => value,
+        _ => {
+            println("FAIL os stream truncation: prepare")
+            assert_msg(false, "os stream truncation prepare")
+            return
+        },
+    }
+    if unsafe { truncate(root ++ "/shrink-stream.txt", 2) } != 0 {
+        stream_body.close()
+        println("FAIL os stream truncation: truncate")
+        assert_msg(false, "os stream truncation truncate")
+        return
+    }
+    let truncation_capture = Capture.create()
+    let truncation_flag = Vec[i64].create()
+    truncation_flag.push(0)
+    let truncation_sink = RecordSink {
+        capture: truncation_capture,
+        cancel_after: 0,
+        cancel: truncation_flag,
+    }
+    let short_stream = stream_body.stream(truncation_sink, NeverCancel {})
+    restore_os_file(fs, "shrink-stream.txt", "0123456789")
+    match short_stream {
+        Err(FileServerErr.Fs(FsError.Io)) => {},
+        _ => {
+            println("FAIL os stream truncation: short stream returned success")
+            assert_msg(false, "os stream truncation")
+        },
+    }
+    assert_eq(truncation_capture.total_bytes(), 2)
+    truncation_capture.destroy()
+    truncation_flag.destroy()
 
     if unsafe { keel_env_get("DWU099_RACE") } == "1" {
         let mut index = 0
@@ -868,6 +1341,7 @@ fn main() {
         assert_msg(false, "DWU099_ROOT")
         return
     }
+    check_writer_sink()
     let os_fs = match OsFs.rooted(root) {
         Ok(value) => value,
         Err(_) => {

@@ -32,21 +32,30 @@ missing paths.
 
 - `GET` and `HEAD` are served; every other method returns `405` with
   `Allow: GET, HEAD`.
-- File responses include `ETag`, `Accept-Ranges: bytes`, and inferred
-  `Content-Type`.
-- `If-None-Match` supports exact, weak, list, and `*` forms and returns `304`.
+- Full responses and conditional evaluations include `ETag`,
+  `Accept-Ranges: bytes`, and inferred `Content-Type`. Unconditional range
+  responses omit `ETag`: the generic `Fs` contract has no cheap version token,
+  so producing one would require reading the whole representation before a
+  small range.
+- `If-None-Match` supports exact, weak, list, `*`, and repeated fields, and
+  returns `304`.
 - `Range: bytes=...` supports bounded, open-ended, and suffix ranges. A
   single range returns `206`; malformed, multiple, or unsatisfiable ranges
-  return `416` with `Content-Range: bytes */<size>`.
-- Directories without a trailing slash redirect to the slash-qualified path.
+  return `416` with `Content-Range: bytes */<size>`. Repeated `Range` fields
+  are rejected rather than implicitly choosing one.
+- Directories without a trailing slash redirect to a canonical origin-relative
+  path with exactly one leading slash, percent-encoded segments, and the
+  original query preserved.
   A directory with an index file serves it; otherwise a bounded HTML listing
   is generated unless listings are disabled.
 - Missing paths use the configured fallback when present.
 
 `handle()` returns the full representation body for `HEAD` so the HTTP
 transport can emit the correct `Content-Length` while suppressing the body.
-Use `stream()` when the caller writes the body itself; it emits zero chunks
-for `HEAD`.
+Use `stream()` when the caller writes the body itself. It writes file,
+listing, redirect, and error bodies to the sink for `GET`, emits zero chunks
+for `HEAD`, and reports an error rather than success when a file ends before
+the advertised length.
 
 ## Path Confinement
 
@@ -79,9 +88,10 @@ fn send(server: FileServer, request: HttpRequest, sink: dyn ByteSink,
 ```
 
 `FileBody.stream()` reads at most `chunk_bytes` per backend call and checks
-the cancellation token before every read and after every sink write. File
-handles are closed on success, cancellation, sink failure, and backend read
-errors. `FileBody.stream()` and `FileServer.stream()` return
+the cancellation token before every read and after every sink write.
+`FileServer.stream()` also chunks generated bodies. File handles are closed on
+success, cancellation, sink failure, backend read errors, and premature EOF.
+`FileBody.stream()` and `FileServer.stream()` return
 `FileServerErr.Canceled` immediately at those checkpoints. Use `prepare()`
 when the transport needs to send headers before reading the body;
 `FileServer.stream()` is the convenience form for sinks that buffer or label
@@ -94,4 +104,5 @@ the body themselves.
 
 `tests/dwu/099/run_tests.sh` runs the same behavioral suite against rooted
 `OsFs` and `EmbedFs`, then adds OS symlink confinement, a live symlink-swap
-race, loopback HTTP exchange, regular mode, and `--sanitize=mem`.
+race, truncation/EOF handling, bounded range reads, loopback HTTP exchange,
+regular mode, and `--sanitize=mem`.

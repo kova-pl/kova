@@ -23,14 +23,13 @@ import std.http.{
     HttpRequest,
     HttpResponse,
     HttpResponseWithHeaders,
-    header_value,
 }
 import std.internal.rt.{keel_bytes_at}
 import std.io.{IoErr, Writer}
 import std.path.components.{PathView}
 import std.task.{is_canceled}
 import std.text.scan.{byte_slice, find_byte_offset, starts_with}
-import std.text.{byte_len, trim_ascii}
+import std.text.{byte_at, byte_len, trim_ascii}
 
 import path
 import range
@@ -86,11 +85,27 @@ impl[W: Writer] WriterSink[W] {
 
 impl[W: Writer] ByteSink for WriterSink[W] {
     pub fn write_chunk(mut self, chunk: ByteBuffer) -> Result[void, FileServerErr] {
-        let written = self.writer.write_bytes(chunk) catch |error| {
-            return Err(FileServerErr.Io(error))
-        }
-        if written != chunk.len() {
-            return Err(FileServerErr.Io(IoErr.WriteZero))
+        let count = chunk.len()
+        let mut offset = 0
+        while offset < count {
+            let remaining = if offset == 0 {
+                chunk
+            } else {
+                chunk.slice(offset, count) catch |_| {
+                    return Err(FileServerErr.Io(IoErr.Other))
+                }
+            }
+            let length = remaining.len()
+            let mut writer = self.writer
+            let written = writer.write_bytes(remaining) catch |error| {
+                if offset != 0 { remaining.destroy() }
+                return Err(FileServerErr.Io(error))
+            }
+            if offset != 0 { remaining.destroy() }
+            if written <= 0 {
+                return Err(FileServerErr.Io(IoErr.WriteZero))
+            }
+            offset += if written > length { length } else { written }
         }
         return Ok(void)
     }
@@ -306,6 +321,16 @@ fn server_file_headers(etag: String, content_range: String) -> String {
     return headers
 }
 
+fn server_range_error(etag: String, size: i64) -> HttpResponseWithHeaders {
+    let mut response = HttpResponse.text(416, "Range Not Satisfiable")
+    .with_header("Content-Range", unsatisfied_content_range(size))
+    .header("Accept-Ranges", "bytes")
+    if etag != "" {
+        response = response.header("ETag", etag)
+    }
+    return response
+}
+
 fn server_etag_matches(value: String, etag: String) -> bool {
     if etag == "" { return false }
     let text = trim_ascii(value)
@@ -315,6 +340,7 @@ fn server_etag_matches(value: String, etag: String) -> bool {
     while start <= size {
         let end = find_byte_offset(text, ",", start) orelse size
         let token = trim_ascii(byte_slice(text, start, end))
+        if token == "*" { return true }
         if token == etag { return true }
         if starts_with(token, "W/") && byte_len(token) > 2 &&
         byte_slice(token, 2, byte_len(token)) == etag {
@@ -328,6 +354,68 @@ fn server_etag_matches(value: String, etag: String) -> bool {
 
 fn server_etag_value(hash: u64, size: i64) -> String {
     return "\"" ++ fmt_hex_lower(hash as i64) ++ "-" ++ fmt_i64(size) ++ "\""
+}
+
+struct ServerHeaderField {
+    value: String,
+    count: i64,
+}
+
+fn server_ascii_fold(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn server_same_header(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) { return false }
+    let mut index = 0
+    while index < size {
+        if server_ascii_fold(byte_at(left, index)) != server_ascii_fold(byte_at(right, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn server_trim_ows(text: String) -> String {
+    let size = byte_len(text)
+    let mut start = 0
+    let mut end = size
+    while start < end && (byte_at(text, start) == 32 || byte_at(text, start) == 9) {
+        start += 1
+    }
+    while end > start && (byte_at(text, end - 1) == 32 || byte_at(text, end - 1) == 9) {
+        end -= 1
+    }
+    return byte_slice(text, start, end)
+}
+
+// Repeated conditional fields are equivalent to one comma-combined field.
+// Range uses the same pass to count fields because the response contract
+// supports exactly one range field.
+fn server_header_field(headers: String, name: String) -> Option[ServerHeaderField] {
+    let size = byte_len(headers)
+    let mut value = ""
+    let mut count = 0
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse { break }
+        if colon < end && server_same_header(byte_slice(headers, offset, colon), name) {
+            let field = server_trim_ows(byte_slice(headers, colon + 1, end))
+            if count == 0 {
+                value = field
+            } else {
+                value = value ++ ", " ++ field
+            }
+            count += 1
+        }
+        if end == size { break }
+        offset = end + 2
+    }
+    if count == 0 { return None }
+    return Some(ServerHeaderField { value: value, count: count })
 }
 
 // HTTP response bodies are `String` values, but assets may contain arbitrary
@@ -371,7 +459,7 @@ fn server_etag(
         let received = chunk.len()
         if received == 0 {
             chunk.destroy()
-            break
+            return Err(FileServerErr.Fs(FsError.Io))
         }
         let handle = chunk.runtime_handle()
         let mut index = 0
@@ -384,6 +472,44 @@ fn server_etag(
         offset += received
     }
     return Ok(server_etag_value(hash, size))
+}
+
+fn server_write_generated(
+    body: String,
+    method: String,
+    chunk_bytes: i64,
+    mut sink: dyn ByteSink,
+    cancel: dyn CancelToken,
+) -> Result[i64, FileServerErr] {
+    if cancel.canceled() { return Err(FileServerErr.Canceled) }
+    let length = byte_len(body)
+    if server_is_head(method) || length == 0 {
+        return Ok(0)
+    }
+    let chunk = match Bytes.from_str(body) {
+        Ok(value) => value,
+        Err(_) => { return Err(FileServerErr.OutOfMemory) },
+    }
+    defer chunk.destroy()
+    let mut offset = 0
+    while offset < length {
+        if cancel.canceled() { return Err(FileServerErr.Canceled) }
+        let end = server_min(length, offset + chunk_bytes)
+        let part = chunk.slice(offset, end) catch |_| {
+            return Err(FileServerErr.OutOfMemory)
+        }
+        let written = match sink.write_chunk(part) {
+            Ok(_) => part.len(),
+            Err(error) => {
+                part.destroy()
+                return Err(error)
+            },
+        }
+        part.destroy()
+        offset += written
+    }
+    if cancel.canceled() { return Err(FileServerErr.Canceled) }
+    return Ok(length)
 }
 
 impl FileBody {
@@ -415,7 +541,7 @@ impl FileBody {
         }
         defer output.destroy()
         let mut offset = self.start
-        while self.length > 0 && offset <= self.end {
+        while offset <= self.end {
             if cancel.canceled() { return Err(FileServerErr.Canceled) }
             let remaining = self.end - offset + 1
             let want = server_min(self.chunk_bytes, remaining)
@@ -426,7 +552,7 @@ impl FileBody {
             let received = chunk.len()
             if received == 0 {
                 chunk.destroy()
-                break
+                return Err(FileServerErr.Fs(FsError.Io))
             }
             output.append_bytes(chunk) catch |_| {
                 chunk.destroy()
@@ -463,7 +589,7 @@ impl FileBody {
             let received = chunk.len()
             if received == 0 {
                 chunk.destroy()
-                break
+                return Err(FileServerErr.Fs(FsError.Io))
             }
             match sink.write_chunk(chunk) {
                 Ok(_) => { chunk.destroy() },
@@ -555,9 +681,9 @@ impl FileServer {
         cancel: dyn CancelToken,
     ) -> Result[Target, FileServerErr] {
         if !decoded.trailing_slash {
-            let mut location = request.path ++ "/"
-            if request.query != "" {
-                location = location ++ "?" ++ request.query
+            let location = match canonical_location(decoded.relative, request.query) {
+                Ok(value) => value,
+                Err(_) => { return Ok(Target.Response(server_bad_request())) },
             }
             return Ok(Target.Redirect(location))
         }
@@ -648,6 +774,10 @@ impl FileServer {
         let mut writer = StringWriter.create()
         defer writer.close()
         let escaped_path = html_escape(request.path)
+        let base = match canonical_location(relative, "") {
+            Ok(value) => value,
+            Err(_) => { return Ok(server_internal_error()) },
+        }
         writer.write_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of " ++
             escaped_path ++ "</title></head><body><h1>Index of " ++ escaped_path ++
             "</h1><ul>") catch |_| { return Err(FileServerErr.OutOfMemory) }
@@ -670,7 +800,7 @@ impl FileServer {
                 continue
             }
             let suffix = if entry.kind == FileKind.Directory { "/" } else { "" }
-            let href = request.path ++ percent_encode_segment(entry.name) ++ suffix
+            let href = base ++ percent_encode_segment(entry.name) ++ suffix
             let label = html_escape(entry.name) ++ suffix
             writer.write_str("<li><a href=\"" ++ html_escape(href) ++ "\">" ++ label ++ "</a></li>") catch |_| {
                 return Err(FileServerErr.OutOfMemory)
@@ -699,29 +829,51 @@ impl FileServer {
             return Ok(Prepared.Response(server_internal_error()))
         }
         let chunk_bytes = server_chunk_bytes(self.config)
-        let etag = try server_etag(self.fs, file, size, chunk_bytes, cancel)
-        if cancel.canceled() { return Err(FileServerErr.Canceled) }
-
-        let not_modified = match header_value(request.headers, "If-None-Match") {
-            Some(value) => server_etag_matches(value, etag),
+        let condition = server_header_field(request.headers, "If-None-Match")
+        let range = server_header_field(request.headers, "Range")
+        let has_condition = match condition {
+            Some(_) => true,
             None => false,
         }
-        if not_modified {
-            self.fs.close_file(file) catch |_| {}
-            return Ok(Prepared.Response(HttpResponse {
-                status: 304,
-                content_type: "",
-                body: "",
-            }.with_header("ETag", etag).header("Accept-Ranges", "bytes")))
+        let has_range = match range {
+            Some(_) => true,
+            None => false,
+        }
+        let mut etag = ""
+        if has_condition {
+            etag = try server_etag(self.fs, file, size, chunk_bytes, cancel)
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
+            let value = match condition {
+                Some(field) => field.value,
+                None => "",
+            }
+            if server_etag_matches(value, etag) {
+                self.fs.close_file(file) catch |_| {}
+                return Ok(Prepared.Response(HttpResponse {
+                    status: 304,
+                    content_type: "",
+                    body: "",
+                }.with_header("ETag", etag).header("Accept-Ranges", "bytes")))
+            }
+        } else if !has_range {
+            // Full responses need a strong content validator. Unconditional
+            // range responses avoid pre-reading the whole representation;
+            // the Fs contract exposes no cheap version token to hash instead.
+            etag = try server_etag(self.fs, file, size, chunk_bytes, cancel)
+            if cancel.canceled() { return Err(FileServerErr.Canceled) }
         }
 
         let mut status = 200
         let mut start = 0
         let mut end = size - 1
         let mut content_range_header = ""
-        match header_value(request.headers, "Range") {
-            Some(value) => {
-                match parse_range(value, size) {
+        match range {
+            Some(field) => {
+                if field.count != 1 {
+                    self.fs.close_file(file) catch |_| {}
+                    return Ok(Prepared.Response(server_range_error(etag, size)))
+                }
+                match parse_range(field.value, size) {
                     Ok(value) => {
                         status = 206
                         start = value.start
@@ -730,12 +882,7 @@ impl FileServer {
                     },
                     Err(_) => {
                         self.fs.close_file(file) catch |_| {}
-                        return Ok(Prepared.Response(
-                            HttpResponse.text(416, "Range Not Satisfiable")
-                            .with_header("Content-Range", unsatisfied_content_range(size))
-                            .header("Accept-Ranges", "bytes")
-                            .header("ETag", etag)
-                        ))
+                        return Ok(Prepared.Response(server_range_error(etag, size)))
                     },
                 }
             },
@@ -829,7 +976,13 @@ impl FileServer {
                 status: response.response.status,
                 content_type: response.response.content_type,
                 content_length: byte_len(response.response.body),
-                body_length: 0,
+                body_length: try server_write_generated(
+                    response.response.body,
+                    request.method,
+                    server_chunk_bytes(self.config),
+                    sink,
+                    cancel,
+                ),
                 extra_headers: response.extra_headers,
             }),
             Prepared.Body(body) => {

@@ -142,6 +142,8 @@ fi
 
 mkdir -p \
     "$scratch/root/docs" \
+    "$scratch/root/docs space" \
+    "$scratch/root/needle%dir" \
     "$scratch/root/listing" \
     "$scratch/root/empty" \
     "$scratch/outside" \
@@ -149,6 +151,8 @@ mkdir -p \
 printf '<h1>root</h1>' >"$scratch/root/index.html"
 printf '0123456789' >"$scratch/root/hello.txt"
 printf 'docs index' >"$scratch/root/docs/index.html"
+printf 'space index' >"$scratch/root/docs space/index.html"
+printf 'percent index' >"$scratch/root/needle%dir/index.html"
 printf 'space' >"$scratch/root/listing/a b.txt"
 printf 'escape' >"$scratch/root/listing/<x>.txt"
 printf 'fallback' >"$scratch/root/fallback.html"
@@ -162,6 +166,8 @@ printf 'wasm' >"$scratch/root/app.wasm"
 printf '\377\000A' >"$scratch/root/binary.bin"
 printf 'plain' >"$scratch/root/noext"
 printf 'inside' >"$scratch/root/race.txt"
+printf '0123456789' >"$scratch/root/shrink-read.txt"
+printf '0123456789' >"$scratch/root/shrink-stream.txt"
 printf 'TOP-SECRET' >"$scratch/outside/secret.txt"
 ln -s ../outside/secret.txt "$scratch/root/escape.txt"
 ln -s ../outside "$scratch/root/escape-dir"
