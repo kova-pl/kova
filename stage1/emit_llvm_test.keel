@@ -218,3 +218,28 @@ test "verified Bridge strings concatenate and compare through the runtime ABI" {
     assert_eq(contains(emitted.ir, "call void @\"keel_str_value_concat\"(ptr "), true)
     assert_eq(contains(emitted.ir, "call i1 @\"keel_str_value_eq\"(ptr "), true)
 }
+
+test "verified Bridge options preserve nested record payloads" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nSTRUCT Value count:i64\nSTRUCT Container value:opt:struct:Value\n" ++
+        "FN empty opt:struct:Value\nRET (wrap none opt:struct:Value)\nENDFN\n" ++
+        "FN filled opt:struct:Value\nRET (wrap some opt:struct:Value (struct Value count=(scalar i64 42)))\nENDFN\n" ++
+        "FN main i64\nLET container struct:Container (struct Container value=(call filled))\n" ++
+        "RET (scalar i64 0)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified option payloads")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "i1 false, 0"), true)
+    assert_eq(contains(emitted.ir, "i1 true, 0"), true)
+
+    let bad = "KIR 2\nFN wrong opt:i64\nRET (wrap some opt:i64 (bool 1))\nENDFN\n" ++
+        "FN main i64\nRET (scalar i64 0)\nENDFN\n"
+    if let Some(_invalid) = bridge_verify_kir(bad, target) {
+        assert_msg(false, "expected the verifier to reject a mismatched Option payload")
+    }
+}

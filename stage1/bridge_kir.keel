@@ -26,6 +26,13 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         let id = kir_type_identity(bridge_kir_record_type(module, build_tail(name, 7)))
         if kir_type_has(types, id) { return id }
     }
+    if str_starts_with(name, "opt:") {
+        let item = bridge_kir_type(module, build_tail(name, 4))
+        if !kir_value_type(types, item) { return TypeId {} }
+        let option = kir_type(KIR_T_OPTION)
+        option.args.push(item)
+        return kir_intern_type(types, option)
+    }
     return TypeId {}
 }
 
@@ -302,6 +309,19 @@ fn bridge_kir_expr(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, s
         let decoded = bridge_kir_string(operand) orelse { return None }
         let ty = bridge_kir_type(body.module, "str")
         return Some(kir_literal(ty, KirConstant { kind: KIR_CONST_STRING, bytes: decoded }))
+    }
+    if op == "wrap" && (operand == "none" || operand == "some") {
+        let ty = bridge_kir_type(body.module, body_token(form, first + 1))
+        if kir_type_kind(types, ty) != KIR_T_OPTION { return None }
+        let some = operand == "some"
+        let inst = KirInstruction { ..kir_instruction(KIR_OP_WRAP), index: if some { 1 } else { 0 } }
+        let payload = first + 2
+        if some {
+            if payload >= end || body_next(form, payload) != end { return None }
+            let value = bridge_kir_expr(body, block, form, payload, depth + 1) orelse { return None }
+            inst.operands.push(value)
+        } else if payload != end { return None }
+        return Some(kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }))
     }
     if op == "struct" || op == "struct_spread" {
         return bridge_kir_record(body, block, form, first, end, depth, op == "struct_spread")
