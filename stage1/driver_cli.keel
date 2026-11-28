@@ -2,6 +2,7 @@ package keelc_stage1
 
 import driver_gov
 import std.mem.{ArenaMgr}
+import std.json.{JsonCursor}
 
 extern "c" fn keel_host_unlink(path: String) -> i64
 extern "c" fn keel_host_rmdir(path: String) -> i64
@@ -354,17 +355,6 @@ fn cli_manifest_directory(path: String) -> String {
     return ""
 }
 
-fn cli_package_has_dependencies(document: String) -> bool {
-    let keys = driver_tokens("deps build_deps dev_deps dependencies")
-    let mut i = 0
-    while i + 1 < svec_len(keys.words) {
-        let value = driver_json_raw(document, driver_token(keys, i))
-        if !str_eq(value, "") && !str_eq(value, "{}") && !str_eq(value, "[]") { return true }
-        i += 1
-    }
-    return false
-}
-
 fn cli_remove_tree(path: String) {
     if driver_file_kind(path) != 2 {
         let _removed = unsafe { keel_host_unlink(path) }
@@ -407,7 +397,62 @@ fn cli_project_sources(root: String, scratch: String) -> bool {
     return true
 }
 
-fn cli_render_manifest(name: String, document: String, bridge: bool) -> String {
+fn cli_dependency_fields(manifest: String, root: String) -> String {
+    let tokens = driver_tokens(manifest)
+    let out = buf_new()
+    let mut depth = 0
+    let mut i = 0
+    while !str_eq(driver_token(tokens, i), "") {
+        let token = driver_token(tokens, i)
+        if str_eq(token, "{") || str_eq(token, "[") { depth += 1 }
+        if str_eq(token, "}") || str_eq(token, "]") { depth -= 1 }
+        let key = if gov_data_string(token) { driver_json_string("[" ++ token ++ "]", "0") } else { token }
+        if depth == 1 && driver_word_in(" deps dev_deps build_deps dependencies ", key) &&
+            str_eq(driver_token(tokens, i + 1), ":") {
+            buf_push_str(out, "    " ++ key ++ ": ")
+            i += 2
+            let mut copied = ivec_get(tokens.starts, i)
+            let mut level = 0
+            while !str_eq(driver_token(tokens, i), "") {
+                let value = driver_token(tokens, i)
+                let after = driver_token(tokens, i + 1)
+                let first = ivec_get(tokens.starts, i)
+                let end = ivec_get(tokens.ends, i)
+                if str_eq(value, "{") || str_eq(value, "[") { level += 1 }
+                if str_eq(value, "}") || str_eq(value, "]") { level -= 1 }
+                if str_eq(after, ":") && gov_data_string(value) {
+                    let field = driver_json_string("[" ++ value ++ "]", "0")
+                    if gov_package_name(field) {
+                        buf_push_str(out, str_slice(manifest, copied, first) ++ field)
+                        copied = end
+                    }
+                }
+                if !str_eq(root, "") && level == 2 && (str_eq(value, "git") || str_eq(value, "\"git\"")) &&
+                    str_eq(after, ":") && gov_data_string(driver_token(tokens, i + 2)) {
+                    let remote = driver_json_string("[" ++ driver_token(tokens, i + 2) ++ "]", "0")
+                    let local = if gov_relative(remote, true) { unsafe { keel_path_realpath(path_join(root, remote)) } } else { "" }
+                    if !str_eq(local, "") {
+                        buf_push_str(out, str_slice(manifest, copied, ivec_get(tokens.starts, i + 2)) ++ driver_quote(local))
+                        copied = ivec_get(tokens.ends, i + 2)
+                        i += 2
+                        continue
+                    }
+                }
+                i += 1
+                if level <= 0 && !str_eq(value, "\n") && !str_eq(value, ".") {
+                    buf_push_str(out, driver_trim(str_slice(manifest, copied, end)))
+                    break
+                }
+            }
+            buf_push_str(out, ",\n")
+            continue
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn cli_render_manifest(name: String, document: String, dependencies: String, bridge: bool) -> String {
     let out = buf_new()
     let version = driver_json_string(document, "version")
     buf_push_str(out, "{\n    name: " ++ driver_quote(name) ++ ",\n    version: " ++
@@ -446,7 +491,7 @@ fn cli_render_manifest(name: String, document: String, bridge: bool) -> String {
     buf_push_str(out, "],\n")
     let native = driver_json_string(document, "links_native")
     if !str_eq(native, "") { buf_push_str(out, "    links_native: Some(" ++ driver_quote(native) ++ "),\n") }
-    buf_push_str(out, "}\n")
+    buf_push_str(out, dependencies ++ "}\n")
     return buf_as_str(out)
 }
 
@@ -533,10 +578,17 @@ fn cli_build_default(command: String, args: i64, root: String, scratch: String, 
     return cli_phase(trace, command, program, forwarded, cwd)
 }
 
-fn cli_tidy(command: String, args: i64, root: String, manifest: String, document: String,
+fn cli_tidy(args: i64, root: String, scratch: String, manifest: String, document: String, changes: i64,
             trace: DriverTrace, program: String) -> i64 {
-    let forwarded = cli_prepend(command, args)
+    let forwarded = svec_new()
+    let _command = svec_push(forwarded, "tidy")
     let _json = svec_push(forwarded, "--json")
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if !str_eq(arg, "--check") { let _arg = svec_push(forwarded, arg) }
+    }
     let started = driver_trace_clock()
     let result = driver_capture(program, forwarded, "", "")
     let _trace = driver_trace_event(trace, "compiler.tidy", "span", started, driver_trace_clock(), result.status)
@@ -544,47 +596,102 @@ fn cli_tidy(command: String, args: i64, root: String, manifest: String, document
         if !str_eq(result.err, "") { unsafe { keel_eprintln(driver_trim(result.err)) } }
         return if result.status == 0 { 2 } else { result.status }
     }
-    let canonical = cli_render_manifest(driver_json_string(document, "name"), document, false)
+    let updated = unsafe { keel_read_file(path_join(scratch, "keel.mod")) }
+    if str_eq(gov_data(updated), "") { return driver_cli_error("cannot read the tidied manifest", 1) }
+    let canonical = cli_render_manifest(driver_json_string(document, "name"), document, cli_dependency_fields(updated, ""), false)
     let manifest_changed = !str_eq(manifest, canonical)
     let check = cli_has(args, "--check")
     let lockfile_changed = driver_json_bool(result.out, "lockfile_changed")
     let changed = manifest_changed || lockfile_changed
     let unresolved = driver_json_raw(result.out, "unresolved_imports")
-    let added = driver_json_raw(result.out, "added_deps")
-    if !str_eq(added, "[]") { return driver_cli_error("dependency discovery requires KOVAR_BUILD_DRIVER", 2) }
-    if !check && manifest_changed {
-        let path = path_join(root, "kovar.mod")
-        if !str_eq(unsafe { keel_read_file(path) }, manifest) || !driver_write_atomic(path, canonical) {
-            return driver_cli_error("cannot update " ++ path, 1)
-        }
+    if !check && result.status == 0 && manifest_changed {
+        let _manifest = svec_push(changes, canonical)
     }
     if cli_has(args, "--json") || cli_has(args, "--format=json") {
         println("{\"root\":" ++ driver_quote(root) ++ ",\"changed\":" ++ driver_bool(changed) ++
             ",\"manifest_changed\":" ++ driver_bool(manifest_changed) ++ ",\"lockfile_changed\":" ++
-            driver_bool(lockfile_changed) ++ ",\"added_deps\":[],\"removed_deps\":[],\"pruned_cache\":[],\"unresolved_imports\":" ++ unresolved ++ "}")
+            driver_bool(lockfile_changed) ++ ",\"added_deps\":" ++ driver_json_raw(result.out, "added_deps") ++
+            ",\"removed_deps\":" ++ driver_json_raw(result.out, "removed_deps") ++
+            ",\"pruned_cache\":[],\"unresolved_imports\":" ++ unresolved ++ "}")
     } else if !str_eq(unresolved, "[]") { println("tidy: unresolved imports " ++ unresolved) }
     else if changed && check { println("tidy: " ++ root ++ " needs updates") }
     else if changed { println("tidy: updated " ++ root) }
     else { println("tidy: " ++ root ++ " is up to date") }
-    return if !str_eq(unresolved, "[]") || (check && changed) { 1 } else { 0 }
+    return if result.status != 0 { result.status } else if check && changed { 1 } else { 0 }
+}
+
+fn cli_projection(base: String, root: String) -> String {
+    if has_drive_root(root) {
+        return path_join(path_join(base, str_slice(root, 0, 1)), str_slice(root, 3, str_len(root)))
+    }
+    return base ++ root
+}
+
+fn cli_stage_dependencies(root: String, document: String, base: String, seen: i64) -> bool {
+    let groups = driver_tokens("deps build_deps dev_deps")
+    let mut i = 0
+    while i + 1 < svec_len(groups.words) {
+        let section = driver_json_raw(document, driver_token(groups, i))
+        i += 1
+        if str_eq(section, "") { continue }
+        let cursor = JsonCursor.create(section)
+        cursor.expect_object_start() catch |_| { return false }
+        while true {
+            let key = cursor.next_object_key() catch |_| { return false }
+            let alias = key orelse { break }
+            if !gov_package_name(alias) { return false }
+            cursor.skip_value() catch |_| { return false }
+            let relative = driver_json_string(driver_json_raw(section, alias), "path")
+            if str_eq(relative, "") { continue }
+            if !gov_relative(relative, true) { return false }
+            let source = unsafe { keel_path_realpath(path_join(root, relative)) }
+            if str_eq(source, "") || !cli_stage_project(source, base, seen) { return false }
+        }
+    }
+    return true
+}
+
+fn cli_stage_project(root: String, base: String, seen: i64) -> bool {
+    if cb_find(seen, root) >= 0 { return true }
+    let _root = svec_push(seen, root)
+    let scratch = cli_projection(base, root)
+    let kovar = path_join(root, "kovar.mod")
+    let canonical = driver_file_kind(kovar) == 1
+    let manifest = unsafe { keel_read_file(if canonical { kovar } else { path_join(root, "keel.mod") }) }
+    let document = gov_data(manifest)
+    if str_eq(document, "") { return false }
+    let text = if canonical {
+        cli_render_manifest(driver_json_string(document, "name"), document, cli_dependency_fields(manifest, root), true)
+    } else { manifest }
+    if unsafe { keel_host_mkdir_p(scratch) } != 0 ||
+        unsafe { keel_write_file(path_join(scratch, "keel.mod"), text) } != 0 ||
+        !cli_project_sources(root, scratch) { return false }
+    return cli_stage_dependencies(root, document, base, seen)
 }
 
 fn cli_dependency_tool(command: String, args: i64, root: String, scratch: String, position: i64,
                        manifest: String, document: String, trace: DriverTrace, program: String) -> i64 {
     let lock = path_join(root, "kovar.lock")
     let shadow = path_join(scratch, "keel.lock")
-    let previous = if driver_file_kind(lock) == 1 { unsafe { keel_read_file(lock) } } else { "" }
-    if !str_eq(previous, "") && unsafe { keel_write_file(shadow, previous) } != 0 {
-        return driver_cli_error("cannot stage " ++ lock, 1)
-    }
+    let policy = path_join(root, "kovar.mod")
+    let previous = unsafe { keel_read_file(shadow) }
     let forwarded = cli_replace_input(args, position, scratch)
-    let status = if str_eq(command, "tidy") { cli_tidy(command, forwarded, root, manifest, document, trace, program) }
+    let changes = svec_new()
+    let status = if str_eq(command, "tidy") { cli_tidy(forwarded, root, scratch, manifest, document, changes, trace, program) }
         else { cli_phase(trace, command, program, forwarded, "") }
     if status != 0 || cli_has(args, "--check") || cli_has(args, "--offline") { return status }
-    if driver_file_kind(shadow) == 1 {
-        let updated = unsafe { keel_read_file(shadow) }
-        if !str_eq(previous, updated) && (!str_eq(previous, unsafe { keel_read_file(lock) }) ||
-            !driver_write_atomic(lock, updated)) { return driver_cli_error("cannot update " ++ lock, 1) }
+    if !str_eq(manifest, unsafe { keel_read_file(policy) }) || !str_eq(previous, unsafe { keel_read_file(lock) }) {
+        return driver_cli_error("project dependencies changed during " ++ command, 1)
+    }
+    let updated = unsafe { keel_read_file(shadow) }
+    let lock_changed = !str_eq(previous, updated)
+    if lock_changed && !driver_write_atomic(lock, updated) { return driver_cli_error("cannot update " ++ lock, 1) }
+    if svec_len(changes) != 0 && !driver_write_atomic(policy, svec_get(changes, 0)) {
+        if lock_changed && str_eq(updated, unsafe { keel_read_file(lock) }) {
+            if str_eq(previous, "") { let _removed = unsafe { keel_host_unlink(lock) } }
+            else { let _restored = driver_write_atomic(lock, previous) }
+        }
+        return driver_cli_error("cannot update " ++ policy, 1)
     }
     return status
 }
@@ -598,19 +705,20 @@ fn cli_canonical_project(command: String, args: i64, path: String, root: String,
     if str_eq(document, "") { return driver_cli_error("invalid manifest " ++ policy_path, 1) }
     gov_module(document, policy_path, findings)
     if gov_report_if_failed(findings) { return 1 }
-    if cli_package_has_dependencies(document) {
-        return driver_cli_error("dependency builds for kovar.mod require the Kovar build driver (KOVAR_BUILD_DRIVER)", 2)
-    }
     if str_eq(driver_env("KEEL_LOCAL_CACHE_DIR"), "") {
         unsafe { keel_rt_set_env("KEEL_LOCAL_CACHE_DIR", path_join(root, ".kovar-cache")) }
     }
-    let scratch = unsafe { keel_make_temp_dir("kovar-bridge-") }
-    if str_eq(scratch, "") { return driver_cli_error("cannot create Bridge scratch directory", 1) }
-    defer cli_remove_tree(scratch)
+    let base = unsafe { keel_make_temp_dir("kovar-bridge-") }
+    if str_eq(base, "") { return driver_cli_error("cannot create Bridge scratch directory", 1) }
+    defer cli_remove_tree(base)
+    let scratch = cli_projection(base, root)
     let name = driver_json_string(document, "name")
-    if unsafe { keel_write_file(path_join(scratch, "keel.mod"), cli_render_manifest(name, document, true)) } != 0 ||
-        !cli_project_sources(root, scratch) {
-        return driver_cli_error("cannot prepare Bridge source tree", 1)
+    if !cli_stage_project(root, base, svec_new()) {
+        return driver_cli_error("cannot prepare Bridge project or path dependencies for " ++ root, 1)
+    }
+    let lock = path_join(root, "kovar.lock")
+    if driver_file_kind(lock) == 1 && !cli_copy_source(lock, path_join(scratch, "keel.lock")) {
+        return driver_cli_error("cannot stage " ++ lock, 1)
     }
     let build = path_join(root, "build.kova")
     if driver_file_kind(build) == 1 && !cli_copy_source(build, path_join(scratch, "build.keel")) {
