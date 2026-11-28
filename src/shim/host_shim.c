@@ -884,6 +884,77 @@ static wchar_t* windows_command_line(const char* const* argv) {
     return line;
 }
 
+static int windows_explicit_relative_path(const char* path) {
+    if (path_separator(path[0]) && path_separator(path[1])) return 0;
+    if (ascii_letter(path[0]) && path[1] == ':') return !path_separator(path[2]);
+    return strpbrk(path, "/\\") != NULL;
+}
+
+static wchar_t* windows_full_path(const wchar_t* path) {
+    DWORD capacity = GetFullPathNameW(path, 0, NULL, NULL);
+    if (!capacity) {
+        set_windows_error("spawn");
+        return NULL;
+    }
+    wchar_t* full = malloc((size_t)capacity * sizeof(*full));
+    if (!full) {
+        set_error_detail("spawn", "out of memory");
+        return NULL;
+    }
+    DWORD length = GetFullPathNameW(path, capacity, full, NULL);
+    if (!length || length >= capacity) {
+        if (!length) set_windows_error("spawn");
+        else set_error_detail("spawn", "working directory changed while resolving the path");
+        free(full);
+        return NULL;
+    }
+    return full;
+}
+
+static wchar_t* windows_child_application(const char* path, const wchar_t* cwd) {
+    char* base = narrow_utf8(cwd, "spawn");
+    if (!base) return NULL;
+    size_t base_length = strlen(base);
+    if (path_separator(path[0])) {
+        base_length = windows_path_root_end(base);
+        if (!base_length) {
+            free(base);
+            set_error_detail("spawn", "cannot determine the root of the child working directory");
+            return NULL;
+        }
+        ++path;
+    } else if (ascii_letter(path[0]) && path[1] == ':') {
+        const char* drive = strncmp(base, "\\\\?\\", 4) == 0 ? base + 4 : base;
+        if (drive[0] && drive[1] == ':' && ascii_equal_ignoring_case(path[0], drive[0])) {
+            path += 2;
+        } else {
+            /* A different drive keeps its own current directory. */
+            base_length = 0;
+        }
+    }
+
+    size_t path_length = strlen(path);
+    char* joined = malloc(base_length + path_length + 2);
+    if (!joined) {
+        free(base);
+        set_error_detail("spawn", "out of memory");
+        return NULL;
+    }
+    memcpy(joined, base, base_length);
+    free(base);
+    if (base_length && !path_separator(joined[base_length - 1])) joined[base_length++] = '\\';
+    memcpy(joined + base_length, path, path_length + 1);
+    for (char* at = joined; *at; ++at) {
+        if (*at == '/') *at = '\\';
+    }
+    wchar_t* wide = widen_utf8(joined, "spawn");
+    free(joined);
+    if (!wide) return NULL;
+    wchar_t* full = windows_full_path(wide);
+    free(wide);
+    return full;
+}
+
 static wchar_t* windows_environment(const char* const* envp) {
     if (!envp) return NULL;
     size_t characters = 2;
@@ -1161,6 +1232,7 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
     wchar_t* command = windows_command_line(opts->argv);
     wchar_t* environment = command ? windows_environment(opts->envp) : NULL;
     wchar_t* cwd = opts->cwd ? widen_utf8(opts->cwd, "spawn") : NULL;
+    wchar_t* application = NULL;
     HANDLE child_io[3] = {NULL, NULL, NULL};
     HANDLE inherited_handles[3] = {NULL, NULL, NULL};
     DWORD inherited_count = 0;
@@ -1170,6 +1242,14 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
     int attribute_list_initialized = 0;
     int64_t process = -1;
     if (!command || (opts->envp && !environment) || (opts->cwd && !cwd)) goto done;
+    if (cwd && *cwd && windows_explicit_relative_path(opts->argv[0])) {
+        wchar_t* full_cwd = windows_full_path(cwd);
+        if (!full_cwd) goto done;
+        free(cwd);
+        cwd = full_cwd;
+        application = windows_child_application(opts->argv[0], cwd);
+        if (!application) goto done;
+    }
     for (int i = 0; i < 3; ++i) {
         int inherited = requested[i] == KEEL_HOST_INHERIT_FD;
         HANDLE source =
@@ -1219,8 +1299,8 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
         inherit_handles = TRUE;
     }
     PROCESS_INFORMATION info;
-    if (!CreateProcessW(NULL, command, NULL, NULL, inherit_handles, creation_flags, environment,
-                        cwd, &startup.StartupInfo, &info)) {
+    if (!CreateProcessW(application, command, NULL, NULL, inherit_handles, creation_flags,
+                        environment, cwd, &startup.StartupInfo, &info)) {
         set_windows_error("spawn");
         goto done;
     }
@@ -1244,6 +1324,7 @@ done:
     free(command);
     free(environment);
     free(cwd);
+    free(application);
     return process;
 #else
     char* owned_executable = NULL;

@@ -311,6 +311,32 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
 }
 #else
+static void test_relative_application(const char* root) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/sub/child program.exe", root);
+    wchar_t source[1024];
+    DWORD source_length = GetModuleFileNameW(NULL, source, sizeof(source) / sizeof(*source));
+    wchar_t destination[1200];
+    int copied = source_length > 0 && source_length < sizeof(source) / sizeof(*source) &&
+                 MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, destination,
+                                     sizeof(destination) / sizeof(*destination)) > 0 &&
+                 CopyFileW(source, destination, TRUE);
+    check(copied, "relative application test copies the executable into the child directory");
+    if (!copied) return;
+
+    const char* args[] = {".\\sub/child program.exe", "--host-shim-child", NULL};
+    const char* relative_cwd = strrchr(root, '/') + 1;
+    keel_host_spawn_opts_t options = {
+        args, NULL, relative_cwd, KEEL_HOST_INHERIT_FD, KEEL_HOST_INHERIT_FD, KEEL_HOST_INHERIT_FD,
+    };
+    int64_t process = keel_host_spawn(&options);
+    check(process >= 0, "spawn resolves an explicit relative application from the child cwd");
+    int64_t exit_code = -1;
+    check(process >= 0 && keel_host_wait(process, &exit_code) == 0 && exit_code == 0,
+          "the relative application runs successfully");
+    check(keel_host_unlink(path) == 0, "relative application test removes its executable copy");
+}
+
 static void test_directory_handle_release(const char* root) {
     DWORD before = 0;
     check(GetProcessHandleCount(GetCurrentProcess(), &before) != 0,
@@ -542,7 +568,7 @@ int main(int argc, char** argv) {
     pipe_read = pipe_write = -1;
     check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "spawn pipe is created");
     const char* child_args[] = {
-        argv[0],
+        test_executable,
         "--host-shim-child",
         "alpha beta",
         "",
@@ -583,6 +609,7 @@ int main(int argc, char** argv) {
     test_crossed_stdio_redirect(test_executable);
     test_relative_path_from_cwd(test_executable, resolved);
 #else
+    test_relative_application(root);
     test_absent_inherited_stdin(test_executable);
 #endif
 
