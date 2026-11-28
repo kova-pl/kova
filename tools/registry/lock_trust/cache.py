@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from threading import Lock
 from typing import Any
 
 from ..index_format import normalize_sha256
@@ -27,6 +28,29 @@ from .errors import (
 CACHE_LAYOUT = "sha256"
 _OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CHUNK_SIZE = 1024 * 1024
+_publication_fds: set[int] = set()
+_publication_fds_guard = Lock()
+
+
+def _close_inherited_publication_fds() -> None:
+    try:
+        for fd in _publication_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _publication_fds.clear()
+    finally:
+        _publication_fds_guard.release()
+
+
+if hasattr(os, "register_at_fork"):
+    # Serialize fork with descriptor creation and disposal in other threads.
+    os.register_at_fork(
+        before=_publication_fds_guard.acquire,
+        after_in_parent=_publication_fds_guard.release,
+        after_in_child=_close_inherited_publication_fds,
+    )
 
 
 def _normalize_digest(
@@ -86,21 +110,40 @@ def _fsync_directory(path: Path) -> None:
 @contextmanager
 def _publication_lock(target: Path) -> Iterator[None]:
     # Keep the sidecar in place so waiters and new writers lock the same file.
-    with target.with_suffix(".lock").open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
+    lock_path = target.with_suffix(".lock")
+    if os.name == "nt":
+        import msvcrt
 
+        with lock_path.open("a+b") as handle:
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
             try:
                 yield
             finally:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
+        return
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    import fcntl
+
+    owner_pid = os.getpid()
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    with _publication_fds_guard:
+        fd = os.open(lock_path, flags, 0o666)
+        _publication_fds.add(fd)
+    try:
+        os.set_inheritable(fd, False)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
             yield
+        finally:
+            if os.getpid() == owner_pid:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        # The fork hook already closed this descriptor in the child.
+        if os.getpid() == owner_pid:
+            with _publication_fds_guard:
+                _publication_fds.remove(fd)
+                os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)

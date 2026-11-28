@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,6 +18,13 @@ from tools.registry.lock_trust import (
     LockTrustError,
     sha256_bytes,
 )
+from tools.registry.lock_trust.cache import _publication_lock
+
+
+def _publish_after_fork(root: Path, data: bytes, parent_released) -> None:
+    if not parent_released.wait(10):
+        raise TimeoutError("parent did not release the publication lock")
+    ContentAddressedCache(root).store_bytes(data)
 
 
 def _repair_cache_in_child(root: Path, data: bytes, ready) -> None:
@@ -163,6 +171,33 @@ class CacheTests(unittest.TestCase):
         entry = self.cache.store_bytes(data, digest)
         self.assertEqual(entry.digest, digest)
         self.assertEqual(self.cache.read(digest), data)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
+        data = b"artifact published after fork"
+        digest = sha256_bytes(data)
+        self.cache.ensure()
+        context = multiprocessing.get_context("fork")
+        parent_released = context.Event()
+        child = context.Process(
+            target=_publish_after_fork,
+            args=(self.cache.root, data, parent_released),
+        )
+
+        try:
+            with _publication_lock(self.cache.object_path(digest)):
+                child.start()
+            parent_released.set()
+            child.join(timeout=5)
+            self.assertFalse(child.is_alive(), "child blocked on the publication lock")
+            self.assertEqual(child.exitcode, 0)
+            self.assertEqual(self.cache.read(digest), data)
+        finally:
+            if child.pid is not None:
+                if child.is_alive():
+                    child.kill()
+                child.join()
+            child.close()
 
     def test_failed_publication_cannot_remove_another_process_repair(self) -> None:
         data = b"correct bytes"
