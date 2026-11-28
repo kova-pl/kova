@@ -22,7 +22,7 @@ import std.fs.capability.{
     ReadDir,
     ReadDirBuilder,
 }
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.path.components.{Component, PathStyle, PathView}
 import std.text.scan.{byte_at, byte_len}
 
@@ -159,6 +159,8 @@ pub struct SimFs {
     issuer: i64,
     identity: i64,
     caps: FsCapabilities,
+    // Durability operations retain their allocations in this creation scope.
+    memory_scope: ArenaMgr,
     clock: Vec[SimClock],
     nodes: Vec[SimNode],
     durable_history: Vec[SimDurableImage],
@@ -721,7 +723,9 @@ impl SimFs {
 
     pub fn flush(self) -> Result[void, FsError] {
         let step = try sim_begin(self, SimOp.Flush, ".")
-        return sim_finish_void(self, step, SimOp.Flush, ".", sim_flush_impl(self))
+        with (mem: self.memory_scope) {
+            return sim_finish_void(self, step, SimOp.Flush, ".", sim_flush_impl(self))
+        }
     }
 
     pub fn crash_and_replay(
@@ -959,6 +963,7 @@ fn sim_create(
         issuer: issuer,
         identity: 0,
         caps: caps,
+        memory_scope: ArenaMgr.__current_scope(),
         clock: clock,
         nodes: nodes,
         durable_history: Vec[SimDurableImage].create(),
@@ -2368,24 +2373,28 @@ impl Fs for SimFs {
 
     pub fn sync_file(self, file: File) -> Result[void, FsError] {
         let step = try sim_begin(self, SimOp.SyncFile, "")
-        return sim_finish_void(
-            self,
-            step,
-            SimOp.SyncFile,
-            "",
-            sim_sync_file_impl(self, file),
-        )
+        with (mem: self.memory_scope) {
+            return sim_finish_void(
+                self,
+                step,
+                SimOp.SyncFile,
+                "",
+                sim_sync_file_impl(self, file),
+            )
+        }
     }
 
     pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
         let step = try sim_begin(self, SimOp.SyncDir, "")
-        return sim_finish_void(
-            self,
-            step,
-            SimOp.SyncDir,
-            "",
-            sim_sync_dir_impl(self, dir),
-        )
+        with (mem: self.memory_scope) {
+            return sim_finish_void(
+                self,
+                step,
+                SimOp.SyncDir,
+                "",
+                sim_sync_dir_impl(self, dir),
+            )
+        }
     }
 
     pub fn close_file(self, file: File) -> Result[void, FsError] {
