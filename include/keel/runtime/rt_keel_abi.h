@@ -20,6 +20,10 @@ void keel_vthread_destroy(int64_t manager);
  *     fn keel_vthread_entry(entry: i64, arg: i64) void
  * Both compilers emit keel_fn_keel_vthread_entry for that definition. The
  * caller must keep any resources referenced by arg alive until tasks drain. */
+typedef void (*keel_vthread_dispatch_fn)(int64_t entry, int64_t arg);
+/* Generated native entry points register their dispatcher before starting work.
+ * Passing NULL restores the default dispatcher. */
+void keel_vthread_set_dispatch(keel_vthread_dispatch_fn dispatch);
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
 int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg);
 /* Tier 4 spawn: drives an LLVM switched-resume coroutine on the

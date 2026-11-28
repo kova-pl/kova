@@ -1,9 +1,7 @@
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_internal.h"
 
 #include <stdlib.h>
-
-/* Only users of spawn_dispatch pull this archive member in. */
-extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
 
 typedef struct {
     int64_t entry;
@@ -13,7 +11,7 @@ typedef struct {
 static void run_keel_entry(void* context) {
     dispatch_call_t call = *(dispatch_call_t*)context;
     free(context);
-    keel_fn_keel_vthread_entry(call.entry, call.arg);
+    keel_vthread_invoke_dispatch(call.entry, call.arg);
 }
 
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg) {

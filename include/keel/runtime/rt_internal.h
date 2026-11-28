@@ -586,6 +586,9 @@ typedef void (*keel_switch_observer_t)(void* arg, keel_switch_stage_t stage);
 void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg);
 keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker);
 
+/* Call the application dispatcher through the runtime that owns the task. */
+void keel_vthread_invoke_dispatch(int64_t entry, int64_t arg);
+
 #ifdef __cplusplus
 }
 #endif

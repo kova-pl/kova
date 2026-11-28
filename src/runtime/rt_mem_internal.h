@@ -102,9 +102,15 @@ typedef struct arena_cache {
     unsigned ids_left;
 } arena_cache_t;
 
+#if defined(KEEL_RT_SHARED) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
 extern keel_chunk_pool_t keel_mem_global_chunks;
 extern chunk_chain_t keel_mem_cached_arena_chunks;
 extern arena_cache_t* keel_mem_arena_caches;
+#if defined(KEEL_RT_SHARED) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 void keel_mem_lock_chunks(void);
 void keel_mem_unlock_chunks(void);

@@ -319,7 +319,9 @@ void keel_vthread_slot_destroy(int64_t slot) {
  * application only uses its clock or manager helpers. Provide a link-time
  * fallback that an application's own dispatcher overrides. */
 extern void keel_trap(const char* message);
-#if defined(_MSC_VER)
+#if defined(KEEL_RT_SHARED)
+#define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
+#elif defined(_MSC_VER)
 extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
 #pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
 #define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
@@ -327,12 +329,30 @@ extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
 #define KEEL_ENTRY_FALLBACK keel_fn_keel_vthread_entry
 __attribute__((weak, noinline))
 #endif
+#if defined(KEEL_RT_SHARED)
+static
+#endif
 void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
     (void)entry;
     (void)arg;
     keel_trap("virtual-thread spawn requires keel_vthread_entry");
 }
-#undef KEEL_ENTRY_FALLBACK
+#if defined(KEEL_RT_SHARED)
+#define KEEL_DEFAULT_DISPATCH KEEL_ENTRY_FALLBACK
+#else
+#define KEEL_DEFAULT_DISPATCH keel_fn_keel_vthread_entry
+#endif
+
+static _Atomic(keel_vthread_dispatch_fn) application_dispatch;
+
+void keel_vthread_set_dispatch(keel_vthread_dispatch_fn dispatch) {
+    atomic_store_explicit(&application_dispatch, dispatch, memory_order_release);
+}
+
+void keel_vthread_invoke_dispatch(int64_t entry, int64_t arg) {
+    keel_vthread_dispatch_fn dispatch = atomic_load_explicit(&application_dispatch, memory_order_acquire);
+    (dispatch ? dispatch : KEEL_DEFAULT_DISPATCH)(entry, arg);
+}
 
 typedef struct {
     int64_t entry;
@@ -347,7 +367,7 @@ static int run_scoped_entry(keel_cancel_state_t* cancel, void* context, int64_t*
         (cancel->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)cancel->deadline_ns)) {
         return -1;
     }
-    keel_fn_keel_vthread_entry(call.entry, call.arg);
+    keel_vthread_invoke_dispatch(call.entry, call.arg);
     return 0;
 }
 
