@@ -930,12 +930,13 @@ impl H2Connection {
             return Err(h2_protocol_error(header.stream_id))
         }
         if stream.remote_closed() {
-            try self.fail_stream(index, H2_STREAM_CLOSED)
-            return self.return_receive_credit(0, header.length)
+            return self.discard_stream_data(index, header.length, H2_STREAM_CLOSED)
+        }
+        if self.role == H2Role.Client && !stream.initial_headers_received {
+            return self.discard_stream_data(index, header.length, H2_PROTOCOL_ERROR)
         }
         stream.recv_window.receive(header.length) catch |_| {
-            try self.fail_stream(index, H2_FLOW_CONTROL_ERROR)
-            return self.return_receive_credit(0, header.length)
+            return self.discard_stream_data(index, header.length, H2_FLOW_CONTROL_ERROR)
         }
         let complete = payload.to_bytes() catch |_| { return Err(h2_out_of_memory()) }
         let data = complete.slice(start, end) catch |_| {
@@ -977,6 +978,11 @@ impl H2Connection {
             try connection_push_event(events, H2Event.StreamClosed(stream_id))
         }
         return Ok(void)
+    }
+
+    fn discard_stream_data(mut self, index: i64, length: i64, code: i64) -> Result[void, H2Error] {
+        try self.fail_stream(index, code)
+        return self.return_receive_credit(0, length)
     }
 
     fn locally_initiated(self, stream_id: i64) -> bool {
@@ -1129,29 +1135,20 @@ impl H2Connection {
             destroy_decoded_headers(fields)
             return self.fail_stream(index, H2_ENHANCE_YOUR_CALM)
         }
-        let previously_received = stream.headers_received
-        // A client may receive informational responses before the final
-        // response. Status-bearing blocks are responses; pseudo-header-free
-        // blocks are trailers.
-        let trailers = previously_received &&
-        ! (self.role == H2Role.Client && headers_have_status(fields))
-        if trailers && !end_stream {
-            destroy_decoded_headers(fields)
-            try self.fail_stream(index, H2_PROTOCOL_ERROR)
-            return Ok(void)
-        }
+        let trailers = stream.initial_headers_received
+        let request = self.role == H2Role.Server
+        let informational = !request && !trailers && headers_are_informational(fields)
         let valid = if trailers {
-            validate_trailers(fields)
+            end_stream && validate_trailers(fields)
         } else {
-            validate_headers(fields, self.role == H2Role.Server)
+            (!informational || !end_stream) && validate_headers(fields, request)
         }
         if !valid {
             destroy_decoded_headers(fields)
-            try self.fail_stream(index, H2_PROTOCOL_ERROR)
-            return Ok(void)
+            return self.fail_stream(index, H2_PROTOCOL_ERROR)
         }
-        if !trailers {
-            stream.headers_received = true
+        if !informational {
+            stream.initial_headers_received = true
         }
         if end_stream {
             stream.mark_remote_end()
