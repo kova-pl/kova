@@ -103,6 +103,8 @@ impl H2ConnectionConfig {
 pub struct H2Connection {
     role: H2Role,
     local_settings: H2Settings,
+    acknowledged_local_settings: H2Settings,
+    pending_local_settings: Vec[H2Settings],
     peer_settings: H2Settings,
     max_header_block_bytes: i64,
     max_local_streams: i64,
@@ -242,13 +244,15 @@ impl H2Connection {
         let mut connection = H2Connection {
             role: config.role,
             local_settings: local_settings,
+            acknowledged_local_settings: H2Settings.defaults(),
+            pending_local_settings: Vec[H2Settings].with_capacity(1),
             peer_settings: H2Settings.defaults(),
             max_header_block_bytes: config.max_header_block_bytes,
             max_local_streams: config.max_local_streams,
             inbound: inbound,
             outbound: outbound,
             codec: H2HeaderCodec.create(
-                local_settings.header_table_size,
+                H2_DEFAULT_HEADER_TABLE_SIZE,
                 local_settings.max_header_list_size,
             ),
             streams: Vec[H2Stream].with_capacity(16),
@@ -317,8 +321,14 @@ impl H2Connection {
     }
 
     fn queue_local_settings(mut self, settings_to_send: H2Settings) -> Result[void, H2Error] {
+        if !self.pending_local_settings.try_reserve(self.pending_local_settings.len() + 1) {
+            return Err(h2_out_of_memory())
+        }
         let payload = try encode_settings(settings_to_send)
-        return self.queue_frame(H2_FRAME_SETTINGS, 0, 0, payload)
+        try self.queue_frame(H2_FRAME_SETTINGS, 0, 0, payload)
+        self.local_settings = merge_settings(self.local_settings, settings_to_send)
+        self.pending_local_settings.push(merge_settings(H2Settings.defaults(), self.local_settings))
+        return Ok(void)
     }
 
     fn queue_ack(mut self, kind: i64, flags: i64, stream_id: i64, payload: Bytes)
@@ -533,7 +543,7 @@ impl H2Connection {
             let header = parse_frame_header(
                 view,
                 0,
-                self.local_settings.max_frame_size,
+                self.acknowledged_local_settings.max_frame_size,
             ) catch |error| {
                 destroy_events(events)
                 return self.terminate(error)
@@ -641,6 +651,13 @@ impl H2Connection {
             if header.length != 0 {
                 return Err(h2_frame_size_error(0))
             }
+            if self.expect_peer_settings {
+                return Err(h2_protocol_error(0))
+            }
+            let acknowledged = self.pending_local_settings.remove(0) orelse {
+                return Err(h2_protocol_error(0))
+            }
+            try self.apply_local_settings_ack(acknowledged)
             try connection_push_event(events, H2Event.SettingsAck)
             return Ok(void)
         }
@@ -655,6 +672,27 @@ impl H2Connection {
         try connection_push_event(events, H2Event.Settings(self.peer_settings))
         let ack = Bytes.create() catch |_| { return Err(h2_out_of_memory()) }
         return self.queue_ack(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, ack)
+    }
+
+    fn apply_local_settings_ack(mut self, acknowledged: H2Settings) -> Result[void, H2Error] {
+        let previous = self.acknowledged_local_settings
+        let delta = acknowledged.initial_window_size - previous.initial_window_size
+        if delta != 0 {
+            let mut index = 0
+            while index < self.streams.len() {
+                let mut stream = self.streams.get(index) orelse { break }
+                if stream.state != H2StreamState.Closed {
+                    try stream.recv_window.adjust_initial(delta)
+                    let _ = self.streams.set(index, stream)
+                }
+                index += 1
+            }
+        }
+        if acknowledged.header_table_size != previous.header_table_size {
+            try self.codec.apply_local_table_size(acknowledged.header_table_size)
+        }
+        self.acknowledged_local_settings = acknowledged
+        return Ok(void)
     }
 
     fn apply_peer_setting(mut self, incoming: H2Settings) -> Result[void, H2Error] {
@@ -923,8 +961,8 @@ impl H2Connection {
     }
 
     fn local_stream_limit(self) -> i64 {
-        if self.local_settings.max_concurrent_streams >= 0 {
-            return self.local_settings.max_concurrent_streams
+        if self.acknowledged_local_settings.max_concurrent_streams >= 0 {
+            return self.acknowledged_local_settings.max_concurrent_streams
         }
         return self.max_local_streams
     }
@@ -948,7 +986,7 @@ impl H2Connection {
         let mut stream = H2Stream.create(
             stream_id,
             self.peer_settings.initial_window_size,
-            self.local_settings.initial_window_size,
+            self.acknowledged_local_settings.initial_window_size,
             16,
             monotonic_now_ns(),
         )
@@ -1039,6 +1077,12 @@ impl H2Connection {
         if stream.remote_closed() {
             destroy_decoded_headers(fields)
             return Ok(void)
+        }
+        let accepted = self.acknowledged_local_settings
+        if accepted.is_present(H2_SETTING_MAX_HEADER_LIST_SIZE_BIT) &&
+        !headers_fit_list_limit(fields, accepted.max_header_list_size) {
+            destroy_decoded_headers(fields)
+            return self.fail_stream(index, H2_ENHANCE_YOUR_CALM)
         }
         let previously_received = stream.headers_received
         // A client may receive informational responses before the final
@@ -1134,27 +1178,7 @@ impl H2Connection {
             updated.max_frame_size > H2_MAX_FRAME_SIZE) {
                 return Err(h2_protocol_error(0))
             }
-        let merged = merge_settings(self.local_settings, updated)
-        if updated.is_present(H2_SETTING_INITIAL_WINDOW_SIZE_BIT) {
-            let delta = merged.initial_window_size - self.local_settings.initial_window_size
-            let mut index = 0
-            while index < self.streams.len() {
-                let mut stream = self.streams.get(index) orelse { break }
-                if stream.state != H2StreamState.Closed {
-                    stream.recv_window.adjust_initial(delta) catch |error| {
-                        return Err(error)
-                    }
-                    let _ = self.streams.set(index, stream)
-                }
-                index += 1
-            }
-        }
-        if updated.is_present(H2_SETTING_HEADER_TABLE_SIZE_BIT) {
-            try self.codec.apply_local_table_size(updated.header_table_size)
-        }
-        try self.queue_local_settings(updated)
-        self.local_settings = merged
-        return Ok(void)
+        return self.queue_local_settings(updated)
     }
 
     fn append_header_block(
@@ -1219,7 +1243,7 @@ impl H2Connection {
         let mut stream = H2Stream.create(
             stream_id,
             self.peer_settings.initial_window_size,
-            self.local_settings.initial_window_size,
+            self.acknowledged_local_settings.initial_window_size,
             16,
             monotonic_now_ns(),
         )
@@ -1504,6 +1528,7 @@ impl H2Connection {
         continuation.destroy()
         codec.destroy()
         reset_guard.destroy()
+        self.pending_local_settings.destroy()
         while !streams.is_empty() {
             let mut stream = streams.pop() orelse { break }
             stream.destroy()

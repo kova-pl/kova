@@ -216,8 +216,18 @@ fn handshake(mut client: H2Connection, mut server: H2Connection)
         require("server ACK", false)
         return (client, server)
     }
-    client_ack.destroy()
-    server_ack.destroy()
+    defer client_ack.destroy()
+    defer server_ack.destroy()
+    let server_ack_events = server.feed(client_ack) catch |_| {
+        require("server receives initial SETTINGS ACK", false)
+        return (client, server)
+    }
+    destroy_events(server_ack_events)
+    let client_ack_events = client.feed(server_ack) catch |_| {
+        require("client receives initial SETTINGS ACK", false)
+        return (client, server)
+    }
+    destroy_events(client_ack_events)
     return (client, server)
 }
 
@@ -297,7 +307,12 @@ fn test_hpack_dynamic_table_update() -> void {
         require("client header ACK", false)
         return
     }
-    client_ack.destroy()
+    defer client_ack.destroy()
+    let ack_events = server.feed(client_ack) catch |_| {
+        require("server receives header shrink ACK", false)
+        return
+    }
+    destroy_events(ack_events)
 
     let stream_id = client.open_stream(request_headers("/hpack")) catch |_| {
         require("open hpack stream", false)
@@ -346,7 +361,12 @@ fn test_hpack_dynamic_table_update() -> void {
         require("header growth ACK", false)
         return
     }
-    grow_ack.destroy()
+    defer grow_ack.destroy()
+    let growth_ack_events = server.feed(grow_ack) catch |_| {
+        require("server receives header growth ACK", false)
+        return
+    }
+    destroy_events(growth_ack_events)
     let second_stream = client.open_stream(request_headers("/hpack-grow")) catch |_| {
         require("open growth stream", false)
         return
@@ -387,11 +407,26 @@ fn test_hpack_local_limit_enforced() -> void {
         require("server local HPACK limit", false)
         return
     }
-    let ignored = server.take_output() catch |_| {
+    let settings_wire = server.take_output() catch |_| {
         require("local limit settings output", false)
         return
     }
-    ignored.destroy()
+    defer settings_wire.destroy()
+    let settings_events = client.feed(settings_wire) catch |_| {
+        require("client applies local HPACK limit", false)
+        return
+    }
+    destroy_events(settings_events)
+    let ack = client.take_output() catch |_| {
+        require("client acknowledges local HPACK limit", false)
+        return
+    }
+    defer ack.destroy()
+    let ack_events = server.feed(ack) catch |_| {
+        require("server receives local HPACK ACK", false)
+        return
+    }
+    destroy_events(ack_events)
 
     let mut raw_encoder = HpackEncoder.create(4096, false)
     defer raw_encoder.destroy()
@@ -1081,6 +1116,71 @@ fn test_queued_trailers() -> Result[void, H2Error] {
     } else {
         require("trailing HEADERS emitted", false)
     }
+    return Ok(void)
+}
+
+fn test_local_settings_ack_order() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let fields = request_headers("/before-settings-ack")
+    let id = try client.open_stream(fields)
+    let opened = try client.take_output()
+    defer opened.destroy()
+    destroy_events(try server.feed(opened))
+
+    let shrink = H2Settings.defaults().with_initial_window_size(5).with_header_table_size(0)
+    let restore = H2Settings.defaults().with_initial_window_size(10).with_header_table_size(4096)
+    try server.update_local_settings(shrink)
+    try server.update_local_settings(restore)
+    let settings_wire = try server.take_output()
+    defer settings_wire.destroy()
+
+    let inflight_id = try client.open_stream(fields)
+    try client.queue_text(id, "1234567", false)
+    require_eq("peer still has the old window", try client.pump(7), 7)
+    let inflight = try client.take_output()
+    defer inflight.destroy()
+    let inflight_events = try server.feed(inflight)
+    require_eq(
+        "in-flight headers use the old HPACK table",
+        headers_event_fields(inflight_events, inflight_id),
+        4,
+    )
+    destroy_events(inflight_events)
+    require_eq(
+        "in-flight DATA uses the old window",
+        server.stream_recv_window(id) orelse - 1,
+        65528,
+    )
+
+    destroy_events(try client.feed(settings_wire))
+    let ack_wire = try client.take_output()
+    defer ack_wire.destroy()
+    require_eq("two SETTINGS ACK frames", ack_wire.len(), 18)
+    let mut reader = Wire { bytes: ack_wire, offset: 0 }
+    for expected_window in [-2, 3] {
+        let ack = reader.next_frame() orelse { require(
+            "next SETTINGS ACK",
+            false,
+        ); return Ok(void) }
+        defer ack.destroy()
+        let frame = frame_bytes(ack.kind, ack.flags, ack.stream_id, ack.payload)
+        defer frame.destroy()
+        destroy_events(try server.feed(frame))
+        require_eq(
+            "ACK applies the oldest pending window",
+            server.stream_recv_window(id) orelse - 1,
+            expected_window,
+        )
+    }
+    let final_id = try client.open_stream(fields)
+    let after_ack = try client.take_output()
+    defer after_ack.destroy()
+    let events = try server.feed(after_ack)
+    defer destroy_events(events)
+    require_eq("headers after both HPACK updates decode", headers_event_fields(events, final_id), 4)
     return Ok(void)
 }
 
@@ -1922,6 +2022,7 @@ fn main() -> void {
     test_window_update_limits()
     test_fair_scheduling()
     test_queued_trailers() catch |_| { require("queued trailers exchange", false) }
+    test_local_settings_ack_order() catch |_| { require("local SETTINGS ACK ordering", false) }
     test_initial_window_delta()
     test_partial_settings_preserve_values()
     test_repeated_settings() catch |_| { require("repeated SETTINGS exchange", false) }

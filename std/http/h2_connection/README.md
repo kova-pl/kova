@@ -22,6 +22,11 @@ frame until more data arrives. `take_output()` returns all currently serialized
 frames and resets the outbound queue. Received DATA and header-field payloads
 are owned by the caller through events.
 
+Local SETTINGS take effect for incoming frames when the peer acknowledges
+them. `local_settings()` reports the most recently advertised values. The
+initial `max_header_list_size` configuration also sets the decoder's hard
+per-block allocation limit for the lifetime of the connection.
+
 - `H2Connection.create(H2ConnectionConfig)` constructs either endpoint.
 - `open_stream()` / `open_stream_ends()` initiate client streams.
 - `send_headers()` sends response headers, trailers, or additional response
