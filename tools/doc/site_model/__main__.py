@@ -58,13 +58,23 @@ def _read_document(path: Path | None) -> dict[str, Any]:
     return document
 
 
+def _write_stdout(text: str) -> None:
+    data = text.encode("utf-8")
+    binary = getattr(sys.stdout, "buffer", None)
+    if binary is None:
+        sys.stdout.write(text)
+        return
+    binary.write(data)
+    binary.flush()
+
+
 def _write_or_print(path: Path | None, text: str, *, default_to_stdout: bool) -> None:
     if path is None:
         if default_to_stdout:
-            sys.stdout.write(text)
+            _write_stdout(text)
         return
     if str(path) == "-":
-        sys.stdout.write(text)
+        _write_stdout(text)
         return
     write_text(path, text)
 
