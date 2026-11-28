@@ -57,6 +57,18 @@ def _hash_path(path: Path) -> tuple[str, int]:
     return hasher.hexdigest(), size
 
 
+def _hash_descriptor(descriptor: int) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    size = 0
+    while True:
+        chunk = os.read(descriptor, _CHUNK_SIZE)
+        if not chunk:
+            break
+        hasher.update(chunk)
+        size += len(chunk)
+    return hasher.hexdigest(), size
+
+
 def _fsync_directory(path: Path) -> None:
     try:
         descriptor = os.open(path, os.O_RDONLY)
@@ -183,6 +195,43 @@ class AtomicCacheWriter:
         for value in values:
             self.write(value)
 
+    def _discard_staging(self) -> None:
+        try:
+            self._temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _verify_staging(self, writer_stat: os.stat_result) -> tuple[str, int]:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(self._temporary, flags)
+        except OSError as error:
+            self._discard_staging()
+            raise ArtifactDigestMismatchError(
+                f"unable to verify staged artifact: {error}",
+                path="temporary_path",
+                code="artifact_digest_mismatch",
+            ) from error
+        try:
+            staged_stat = os.fstat(descriptor)
+            if (
+                staged_stat.st_dev,
+                staged_stat.st_ino,
+            ) != (
+                writer_stat.st_dev,
+                writer_stat.st_ino,
+            ):
+                raise ArtifactDigestMismatchError(
+                    "staged artifact was replaced after it was written",
+                    path="temporary_path",
+                    code="artifact_digest_mismatch",
+                )
+            actual_hex, size = _hash_descriptor(descriptor)
+        finally:
+            os.close(descriptor)
+        return actual_hex, size
+
     def commit(self) -> CacheEntry:
         if self._committed:
             assert self.expected_digest is not None
@@ -194,17 +243,20 @@ class AtomicCacheWriter:
             )
         self._handle.flush()
         os.fsync(self._handle.fileno())
+        writer_stat = os.fstat(self._handle.fileno())
         self._handle.close()
         self._closed = True
 
-        actual = "sha256:" + self._hasher.hexdigest()
-        expected = self.expected_digest or actual
+        expected = self.expected_digest or "sha256:" + self._hasher.hexdigest()
         self.expected_digest = expected
+        try:
+            actual_hex, _ = self._verify_staging(writer_stat)
+        except ArtifactDigestMismatchError:
+            self._discard_staging()
+            raise
+        actual = "sha256:" + actual_hex
         if actual != expected:
-            try:
-                self._temporary.unlink()
-            except FileNotFoundError:
-                pass
+            self._discard_staging()
             raise ArtifactDigestMismatchError(
                 f"staged artifact digest {actual} does not match {expected}",
                 path="expected_digest",
@@ -218,31 +270,33 @@ class AtomicCacheWriter:
             except CacheCorruptError:
                 existing = None
             if existing is not None:
-                try:
-                    self._temporary.unlink()
-                except FileNotFoundError:
-                    pass
+                self._discard_staging()
                 self._committed = True
                 return existing
         try:
             os.replace(self._temporary, target)
             _fsync_directory(target.parent)
         except OSError as error:
-            try:
-                self._temporary.unlink()
-            except FileNotFoundError:
-                pass
+            self._discard_staging()
             raise CacheError(
                 f"unable to commit cache object: {error}",
                 path=str(target),
                 code="cache_write_error",
             ) from error
+        try:
+            entry = self.cache.verify(actual)
+        except CacheError as error:
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+            raise ArtifactDigestMismatchError(
+                f"staged artifact changed before publication: {error.message}",
+                path=str(target),
+                code="artifact_digest_mismatch",
+            ) from error
         self._committed = True
-        return CacheEntry(
-            digest=actual,
-            path=target,
-            size=self._size,
-        )
+        return entry
 
     def abort(self) -> None:
         if not self._closed:
@@ -252,10 +306,7 @@ class AtomicCacheWriter:
                 pass
             self._closed = True
         if not self._committed:
-            try:
-                self._temporary.unlink()
-            except FileNotFoundError:
-                pass
+            self._discard_staging()
 
     def __enter__(self) -> "AtomicCacheWriter":
         return self

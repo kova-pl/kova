@@ -108,6 +108,52 @@ class LockConstructionTests(unittest.TestCase):
         )
         self.assertEqual(lockfile.package("app").dependencies, ())
 
+    def test_lock_snapshot_consumes_dependency_groups_once(self) -> None:
+        lockfile = lock_snapshot(
+            support.ecosystem_snapshot(),
+            {"app": "^1"},
+            signer=support.SIGNER,
+            dependency_groups=(group for group in ("normal",)),
+        )
+        self.assertEqual(
+            lockfile.package("app").dependencies,
+            (
+                DependencyEdge("lib", "1.2.0"),
+                DependencyEdge("util", "1.5.0"),
+            ),
+        )
+
+    def test_include_dev_and_build_edges_match_solver_selection(self) -> None:
+        snapshot = support.snapshot(
+            support.package(
+                "app",
+                "1.0.0",
+                dev=(support.dependency("test_tool", "*"),),
+                build=(support.dependency("builder", "*"),),
+            ),
+            support.package("builder", "1.0.0"),
+            support.package("test_tool", "1.0.0"),
+        )
+        lockfile = lock_snapshot(
+            snapshot,
+            {"app": "*"},
+            signer=support.SIGNER,
+            include_dev=True,
+            include_build=True,
+        )
+        self.assertEqual(
+            lockfile.package("app").dependencies,
+            (
+                DependencyEdge("builder", "1.0.0"),
+                DependencyEdge("test_tool", "1.0.0"),
+            ),
+        )
+        verify_lock_against_snapshot(
+            lockfile,
+            snapshot,
+            dependency_groups=("normal", "dev", "build"),
+        )
+
     def test_index_digest_can_be_omitted(self) -> None:
         lockfile = lock_snapshot(
             support.release_snapshot(),
@@ -415,6 +461,24 @@ class OfflineReplayTests(unittest.TestCase):
         )
         self.assertIsNone(result.verification)
         self.assertEqual(result.artifacts[0].name, "http_client")
+
+    def test_unsigned_replay_preserves_policy_for_snapshot_cross_check(self) -> None:
+        unsigned = Lockfile(
+            packages=tuple(
+                replace(package, signature=None)
+                for package in self.lockfile.packages
+            ),
+            index_digest=self.lockfile.index_digest,
+        )
+        result = replay_lockfile(
+            unsigned,
+            None,
+            self.cache,
+            verify_signatures=False,
+            snapshot=self.snapshot,
+        )
+        self.assertIsNone(result.verification)
+        self.assertEqual(result.packages, ("http_client", "json_core"))
 
     def test_replay_detects_artifact_digest_mismatch(self) -> None:
         expected = sha256_bytes(b"expected")

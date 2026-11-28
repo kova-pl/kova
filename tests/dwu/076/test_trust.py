@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import unittest
 
 import support
@@ -11,6 +12,7 @@ from tools.registry.lock_trust import (
     LockTrustError,
     Lockfile,
     LockedPackage,
+    MissingSignatureError,
     RevokedKeyError,
     SignatureMetadata,
     SignatureMismatchError,
@@ -168,6 +170,30 @@ class TrustStoreTests(unittest.TestCase):
         with self.assertRaises(LockTrustError) as raised:
             trust_store_from_mapping(document)
         self.assertEqual(raised.exception.code, "unknown_field")
+
+    def test_embedded_trust_schema_refs_resolve_from_root_schema(self) -> None:
+        schema = json.loads(
+            (
+                support.REPO_ROOT
+                / "tools"
+                / "registry"
+                / "lock_trust"
+                / "schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        root_id = schema["$id"]
+        trust_store = schema["$defs"]["trustStore"]
+        refs = (
+            trust_store["properties"]["digest"]["$ref"],
+            trust_store["properties"]["keys"]["items"]["$ref"],
+        )
+        for reference in refs:
+            document, _, fragment = reference.partition("#")
+            self.assertEqual(document, root_id)
+            target = schema
+            for part in fragment.strip("/").split("/"):
+                target = target[part.replace("~1", "/").replace("~0", "~")]
+            self.assertIsInstance(target, dict)
 
 
 class KeyStatusTests(unittest.TestCase):
@@ -376,6 +402,19 @@ class SignedIdentityTests(unittest.TestCase):
                 require_all=True,
             )
         self.assertEqual(raised.exception.code, "missing_signature")
+
+    def test_require_all_rejects_an_unsigned_index(self) -> None:
+        snapshot = support.release_snapshot()
+        for store in (None, support.trust_store()):
+            with self.subTest(trust_store=store is not None):
+                with self.assertRaises(MissingSignatureError) as raised:
+                    verify_index(
+                        snapshot,
+                        store,
+                        now=support.NOW,
+                        require_all=True,
+                    )
+                self.assertEqual(raised.exception.code, "missing_signature")
 
     def test_modified_index_payload_invalidates_signature(self) -> None:
         original = support.release_snapshot()

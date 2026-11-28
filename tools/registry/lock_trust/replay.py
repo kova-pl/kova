@@ -43,6 +43,9 @@ def _fail(message: str, path: str, code: str) -> LockBuildError:
 
 def _normalize_groups(
     dependency_groups: Iterable[str] | str,
+    *,
+    include_dev: bool = False,
+    include_build: bool = False,
 ) -> tuple[str, ...]:
     if isinstance(dependency_groups, str):
         values = tuple(
@@ -74,6 +77,10 @@ def _normalize_groups(
                 "invalid_option",
             )
         groups.add(group)
+    if include_dev:
+        groups.add("dev")
+    if include_build:
+        groups.add("build")
     return tuple(group for group in _GROUPS if group in groups)
 
 
@@ -347,10 +354,15 @@ def lock_snapshot(
 
     from ..solver import solve
 
+    groups = _normalize_groups(
+        dependency_groups,
+        include_dev=bool(solver_options.get("include_dev", False)),
+        include_build=bool(solver_options.get("include_build", False)),
+    )
     resolution = solve(
         snapshot,
         requirements,
-        dependency_groups=dependency_groups,
+        dependency_groups=groups,
         **solver_options,
     )
     return lockfile_from_resolution(
@@ -359,7 +371,7 @@ def lock_snapshot(
         signer=signer,
         signatures=signatures,
         index_digest=index_digest,
-        dependency_groups=dependency_groups,
+        dependency_groups=groups,
     )
 
 
@@ -373,11 +385,15 @@ def verify_lock_against_snapshot(
     snapshot: Snapshot,
     *,
     verify_dependencies: bool = True,
+    require_signatures: bool = True,
     dependency_groups: Iterable[str] | str = ("normal",),
 ) -> tuple[LockedPackage, ...]:
     """Require every locked identity and edge to exist in the source index."""
 
-    canonical_lock = validate_lockfile(lockfile)
+    canonical_lock = validate_lockfile(
+        lockfile,
+        require_signatures=require_signatures,
+    )
     groups = _normalize_groups(dependency_groups)
     try:
         canonical_snapshot = validate_snapshot(snapshot)
@@ -592,6 +608,7 @@ def replay_lockfile(
         verify_lock_against_snapshot(
             canonical,
             snapshot,
+            require_signatures=verify_signatures,
             dependency_groups=dependency_groups,
         )
 

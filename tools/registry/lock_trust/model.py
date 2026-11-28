@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -650,24 +650,32 @@ def _check_dependency_graph(packages: tuple[LockedPackage, ...], *, path: str) -
 
     visiting: set[str] = set()
     visited: set[str] = set()
-
-    def visit(name: str) -> None:
-        if name in visited:
-            return
-        if name in visiting:
-            raise _fail(
-                "locked dependency graph contains a cycle",
-                f"{path}.packages",
-                "dependency_cycle",
-            )
-        visiting.add(name)
-        for target in edges[name]:
-            visit(target)
-        visiting.remove(name)
-        visited.add(name)
-
-    for name in sorted(edges):
-        visit(name)
+    for root in sorted(edges):
+        if root in visited:
+            continue
+        visiting.add(root)
+        stack: list[tuple[str, Iterator[str]]] = [
+            (root, iter(edges[root]))
+        ]
+        while stack:
+            name, targets = stack[-1]
+            try:
+                target = next(targets)
+            except StopIteration:
+                visiting.remove(name)
+                visited.add(name)
+                stack.pop()
+                continue
+            if target in visiting:
+                raise _fail(
+                    "locked dependency graph contains a cycle",
+                    f"{path}.packages",
+                    "dependency_cycle",
+                )
+            if target in visited:
+                continue
+            visiting.add(target)
+            stack.append((target, iter(edges[target])))
 
 
 def validate_lockfile(
