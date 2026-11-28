@@ -858,6 +858,50 @@ class DelegationTests(unittest.TestCase):
         )
         self.assertTrue(allowed.allowed, allowed.reason)
 
+    def test_inherited_denies_apply_only_at_retained_boundaries(self):
+        parent_data = fixture("delegation.json")["parent"]
+        parent_data["deny"].append(
+            {
+                "id": "wasi-only-deny",
+                "domain": "fs",
+                "actions": ["read"],
+                "paths": ["/workspace/other/**"],
+                "boundaries": ["wasi"],
+            }
+        )
+        parent = grant_from(parent_data)
+        result = authority.delegate_grant(parent, self.narrow, "mcp_test")
+        self.assertTrue(result.allowed, result.reason)
+
+        request = {
+            "schema": authority.REQUEST_SCHEMA,
+            "boundary": "wasi",
+            "package": AuthorityFixture.probe.name,
+            "domain": "fs",
+            "action": "read",
+            "resource": {"type": "path", "path": "/workspace/secrets/key"},
+        }
+        denied = authority.evaluate_request(
+            request, AuthorityFixture.probe, result.effective
+        )
+        self.assertEqual(denied.reason.code, "host_grant_missing")
+        self.assertIsNone(denied.deny_id)
+        self.assertIsNone(denied.audit_event["deny_id"])
+
+        request["boundary"] = "native_ui"
+        denied = authority.evaluate_request(
+            request, AuthorityFixture.probe, result.effective
+        )
+        self.assertEqual(denied.reason.code, "explicit_denial")
+        self.assertEqual(denied.deny_id, "parent-fs-secrets")
+        self.assertEqual(
+            result.effective.denies,
+            (
+                replace(parent.denies[0], boundaries=self.narrow.boundaries),
+                *self.narrow.denies,
+            ),
+        )
+
     def test_delegation_is_deterministic(self):
         first = authority.delegate_grant(
             self.parent, self.narrow, "mcp_test"

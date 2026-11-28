@@ -209,7 +209,8 @@ boundaries. Therefore a delegate can:
 
 It cannot add actions, widen resources, add boundaries, or reacquire any
 capability intersected by a parent deny at any boundary retained by the child.
-Child denies are unioned into the effective grant. The reference evaluator
+The effective grant inherits parent denies only at retained boundaries and
+includes the child's own denies. The reference evaluator
 reports `delegation_escalation` or `explicit_denial`; it never returns a
 widened effective grant.
 

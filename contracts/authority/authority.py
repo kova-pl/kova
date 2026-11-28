@@ -9,7 +9,7 @@ structured audit events.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import ipaddress
 import json
 from pathlib import Path
@@ -1539,7 +1539,11 @@ def delegate_grant(
 
     effective: Grant | None = None
     if reason is None:
-        denies = list(parent.denies)
+        denies = []
+        for deny in parent.denies:
+            retained = deny.boundaries & requested.boundaries
+            if retained:
+                denies.append(replace(deny, boundaries=retained))
         for deny in requested.denies:
             if deny not in denies:
                 denies.append(deny)
