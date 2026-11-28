@@ -553,7 +553,10 @@ target_compile_definitions(keel_host_driver PRIVATE KEEL_HOST_ONLY=1)
 target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs)
 
 if(KEEL_LEGACY_STAGE0)
-    add_library(keel_driver STATIC ${_keel_host_driver_sources} src/driver/loader.cpp)
+    add_library(keel_driver STATIC ${_keel_host_driver_sources}
+        src/driver/c_interop_stage0.cpp
+        src/driver/loader.cpp
+    )
     target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_ir keel_comptime PRIVATE keel_obs)
 endif()
 

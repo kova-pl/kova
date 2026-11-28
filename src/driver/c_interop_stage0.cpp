@@ -1,11 +1,9 @@
-#pragma once
-
 #include "c_interop.hpp"
 #include "keel/driver/loader.hpp"
 
 namespace keel::driver {
 
-inline std::string CHeader::emit(const LoadedProgram& program, const sema::SemaResult& sema) {
+std::string CHeader::emit(const LoadedProgram& program, const sema::SemaResult& sema) {
     const auto package = package_name(program.merged_file);
     for (const auto id : program.merged_file.decls) {
         const auto& decl = program.ast.decls.get(id.index);
@@ -30,7 +28,7 @@ inline std::string CHeader::emit(const LoadedProgram& program, const sema::SemaR
     return render();
 }
 
-inline void CHeader::add_export(const AstContext& ast, const FnDecl& fn, const sema::FnSymbol* signature) {
+void CHeader::add_export(const AstContext& ast, const FnDecl& fn, const sema::FnSymbol* signature) {
     const auto name = sema::export_name(ast, fn);
     if (name.empty() || !signature) return;
     std::vector<std::string> names;
