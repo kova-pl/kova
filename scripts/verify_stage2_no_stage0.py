@@ -18,6 +18,7 @@ STAGE0_LIBRARIES = {
 }
 PRODUCTION_LIBRARIES = {
     "keel_common", "keel_kir_analysis", "keel_build", "keel_codegen", "keel_host_driver",
+    "keel_host_shim", "keel_llvm_lld_shim",
     "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 STAGE0_OBJECT = re.compile(

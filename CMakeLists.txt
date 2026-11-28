@@ -811,7 +811,7 @@ endif()
 add_test(NAME keelc_stage2_no_stage0
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_stage2_no_stage0.py"
             ${_keel_audit_nm_arg} --rsp "${_keel_backend_rsp}"
-            --build-dir "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_public_exe}")
+            --build-dir "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_public_exe}" "${_kovar_public_exe}")
 add_test(NAME keelc_emit_analysis_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_emit_analysis.py"
             "${_keel_public_exe}")
