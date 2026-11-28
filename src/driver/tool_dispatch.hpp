@@ -134,7 +134,7 @@ inline std::optional<std::filesystem::path> find_external_tool(
 inline int execute_external_tool(const std::filesystem::path& executable,
                                  const std::filesystem::path& keelc_path, int argc, char** argv) {
     const std::string executable_string = executable.string();
-    const std::string keelc_string(keelc_path);
+    const std::string keelc_string = keelc_path.string();
 
 #if defined(_WIN32)
     std::vector<const char*> child_argv;
