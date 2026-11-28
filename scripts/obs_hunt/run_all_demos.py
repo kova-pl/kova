@@ -260,12 +260,12 @@ def _smt_expr(expr: Sequence[Any], symbols: Mapping[str, str]) -> str:
     if op == "in_bounds":
         index = _smt_expr(expr[1], symbols)
         length = _smt_expr(expr[2], symbols)
-        return f"(and (<= 0 {index}) (< {index} {length}))"
+        return f"(rfc12_in_bounds {index} {length})"
     if op == "in_slice":
         low = _smt_expr(expr[1], symbols)
         high = _smt_expr(expr[2], symbols)
         length = _smt_expr(expr[3], symbols)
-        return f"(and (<= 0 {low}) (<= {low} {high}) (<= {high} {length}))"
+        return f"(rfc12_in_slice {low} {high} {length})"
 
     operator = {
         "and": "and",
@@ -294,6 +294,10 @@ def _smt_prelude(vc: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
         "(set-option :produce-models true)",
         "(set-option :produce-unsat-cores true)",
         "(set-logic QF_LIA)",
+        "(define-fun rfc12_in_bounds ((i Int) (len Int)) Bool",
+        "  (and (<= 0 i) (< i len)))",
+        "(define-fun rfc12_in_slice ((lo Int) (hi Int) (len Int)) Bool",
+        "  (and (<= 0 lo) (<= lo hi) (<= hi len)))",
     ]
     for name in sorted(vc["symbols"]):
         lines.append(f"(declare-const {symbols[name]} {vc['symbols'][name]})")
