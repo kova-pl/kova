@@ -1907,7 +1907,7 @@ bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
     std::optional<SingleflightLock> flight;
     if (cacheable) {
         try {
-            flight.emplace(layout.lock_path(key));
+            flight.emplace(cache_lock_path(layout.lock_path(key), current_cache_zones().scratch));
         } catch (const std::exception& error) {
             err = "cannot acquire cache lock for `" + step.name + "`: " + error.what();
             lock.lock();
@@ -2779,6 +2779,7 @@ struct CacheCliArguments {
     std::optional<fs::path> global;
     std::optional<fs::path> local;
     fs::path project{"."};
+    std::optional<IoProfile> profile;
     std::optional<uint64_t> max_size;
     std::optional<uint64_t> max_age;
 };
@@ -2823,6 +2824,12 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
             out.local = fs::path(value);
         } else if (take_value(arg, "--project", i, argc, argv, value)) {
             out.project = fs::path(value);
+        } else if (take_value(arg, "--io-profile", i, argc, argv, value)) {
+            out.profile = parse_io_profile(value);
+            if (!out.profile) {
+                error = "invalid --io-profile";
+                return false;
+            }
         } else if (take_value(arg, "--max-size", i, argc, argv, value)) {
             out.max_size = parse_human_size(value);
             if (!out.max_size) {
@@ -2853,7 +2860,11 @@ int run_cache_cli(int argc, char** argv) {
         std::cerr << "keelc cache: " << error << '\n';
         return 2;
     }
-    const auto roots = resolve_cache_roots(args.project, args.global, args.local);
+    auto roots = resolve_cache_roots(args.project, args.global, args.local);
+    const auto zones = resolve_cache_zones(args.project, args.profile, args.global, args.local);
+    if (zones.hot_exec != roots.global) roots.global_source = "hot_exec";
+    roots.global = zones.hot_exec;
+    roots.local = zones.local_cache;
     const GlobalCacheLayout layout(roots.global);
 
     if (args.command == "info") {
@@ -2870,7 +2881,8 @@ int run_cache_cli(int argc, char** argv) {
                       << ",\"runtime_bytes\":" << info.runtime_bytes
                       << ",\"cas_count\":" << info.cas_count
                       << ",\"ac_count\":" << info.ac_count
-                      << ",\"pkg_count\":" << info.package_count << "}\n";
+                      << ",\"pkg_count\":" << info.package_count
+                      << ",\"cache_io\":" << cache_zones_json(zones) << "}\n";
         } else {
             std::cout << "global cache: " << info.global_root << " (" << human_bytes(info.total_bytes) << ")\n"
                       << "local cache:  " << info.local_root << " (" << human_bytes(info.local_bytes) << ")\n"

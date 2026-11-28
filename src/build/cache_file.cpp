@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <fstream>
+#include <vector>
 #include <system_error>
 #include <utility>
 
@@ -109,15 +110,18 @@ void CacheTempFile::write(std::string_view bytes) {
     }
 }
 
-bool CacheTempFile::commit(const fs::path& destination, bool immutable) {
+bool CacheTempFile::commit(const fs::path& destination, bool immutable, fs::perms mode) {
 #ifdef _WIN32
+    (void)mode;
     if (!FlushFileBuffers(handle_)) file_error(path_, "flush cache temporary file");
     const auto handle = std::exchange(handle_, nullptr);
     if (!CloseHandle(handle)) file_error(path_, "close cache temporary file");
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (immutable ? 0 : MOVEFILE_REPLACE_EXISTING);
     if (MoveFileExW(path_.c_str(), destination.c_str(), flags)) return true;
 #else
-    if (::fchmod(fd_, immutable ? 0444 : 0644) != 0) file_error(path_, "set cache file permissions");
+    const auto permissions = mode == fs::perms::unknown ? (immutable ? 0444 : 0644)
+        : static_cast<unsigned>(mode & fs::perms::all);
+    if (::fchmod(fd_, permissions) != 0) file_error(path_, "set cache file permissions");
     while (::fsync(fd_) != 0) {
         if (errno != EINTR) file_error(path_, "flush cache temporary file");
     }
@@ -147,6 +151,24 @@ void publish_cache_file(const fs::path& path, std::string_view bytes, bool immut
     CacheTempFile temp(path);
     temp.write(bytes);
     temp.commit(path, immutable);
+}
+
+uint64_t deliver_cache_file(const fs::path& source, const fs::path& destination) {
+    const auto mode = fs::status(source).permissions();
+    std::ifstream input(source, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open artifact " + source.string());
+    CacheTempFile temp(destination);
+    std::vector<char> buffer(4 * 1024 * 1024);
+    uint64_t bytes = 0;
+    while (input) {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto count = static_cast<size_t>(input.gcount());
+        temp.write(std::string_view(buffer.data(), count));
+        bytes += count;
+    }
+    if (!input.eof() || input.bad()) throw std::runtime_error("cannot read artifact " + source.string());
+    temp.commit(destination, false, mode);
+    return bytes;
 }
 
 } // namespace keel::build

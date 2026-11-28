@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,7 +24,8 @@ public:
     CacheTempFile& operator=(const CacheTempFile&) = delete;
 
     void write(std::string_view bytes);
-    bool commit(const std::filesystem::path& destination, bool immutable);
+    bool commit(const std::filesystem::path& destination, bool immutable,
+                std::filesystem::perms mode = std::filesystem::perms::unknown);
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
 private:
@@ -37,6 +39,10 @@ private:
 
 [[nodiscard]] std::string cache_random_suffix();
 void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true);
+
+// Deliver a completed artifact via a single sequential copy with atomic visibility.
+[[nodiscard]] uint64_t deliver_cache_file(const std::filesystem::path& source,
+                                          const std::filesystem::path& destination);
 
 struct CachedActionResult;
 struct WasmChunk;
@@ -91,6 +97,56 @@ private:
 // Missing or invalid indexes are cache misses. Publication is atomic.
 [[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
+
+enum class ZoneStorageFormat { LooseMmap, ImmutablePack, StreamBundle, VirtualRoTree };
+enum class IoProfile { Auto, LocalNvme, NetworkLowIo, OverlaySandbox, HddSequential };
+
+struct CacheZones {
+    std::filesystem::path workspace, scratch, hot_exec, cold_shared, local_cache;
+    std::vector<std::filesystem::path> read_only_base_dirs;
+    std::string workspace_id;
+    IoProfile profile = IoProfile::Auto;
+
+    [[nodiscard]] bool low_io() const noexcept {
+        return profile == IoProfile::NetworkLowIo || profile == IoProfile::OverlaySandbox ||
+               profile == IoProfile::HddSequential;
+    }
+};
+
+struct CacheIoStats {
+    uint64_t source_files_read = 0, stat_count = 0, sequential_bytes = 0;
+};
+
+[[nodiscard]] std::optional<IoProfile> parse_io_profile(std::string_view value);
+[[nodiscard]] std::string_view io_profile_name(IoProfile profile);
+[[nodiscard]] std::string_view storage_format_name(ZoneStorageFormat format);
+[[nodiscard]] CacheZones resolve_cache_zones(
+    const std::filesystem::path& workspace, std::optional<IoProfile> profile = {},
+    std::optional<std::filesystem::path> global = {}, std::optional<std::filesystem::path> local = {});
+void set_cli_io_profile(IoProfile profile);
+void set_cli_hot_cache(const std::filesystem::path& path);
+void set_cache_workspace(const std::filesystem::path& workspace);
+[[nodiscard]] CacheZones current_cache_zones();
+[[nodiscard]] CacheIoStats& cache_io_stats();
+[[nodiscard]] std::filesystem::path create_cache_scratch_directory(
+    const std::filesystem::path& root, std::string_view prefix);
+[[nodiscard]] std::filesystem::path cache_lock_path(const std::filesystem::path& fallback,
+                                                     const std::filesystem::path& scratch);
+[[nodiscard]] std::string cache_zones_json(const CacheZones& zones, const CacheIoStats& stats = {});
+
+// Snapshot each queried directory once. Unknown entries remain candidates if
+// enumeration is unavailable. Callers still resolve symlinks for positive hits.
+class WorkspaceDirectoryIndex {
+public:
+    [[nodiscard]] bool may_contain(const std::filesystem::path& path);
+
+private:
+    struct Listing {
+        std::set<std::filesystem::path> names;
+        bool complete = false;
+    };
+    std::map<std::filesystem::path, Listing> directories_;
+};
 
 struct CacheRoots {
     std::filesystem::path global;

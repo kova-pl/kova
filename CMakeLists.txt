@@ -512,7 +512,7 @@ keel_enable_warnings(keel_codegen)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
-    src/build/bmeta_bin.cpp src/build/cache_file.cpp)
+    src/build/bmeta_bin.cpp src/build/cache_file.cpp src/build/cache_zones.cpp)
 if(WIN32)
     target_link_libraries(keel_build PRIVATE bcrypt)
 endif()
@@ -585,7 +585,10 @@ file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
-    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
+    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+    "KEEL_SCRATCH_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-scratch"
+    "KEEL_LOCAL_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-local"
+    "KEEL_HOT_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-hot")
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 

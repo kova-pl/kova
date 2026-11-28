@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/build/tidy.hpp"
+#include "keel/build/global_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,10 @@ public:
         cgu_misses_ = new_misses;
     }
 
+    void record_cache_io(const CacheZones& zones, const CacheIoStats& stats) {
+        cache_io_ = cache_zones_json(zones, stats);
+    }
+
     void finish() { finish_at(now_us()); }
 
     void finish_at(uint64_t wall_us) {
@@ -132,6 +137,7 @@ private:
     std::array<uint64_t, phases_.size()> phase_totals_{};
     uint64_t total_wall_us_ = 0, cgu_hits_ = 0, cgu_misses_ = 0;
     std::vector<BuildTimingSpan> spans_;
+    std::string cache_io_;
 };
 
 inline std::string BuildTimingsReport::to_json() const {
@@ -153,7 +159,9 @@ inline std::string BuildTimingsReport::to_json() const {
                << ",\"ts_us\":" << span->ts_us << ",\"dur_us\":" << span->dur_us
                << ",\"thread_id\":" << span->thread_id << '}';
     }
-    output << "]}\n";
+    output << ']';
+    if (!cache_io_.empty()) output << ",\"cache_io\":" << cache_io_;
+    output << "}\n";
     return std::move(output).str();
 }
 

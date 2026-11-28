@@ -31,6 +31,7 @@ import syntax
 import fmt_layout
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
+extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
                                   output: String, emit: i64, manifest: String, base_url: String,
                                   wasm_debug: i64, kir: String) -> i64
@@ -343,6 +344,7 @@ struct CliOptions {
     object_path: String,
     header_path: String,
     global_cache_dir: String,
+    io_profile: String,
     graph: String,
     target: String,
     wasm_chunks: String,
@@ -445,7 +447,7 @@ fn positional_input_count() -> i64 {
     while i < argc {
         let arg: String = unsafe { keel_argv(i) }
         if str_eq(arg, "-o") || str_eq(arg, "--format") || str_eq(arg, "--emit-c-header") ||
-            str_eq(arg, "--global-cache-dir") {
+            str_eq(arg, "--global-cache-dir") || str_eq(arg, "--io-profile") {
             i += 2
         } else {
             if !str_starts_with(arg, "-") && !str_eq(arg, "") {
@@ -494,7 +496,7 @@ fn default_cli_options(argc: i64) -> CliOptions {
     return CliOptions {
         input: "", output: "", kir_path: "", view_hir_path: "", object_path: "", header_path: "",
         analysis_path: "", analysis_filter: "",
-        global_cache_dir: "",
+        global_cache_dir: "", io_profile: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
         obs_anchors: "", verify_perf_lock: false, probe: "",
@@ -548,6 +550,13 @@ fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
             }
         } else if str_starts_with(arg, "--keep-obj=") && str_len(arg) > 11 {
             opts.object_path = option_value(arg, 11)
+        } else if str_eq(arg, "--io-profile") && i + 1 < argc {
+            i += 1
+            opts.io_profile = unsafe { keel_argv(i) }
+            opts.valid = !str_eq(opts.io_profile, "")
+        } else if str_starts_with(arg, "--io-profile=") {
+            opts.io_profile = option_value(arg, 13)
+            opts.valid = !str_eq(opts.io_profile, "")
         } else if str_starts_with(arg, "--global-cache-dir=") && str_len(arg) > 19 {
             opts.global_cache_dir = option_value(arg, 19)
         } else if str_eq(arg, "--global-cache-dir") && i + 1 < argc {
@@ -638,7 +647,7 @@ fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
             opts.emit_sema_json = true
         } else if str_eq(arg, "--format=json") || str_eq(arg, "--json") {
             opts.json_diagnostics = true
-            if str_eq(command, "build") && str_eq(arg, "--json") { opts.timings_json = true }
+            if str_eq(command, "build") { opts.timings_json = true }
         } else if str_eq(arg, "--timings") || str_eq(arg, "--time-report") {
             opts.timings = true
         } else if str_eq(command, "build") && str_eq(arg, "--timings-chrome") && i + 1 < argc {
@@ -883,17 +892,6 @@ fn shared_library_filename(input: String) -> String {
     if str_eq(os, "windows") { return stem ++ ".dll" }
     if str_eq(os, "macos") { return "lib" ++ stem ++ ".dylib" }
     return "lib" ++ stem ++ ".so"
-}
-
-fn debug_object_path(project: i64, output: String) -> String {
-    let root: String = unsafe { keel_host_project_root(project) }
-    if str_eq(root, "") {
-        return output ++ ".o"
-    }
-    let object: String = path_join(path_join(path_join(root, ".keel-cache"), "obj"),
-        path_stem(output) ++ ".o")
-    let _created: i64 = unsafe { keel_host_create_output_directory(object) }
-    return object
 }
 
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
@@ -1158,6 +1156,10 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     if opts.help && (!str_eq(command, "build") || str_eq(opts.input, "")) {
         print_usage()
         if !str_eq(command, "build") { return 0 }
+    }
+    if !str_eq(opts.io_profile, "") && unsafe { keel_host_set_io_profile(opts.io_profile) } != 0 {
+        cli_error("invalid --io-profile " ++ opts.io_profile)
+        return 2
     }
     if !str_eq(opts.global_cache_dir, "") {
         unsafe { keel_backend_set_global_cache_dir(opts.global_cache_dir) }

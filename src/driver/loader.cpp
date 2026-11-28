@@ -97,6 +97,7 @@ LoadedProgram::Location LoadedProgram::locate(Span span) const {
 }
 
 bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
+    source_directories_ = {};
     std::error_code ec;
     fs::path abs_entry = fs::weakly_canonical(fs::path(entry_path), ec);
     if (ec) abs_entry = fs::path(entry_path);
@@ -120,7 +121,9 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     for (const auto& part : import_path) rel /= part;
     const auto canonical = [](const fs::path& path) { return fs::weakly_canonical(fs::absolute(path)).string(); };
     const auto exists = [&](const fs::path& candidate) {
-        return fs::is_regular_file(candidate) || (overlay_ && overlay_->contains(canonical(candidate)));
+        return (source_directories_.may_contain(candidate.lexically_normal()) &&
+                fs::is_regular_file(candidate)) ||
+               (overlay_ && overlay_->contains(canonical(candidate)));
     };
     const bool extension_package = import_path.front() == "x" && import_path.size() > 1;
     const auto project_source = fs::path(project_.root) / "src";

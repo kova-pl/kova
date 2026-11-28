@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/common/diag.hpp"
+#include "keel/build/global_cache.hpp"
 #include "keel/common/source.hpp"
 #include "keel/driver/project_import_context.hpp"
 #include "keel/frontend/ast.hpp"
@@ -57,6 +58,7 @@ private:
     const Overlay* overlay_;
     ProjectImportContext project_;
     std::string root_dir_;
+    mutable build::WorkspaceDirectoryIndex source_directories_;
     std::unordered_set<std::string> visiting_;
     std::unordered_set<std::string> visited_;
 
