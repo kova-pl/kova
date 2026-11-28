@@ -442,6 +442,30 @@ class StandaloneTests(unittest.TestCase):
             capture_output=True, text=text, check=False,
         )
 
+    def test_ipv6_zone_case_is_preserved_for_authorization(self):
+        connect = {"actions": ["connect"], "ports": [443]}
+        network = {"net": [{**connect, "cidrs": ["fe80::/64"]}]}
+        probe = candidate.Manifest.from_dict(manifest("probe", network), strict=True)
+        exact_host = {**connect, "hosts": ["fe80::1%Eth0"]}
+        exact_allow = candidate.Grant.from_dict(grant({"net": [exact_host]}), strict=True)
+        exact_deny = candidate.Grant.from_dict(grant(network, [{"domain": "net", **exact_host}]), strict=True)
+
+        for policy, zone, reason in (
+            (exact_allow, "Eth0", None),
+            (exact_allow, "eth0", "scope_not_granted"),
+            (exact_deny, "Eth0", "explicit_denial"),
+            (exact_deny, "eth0", None),
+        ):
+            with self.subTest(policy=policy, zone=zone):
+                op = request(
+                    "probe", "native_ui", "net", "connect", type="host",
+                    host=f"FE80:0:0:0:0:0:0:1%{zone}", port=443,
+                )
+                decision = candidate.evaluate_request(op, probe, policy, strict=True)
+                self.assertEqual(decision.allowed, reason is None)
+                self.assertEqual(decision.reason.code if decision.reason else None, reason)
+                self.assertEqual(decision.capability.resource.value, f"fe80::1%{zone}")
+
     def test_real_literal_and_json_manifests_produce_identical_audits(self):
         raw = fixture("dependency_graph")
         root = candidate.manifest_from_file(CONTRACT / "examples/workspace_app.kovar.mod")

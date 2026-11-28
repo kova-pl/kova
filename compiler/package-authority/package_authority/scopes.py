@@ -171,9 +171,12 @@ def _path(value, where, concrete):
 
 
 def _host(value, where, concrete):
-    value = value.lower()
     if "/" in value or any(char.isspace() for char in value):
         fail(where, "must be a bare host name or address")
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        value = value.lower()
     if value == "*" or value.startswith("*."):
         if concrete:
             fail(where, "wildcard host is not allowed here")
@@ -183,12 +186,9 @@ def _host(value, where, concrete):
         if len(labels) < 2 or not all(DNS_LABEL.fullmatch(label) for label in labels):
             fail(where, "must be '*.' followed by a fully qualified domain name")
         return value
-    try:
-        return str(ip_address(value))
-    except ValueError:
-        if not all(DNS_LABEL.fullmatch(label) for label in value.split(".")):
-            fail(where, "must be a DNS name, IP address, or '*.<domain>'")
-        return value
+    if not all(DNS_LABEL.fullmatch(label) for label in value.split(".")):
+        fail(where, "must be a DNS name, IP address, or '*.<domain>'")
+    return value
 
 
 def resource(kind, value, where, *, concrete=False, port=None):
