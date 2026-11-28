@@ -389,13 +389,23 @@ int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const c
     return keel_llvm_compile_native_ll(ll, triple, object, 0, error, capacity);
 }
 
-int64_t keel_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
-                                    int32_t opt_level, char* error, size_t capacity) {
-    const KeelLlvmCompileConfig config{
+static KeelLlvmCompileConfig native_compile_config(const char* triple, int32_t opt_level) {
+    return {
         .version = KEEL_LLVM_COMPILE_CONFIG_VERSION, .target_triple = triple,
         .cpu = nullptr, .features = nullptr, .opt_level = opt_level, .pic = 1, .portable_seed_override = 0,
     };
+}
+
+int64_t keel_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
+                                    int32_t opt_level, char* error, size_t capacity) {
+    const auto config = native_compile_config(triple, opt_level);
     return keel_llvm_compile_ll_to_obj(ll, ll ? std::strlen(ll) : 0, &config, object, error, capacity);
+}
+
+int64_t keel_llvm_compile_native_ll_in_process(const char* ll, const char* triple, const char* object,
+                                               int32_t opt_level, char* error, size_t capacity) {
+    const auto config = native_compile_config(triple, opt_level);
+    return keel_llvm_compile_ll_to_obj_in_process(ll, ll ? std::strlen(ll) : 0, &config, object, error, capacity);
 }
 
 int64_t keel_lld_link(int32_t flavor, int32_t argc, const char* const* argv,

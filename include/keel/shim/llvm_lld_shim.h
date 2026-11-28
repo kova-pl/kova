@@ -61,6 +61,9 @@ int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const c
                                      char* error, size_t capacity);
 int64_t keel_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
                                     int32_t opt_level, char* error, size_t capacity);
+/* For LLVM IR emitted from verified KIR. Fatal LLVM errors terminate the caller. */
+int64_t keel_llvm_compile_native_ll_in_process(const char* ll, const char* triple, const char* object,
+                                               int32_t opt_level, char* error, size_t capacity);
 
 // Flavors: 0 = host, 1 = ELF, 2 = Mach-O, 3 = COFF, 4 = Wasm.
 // Pass an argv[0] placeholder followed by the selected driver's CLI arguments.

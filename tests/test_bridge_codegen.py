@@ -14,15 +14,20 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-oracle-") as tmp:
     work = Path(tmp)
     env = dict(os.environ, KEEL_BACKEND_RSP=str(response), KEEL_SCRATCH_DIR=str(work / "scratch"))
 
-    def run(*args):
-        result = subprocess.run(args, cwd=work, env=env, text=True, capture_output=True)
+    def run(*args, environment=env):
+        result = subprocess.run(args, cwd=work, env=environment, text=True, capture_output=True)
         if result.returncode:
             raise AssertionError(f"{args}: exit {result.returncode}\n{result.stdout}{result.stderr}")
         return result.stdout
 
     generate = work / ("generate" + suffix)
     run(compiler, "build", source, "--self-link", "--opt=0", "--verify-llvm", "-o", generate)
-    run(generate)
+    empty_path = work / "empty-path"
+    empty_path.mkdir()
+    worker = work / ("keel-llvm-compile-worker" + suffix)
+    worker.write_bytes(b"invalid executable\n")
+    worker.chmod(0o755)
+    run(generate, environment=dict(env, PATH=str(empty_path)))
     whole_module = run(work / ("typed" + suffix))
     shards = run(work / ("sharded" + suffix))
     seed = (work / "portable.ll").read_text(encoding="utf-8")
