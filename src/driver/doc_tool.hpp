@@ -2587,6 +2587,12 @@ inline int run_doctest_cli(int argc, char** argv, const std::string& compiler_ex
             return 2;
         }
     }
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) {
+        std::cerr << "error: " << stage1_analysis_error() << '\n';
+        return 1;
+    }
+#endif
     if (input.empty()) input = ".";
     compiler = discover_compiler(compiler);
     const auto input_abs = fs::absolute(input);

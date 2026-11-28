@@ -364,6 +364,9 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
         return 0;
     }
     if (watch_once) watch = true;
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) watch = false;
+#endif
 
     detail::TargetDiscovery discovery;
     std::string error;
