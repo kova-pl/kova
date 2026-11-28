@@ -95,6 +95,12 @@ fn pg_recv(peer: TcpStream, data: ByteBuffer, tag: i64) -> void {
     read_into(peer, data, size - 4)
 }
 
+fn pg_expect_discard(peer: TcpStream, data: ByteBuffer) -> void {
+    pg_recv(peer, data, 81)
+    expect_text(data, 0, "DISCARD ALL")
+    send_hex(peer, "43000000104449534341524420414c4c005a0000000549")
+}
+
 fn serve_pg(listener: TcpListener) -> void {
     for session in 0..2 {
         let mut peer = checked(listener.accept(), "accept PostgreSQL client")
@@ -104,6 +110,14 @@ fn serve_pg(listener: TcpListener) -> void {
         pg_recv(peer, data, 0)
         // AuthenticationOk followed by ReadyForQuery (idle).
         send_hex(peer, "5200000008000000005a0000000549")
+        if session == 0 {
+            for _ in 0..2049 { pg_expect_discard(peer, data) }
+            pg_recv(peer, data, 81)
+            expect_text(data, 0, "LISTEN \"demo\"")
+            // Queue one notification on the idle LISTEN session.
+            send_hex(peer, "430000000b4c495354454e00410000000e0000000164656d6f00005a0000000549")
+            pg_expect_discard(peer, data)
+        }
         pg_recv(peer, data, 81)
         expect_text(data, 0, "BEGIN")
         send_hex(peer, "430000000a424547494e005a0000000554")
@@ -111,9 +125,7 @@ fn serve_pg(listener: TcpListener) -> void {
         expect_text(data, 0, "ROLLBACK")
         if session == 0 {
             send_hex(peer, "430000000d524f4c4c4241434b005a0000000549")
-            pg_recv(peer, data, 81)
-            expect_text(data, 0, "DISCARD ALL")
-            send_hex(peer, "43000000104449534341524420414c4c005a0000000549")
+            pg_expect_discard(peer, data)
             pg_recv(peer, data, 88)
         }
         // The second session closes during reset, forcing discard.
@@ -132,7 +144,18 @@ fn exercise_pg(port: i64, config: PoolConfig, scope: TaskScope) -> void {
         let lease = checked(pool.acquire(), "reuse PostgreSQL client")
         checked(pool.release(lease), "return PostgreSQL client")
     })
+    let listener = checked(pool.acquire(), "borrow PostgreSQL listener")
+    checked(pool.with_conn[void](listener, |client| {
+        checked(client.listen("demo"), "listen on borrowed PostgreSQL client")
+        assert_eq(client.transaction_status(), PgTxStatus.Idle)
+    }), "borrow PostgreSQL client for LISTEN")
+    checked(pool.release(listener), "reset idle PostgreSQL listener")
     let first = checked(pool.acquire(), "acquire PostgreSQL client")
+    checked(pool.with_conn[void](first, |client| {
+        let notifications = client.drain_notifications()
+        defer notifications.destroy()
+        assert_eq(notifications.len(), 0)
+    }), "check PostgreSQL notifications after reuse")
     checked_out_pg(pool, first)
     let done = Channel.create(1)
     defer done.destroy()
