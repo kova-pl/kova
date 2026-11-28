@@ -651,20 +651,37 @@ fn check_boundaries(db: Tzdb, utc: ZoneId, new_york: ZoneId) -> void {
     }
 }
 
-fn check_calendar_upper_boundary(db: Tzdb, zone: ZoneId, offset: i64) -> void {
-    let source = at_unix_secs(db, zone, 253402300800 - offset) catch |_| {
-        fail("year-10000 instant lookup failed")
+fn check_calendar_upper_boundary(db: Tzdb, zone: ZoneId, offset: i64,
+    abbreviation: String,
+) -> void {
+    let source = require_unique(
+        db,
+        zone,
+        local(9999, 12, 31, 0, 0, 0),
+        "year-9999 source",
+    ) orelse { return }
+    expect_i64(source.unix_secs(), 253402214400 - offset, "year-9999 instant")
+    let next = source.plus_days(
+        db,
+        1,
+        GapPolicy.Reject,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("calendar arithmetic into year 10000 failed for " ++ zone.name)
         return
     }
-    expect_civil(source.local, 10000, 1, 1, 0, 0, 0, "year-10000 source")
-    match source.format_rfc3339() {
+    expect_i64(next.unix_secs(), 253402300800 - offset, "year-10000 instant")
+    expect_i64(next.offset_seconds, offset, "year-10000 offset")
+    expect_str(next.abbreviation, abbreviation, "year-10000 abbreviation")
+    expect_civil(next.local, 10000, 1, 1, 0, 0, 0, "year-10000 destination")
+    match next.format_rfc3339() {
         Err(error) => {
             expect_bool(error == ZonedErr.TimeOverflow, true, "unrepresentable RFC 3339 year")
         },
         Ok(_) => { fail("year-10000 RFC 3339 formatting accepted") },
     }
 
-    let previous = source.plus_days(
+    let previous = next.plus_days(
         db,
         -1,
         GapPolicy.Reject,
@@ -673,22 +690,36 @@ fn check_calendar_upper_boundary(db: Tzdb, zone: ZoneId, offset: i64) -> void {
         fail("calendar arithmetic from year 10000 failed")
         return
     }
-    expect_i64(previous.unix_secs(), 253402214400 - offset, "year-9999 instant")
-    expect_civil(previous.local, 9999, 12, 31, 0, 0, 0, "year-9999 destination")
+    expect_i64(previous.unix_secs(), source.unix_secs(), "year-9999 round-trip instant")
+    expect_civil(previous.local, 9999, 12, 31, 0, 0, 0, "year-9999 round-trip local time")
+}
 
-    let next = previous.plus_days(
-        db,
-        1,
-        GapPolicy.Reject,
-        FoldChoice.Earlier,
-    ) catch |_| {
-        fail("calendar arithmetic into year 10000 failed")
+fn check_quoted_abbreviation_boundary(utc_tzif: Bytes) -> void {
+    // Keep the pinned UTC TZif blocks and replace the "\nUTC0\n" footer.
+    let data = utc_tzif.slice(0, utc_tzif.len() - 6) catch |_| {
+        fail("could not copy UTC TZif blocks")
         return
     }
-    expect_i64(next.unix_secs(), source.unix_secs(), "year-10000 instant")
-    expect_i64(next.offset_seconds, offset, "year-10000 offset")
-    expect_str(next.abbreviation, source.abbreviation, "year-10000 abbreviation")
-    expect_civil(next.local, 10000, 1, 1, 0, 0, 0, "year-10000 destination")
+    defer data.destroy()
+    data.append_str("\n<A,B>0\n") catch |_| {
+        fail("could not write quoted-abbreviation footer")
+        return
+    }
+    let inputs = Vec[TzifInput].with_capacity(1)
+    defer inputs.destroy()
+    push_input(inputs, "Test/QuotedAbbreviation", data)
+    let links = Vec[ZoneLink].with_capacity(0)
+    defer links.destroy()
+    let db = compile_tzdb("quoted-abbreviation-v1", inputs, links) catch |_| {
+        fail("quoted-abbreviation TZif compilation failed")
+        return
+    }
+    defer db.destroy()
+    let zone = ZoneId.lookup(db, "Test/QuotedAbbreviation") catch |_| {
+        fail("quoted-abbreviation zone lookup failed")
+        return
+    }
+    check_calendar_upper_boundary(db, zone, 0, "A,B")
 }
 
 fn check_fixed_offset_instant_limit(db: Tzdb, utc: ZoneId, seconds: i64) -> void {
@@ -787,8 +818,9 @@ fn main() -> void {
     check_rfc3339_fallback(db, new_york)
     check_arithmetic(db, new_york)
     check_boundaries(db, utc, new_york)
-    check_calendar_upper_boundary(db, utc, 0)
-    check_calendar_upper_boundary(db, gmt_plus5, -18000)
+    check_calendar_upper_boundary(db, utc, 0, "UTC")
+    check_calendar_upper_boundary(db, gmt_plus5, -18000, "-05")
+    check_quoted_abbreviation_boundary(fixtures.utc)
     check_fixed_offset_instant_limit(db, utc, -9223372036854775808)
     check_fixed_offset_instant_limit(db, utc, 9223372036854775807)
     check_metadata(db, reverse_db, alternate_db, new_york)
