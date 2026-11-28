@@ -13,6 +13,7 @@ import std.fs.capability.{
     FsError,
     Metadata,
     OpenOptions,
+    ReadDir,
 }
 import std.fs.os.{OsFs}
 import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
@@ -25,6 +26,8 @@ extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
 extern "c" fn dwu066_occupy_next_rename() -> void
 extern "c" fn dwu066_move_next_open_parent() -> void
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
 extern "c" fn alarm(seconds: u32) -> u32
 
 fn expect_error[T](actual: Result[T, FsError], expected: FsError) -> void {
@@ -585,6 +588,51 @@ fn check_owned_reads(fs: OsFs) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn read_dir_in_arena(fs: OsFs, dir: Dir) -> Result[ReadDir, FsError] {
+    let arena = ArenaMgr.create(8192)
+    defer arena.destroy()
+    return with (mem: arena) { fs.read_dir(dir, 2) }
+}
+
+fn check_owned_snapshot(fs: OsFs) -> Result[void, FsError] {
+    let dir = try fs.open_dir(PathView.posix("data/nested/snapshot"))
+    defer fs.close_dir(dir) catch |_| {}
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+
+    let unread = try read_dir_in_arena(fs, dir)
+    unread.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+
+    let mut snapshot = try read_dir_in_arena(fs, dir)
+    defer snapshot.destroy()
+    try fs.close_dir(dir)
+    assert_eq(snapshot.remaining(), 2)
+    let expected_name = "a-long-file-name-that-exceeds-inline-string-storage"
+    let yield_arena = ArenaMgr.create(4096)
+    let used = yield_arena.used()
+    let yielded = with (mem: yield_arena) { snapshot.next() }
+    assert_eq(yield_arena.used(), used)
+    yield_arena.destroy()
+    let first = (try yielded) orelse { return Err(FsError.Io) }
+    assert_msg(
+        first.name == expected_name,
+        "snapshot lost the name after its source arena was destroyed",
+    )
+    assert_eq(first.kind, FileKind.File)
+    assert_eq(snapshot.remaining(), 1)
+
+    try snapshot.close()
+    try snapshot.close()
+    assert_eq(snapshot.remaining(), 0)
+    expect_error(snapshot.next(), FsError.Closed)
+    assert_msg(first.name == expected_name, "snapshot close invalidated the yielded name")
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+    return Ok(void)
+}
+
 fn check_zero_size_read(fs: OsFs) -> Result[void, FsError] {
     let path = PathView.posix("data/nested/zero-size")
     let metadata = try fs.metadata(path, false)
@@ -709,6 +757,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_handle_reuse(root)
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
+    try check_owned_snapshot(fs)
     try check_zero_size_read(fs)
     try check_proc_read()
     try check_dir_sync(fs)

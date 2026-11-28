@@ -35,6 +35,8 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$scratch/root/data/nested" "$scratch/root/move-dir" "$scratch/outside"
+mkdir -p "$scratch/root/data/nested/snapshot/b-long-dir-name-that-exceeds-inline-string-storage"
+touch "$scratch/root/data/nested/snapshot/a-long-file-name-that-exceeds-inline-string-storage"
 printf 'hello' >"$scratch/root/data/hello.txt"
 printf 'original' >"$scratch/root/move-dir/input"
 touch "$scratch/root/data/nested/zero-size"
