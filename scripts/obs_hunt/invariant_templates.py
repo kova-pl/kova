@@ -248,6 +248,18 @@ def _select_occupancy(generation_names, occupancy_names):
     return occupancy_names[0] if occupancy_names else None
 
 
+def _program_candidate_goal(candidate, compiler_symbols):
+    goal, sorts = candidate["goal"], candidate["symbols"]
+    if candidate["id"].startswith(("candidate:handle_gen_match_", "candidate:handle_gen_mono_")):
+        match goal:
+            case ["or", ["eq", ["v", str(name)], ["int", "0"]], condition]:
+                if (sorts.get(name) == "Int" and compiler_symbols.get(name) == "Bool"
+                        and name not in _variables(condition)):
+                    # The trace encodes false as zero. Bind the guard to the program Bool.
+                    return ["or", ["not", ["v", name]], condition], {**sorts, name: "Bool"}
+    return goal, sorts
+
+
 def establishment_vc(candidate, compiler_vc):
     """Use an independently produced program VC's context to test a conjecture.
 
@@ -282,10 +294,9 @@ def establishment_vc(candidate, compiler_vc):
             raise ValueError("the program context must bind the replay guard to a compiler path condition")
     elif "idempotent_replay" in candidate["id"]:
         raise ValueError("replay candidates require an explicit replay guard")
-    variables = _variables(candidate["goal"])
-    if any(name not in candidate["symbols"]
-           or compiler_vc["symbols"].get(name) != candidate["symbols"][name]
-           for name in variables):
+    program_goal, sorts = _program_candidate_goal(candidate, compiler_vc["symbols"])
+    if any(name not in sorts or compiler_vc["symbols"].get(name) != sorts[name]
+           for name in _variables(program_goal)):
         raise ValueError("the program context does not establish the candidate's symbol sorts")
     for premise in candidate["premises"]:
         if (premise["basis"] != "observation"
@@ -298,10 +309,11 @@ def establishment_vc(candidate, compiler_vc):
         premise_ids.add(premise["id"])
         if premise["basis"] not in {"semantics", "path", "contract", "proved"}:
             raise ValueError("candidate establishment cannot assume the observation")
-        if _contains_expression(premise["expr"], candidate["goal"]):
+        if (_contains_expression(premise["expr"], candidate["goal"])
+                or _contains_expression(premise["expr"], program_goal)):
             raise ValueError("candidate establishment cannot assume the observation")
     vc = deepcopy(compiler_vc)
-    vc["goal"] = deepcopy(candidate["goal"])
+    vc["goal"] = deepcopy(program_goal)
     vc["id"] = f"establish:{_digest(vc)}"
     return vc
 

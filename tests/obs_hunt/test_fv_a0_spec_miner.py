@@ -10,6 +10,7 @@ from scripts.obs_hunt.invariant_templates import (
     establishment_vc,
     infer_semantic_dim,
 )
+from scripts.obs_hunt.vc_backends import validate_vc
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -291,7 +292,7 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         self.assertTrue(t10.check_fn(
             {"handle_gen": 9, "slot_gen": 9, "slot_occupied": 1}, {}))
 
-    def test_t10_boolean_occupancy_survives_candidate_mining(self):
+    def test_t10_boolean_occupancy_establishes_with_program_bool(self):
         fields = [
             FieldSpec("handle_gen", SemanticDim.HANDLE_GEN, "in"),
             FieldSpec("slot_gen", SemanticDim.HANDLE_GEN, "in"),
@@ -304,24 +305,46 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
             {"in": {"handle_gen": 9, "slot_gen": 6, "slot_occupied": False}, "out": {}},
         ]
 
-        candidates = DynamicInvariantMiner(min_support=4).mine_candidates(
-            fields,
-            samples,
-            build_id="bool-occupancy",
-            event_ids=["a", "b", "c", "d"],
-        )
+        monotonic_fields = [fields[0], FieldSpec("slot_gen", SemanticDim.HANDLE_GEN, "out"),
+                            FieldSpec("slot_occupied", SemanticDim.QUOTA_COUNT, "out")]
+        monotonic_samples = [
+            {"in": {"handle_gen": values["handle_gen"]},
+             "out": {"slot_gen": values["slot_gen"], "slot_occupied": values["slot_occupied"]}}
+            for values in (sample["in"] for sample in samples)
+        ]
 
-        t10 = next(
-            candidate
-            for candidate in candidates
-            if candidate["id"].startswith("candidate:handle_gen_match")
-        )
-        self.assertEqual(
-            t10["goal"][1],
-            ["eq", ["v", "in.slot_occupied"], ["int", "0"]],
-        )
-        occupancy_values = set(_int_constants(t10["premises"][0]["expr"]))
-        self.assertTrue({0, 1}.issubset(occupancy_values))
+        for template, specs, rows, section in (
+            ("match", fields, samples, "in"),
+            ("mono", monotonic_fields, monotonic_samples, "out"),
+        ):
+            with self.subTest(template=template):
+                candidates = DynamicInvariantMiner(min_support=4).mine_candidates(
+                    specs, rows, build_id="bool-occupancy", event_ids=["a", "b", "c", "d"],
+                )
+                t10 = next(
+                    candidate for candidate in candidates
+                    if candidate["id"].startswith(f"candidate:handle_gen_{template}_")
+                )
+                occupancy = f"{section}.slot_occupied"
+                self.assertEqual(t10["goal"][1], ["eq", ["v", occupancy], ["int", "0"]])
+                self.assertTrue({0, 1}.issubset(_int_constants(t10["premises"][0]["expr"])))
+                validate_vc(t10)
+
+                compiler = {
+                    "version": 1,
+                    "id": "slotmap_program",
+                    "scope": "program",
+                    "profile": "QF_LIA",
+                    "origin": {"build_id": "bool-occupancy", "input_digest": "compiler-digest"},
+                    "symbols": {"in.handle_gen": "Int", f"{section}.slot_gen": "Int", occupancy: "Bool"},
+                    "premises": [],
+                    "goal": ["bool", True],
+                    "bound": None,
+                }
+                vc = establishment_vc(t10, compiler)
+                self.assertEqual(vc["goal"], ["or", ["not", ["v", occupancy]], t10["goal"][2]])
+                self.assertEqual(vc["symbols"], compiler["symbols"])
+                validate_vc(vc)
 
 
 if __name__ == "__main__":
