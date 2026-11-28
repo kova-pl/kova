@@ -112,6 +112,28 @@ join:
             "diagnostic was not truncated and terminated");
 }
 
+void test_fatal_codegen_error(const TestDirectory& dir) {
+    const auto object = dir.file("fatal-codegen.o");
+    constexpr std::string_view ir = R"(
+declare i64 @llvm.read_register.i64(metadata)
+define i64 @read_rbp() {
+  %reg = call i64 @llvm.read_register.i64(metadata !0)
+  ret i64 %reg
+}
+!0 = !{!"rbp"}
+)";
+    const KeelLlvmCompileConfig cfg = {
+        KEEL_LLVM_COMPILE_CONFIG_VERSION, "x86_64-unknown-linux-gnu", nullptr, nullptr, 0, 0, 0,
+    };
+    char error[4096] = {};
+    const auto rc = keel_llvm_compile_ll_to_obj(ir.data(), ir.size(), &cfg, object.c_str(), error, sizeof error);
+    require(rc != 0 && std::string_view(error).contains("rbp is allocatable"),
+            std::string("missing LLVM fatal codegen diagnostic: ") + error);
+    require(!std::filesystem::exists(object), "fatal LLVM codegen produced an object file");
+    compile(neutral_ir, cfg, object);
+    require(read_object(object).getBinary()->isELF(), "compile failed to recover after fatal LLVM codegen");
+}
+
 void test_object_formats(const TestDirectory& dir) {
     using llvm::object::ObjectFile;
     const struct {
@@ -275,6 +297,7 @@ int main(int argc, char** argv) {
         require(argc == 3, "expected the LLVM seed launcher and macOS SDK path");
         const TestDirectory dir;
         test_compile_errors(dir);
+        test_fatal_codegen_error(dir);
         test_object_formats(dir);
         test_portable_layout(dir);
         test_link_errors();

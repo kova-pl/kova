@@ -26,6 +26,8 @@ typedef struct KeelLlvmCompileConfig {
 // ll_ptr describes exactly ll_len readable bytes and need not be terminated.
 // The selected triple is installed on the module. An omitted data layout is
 // filled from the target machine even when portable_seed_override is 0.
+// When deploying an executable that calls this function outside the build
+// tree, ship the matching keel-llvm-compile-worker executable beside it.
 int64_t keel_llvm_compile_ll_to_obj(const char* ll_ptr, size_t ll_len,
                                   const KeelLlvmCompileConfig* cfg, const char* out_obj_path,
                                   char* err_buf, size_t err_cap);
