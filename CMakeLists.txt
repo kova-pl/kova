@@ -821,6 +821,10 @@ add_test(NAME keelc_stage1_catch_match
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_stage1_parity.sh"
             "${CMAKE_CURRENT_BINARY_DIR}" --gate=s1-catch-match)
 set_tests_properties(keelc_stage1_catch_match PROPERTIES TIMEOUT 120)
+foreach(component IN ITEMS kir emit_llvm)
+    add_test(NAME keelc_stage1_${component}_tests
+        COMMAND "${_keel_public_exe}" test "${CMAKE_CURRENT_SOURCE_DIR}/stage1/${component}_test.keel")
+endforeach()
 add_test(NAME keelc_bridge_catch_match_link
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_catch_link.py"
             "${_keel_public_exe}")
