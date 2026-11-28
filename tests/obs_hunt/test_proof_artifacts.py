@@ -518,6 +518,11 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(artifacts.ContractValidationError):
             artifacts.validate_result_v1(malformed)
 
+        mismatch = result_for(vc)
+        mismatch["evidence"]["unsat_core"]["premise_ids"] = ["p:nonneg"]
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_result_evidence(mismatch, vc)
+
     def test_expression_helpers_cover_literals_and_bounds(self):
         symbols = {"i": "Int", "len": "Int", "flag": "Bool"}
         cases = [
@@ -829,18 +834,28 @@ class ProofCacheTests(unittest.TestCase):
         published = source_cache.put(vc, result_for(vc))
         self.assertIsNotNone(published)
 
-        target_cache = artifacts.ProofCache(
-            self.tempdir.name,
-            **identity_kwargs(solver={**SOLVER, "version": "Z3 version 5.5.0"}),
-        )
-        target = target_cache.path_for(vc)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            artifacts.canonical_json(published) + "\n",
-            encoding="utf-8",
-        )
-        self.assertNotEqual(published["cache_key"], target_cache.key_for(vc))
-        self.assertIsNone(target_cache.get(vc))
+        variants = [
+            ("solver-version", {"solver": {**SOLVER, "version": "Z3 version 5.5.0"}}),
+            ("solver-options", {"solver": {**SOLVER, "options": ["-smt2", "-in", "-t:1"]}}),
+            ("prelude-digest", {"prelude_digest": "sha256:prelude-v2"}),
+        ]
+        for label, overrides in variants:
+            with self.subTest(variant=label):
+                target_cache = artifacts.ProofCache(
+                    self.tempdir.name,
+                    **identity_kwargs(**overrides),
+                )
+                target = target_cache.path_for(vc)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    artifacts.canonical_json(published) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertNotEqual(
+                    published["cache_key"],
+                    target_cache.key_for(vc),
+                )
+                self.assertIsNone(target_cache.get(vc))
 
     def test_verdict_and_evidence_are_bound_to_payload_digest(self):
         vc = program_vc()
@@ -914,6 +929,40 @@ class ProofCacheTests(unittest.TestCase):
                 result,
                 **identity_kwargs(),
             )
+
+    def test_lookup_rejects_resigned_incomplete_trace_negative_result(self):
+        complete = trace_vc()
+        result = result_for(complete, "no_witness_within_bound")
+        artifact = artifacts.build_proof_artifact(
+            complete,
+            result,
+            **identity_kwargs(),
+        )
+        incomplete = copy.deepcopy(complete)
+        incomplete["origin"]["complete"] = False
+        artifact["vc"] = copy.deepcopy(incomplete)
+        artifact["result"]["vc_id"] = incomplete["id"]
+        artifact["cache_key"] = artifacts.compute_cache_key(
+            incomplete,
+            **identity_kwargs(),
+        )
+        artifact["payload_digest"] = artifacts.compute_payload_digest(
+            artifact["vc"],
+            artifact["result"],
+            dependencies=artifact["dependencies"],
+            prelude_digest=artifact["prelude_digest"],
+            emitter_digest=artifact["emitter_digest"],
+            solver=artifact["solver"],
+            why3_driver=artifact["why3_driver"],
+            minimization=artifact["minimization"],
+        )
+        target = self.cache.path_for(incomplete)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            artifacts.canonical_json(artifact) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(self.cache.get(incomplete))
 
     def test_origin_span_fallback_is_remapped(self):
         vc = program_vc()
@@ -1367,6 +1416,14 @@ class DemoRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertNotEqual(result["status"], "no_witness_within_bound")
         solver.run.assert_not_called()
+
+    @unittest.skipUnless(
+        Path(Z3_BINARY).is_file(),
+        f"real Z3 executable not found at {Z3_BINARY}",
+    )
+    def test_solver_identity_includes_effective_timeout(self):
+        solver = demo.Z3CLI(Z3_BINARY, timeout=7.5)
+        self.assertEqual(solver.identity["timeout_seconds"], 7.5)
 
     @unittest.skipUnless(
         Path(Z3_BINARY).is_file(),

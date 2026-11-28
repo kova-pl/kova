@@ -1245,6 +1245,15 @@ def _derive_minimization(result: Mapping[str, Any]) -> dict[str, Any]:
                 )
                 if isinstance(value, str) and value
             ]
+            if not assertion_ids:
+                raw_ids = core.get("assertions", ())
+                assertion_ids = [
+                    value
+                    for value in (
+                        raw_ids if isinstance(raw_ids, (list, tuple)) else ()
+                    )
+                    if isinstance(value, str) and value
+                ]
             deletion_checks = core.get("deletion_checks")
             deletion_checks = (
                 deletion_checks
