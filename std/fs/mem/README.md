@@ -5,29 +5,32 @@ backend-owned entry table. It performs no host I/O.
 
 ## Construction
 
-Every backend root has a positive issuer ID. Handles contain the issuer and
-the handle kind, so a `File` or `Dir` token cannot be used against another
-backend or as a token of the wrong kind.
+Every backend root has a positive caller-supplied issuer ID and a distinct
+runtime generation. Handles encode the generation and the handle kind.
+A replacement root gets a fresh generation even when it uses the same
+issuer, so stale file and directory tokens remain invalid.
 
 ```keel
 import std.fs.mem.{MemFs}
 
-let mut fs = try MemFs.create(1)
+let fs = try MemFs.create(1)
 defer fs.destroy()
 ```
 
 `MemFs.create(issuer)` creates a read-write root,
 `MemFs.read_only(issuer)` creates a read-only root, and
 `MemFs.with_capabilities(issuer, caps)` creates a root with explicit
-capabilities. Use a distinct issuer for each live instance.
+capabilities. The issuer is available through `fs.issuer()`. Construction
+reports allocation failures as `FsError` and returns `LimitExceeded` when
+the handle generation range is exhausted.
 
 ## Determinism
 
 - Paths are normalized by processing POSIX components and dropping `.`
   components.
 - `read_dir` returns a bounded snapshot in bytewise lexicographic name order.
-- The same construction and mutation sequence therefore produces the same
-  entries, handles, metadata, reads, and writes.
+- The same construction and mutation sequence produces the same entries,
+  metadata, reads, and writes. Handle tokens identify their issuing root.
 - `Metadata` exposes only `kind` and `len`, both of which are derived directly
   from the current entry table. The backend does not synthesize timestamps.
 
@@ -39,8 +42,8 @@ and every parent (`..`) component with `FsError.InvalidPath` or
 `FsError.PathEscape`. Lookups walk each normalized component, so a file cannot
 be used as an intermediate directory.
 
-The root cannot be renamed or removed. A directory rename into itself or one
-of its descendants is rejected with `FsError.InvalidPath`.
+The root cannot be renamed or removed. Renaming a directory to a path inside
+itself returns `FsError.InvalidPath`.
 
 ## Handles and I/O
 
@@ -53,6 +56,7 @@ Open files reference stable entry slots. Removing or renaming a path does not
 invalidate another open handle; removed data stays readable and writable
 through existing handles until the backend is destroyed. `read_dir` snapshots
 are independent of later mutations and use the move-only `ReadDir` type.
+If an `open` fails, existing file contents and directory entries stay intact.
 
 `write_at` is always positional and never inherits an append cursor. An empty
 write validates the offset and handle but does not extend the file. Writes
@@ -63,9 +67,9 @@ not affect positional writes.
 
 Call `close_file` and `close_dir` when finished with handles. `ReadDir.close`
 releases its snapshot and is idempotent; `ReadDir.destroy` consumes the
-iterator. Call `MemFs.destroy` after the last operation to release all entry
-buffers, handle tables, and the root table. Destroy consumes the backend value;
-do not use it after destruction.
+iterator. The move-only `MemFs` owns its tables, entry names, and file buffers
+independently of the active memory scope. Call `MemFs.destroy` or `MemFs.close`
+after the last operation to consume the root and release that storage.
 
 ## Example
 
@@ -75,7 +79,10 @@ import std.fs.capability.{Fs, FsError, OpenOptions}
 import std.fs.mem.{MemFs}
 import std.path.components.{PathView}
 
-fn write_config(fs: dyn Fs) -> Result[void, FsError] {
+fn write_config() -> Result[void, FsError] {
+    let fs = try MemFs.create(1)
+    defer fs.destroy()
+    try fs.create_dir(PathView.posix("config"))
     let file = try fs.open(
         PathView.posix("config/service.toml"),
         OpenOptions.create_new(),
