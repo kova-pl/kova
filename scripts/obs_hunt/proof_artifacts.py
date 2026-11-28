@@ -908,6 +908,21 @@ def _expression_variables(expr: Any) -> set[str]:
     return variables
 
 
+def _canonical_conjuncts(
+    expr: Any,
+    symbols: Mapping[str, str],
+    path: str,
+) -> tuple[str, ...]:
+    canonical = _canonical_expression(expr, symbols, path)
+
+    def split(item: list[Any]) -> tuple[str, ...]:
+        if item[0] == "and":
+            return split(item[1]) + split(item[2])
+        return (canonical_json(item),)
+
+    return split(canonical)
+
+
 def _proof_establishes_premise(
     artifact: Mapping[str, Any],
     premise: Mapping[str, Any],
@@ -977,32 +992,35 @@ def _proof_establishes_premise(
                 f"dependency {premise['ref']!r} changes the sort of {name!r}",
             )
 
-    parent_assumptions = {
-        canonical_json(_canonical_expression(item["expr"], parent_symbols, "premise"))
-        for item in vc["premises"]
-        if item["basis"] in {"semantics", "path", "contract"}
-    }
-    for proof_premise in proof_vc["premises"]:
-        if proof_premise["basis"] in {"semantics", "contract", "proved"}:
+    parent_assumptions = {canonical_json(["bool", True])}
+    for item in vc["premises"]:
+        if item["id"] == premise["id"] or item["basis"] == "observation":
             continue
-        if proof_premise["basis"] != "path":
+        if item["basis"] == "proved" and item["ref"] == premise["ref"]:
+            continue
+        parent_assumptions.update(
+            _canonical_conjuncts(item["expr"], parent_symbols, "premise")
+        )
+
+    for proof_premise in proof_vc["premises"]:
+        if proof_premise["basis"] == "observation":
             _fail(
                 f"VCV1.premises[{premise['id']}]",
                 f"dependency {premise['ref']!r} uses inapplicable "
                 f"{proof_premise['basis']!r} assumptions",
             )
-        proof_expr = canonical_json(
-            _canonical_expression(
-                proof_premise["expr"],
-                proof_symbols,
-                f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
-            )
+        proof_terms = _canonical_conjuncts(
+            proof_premise["expr"],
+            proof_symbols,
+            f"proof[{premise['ref']}].premises[{proof_premise['id']}]",
         )
-        if proof_expr not in parent_assumptions:
-            _fail(
-                f"VCV1.premises[{premise['id']}]",
-                f"dependency {premise['ref']!r} relies on an inapplicable path assumption",
-            )
+        for term in proof_terms:
+            if term not in parent_assumptions:
+                _fail(
+                    f"VCV1.premises[{premise['id']}]",
+                    f"dependency {premise['ref']!r} relies on an unestablished "
+                    f"{proof_premise['basis']!r} assumption",
+                )
 
 
 def validate_proved_dependencies(

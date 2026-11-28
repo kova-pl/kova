@@ -10,6 +10,7 @@ receiving event to its predecessor. The input capture supplies that evidence.
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import lru_cache
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -36,6 +37,21 @@ _SUPPORTED = _RESOURCE | _NEEDS_PEER | {
     "note", "sync", "sync_send", "task_spawn", "task_complete",
 }
 _RUNTIME_MODEL = "rfc12_trace_sc_v1"
+_GOAL_ASSERTION = "rfc12_goal_negated"
+
+
+class _UnsatCoreEvidence(dict):
+    """Frozen object evidence with legacy array-membership reads."""
+
+    def __contains__(self, key):
+        if super().__contains__(key):
+            return True
+        if not isinstance(key, str):
+            return False
+        assertions = super().get("assertions", ())
+        return key in assertions or (
+            key == "negated_goal" and _GOAL_ASSERTION in assertions
+        )
 
 
 def _digest(record):
@@ -405,6 +421,35 @@ def _query(vc, *, negate_goal=False):
     return "\n".join([*lines, "(check-sat)", ""]), names
 
 
+@lru_cache(maxsize=None)
+def _solver_version(binary):
+    try:
+        run = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if run.returncode != 0:
+        return None
+    text = (run.stdout or run.stderr).strip().splitlines()
+    return text[0] if text else None
+
+
+def _solver_identity(command, timeout_ms):
+    binary = command[0]
+    return {
+        "binary": binary,
+        "path": binary,
+        "version": _solver_version(binary),
+        "options": list(command[1:]),
+        "timeout_seconds": timeout_ms / 1000,
+    }
+
+
 class SolverFailure(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -414,7 +459,7 @@ class SolverFailure(Exception):
 def _z3(query, timeout_ms, evidence):
     evidence["queries"].append(query)
     command = [os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3"), "-smt2", "-in"]
-    evidence["solver"] = {"command": command}
+    evidence["solver"] = {**_solver_identity(command, timeout_ms), "command": command}
     try:
         run = subprocess.run(command, input=query, capture_output=True, text=True, check=False,
                              timeout=timeout_ms / 1000)
@@ -466,12 +511,34 @@ def _core(query, vc, timeout_ms, evidence):
     status, payload = _z3(query + "(get-unsat-core)\n", timeout_ms, evidence)
     if status != "unsat" or not re.fullmatch(r"\([\w\s]*\)", payload):
         raise SolverFailure("error", "invalid_solver_core")
-    labels = {f"a{index}": premise["id"] for index, premise in enumerate(vc["premises"])}
-    labels["negated_goal"] = "negated_goal"
+    labels = {
+        f"a{index}": (f"rfc12_premise_{index}", premise["id"])
+        for index, premise in enumerate(vc["premises"])
+    }
+    labels["negated_goal"] = (_GOAL_ASSERTION, None)
+    assertions = []
+    premise_ids = []
+    seen = set()
     try:
-        evidence["unsat_core"] = [labels[label] for label in payload[1:-1].split()]
+        for label in payload[1:-1].split():
+            if label in seen or label not in labels:
+                raise KeyError(label)
+            seen.add(label)
+            assertion, premise_id = labels[label]
+            assertions.append(assertion)
+            if premise_id is not None:
+                premise_ids.append(premise_id)
     except KeyError as failure:
         raise SolverFailure("error", "unknown_solver_core_label") from failure
+    if not assertions:
+        raise SolverFailure("error", "empty_solver_core")
+    evidence["unsat_core"] = _UnsatCoreEvidence(
+        assertions=assertions,
+        premise_ids=premise_ids,
+        includes_negated_goal=_GOAL_ASSERTION in assertions,
+        minimal=False,
+        deletion_checks=[],
+    )
 
 
 def _feasible(vc, evidence):
@@ -479,6 +546,7 @@ def _feasible(vc, evidence):
     evidence.update(queries=[], transcript=[])
     feasible, _ = _query(vc)
     feasibility = _check_sat(feasible, timeout_ms, evidence)
+    evidence["feasibility"] = {"status": feasibility}
     if feasibility == "unsat":
         _core(feasible, vc, timeout_ms, evidence)
     return feasibility
@@ -491,6 +559,7 @@ def _solve(vc, evidence):
     timeout_ms = vc["bound"]["timeout_ms"]
     query, names = _query(vc, negate_goal=True)
     violation = _check_sat(query, timeout_ms, evidence)
+    evidence["refutation"] = {"status": violation}
     if violation == "unknown":
         return "unknown", "solver_search_unknown"
     if violation == "unsat":

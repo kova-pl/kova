@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 try:
     from .vc_backends import (
+        INPUT_ERROR_KINDS,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -26,8 +27,14 @@ try:
         make_result,
         validation_error_result,
     )
+    from .proof_artifacts import (
+        ContractValidationError,
+        validate_result_evidence,
+        validate_result_v1,
+    )
 except ImportError:  # pragma: no cover - direct script execution
     from vc_backends import (  # type: ignore
+        INPUT_ERROR_KINDS,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -35,6 +42,11 @@ except ImportError:  # pragma: no cover - direct script execution
         loads_json_strict,
         make_result,
         validation_error_result,
+    )
+    from proof_artifacts import (  # type: ignore
+        ContractValidationError,
+        validate_result_evidence,
+        validate_result_v1,
     )
 
 
@@ -510,6 +522,44 @@ def _refresh_final_artifacts(
         )
 
 
+def _validated_result_or_error(
+    result: Mapping[str, Any],
+    item: VCInput,
+) -> dict[str, Any]:
+    try:
+        validate_result_v1(result)
+        evidence = result.get("evidence")
+        is_input_error = (
+            result.get("status") == "error"
+            and isinstance(evidence, Mapping)
+            and evidence.get("kind") in INPUT_ERROR_KINDS
+        )
+        if (
+            item.error is None
+            and not is_input_error
+            and isinstance(item.raw, Mapping)
+        ):
+            validate_result_evidence(result, item.raw)
+    except (ContractValidationError, TypeError) as exc:
+        scope = result.get("scope")
+        if scope not in {"program", "trace"}:
+            scope = "program"
+        vc_id = result.get("vc_id")
+        if not isinstance(vc_id, str) or not vc_id:
+            vc_id = item.fallback_id
+        return make_result(
+            vc_id,
+            scope,
+            "error",
+            f"result contract validation failed: {exc}",
+            {
+                "kind": "internal",
+                "errors": [{"path": "ResultV1", "message": str(exc)}],
+            },
+        )
+    return dict(result)
+
+
 def _result_for_input(
     item: VCInput,
     *,
@@ -548,8 +598,9 @@ def _result_for_input(
         timeout=timeout,
         requested=requested_differential,
     )
-    _refresh_final_artifacts(final_result, out_root)
-    return final_result
+    validated = _validated_result_or_error(final_result, item)
+    _refresh_final_artifacts(validated, out_root)
+    return validated
 
 
 def _write_outputs(

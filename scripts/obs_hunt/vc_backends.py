@@ -589,6 +589,55 @@ def _validate_established_proof_result(
         )
 
 
+def _conjunctive_terms(expr: Expr) -> tuple[Expr, ...]:
+    if expr and expr[0] == "and" and len(expr) == 3:
+        return _conjunctive_terms(expr[1]) + _conjunctive_terms(expr[2])
+    return (expr,)
+
+
+def _established_dependency_premises(
+    checked: ValidatedVC,
+    *,
+    excluded_premise_id: str,
+    excluded_proof_ref: str,
+) -> set[Expr]:
+    established: set[Expr] = {("bool", True)}
+    for premise in checked.premises:
+        if premise.id == excluded_premise_id or premise.basis == "observation":
+            continue
+        if premise.basis == "proved" and premise.ref == excluded_proof_ref:
+            continue
+        established.update(_conjunctive_terms(premise.expr))
+    return established
+
+
+def _check_dependency_premises_established(
+    dependency: ValidatedVC,
+    checked: ValidatedVC,
+    premise: Premise,
+    path: str,
+) -> None:
+    established = _established_dependency_premises(
+        checked,
+        excluded_premise_id=premise.id,
+        excluded_proof_ref=premise.ref,
+    )
+    for index, required in enumerate(dependency.premises):
+        if required.basis == "path":
+            continue
+        if required.basis == "observation":
+            _fail(
+                f"proof dependency uses inapplicable {required.basis!r} assumption",
+                f"{path}.vc.premises[{index}]",
+            )
+        if any(term not in established for term in _conjunctive_terms(required.expr)):
+            _fail(
+                "proof dependency requires an unestablished "
+                f"{required.basis!r} premise {required.id!r}",
+                f"{path}.vc.premises[{index}]",
+            )
+
+
 def _check_proof_dependency_context(
     dependency: ValidatedVC,
     checked: ValidatedVC,
@@ -623,6 +672,12 @@ def _check_proof_dependency_context(
             "proof dependency does not bind the exact premise expression",
             path,
         )
+    _check_dependency_premises_established(
+        dependency,
+        checked,
+        premise,
+        path,
+    )
 
 
 def _resolve_proved_dependency(
@@ -2349,10 +2404,15 @@ def _base_backend_evidence(
     tools: Mapping[str, Mapping[str, Any]],
     timeout: float,
 ) -> dict[str, Any]:
+    solver = dict(tools["z3"])
+    if solver.get("binary") is None and solver.get("path") is not None:
+        solver["binary"] = solver["path"]
+    solver.setdefault("options", ["-smt2", "-in"])
+    solver.setdefault("timeout_seconds", timeout)
     return {
         "backend": "z3-cli",
         "emitter": "rfc12-smtlib2-qf-lia-v1",
-        "solver": dict(tools["z3"]),
+        "solver": solver,
         "tools": {name: dict(info) for name, info in tools.items()},
         "timeout_seconds": timeout,
         "vc": store.vc_file,
@@ -2471,6 +2531,18 @@ def check_vc(
             {"kind": "configuration", "timeout": timeout},
         )
     timeout = float(timeout)
+
+    if checked.scope == TRACE_SCOPE and checked.origin.get("complete") is False:
+        return make_result(
+            checked.id,
+            checked.scope,
+            "unknown",
+            "missing_trace_evidence",
+            {
+                "kind": "trace_incomplete",
+                "complete": checked.origin.get("complete"),
+            },
+        )
 
     root = (
         Path(out_dir)
