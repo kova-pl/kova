@@ -1,0 +1,543 @@
+package keelc_stage1
+
+import std.collections
+import kir_verify
+
+// Binary Kovar IR. Integers and lengths are ULEB128, signed fields use
+// zigzag, and floating values retain their exact little-endian IEEE bits.
+// Strings are length-delimited bytes. Declaration lists are symbol-ordered.
+const KIR_CANONICAL_VERSION: i64 = 1
+
+struct KirEncoder {
+    bytes: Vec[u8],
+    debug: bool,
+    source_root: String,
+}
+
+fn kir_encoder(debug: bool, source_root: String) -> KirEncoder {
+    return KirEncoder { bytes: Vec[u8].new(), debug: debug, source_root: kir_normalize_path(source_root) }
+}
+
+fn kir_enc_byte(enc: KirEncoder, byte: i64) { enc.bytes.push(byte as u8) }
+
+fn kir_enc_u64(enc: KirEncoder, value: u64) {
+    let mut word = value
+    while word >= 128 {
+        kir_enc_byte(enc, ((word & 127) as i64) | 128)
+        word = word >> 7
+    }
+    kir_enc_byte(enc, word as i64)
+}
+
+fn kir_enc_i64(enc: KirEncoder, value: i64) {
+    kir_enc_u64(enc, ((value as u64) << 1) ^ ((value >> 63) as u64))
+}
+
+fn kir_enc_word(enc: KirEncoder, value: u64) {
+    let mut i = 0
+    while i < 8 {
+        kir_enc_byte(enc, ((value >> ((i * 8) as u64)) & 255) as i64)
+        i += 1
+    }
+}
+
+fn kir_enc_count(enc: KirEncoder, count: i64) { kir_enc_u64(enc, count as u64) }
+
+fn kir_enc_bool(enc: KirEncoder, value: bool) { kir_enc_byte(enc, if value { 1 } else { 0 }) }
+
+fn kir_enc_string(enc: KirEncoder, value: String) {
+    let length = str_len(value)
+    kir_enc_count(enc, length)
+    let mut i = 0
+    while i < length {
+        kir_enc_byte(enc, str_at(value, i))
+        i += 1
+    }
+}
+
+fn kir_path_separator(byte: i64) -> bool { return byte == 47 || byte == 92 }
+
+fn kir_normalize_path(path: String) -> String {
+    let mut i = 0
+    let mut absolute = false
+    let out = buf_new()
+    if str_len(path) >= 3 && str_at(path, 1) == 58 && kir_path_separator(str_at(path, 2)) {
+        let drive = str_at(path, 0)
+        buf_push_byte(out, if drive >= 65 && drive <= 90 { drive + 32 } else { drive })
+        buf_push_str(out, ":/")
+        absolute = true
+        i = 3
+    } else if str_len(path) > 0 && kir_path_separator(str_at(path, 0)) {
+        buf_push_byte(out, 47)
+        absolute = true
+        i = 1
+        if str_len(path) > 1 && kir_path_separator(str_at(path, 1)) {
+            // Retain the UNC prefix to distinguish it from a Unix path.
+            buf_push_byte(out, 47)
+            i = 2
+        }
+    }
+    let components = Vec[String].new()
+    while i < str_len(path) {
+        let start = i
+        while i < str_len(path) && !kir_path_separator(str_at(path, i)) { i += 1 }
+        let part = str_slice(path, start, i)
+        if str_eq(part, "..") {
+            if components.len() > 0 && !str_eq(components.index_get(components.len() - 1), "..") {
+                let _removed = components.pop()
+            } else if !absolute { components.push(part) }
+        } else if !str_eq(part, "") && !str_eq(part, ".") {
+            components.push(part)
+        }
+        i += 1
+    }
+    i = 0
+    while i < components.len() {
+        if i > 0 { buf_push_byte(out, 47) }
+        buf_push_str(out, components.index_get(i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn kir_debug_path(path: String, root: String) -> String {
+    let normalized = kir_normalize_path(path)
+    if str_eq(root, "") { return normalized }
+    if str_eq(normalized, root) { return "." }
+    let prefix = if str_at(root, str_len(root) - 1) == 47 { root } else { root ++ "/" }
+    if str_starts_with(normalized, prefix) { return str_slice(normalized, str_len(prefix), str_len(normalized)) }
+    return normalized
+}
+
+fn kir_enc_span(enc: KirEncoder, span: KirSpan) {
+    if enc.debug {
+        kir_enc_string(enc, kir_debug_path(span.file, enc.source_root))
+        kir_enc_count(enc, span.start)
+        kir_enc_count(enc, span.end)
+    }
+}
+
+fn kir_enc_header(enc: KirEncoder, section: String) {
+    kir_enc_byte(enc, 75)
+    kir_enc_byte(enc, 73)
+    kir_enc_byte(enc, 82)
+    kir_enc_byte(enc, 0)
+    kir_enc_count(enc, KIR_CANONICAL_VERSION)
+    kir_enc_string(enc, section)
+    kir_enc_bool(enc, enc.debug)
+}
+
+fn kir_enc_target(enc: KirEncoder, target: KirTarget) {
+    kir_enc_string(enc, target.triple)
+    kir_enc_string(enc, target.data_layout)
+    kir_enc_count(enc, target.pointer_bits)
+    kir_enc_string(enc, target.runtime_abi)
+}
+
+fn kir_enc_symbol(enc: KirEncoder, symbol: SymbolId) {
+    kir_enc_count(enc, symbol.namespace)
+    kir_enc_string(enc, symbol.package_name)
+    kir_enc_string(enc, symbol.path)
+    kir_enc_string(enc, symbol.specialization)
+}
+
+fn kir_enc_type_ids(enc: KirEncoder, ids: Vec[TypeId]) {
+    kir_enc_count(enc, ids.len())
+    let mut i = 0
+    while i < ids.len() {
+        kir_enc_string(enc, ids.index_get(i).key)
+        i += 1
+    }
+}
+
+fn kir_enc_offsets(enc: KirEncoder, offsets: Vec[i64]) {
+    kir_enc_count(enc, offsets.len())
+    let mut i = 0
+    while i < offsets.len() {
+        kir_enc_count(enc, offsets.index_get(i))
+        i += 1
+    }
+}
+
+fn kir_enc_fields(enc: KirEncoder, fields: Vec[KirField]) {
+    kir_enc_count(enc, fields.len())
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        kir_enc_string(enc, field.name)
+        kir_enc_string(enc, field.ty.key)
+        i += 1
+    }
+}
+
+fn kir_enc_type(enc: KirEncoder, id: TypeId, ty: KirType) {
+    kir_enc_string(enc, id.key)
+    kir_enc_count(enc, ty.kind)
+    kir_enc_symbol(enc, ty.symbol)
+    kir_enc_count(enc, ty.bits)
+    kir_enc_bool(enc, ty.signed)
+    kir_enc_count(enc, ty.mode)
+    kir_enc_count(enc, ty.address_space)
+    kir_enc_count(enc, ty.count)
+    kir_enc_count(enc, ty.effects)
+    kir_enc_count(enc, ty.capabilities)
+    kir_enc_type_ids(enc, ty.args)
+    kir_enc_fields(enc, ty.fields)
+    kir_enc_count(enc, ty.variants.len())
+    let mut i = 0
+    while i < ty.variants.len() {
+        let variant = ty.variants.index_get(i)
+        kir_enc_string(enc, variant.name)
+        kir_enc_fields(enc, variant.fields)
+        i += 1
+    }
+    kir_enc_string(enc, ty.representation.key)
+    kir_enc_i64(enc, ty.layout.size)
+    kir_enc_count(enc, ty.layout.align)
+    kir_enc_count(enc, ty.layout.repr)
+    kir_enc_offsets(enc, ty.layout.offsets)
+    kir_enc_count(enc, ty.layout.variants.len())
+    i = 0
+    while i < ty.layout.variants.len() {
+        kir_enc_offsets(enc, ty.layout.variants.index_get(i))
+        i += 1
+    }
+}
+
+fn kir_enc_types(enc: KirEncoder, types: KirTypeTable, ids: Vec[TypeId]) {
+    let keys = Vec[String].with_capacity(ids.len())
+    let mut i = 0
+    while i < ids.len() {
+        keys.push(ids.index_get(i).key)
+        i += 1
+    }
+    let order = kir_key_order(keys)
+    kir_enc_count(enc, order.len())
+    i = 0
+    while i < order.len() {
+        let id = ids.index_get(order.index_get(i))
+        kir_enc_type(enc, id, kir_get_type(types, id))
+        i += 1
+    }
+}
+
+fn kir_enc_pass(enc: KirEncoder, pass: KirAbiPass) {
+    kir_enc_count(enc, pass.kind)
+    kir_enc_count(enc, pass.align)
+    kir_enc_type_ids(enc, pass.pieces)
+}
+
+fn kir_enc_signature(enc: KirEncoder, signature: KirSignature) {
+    let abi = signature.abi
+    kir_enc_string(enc, signature.result.key)
+    kir_enc_type_ids(enc, signature.params)
+    kir_enc_count(enc, signature.effects)
+    kir_enc_count(enc, signature.coroutine)
+    kir_enc_count(enc, abi.convention)
+    kir_enc_bool(enc, abi.variadic)
+    kir_enc_bool(enc, abi.borrowed_receiver)
+    kir_enc_string(enc, abi.import_module)
+    kir_enc_string(enc, abi.export_name)
+    kir_enc_pass(enc, abi.result)
+    kir_enc_count(enc, signature.params.len())
+    let mut i = 0
+    while i < signature.params.len() {
+        if abi.params.len() == 0 {
+            kir_enc_count(enc, KIR_PASS_DIRECT)
+            kir_enc_count(enc, 0)
+            kir_enc_count(enc, 0)
+        } else { kir_enc_pass(enc, abi.params.index_get(i)) }
+        i += 1
+    }
+}
+
+fn kir_enc_constant(enc: KirEncoder, constant: KirConstant) {
+    kir_enc_count(enc, constant.kind)
+    if constant.kind == KIR_CONST_STRING { kir_enc_string(enc, constant.bytes) }
+    if constant.kind == KIR_CONST_INT || constant.kind == KIR_CONST_FLOAT || constant.kind == KIR_CONST_BOOL {
+        kir_enc_word(enc, constant.lo)
+        if constant.kind == KIR_CONST_INT { kir_enc_word(enc, constant.hi) }
+    }
+}
+
+fn kir_enc_decl_abi(enc: KirEncoder, decl: KirDecl) {
+    kir_enc_symbol(enc, decl.symbol)
+    kir_enc_count(enc, decl.kind)
+    kir_enc_count(enc, decl.linkage)
+    kir_enc_string(enc, decl.link_name)
+    if kir_callable(decl) {
+        kir_enc_signature(enc, decl.signature)
+    } else if decl.kind == KIR_DECL_TYPE || decl.kind == KIR_DECL_GLOBAL {
+        kir_enc_string(enc, decl.ty.key)
+        if decl.kind == KIR_DECL_GLOBAL { kir_enc_bool(enc, decl.writable) }
+    } else {
+        kir_enc_count(enc, decl.methods.len())
+        let mut i = 0
+        while i < decl.methods.len() {
+            let method = decl.methods.index_get(i)
+            kir_enc_string(enc, method.name)
+            kir_enc_signature(enc, method.signature)
+            i += 1
+        }
+    }
+}
+
+fn kir_enc_decl(enc: KirEncoder, decl: KirDecl) {
+    kir_enc_decl_abi(enc, decl)
+    kir_enc_span(enc, decl.span)
+    if decl.kind == KIR_DECL_GLOBAL {
+        kir_enc_constant(enc, decl.initializer)
+        kir_enc_symbol(enc, decl.bridge_address)
+    }
+    if decl.kind == KIR_DECL_FUNCTION {
+        kir_enc_count(enc, decl.catches.len())
+        let mut i = 0
+        while i < decl.catches.len() {
+            let site = decl.catches.index_get(i)
+            kir_enc_string(enc, site.union_type.key)
+            kir_enc_bool(enc, site.has_default)
+            kir_enc_span(enc, site.span)
+            kir_enc_count(enc, site.arms.len())
+            let mut j = 0
+            while j < site.arms.len() {
+                let arm = site.arms.index_get(j)
+                kir_enc_count(enc, arm.member)
+                kir_enc_i64(enc, arm.variant)
+                j += 1
+            }
+            i += 1
+        }
+    }
+}
+
+struct KirCanonicalIds {
+    index: Vec[i64],
+    order: Vec[i64],
+}
+
+fn kir_canonical_ids(length: i64) -> KirCanonicalIds {
+    return KirCanonicalIds { index: kir_fill_i64(length, -1), order: Vec[i64].new() }
+}
+
+fn kir_number_metadata(ids: KirCanonicalIds, slot: i64) -> i64 {
+    let ordinal = ids.order.len()
+    let _updated = ids.index.set(slot, ordinal)
+    ids.order.push(slot)
+    return ordinal
+}
+
+struct KirBodyEncoding {
+    cfg: KirCfg,
+    blocks: KirBlockOrder,
+    values: Vec[i64],
+    scopes: KirCanonicalIds,
+    regions: KirCanonicalIds,
+    cleanups: KirCanonicalIds,
+}
+
+fn kir_scope_number(body: KirBodyEncoding, id: KirScopeId) -> i64 {
+    if id.slot < 0 { return -1 }
+    let ordinal = body.scopes.index.index_get(id.slot)
+    if ordinal >= 0 { return ordinal }
+    let _parent = kir_scope_number(body, body.cfg.scopes.index_get(id.slot).parent)
+    return kir_number_metadata(body.scopes, id.slot)
+}
+
+fn kir_region_number(body: KirBodyEncoding, id: KirRegionId) -> i64 {
+    if id.slot < 0 { return -1 }
+    let ordinal = body.regions.index.index_get(id.slot)
+    if ordinal >= 0 { return ordinal }
+    let _parent = kir_region_number(body, body.cfg.regions.index_get(id.slot).parent)
+    return kir_number_metadata(body.regions, id.slot)
+}
+
+fn kir_cleanup_number(body: KirBodyEncoding, id: KirCleanupId) -> i64 {
+    if id.slot < 0 { return -1 }
+    let ordinal = body.cleanups.index.index_get(id.slot)
+    if ordinal >= 0 { return ordinal }
+    let _parent = kir_cleanup_number(body, body.cfg.cleanups.index_get(id.slot).parent)
+    return kir_number_metadata(body.cleanups, id.slot)
+}
+
+fn kir_enc_value(enc: KirEncoder, body: KirBodyEncoding, id: KirValueId) {
+    let value = body.cfg.values.index_get(id.slot)
+    kir_enc_string(enc, value.ty.key)
+    kir_enc_i64(enc, kir_region_number(body, value.region))
+    kir_enc_i64(enc, kir_region_number(body, value.retained_by))
+    kir_enc_bool(enc, value.stack)
+}
+
+fn kir_enc_operand(enc: KirEncoder, body: KirBodyEncoding, operand: KirOperand) {
+    kir_enc_count(enc, operand.kind)
+    if operand.kind == KIR_OPERAND_VALUE {
+        kir_enc_count(enc, body.values.index_get(operand.value.slot))
+    } else if operand.kind == KIR_OPERAND_CONST {
+        kir_enc_string(enc, operand.ty.key)
+        kir_enc_constant(enc, operand.constant)
+    }
+}
+
+fn kir_enc_operands(enc: KirEncoder, body: KirBodyEncoding, operands: Vec[KirOperand]) {
+    kir_enc_count(enc, operands.len())
+    let mut i = 0
+    while i < operands.len() {
+        kir_enc_operand(enc, body, operands.index_get(i))
+        i += 1
+    }
+}
+
+fn kir_enc_inst(enc: KirEncoder, body: KirBodyEncoding, inst: KirInstruction) {
+    kir_enc_count(enc, inst.opcode)
+    kir_enc_bool(enc, kir_op_has_result(inst))
+    if kir_op_has_result(inst) { kir_enc_value(enc, body, inst.result) }
+    kir_enc_operands(enc, body, inst.operands)
+    kir_enc_string(enc, inst.operator)
+    kir_enc_i64(enc, inst.index)
+    kir_enc_i64(enc, inst.field)
+    kir_enc_string(enc, inst.subject.key)
+    kir_enc_symbol(enc, inst.symbol)
+    kir_enc_count(enc, inst.order)
+    kir_enc_count(enc, inst.failure_order)
+    kir_enc_i64(enc, kir_region_number(body, inst.region))
+    kir_enc_i64(enc, kir_region_number(body, inst.destination))
+    kir_enc_bool(enc, inst.copies_buffers)
+    kir_enc_span(enc, inst.span)
+}
+
+fn kir_enc_exit(enc: KirEncoder, body: KirBodyEncoding, exit: KirExit) {
+    kir_enc_count(enc, exit.reason)
+    let resume = if exit.resume.slot < 0 { -1 } else { body.blocks.ordinal.index_get(exit.resume.slot) }
+    kir_enc_i64(enc, resume)
+}
+
+fn kir_enc_edge(enc: KirEncoder, body: KirBodyEncoding, edge: KirEdge) {
+    kir_enc_count(enc, body.blocks.ordinal.index_get(edge.target.slot))
+    kir_enc_operands(enc, body, edge.arguments)
+    kir_enc_bool(enc, edge.unwind)
+    if edge.unwind { kir_enc_exit(enc, body, edge.exit) }
+}
+
+fn kir_enc_term(enc: KirEncoder, body: KirBodyEncoding, term: KirTerminator) {
+    kir_enc_count(enc, term.kind)
+    kir_enc_count(enc, term.reason)
+    kir_enc_span(enc, term.span)
+    kir_enc_operand(enc, body, term.value)
+    kir_enc_count(enc, term.first.len())
+    let mut i = 0
+    while i < term.first.len() {
+        kir_enc_edge(enc, body, term.first.index_get(i))
+        i += 1
+    }
+    kir_enc_count(enc, term.cases.len())
+    i = 0
+    while i < term.cases.len() {
+        let arm = term.cases.index_get(i)
+        kir_enc_constant(enc, arm.key)
+        kir_enc_edge(enc, body, arm.edge)
+        i += 1
+    }
+}
+
+fn kir_enc_block(enc: KirEncoder, body: KirBodyEncoding, block: KirBlock) {
+    kir_enc_i64(enc, kir_scope_number(body, block.scope))
+    kir_enc_i64(enc, kir_cleanup_number(body, block.entry_stack))
+    kir_enc_bool(enc, block.run_cleanup)
+    if block.run_cleanup { kir_enc_exit(enc, body, block.route) }
+    kir_enc_span(enc, block.span)
+    kir_enc_count(enc, block.parameters.len())
+    let mut i = 0
+    while i < block.parameters.len() {
+        kir_enc_value(enc, body, block.parameters.index_get(i))
+        i += 1
+    }
+    kir_enc_count(enc, block.instructions.len())
+    i = 0
+    while i < block.instructions.len() {
+        kir_enc_inst(enc, body, block.instructions.index_get(i))
+        i += 1
+    }
+    kir_enc_count(enc, block.registrations.len())
+    i = 0
+    while i < block.registrations.len() {
+        let reg = block.registrations.index_get(i)
+        kir_enc_count(enc, reg.position)
+        kir_enc_i64(enc, kir_cleanup_number(body, reg.cleanup))
+        i += 1
+    }
+    kir_enc_term(enc, body, block.term)
+}
+
+fn kir_enc_body_metadata(enc: KirEncoder, body: KirBodyEncoding) {
+    kir_enc_count(enc, body.cleanups.order.len())
+    let mut i = 0
+    while i < body.cleanups.order.len() {
+        let action = body.cfg.cleanups.index_get(body.cleanups.order.index_get(i))
+        kir_enc_i64(enc, kir_cleanup_number(body, action.parent))
+        kir_enc_i64(enc, kir_scope_number(body, action.scope))
+        kir_enc_count(enc, action.kind)
+        kir_enc_symbol(enc, action.callee)
+        kir_enc_operands(enc, body, action.captures)
+        kir_enc_span(enc, action.span)
+        i += 1
+    }
+    kir_enc_count(enc, body.scopes.order.len())
+    i = 0
+    while i < body.scopes.order.len() {
+        let scope = body.cfg.scopes.index_get(body.scopes.order.index_get(i))
+        kir_enc_i64(enc, kir_scope_number(body, scope.parent))
+        kir_enc_i64(enc, kir_region_number(body, scope.region))
+        kir_enc_span(enc, scope.span)
+        i += 1
+    }
+    kir_enc_count(enc, body.regions.order.len())
+    i = 0
+    while i < body.regions.order.len() {
+        let region = body.cfg.regions.index_get(body.regions.order.index_get(i))
+        kir_enc_i64(enc, kir_region_number(body, region.parent))
+        kir_enc_count(enc, region.kind)
+        kir_enc_span(enc, region.span)
+        i += 1
+    }
+}
+
+fn kir_enc_body(enc: KirEncoder, cfg: KirCfg) {
+    let blocks = kir_block_order(cfg)
+    let body = KirBodyEncoding {
+        cfg: cfg, blocks: blocks, values: kir_value_numbers(cfg, blocks),
+        scopes: kir_canonical_ids(cfg.scopes.len()), regions: kir_canonical_ids(cfg.regions.len()),
+        cleanups: kir_canonical_ids(cfg.cleanups.len()),
+    }
+    kir_enc_count(enc, blocks.order.len())
+    let mut i = 0
+    while i < blocks.order.len() {
+        kir_enc_block(enc, body, cfg.blocks.index_get(blocks.order.index_get(i).slot))
+        i += 1
+    }
+    kir_enc_body_metadata(enc, body)
+}
+
+fn kir_enc_definition(enc: KirEncoder, program: KirProgram, decl: KirDecl) {
+    kir_enc_decl(enc, decl)
+    if decl.kind == KIR_DECL_FUNCTION {
+        kir_enc_body(enc, program.bodies.index_get(kir_body_slot(program, decl.symbol)).cfg)
+    }
+}
+
+// The caller owns the returned binary buffer.
+fn kir_canonical(verified: KirVerified, debug: bool, source_root: String) -> Vec[u8] {
+    let program = verified.program
+    let mod = program.module
+    let enc = kir_encoder(debug, source_root)
+    kir_enc_header(enc, "kovar_kir_module")
+    kir_enc_string(enc, mod.package_name)
+    kir_enc_target(enc, mod.target)
+    kir_enc_types(enc, mod.types, mod.types.ids)
+    let order = kir_decl_order(mod)
+    kir_enc_count(enc, order.len())
+    let mut i = 0
+    while i < order.len() {
+        kir_enc_definition(enc, program, mod.declarations.index_get(order.index_get(i)))
+        i += 1
+    }
+    return enc.bytes
+}
