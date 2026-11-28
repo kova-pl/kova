@@ -57,6 +57,42 @@ function countWorkspaceFiles(root) {
     return count;
 }
 
+function workspacePackageFiles(root) {
+    const files = [];
+    const pending = [root];
+    while (pending.length > 0) {
+        const directory = pending.pop();
+        for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+            if (entry.isDirectory()) {
+                if (!['.git', 'build', 'keel-out', '.keel-cache', 'node_modules', 'target', '.venv', 'dist']
+                    .includes(entry.name)) pending.push(path.join(directory, entry.name));
+            } else if (entry.isFile() && /^pkg\d+\.keel$/.test(entry.name)) {
+                files.push(path.join(directory, entry.name));
+            }
+        }
+    }
+    files.sort();
+    return files;
+}
+
+function workspaceCoverageProbes(root) {
+    const files = workspacePackageFiles(root);
+    assert.ok(files.length > 0, 'generated workspace contains no package files');
+    const indexes = [...new Set([0, Math.floor((files.length - 1) / 2), files.length - 1])];
+    return indexes.map((index) => {
+        const file = files[index];
+        const text = fs.readFileSync(file, 'utf8');
+        const match = /\bpub fn (p\d+_mix)\(/.exec(text);
+        assert.ok(match, `package file has no unique coverage declaration: ${file}`);
+        return {
+            file,
+            text,
+            packageName: path.basename(file, '.keel'),
+            declaration: match[1],
+        };
+    });
+}
+
 function locate(text, needle, {occurrence = 0, offset = 0, from = 0} = {}) {
     let index = from - 1;
     for (let current = 0; current <= occurrence; ++current) {
@@ -337,6 +373,35 @@ async function measureQuery(client, method, params, iterations, validate) {
     return summarize(samples);
 }
 
+async function verifyWorkspaceCoverage(client, workspace, timeoutMs) {
+    const coverage = [];
+    for (const probe of workspaceCoverageProbes(workspace)) {
+        const matches = await client.request(
+            'workspace/symbol',
+            {query: probe.declaration},
+            timeoutMs,
+        );
+        assert.equal(matches.length, 1,
+            `workspace/symbol omitted ${probe.declaration} from ${probe.packageName}: ${JSON.stringify(matches)}`);
+        const symbol = matches[0];
+        assert.equal(symbol.name, probe.declaration);
+        assert.equal(
+            canonicalUriPath(symbol.location?.uri, `${probe.packageName} coverage symbol`),
+            fs.realpathSync(probe.file),
+        );
+        assert.deepEqual(
+            symbol.location?.range?.start,
+            locate(probe.text, `pub fn ${probe.declaration}`, {offset: 'pub fn '.length}).position,
+        );
+        coverage.push({
+            package: probe.packageName,
+            symbol: probe.declaration,
+            file: path.relative(workspace, probe.file).split(path.sep).join('/'),
+        });
+    }
+    return coverage;
+}
+
 async function runSession({
     keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs,
     lowHitQuery, lowHitBudgetMs,
@@ -374,6 +439,10 @@ async function runSession({
             `low-hit workspace/symbol returned matches for ${JSON.stringify(lowHitQuery)}`);
         assert.ok(lowHitMs <= lowHitBudgetMs,
             `low-hit workspace/symbol took ${lowHitMs.toFixed(1)} ms, budget is ${lowHitBudgetMs} ms`);
+
+        const coverageStarted = performance.now();
+        const packageCoverage = await verifyWorkspaceCoverage(client, workspace, timeoutMs);
+        const packageCoverageMs = performance.now() - coverageStarted;
 
         const workspaceStarted = performance.now();
         const symbols = await client.request('workspace/symbol', {query: 'secret_bias'}, timeoutMs);
@@ -450,6 +519,7 @@ async function runSession({
         diagnostics.push({
             initialize_ms: initializeMs,
             workspace_symbol_low_hit_ms: lowHitMs,
+            workspace_symbol_package_coverage_ms: packageCoverageMs,
             workspace_symbol_ms: workspaceSymbolMs,
             startup_ms: startupMs,
             did_open_ms: didOpenMs,
@@ -458,6 +528,7 @@ async function runSession({
             hover: hoverResult,
             workspace_symbol_low_hit_count: lowHitSymbols.length,
             workspace_symbol_count: symbols.length,
+            workspace_symbol_package_coverage: packageCoverage,
         });
     } finally {
         if (client) {
@@ -543,6 +614,7 @@ async function main() {
             initialize_capabilities: true,
             workspace_symbol_low_hit_empty: true,
             workspace_symbol_low_hit_within_budget: true,
+            workspace_symbol_package_coverage: true,
             workspace_symbol_non_empty: true,
             diagnostics_empty: true,
             completion_non_empty_with_members: true,
@@ -553,6 +625,8 @@ async function main() {
         workspace_file_count: workspaceFileCount,
         workspace_symbol_low_hit_count: measured[0].workspace_symbol_low_hit_count,
         workspace_symbol_count: measured[0].workspace_symbol_count,
+        workspace_symbol_package_coverage: measured[0].workspace_symbol_package_coverage,
+        workspace_symbol_package_coverage_count: measured[0].workspace_symbol_package_coverage.length,
     };
     process.stdout.write(`${JSON.stringify(result)}\n`);
 }

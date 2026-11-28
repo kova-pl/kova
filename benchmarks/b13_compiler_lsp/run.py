@@ -798,6 +798,7 @@ def run_lsp_bench(
         "initialize_capabilities",
         "workspace_symbol_low_hit_empty",
         "workspace_symbol_low_hit_within_budget",
+        "workspace_symbol_package_coverage",
         "workspace_symbol_non_empty",
         "diagnostics_empty",
         "completion_non_empty_with_members",
@@ -806,6 +807,11 @@ def run_lsp_bench(
         "clean_shutdown",
     ):
         require(assertions.get(name) is True, f"LSP assertion failed: {name}")
+    coverage = result.get("workspace_symbol_package_coverage")
+    require(isinstance(coverage, list) and len(coverage) >= 2,
+            "LSP benchmark did not verify first and subsequent package coverage")
+    require(result.get("workspace_symbol_package_coverage_count") == len(coverage),
+            "LSP benchmark package coverage count is inconsistent")
     return result
 
 
@@ -994,6 +1000,8 @@ def measure_workspace_queries(
         "low_hit_budget_ms": LOW_HIT_BUDGET_MS,
         "workspace_symbol_low_hit_count": lsp_result.get("workspace_symbol_low_hit_count"),
         "workspace_symbol_count": lsp_result.get("workspace_symbol_count"),
+        "workspace_symbol_package_coverage_count":
+            lsp_result.get("workspace_symbol_package_coverage_count"),
         "lsp_assertions": lsp_result.get("assertions"),
     }
     return lsp_rows, agent_rows, details
@@ -1152,8 +1160,9 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         "",
         "P50/P95/P99 are computed from the measured samples across persistent "
         "stdio sessions. Each cold session first performs a zero-hit full-repo "
-        "`workspace/symbol` query, then a capped high-hit query. `startup` spans "
-        "process spawn through both responses.",
+        "`workspace/symbol` query, exact declaration probes for the first, middle, "
+        "and last generated packages, then a capped high-hit query. `startup` spans "
+        "process spawn through those responses.",
         "",
         "| Query | Samples | P50 ms | P95 ms | P99 ms |",
         "| --- | ---: | ---: | ---: | ---: |",
@@ -1187,6 +1196,9 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         f"- LSP assertions: `{assertions}`",
         f"- The cold zero-hit `workspace/symbol` query `{workspace['low_hit_query']}` "
         f"returned no matches within its `{workspace['low_hit_budget_ms']} ms` budget.",
+        f"- Exact `workspace/symbol` probes resolved declarations in "
+        f"{workspace['workspace_symbol_package_coverage_count']} packages spanning the "
+        "first, middle, and last generated package files, with matching URIs.",
         "- A clean `textDocument/didOpen` produced an empty diagnostics array.",
         "- Completion contained `total` and `count`; definition resolved to the "
         "exact declaration; hover returned non-empty contents.",

@@ -73,6 +73,7 @@ def sample_report():
                 "low_hit_budget_ms": RUN.LOW_HIT_BUDGET_MS,
                 "workspace_symbol_low_hit_count": 0,
                 "workspace_symbol_count": 100,
+                "workspace_symbol_package_coverage_count": 3,
                 "lsp_assertions": {
                     "clean_shutdown": True,
                     "completion_non_empty_with_members": True,
@@ -82,6 +83,7 @@ def sample_report():
                     "initialize_capabilities": True,
                     "workspace_symbol_low_hit_empty": True,
                     "workspace_symbol_low_hit_within_budget": True,
+                    "workspace_symbol_package_coverage": True,
                     "workspace_symbol_non_empty": True,
                 },
             },
@@ -149,6 +151,7 @@ def sample_report():
                 "initialize_capabilities": True,
                 "workspace_symbol_low_hit_empty": True,
                 "workspace_symbol_low_hit_within_budget": True,
+                "workspace_symbol_package_coverage": True,
                 "workspace_symbol_non_empty": True,
             },
             "agent_query_json_deterministic": True,

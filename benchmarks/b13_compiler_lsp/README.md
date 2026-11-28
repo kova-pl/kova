@@ -54,7 +54,10 @@ resolution. Each package exposes ten `secret_bias` symbols so the
 high-hit query reaches the server's 300-result cap. The benchmark also
 issues a deterministic zero-hit query first, which must walk the entire
 generated workspace, return `[]`, and finish within a fixed latency
-budget instead of exhausting the Stage-1 analyzer arena.
+budget instead of exhausting the Stage-1 analyzer arena. It then queries
+unique declarations from the first, middle, and last generated package
+files and requires each result to point back to the expected package URI,
+so a partially indexed workspace cannot pass.
 
 `lsp_bench.mjs` is a self-contained Node.js stdio client with no npm
 dependencies. It mirrors the JSON-RPC framing used by
@@ -64,7 +67,8 @@ per session, and measures:
 - `initialize` handshake latency
 - cold zero-hit full-repo `workspace/symbol` latency and empty-result
   validation
-- workspace warm startup, including both `workspace/symbol` queries
+- workspace warm startup, including zero-hit, package-coverage, and
+  high-hit `workspace/symbol` queries
 - `textDocument/didOpen` through the matching `publishDiagnostics`
 - repeated `textDocument/completion` calls, asserting non-empty members
 - repeated `textDocument/definition` calls, asserting the exact declaration
