@@ -28,6 +28,7 @@ SOLVER = {
     "options": ["-smt2", "-in"],
 }
 Z3_BINARY = os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3")
+GOAL_ASSERTION_NAME = "rfc12_goal_negated"
 
 
 def program_vc() -> dict:
@@ -110,14 +111,69 @@ def result_for(
 ) -> dict:
     if status is None:
         status = "proved" if vc["scope"] == "program" else "no_witness_within_bound"
+    if evidence is None:
+        evidence = default_evidence(vc, status)
     return {
         "version": 1,
         "vc_id": vc["id"],
         "scope": vc["scope"],
         "status": status,
         "reason": "solver-checked",
-        "evidence": {} if evidence is None else copy.deepcopy(evidence),
+        "evidence": copy.deepcopy(evidence),
     }
+
+
+def core_evidence(
+    vc: dict,
+    *,
+    premise_ids: list[str] | None = None,
+    include_goal: bool = True,
+    minimal: bool = False,
+    deletion_checks: list[dict] | None = None,
+) -> dict:
+    premise_ids = (
+        [premise["id"] for premise in vc["premises"]]
+        if premise_ids is None
+        else premise_ids
+    )
+    assertions = [
+        f"rfc12_premise_{index}"
+        for index, premise in enumerate(vc["premises"])
+        if premise["id"] in premise_ids
+    ]
+    if include_goal:
+        assertions.append(GOAL_ASSERTION_NAME)
+    return {
+        "assertions": assertions,
+        "premise_ids": list(premise_ids),
+        "includes_negated_goal": include_goal,
+        "minimal": minimal,
+        "deletion_checks": list(deletion_checks or []),
+    }
+
+
+def default_evidence(vc: dict, status: str) -> dict:
+    evidence = {
+        "backend": "z3-cli",
+        "solver": copy.deepcopy(SOLVER),
+    }
+    if status == "infeasible":
+        evidence["feasibility"] = {"status": "unsat"}
+        evidence["unsat_core"] = core_evidence(vc, include_goal=False)
+        return evidence
+    if status in {"proved", "no_witness_within_bound"}:
+        evidence["feasibility"] = {"status": "sat"}
+        evidence["refutation"] = {"status": "unsat"}
+        evidence["unsat_core"] = core_evidence(vc)
+        return evidence
+    if status in {"countermodel", "witness"}:
+        evidence["feasibility"] = {"status": "sat"}
+        evidence["refutation"] = {"status": "sat"}
+        evidence["model"] = {
+            name: index if sort == "Int" else False
+            for index, (name, sort) in enumerate(vc["symbols"].items())
+        }
+    return evidence
 
 
 def identity_kwargs(**overrides):
@@ -487,7 +543,7 @@ class ProofCacheTests(unittest.TestCase):
 
     def test_cache_hit_remaps_current_source_and_vc_id(self):
         vc = program_vc()
-        result = result_for(vc, evidence={"unsat_core": ["p:path"]})
+        result = result_for(vc)
         published = self.cache.put(vc, result)
         self.assertIsNotNone(published)
 
@@ -598,6 +654,69 @@ class ProofCacheTests(unittest.TestCase):
         self.cache.path_for(vc).write_text('{"cache_key":', encoding="utf-8")
         self.assertIsNone(self.cache.get(vc))
 
+    def test_invalid_utf8_published_artifact_is_a_miss(self):
+        vc = program_vc()
+        self.assertIsNotNone(self.cache.put(vc, result_for(vc)))
+        target = self.cache.path_for(vc)
+        target.write_bytes(b'{"version":1,"note":"\xe2\x82')
+        self.assertIsNone(self.cache.get(vc))
+
+    def test_lookup_rejects_artifact_filed_under_a_different_key(self):
+        vc = program_vc()
+        source_cache = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(),
+        )
+        published = source_cache.put(vc, result_for(vc))
+        self.assertIsNotNone(published)
+
+        target_cache = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(solver={**SOLVER, "version": "Z3 version 5.5.0"}),
+        )
+        target = target_cache.path_for(vc)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            artifacts.canonical_json(published) + "\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(published["cache_key"], target_cache.key_for(vc))
+        self.assertIsNone(target_cache.get(vc))
+
+    def test_verdict_and_evidence_are_bound_to_payload_digest(self):
+        vc = program_vc()
+        result = result_for(vc, "countermodel")
+        published = self.cache.put(vc, result)
+        self.assertIsNotNone(published)
+
+        tampered = copy.deepcopy(published)
+        tampered["result"]["status"] = "proved"
+        self.cache.path_for(vc).write_text(
+            artifacts.canonical_json(tampered) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(self.cache.get(vc))
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_proof_artifact(tampered)
+
+    def test_proved_requires_consistent_nonempty_evidence(self):
+        vc = program_vc()
+        empty = result_for(vc, "proved", evidence={})
+        self.assertFalse(artifacts.is_cacheable_result(empty, vc=vc))
+        self.assertIsNone(self.cache.put(vc, empty))
+
+        contradictory = result_for(vc, "proved")
+        contradictory["evidence"]["refutation"]["status"] = "sat"
+        self.assertFalse(artifacts.is_cacheable_result(contradictory, vc=vc))
+        self.assertIsNone(self.cache.put(vc, contradictory))
+
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                contradictory,
+                **identity_kwargs(),
+            )
+
     def test_tampered_cache_key_is_rejected(self):
         vc = program_vc()
         artifact = artifacts.build_proof_artifact(
@@ -644,7 +763,7 @@ class ProofCacheTests(unittest.TestCase):
 class ProvenanceTests(unittest.TestCase):
     def test_minimization_and_replay_provenance_round_trip(self):
         vc = program_vc()
-        result = result_for(vc, evidence={"unsat_core": ["p:path"]})
+        result = result_for(vc)
         provenance = artifacts.make_minimization_provenance(
             unsat_core_mode="deletion_check",
             assertion_ids=("p:path", "p:nonneg"),
@@ -683,10 +802,10 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_artifact_derives_conservative_minimization_provenance(self):
         vc = program_vc()
-        proved = result_for(
+        proved = result_for(vc, "proved")
+        proved["evidence"]["unsat_core"] = core_evidence(
             vc,
-            "proved",
-            evidence={"unsat_core": ["p:path", "p:nonneg"]},
+            premise_ids=["p:path", "p:nonneg"],
         )
         proved_artifact = artifacts.build_proof_artifact(
             vc,

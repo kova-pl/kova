@@ -22,6 +22,7 @@ from typing import Any, Iterable, Mapping, Sequence
 CONTRACT_VERSION = "rfc12-contract-v1"
 CACHE_KEY_ALGORITHM = "sha256"
 CACHE_IDENTITY_DOMAIN = "keel-rfc12-proof-cache-v1"
+PAYLOAD_DIGEST_DOMAIN = "keel-rfc12-proof-payload-v1"
 SCHEMA_PATH = Path(__file__).with_name("rfc12_contract.schema.json")
 
 _DECIMAL_RE = re.compile(r"^-?(0|[1-9][0-9]*)$")
@@ -819,6 +820,34 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def compute_payload_digest(
+    vc: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    dependencies: Iterable[Any],
+    prelude_digest: str,
+    emitter_digest: str,
+    solver: Mapping[str, Any],
+    why3_driver: Mapping[str, Any] | str | None,
+    minimization: Mapping[str, Any],
+) -> str:
+    """Bind the stored verdict, evidence, and provenance to one digest."""
+
+    payload = {
+        "domain": PAYLOAD_DIGEST_DOMAIN,
+        "contract": CONTRACT_VERSION,
+        "vc": copy.deepcopy(dict(vc)),
+        "result": copy.deepcopy(dict(result)),
+        "dependencies": _normalize_dependencies(dependencies),
+        "prelude_digest": prelude_digest,
+        "emitter_digest": emitter_digest,
+        "solver": copy.deepcopy(dict(solver)),
+        "why3_driver": copy.deepcopy(why3_driver),
+        "minimization": copy.deepcopy(dict(minimization)),
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def _canonical_vc_identity(vc: Mapping[str, Any]) -> dict[str, Any]:
     validate_vc_v1(vc)
     symbols = dict(vc["symbols"])
@@ -985,7 +1014,45 @@ def _derive_minimization(result: Mapping[str, Any]) -> dict[str, Any]:
     evidence = result.get("evidence")
     if isinstance(evidence, Mapping):
         core = evidence.get("unsat_core")
-        if isinstance(core, (list, tuple)):
+        if isinstance(core, Mapping):
+            raw_ids = core.get("premise_ids", core.get("assertions", ()))
+            assertion_ids = [
+                value
+                for value in (
+                    raw_ids if isinstance(raw_ids, (list, tuple)) else ()
+                )
+                if isinstance(value, str) and value
+            ]
+            deletion_checks = core.get("deletion_checks")
+            deletion_checks = (
+                deletion_checks
+                if isinstance(deletion_checks, (list, tuple))
+                else ()
+            )
+            if assertion_ids:
+                if core.get("minimal") is True and deletion_checks:
+                    provenance["unsat_core"] = {
+                        "mode": "deletion_check",
+                        "assertion_ids": assertion_ids,
+                        "minimal": True,
+                        "deletion_checks": len(deletion_checks),
+                        "deleted_assertion_ids": [
+                            check["removed"]
+                            for check in deletion_checks
+                            if isinstance(check, Mapping)
+                            and check.get("status") == "unsat"
+                            and isinstance(check.get("removed"), str)
+                            and check["removed"]
+                        ],
+                        "note": "derived from backend unsat-core deletion checks",
+                    }
+                else:
+                    provenance["unsat_core"] = {
+                        "mode": "sufficient_subset",
+                        "assertion_ids": assertion_ids,
+                        "minimal": False,
+                    }
+        elif isinstance(core, (list, tuple)):
             assertion_ids = [value for value in core if isinstance(value, str) and value]
             if assertion_ids:
                 provenance["unsat_core"] = {
@@ -1094,7 +1161,111 @@ def _has_smt_error_evidence(result: Mapping[str, Any]) -> bool:
     return False
 
 
-def is_cacheable_result(result: Mapping[str, Any]) -> bool:
+def _require_evidence_status(
+    evidence: Mapping[str, Any],
+    field: str,
+    expected: str,
+) -> None:
+    phase = evidence.get(field)
+    if not isinstance(phase, Mapping):
+        _fail(f"ResultV1.evidence.{field}", "expected solver phase evidence")
+    status = phase.get("status")
+    if status != expected:
+        _fail(
+            f"ResultV1.evidence.{field}.status",
+            f"expected {expected!r}, got {status!r}",
+        )
+
+
+def _validate_core_presence(
+    evidence: Mapping[str, Any],
+    *,
+    include_goal: bool | None,
+) -> None:
+    core = evidence.get("unsat_core")
+    if isinstance(core, (list, tuple)):
+        if not core:
+            _fail("ResultV1.evidence.unsat_core", "unsat core must not be empty")
+        return
+    if not isinstance(core, Mapping):
+        _fail("ResultV1.evidence.unsat_core", "expected unsat-core evidence")
+    assertions = core.get("assertions")
+    if not isinstance(assertions, (list, tuple)) or not assertions:
+        _fail("ResultV1.evidence.unsat_core.assertions", "expected a non-empty array")
+    if include_goal is not None:
+        includes_goal = core.get("includes_negated_goal")
+        if includes_goal is not include_goal:
+            _fail(
+                "ResultV1.evidence.unsat_core.includes_negated_goal",
+                f"expected {include_goal!r}",
+            )
+
+
+def _validate_solver_evidence(evidence: Mapping[str, Any]) -> None:
+    solver = evidence.get("solver")
+    if not isinstance(solver, Mapping):
+        tools = evidence.get("tools")
+        solver = tools.get("z3") if isinstance(tools, Mapping) else None
+    if not isinstance(solver, Mapping):
+        _fail("ResultV1.evidence.solver", "solver identity evidence is required")
+    if solver.get("available") is False:
+        _fail("ResultV1.evidence.solver.available", "solver is not available")
+    version = solver.get("version")
+    _require_nonempty_string(version, "ResultV1.evidence.solver.version")
+    if not any(
+        isinstance(solver.get(field), str) and solver[field]
+        for field in ("binary", "path")
+    ):
+        _fail("ResultV1.evidence.solver", "solver binary/path is required")
+    options = solver.get("options")
+    if options is not None:
+        options = _require_array(options, "ResultV1.evidence.solver.options")
+        for index, option in enumerate(options):
+            if not isinstance(option, str):
+                _fail(
+                    f"ResultV1.evidence.solver.options[{index}]",
+                    "expected a string",
+                )
+
+
+def _validate_conclusive_evidence(
+    result: Mapping[str, Any],
+    vc: Mapping[str, Any] | None,
+) -> None:
+    evidence = result.get("evidence")
+    if not isinstance(evidence, Mapping) or not evidence:
+        _fail("ResultV1.evidence", "conclusive results require non-empty evidence")
+    _validate_solver_evidence(evidence)
+
+    status = result["status"]
+    if status == "infeasible":
+        _require_evidence_status(evidence, "feasibility", "unsat")
+        _validate_core_presence(evidence, include_goal=False)
+        return
+
+    _require_evidence_status(evidence, "feasibility", "sat")
+    if status in {"proved", "no_witness_within_bound"}:
+        _require_evidence_status(evidence, "refutation", "unsat")
+        _validate_core_presence(evidence, include_goal=True)
+        return
+
+    if status in {"countermodel", "witness"}:
+        _require_evidence_status(evidence, "refutation", "sat")
+        model = evidence.get("model")
+        if not isinstance(model, Mapping):
+            _fail("ResultV1.evidence.model", "expected a countermodel object")
+        if vc is not None and not set(vc["symbols"]) <= set(model):
+            _fail(
+                "ResultV1.evidence.model",
+                "countermodel does not bind every declared symbol",
+            )
+
+
+def is_cacheable_result(
+    result: Mapping[str, Any],
+    *,
+    vc: Mapping[str, Any] | None = None,
+) -> bool:
     """Return whether a result may be published as a proof-cache hit."""
 
     if not isinstance(result, Mapping):
@@ -1103,6 +1274,10 @@ def is_cacheable_result(result: Mapping[str, Any]) -> bool:
     if status in NON_CACHEABLE_STATUSES or status not in ALL_STATUSES:
         return False
     if _has_smt_error_evidence(result):
+        return False
+    try:
+        _validate_conclusive_evidence(result, vc)
+    except ContractValidationError:
         return False
     return True
 
@@ -1127,7 +1302,7 @@ def build_proof_artifact(
         _fail("ResultV1.vc_id", f"does not match VCV1.id {vc['id']!r}")
     if result["scope"] != vc["scope"]:
         _fail("ResultV1.scope", f"does not match VCV1.scope {vc['scope']!r}")
-    if not is_cacheable_result(result):
+    if not is_cacheable_result(result, vc=vc):
         raise ContractValidationError("result is not eligible for proof caching")
 
     validate_proved_dependencies(vc, dependencies)
@@ -1140,22 +1315,25 @@ def build_proof_artifact(
         solver=solver_identity,
         why3_driver=why3_driver,
     )
+    minimization_provenance = (
+        _normalize_minimization(minimization)
+        if minimization is not None
+        else _derive_minimization(result)
+    )
+    normalized_dependencies = _normalize_dependencies(dependencies)
     artifact = {
         "version": 1,
         "cache_key": key,
         "cache_key_algorithm": CACHE_KEY_ALGORITHM,
+        "payload_digest": "",
         "vc": copy.deepcopy(dict(vc)),
         "result": copy.deepcopy(dict(result)),
         "solver": solver_identity,
         "why3_driver": copy.deepcopy(why3_driver),
-        "dependencies": _normalize_dependencies(dependencies),
+        "dependencies": normalized_dependencies,
         "prelude_digest": prelude_digest,
         "emitter_digest": emitter_digest,
-        "minimization": (
-            _normalize_minimization(minimization)
-            if minimization is not None
-            else _derive_minimization(result)
-        ),
+        "minimization": minimization_provenance,
         "source_map": (
             copy.deepcopy(list(source_map))
             if source_map is not None
@@ -1166,6 +1344,16 @@ def build_proof_artifact(
             "contract": CONTRACT_VERSION,
         },
     }
+    artifact["payload_digest"] = compute_payload_digest(
+        artifact["vc"],
+        artifact["result"],
+        dependencies=artifact["dependencies"],
+        prelude_digest=artifact["prelude_digest"],
+        emitter_digest=artifact["emitter_digest"],
+        solver=artifact["solver"],
+        why3_driver=artifact["why3_driver"],
+        minimization=artifact["minimization"],
+    )
     validate_proof_artifact(artifact)
     return artifact
 
@@ -1179,6 +1367,7 @@ def validate_proof_artifact(artifact: Mapping[str, Any]) -> None:
         "version",
         "cache_key",
         "cache_key_algorithm",
+        "payload_digest",
         "vc",
         "result",
         "solver",
@@ -1199,6 +1388,9 @@ def validate_proof_artifact(artifact: Mapping[str, Any]) -> None:
         _fail(f"{path}.cache_key", "expected a lowercase SHA-256 hex digest")
     if artifact["cache_key_algorithm"] != CACHE_KEY_ALGORITHM:
         _fail(f"{path}.cache_key_algorithm", "expected 'sha256'")
+    payload_digest = artifact["payload_digest"]
+    if not isinstance(payload_digest, str) or not _HEX_RE.fullmatch(payload_digest):
+        _fail(f"{path}.payload_digest", "expected a lowercase SHA-256 hex digest")
     if artifact["validation"] != {"validated": True, "contract": CONTRACT_VERSION}:
         _fail(f"{path}.validation", "artifact is not marked validated")
 
@@ -1208,7 +1400,7 @@ def validate_proof_artifact(artifact: Mapping[str, Any]) -> None:
         _fail(f"{path}.result.vc_id", "does not match the stored VCV1.id")
     if artifact["result"]["scope"] != artifact["vc"]["scope"]:
         _fail(f"{path}.result.scope", "does not match the stored VCV1.scope")
-    if not is_cacheable_result(artifact["result"]):
+    if not is_cacheable_result(artifact["result"], vc=artifact["vc"]):
         _fail(f"{path}.result", "invalid, ineffective, or timeout result cannot be cached")
 
     solver = _normalize_solver_identity(artifact["solver"])
@@ -1244,6 +1436,18 @@ def validate_proof_artifact(artifact: Mapping[str, Any]) -> None:
     )
     if cache_key != expected_key:
         _fail(f"{path}.cache_key", "does not match the semantic identity")
+    expected_payload_digest = compute_payload_digest(
+        artifact["vc"],
+        artifact["result"],
+        dependencies=dependencies,
+        prelude_digest=prelude_digest,
+        emitter_digest=emitter_digest,
+        solver=solver,
+        why3_driver=why3_driver,
+        minimization=artifact["minimization"],
+    )
+    if payload_digest != expected_payload_digest:
+        _fail(f"{path}.payload_digest", "does not match the stored verdict and evidence")
 
 
 def validate_record(record: Mapping[str, Any], *, kind: str | None = None) -> None:
@@ -1380,7 +1584,7 @@ class ProofCache:
 
         validate_vc_v1(vc)
         validate_result_v1(result)
-        if not is_cacheable_result(result):
+        if not is_cacheable_result(result, vc=vc):
             return None
         artifact = build_proof_artifact(
             vc,
@@ -1441,19 +1645,31 @@ class ProofCache:
         key = self.key_for(vc)
         target = self.path_for_key(key)
         try:
-            payload = target.read_text(encoding="utf-8")
+            payload = target.read_bytes()
         except (FileNotFoundError, IsADirectoryError, PermissionError):
             return None
         try:
             artifact = loads_json_strict(payload)
             validate_proof_artifact(artifact)
-        except (json.JSONDecodeError, ContractValidationError, TypeError, ValueError):
+            if artifact["cache_key"] != key:
+                return None
+        except (ContractValidationError, TypeError, ValueError):
             return None
 
         remapped = copy.deepcopy(artifact)
         remapped["vc"] = copy.deepcopy(dict(vc))
         remapped["result"]["vc_id"] = vc["id"]
         remapped["source_map"] = source_map_for_vc(vc)
+        remapped["payload_digest"] = compute_payload_digest(
+            remapped["vc"],
+            remapped["result"],
+            dependencies=remapped["dependencies"],
+            prelude_digest=remapped["prelude_digest"],
+            emitter_digest=remapped["emitter_digest"],
+            solver=remapped["solver"],
+            why3_driver=remapped["why3_driver"],
+            minimization=remapped["minimization"],
+        )
         try:
             validate_proof_artifact(remapped)
         except ContractValidationError:
@@ -1466,10 +1682,9 @@ class ProofCache:
         if not isinstance(vc, Mapping):
             return False
         try:
-            key = self.key_for(vc)
+            return self.get(vc) is not None
         except ContractValidationError:
             return False
-        return self.path_for_key(key).is_file()
 
 
 class ArtifactStore(ProofCache):
