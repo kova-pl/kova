@@ -941,7 +941,8 @@ inline std::optional<DocModule> analyze_stage0_module(const std::string& path) {
         std::ostringstream output;
         const auto* semantics = analysis.semantics ? &*analysis.semantics : nullptr;
         SemanticTooling(analysis.program, semantics, *primary).doc(output, true);
-        const auto root = common::JsonReader(output.str()).read();
+        const std::string output_text = output.str();
+        const auto root = common::JsonReader(output_text).read();
         const auto& payload = root.at("payload");
         DocModule module;
         module.path = canonical_path(path);
