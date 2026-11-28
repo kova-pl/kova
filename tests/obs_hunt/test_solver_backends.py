@@ -53,6 +53,21 @@ def base_vc(**overrides):
     return vc
 
 
+def established_result(vc_id):
+    return {
+        "version": 1,
+        "vc_id": vc_id,
+        "scope": "program",
+        "status": "proved",
+        "reason": "test proof",
+        "evidence": {
+            "feasibility": {"status": "sat"},
+            "refutation": {"status": "unsat"},
+            "unsat_core": {"includes_negated_goal": True},
+        },
+    }
+
+
 class VCSchemaTests(unittest.TestCase):
     def assert_invalid(self, vc, fragment):
         with self.assertRaises(VCValidationError) as ctx:
@@ -119,6 +134,128 @@ class VCSchemaTests(unittest.TestCase):
         vc["premises"][0]["basis"] = "proved"
         vc["premises"][0]["ref"] = ""
         self.assert_invalid(vc, "validated dependency")
+
+    def test_rejects_unresolved_proved_dependency(self):
+        goal = ["lt", ["v", "i"], ["v", "len"]]
+        vc = base_vc(
+            id="self_assuming_proof",
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "proved",
+                    "ref": "self_assuming_proof",
+                    "expr": goal,
+                }
+            ],
+            goal=goal,
+        )
+        self.assert_invalid(vc, "unresolved")
+        result = check_vc(vc)
+        self.assertEqual(result["status"], "error")
+        self.assertNotEqual(result["status"], "proved")
+
+    def test_rejects_cyclic_proved_dependency(self):
+        goal = ["lt", ["v", "i"], ["v", "len"]]
+        dependency = base_vc(
+            id="dep_cycle",
+            premises=[
+                {
+                    "id": "dep_self",
+                    "basis": "proved",
+                    "ref": "dep_cycle",
+                    "expr": goal,
+                }
+            ],
+            goal=goal,
+        )
+        consumer = base_vc(
+            id="dep_consumer",
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "proved",
+                    "ref": "dep_cycle",
+                    "expr": goal,
+                }
+            ],
+            goal=goal,
+        )
+        registry = {
+            "dep_cycle": {
+                "vc": dependency,
+                "result": established_result("dep_cycle"),
+            }
+        }
+        with self.assertRaises(VCValidationError) as ctx:
+            validate_vc(consumer, proof_registry=registry)
+        self.assertIn("cyclic", str(ctx.exception))
+
+    def test_proved_dependency_binds_exact_premise_and_context(self):
+        goal = ["lt", ["v", "i"], ["v", "len"]]
+        dependency = base_vc(id="proof_bound", goal=goal)
+        registry = {
+            "proof_bound": {
+                "vc": dependency,
+                "result": established_result("proof_bound"),
+            }
+        }
+        consumer = base_vc(
+            id="dep_consumer_ok",
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "proved",
+                    "ref": "proof_bound",
+                    "expr": goal,
+                }
+            ],
+            goal=goal,
+        )
+        checked = validate_vc(consumer, proof_registry=registry)
+        self.assertEqual(checked.premises[0].ref, "proof_bound")
+
+        mismatched = base_vc(
+            id="dep_consumer_bad_goal",
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "proved",
+                    "ref": "proof_bound",
+                    "expr": ["le", ["v", "i"], ["v", "len"]],
+                }
+            ],
+            goal=goal,
+        )
+        with self.assertRaises(VCValidationError) as ctx:
+            validate_vc(mismatched, proof_registry=registry)
+        self.assertIn("exact premise", str(ctx.exception))
+
+        different_origin = base_vc(id="proof_other_build", goal=goal)
+        different_origin["origin"] = {
+            **different_origin["origin"],
+            "build_id": "other-build",
+        }
+        bad_registry = {
+            "proof_other_build": {
+                "vc": different_origin,
+                "result": established_result("proof_other_build"),
+            }
+        }
+        wrong_context = base_vc(
+            id="dep_consumer_bad_context",
+            premises=[
+                {
+                    "id": "p0",
+                    "basis": "proved",
+                    "ref": "proof_other_build",
+                    "expr": goal,
+                }
+            ],
+            goal=goal,
+        )
+        with self.assertRaises(VCValidationError) as ctx:
+            validate_vc(wrong_context, proof_registry=bad_registry)
+        self.assertIn("semantic origin", str(ctx.exception))
 
     def test_batch_precedence(self):
         statuses = [

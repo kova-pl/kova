@@ -515,7 +515,9 @@ def _check_premises(
             )
 
         ref = raw_premise["ref"]
-        if basis == "proved" and not _has_validated_dependency(ref):
+        if basis == "proved" and (
+            not isinstance(ref, str) or not ref
+        ):
             _fail(
                 "a 'proved' premise requires a non-empty validated dependency ref",
                 f"{premise_path}.ref",
@@ -534,24 +536,196 @@ def _check_premises(
     return tuple(checked)
 
 
-def _has_validated_dependency(ref: Any) -> bool:
-    if isinstance(ref, str):
-        return bool(ref)
-    if isinstance(ref, Mapping):
-        return bool(ref)
-    if isinstance(ref, (list, tuple)):
-        return bool(ref)
-    return False
+def _validate_established_proof_result(
+    result: Any,
+    dependency: ValidatedVC,
+    path: str,
+) -> None:
+    result = _expect_mapping(result, f"{path}.result")
+    if result.get("version") != RESULT_VERSION:
+        _fail("proof dependency result must be ResultV1", f"{path}.result")
+    if result.get("vc_id") != dependency.id:
+        _fail(
+            "proof dependency result does not identify the referenced VC",
+            f"{path}.result.vc_id",
+        )
+    if result.get("scope") != PROGRAM_SCOPE:
+        _fail(
+            "proof dependency must be an established program proof",
+            f"{path}.result.scope",
+        )
+    if result.get("status") != "proved":
+        _fail(
+            "proof dependency result is not proved",
+            f"{path}.result.status",
+        )
+
+    evidence = _expect_mapping(
+        result.get("evidence"), f"{path}.result.evidence"
+    )
+    feasibility = evidence.get("feasibility")
+    if not isinstance(feasibility, Mapping) or feasibility.get("status") != "sat":
+        _fail(
+            "proved dependency has no satisfiable-premise evidence",
+            f"{path}.result.evidence.feasibility",
+        )
+    refutation = evidence.get("refutation")
+    if not isinstance(refutation, Mapping) or refutation.get("status") != "unsat":
+        _fail(
+            "proved dependency has no unsatisfiable-refutation evidence",
+            f"{path}.result.evidence.refutation",
+        )
+    unsat_core = evidence.get("unsat_core")
+    if (
+        not isinstance(unsat_core, Mapping)
+        or unsat_core.get("includes_negated_goal") is not True
+    ):
+        _fail(
+            "proved dependency did not bind the negated goal in its unsat core",
+            f"{path}.result.evidence.unsat_core",
+        )
 
 
-def validate_vc(vc: Any) -> ValidatedVC:
+def _check_proof_dependency_context(
+    dependency: ValidatedVC,
+    checked: ValidatedVC,
+    premise: Premise,
+    path: str,
+) -> None:
+    if dependency.id == checked.id:
+        _fail("cyclic 'proved' dependency", path)
+    if dependency.scope != PROGRAM_SCOPE:
+        _fail(
+            "a 'proved' premise requires a program-scope dependency",
+            path,
+        )
+    if dependency.normalized_profile != checked.normalized_profile:
+        _fail(
+            "proof dependency has a different semantic profile",
+            path,
+        )
+    if dict(dependency.symbols) != dict(checked.symbols):
+        _fail(
+            "proof dependency has a different symbol context",
+            path,
+        )
+    for key in ("build_id", "input_digest"):
+        if dependency.origin.get(key) != checked.origin.get(key):
+            _fail(
+                "proof dependency has a different semantic origin",
+                path,
+            )
+    if dependency.goal != premise.expr:
+        _fail(
+            "proof dependency does not bind the exact premise expression",
+            path,
+        )
+
+
+def _resolve_proved_dependency(
+    checked: ValidatedVC,
+    premise: Premise,
+    *,
+    proof_registry: Mapping[str, Any],
+    proof_stack: tuple[str, ...],
+    path: str,
+) -> ValidatedVC:
+    ref = premise.ref
+    if not isinstance(ref, str) or not ref:
+        _fail(
+            "a 'proved' premise requires a non-empty validated dependency ref",
+            f"{path}.ref",
+        )
+    if ref == checked.id or ref in proof_stack:
+        _fail(f"cyclic 'proved' dependency {ref!r}", f"{path}.ref")
+
+    entry = proof_registry.get(ref)
+    if entry is None:
+        _fail(
+            f"unresolved 'proved' dependency {ref!r}",
+            f"{path}.ref",
+        )
+    entry = _expect_mapping(entry, f"{path}.dependency")
+    raw_dependency = entry.get("vc")
+    result = entry.get("result")
+    if raw_dependency is None or result is None:
+        _fail(
+            "proof dependency must provide both 'vc' and 'result'",
+            f"{path}.dependency",
+        )
+
+    dependency_stack = proof_stack + (checked.id, ref)
+    if isinstance(raw_dependency, ValidatedVC):
+        dependency = raw_dependency
+    else:
+        dependency = validate_vc(
+            raw_dependency,
+            proof_registry=proof_registry,
+            _proof_stack=dependency_stack,
+        )
+    if dependency.id != ref:
+        _fail(
+            "proof dependency key does not match its VCV1 id",
+            f"{path}.dependency.vc.id",
+        )
+    if dependency.id in proof_stack:
+        _fail(f"cyclic 'proved' dependency {ref!r}", f"{path}.ref")
+
+    _check_proof_dependency_context(
+        dependency, checked, premise, f"{path}.dependency"
+    )
+    _validate_established_proof_result(
+        result, dependency, f"{path}.dependency"
+    )
+    return dependency
+
+
+def _validate_proved_premises(
+    checked: ValidatedVC,
+    proof_registry: Mapping[str, Any] | None,
+    proof_stack: tuple[str, ...],
+) -> None:
+    proved_premises = [
+        (index, premise)
+        for index, premise in enumerate(checked.premises)
+        if premise.basis == "proved"
+    ]
+    for index, premise in proved_premises:
+        path = f"$.premises[{index}]"
+        if proof_registry is None:
+            _fail(
+                f"unresolved 'proved' dependency {premise.ref!r}",
+                f"{path}.ref",
+            )
+        _resolve_proved_dependency(
+            checked,
+            premise,
+            proof_registry=proof_registry,
+            proof_stack=proof_stack,
+            path=path,
+        )
+
+
+def validate_vc(
+    vc: Any,
+    *,
+    proof_registry: Mapping[str, Any] | None = None,
+    _proof_stack: tuple[str, ...] = (),
+) -> ValidatedVC:
     """Validate a raw VCV1 object and return its typed representation.
 
     Invalid records raise :class:`VCValidationError`.  Callers that need a
     ``ResultV1(status="error")`` should use :func:`validation_error_result`.
+
+    ``proof_registry`` resolves ``basis="proved"`` premise refs to established
+    ``{"vc": VCV1, "result": ResultV1}`` records.  A proof must target the
+    exact premise expression in the same program semantic context, and its
+    dependency graph must be acyclic.
     """
 
     vc = _expect_mapping(vc, "$")
+    if proof_registry is not None and not isinstance(proof_registry, Mapping):
+        _fail("proof_registry must be an object", "$")
 
     missing = _VC_KEYS - set(vc)
     if missing:
@@ -583,7 +757,7 @@ def validate_vc(vc: Any) -> ValidatedVC:
 
     bound = _check_bound(vc["bound"], scope, "$.bound")
 
-    return ValidatedVC(
+    checked = ValidatedVC(
         version=VC_VERSION,
         id=vc_id,
         scope=scope,
@@ -594,6 +768,8 @@ def validate_vc(vc: Any) -> ValidatedVC:
         goal=goal,
         bound=bound,
     )
+    _validate_proved_premises(checked, proof_registry, _proof_stack)
+    return checked
 
 
 validate_vc_v1 = validate_vc
@@ -740,10 +916,14 @@ class SolverRun:
         }
 
 
-def _as_validated_vc(vc: ValidatedVC | Mapping[str, Any]) -> ValidatedVC:
+def _as_validated_vc(
+    vc: ValidatedVC | Mapping[str, Any],
+    *,
+    proof_registry: Mapping[str, Any] | None = None,
+) -> ValidatedVC:
     if isinstance(vc, ValidatedVC):
         return vc
-    return validate_vc(vc)
+    return validate_vc(vc, proof_registry=proof_registry)
 
 
 def _validated_vc_as_dict(vc: ValidatedVC) -> dict[str, Any]:
@@ -1959,6 +2139,7 @@ def check_vc(
     z3_path: str | None = None,
     tools: Mapping[str, Mapping[str, Any]] | None = None,
     fallback_vc_id: str | None = None,
+    proof_registry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Type-check and check one VCV1 using the direct Z3 CLI backend.
 
@@ -1968,7 +2149,7 @@ def check_vc(
 
     raw_vc = vc if isinstance(vc, Mapping) else None
     try:
-        checked = _as_validated_vc(vc)
+        checked = _as_validated_vc(vc, proof_registry=proof_registry)
     except VCValidationError as exc:
         return validation_error_result(
             raw_vc, exc, fallback_vc_id=fallback_vc_id
