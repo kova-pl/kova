@@ -724,6 +724,12 @@ void test_build_graph() {
     check(evaluate_build_keel("pub fn build(mut b: i64) -> void { let enable_tls = false }",
                              mod, "x86_64-linux-gnu", dag, options, result, err) &&
           options.find("enable_tls") && result.entry_source == "src/main.keel", "legacy build script fixture");
+    const auto legacy_key = result.graph_key.to_hex();
+    const BuildEvalDomain legacy{"x86_64-linux-gnu", {}, {{"enable_tls", "true"}}};
+    check(legacy.evaluate("pub fn build(mut b: i64) -> void { let enable_tls = false }",
+                          mod, dag, options, result, err) &&
+          std::get<bool>(options.find("enable_tls")->current_value) &&
+          result.graph_key.to_hex() != legacy_key, "legacy build options honor command-line flags");
 
     check(evaluate_build_keel(R"(pub fn build(mut b: Build) -> void {
             b.add_exe("host_tool", b.path("tools/main.keel"), b.host)

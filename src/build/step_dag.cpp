@@ -577,6 +577,10 @@ private:
             if (legacy_ && scopes_.size() == 2) {
                 if (auto scalar = eval_to_option(*value); scalar && !std::holds_alternative<EnumOptionValue>(*scalar)) {
                     if (!options_.declare({let->name, {}, *scalar, *scalar, {}, false}, err_)) return false;
+                    if (const auto flag = domain_.flags.find(let->name); flag != domain_.flags.end()) {
+                        if (!options_.apply_flag(flag->first, flag->second, err_)) return false;
+                        *value = option_to_eval(options_.find(let->name)->current_value);
+                    }
                 }
             }
             if (!scopes_.back().emplace(let->name, Binding{std::move(*value), let->is_mut}).second) {
