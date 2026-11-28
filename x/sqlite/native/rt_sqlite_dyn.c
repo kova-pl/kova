@@ -111,6 +111,8 @@ typedef HMODULE sqlite_module_t;
 typedef FARPROC sqlite_symbol_t;
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 typedef void* sqlite_module_t;
@@ -667,11 +669,7 @@ const char* keel_sqlite_error_message(int64_t handle) {
 
 DB_CALL(int32_t, get_autocommit, (int64_t handle), 0, sqlite.sqlite3_get_autocommit(db->native))
 
-#if defined(_WIN32)
 #define BACKUP_TEMP_SUFFIX ".keel-tmp-XXXXXXXXXXXXXXXX"
-#else
-#define BACKUP_TEMP_SUFFIX ".keel-tmp-XXXXXX"
-#endif
 
 typedef struct {
     char* path;
@@ -683,6 +681,17 @@ typedef struct {
     size_t wide_size;
 #endif
 } backup_temp_t;
+
+static void randomize_backup_temp_path(backup_temp_t* temp) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char random[8];
+    sqlite.sqlite3_randomness(sizeof(random), random);
+    char* suffix = temp->path + temp->path_size - 1 - 2 * sizeof(random);
+    for (size_t i = 0; i < sizeof(random); ++i) {
+        suffix[2 * i] = hex[random[i] >> 4];
+        suffix[2 * i + 1] = hex[random[i] & 15];
+    }
+}
 
 #if defined(_WIN32)
 static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
@@ -697,18 +706,12 @@ static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
         return KEEL_SQLITE_CANTOPEN;
     }
 
-    static const char hex[] = "0123456789abcdef";
     for (int attempt = 0; attempt < 16; ++attempt) {
-        unsigned char random[8];
-        sqlite.sqlite3_randomness(sizeof(random), random);
-        char* suffix = temp->path + temp->path_size - 1 - 2 * sizeof(random);
-        for (size_t i = 0; i < sizeof(random); ++i) {
-            suffix[2 * i] = hex[random[i] >> 4];
-            suffix[2 * i + 1] = hex[random[i] & 15];
-        }
+        randomize_backup_temp_path(temp);
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, temp->wide_path, temp_len)) {
             return KEEL_SQLITE_CANTOPEN;
         }
+        // NULL security attributes make the handle non-inheritable.
         HANDLE file = CreateFileW(temp->wide_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file != INVALID_HANDLE_VALUE) {
             temp->created = true;
@@ -733,10 +736,16 @@ static void cleanup_backup_temp(const backup_temp_t* temp) {
 #else
 static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
     (void)dest_path;
-    int file = mkstemp(temp->path);
-    if (file < 0) return KEEL_SQLITE_CANTOPEN;
-    temp->created = true;
-    return close(file) == 0 ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        randomize_backup_temp_path(temp);
+        int file = open(temp->path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if (file >= 0) {
+            temp->created = true;
+            return close(file) == 0 ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+        }
+        if (errno != EEXIST) break;
+    }
+    return KEEL_SQLITE_CANTOPEN;
 }
 
 static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
@@ -826,11 +835,9 @@ static int backup_to(sqlite_db_t* db, const char* path) {
     if (!path || !*path || strcmp(path, ":memory:") == 0) {
         return record(db, KEEL_SQLITE_MISUSE, "SQLite backup requires a destination file");
     }
-#if defined(_WIN32)
     if (!sqlite.sqlite3_randomness) {
         return record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite backup temp file generation is unavailable");
     }
-#endif
     int status = check_backup_destination(db, path);
     if (status != KEEL_SQLITE_OK) return status;
 
