@@ -2,12 +2,12 @@
 
 This gate covers `std.sync.shutdown`:
 
-- a gate serializes `shutdown()` / `trigger()` and an atomic closed flag
+- a gate serializes `shutdown()` / `trigger()` and the native shutdown latch
   publishes the first generation and reason;
-- waiters check the closed flag and park on a persistent completion latch
-  that preserves triggers racing with registration;
-- `wait()` and `wait_timeout()` release every registered waiter, clean up the
-  waiter count, and remain immediately satisfied once closed;
+- polling, registration, and timeout decisions share the latch's publication
+  lock, including when a shield supplies an earlier deadline;
+- `wait()` and `wait_timeout()` clean up the waiter count on every result, and
+  later polls and waits observe the sticky shutdown;
 - timeout expiry and nonblocking polls with the gate held, early wakeup,
   pre-triggered sticky cancellation, concurrent triggers, and trigger/wait
   startup races are covered;
@@ -19,7 +19,8 @@ This gate covers `std.sync.shutdown`:
 APIs. Controller naming avoids colliding with `std.signal.ShutdownSignal` in
 the compiler's global type namespace.
 
-Run the gate from the repository root:
+Run the gate from the repository root with a compiler and native runtime built
+from this checkout. Set `KEELC` if the compiler is outside `build/`.
 
 ```sh
 tests/dwu/048/run_tests.sh

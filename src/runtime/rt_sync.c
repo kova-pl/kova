@@ -1482,7 +1482,8 @@ void keel_shutdown_init(keel_shutdown_t* shutdown) {
 
 keel_shutdown_t* keel_shutdown_create(void) {
     keel_shutdown_t* shutdown = malloc(sizeof(*shutdown));
-    if (shutdown) keel_shutdown_init(shutdown);
+    if (!shutdown) keel_rt_fatal_trap("shutdown latch allocation failed");
+    keel_shutdown_init(shutdown);
     return shutdown;
 }
 

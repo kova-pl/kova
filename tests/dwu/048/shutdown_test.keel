@@ -342,11 +342,55 @@ fn test_timeout_after_registration_race() -> void {
     while monotonic_now_ns() < deadline {
         sleep_ms(reactor, 1)
     }
+    require("poll still sees late signal open after the deadline", !late.wait_timeout(0))
     require("late trigger wins", late.trigger())
 
     require("expired native wait sees early shutdown", early.wait_registered_until(deadline))
     require("expired native wait rejects late shutdown", !late.wait_registered_until(deadline))
     require("timed waiters unregister", early.waiter_count() == 0 && late.waiter_count() == 0)
+}
+
+fn test_shield_deadline_after_registration() -> void {
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let early = ShutdownController.create()
+    defer early.destroy()
+    let late = ShutdownController.create()
+    defer late.destroy()
+
+    match scope.spawn(move || {
+        require("early shielded waiter registers", early.begin_wait())
+        require("late shielded waiter registers", late.begin_wait())
+        require(
+            "shutdown before the shield is observable",
+            early.trigger() && early.wait_timeout(0),
+        )
+        with_cancel_shield[void](0, move || {
+            let caller_deadline = monotonic_now_ns() + 1000000000
+            require("late signal stays open at shield expiry", !late.wait_timeout(0))
+            require("shutdown after the shield deadline", late.trigger())
+            require(
+                "early shutdown beats an expired shield",
+                early.wait_registered_until(caller_deadline),
+            )
+            require(
+                "expired shield rejects late shutdown",
+                !late.wait_registered_until(caller_deadline),
+            )
+            require("closed fast path honors the shield deadline", !late.wait_timeout(1000))
+        },
+        )
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn shielded timed waiter", false) },
+    }
+    require("shielded timed waiter joins", scope.join() == 0)
+    require(
+        "shielded timed waiters unregister",
+        early.waiter_count() == 0 && late.waiter_count() == 0,
+    )
 }
 
 fn test_canceled_before_wait() -> void {
@@ -502,6 +546,7 @@ fn main() -> i64 {
     test_wait_timeout_with_gate_held(20)
     test_timeout_early_wakeup()
     test_timeout_after_registration_race()
+    test_shield_deadline_after_registration()
     test_canceled_after_registration()
     test_canceled_before_wait()
     test_startup_race()

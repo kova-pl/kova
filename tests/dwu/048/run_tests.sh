@@ -22,6 +22,13 @@ resolve_compiler() {
         return 0
     fi
 
+    for compiler in "$ROOT"/build/*/keelc; do
+        if [ -x "$compiler" ]; then
+            printf '%s\n' "$compiler"
+            return 0
+        fi
+    done
+
     if [ -x /Users/jihuayu/code/keel/build/keelc ]; then
         printf '%s\n' /Users/jihuayu/code/keel/build/keelc
         return 0
