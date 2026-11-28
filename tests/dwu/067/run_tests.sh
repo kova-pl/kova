@@ -38,12 +38,19 @@ cd "$root"
     "$root/std/fs/capability/capability.keel" \
     "$root/std/fs/mem/mem.keel" \
     "$here/main.keel" \
-    "$here/read_dir_copy.keel"
+    "$here/read_dir_copy.keel" \
+    "$here/mem_fs_copy.keel"
 "$compiler" check "$here/main.keel"
 if "$compiler" check "$here/read_dir_copy.keel" >"$scratch/read-dir-copy.log" 2>&1 ||
     ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `snapshot`' "$scratch/read-dir-copy.log"; then
     cat "$scratch/read-dir-copy.log" >&2
     printf 'expected the compiler to reject copying ReadDir\n' >&2
+    exit 1
+fi
+if "$compiler" check "$here/mem_fs_copy.keel" >"$scratch/mem-fs-copy.log" 2>&1 ||
+    ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `fs`' "$scratch/mem-fs-copy.log"; then
+    cat "$scratch/mem-fs-copy.log" >&2
+    printf 'expected the compiler to reject copying MemFs\n' >&2
     exit 1
 fi
 TMPDIR="$scratch" "$compiler" run "$here/main.keel" >"$scratch/stdout"

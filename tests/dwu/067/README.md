@@ -12,7 +12,7 @@ tests/dwu/067/run_tests.sh
 The runner uses `KEELC`, then `$ROOT/build/keelc`, then
 `/Users/jihuayu/code/keel/build/keelc`, then `keelc` on `PATH`. It checks the
 capability and backend formatting, checks the suite, verifies that `ReadDir`
-remains move-only, runs the suite in a private temporary directory, compares
+and `MemFs` are move-only, runs the suite in a private temporary directory, compares
 stdout, and reports `dirty_files=0` after a successful run. If the compiler
 advertises `--sanitize=mem`, the suite runs a second time with it enabled.
 
@@ -35,6 +35,9 @@ dirty_files=0
   offsets, per-handle access rights, closed handles, and invalid tokens
 - Confinement rejection for parent components, absolute paths, embedded NULs,
   wrong path styles, empty paths, and directory renames into descendants
-- Read-only and selectively advertised capability failures, object-safe
-  dispatch, issuer isolation, cross-kind tokens, invalid issuer IDs, and
-  allocation cleanup when a directory snapshot exceeds its bound
+- Read-only and selectively advertised capability failures, issuer isolation,
+  cross-kind tokens, invalid issuer IDs, and stale tokens after issuer reuse
+- Root tables, entry names, and file contents that survive temporary arenas,
+  plus snapshots that survive root teardown
+- Allocation cleanup for constructor failures and oversized snapshots,
+  and preservation of file contents and directory entries when `open` fails

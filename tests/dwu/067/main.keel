@@ -21,10 +21,15 @@ import std.fs.capability.{
     ReadDirBuilder,
 }
 import std.fs.mem.{MemFs}
+import std.mem.{ArenaMgr}
 import std.path.components.{PathView}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
 
 fn d067_options_create_rw() -> OpenOptions {
     return OpenOptions {
@@ -225,113 +230,110 @@ fn d067_expect_end(actual: Result[Option[DirEntry], FsError]) -> void {
     }
 }
 
-fn d067_write_text(
-    fs: MemFs,
-    file: File,
-    offset: u64,
-    text: String,
-) -> Result[i64, FsError] {
-    let data = ByteBuffer.from_str(text) catch |_| {
-        return Err(FsError.Io)
-    }
-    defer data.destroy()
-    return fs.write_at(file, offset, data)
-}
-
-fn d067_create_file(fs: MemFs, path: String, text: String) -> Result[void, FsError] {
-    let file = try fs.open(PathView.posix(path), d067_options_create_rw())
-    defer fs.close_file(file) catch |_| {}
-    if text != "" {
-        let _ = try d067_write_text(fs, file, 0, text)
-    }
-    return Ok(void)
-}
-
-fn d067_read_names(fs: dyn Fs, path: String, max_entries: i64) -> Result[String, FsError] {
-    let dir = try fs.open_dir(PathView.posix(path))
-    defer fs.close_dir(dir) catch |_| {}
-    let mut entries = try fs.read_dir(dir, max_entries)
-    defer entries.destroy()
-    let mut names = ""
-    while true {
-        let next = try entries.next()
-        match next {
-            Some(entry) => {
-                if names != "" {
-                    names = names ++ "|"
-                }
-                names = names ++ entry.name
-            },
-            None => { break },
+impl MemFs {
+    fn d067_write_text(self, file: File, offset: u64, text: String) -> Result[i64, FsError] {
+        let data = ByteBuffer.from_str(text) catch |_| {
+            return Err(FsError.Io)
         }
+        defer data.destroy()
+        return self.write_at(file, offset, data)
     }
-    return Ok(names)
-}
 
-fn d067_check_metadata(
-    fs: MemFs,
-    path: String,
-    kind: FileKind,
-    length: u64,
-    follow_symlinks: bool,
-) -> void {
-    let metadata = d067_expect_metadata(fs.metadata(PathView.posix(path), follow_symlinks))
-    assert_eq(metadata.kind, kind)
-    assert_eq(metadata.len, length)
-}
-
-fn d067_populate_read_dir(fs: MemFs, reverse: bool) -> Result[void, FsError] {
-    if reverse {
-        try fs.create_dir(PathView.posix("beta"))
-        try fs.create_dir(PathView.posix("sub"))
-        try d067_create_file(fs, "zeta.txt", "z")
-        try d067_create_file(fs, "middle.txt", "m")
-        try d067_create_file(fs, "alpha.txt", "a")
-        try d067_create_file(fs, "sub/entry.txt", "e")
-    } else {
-        try fs.create_dir(PathView.posix("sub"))
-        try fs.create_dir(PathView.posix("beta"))
-        try d067_create_file(fs, "zeta.txt", "z")
-        try d067_create_file(fs, "alpha.txt", "a")
-        try d067_create_file(fs, "middle.txt", "m")
-        try d067_create_file(fs, "sub/entry.txt", "e")
+    fn d067_create_file(self, path: String, text: String) -> Result[void, FsError] {
+        let file = try self.open(PathView.posix(path), d067_options_create_rw())
+        defer self.close_file(file) catch |_| {}
+        if text != "" {
+            let _ = try self.d067_write_text(file, 0, text)
+        }
+        return Ok(void)
     }
-    return Ok(void)
-}
 
-fn d067_check_read_dir_limit(fs: MemFs, dir: Dir) -> void {
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
-    d067_expect_error(fs.read_dir(dir, 0), FsError.LimitExceeded)
-    d067_expect_error(fs.read_dir(dir, 4), FsError.LimitExceeded)
-    assert_msg(
-        unsafe { keel_rt_audit_live_bytes() } == bytes &&
-        unsafe { keel_rt_audit_live_handles() } == handles,
-        "oversized snapshots left live allocations",
-    )
+    fn d067_read_names(self, path: String, max_entries: i64) -> Result[String, FsError] {
+        let dir = try self.open_dir(PathView.posix(path))
+        defer self.close_dir(dir) catch |_| {}
+        let mut entries = try self.read_dir(dir, max_entries)
+        defer entries.destroy()
+        let mut names = ""
+        while true {
+            let next = try entries.next()
+            match next {
+                Some(entry) => {
+                    if names != "" {
+                        names = names ++ "|"
+                    }
+                    names = names ++ entry.name
+                },
+                None => { break },
+            }
+        }
+        return Ok(names)
+    }
+
+    fn d067_check_metadata(
+        self,
+        path: String,
+        kind: FileKind,
+        length: u64,
+        follow_symlinks: bool,
+    ) -> void {
+        let metadata = d067_expect_metadata(self.metadata(PathView.posix(path), follow_symlinks))
+        assert_eq(metadata.kind, kind)
+        assert_eq(metadata.len, length)
+    }
+
+    fn d067_populate_read_dir(self, reverse: bool) -> Result[void, FsError] {
+        if reverse {
+            try self.create_dir(PathView.posix("beta"))
+            try self.create_dir(PathView.posix("sub"))
+            try self.d067_create_file("zeta.txt", "z")
+            try self.d067_create_file("middle.txt", "m")
+            try self.d067_create_file("alpha.txt", "a")
+            try self.d067_create_file("sub/entry.txt", "e")
+        } else {
+            try self.create_dir(PathView.posix("sub"))
+            try self.create_dir(PathView.posix("beta"))
+            try self.d067_create_file("zeta.txt", "z")
+            try self.d067_create_file("alpha.txt", "a")
+            try self.d067_create_file("middle.txt", "m")
+            try self.d067_create_file("sub/entry.txt", "e")
+        }
+        return Ok(void)
+    }
+
+    fn d067_check_read_dir_limit(self, dir: Dir) -> void {
+        let bytes = unsafe { keel_rt_audit_live_bytes() }
+        let handles = unsafe { keel_rt_audit_live_handles() }
+        d067_expect_error(self.read_dir(dir, 0), FsError.LimitExceeded)
+        d067_expect_error(self.read_dir(dir, 4), FsError.LimitExceeded)
+        assert_msg(
+            unsafe { keel_rt_audit_live_bytes() } == bytes &&
+            unsafe { keel_rt_audit_live_handles() } == handles,
+            "oversized snapshots left live allocations",
+        )
+    }
 }
 
 fn check_deterministic_read_dir() -> void {
     let mut first = d067_expect_mem(MemFs.create(60))
     defer first.destroy()
-    d067_expect_void(d067_populate_read_dir(first, false))
+    d067_expect_void(first.d067_populate_read_dir(false))
 
     let mut second = d067_expect_mem(MemFs.create(61))
     defer second.destroy()
-    d067_expect_void(d067_populate_read_dir(second, true))
+    d067_expect_void(second.d067_populate_read_dir(true))
 
     let expected = "alpha.txt|beta|middle.txt|sub|zeta.txt"
-    assert_eq(d067_expect_text(d067_read_names(first, ".", 5)), expected)
-    assert_eq(d067_expect_text(d067_read_names(second, ".", 5)), expected)
-    assert_eq(d067_expect_text(d067_read_names(first, "sub", 1)), "entry.txt")
-    assert_eq(d067_expect_text(d067_read_names(second, "sub", 1)), "entry.txt")
+    assert_eq(d067_expect_text(first.d067_read_names(".", 5)), expected)
+    assert_eq(d067_expect_text(second.d067_read_names(".", 5)), expected)
+    assert_eq(d067_expect_text(first.d067_read_names("sub", 1)), "entry.txt")
+    assert_eq(d067_expect_text(second.d067_read_names("sub", 1)), "entry.txt")
 
-    d067_expect_error(d067_read_names(first, ".", 4), FsError.LimitExceeded)
-    d067_expect_error(d067_read_names(first, ".", -1), FsError.InvalidOptions)
+    d067_expect_error(first.d067_read_names(".", 4), FsError.LimitExceeded)
+    d067_expect_error(first.d067_read_names(".", -1), FsError.InvalidOptions)
 
     let root = d067_expect_dir(first.open_dir(PathView.posix(".")))
     defer first.close_dir(root) catch |_| {}
-    d067_check_read_dir_limit(first, root)
+    first.d067_check_read_dir_limit(root)
 
     let mut snapshot = match first.read_dir(root, 5) {
         Ok(value) => value,
@@ -343,7 +345,7 @@ fn check_deterministic_read_dir() -> void {
     defer snapshot.destroy()
     assert_eq(snapshot.remaining(), 5)
 
-    d067_expect_void(d067_create_file(first, "aaa.txt", "n"))
+    d067_expect_void(first.d067_create_file("aaa.txt", "n"))
     assert_eq(d067_expect_entry(snapshot.next(), "alpha.txt").kind, FileKind.File)
     assert_eq(d067_expect_entry(snapshot.next(), "beta").kind, FileKind.Directory)
     assert_eq(d067_expect_entry(snapshot.next(), "middle.txt").kind, FileKind.File)
@@ -354,16 +356,16 @@ fn check_deterministic_read_dir() -> void {
     d067_expect_error(snapshot.next(), FsError.Closed)
     d067_expect_void(snapshot.close())
 
-    let six_names = d067_expect_text(d067_read_names(first, ".", 6))
+    let six_names = d067_expect_text(first.d067_read_names(".", 6))
     let expected_six = "aaa.txt|alpha.txt|beta|middle.txt|sub|zeta.txt"
     assert_eq(six_names, expected_six)
     d067_expect_void(first.remove_file(PathView.posix("middle.txt")))
-    let five_names = d067_expect_text(d067_read_names(first, ".", 5))
+    let five_names = d067_expect_text(first.d067_read_names(".", 5))
     let expected_five = "aaa.txt|alpha.txt|beta|sub|zeta.txt"
     assert_eq(five_names, expected_five)
 
     d067_expect_void(first.create_dir(PathView.posix("empty")))
-    assert_eq(d067_expect_text(d067_read_names(first, "empty", 0)), "")
+    assert_eq(d067_expect_text(first.d067_read_names("empty", 0)), "")
     d067_expect_void(first.close_dir(root))
     d067_expect_error(first.read_dir(root, 16), FsError.Closed)
     d067_expect_void(first.close_dir(root))
@@ -384,14 +386,14 @@ fn check_crud_and_rename() -> void {
 
     let stable = d067_expect_file(fs.open(PathView.posix("docs/a.txt"), d067_options_create_rw()))
     defer fs.close_file(stable) catch |_| {}
-    assert_eq(d067_expect_i64(d067_write_text(fs, stable, 0, "hello")), 5)
-    d067_check_metadata(fs, "docs/a.txt", FileKind.File, 5, false)
-    d067_check_metadata(fs, "docs", FileKind.Directory, 0, false)
-    d067_check_metadata(fs, ".", FileKind.Directory, 0, false)
+    assert_eq(d067_expect_i64(fs.d067_write_text(stable, 0, "hello")), 5)
+    fs.d067_check_metadata("docs/a.txt", FileKind.File, 5, false)
+    fs.d067_check_metadata("docs", FileKind.Directory, 0, false)
+    fs.d067_check_metadata(".", FileKind.Directory, 0, false)
     let exclusive = d067_expect_file(
         fs.open(PathView.posix("docs/new.txt"), OpenOptions.create_new()),
     )
-    d067_check_metadata(fs, "docs/new.txt", FileKind.File, 0, false)
+    fs.d067_check_metadata("docs/new.txt", FileKind.File, 0, false)
     d067_expect_void(fs.close_file(exclusive))
     d067_expect_void(fs.remove_file(PathView.posix("docs/new.txt")))
 
@@ -427,12 +429,12 @@ fn check_crud_and_rename() -> void {
         FsError.NotFound,
     )
     d067_expect_bytes_text(fs.read_at(stable, 0, 5), "hello")
-    assert_eq(d067_expect_i64(d067_write_text(fs, stable, 5, "!")), 1)
+    assert_eq(d067_expect_i64(fs.d067_write_text(stable, 5, "!")), 1)
     d067_expect_bytes_text(fs.read_at(stable, 0, 6), "hello!")
-    d067_check_metadata(fs, "src/moved.txt", FileKind.File, 6, false)
+    fs.d067_check_metadata("src/moved.txt", FileKind.File, 6, false)
 
     d067_expect_void(fs.rename(PathView.posix("src/moved.txt"), PathView.posix("src/renamed.txt")))
-    d067_expect_void(d067_create_file(fs, "src/taken.txt", "taken"))
+    d067_expect_void(fs.d067_create_file("src/taken.txt", "taken"))
     d067_expect_error(
         fs.rename(PathView.posix("src/renamed.txt"), PathView.posix("src/taken.txt")),
         FsError.AlreadyExists,
@@ -465,7 +467,7 @@ fn check_crud_and_rename() -> void {
     defer fs.close_dir(stale_dir) catch |_| {}
     d067_expect_void(fs.remove_dir(PathView.posix("reuse")))
     d067_expect_void(fs.create_dir(PathView.posix("reuse")))
-    d067_expect_void(d067_create_file(fs, "reuse/new.txt", "n"))
+    d067_expect_void(fs.d067_create_file("reuse/new.txt", "n"))
     let mut stale_entries = match fs.read_dir(stale_dir, 1) {
         Ok(value) => value,
         Err(_) => d067_empty_read_dir(),
@@ -473,7 +475,7 @@ fn check_crud_and_rename() -> void {
     defer stale_entries.destroy()
     d067_expect_end(stale_entries.next())
     d067_expect_void(stale_entries.close())
-    assert_eq(d067_expect_text(d067_read_names(fs, "reuse", 1)), "new.txt")
+    assert_eq(d067_expect_text(fs.d067_read_names("reuse", 1)), "new.txt")
     d067_expect_void(fs.remove_file(PathView.posix("reuse/new.txt")))
     d067_expect_void(fs.remove_dir(PathView.posix("reuse")))
 
@@ -490,7 +492,7 @@ fn check_positional_io() -> void {
         fs.open(PathView.posix("data.bin"), d067_options_create_rw()),
     )
     defer fs.close_file(file) catch |_| {}
-    assert_eq(d067_expect_i64(d067_write_text(fs, file, 0, "abcdef")), 6)
+    assert_eq(d067_expect_i64(fs.d067_write_text(file, 0, "abcdef")), 6)
     d067_expect_bytes_text(fs.read_at(file, 0, 3), "abc")
     d067_expect_bytes_text(fs.read_at(file, 0, 128), "abcdef")
     d067_expect_bytes_text(fs.read_at(file, 4, 2), "ef")
@@ -502,9 +504,9 @@ fn check_positional_io() -> void {
     assert_eq(past_end.len(), 0)
     d067_expect_error(fs.read_at(file, 0, -1), FsError.InvalidOptions)
 
-    assert_eq(d067_expect_i64(d067_write_text(fs, file, 2, "XY")), 2)
+    assert_eq(d067_expect_i64(fs.d067_write_text(file, 2, "XY")), 2)
     d067_expect_bytes_text(fs.read_at(file, 0, 32), "abXYef")
-    assert_eq(d067_expect_i64(d067_write_text(fs, file, 8, "Z")), 1)
+    assert_eq(d067_expect_i64(fs.d067_write_text(file, 8, "Z")), 1)
     let hole = d067_expect_bytes(fs.read_at(file, 0, 32))
     defer hole.destroy()
     assert_eq(hole.len(), 9)
@@ -531,15 +533,15 @@ fn check_positional_io() -> void {
     let truncate = d067_expect_file(
         fs.open(PathView.posix("data.bin"), d067_options_truncate_rw()),
     )
-    assert_eq(d067_expect_i64(d067_write_text(fs, truncate, 0, "abc")), 3)
+    assert_eq(d067_expect_i64(fs.d067_write_text(truncate, 0, "abc")), 3)
     d067_expect_void(fs.close_file(truncate))
-    d067_check_metadata(fs, "data.bin", FileKind.File, 3, false)
+    fs.d067_check_metadata("data.bin", FileKind.File, 3, false)
 
     let append = d067_expect_file(
         fs.open(PathView.posix("data.bin"), d067_options_append_write()),
     )
     assert_eq(d067_options_append_write().allows_positional_write(), true)
-    assert_eq(d067_expect_i64(d067_write_text(fs, append, 0, "Q")), 1)
+    assert_eq(d067_expect_i64(fs.d067_write_text(append, 0, "Q")), 1)
     d067_expect_void(fs.close_file(append))
     d067_expect_bytes_text(fs.read_at(file, 0, 8), "Qbc")
 
@@ -547,7 +549,7 @@ fn check_positional_io() -> void {
         fs.open(PathView.posix("data.bin"), OpenOptions.read_only()),
     )
     d067_expect_error(
-        d067_write_text(fs, read_only, 0, "x"),
+        fs.d067_write_text(read_only, 0, "x"),
         FsError.PermissionDenied,
     )
     d067_expect_void(fs.close_file(read_only))
@@ -556,7 +558,7 @@ fn check_positional_io() -> void {
         fs.open(PathView.posix("data.bin"), OpenOptions.write_only()),
     )
     d067_expect_error(fs.read_at(write_only, 0, 1), FsError.PermissionDenied)
-    assert_eq(d067_expect_i64(d067_write_text(fs, write_only, 1, "R")), 1)
+    assert_eq(d067_expect_i64(fs.d067_write_text(write_only, 1, "R")), 1)
     d067_expect_void(fs.close_file(write_only))
     d067_expect_bytes_text(fs.read_at(file, 0, 8), "QRc")
 
@@ -564,17 +566,17 @@ fn check_positional_io() -> void {
         fs.open(PathView.posix("retired.txt"), d067_options_create_rw()),
     )
     defer fs.close_file(retired) catch |_| {}
-    assert_eq(d067_expect_i64(d067_write_text(fs, retired, 0, "keep")), 4)
+    assert_eq(d067_expect_i64(fs.d067_write_text(retired, 0, "keep")), 4)
     d067_expect_void(fs.remove_file(PathView.posix("retired.txt")))
     d067_expect_error(
         fs.open(PathView.posix("retired.txt"), OpenOptions.read_only()),
         FsError.NotFound,
     )
     d067_expect_bytes_text(fs.read_at(retired, 0, 4), "keep")
-    assert_eq(d067_expect_i64(d067_write_text(fs, retired, 0, "K")), 1)
+    assert_eq(d067_expect_i64(fs.d067_write_text(retired, 0, "K")), 1)
     d067_expect_bytes_text(fs.read_at(retired, 0, 4), "Keep")
     d067_expect_void(fs.close_file(retired))
-    d067_expect_error(d067_write_text(fs, retired, 0, "x"), FsError.Closed)
+    d067_expect_error(fs.d067_write_text(retired, 0, "x"), FsError.Closed)
     d067_expect_error(fs.read_at(retired, 0, 1), FsError.Closed)
     d067_expect_error(fs.read_at(File.from_token(0), 0, 1), FsError.InvalidHandle)
 }
@@ -584,7 +586,7 @@ fn check_confinement_and_rename() -> void {
     defer fs.destroy()
     d067_expect_void(fs.create_dir(PathView.posix("docs")))
     d067_expect_void(fs.create_dir(PathView.posix("docs/child")))
-    d067_expect_void(d067_create_file(fs, "docs/child/file.txt", "safe"))
+    d067_expect_void(fs.d067_create_file("docs/child/file.txt", "safe"))
 
     let read = OpenOptions.read_only()
     d067_expect_error(fs.open(PathView.posix("../outside"), read), FsError.PathEscape)
@@ -635,7 +637,7 @@ fn check_confinement_and_rename() -> void {
     )
     let docs = d067_expect_dir(fs.open_dir(PathView.posix("docs")))
     d067_expect_void(fs.close_dir(docs))
-    d067_check_metadata(fs, "./docs//child/", FileKind.Directory, 0, true)
+    fs.d067_check_metadata("./docs//child/", FileKind.Directory, 0, true)
     d067_expect_bytes_text(
         fs.read_at(
             d067_expect_file(fs.open(PathView.posix("docs/./child//file.txt"), read)),
@@ -647,12 +649,12 @@ fn check_confinement_and_rename() -> void {
 
     d067_expect_void(fs.create_dir(PathView.posix("a")))
     d067_expect_void(fs.create_dir(PathView.posix("a//b")))
-    d067_check_metadata(fs, "a/b", FileKind.Directory, 0, false)
+    fs.d067_check_metadata("a/b", FileKind.Directory, 0, false)
     let child_dir = d067_expect_dir(fs.open_dir(PathView.posix("docs/child")))
     defer fs.close_dir(child_dir) catch |_| {}
     d067_expect_void(fs.rename(PathView.posix("docs/child"), PathView.posix("a/moved")))
-    d067_check_metadata(fs, "a/moved/file.txt", FileKind.File, 4, false)
-    assert_eq(d067_expect_text(d067_read_names(fs, "a/moved", 1)), "file.txt")
+    fs.d067_check_metadata("a/moved/file.txt", FileKind.File, 4, false)
+    assert_eq(d067_expect_text(fs.d067_read_names("a/moved", 1)), "file.txt")
     let mut moved_entries = match fs.read_dir(child_dir, 1) {
         Ok(value) => value,
         Err(_) => d067_empty_read_dir(),
@@ -662,7 +664,7 @@ fn check_confinement_and_rename() -> void {
     d067_expect_end(moved_entries.next())
     d067_expect_void(moved_entries.close())
     d067_expect_void(fs.rename(PathView.posix("a/moved"), PathView.posix("docs/child")))
-    d067_check_metadata(fs, "docs/child/file.txt", FileKind.File, 4, false)
+    fs.d067_check_metadata("docs/child/file.txt", FileKind.File, 4, false)
 }
 
 fn check_issuer_isolation() -> void {
@@ -684,8 +686,8 @@ fn check_issuer_isolation() -> void {
     defer other.close_file(other_file) catch |_| {}
     defer other.close_dir(other_dir) catch |_| {}
 
-    assert_eq(d067_expect_i64(d067_write_text(issuer, file, 0, "issuer")), 6)
-    assert_eq(d067_expect_i64(d067_write_text(other, other_file, 0, "other")), 5)
+    assert_eq(d067_expect_i64(issuer.d067_write_text(file, 0, "issuer")), 6)
+    assert_eq(d067_expect_i64(other.d067_write_text(other_file, 0, "other")), 5)
     assert_msg(file.token() != other_file.token(), "issuer handles must differ")
 
     let patch = d067_byte_buffer("x")
@@ -709,8 +711,8 @@ fn check_issuer_isolation() -> void {
 
     d067_expect_bytes_text(issuer.read_at(file, 0, 6), "issuer")
     d067_expect_bytes_text(other.read_at(other_file, 0, 5), "other")
-    assert_eq(d067_expect_text(d067_read_names(issuer, ".", 1)), "issuer.txt")
-    assert_eq(d067_expect_text(d067_read_names(other, ".", 1)), "other.txt")
+    assert_eq(d067_expect_text(issuer.d067_read_names(".", 1)), "issuer.txt")
+    assert_eq(d067_expect_text(other.d067_read_names(".", 1)), "other.txt")
 
     d067_expect_void(issuer.close_file(file))
     d067_expect_void(other.close_file(other_file))
@@ -753,8 +755,8 @@ fn check_capability_behavior() -> void {
         read_only.read_at(File.from_token(1), 0, 1),
         FsError.InvalidHandle,
     )
-    assert_eq(d067_expect_text(d067_read_names(read_only, ".", 0)), "")
-    d067_check_metadata(read_only, ".", FileKind.Directory, 0, false)
+    assert_eq(d067_expect_text(read_only.d067_read_names(".", 0)), "")
+    read_only.d067_check_metadata(".", FileKind.Directory, 0, false)
     let read_dir = d067_expect_dir(read_only.open_dir(PathView.posix(".")))
     d067_expect_void(read_only.sync_dir(read_dir))
     d067_expect_void(read_only.close_dir(read_dir))
@@ -811,6 +813,170 @@ fn check_capability_behavior() -> void {
     )
 }
 
+fn check_reused_issuer() -> void {
+    let original = d067_expect_mem(MemFs.create(42))
+    let stale_file = d067_expect_file(
+        original.open(PathView.posix("original"), OpenOptions.create_new()),
+    )
+    let stale_dir = d067_expect_dir(original.open_dir(PathView.posix(".")))
+    original.close()
+
+    let replacement = d067_expect_mem(MemFs.create(42))
+    defer replacement.destroy()
+    let file = d067_expect_file(
+        replacement.open(PathView.posix("replacement"), d067_options_create_rw()),
+    )
+    let dir = d067_expect_dir(replacement.open_dir(PathView.posix(".")))
+    d067_expect_error(replacement.read_at(stale_file, 0, 1), FsError.InvalidHandle)
+    d067_expect_error(replacement.close_file(stale_file), FsError.InvalidHandle)
+    d067_expect_error(replacement.read_dir(stale_dir, 1), FsError.InvalidHandle)
+    d067_expect_error(replacement.close_dir(stale_dir), FsError.InvalidHandle)
+    d067_expect_bytes_text(replacement.read_at(file, 0, 1), "")
+    d067_expect_void(replacement.sync_dir(dir))
+    d067_expect_void(replacement.close_file(file))
+    d067_expect_void(replacement.close_dir(dir))
+}
+
+fn check_arena_independent_storage() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let fs = d067_expect_mem(MemFs.create(71))
+    let arena = ArenaMgr.create(65536)
+    let mut file = File.from_token(-1)
+    let mut dir = Dir.from_token(-1)
+    with (mem: arena) {
+        let parent = "directory-created-in-scratch-" ++ "arena"
+        d067_expect_void(fs.create_dir(PathView.posix(parent)))
+        dir = d067_expect_dir(fs.open_dir(PathView.posix(parent)))
+        let path = parent ++ "/original-filename-in-scratch-arena"
+        file = d067_expect_file(fs.open(PathView.posix(path), d067_options_create_rw()))
+        let payload = "file contents grown past inline buffer capacity"
+        assert_eq(d067_expect_i64(fs.d067_write_text(file, 0, payload)), 47)
+        let target = parent ++ "/renamed-filename-in-scratch-arena"
+        d067_expect_void(fs.rename(PathView.posix(path), PathView.posix(target)))
+    }
+    arena.destroy()
+
+    d067_expect_bytes_text(fs.read_at(file, 0, 4), "file")
+    let mut snapshot = match fs.read_dir(dir, 1) {
+        Ok(value) => value,
+        Err(_) => d067_empty_read_dir(),
+    }
+    let reopened = d067_expect_file(fs.open(
+        PathView.posix("directory-created-in-scratch-arena/renamed-filename-in-scratch-arena"),
+        OpenOptions.read_only(),
+    ))
+    d067_expect_bytes_text(fs.read_at(reopened, 5, 8), "contents")
+    d067_expect_void(fs.close_file(reopened))
+    d067_expect_void(fs.close_file(file))
+    d067_expect_void(fs.close_dir(dir))
+    fs.destroy()
+
+    d067_expect_entry(snapshot.next(), "renamed-filename-in-scratch-arena")
+    d067_expect_end(snapshot.next())
+    snapshot.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    let construction_arena = ArenaMgr.create(65536)
+    let scoped_fs = with (mem: construction_arena) {
+        d067_expect_mem(MemFs.create(72))
+    }
+    construction_arena.destroy()
+    let root = d067_expect_dir(scoped_fs.open_dir(PathView.posix(".")))
+    d067_expect_void(scoped_fs.close_dir(root))
+    scoped_fs.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn check_constructor_allocation_failures() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let attempts = unsafe { keel_rt_audit_alloc_total() }
+    let fs = d067_expect_mem(MemFs.create(73))
+    let allocations = unsafe { keel_rt_audit_alloc_total() } - attempts
+    fs.destroy()
+    assert_msg(allocations >= 4, "expected audited allocations for root tables")
+
+    let mut allowed = 0
+    while allowed < allocations {
+        unsafe { keel_rt_audit_oom_arm(allowed) }
+        let result = MemFs.create(73)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Ok(_) => {
+                assert_msg(false, "constructor unexpectedly succeeded after an allocation failure")
+            },
+            Err(error) => {
+                assert_msg(
+                    error == FsError.LimitExceeded || error == FsError.Io,
+                    "unexpected constructor allocation error",
+                )
+            },
+        }
+        assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+        allowed += 1
+    }
+}
+
+fn check_failed_truncate_keeps_contents() -> void {
+    let fs = d067_expect_mem(MemFs.create(74))
+    defer fs.destroy()
+    let path = PathView.posix("original")
+    let original = d067_expect_file(fs.open(path, d067_options_create_rw()))
+    defer fs.close_file(original) catch |_| {}
+    assert_eq(d067_expect_i64(fs.d067_write_text(original, 0, "keep")), 4)
+
+    // The first handle filled the initial capacity. The next open needs
+    // to grow the table before truncating.
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let truncate = fs.open(path, d067_options_truncate_rw())
+    unsafe { keel_rt_audit_oom_disarm() }
+    d067_expect_error(move truncate, FsError.LimitExceeded)
+    d067_expect_bytes_text(fs.read_at(original, 0, 4), "keep")
+
+    let truncated = d067_expect_file(fs.open(path, d067_options_truncate_rw()))
+    d067_expect_void(fs.close_file(truncated))
+    d067_expect_bytes_text(fs.read_at(original, 0, 4), "")
+}
+
+fn check_create_allocation_failure(allowed: i64) -> bool {
+    let fs = d067_expect_mem(MemFs.create(75))
+    defer fs.destroy()
+    let path = PathView.posix("new-file")
+    unsafe { keel_rt_audit_oom_arm(allowed) }
+    let result = fs.open(path, OpenOptions.create_new())
+    unsafe { keel_rt_audit_oom_disarm() }
+    match result {
+        Ok(file) => {
+            d067_expect_void(fs.close_file(file))
+            assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+            return false
+        },
+        Err(error) => {
+            assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+            assert_msg(
+                error == FsError.LimitExceeded || error == FsError.Io,
+                "unexpected create allocation error",
+            )
+        },
+    }
+    d067_expect_error(fs.metadata(path, false), FsError.NotFound)
+    let created = d067_expect_file(fs.open(path, OpenOptions.create_new()))
+    d067_expect_void(fs.close_file(created))
+    return true
+}
+
+fn check_failed_create_leaves_no_entry() -> void {
+    let mut allowed = 0
+    while check_create_allocation_failure(allowed) {
+        allowed += 1
+    }
+    assert_msg(allowed > 0, "expected to inject a create allocation failure")
+}
+
 fn check_destroy_releases_allocations() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
@@ -818,7 +984,7 @@ fn check_destroy_releases_allocations() -> void {
     let file = d067_expect_file(
         fs.open(PathView.posix("data.txt"), d067_options_create_rw()),
     )
-    assert_eq(d067_expect_i64(d067_write_text(fs, file, 0, "payload")), 7)
+    assert_eq(d067_expect_i64(fs.d067_write_text(file, 0, "payload")), 7)
     let dir = d067_expect_dir(fs.open_dir(PathView.posix(".")))
     let mut snapshot = match fs.read_dir(dir, 1) {
         Ok(value) => value,
@@ -838,6 +1004,11 @@ fn main() -> i64 {
     check_confinement_and_rename()
     check_issuer_isolation()
     check_capability_behavior()
+    check_reused_issuer()
+    check_arena_independent_storage()
+    check_constructor_allocation_failures()
+    check_failed_truncate_keeps_contents()
+    check_failed_create_leaves_no_entry()
     check_destroy_releases_allocations()
     println("dwu-067 deterministic mem fs PASS")
     return 0
