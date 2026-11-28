@@ -12,6 +12,7 @@ from scripts.obs_hunt.vc_backends import (
     aggregate_exit_code,
     check_vc,
     emit_smtlib2,
+    emit_why3,
     loads_json_strict,
     result_exit_code,
     run_z3,
@@ -126,6 +127,35 @@ class VCSchemaTests(unittest.TestCase):
         statuses.append({"status": "error"})
         self.assertEqual(aggregate_exit_code(statuses), 3)
 
+    def test_prelude_adds_rfc12_bounds_without_losing_interfaces(self):
+        prelude = (
+            Path(__file__).resolve().parents[2]
+            / "std"
+            / "verify"
+            / "keel_prelude.mlw"
+        ).read_text(encoding="utf-8")
+        self.assertIn("module KeelPrelude", prelude)
+        self.assertIn("val slice_get", prelude)
+        self.assertIn("val slot_remove", prelude)
+        self.assertIn("module Rfc12Bounds", prelude)
+        self.assertIn("predicate in_bounds (i len: int)", prelude)
+        self.assertIn("predicate in_slice (lo hi len: int)", prelude)
+        self.assertIn("0 <= i /\\ i < len", prelude)
+        self.assertIn("0 <= lo /\\ lo <= hi /\\ hi <= len", prelude)
+
+    def test_why3_emitter_binds_symbols_and_emits_implication(self):
+        text = emit_why3(base_vc())
+        self.assertTrue(text.startswith("(* RFC-0012 VCV1 Why3 goal:"))
+        self.assertIn("module Rfc12Vc_index_guard", text)
+        self.assertIn("use int.Int", text)
+        self.assertIn("predicate in_bounds (i len: int)", text)
+        self.assertIn("predicate in_slice (lo hi len: int)", text)
+        self.assertIn("forall i: int, len: int.", text)
+        self.assertIn("(in_bounds i len)", text)
+        self.assertIn("->", text)
+        self.assertIn("(i < len)", text)
+        self.assertTrue(text.rstrip().endswith("end"))
+
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class Z3BackendTests(unittest.TestCase):
@@ -159,6 +189,9 @@ class Z3BackendTests(unittest.TestCase):
             self.assertIn(check["status"], {"sat", "unsat"})
         manifest = out / result["evidence"]["manifest"]
         self.assertTrue(manifest.is_file())
+        why3_goal = out / result["evidence"]["why3"]["path"]
+        self.assertTrue(why3_goal.is_file())
+        self.assertIn("goal vc_index_guard:", why3_goal.read_text(encoding="utf-8"))
 
     def test_countermodel_at_inclusive_upper_bound(self):
         vc = base_vc(

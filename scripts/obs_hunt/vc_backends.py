@@ -90,6 +90,52 @@ _SMT_RESERVED_NAMES = frozenset(
         "rfc12_in_slice",
     }
 )
+_WHY3_SIMPLE_NAME_RE = re.compile(r"[a-z_][A-Za-z0-9_']*\Z")
+_WHY3_RESERVED_NAMES = frozenset(
+    {
+        "as",
+        "axiom",
+        "bool",
+        "by",
+        "div",
+        "else",
+        "end",
+        "ensures",
+        "epsilon",
+        "exists",
+        "false",
+        "forall",
+        "function",
+        "ghost",
+        "goal",
+        "if",
+        "in",
+        "int",
+        "invariant",
+        "lemma",
+        "let",
+        "match",
+        "module",
+        "not",
+        "old",
+        "predicate",
+        "private",
+        "pure",
+        "raises",
+        "reads",
+        "requires",
+        "result",
+        "then",
+        "true",
+        "type",
+        "use",
+        "val",
+        "variant",
+        "writes",
+        "in_bounds",
+        "in_slice",
+    }
+)
 
 _VC_KEYS = frozenset(
     {
@@ -905,6 +951,205 @@ def emit_smtlib2(
     return "\n".join(lines)
 
 
+def _why3_symbol_map(vc: ValidatedVC) -> dict[str, str]:
+    result: dict[str, str] = {}
+    used: set[str] = set()
+    for index, name in enumerate(vc.symbols):
+        if (
+            _WHY3_SIMPLE_NAME_RE.fullmatch(name)
+            and name not in _WHY3_RESERVED_NAMES
+            and name not in used
+        ):
+            candidate = name
+        else:
+            candidate = f"rfc12_symbol_{index}"
+        while candidate in used:
+            candidate = f"{candidate}_x"
+        used.add(candidate)
+        result[name] = candidate
+    return result
+
+
+def _why3_int(value: int) -> str:
+    if value >= 0:
+        return str(value)
+    return f"(0 - {abs(value)})"
+
+
+def _emit_why3_expr(expr: Expr, symbols: Mapping[str, str]) -> str:
+    op = expr[0]
+    if op == "v":
+        return symbols[expr[1]]
+    if op == "int":
+        return _why3_int(int(expr[1], 10))
+    if op == "bool":
+        return "true" if expr[1] else "false"
+    if op == "not":
+        return f"(not {_emit_why3_expr(expr[1], symbols)})"
+    if op == "ite":
+        return (
+            f"(if {_emit_why3_expr(expr[1], symbols)} "
+            f"then {_emit_why3_expr(expr[2], symbols)} "
+            f"else {_emit_why3_expr(expr[3], symbols)})"
+        )
+    if op == "mul_const":
+        coefficient = int(expr[1])
+        operand = _emit_why3_expr(expr[2], symbols)
+        if coefficient == 1:
+            return operand
+        if coefficient == 0:
+            return "0"
+        return f"({_why3_int(coefficient)} * {operand})"
+    if op == "and":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} /\\ "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "or":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} \\/ "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "implies":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} -> "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "eq":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} = "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "lt":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} < "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "le":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} <= "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "add":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} + "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "sub":
+        return (
+            f"({_emit_why3_expr(expr[1], symbols)} - "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "in_bounds":
+        return (
+            f"(in_bounds {_emit_why3_expr(expr[1], symbols)} "
+            f"{_emit_why3_expr(expr[2], symbols)})"
+        )
+    if op == "in_slice":
+        return (
+            f"(in_slice {_emit_why3_expr(expr[1], symbols)} "
+            f"{_emit_why3_expr(expr[2], symbols)} "
+            f"{_emit_why3_expr(expr[3], symbols)})"
+        )
+    raise AssertionError(f"validated expression has unknown operator {op!r}")
+
+
+def _why3_identifier_fragment(value: str, fallback: str) -> str:
+    fragment = re.sub(r"[^A-Za-z0-9_]+", "_", value).strip("_")
+    if not fragment:
+        fragment = fallback
+    if fragment[0].isdigit():
+        fragment = f"x_{fragment}"
+    if len(fragment) > 72:
+        fragment = fragment[:56] + "_" + _sha256(value)[:12]
+    return fragment
+
+
+def emit_why3(
+    vc: ValidatedVC | Mapping[str, Any],
+    *,
+    module_name: str | None = None,
+    goal_name: str | None = None,
+) -> str:
+    """Emit a self-contained Why3 ``.mlw`` goal for ``A => G``."""
+
+    checked = _as_validated_vc(vc)
+    default_module = (
+        "Rfc12Vc_"
+        + _why3_identifier_fragment(checked.id, "vc").replace(
+            "-", "_"
+        )
+    )
+    module = module_name or default_module
+    if re.fullmatch(r"[A-Z][A-Za-z0-9_']*\Z", module) is None:
+        raise ValueError(f"invalid Why3 module name {module!r}")
+    goal = goal_name or (
+        "vc_" + _why3_identifier_fragment(checked.id, "goal").lower()
+    )
+    if re.fullmatch(r"[a-z_][A-Za-z0-9_']*\Z", goal) is None:
+        raise ValueError(f"invalid Why3 goal name {goal!r}")
+
+    symbol_map = _why3_symbol_map(checked)
+    premise_exprs = [
+        _emit_why3_expr(premise.expr, symbol_map)
+        for premise in checked.premises
+    ]
+    goal_expr = _emit_why3_expr(checked.goal, symbol_map)
+    safe_vc_id = checked.id.replace("*)", "* )").replace("\n", " ")
+
+    lines = [
+        f"(* RFC-0012 VCV1 Why3 goal: {safe_vc_id} *)",
+        f"module {module}",
+        "  use int.Int",
+        "",
+        "  predicate in_bounds (i len: int) =",
+        "    0 <= i /\\ i < len",
+        "",
+        "  predicate in_slice (lo hi len: int) =",
+        "    0 <= lo /\\ lo <= hi /\\ hi <= len",
+        "",
+        f"  goal {goal}:",
+    ]
+
+    if symbol_map:
+        binders = ", ".join(
+            f"{why3_name}: {'int' if sort == 'Int' else 'bool'}"
+            for (_, sort), why3_name in zip(
+                checked.symbols.items(), symbol_map.values()
+            )
+        )
+        lines.append(f"    forall {binders}.")
+        indent = "      "
+    else:
+        indent = "    "
+
+    if premise_exprs:
+        lines.append(f"{indent}({premise_exprs[0]})")
+        for premise in premise_exprs[1:]:
+            lines.append(f"{indent}/\\ ({premise})")
+        lines.append(f"{indent}->")
+    else:
+        lines.append(f"{indent}true ->")
+    lines.append(f"{indent}({goal_expr})")
+    lines.append("end")
+    lines.append("")
+    return "\n".join(lines)
+
+
+emit_mlw = emit_why3
+
+
+def write_why3(
+    vc: ValidatedVC | Mapping[str, Any],
+    path: str | Path,
+) -> Path:
+    checked = _as_validated_vc(vc)
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(emit_why3(checked), encoding="utf-8")
+    return destination
+
+
 def _coerce_text(value: Any) -> str:
     if value is None:
         return ""
@@ -1126,6 +1371,7 @@ class _ArtifactStore:
         self.queries: dict[str, dict[str, str]] = {}
         self.transcripts: dict[str, dict[str, str]] = {}
         self.vc_file: str | None = None
+        self.why3: dict[str, Any] | None = None
 
     def relative(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
@@ -1141,6 +1387,17 @@ class _ArtifactStore:
         path.write_text(text + "\n", encoding="utf-8")
         self.vc_file = self.relative(path)
         return self.vc_file
+
+    def write_why3_goal(self, vc: ValidatedVC) -> dict[str, Any]:
+        text = emit_why3(vc)
+        path = self.vc_dir / "goal.mlw"
+        path.write_text(text, encoding="utf-8")
+        self.why3 = {
+            "path": self.relative(path),
+            "sha256": _sha256(text),
+            "emitter": "rfc12-why3-mlw-v1",
+        }
+        return self.why3
 
     def record_query(self, label: str, script: str) -> str:
         path = self.vc_dir / f"{_safe_path_component(label)}.smt2"
@@ -1624,6 +1881,8 @@ def _finalize_result(
 ) -> dict[str, Any]:
     evidence["queries"] = dict(store.queries)
     evidence["transcripts"] = dict(store.transcripts)
+    if store.why3 is not None:
+        evidence["why3"] = dict(store.why3)
     manifest = {
         "version": 1,
         "vc_id": vc.id,
@@ -1635,6 +1894,7 @@ def _finalize_result(
         "vc": store.vc_file,
         "queries": dict(store.queries),
         "transcripts": dict(store.transcripts),
+        "why3": dict(store.why3) if store.why3 is not None else None,
         "solver": dict(tools["z3"]),
         "tools": {name: dict(info) for name, info in tools.items()},
     }
@@ -1700,6 +1960,7 @@ def check_vc(
     root = root.resolve()
     store = _ArtifactStore(root, checked.id)
     store.write_vc(checked)
+    store.write_why3_goal(checked)
 
     tool_map: Mapping[str, Mapping[str, Any]]
     if tools is None:
@@ -1707,6 +1968,7 @@ def check_vc(
     else:
         tool_map = tools
     evidence = _base_backend_evidence(checked, store, tool_map, timeout)
+    evidence["why3"] = dict(store.why3 or {})
 
     if checked.normalized_profile not in SUPPORTED_PROFILES:
         return _finalize_result(
