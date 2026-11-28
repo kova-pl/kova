@@ -576,6 +576,7 @@ add_custom_target(keelc ALL
     VERBATIM
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
@@ -588,6 +589,9 @@ install(DIRECTORY x/ DESTINATION x)
 
 # Tests
 enable_testing()
+add_test(NAME keelc_emit_analysis_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_emit_analysis.py"
+            "${_keel_public_exe}")
 
 option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and their tests" OFF)
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)

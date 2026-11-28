@@ -24,6 +24,7 @@ import native_select
 import const_generics
 import dyn_traits
 import sema_json
+import analysis_export
 import ui_view_hir
 import ui_state_snap
 import syntax
@@ -338,6 +339,8 @@ struct CliOptions {
     output: String,
     kir_path: String,
     view_hir_path: String,
+    analysis_path: String,
+    analysis_filter: String,
     object_path: String,
     header_path: String,
     global_cache_dir: String,
@@ -401,6 +404,8 @@ fn print_usage() {
     println("  fmt   [file|dir] [--check] [--stdin]")
     println("  doc   [file|dir] [--html] [-o <path|dir>] [--json]")
     println("  --emit-view-hir writes one ViewHIR v1 JSON object per line")
+    println("  --emit-analysis=<path> writes keel.analysis.v1 from check, build, or keelc <entry>")
+    println("  --analysis-filter=<name> selects an annotation or package prefix")
     println("  lint  [file|dir|./...] [--fix] [--format=json]")
     println("  tidy  [project_dir] [--check] [--format=json]")
     println("  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]")
@@ -489,6 +494,7 @@ fn cli_record_option(buf: i64, value: String) -> bool {
 fn default_cli_options(argc: i64) -> CliOptions {
     return CliOptions {
         input: "", output: "", kir_path: "", view_hir_path: "", object_path: "", header_path: "",
+        analysis_path: "", analysis_filter: "",
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
@@ -504,10 +510,10 @@ fn default_cli_options(argc: i64) -> CliOptions {
     }
 }
 
-fn parse_cli(argc: i64, command: String) -> CliOptions {
+fn parse_cli(argc: i64, command: String, first: i64) -> CliOptions {
     let mut opts: CliOptions = default_cli_options(argc)
     let mut release: bool = false
-    let mut i: i64 = 2
+    let mut i: i64 = first
     while i < argc {
         let arg: String = unsafe { keel_argv(i) }
         if str_eq(arg, "--") && str_eq(command, "run") {
@@ -529,6 +535,18 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         } else if str_starts_with(arg, "--emit-view-hir=") {
             opts.view_hir_path = option_value(arg, 16)
             opts.valid = !str_eq(opts.view_hir_path, "")
+        } else if str_starts_with(arg, "--emit-analysis=") {
+            opts.analysis_path = option_value(arg, 16)
+            if str_eq(opts.analysis_path, "") {
+                opts.valid = false
+                return opts
+            }
+        } else if str_starts_with(arg, "--analysis-filter=") {
+            opts.analysis_filter = option_value(arg, 18)
+            if str_eq(opts.analysis_filter, "") {
+                opts.valid = false
+                return opts
+            }
         } else if str_starts_with(arg, "--keep-obj=") && str_len(arg) > 11 {
             opts.object_path = option_value(arg, 11)
         } else if str_starts_with(arg, "--global-cache-dir=") && str_len(arg) > 19 {
@@ -685,6 +703,7 @@ fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
     return str_eq(command, "build") && str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
         !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") &&
         !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm && str_eq(opts.view_hir_path, "") &&
+        str_eq(opts.analysis_path, "") &&
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
 
@@ -713,6 +732,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     let st: CompilerState = st_new(testing)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
+    if !str_eq(opts.analysis_path, "") {
+        write_state_cell(st.analysis_site_index, sym_index_new())
+    }
     if !str_eq(opts.view_hir_path, "") {
         write_state_cell(st.ui_source_index, sym_index_new())
         write_state_cell(st.ui_source_spans, ivec_new())
@@ -738,6 +760,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     let catalog = if opts.syntax_only { ui_state_empty_catalog() } else { ui_state_catalog(st) }
     if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.view_hir_path, "") {
         if !emit_ui_view_hir(st, kir, opts.view_hir_path, catalog) { kir = "" }
+    }
+    if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
+        if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
     }
     let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
     if error_count(st) != 0 && cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2 {
@@ -1000,10 +1025,19 @@ fn stage1_format_available() -> i64 {
     return 1
 }
 
-fn dispatch_compiler(argc: i64, command: String) -> i64 {
-    let opts: CliOptions = parse_cli(argc, command)
+fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
+    let opts: CliOptions = parse_cli(argc, command, first)
     if !opts.valid {
         print_usage()
+        return 2
+    }
+    if !str_eq(opts.analysis_filter, "") && str_eq(opts.analysis_path, "") {
+        cli_error("--analysis-filter requires --emit-analysis")
+        return 2
+    }
+    if !str_eq(opts.analysis_path, "") && (opts.syntax_only ||
+        (!str_eq(command, "check") && !str_eq(command, "build"))) {
+        cli_error("--emit-analysis requires check or build with typed input")
         return 2
     }
     if !str_eq(opts.probe, "") && opts.opt_level != 0 {
@@ -1081,6 +1115,11 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         }
     }
     let count: i64 = unsafe { keel_host_project_input_count(project) }
+    if !str_eq(opts.analysis_path, "") && count != 1 {
+        unsafe { keel_host_close_project(project) }
+        cli_error("--emit-analysis requires one checked input")
+        return 2
+    }
     if !str_eq(opts.view_hir_path, "") && (opts.syntax_only || count != 1) {
         unsafe { keel_host_close_project(project) }
         cli_error("--emit-view-hir requires one checked input")
@@ -1110,6 +1149,8 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     return result
 }
 
+fn stage1_version() -> String { return "0.2.0" }
+
 fn main() -> i64 {
     let argc: i64 = unsafe { keel_argc() }
     if argc < 2 {
@@ -1122,7 +1163,7 @@ fn main() -> i64 {
     unsafe { keel_host_register_stage1_analyzer(0) }
     let command: String = unsafe { keel_argv(1) }
     if str_eq(command, "--version") {
-        println("keelc 0.2.0 (stage1 self-hosted)")
+        println("keelc " ++ stage1_version() ++ " (stage1 self-hosted)")
         return 0
     }
     if str_eq(command, "--help") || str_eq(command, "-h") || str_eq(command, "help") {
@@ -1137,7 +1178,11 @@ fn main() -> i64 {
     }
     if str_eq(command, "check") || str_eq(command, "build") || str_eq(command, "run") ||
         str_eq(command, "test") || str_eq(command, "emit-header") {
-        return dispatch_compiler(argc, command)
+        return dispatch_compiler(argc, command, 2)
+    }
+    if source_has_extension(command, ".keel") || str_starts_with(command, "--emit-analysis=") ||
+        str_starts_with(command, "--analysis-filter=") {
+        return dispatch_compiler(argc, "build", 1)
     }
     if str_eq(command, "init") || str_eq(command, "fetch") || str_eq(command, "bindgen") ||
         str_eq(command, "fmt") || str_eq(command, "lint") || str_eq(command, "doc") ||

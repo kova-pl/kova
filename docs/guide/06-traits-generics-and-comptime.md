@@ -154,6 +154,8 @@ Keel 将所有语义修饰（`@pure`、`@no_alloc`、`@no_suspend`、`@effects_o
 1. **`std.meta.fields[T]()` 仅反射显式 `comptime T` 的 `pub` 字段**：修改结构体私有字段绝不会导致跨包下游重新编译；
 2. **严禁篡改目标函数体、严禁隐式切点织入（Pointcut）与运行期动态代理**：你在源码里看到的业务函数体永远是 100% 真实的控制流！
 
+`std.meta.size_of[T]()` 和 `std.meta.align_of[T]()` 返回编译目标的布局字节数，支持具体化后的泛型类型。字段描述符提供 `offset_bytes`、`size_bytes`、`align_bytes` 和 `has_default`。在 `comptime fn` 中可先检查 `f.has_default`，再用 `f.default_value` 获取字段类型的编译期默认值。
+
 ```keel
 package orm.demo
 
