@@ -346,8 +346,7 @@ fn cli_fmt(args: i64, trace: DriverTrace) -> i64 {
 fn cli_manifest_directory(path: String) -> String {
     let mut current = if driver_file_kind(path) == 2 { path } else { path_dirname(path) }
     while !str_eq(current, "") {
-        if driver_file_kind(path_join(current, "kovar.mod")) == 1 ||
-            driver_file_kind(path_join(current, "keel.mod")) == 1 { return current }
+        if !str_eq(gov_project_manifest(current), "") { return current }
         let parent = path_dirname(current)
         if str_eq(parent, current) { break }
         current = parent
@@ -669,6 +668,25 @@ fn cli_stage_project(root: String, base: String, seen: i64) -> bool {
     return cli_stage_dependencies(root, document, base, seen)
 }
 
+fn cli_stage_workspace(root: String, base: String, seen: i64) -> bool {
+    let workspace = gov_workspace_root(root)
+    if str_eq(workspace, "") { return true }
+    let findings = svec_new()
+    let members = gov_workspace_members(workspace, findings)
+    if gov_report_if_failed(findings) { return false }
+    let paths = svec_new()
+    let mut i = 0
+    while i < svec_len(members) {
+        let member = svec_get(members, i)
+        i += 1
+        if !cli_stage_project(member, base, seen) { return false }
+        let relative = if str_eq(member, workspace) { "." } else { path_relative(workspace, member) }
+        let _path = svec_push(paths, driver_quote(relative))
+    }
+    let output = path_join(cli_projection(base, workspace), "keel.work")
+    return unsafe { keel_write_file(output, "{members: [" ++ driver_join(paths, ", ") ++ "]}\n") } == 0
+}
+
 struct CliBuildOverlay {
     paths: i64,
     contents: i64,
@@ -779,16 +797,18 @@ fn cli_canonical_project(command: String, args: i64, path: String, root: String,
     if str_eq(document, "") { return driver_cli_error("invalid manifest " ++ policy_path, 1) }
     gov_module(document, policy_path, findings)
     if gov_report_if_failed(findings) { return 1 }
-    if str_eq(driver_env("KEEL_LOCAL_CACHE_DIR"), "") {
+    let use_project_cache = str_eq(driver_env("KEEL_LOCAL_CACHE_DIR"), "")
+    if use_project_cache {
         unsafe { keel_rt_set_env("KEEL_LOCAL_CACHE_DIR", path_join(root, ".kovar-cache")) }
     }
+    defer { if use_project_cache { unsafe { keel_rt_set_env("KEEL_LOCAL_CACHE_DIR", "") } } }
     let base = unsafe { keel_make_temp_dir("kovar-bridge-") }
     if str_eq(base, "") { return driver_cli_error("cannot create Bridge scratch directory", 1) }
     defer cli_remove_tree(base)
     let scratch = cli_projection(base, root)
     let name = driver_json_string(document, "name")
     let roots = svec_new()
-    if !cli_stage_project(root, base, roots) {
+    if !cli_stage_project(root, base, roots) || (str_eq(command, "tidy") && !cli_stage_workspace(root, base, roots)) {
         return driver_cli_error("cannot prepare Bridge project or path dependencies for " ++ root, 1)
     }
     let lock = path_join(root, "kovar.lock")
@@ -851,6 +871,53 @@ fn cli_direct_source(command: String, args: i64, path: String, position: i64, tr
     return cli_phase(trace, command, program, cli_replace_input(args, position, copy), "")
 }
 
+fn cli_dispatch_project(command: String, args: i64, path: String, root: String, position: i64,
+                        trace: DriverTrace, program: String) -> i64 {
+    if driver_file_kind(path_join(root, "kovar.mod")) == 1 {
+        return cli_canonical_project(command, args, path, root, position, trace, program)
+    }
+    if driver_file_kind(path) == 2 && driver_word_in(" build run test check emit-header ", command) &&
+        !cli_has(args, "--eject-build") && driver_file_kind(path_join(root, "build.keel")) != 1 &&
+        driver_file_kind(path_join(root, "src/main.keel")) != 1 && driver_file_kind(path_join(root, "src/lib.keel")) != 1 &&
+        !str_eq(cli_entry_file(root), "") {
+        let document = gov_data(unsafe { keel_read_file(path_join(root, "keel.mod")) })
+        return cli_build_default(command, args, root, root, position, driver_json_string(document, "name"), trace, program)
+    }
+    return cli_phase(trace, command, program, args, "")
+}
+
+fn cli_dispatch_workspace(command: String, args: i64, path: String, root: String, position: i64,
+                          trace: DriverTrace, program: String) -> i64 {
+    let findings = svec_new()
+    let members = gov_workspace_members(root, findings)
+    if gov_report_if_failed(findings) { return 1 }
+    let selected = svec_new()
+    let all = str_eq(path, root) || str_eq(path, path_join(root, "kovar.work"))
+    let mut i = 0
+    while i < svec_len(members) {
+        let member = svec_get(members, i)
+        i += 1
+        if all || str_eq(member, path) || str_starts_with(member, path_join(path, "")) {
+            let _member = svec_push(selected, member)
+        }
+    }
+    if svec_len(selected) == 0 { return driver_cli_error("no workspace package at " ++ path, 1) }
+    if svec_len(selected) > 1 && (driver_word_in(" run emit-header ", command) ||
+        !str_eq(cli_value(args, "-o"), "") || !str_eq(cli_value(args, "--emit-analysis"), "")) {
+        return driver_cli_error("select one package member for " ++ command, 2)
+    }
+    let mut status = 0
+    i = 0
+    while i < svec_len(selected) {
+        let member = svec_get(selected, i)
+        i += 1
+        let forwarded = cli_replace_input(args, position, member)
+        let result = cli_dispatch_project(command, forwarded, member, member, cli_position(forwarded), trace, program)
+        if status == 0 { status = result }
+    }
+    return status
+}
+
 fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
     if str_eq(command, "check") && cli_has(args, "--ci-governance") { return driver_gov(args) }
     let build_driver = driver_env("KOVAR_BUILD_DRIVER")
@@ -875,9 +942,13 @@ fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
     let path = unsafe { keel_path_realpath(input) }
     if !str_eq(path, "") {
         let root = cli_manifest_directory(path)
-        if !str_eq(root, "") && driver_file_kind(path_join(root, "kovar.mod")) == 1 {
-            return cli_canonical_project(command, args, path, root, position, trace, program)
+        if !driver_source(path) {
+            let workspace = gov_workspace_root(path)
+            if !str_eq(workspace, "") && str_len(workspace) >= str_len(root) {
+                return cli_dispatch_workspace(command, args, path, workspace, position, trace, program)
+            }
         }
+        if !str_eq(root, "") { return cli_dispatch_project(command, args, path, root, position, trace, program) }
         if str_eq(root, "") && driver_source(path) && driver_file_kind(path) == 1 &&
             driver_word_in(" build check run test emit-header ", command) {
             return cli_direct_source(command, args, path, position, trace, program)

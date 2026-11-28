@@ -274,6 +274,70 @@ fn gov_workspace(doc: String, path: String, findings: i64) {
     }
 }
 
+fn gov_project_manifest(root: String) -> String {
+    let canonical = path_join(root, "kovar.mod")
+    if driver_file_kind(canonical) == 1 { return canonical }
+    let legacy = path_join(root, "keel.mod")
+    return if driver_file_kind(legacy) == 1 { legacy } else { "" }
+}
+
+fn gov_workspace_root(path: String) -> String {
+    let mut root = if driver_file_kind(path) == 2 { path } else { path_dirname(path) }
+    while !str_eq(root, "") {
+        if driver_file_kind(path_join(root, "kovar.work")) == 1 { return root }
+        let parent = path_dirname(root)
+        if str_eq(parent, root) { break }
+        root = parent
+    }
+    return ""
+}
+
+fn gov_expand_member(root: String, pattern: String, members: i64, wildcard: bool) -> bool {
+    if str_eq(pattern, "") {
+        if str_eq(gov_project_manifest(root), "") { return wildcard }
+        if cb_find(members, root) < 0 { let _member = svec_push(members, root) }
+        return true
+    }
+    let slash = driver_find(pattern, "/", 0)
+    let component = if slash < 0 { pattern } else { str_slice(pattern, 0, slash) }
+    let rest = if slash < 0 { "" } else { str_slice(pattern, slash + 1, str_len(pattern)) }
+    if str_eq(component, ".") { return gov_expand_member(root, rest, members, wildcard) }
+    if !str_eq(component, "*") {
+        if driver_find(component, "*", 0) >= 0 { return false }
+        let dir = path_join(root, component)
+        if driver_file_kind(dir) != 2 { return wildcard }
+        return gov_expand_member(dir, rest, members, wildcard)
+    }
+    let children = svec_new()
+    if !driver_read_dir(root, children) { return false }
+    let mut i = 0
+    while i < svec_len(children) {
+        let child = path_join(root, svec_get(children, i))
+        i += 1
+        if driver_file_kind(child) == 2 && !gov_expand_member(child, rest, members, true) { return false }
+    }
+    return true
+}
+
+fn gov_workspace_members(root: String, findings: i64) -> i64 {
+    let path = path_join(root, "kovar.work")
+    let members = svec_new()
+    let document = gov_data(unsafe { keel_read_file(path) })
+    if str_eq(document, "") { gov_finding(findings, "E1905", path, "invalid workspace manifest"); return members }
+    gov_workspace(document, path, findings)
+    let patterns = driver_json_array(driver_json_raw(document, "members"))
+    let mut i = 0
+    while i < svec_len(patterns) {
+        let pattern = driver_json_string("[" ++ svec_get(patterns, i) ++ "]", "0")
+        i += 1
+        if gov_relative(pattern, false) && !gov_expand_member(root, pattern, members, false) {
+            gov_finding(findings, "E1905", path, "cannot resolve workspace member " ++ pattern)
+        }
+    }
+    if svec_len(members) == 0 { gov_finding(findings, "E1905", path, "workspace has no package members") }
+    return members
+}
+
 fn gov_lock_package_id(entry: String) -> String {
     let version = driver_json_string(entry, "vers")
     return driver_json_string(entry, "name") ++ "@" ++
