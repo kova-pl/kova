@@ -10,11 +10,13 @@ Kovar `.kova` sources.
 
 ```keel
 import std.archive.zip_extract.{
+    AtomicReplaceFs,
     ExtractError,
     ExtractLimits,
     ExtractReport,
     OverwritePolicy,
     extract,
+    extract_with_replacement,
 }
 ```
 
@@ -36,14 +38,21 @@ manifest through the confined filesystem capability.
 
 `OverwritePolicy.ForbidOverwrite` uses exclusive creation for files and rejects
 existing regular files. Directories may already exist, so several archives can
-share a destination tree. `OverwritePolicy.ReplaceRegularFile` truncates only a
-pre-existing regular file after a symlink/type check; it never follows a link
-and never replaces a directory.
+share a destination tree. `OverwritePolicy.ReplaceRegularFile` requires
+`extract_with_replacement` and an `AtomicReplaceFs` backend when a destination
+file already exists. That backend publishes a fully written file by atomically
+replacing the directory entry within the same confined root. Existing handles
+and other hard links retain the original inode and contents. With plain
+`extract`, a request to replace an existing regular file fails preflight with
+`DestinationUnsupported`. This includes `std.fs.os.OsFs`, whose rename operation
+requires a vacant destination.
 
 ## Validation
 
 The parser accepts one EOCD record with an optional comment, one central
-directory immediately before it, and ZIP32 sizes. Multi-disk archives,
+directory immediately before it, and ZIP32 sizes. It checks the structure of
+the central directory for every candidate EOCD that reaches the end of the
+archive and rejects ambiguous archives. Multi-disk archives,
 Zip64 markers, data descriptors, encryption, and compression methods other
 than stored (0) and Deflate (8) are rejected.
 
@@ -57,8 +66,9 @@ Each central entry is cross-checked against its local file header:
 Entry names are canonical UTF-8 POSIX-relative paths. Absolute paths, `/` or
 `\` prefixes, drive and stream colons, UNC and backslash forms, NUL/control
 bytes, empty or dot components, parent traversal, trailing dot/space
-components, duplicate names, and file/directory prefix conflicts are rejected.
-Directory entries are normalized by removing one trailing slash.
+components, and file/directory prefix conflicts are rejected. Both overwrite
+policies reject duplicate names after removing one trailing slash from
+directory names.
 
 Unix external-attribute modes reject symlinks, FIFOs, character devices,
 block devices, and sockets. MS-DOS volume-label, device, reparse-point, and

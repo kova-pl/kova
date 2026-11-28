@@ -34,10 +34,28 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+# The shared build ships an older std tree and runtime archive.
+# Run its compiler against this worktree's std and native runtime.
+if [[ "$compiler" == "/Users/jihuayu/code/keel/build/keelc" ]]; then
+    mkdir "$scratch/bin" "$scratch/lib"
+    cp -p "$compiler" "$scratch/bin/keelc"
+    ln -s "$root/std" "$scratch/std"
+    if ! {
+        cmake -S "$root" -B "$scratch/build" -DCMAKE_BUILD_TYPE=Release &&
+        cmake --build "$scratch/build" --target keel_rt --parallel 4
+    } >"$scratch/runtime-build.log" 2>&1; then
+        cat "$scratch/runtime-build.log" >&2
+        exit 1
+    fi
+    ln -s "$scratch/build/libkeel_rt.a" "$scratch/lib/libkeel_rt.a"
+    compiler="$scratch/bin/keelc"
+fi
+
 mkdir -p "$scratch/root" "$scratch/outside"
 printf 'outside' >"$scratch/outside/secret.txt"
 ln -s ../outside/secret.txt "$scratch/root/escape"
 ln -s ../outside "$scratch/root/dir"
+ln "$scratch/outside/secret.txt" "$scratch/root/hardlink"
 
 "${CC:-cc}" -std=c11 -pthread -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
 
@@ -48,13 +66,15 @@ cd "$root"
 "$compiler" check "$here/main.keel"
 (
     cd "$scratch"
-    DWU072_ROOT=root DWU072_OUTSIDE=outside TMPDIR="$scratch" \
+    TMPDIR="$scratch" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" \
         "$compiler" run "$here/main.keel" --sanitize=mem \
         "--link-lib=$scratch/os.o"
 ) | tee "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"
 
 [[ "$(cat "$scratch/outside/secret.txt")" == "outside" ]]
+[[ "$scratch/root/hardlink" -ef "$scratch/outside/secret.txt" ]]
+[[ ! -e "$scratch/root/before-hardlink.txt" ]]
 [[ ! -e "$scratch/outside/pwn" ]]
 [[ ! -e "$scratch/outside/file.txt" ]]
 [[ "$(cat "$scratch/root/one.txt")" == "one" ]]

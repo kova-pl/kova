@@ -3,11 +3,13 @@
 package tests.dwu_072
 
 import std.archive.zip_extract.{
+    AtomicReplaceFs,
     ExtractError,
     ExtractLimits,
     ExtractReport,
     OverwritePolicy,
     extract,
+    extract_with_replacement,
 }
 import std.bytes.{ByteBuffer, Bytes}
 import std.compress.bounded_stream.deflate_stream.{
@@ -40,7 +42,6 @@ import std.internal.rt.{
     keel_str_byte_at,
     keel_str_byte_len,
 }
-import std.os.{env_get}
 import std.path.components.{PathView}
 
 fn d072_text_len(text: String) -> i64 {
@@ -71,6 +72,21 @@ fn put_u32(output: ByteBuffer, value: i64) -> void {
     output.push_byte(((value >> 8) & 255) as u8) catch |_| {}
     output.push_byte(((value >> 16) & 255) as u8) catch |_| {}
     output.push_byte(((value >> 24) & 255) as u8) catch |_| {}
+}
+
+fn append_zip_eocd_candidate(archive: ByteBuffer, count: i64, central_size: i64) -> void {
+    let offset = archive.len()
+    archive.set(offset - 2, 22) catch |_| {
+        assert_msg(false, "cannot set ZIP comment length")
+    }
+    put_u32(archive, 0x06054b50)
+    put_u16(archive, 0)
+    put_u16(archive, 0)
+    put_u16(archive, count)
+    put_u16(archive, count)
+    put_u32(archive, central_size)
+    put_u32(archive, offset - central_size)
+    put_u16(archive, 0)
 }
 
 fn put_archive_name(output: ByteBuffer, text: String, mismatch: bool, nul: bool) -> void {
@@ -716,7 +732,8 @@ impl Fs for TestFs {
         let mut index = 0
         while index < self.nodes.len() {
             let node = self.nodes.iter_get(index)
-            if node.path != "." && parent_path(node.path) == self.nodes.iter_get(handle.node).path {
+            if node.path != "" && node.path != "." &&
+            parent_path(node.path) == self.nodes.iter_get(handle.node).path {
                 let size = d072_text_len(node.path)
                 let mut slash = size - 1
                 while slash >= 0 {
@@ -928,6 +945,35 @@ impl Fs for TestFs {
     }
 }
 
+impl AtomicReplaceFs for TestFs {
+    pub fn as_fs(self) -> dyn Fs {
+        return self
+    }
+
+    pub fn replace_regular_file(
+        self,
+        path: PathView,
+        data: ByteBuffer,
+    ) -> Result[void, FsError] {
+        let name = path.as_str()
+        let metadata = try test_metadata(self.nodes, name, true)
+        if metadata.kind != FileKind.File {
+            return Err(FsError.NotAFile)
+        }
+        let index = node_index(self.nodes, name) orelse { return Err(FsError.NotFound) }
+        if !self.nodes.try_reserve(self.nodes.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let content = data.slice(0, data.len()) catch |_| { return Err(FsError.LimitExceeded) }
+        let mut previous = self.nodes.iter_get(index)
+        // Keep the original node alive for handles opened before replacement.
+        previous.path = ""
+        assert(self.nodes.set(index, previous))
+        self.nodes.push(TestNode { path: name, kind: FileKind.File, data: content, target: "" })
+        return Ok(void)
+    }
+}
+
 fn test_file_text(fs: TestFs, path: String) -> String {
     return match node_index(fs.nodes, path) {
         Some(index) => {
@@ -1102,7 +1148,7 @@ fn test_destination_symlinks() -> void {
     assert(!test_exists(fs, "dir/file.txt"))
 }
 
-fn test_overwrite_policy() -> void {
+fn test_overwrite_policy() -> Result[void, FsError] {
     let fs = test_fs()
     defer test_fs_destroy(fs)
     test_add_file(fs, "keep.txt", "old")
@@ -1119,10 +1165,25 @@ fn test_overwrite_policy() -> void {
 
     let mut replace = default_limits()
     replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
-    let report = expect_extract(fs, archive, replace)
+    expect_error(fs, archive, replace, ExtractError.DestinationUnsupported)
+    assert_eq(test_file_text(fs, "keep.txt"), "old")
+    assert(!test_exists(fs, "fresh.txt"))
+
+    let original = try fs.open(PathView.posix("keep.txt"), OpenOptions.read_only())
+    defer fs.close_file(original) catch |_| {}
+    let report = match extract_with_replacement(fs, archive, replace) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "expected replacement success, got " ++ error.label())
+            return Ok(void)
+        },
+    }
     assert_eq(report.files, 2)
     assert_eq(test_file_text(fs, "keep.txt"), "new")
     assert_eq(test_file_text(fs, "fresh.txt"), "fresh")
+    let original_data = try fs.read_at(original, 0, 3)
+    defer original_data.destroy()
+    assert_eq(original_data.to_str() catch |_| { "" }, "old")
 
     let before = fs.nodes.len()
     let conflict_specs = vec_specs()
@@ -1138,6 +1199,7 @@ fn test_overwrite_policy() -> void {
         ExtractError.EntryConflict,
     )
     assert_eq(fs.nodes.len(), before)
+    return Ok(void)
 }
 
 fn test_limits_and_bombs() -> void {
@@ -1412,6 +1474,28 @@ fn test_header_and_checksum_tamper() -> void {
     assert_eq(fs.nodes.len(), 1)
 }
 
+fn test_eocd_comments() -> void {
+    let specs = one_spec(spec_stored("comment.txt", "entry"))
+    defer specs.destroy()
+    let invalid_candidate = make_zip(specs)
+    defer invalid_candidate.destroy()
+    // The trailing EOCD points at 46 bytes that do not start with a central
+    // header. The scan must continue to the real EOCD.
+    append_zip_eocd_candidate(invalid_candidate, 1, 46)
+    let ambiguous = make_zip(specs)
+    defer ambiguous.destroy()
+    // The comment contains a second, structurally valid empty directory.
+    append_zip_eocd_candidate(ambiguous, 0, 0)
+
+    let fs = test_fs()
+    defer test_fs_destroy(fs)
+    expect_error(fs, ambiguous, default_limits(), ExtractError.InvalidArchive)
+    assert_eq(fs.nodes.len(), 1)
+    let report = expect_extract(fs, invalid_candidate, default_limits())
+    assert_eq(report.entries, 1)
+    assert_eq(test_file_text(fs, "comment.txt"), "entry")
+}
+
 fn test_duplicates_and_conflicts() -> void {
     let fs = test_fs()
     defer test_fs_destroy(fs)
@@ -1431,13 +1515,12 @@ fn test_duplicates_and_conflicts() -> void {
 
     let mut replace = default_limits()
     replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
-    let report = expect_extract(fs, duplicate_archive, replace)
-    assert_eq(report.files, 2)
-    assert_eq(test_file_text(fs, "same.txt"), "second")
+    expect_error(fs, duplicate_archive, replace, ExtractError.DuplicateEntry)
+    assert_eq(fs.nodes.len(), 1)
 
     let dir_specs = vec_specs()
     defer dir_specs.destroy()
-    dir_specs.push(spec_directory("same-dir/"))
+    dir_specs.push(spec_directory("same-dir"))
     dir_specs.push(spec_directory("same-dir/"))
     let dir_archive = make_zip(dir_specs)
     defer dir_archive.destroy()
@@ -1447,6 +1530,7 @@ fn test_duplicates_and_conflicts() -> void {
         replace,
         ExtractError.DuplicateEntry,
     )
+    assert_eq(fs.nodes.len(), 1)
 }
 
 fn os_read(fs: OsFs, path: String) -> String {
@@ -1537,6 +1621,19 @@ fn test_osfs_confinement(root: String, outside: String) -> void {
     assert(os_missing(fs, "untouched.txt"))
     assert_eq(os_read(outside_fs, "secret.txt"), "outside")
 
+    let mut replace = default_limits()
+    replace.overwrite_policy = OverwritePolicy.ReplaceRegularFile
+    let hardlink_specs = vec_specs()
+    defer hardlink_specs.destroy()
+    hardlink_specs.push(spec_stored("before-hardlink.txt", "new"))
+    hardlink_specs.push(spec_stored("hardlink", "replacement"))
+    let hardlink_archive = make_zip(hardlink_specs)
+    defer hardlink_archive.destroy()
+    expect_error(fs, hardlink_archive, replace, ExtractError.DestinationUnsupported)
+    assert(os_missing(fs, "before-hardlink.txt"))
+    assert_eq(os_read(fs, "hardlink"), "outside")
+    assert_eq(os_read(outside_fs, "secret.txt"), "outside")
+
     let content = repeat_text("real-", 20)
     let valid_specs = vec_specs()
     defer valid_specs.destroy()
@@ -1555,27 +1652,14 @@ fn main() -> i64 {
     test_path_rejection()
     test_special_entries()
     test_destination_symlinks()
-    test_overwrite_policy()
+    test_overwrite_policy() catch |_| { assert_msg(false, "overwrite test filesystem I/O failed") }
     test_limits_and_bombs()
     test_failure_leaves_destination_untouched()
     test_header_and_checksum_tamper()
+    test_eocd_comments()
     test_duplicates_and_conflicts()
 
-    let root = match env_get("DWU072_ROOT") {
-        Some(value) => value,
-        None => {
-            println("DWU072_ROOT is required")
-            return 2
-        },
-    }
-    let outside = match env_get("DWU072_OUTSIDE") {
-        Some(value) => value,
-        None => {
-            println("DWU072_OUTSIDE is required")
-            return 2
-        },
-    }
-    test_osfs_confinement(root, outside)
+    test_osfs_confinement("root", "outside")
     println("dwu-072 zip extraction PASS")
     return 0
 }
