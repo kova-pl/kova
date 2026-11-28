@@ -9,7 +9,7 @@ import std.sync.shutdown.{
     ShutdownToken,
     ShutdownWaiter,
 }
-import std.sync.{Channel, Completion, Mutex, SyncErr, WaitGroup}
+import std.sync.{Channel, Completion, Mutex, SyncErr}
 import std.task.{
     TaskMgr,
     TaskScope,
@@ -376,20 +376,16 @@ fn test_canceled_after_registration() -> void {
 fn test_startup_race() -> void {
     let manager = TaskMgr.isolated(4, 1024)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
-    defer scope.destroy()
     let rounds = 16
     let waiters = 4
     let mut round = 0
     while round < rounds {
+        let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
         let signal = ShutdownController.create()
         let acks = Channel.create(waiters)
-        let done = WaitGroup.create()
-        done.add(waiters)
         let mut spawned = 0
         while spawned < waiters {
             match scope.spawn(move || {
-                defer done.done()
                 let observed = signal.wait_timeout(5000)
                 match acks.send(if observed { 1 } else { -1 }) {
                     Ok(_) => {},
@@ -418,19 +414,13 @@ fn test_startup_race() -> void {
                 },
             }
         }
-        match done.wait() {
-            Ok(_) => {},
-            Err(_) => {
-                require("startup race waiters complete", false)
-            },
-        }
+        require("startup race scope joins", scope.join() == 0)
         require("startup race leaves no waiters", signal.waiter_count() == 0)
-        done.destroy()
+        scope.destroy()
         acks.destroy()
         signal.destroy()
         round += 1
     }
-    require("startup race scope joins", scope.join() == 0)
 }
 
 fn test_repeated_lifecycle() -> void {
