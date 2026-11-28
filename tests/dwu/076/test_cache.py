@@ -9,6 +9,7 @@ import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
+import signal
 import subprocess
 import sys
 import tempfile
@@ -317,6 +318,38 @@ class CacheTests(unittest.TestCase):
                 self.assertFalse(self.cache.has(digest))
                 self.assertEqual(self.cache.staging_files(), ())
 
+        self.assertEqual(self.cache.store_bytes(data).digest, digest)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX publication locks")
+    def test_sigint_at_descriptor_guard_exit_closes_publication_descriptor(self) -> None:
+        data = b"artifact retried after SIGINT"
+        digest = sha256_bytes(data)
+        tracked: set[int] = set()
+
+        class InterruptingGuard(RLock):
+            fd = None
+
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                if self.fd is None and tracked:
+                    self.fd = next(iter(tracked))
+                    signal.raise_signal(signal.SIGINT)
+
+        guard = InterruptingGuard()
+        handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, handler)
+        with patch.object(cache_module, "_publication_fds", tracked):
+            with patch.object(cache_module, "_publication_fds_guard", guard):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.cache.store_bytes(data)
+
+        self.assertIsNotNone(guard.fd)
+        with self.assertRaises(OSError) as closed:
+            os.fstat(guard.fd)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        self.assertFalse(tracked)
+        self.assertFalse(self.cache.has(digest))
+        self.assertEqual(self.cache.staging_files(), ())
         self.assertEqual(self.cache.store_bytes(data).digest, digest)
 
     def test_failed_publication_cannot_remove_another_process_repair(self) -> None:
