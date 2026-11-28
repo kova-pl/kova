@@ -2,7 +2,7 @@
 
 package dwu.w3_047
 
-import std.collections.{HashMap}
+import std.collections.{HashKey, HashMap, Vec}
 import std.err.{isolate}
 import std.sync.once_map.{OnceMap}
 import std.sync.{Completion, Mutex}
@@ -655,6 +655,67 @@ fn test_publication_insert_failure() -> void {
     require("retried publication installs one value", map.get(1) == Some(45) && map.len() == 1)
 }
 
+pub struct CompletionHashKey {
+    hash_countdown: Vec[i64],
+}
+
+impl HashKey for CompletionHashKey {
+    pub fn hash(self) -> i64 {
+        let countdown = self.hash_countdown.index_get(0)
+        if countdown > 0 {
+            let _ = self.hash_countdown.set(0, countdown - 1)
+            if countdown == 1 {
+                unsafe { keel_rt_audit_oom_arm(0) }
+                Vec[i64].create().destroy()
+            }
+        }
+        return 1
+    }
+
+    pub fn equal(self, other: CompletionHashKey) -> bool { return true }
+}
+
+fn test_completion_hash_failure() -> void {
+    let hash_countdown = Vec[i64].create()
+    defer hash_countdown.destroy()
+    hash_countdown.push(0)
+    let key = CompletionHashKey { hash_countdown: hash_countdown }
+    let map = OnceMap[CompletionHashKey, i64].create()
+    defer map.destroy()
+
+    // Exercise both completion hashes. Originally the second hash ran
+    // during in-flight removal after the value had already been committed.
+    let mut hash_to_fail = 2
+    while hash_to_fail > 0 {
+        let countdown = hash_to_fail
+        let failed = isolate[i64](|| {
+            defer { unsafe { keel_rt_audit_oom_disarm() } }
+            return map.get_or_init(key, || {
+                let _ = hash_countdown.set(0, countdown)
+                return 99
+            },
+            )
+        })
+        require("completion hash allocation traps once", match failed {
+            Err(_) => unsafe { keel_rt_audit_oom_hits() } == 1,
+            Ok(_) => false,
+        },
+        )
+        require(
+            "failed completion hash leaves the value unpublished",
+            map.get(key) == None && map.len() == 0,
+        )
+        require("failed completion hash retires the attempt", map.in_flight_count() == 0)
+        hash_to_fail -= 1
+    }
+
+    require(
+        "retry after a completion hash trap publishes a fresh value",
+        map.get_or_init(key, || { return 45 }) == 45,
+    )
+    require("retried completion publishes once", map.get(key) == Some(45) && map.len() == 1)
+}
+
 fn test_constructor_failures(label: String, construct_and_destroy: fn() -> void) -> void {
     let live_bytes = unsafe { keel_rt_audit_live_bytes() }
     let live_handles = unsafe { keel_rt_audit_live_handles() }
@@ -751,6 +812,7 @@ pub fn main() -> i64 {
     test_entry_growth_failure()
     test_claim_insert_failure()
     test_publication_insert_failure()
+    test_completion_hash_failure()
     test_constructor_failures("failed HashMap construction releases storage", || {
         HashMap[i64, i64].create().destroy()
     },

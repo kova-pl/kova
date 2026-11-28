@@ -235,14 +235,14 @@ impl[K: HashKey, V] OnceMap[K, V] {
                 let _ = self.values.pop()
             }
         }
-        // Keep the attempt in flight until publication succeeds so failure
-        // cleanup can retire it without racing a new leader for this key.
+        // Removing the key can trap in HashKey code. Complete it before
+        // committing publication while the gate still excludes new claims.
+        let _ = self.inflight.remove(key)
         let _ = self.published.insert(key, value_index)
         published = true
         self.set_entry_word(slot, entry_value_word(), value_index)
         self.set_entry_word(slot, entry_done_word(), 1)
         self.set_entry_word(slot, entry_active_word(), 0)
-        let _ = self.inflight.remove(key)
         let waiters = self.entry_word(slot, entry_waiters_word())
         if waiters == 0 {
             self.release_entry(slot)
@@ -251,13 +251,24 @@ impl[K: HashKey, V] OnceMap[K, V] {
         }
     }
 
-    fn finish_failure(self, key: K, slot: i64) -> void {
+    fn finish_failure(self, slot: i64) -> void {
         self.lock_for_cleanup()
         defer self.gate.unlock()
+        // The slot identifies this attempt even if the key was already
+        // unindexed and claimed by another leader. Cleanup may run after a
+        // HashKey trap, so find and remove the entry without calling the key.
+        let mut index = 0
+        let count = self.inflight.len()
+        while index < count {
+            if self.inflight.iter_get(index).value == slot {
+                let _ = self.inflight.remove_at(index)
+                break
+            }
+            index += 1
+        }
         self.set_entry_word(slot, entry_failed_word(), 1)
         self.set_entry_word(slot, entry_done_word(), 1)
         self.set_entry_word(slot, entry_active_word(), 0)
-        let _ = self.inflight.remove(key)
         let waiters = self.entry_word(slot, entry_waiters_word())
         if waiters == 0 {
             self.release_entry(slot)
@@ -275,7 +286,7 @@ impl[K: HashKey, V] OnceMap[K, V] {
         let mut settled = false
         defer {
             if !settled {
-                self.finish_failure(key, slot)
+                self.finish_failure(slot)
             }
         }
         match init_fn() {
