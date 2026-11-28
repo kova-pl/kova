@@ -394,6 +394,101 @@ struct BuildCacheZones {
     error: String,
 }
 
+@cfg(target_os: "linux")
+extern "c" fn statfs(path: String, data: *mut u8) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "c" fn statfs(path: String, data: *mut u8) -> i32
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+extern "c" fn statfs64(path: String, data: *mut u8) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn MultiByteToWideChar(codepage: u32, flags: u32, source: String, count: i32, out: *mut u8, capacity: i32) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn GetVolumePathNameW(path: *u8, volume: *mut u8, capacity: u32) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn GetDriveTypeW(root: *u8) -> u32
+
+@cfg(target_os: "windows")
+fn build_wide_path(path: String) -> i64 {
+    let count = unsafe { MultiByteToWideChar(65001, 8, path, -1, 0 as *mut u8, 0) }
+    if count <= 0 { return 0 }
+    let text = unsafe { keel_bytes_create_owned((count as i64) * 2) }
+    if text != 0 && unsafe { MultiByteToWideChar(65001, 8, path, -1, keel_bytes_data(text), count) } == count {
+        return text
+    }
+    build_bytes_drop(text)
+    return 0
+}
+
+@cfg(target_os: "windows")
+fn build_network_volume(path: String) -> bool {
+    let wide = build_wide_path(path)
+    let volume = unsafe { keel_bytes_create_owned(65536) }
+    let network = wide != 0 && volume != 0 && unsafe {
+        GetVolumePathNameW(keel_bytes_data(wide) as *u8, keel_bytes_data(volume), 32768) != 0 &&
+            GetDriveTypeW(keel_bytes_data(volume) as *u8) == 4
+    }
+    build_bytes_drop(wide)
+    build_bytes_drop(volume)
+    return network
+}
+
+@cfg(target_os: "linux")
+fn build_network_volume(path: String) -> bool {
+    let data = unsafe { keel_bytes_create_owned(256) }
+    if data == 0 { return false }
+    let kind = if unsafe { statfs(path, keel_bytes_data(data)) } == 0 {
+        unsafe { ptr_load[u32](build_bytes_address(data), 0) }
+    } else { 0 as u32 }
+    build_bytes_drop(data)
+    // NFS, SMB, CIFS, SMB2, and FUSE.
+    return kind == 0x6969 || kind == 0x517b || kind == 0xff534d42 ||
+        kind == 0xfe534d42 || kind == 0x65735546
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn build_darwin_statfs(path: String, data: *mut u8) -> i32 {
+    return unsafe { statfs(path, data) }
+}
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn build_darwin_statfs(path: String, data: *mut u8) -> i32 {
+    return unsafe { statfs64(path, data) }
+}
+
+@cfg(target_os: "macos")
+fn build_network_volume(path: String) -> bool {
+    let data = unsafe { keel_bytes_create_owned(4096) }
+    if data == 0 { return false }
+    // Darwin's 64-bit statfs layout stores f_flags at byte 64.
+    let network = unsafe { build_darwin_statfs(path, keel_bytes_data(data)) } == 0 &&
+        (unsafe { ptr_load[u32](build_bytes_address(data), 16) } & 0x1000) == 0
+    build_bytes_drop(data)
+    return network
+}
+
+fn build_hot_cache_default(os: String, cwd: String, scratch: String) -> String {
+    let legacy = build_env("KOVAR_CACHE_DIR")
+    if !str_eq(legacy, "") { return legacy }
+    let hot = build_global_cache(os, scratch)
+    if !str_eq(build_env("KOVAR_GLOBAL_CACHE_DIR"), "") { return hot }
+    let mut path = build_normal_path(build_path(cwd, hot))
+    while !str_eq(path, "") {
+        if unsafe { keel_file_exists(path) } != 0 {
+            if build_network_volume(path) { return build_path(scratch, "hot") }
+            break
+        }
+        let parent = build_parent(path)
+        if str_eq(parent, path) { break }
+        path = parent
+    }
+    return hot
+}
+
 fn build_global_cache(os: String, scratch: String) -> String {
     let configured = build_env("KOVAR_GLOBAL_CACHE_DIR")
     if !str_eq(configured, "") { return configured }
@@ -432,11 +527,11 @@ fn build_cache_zones(workspace: String, cwd: String, scratch_root: String, os: S
     let local_base = build_zone_path(config, "KOVAR_LOCAL_CACHE_DIR", "local_cache", cwd, root, scratch)
     let mut local = build_path(local_base, "workspaces/" ++ id)
     if !str_eq(local_override, "") { local = build_normal_path(local_override) }
-    let mut hot = build_zone_path(config, "KOVAR_HOT_CACHE_DIR", "hot_exec", cwd, root, build_global_cache(os, scratch_root))
-    let legacy = build_env("KOVAR_CACHE_DIR")
-    if !str_eq(legacy, "") && str_eq(build_env("KOVAR_HOT_CACHE_DIR"), "") &&
-        str_eq(build_zone_setting(config, "hot_exec"), "") { hot = legacy }
-    if !str_eq(hot_override, "") { hot = hot_override }
+    let mut hot = hot_override
+    if str_eq(hot, "") {
+        hot = build_zone_path(config, "KOVAR_HOT_CACHE_DIR", "hot_exec", cwd, root, "")
+        if str_eq(hot, "") { hot = build_hot_cache_default(os, cwd, scratch_root) }
+    }
     let cold = build_zone_path(config, "KOVAR_SHARED_ARCHIVE_DIR", "cold_shared", cwd, root, "")
     let upper = build_zone_path(config, "KOVAR_OVERLAY_UPPERDIR", "overlay_upperdir", cwd, root, "")
     let mut bases_text = build_env("KOVAR_BASE_CACHE_DIRS")
