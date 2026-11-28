@@ -856,6 +856,66 @@ fn main() -> i64 {
     }
 }
 
+void test_compact_result_returns(const std::filesystem::path& work) {
+    const auto source = work / "result-returns.keel";
+    {
+        std::ofstream file(source);
+        file << R"KEEL(enum Fault { Missing, Denied, }
+
+@inline(.never)
+fn result_leaf(code: i64) -> Result[i64, Fault] {
+    if code == 1 { return Err(Fault.Missing) }
+    if code == 2 { return Err(Fault.Denied) }
+    return Ok(code)
+}
+
+@inline(.never)
+fn result_forward(code: i64) -> Result[i64, Fault] {
+    defer println("leave forward")
+    return Ok(try result_leaf(code))
+}
+
+@inline(.never)
+fn result_callback(code: i64) -> Result[i64, Fault] {
+    return result_forward(code)
+}
+
+@inline(.never)
+fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> Result[i64, Fault] {
+    return callback(code)
+}
+
+fn main() -> i64 {
+    let value = result_forward(-9223372036854775807) catch |_| { 0 }
+    assert_eq(value, -9223372036854775807)
+    let missing = result_forward(1)
+    assert_eq(match missing { Err(Fault.Missing) => 1, _ => 0 }, 1)
+    let denied = result_forward(2)
+    assert_eq(match denied { Err(Fault.Denied) => 1, _ => 0 }, 1)
+    let indirect = result_from_callback(2, result_callback)
+    assert_eq(match indirect { Err(Fault.Denied) => 1, _ => 0 }, 1)
+    return 0
+}
+)KEEL";
+    }
+
+    const auto release = build_source(source, work, "result-returns", 3, true);
+    check(release.ok, "Result return fixture builds at O3: " + release.error);
+    if (!release.ok) return;
+#if defined(__aarch64__) || (defined(__x86_64__) && !defined(_WIN32))
+    check(release.ir.find("define { i64, i64 } @keel_fn_result_leaf(") != std::string::npos,
+          "direct-only integer Result returns in two registers");
+    check(release.ir.find("define { i64, i64 } @keel_fn_result_forward(") != std::string::npos,
+          "try with cleanup retains the compact return ABI");
+    check(release.ir.find("define { i1, i64, %enum.Fault } @keel_fn_result_callback(") != std::string::npos,
+          "address-taken Result function keeps its callable ABI");
+#endif
+    std::string output;
+    const int code = run_and_capture(release.executable, output);
+    check(code == 0 && output == "leave forward\nleave forward\nleave forward\nleave forward\n",
+          "direct and indirect Result calls preserve integer payloads, error tags and try cleanup: " + output);
+}
+
 }  // namespace
 
 int main() {
@@ -876,6 +936,7 @@ int main() {
     test_inline_select(work);
     test_invariant_and_context_hoisting(work);
     test_logical_short_circuit(work);
+    test_compact_result_returns(work);
 
     fs::remove_all(work, error);
     if (failures != 0) {

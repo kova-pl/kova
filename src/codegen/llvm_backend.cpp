@@ -313,6 +313,7 @@ public:
         }
         promote_read_only_arrays();
         if (dib_) dib_->finalize();
+        for (auto* fn : compact_result_candidates_) compact_result_return(*fn);
 
         if (verify_llvm_) {
             std::string verify_err;
@@ -404,6 +405,7 @@ private:
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_set<llvm::Function*> wasm_math_intrinsics_;
+    std::vector<llvm::Function*> compact_result_candidates_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
@@ -1644,6 +1646,84 @@ private:
         return adapter;
     }
 
+    bool can_compact_result_return(sema::SemTypeId type) const {
+        const auto& triple = llvm_mod_->getTargetTriple();
+        if (!release_opt_ || shard_count_ > 1 ||
+            (triple.getArch() != llvm::Triple::aarch64 &&
+             (triple.getArch() != llvm::Triple::x86_64 || triple.isOSWindows()))) return false;
+        const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind);
+        if (!result || !tp_.is_int_type(result->ok)) return false;
+        const auto* enumeration = std::get_if<sema::EnumTypeSem>(&tp_.get(result->err).kind);
+        return enumeration && enumeration->tag_width <= 32 &&
+            std::ranges::all_of(enumeration->variants, [](const auto& variant) {
+                return variant.payload_types.empty();
+            });
+    }
+
+    // Keep the value layout and callable ABI for address-taken functions.
+    // A direct-only function can return its integer value and the two tags
+    // in two registers, omitting the fieldless enum's reserved payload bytes.
+    void compact_result_return(llvm::Function& fn) {
+        auto* result = llvm::cast<llvm::StructType>(fn.getReturnType());
+        auto* ok_type = result->getElementType(1);
+        if (!ok_type->isIntegerTy() || ok_type->getIntegerBitWidth() > 64 || fn.use_empty()) return;
+
+        llvm::SmallVector<llvm::CallInst*, 8> calls;
+        for (const auto& use : fn.uses()) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
+            if (!call || !call->isCallee(&use) || call->isMustTailCall() || call->hasOperandBundles()) return;
+            calls.push_back(call);
+        }
+        for (const auto& block : fn) {
+            if (block.getTerminatingMustTailCall()) return;
+        }
+
+        auto* error_type = llvm::cast<llvm::StructType>(result->getElementType(2));
+        auto* packed = llvm::StructType::get(ctx_, {ok_type, i64_ty()});
+        auto* signature = llvm::FunctionType::get(packed, fn.getFunctionType()->params(), false);
+        auto* compact = llvm::Function::Create(signature, fn.getLinkage(), "", *llvm_mod_);
+        compact->copyAttributesFrom(&fn);
+        compact->copyMetadata(&fn, 0);
+        compact->takeName(&fn);
+        for (auto& arg : fn.args()) {
+            auto* replacement = compact->getArg(arg.getArgNo());
+            replacement->takeName(&arg);
+            arg.replaceAllUsesWith(replacement);
+        }
+        compact->splice(compact->end(), &fn);
+
+        for (auto& block : *compact) {
+            auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+            if (!ret) continue;
+            llvm::IRBuilder<> build(ret);
+            auto* value = ret->getReturnValue();
+            auto* ok = build.CreateExtractValue(value, 1);
+            auto* status = build.CreateZExt(build.CreateExtractValue(value, 0), i64_ty());
+            auto* error = build.CreateZExt(build.CreateExtractValue(value, {2, 0}), i64_ty());
+            auto* tags = build.CreateOr(status, build.CreateShl(error, 1));
+            auto* encoded = build.CreateInsertValue(llvm::PoisonValue::get(packed), ok, 0);
+            build.CreateRet(build.CreateInsertValue(encoded, tags, 1));
+            ret->eraseFromParent();
+        }
+        for (auto* call : calls) {
+            llvm::IRBuilder<> build(call);
+            llvm::SmallVector<llvm::Value*, 8> args(call->args());
+            auto* encoded = build.CreateCall(compact, args);
+            encoded->setAttributes(call->getAttributes());
+            encoded->setCallingConv(call->getCallingConv());
+            auto* ok = build.CreateExtractValue(encoded, 0);
+            auto* tags = build.CreateExtractValue(encoded, 1);
+            auto* status = build.CreateTrunc(tags, i1_ty());
+            auto* error = build.CreateTrunc(build.CreateLShr(tags, 1), error_type->getElementType(0));
+            auto* value = build.CreateInsertValue(llvm::Constant::getNullValue(result), status, 0);
+            value = build.CreateInsertValue(value, ok, 1);
+            value = build.CreateInsertValue(value, error, {2, 0});
+            call->replaceAllUsesWith(value);
+            call->eraseFromParent();
+        }
+        fn.eraseFromParent();
+    }
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
@@ -1718,6 +1798,8 @@ private:
                 }
             }
             fn_map_[fn.name] = lfn;
+            if (!external && !host_entry && !shared_runtime_entry && fn.export_symbol.empty() &&
+                can_compact_result_return(fn.ret_type)) compact_result_candidates_.push_back(lfn);
             if (!fn.export_symbol.empty() && !external) emit_c_export(fn, lfn);
             if (host_text && !external) emit_stage1_host_text_entry(fn, lfn, sym_name);
         }
@@ -3759,7 +3841,8 @@ private:
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "try.is_ok");
                     auto* ok_bb = llvm::BasicBlock::Create(ctx_, "try.ok", cur_llvm_fn_);
                     auto* err_bb = llvm::BasicBlock::Create(ctx_, "try.err", cur_llvm_fn_);
-                    builder_.CreateCondBr(is_ok, ok_bb, err_bb);
+                    builder_.CreateCondBr(is_ok, ok_bb, err_bb,
+                                          llvm::MDBuilder(ctx_).createBranchWeights(64, 1));
 
                     builder_.SetInsertPoint(err_bb);
                     emit_stmts(e.cleanup_on_err);
