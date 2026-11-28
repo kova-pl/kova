@@ -152,7 +152,7 @@ assert any("/unpacked/" in file["path"] and
            file["path"].endswith(("/std/sync/sync.keel", "/std/sync/sync.kova"))
            for file in snapshot["files"]), "expected bundled std.sync"
 '
-    node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
+    node "$root/tests/test_bridge_lsp.mjs" "$compiler"
 )
 
 dist=${KOVAR_DIST_DIR:-"$root/dist"}

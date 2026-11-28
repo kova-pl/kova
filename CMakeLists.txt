@@ -854,6 +854,9 @@ add_test(NAME keelc_std_bytes_evacuate COMMAND "${_keel_public_exe}" run
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
+    add_test(NAME kovar_bridge_driver_lsp COMMAND "${KEEL_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_lsp.mjs" "${_kovar_public_exe}")
+    set_tests_properties(kovar_bridge_driver_lsp PROPERTIES TIMEOUT 60)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e
         "require('node:test'); if (typeof Response !== 'function') process.exit(1)"
         RESULT_VARIABLE _keel_node_test_support ERROR_QUIET)
