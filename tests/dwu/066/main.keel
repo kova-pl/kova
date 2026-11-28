@@ -668,21 +668,20 @@ fn check_owned_snapshot(fs: OsFs) -> Result[void, FsError] {
     assert_eq(snapshot.remaining(), 2)
     let expected_name = "a-long-file-name-that-exceeds-inline-string-storage"
     let yield_arena = ArenaMgr.create(4096)
-    defer yield_arena.destroy()
     let used = yield_arena.used()
-    with (mem: yield_arena) {
-        let first = (try snapshot.next()) orelse { return Err(FsError.Io) }
-        assert_msg(yield_arena.used() > used, "long name was not allocated in the caller arena")
-        assert_msg(first.name == expected_name, "snapshot lost the name from its source arena")
-        assert_eq(first.kind, FileKind.File)
-        assert_eq(snapshot.remaining(), 1)
+    let yielded = with (mem: yield_arena) { snapshot.next() }
+    assert_eq(yield_arena.used(), used)
+    yield_arena.destroy()
+    let first = (try yielded) orelse { return Err(FsError.Io) }
+    assert_msg(first.name == expected_name, "yielded name did not survive its caller arena")
+    assert_eq(first.kind, FileKind.File)
+    assert_eq(snapshot.remaining(), 1)
 
-        try snapshot.close()
-        try snapshot.close()
-        assert_eq(snapshot.remaining(), 0)
-        expect_error(snapshot.next(), FsError.Closed)
-        assert_msg(first.name == expected_name, "snapshot close invalidated the yielded name")
-    }
+    try snapshot.close()
+    try snapshot.close()
+    assert_eq(snapshot.remaining(), 0)
+    expect_error(snapshot.next(), FsError.Closed)
+    assert_msg(first.name == expected_name, "snapshot close invalidated the yielded name")
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
     return Ok(void)

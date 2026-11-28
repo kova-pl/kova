@@ -13,6 +13,7 @@ package std.fs.capability
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{Vec}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new}
+import std.mem.{__with_default_mem}
 import std.path.components.{PathView}
 
 extern "c" fn keel_buf_push_span(buffer: i64, data: *mut u8, length: usize) -> void
@@ -311,11 +312,16 @@ fn copy_raw_name(name: ByteBuffer) -> Result[String, FsError] {
     if borrowed.len != length {
         return Err(FsError.LimitExceeded)
     }
-    return Ok(byte_slice_raw(borrowed, 0, length))
+    return Ok(__with_default_mem(borrowed, |text: String| -> String {
+        return byte_slice_raw(text, 0, text.len())
+    }))
 }
 
 fn copy_snapshot_name(name: ByteBuffer) -> Result[String, FsError] {
-    return match name.to_str() {
+    let text = __with_default_mem(name, |bytes: ByteBuffer| -> Result[String, BytesErr] {
+        return bytes.to_str()
+    })
+    return match text {
         Ok(value) => Ok(value),
         Err(BytesErr.InvalidText) => copy_raw_name(name),
         Err(_) => Err(FsError.LimitExceeded),
@@ -391,7 +397,7 @@ impl ReadDir {
             Some(value) => value,
             None => { return Ok(None) },
         }
-        // The copy outlives the snapshot and belongs to the caller's memory scope.
+        // The process text arena keeps the name alive after the snapshot and caller scope end.
         let name = try copy_snapshot_name(entry.name)
         self.cursor += 1
         return Ok(Some(DirEntry { name: name, kind: entry.kind }))
