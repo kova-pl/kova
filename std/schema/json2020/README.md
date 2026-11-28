@@ -63,8 +63,8 @@ checks whether a resource is registered.
   `dependentRequired`.
 
 Patterns use the Kovar bounded Thompson-NFA regular-expression engine.
-`\p{Letter}` and `\p{L}` are expanded to the supported Unicode letter blocks;
-other unsupported ECMA-262 constructs are reported as
+`\p{Letter}` and `\p{L}` match Unicode 17.0 letter categories within the
+supported blocks. Unsupported ECMA-262 constructs are reported as
 `SchemaError.InvalidPattern`.
 
 ## Bounds and Cycles
