@@ -49,6 +49,12 @@ class MinedInvariant:
     sample_status: str = "Ok"
     basis: str = field(default="observation", init=False)
     scope: str = field(default="trace", init=False)
+    applies_fn: Optional[Callable[[Dict[str, Any]], bool]] = field(
+        default=None, repr=False, compare=False,
+    )
+    replay_applicability: Optional[str] = None
+    replay_key: Optional[str] = None
+    replay_guard: Optional[list] = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,91 @@ def _normalize_candidate_scalars(values):
     return normalized
 
 
+_IDEMPOTENCY_TOKENS = {
+    "idempotency", "idempotent", "request", "req", "dedup", "message",
+    "msg", "operation", "op", "correlation", "key", "token",
+}
+
+_REPLAY_MARKER_TOKENS = {
+    "replay", "replayed", "retry", "retried", "attempt", "duplicate",
+}
+
+_REPLAY_FLAG = "__replay"
+
+
+def _replay_marker_fields(fields):
+    return [
+        field.name for field in fields
+        if field.role in ("in", "pre_state")
+        and _name_tokens(field.name) & _REPLAY_MARKER_TOKENS
+    ]
+
+
+def _replay_key_candidates(fields):
+    opaque_inputs = [
+        field.name for field in fields
+        if field.role in ("in", "pre_state") and field.dim == SemanticDim.OPAQUE_ID
+    ]
+    return sorted(
+        dict.fromkeys(opaque_inputs),
+        key=lambda name: (
+            0 if _name_tokens(name) & _IDEMPOTENCY_TOKENS else 1,
+            opaque_inputs.index(name),
+        ),
+    )
+
+
+def _select_replay_source(fields, samples):
+    ok_samples = [sample for sample in samples if sample.get("status", "Ok") == "Ok"]
+    for marker in _replay_marker_fields(fields):
+        if any(_is_live(sample.get("in", {}).get(marker)) for sample in ok_samples):
+            return "explicit_marker", marker, marker
+    for key in _replay_key_candidates(fields):
+        if not _name_tokens(key) & _IDEMPOTENCY_TOKENS:
+            continue
+        groups: Dict[Any, List[Dict[str, Any]]] = {}
+        for sample in ok_samples:
+            values = sample.get("in", {})
+            if key in values:
+                groups.setdefault(values[key], []).append(sample)
+        if any(len(group) > 1 for group in groups.values()):
+            return "matched_key", _REPLAY_FLAG, key
+    return None
+
+
+def _annotate_replay_samples(fields, samples):
+    """Carry replay applicability alongside each captured sample."""
+    samples = list(samples)
+    source = _select_replay_source(fields, samples)
+    if source is None:
+        return samples
+    method, _guard_field, replay_key = source
+    flags = []
+    seen = set()
+    for sample in samples:
+        values = sample.get("in", {})
+        if sample.get("status", "Ok") != "Ok":
+            flags.append(0)
+            continue
+        if method == "explicit_marker":
+            flags.append(int(_is_live(values.get(replay_key))))
+            continue
+        if replay_key not in values:
+            flags.append(0)
+            continue
+        try:
+            flags.append(int(values[replay_key] in seen))
+            seen.add(values[replay_key])
+        except TypeError:
+            flags.append(0)
+    annotated = []
+    for sample, flag in zip(samples, flags):
+        values = dict(sample.get("in", {}))
+        values[_REPLAY_FLAG] = flag
+        annotated.append({**sample, "in": values})
+    return annotated
+
+
 def _select_occupancy(generation_names, occupancy_names):
     for generation in generation_names:
         prefix = generation.lower().split("_", 1)[0]
@@ -166,6 +257,14 @@ def establishment_vc(candidate, compiler_vc):
             or type(candidate["origin"].get("complete")) is not bool
             or not isinstance(candidate["bound"], dict) or not candidate["bound"]):
         raise ValueError("expected an observation and an independent program context for its build")
+    replay = candidate["origin"].get("replay")
+    if replay is not None:
+        if not isinstance(replay, dict) or not isinstance(replay.get("guard"), list):
+            raise ValueError("replay candidates require an explicit replay guard")
+        if not _contains_expression(candidate["goal"], replay["guard"]):
+            raise ValueError("replay candidates require an explicit replay guard")
+    elif "idempotent_replay" in candidate["id"]:
+        raise ValueError("replay candidates require an explicit replay guard")
     variables = _variables(candidate["goal"])
     if any(name not in candidate["symbols"]
            or compiler_vc["symbols"].get(name) != candidate["symbols"][name]
@@ -267,6 +366,8 @@ class DynamicInvariantMiner:
         Each sample has shape: {"in": {...}, "out": {...}, "status": "Ok" | "Err"}.
         Returns pruned, dimensionally valid MinedInvariant list ready for Why3 emission.
         """
+        fields = list(fields)
+        samples = _annotate_replay_samples(fields, samples)
         ok_samples = [s for s in samples if s.get("status", "Ok") == "Ok"]
         if len(ok_samples) < self.min_support:
             return []
@@ -448,46 +549,20 @@ class DynamicInvariantMiner:
                     ),
                 ))
 
-        idempotency_tokens = {
-            "idempotency", "idempotent", "request", "req", "dedup", "message",
-            "msg", "operation", "op", "correlation", "key", "token",
-        }
-        opaque_inputs = [
-            f.name for f in fields
-            if f.role in ("in", "pre_state") and f.dim == SemanticDim.OPAQUE_ID
-        ]
-        key_candidates = sorted(
-            dict.fromkeys(opaque_inputs),
-            key=lambda name: (0 if _name_tokens(name) & idempotency_tokens else 1, opaque_inputs.index(name)),
-        )
-        replay_key = None
-        replay_samples = []
-        for key in key_candidates:
-            if not _name_tokens(key) & idempotency_tokens:
-                continue
-            groups: Dict[Any, List[Dict[str, Any]]] = {}
-            for sample in ok_samples:
-                if key in sample["in"]:
-                    groups.setdefault(sample["in"][key], []).append(sample)
-            repeated = [group for group in groups.values() if len(group) > 1]
-            if repeated:
-                replay_key = key
-                replay_samples = [sample for group in repeated for sample in group[1:]]
-                break
-        if replay_key is None:
-            replay_markers = [
-                f.name for f in fields
-                if f.role in ("in", "pre_state")
-                and _name_tokens(f.name) & {"replay", "replayed", "retry", "retried", "attempt", "duplicate"}
-            ]
-            marked = [
+        replay_source = _select_replay_source(fields, ok_samples)
+        if replay_source is not None:
+            replay_applicability, replay_guard_field, replay_key = replay_source
+            replay_samples = [
                 sample for sample in ok_samples
-                if any(_is_live(sample["in"].get(marker)) for marker in replay_markers)
+                if _is_live(sample["in"].get(replay_guard_field))
             ]
-            if replay_markers and marked:
-                replay_key = replay_markers[0]
-                replay_samples = marked
-        if replay_key is not None and replay_samples:
+            guard = ["not", ["eq", _in(replay_guard_field), _integer(0)]]
+            guard_keel = f"{replay_guard_field} != 0"
+            guard_why = f"Int64.to_int {replay_guard_field} <> 0"
+
+            def replay_applies(sample, field=replay_guard_field):
+                return _is_live(sample.get("in", {}).get(field))
+
             in_dims = {
                 f.name: f.dim for f in fields
                 if f.role in ("in", "pre_state") and f.dim != SemanticDim.OPAQUE_ID
@@ -507,15 +582,28 @@ class DynamicInvariantMiner:
                 ]
                 if len(rows) != len(replay_samples) or not all(source == result for source, result in rows):
                     continue
+
+                def check_replay(inp, out, field=name, guard_field=replay_guard_field):
+                    if guard_field not in inp:
+                        return out[field] == inp[field]
+                    return not _is_live(inp.get(guard_field)) or out[field] == inp[field]
+
                 discovered.append(MinedInvariant(
                     template_id="T7_IdempotentReplay",
                     domain="state",
                     expl_tag=f"idempotent_replay_{name}",
-                    keel_expr=f"res.{name} == {name}",
-                    whyml_expr=f"Int64.to_int result.{name} = Int64.to_int {name}",
-                    expr=["eq", _out(name), _in(name)],
+                    keel_expr=f"{guard_keel} => res.{name} == {name}",
+                    whyml_expr=(
+                        f"{guard_why} -> "
+                        f"Int64.to_int result.{name} = Int64.to_int {name}"
+                    ),
+                    expr=["implies", guard, ["eq", _out(name), _in(name)]],
                     priority=86,
-                    check_fn=lambda inp, out, key=name: out[key] == inp[key],
+                    check_fn=check_replay,
+                    applies_fn=replay_applies,
+                    replay_applicability=replay_applicability,
+                    replay_key=replay_key,
+                    replay_guard=guard,
                 ))
 
         err_samples = [s for s in samples if s.get("status") == "Err"]
@@ -710,6 +798,7 @@ class DynamicInvariantMiner:
 
     def mine_candidates(self, fields, samples, *, build_id, event_ids, complete=True):
         """Emit trace-scoped VCV1 conjectures over the captured scalar samples."""
+        fields = list(fields)
         event_ids = list(event_ids)
         if (not isinstance(build_id, str) or not build_id or type(complete) is not bool
                 or len(event_ids) != len(samples)
@@ -726,27 +815,63 @@ class DynamicInvariantMiner:
             }
             for sample in samples
         ]
+        samples = _annotate_replay_samples(fields, samples)
         digest = _digest([build_id, complete, sorted(zip(event_ids, samples))])
-        conjectures = [(inv.expl_tag, inv.sample_status, inv.expr, inv.basis)
-                       for inv in self.mine_postconditions(fields, samples)]
+        conjectures = [
+            {
+                "tag": inv.expl_tag,
+                "status": inv.sample_status,
+                "goal": inv.expr,
+                "basis": inv.basis,
+                "applies": inv.applies_fn,
+                "replay_applicability": inv.replay_applicability,
+                "replay_key": inv.replay_key,
+                "replay_guard": inv.replay_guard,
+            }
+            for inv in self.mine_postconditions(fields, samples)
+        ]
         envelope = self.mine_input_envelope(fields, samples)
         for name, (low, high) in sorted(envelope.bounds.items()):
-            conjectures.append((
-                f"observed_range_{name}", "Ok",
-                ["and", ["le", _integer(low), _in(name)], ["le", _in(name), _integer(high)]],
-                envelope.basis,
-            ))
+            conjectures.append({
+                "tag": f"observed_range_{name}",
+                "status": "Ok",
+                "goal": ["and", ["le", _integer(low), _in(name)],
+                         ["le", _in(name), _integer(high)]],
+                "basis": envelope.basis,
+                "applies": None,
+                "replay_applicability": None,
+                "replay_key": None,
+                "replay_guard": None,
+            })
         for left, right in sorted(envelope.pairwise_le):
-            conjectures.append((f"observed_le_{left}_{right}", "Ok",
-                                ["le", _in(left), _in(right)], envelope.basis))
+            conjectures.append({
+                "tag": f"observed_le_{left}_{right}",
+                "status": "Ok",
+                "goal": ["le", _in(left), _in(right)],
+                "basis": envelope.basis,
+                "applies": None,
+                "replay_applicability": None,
+                "replay_key": None,
+                "replay_guard": None,
+            })
 
         candidates = {}
-        for tag, status, goal, basis in conjectures:
+        for conjecture in conjectures:
+            tag = conjecture["tag"]
+            status = conjecture["status"]
+            goal = conjecture["goal"]
+            basis = conjecture["basis"]
+            applies = conjecture["applies"]
+            replay_applicability = conjecture["replay_applicability"]
+            replay_key = conjecture["replay_key"]
+            replay_guard = conjecture["replay_guard"]
             names = sorted(_variables(goal))
             rows = []
             refs = []
             for ref, sample in sorted(zip(event_ids, samples)):
                 if sample["status"] != status:
+                    continue
+                if applies is not None and not applies(sample):
                     continue
                 values = [sample[section].get(name) for section, name in
                           (symbol.split(".", 1) for symbol in names)]
@@ -763,13 +888,27 @@ class DynamicInvariantMiner:
                 for index, row in enumerate(rows)
             ])
             vc_id = f"candidate:{tag}:{_digest([digest, status, goal])}"
+            origin = {
+                "build_id": build_id,
+                "input_digest": digest,
+                "event_ids": refs,
+                "complete": complete,
+                "basis": basis,
+                "sample_status": status,
+            }
+            if replay_applicability is not None:
+                origin["replay"] = {
+                    "applicability": replay_applicability,
+                    "key": replay_key,
+                    "guard": deepcopy(replay_guard),
+                    "event_ids": list(refs),
+                }
             candidates[vc_id] = {
                 "version": 1,
                 "id": vc_id,
                 "scope": "trace",
                 "profile": "QF_LIA",
-                "origin": {"build_id": build_id, "input_digest": digest, "event_ids": refs,
-                           "complete": complete, "basis": basis, "sample_status": status},
+                "origin": origin,
                 "symbols": dict.fromkeys([*names, "sample"], "Int"),
                 "premises": [{"id": "captured_samples", "basis": basis,
                               "ref": f"capture:{digest}", "expr": observed}],

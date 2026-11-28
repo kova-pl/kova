@@ -7,6 +7,7 @@ from scripts.obs_hunt.invariant_templates import (
     DynamicInvariantMiner,
     FieldSpec,
     SemanticDim,
+    establishment_vc,
     infer_semantic_dim,
 )
 
@@ -120,10 +121,131 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         mined = DynamicInvariantMiner(min_support=6).mine_postconditions(fields, samples)
 
         t7 = next(invariant for invariant in mined if invariant.template_id.startswith("T7"))
-        self.assertEqual(t7.keel_expr, "res.state == state")
+        self.assertEqual(t7.keel_expr, "__replay != 0 => res.state == state")
+        self.assertEqual(t7.replay_applicability, "matched_key")
+        self.assertEqual(t7.replay_key, "request_id")
+        self.assertTrue(t7.check_fn({"state": 1, "__replay": 1}, {"state": 1}))
+        self.assertFalse(t7.check_fn({"state": 1, "__replay": 1}, {"state": 2}))
+        self.assertTrue(t7.check_fn({"state": 0, "__replay": 0}, {"state": 1}))
         self.assertTrue(t7.check_fn({"state": 1}, {"state": 1}))
         self.assertFalse(t7.check_fn({"state": 1}, {"state": 2}))
         self.assertNotIn("request_id", t7.keel_expr)
+
+    def test_t7_candidate_only_binds_replay_rows(self):
+        fields = [
+            FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+        ]
+        samples = [
+            {"in": {"request_id": 100, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 100, "state": 1}, "out": {"state": 1}},
+            {"in": {"request_id": 200, "state": 0}, "out": {"state": 2}},
+            {"in": {"request_id": 200, "state": 2}, "out": {"state": 2}},
+            {"in": {"request_id": 300, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 300, "state": 1}, "out": {"state": 1}},
+        ]
+
+        candidates = DynamicInvariantMiner(min_support=6).mine_candidates(
+            fields,
+            samples,
+            build_id="replay-candidate",
+            event_ids=["a", "b", "c", "d", "e", "f"],
+        )
+
+        t7 = next(
+            candidate
+            for candidate in candidates
+            if candidate["id"].startswith("candidate:idempotent_replay_state")
+        )
+        self.assertEqual(t7["origin"]["event_ids"], ["b", "d", "f"])
+        self.assertEqual(t7["origin"]["replay"]["event_ids"], ["b", "d", "f"])
+        self.assertEqual(t7["origin"]["replay"]["applicability"], "matched_key")
+        self.assertEqual(t7["origin"]["replay"]["key"], "request_id")
+        self.assertEqual(t7["goal"][0], "implies")
+        self.assertIn("in.__replay", t7["symbols"])
+
+    def test_t7_explicit_marker_guards_candidate(self):
+        fields = [
+            FieldSpec("replay", SemanticDim.STATE_ENUM, "in"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+        ]
+        samples = [
+            {"in": {"replay": 0, "state": 0}, "out": {"state": 1}},
+            {"in": {"replay": 1, "state": 1}, "out": {"state": 1}},
+            {"in": {"replay": 0, "state": 0}, "out": {"state": 2}},
+            {"in": {"replay": 1, "state": 2}, "out": {"state": 2}},
+        ]
+
+        candidates = DynamicInvariantMiner(min_support=4).mine_candidates(
+            fields,
+            samples,
+            build_id="explicit-replay",
+            event_ids=["a", "b", "c", "d"],
+        )
+
+        t7 = next(
+            candidate
+            for candidate in candidates
+            if candidate["id"].startswith("candidate:idempotent_replay_state")
+        )
+        self.assertEqual(
+            t7["goal"],
+            ["implies", ["not", ["eq", ["v", "in.replay"], ["int", "0"]]],
+             ["eq", ["v", "out.state"], ["v", "in.state"]]],
+        )
+        self.assertEqual(t7["origin"]["event_ids"], ["b", "d"])
+        self.assertEqual(t7["origin"]["replay"]["applicability"], "explicit_marker")
+
+    def test_t7_program_vc_requires_an_explicit_replay_guard(self):
+        fields = [
+            FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+            FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+        ]
+        samples = [
+            {"in": {"request_id": 100, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 100, "state": 1}, "out": {"state": 1}},
+            {"in": {"request_id": 200, "state": 0}, "out": {"state": 2}},
+            {"in": {"request_id": 200, "state": 2}, "out": {"state": 2}},
+            {"in": {"request_id": 300, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 300, "state": 1}, "out": {"state": 1}},
+        ]
+        candidate = next(
+            candidate
+            for candidate in DynamicInvariantMiner(min_support=6).mine_candidates(
+                fields,
+                samples,
+                build_id="replay-program",
+                event_ids=["a", "b", "c", "d", "e", "f"],
+            )
+            if candidate["id"].startswith("candidate:idempotent_replay_state")
+        )
+        compiler = {
+            "version": 1,
+            "id": "replay_program",
+            "scope": "program",
+            "profile": candidate["profile"],
+            "origin": {
+                "build_id": candidate["origin"]["build_id"],
+                "input_digest": "compiler-digest",
+            },
+            "symbols": dict(candidate["symbols"]),
+            "premises": [],
+            "goal": ["bool", True],
+            "bound": None,
+        }
+
+        vc = establishment_vc(candidate, compiler)
+        self.assertEqual(vc["goal"], candidate["goal"])
+
+        unguarded = dict(
+            candidate,
+            goal=["eq", ["v", "out.state"], ["v", "in.state"]],
+        )
+        with self.assertRaisesRegex(ValueError, "replay guard"):
+            establishment_vc(unguarded, compiler)
 
     def test_t10_guards_generation_match_by_slot_occupancy(self):
         fields = [
