@@ -887,6 +887,15 @@ static int backup_to(sqlite_db_t* db, const char* path) {
     if (!path || !*path || strcmp(path, ":memory:") == 0) {
         return record(db, KEEL_SQLITE_MISUSE, "SQLite backup requires a destination file");
     }
+#ifdef _WIN32
+    if (strncmp(path, "\\\\?\\", 4) != 0 && strncmp(path, "\\\\.\\", 4) != 0) {
+        // Win32 can trim the destination name while leaving the sidecar probe unchanged.
+        char last = path[strlen(path) - 1];
+        if (last == '.' || last == ' ' || last == '\\' || last == '/') {
+            return record(db, KEEL_SQLITE_CANTOPEN, "SQLite backup requires a Windows filename without trailing dots or spaces");
+        }
+    }
+#endif
     if (!sqlite.sqlite3_randomness) {
         return record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite backup temp file generation is unavailable");
     }
