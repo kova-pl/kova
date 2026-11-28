@@ -36,12 +36,12 @@ struct FakeFileHandle {
     node_index: i64,
     readable: bool,
     writable: bool,
-    closed: bool,
+    close_attempts: i64,
 }
 
 struct FakeDirHandle {
     node_index: i64,
-    closed: bool,
+    close_attempts: i64,
 }
 
 const FAKE_HANDLE_STRIDE: i64 = 1 << 32
@@ -276,7 +276,7 @@ fn fake_file_handle_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
-    if handle.closed {
+    if handle.close_attempts > 0 {
         return Err(FsError.Closed)
     }
     return Ok(index)
@@ -315,7 +315,7 @@ fn fake_dir_handle_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
-    if handle.closed {
+    if handle.close_attempts > 0 {
         return Err(FsError.Closed)
     }
     return Ok(index)
@@ -428,7 +428,7 @@ impl Fs for FakeFs {
             node_index: index,
             readable: options.read,
             writable: options.write,
-            closed: false,
+            close_attempts: 0,
         })
         return Ok(File.from_token(
             self.issuer * FAKE_HANDLE_STRIDE + self.file_handles.len(),
@@ -453,7 +453,7 @@ impl Fs for FakeFs {
         }
         self.dir_handles.push(FakeDirHandle {
             node_index: index,
-            closed: false,
+            close_attempts: 0,
         })
         return Ok(Dir.from_token(
             self.issuer * FAKE_HANDLE_STRIDE + self.dir_handles.len(),
@@ -758,11 +758,11 @@ impl Fs for FakeFs {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
         }
-        if handle.closed {
+        handle.close_attempts += 1
+        self.file_handles.set(index, handle)
+        if handle.close_attempts > 1 {
             return Ok(void)
         }
-        handle.closed = true
-        self.file_handles.set(index, handle)
         if self.fail_close_after_release {
             return Err(FsError.Io)
         }
@@ -775,11 +775,11 @@ impl Fs for FakeFs {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
         }
-        if handle.closed {
+        handle.close_attempts += 1
+        self.dir_handles.set(index, handle)
+        if handle.close_attempts > 1 {
             return Ok(void)
         }
-        handle.closed = true
-        self.dir_handles.set(index, handle)
         if self.fail_close_after_release {
             return Err(FsError.Io)
         }
@@ -1196,6 +1196,31 @@ fn check_handle_lifecycle(mut last_issuer: i64) -> void {
     backend.destroy()
 }
 
+fn check_close_error_consumes_handle(mut last_issuer: i64) -> void {
+    let mut backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.fail_close_after_release = true
+    backend.add_file("file.txt", "failing close")
+    let router = expect_mount(MountFs.create(725))
+    expect_void(router.mount_root(backend, false))
+
+    let file = expect_file(router.open(PathView.posix("file.txt"), OpenOptions.read_only()))
+    let dir = expect_dir(router.open_dir(PathView.posix(".")))
+    expect_error(router.close_file(file), FsError.Io)
+    expect_error(router.close_dir(dir), FsError.Io)
+    assert_eq(router.live_file_handle_count(), 0)
+    assert_eq(router.live_dir_handle_count(), 0)
+    expect_error(router.sync_file(file), FsError.Closed)
+    expect_error(router.sync_dir(dir), FsError.Closed)
+    expect_void(router.close_file(file))
+    expect_void(router.close_dir(dir))
+
+    router.destroy()
+
+    assert_eq(backend.file_handles[0].close_attempts, 1)
+    assert_eq(backend.dir_handles[0].close_attempts, 1)
+    backend.destroy()
+}
+
 fn check_destroy_closes_child_handles(mut last_issuer: i64) -> void {
     let mut failing = fake_fs(mut last_issuer, FsCapabilities.read_write())
     failing.fail_close_after_release = true
@@ -1450,6 +1475,7 @@ fn main() -> i64 {
     check_rename_routing(mut last_issuer)
     check_renamed_dir_handles(mut last_issuer)
     check_handle_lifecycle(mut last_issuer)
+    check_close_error_consumes_handle(mut last_issuer)
     check_destroy_closes_child_handles(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)
     check_handle_issuers(mut last_issuer)
