@@ -154,7 +154,7 @@ _IDEMPOTENCY_TOKENS = {
 
 _REPLAY_MARKER_NAMES = {
     "replay", "replayed", "is_replay", "is_replayed", "replay_flag",
-    "is_retry", "is_retried", "retry_flag", "is_duplicate",
+    "is_retry", "is_retried", "retry_flag", "duplicate", "is_duplicate",
 }
 
 _REPLAY_FLAG = "__replay"

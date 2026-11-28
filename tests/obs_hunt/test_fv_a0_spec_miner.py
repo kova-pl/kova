@@ -213,6 +213,34 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
         self.assertEqual(t7["origin"]["replay"]["applicability"], "explicit_marker")
         self.assertEqual(t7["origin"]["replay"]["key"], "replay")
 
+    def test_t7_boolean_duplicate_marks_replay_unless_opaque(self):
+        samples = [
+            {"in": {"request_id": 100, "duplicate": False, "state": 0}, "out": {"state": 1}},
+            {"in": {"request_id": 100, "duplicate": False, "state": 1}, "out": {"state": 1}},
+            {"in": {"request_id": 200, "duplicate": True, "state": 2}, "out": {"state": 2}},
+        ]
+        for dim, applicability, key, replay_event in (
+            (SemanticDim.STATE_ENUM, "explicit_marker", "duplicate", "marked-replay"),
+            (SemanticDim.OPAQUE_ID, "matched_key", "request_id", "repeated-key"),
+        ):
+            with self.subTest(dim=dim):
+                fields = [
+                    FieldSpec("duplicate", dim, "in"),
+                    FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
+                    FieldSpec("state", SemanticDim.STATE_ENUM, "pre_state"),
+                    FieldSpec("state", SemanticDim.STATE_ENUM, "post_state"),
+                ]
+                candidates = DynamicInvariantMiner(min_support=3).mine_candidates(
+                    fields, samples, build_id="duplicate-marker",
+                    event_ids=["first", "repeated-key", "marked-replay"],
+                )
+                t7 = next(candidate for candidate in candidates
+                          if candidate["id"].startswith("candidate:idempotent_replay_state"))
+                replay = t7["origin"]["replay"]
+                self.assertEqual(replay["applicability"], applicability)
+                self.assertEqual(replay["key"], key)
+                self.assertEqual(replay["event_ids"], [replay_event])
+
     def test_t7_program_vc_requires_the_compiler_replay_guard_as_antecedent(self):
         fields = [
             FieldSpec("request_id", SemanticDim.OPAQUE_ID, "in"),
