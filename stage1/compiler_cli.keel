@@ -32,6 +32,8 @@ import compiler_timings
 
 extern "c" fn keel_host_resolve_project_snapshot(path: String, command: String, target: String,
     system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64) -> i64
+extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
+    testing: i64, cache: String, archive: i64, objects: i64, libraries: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_cache_io_json() -> String
 extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
@@ -955,6 +957,40 @@ fn prefer_verified_native_release(command: String, opts: CliOptions, project_roo
         !opts.dump_ir && opts.graph == "" && opts.header_path == ""
 }
 
+fn append_native_link_paths(out: i64, paths: i64) -> bool {
+    let mut i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        if build_find_byte(path, 10, 0) != str_len(path) {
+            unsafe { keel_eprintln("error: newline in native link argument") }
+            return false
+        }
+        buf_push_str(out, path)
+        buf_push_byte(out, 10)
+        i += 1
+    }
+    return true
+}
+
+fn prepare_native_libraries(project: i64, index: i64, opts: CliOptions, testing: bool, archive: bool) -> Option[String] {
+    let objects = svec_new()
+    let libraries = svec_new()
+    let status = unsafe { keel_host_prepare_native_inputs(project, index, opts.target, flag(testing),
+        opts.global_cache_dir, flag(archive), objects, libraries) }
+    if status != 0 { return None }
+    let out = buf_new()
+    if !append_native_link_paths(out, objects) { return None }
+    if !archive {
+        let flags = buf_as_str(opts.libraries)
+        if flags != "" {
+            buf_push_str(out, flags)
+            if !build_ends(flags, "\n") { buf_push_byte(out, 10) }
+        }
+        if !append_native_link_paths(out, libraries) { return None }
+    }
+    return Some(buf_as_str(out))
+}
+
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64) -> i64 {
     let project = resolved.source.handle
     let input = svec_get(resolved.inputs, index)
@@ -1034,13 +1070,8 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
     let workspace = if project_root == "" { path_dirname(input) } else { project_root }
-    let mut libraries: String = buf_as_str(opts.libraries)
-    if !wasm_target(opts.target) {
-        let status: i64 = unsafe { keel_host_prepare_native_link(project, index, opts.target,
-            flag(testing), libraries, opts.global_cache_dir, flag(archive)) }
-        if status != 0 { return status }
-        libraries = unsafe { keel_host_native_link_args(project) }
-    }
+    let libraries = if wasm_target(opts.target) { buf_as_str(opts.libraries) }
+        else { prepare_native_libraries(project, index, opts, testing, archive) orelse { return 1 } }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         return unsafe { keel_host_run_probe(project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
