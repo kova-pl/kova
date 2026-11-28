@@ -10,6 +10,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
+
 #ifdef __APPLE__
 #define INTERPOSE(result, name, args)                                       \
     static result test_##name args;                                         \
@@ -58,6 +62,16 @@ INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
     return CALL_REAL(mkdirat, parent, path, mode);
 }
 
+#ifdef __linux__
+INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
+{
+    int result = CALL_REAL(fstatfs, fd, status);
+    if (result == 0 && getenv("DWU041_FAKE_PROC"))
+        status->f_type = 0xef53; // ext4
+    return result;
+}
+#endif
+
 INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
 {
 #ifdef __linux__
@@ -65,10 +79,15 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
     if (address->sa_family == AF_UNIX &&
         length >= offsetof(struct sockaddr_un, sun_path) + sizeof(proc_prefix) &&
         strncmp(((const struct sockaddr_un *)address)->sun_path,
-                proc_prefix, sizeof(proc_prefix) - 1) == 0 &&
-        getenv("DWU041_NO_PROC")) {
-        errno = ENOENT;
-        return -1;
+                proc_prefix, sizeof(proc_prefix) - 1) == 0) {
+        if (getenv("DWU041_FAKE_PROC")) {
+            fputs("attempted a staged bind through a procfs lookalike\n", stderr);
+            abort();
+        }
+        if (getenv("DWU041_NO_PROC")) {
+            errno = ENOENT;
+            return -1;
+        }
     }
     if (address->sa_family == AF_UNIX &&
         length == offsetof(struct sockaddr_un, sun_path) + sizeof("s") &&

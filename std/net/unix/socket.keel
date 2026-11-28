@@ -45,6 +45,10 @@ const O_PATH_FLAG: i32 = 2097152
 const SYS_FCHMODAT2: i64 = 452
 @cfg(target_os: "linux")
 const AT_EMPTY_PATH: i64 = 4096
+@cfg(target_os: "linux")
+const PROC_FD_DIRECTORY: String = "/proc/thread-self/fd"
+@cfg(target_os: "linux")
+const PROC_SUPER_MAGIC: i64 = 0x9fa0
 const STAGING_MODE: u32 = 448 // 0700
 const STAGED_SOCKET: String = "s"
 const FD_CLOEXEC: i32 = 1
@@ -106,6 +110,8 @@ extern "c" fn __errno_location() -> i64
 extern "c" fn syscall(number: i64, directory: i64, path: String, mode: i64, flags: i64) -> i64
 @cfg(target_os: "linux")
 extern "c" fn fchmod(fd: i32, mode: u32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn fstatfs(fd: i32, status: i64) -> i32
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -769,8 +775,30 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 }
 
 @cfg(target_os: "linux")
+fn unix_has_proc_fd_directory() -> bool {
+    let directory = unsafe {
+        openat(AT_FDCWD, PROC_FD_DIRECTORY, DIRECTORY_OPEN_FLAGS | O_NOFOLLOW_FLAG)
+    }
+    if directory < 0 {
+        return false
+    }
+    defer { unix_close_fd(directory) }
+    let status = unsafe { malloc(512) }
+    if status == 0 {
+        return false
+    }
+    defer { unsafe { free(status) } }
+    // f_type is the first word of struct statfs on the supported Linux ABIs.
+    return unsafe { fstatfs(directory, status) == 0 &&
+        ptr_load[i64](status, 0) == PROC_SUPER_MAGIC }
+}
+
+@cfg(target_os: "linux")
 fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
-    let short_path = "/proc/thread-self/fd/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
+    if !unix_has_proc_fd_directory() {
+        return unix_bind_staged_relative(fd, directory)
+    }
+    let short_path = PROC_FD_DIRECTORY ++ "/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
     unix_bind_address(fd, try unix_sockaddr_text(short_path, 2)) catch |error| {
         if error != UnixError.NotFound && error != UnixError.PermissionDenied {
             return Err(error)
