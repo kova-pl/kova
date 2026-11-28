@@ -1,0 +1,442 @@
+//! POSIX tar header primitives for the sequential archive codec.
+//!
+//! Headers are fixed 512-byte records. Numeric fields accept the traditional
+//! octal form and the base-256 extension used for values above 8 GiB.
+
+package std.archive.tar
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.text
+
+pub const TAR_BLOCK_BYTES: i64 = 512
+pub const TAR_END_BYTES: i64 = 1024
+pub const TAR_OCTAL_MAX: i64 = 8589934591
+
+pub enum TarErr {
+    TruncatedHeader,
+    TruncatedData,
+    InvalidChecksum,
+    InvalidHeader,
+    InvalidTypeFlag,
+    InvalidSize,
+    InvalidPadding,
+    InvalidPax,
+    InvalidPath,
+    TrailingData,
+    Unsupported,
+    OutOfMemory,
+}
+
+pub enum TarType {
+    Regular,
+    HardLink,
+    Symlink,
+    Directory,
+    PaxExtended,
+    PaxGlobal,
+}
+
+pub struct TarHeader {
+    pub path: String,
+    pub link_path: String,
+    pub kind: TarType,
+    pub size: i64,
+    pub mode: i64,
+    pub uid: i64,
+    pub gid: i64,
+    pub mtime: i64,
+}
+
+fn tar_byte(block: ByteBuffer, offset: i64) -> i64 {
+    return match block.at(offset) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
+
+fn tar_set(block: ByteBuffer, offset: i64, value: i64) -> Result[void, TarErr] {
+    block.set(offset, value as u8) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn tar_buffer(capacity: i64) -> Result[ByteBuffer, TarErr] {
+    let buffer = Bytes.with_capacity(capacity) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(buffer)
+}
+
+fn tar_zero_block() -> Result[ByteBuffer, TarErr] {
+    let block = try tar_buffer(TAR_BLOCK_BYTES)
+    block.set_len(TAR_BLOCK_BYTES)
+    return Ok(block)
+}
+
+fn tar_octal_capacity(width: i64) -> i64 {
+    let mut value = 1
+    let mut index = 0
+    while index < width - 1 {
+        value *= 8
+        index += 1
+    }
+    return value - 1
+}
+
+fn tar_write_octal(block: ByteBuffer, offset: i64, width: i64, value: i64) -> Result[void, TarErr] {
+    if value < 0 || value > tar_octal_capacity(width) {
+        return Err(TarErr.InvalidSize)
+    }
+    let mut remaining = value
+    let mut index = offset + width - 2
+    while index >= offset {
+        try tar_set(block, index, 48 + remaining % 8)
+        remaining /= 8
+        index -= 1
+    }
+    try tar_set(block, offset + width - 1, 0)
+    return Ok(void)
+}
+
+fn tar_write_number(
+    block: ByteBuffer,
+    offset: i64,
+    width: i64,
+    value: i64,
+) -> Result[void, TarErr] {
+    if value < 0 {
+        return Err(TarErr.InvalidSize)
+    }
+    if value <= tar_octal_capacity(width) {
+        return tar_write_octal(block, offset, width, value)
+    }
+    if width < 9 {
+        return Err(TarErr.InvalidSize)
+    }
+    let mut remaining = value
+    let mut index = offset + width - 1
+    while index > offset {
+        try tar_set(block, index, remaining & 255)
+        remaining >>= 8
+        index -= 1
+    }
+    if remaining != 0 {
+        return Err(TarErr.InvalidSize)
+    }
+    try tar_set(block, offset, 128)
+    return Ok(void)
+}
+
+fn tar_read_octal(block: ByteBuffer, offset: i64, width: i64) -> Result[i64, TarErr] {
+    let end = offset + width
+    let first = tar_byte(block, offset)
+    if first < 0 {
+        return Err(TarErr.TruncatedHeader)
+    }
+    if (first & 128) != 0 {
+        if first != 128 {
+            return Err(TarErr.InvalidSize)
+        }
+        let mut value = 0
+        let mut index = offset + 1
+        while index < end {
+            let octet = tar_byte(block, index)
+            if value > (9223372036854775807 - octet) / 256 {
+                return Err(TarErr.InvalidSize)
+            }
+            value = value * 256 + octet
+            index += 1
+        }
+        return Ok(value)
+    }
+
+    let mut index = offset
+    while index < end && tar_byte(block, index) == 32 {
+        index += 1
+    }
+    let digits = index
+    let mut value = 0
+    while index < end {
+        let octet = tar_byte(block, index)
+        if octet < 48 || octet > 55 {
+            break
+        }
+        if value > (9223372036854775807 - (octet - 48)) / 8 {
+            return Err(TarErr.InvalidSize)
+        }
+        value = value * 8 + octet - 48
+        index += 1
+    }
+    if index == digits {
+        return Err(TarErr.InvalidSize)
+    }
+    while index < end {
+        let octet = tar_byte(block, index)
+        if octet != 0 && octet != 32 {
+            return Err(TarErr.InvalidSize)
+        }
+        index += 1
+    }
+    return Ok(value)
+}
+
+fn tar_read_checksum(block: ByteBuffer) -> Result[i64, TarErr] {
+    return tar_read_octal(block, 148, 8)
+}
+
+fn tar_checksum(block: ByteBuffer) -> Result[i64, TarErr] {
+    if block.len() < TAR_BLOCK_BYTES {
+        return Err(TarErr.TruncatedHeader)
+    }
+    let mut sum = 0
+    let mut index = 0
+    while index < TAR_BLOCK_BYTES {
+        sum += if index >= 148 && index < 156 { 32 } else { tar_byte(block, index) }
+        index += 1
+    }
+    return Ok(sum)
+}
+
+fn tar_write_checksum(block: ByteBuffer) -> Result[void, TarErr] {
+    let sum = try tar_checksum(block)
+    let mut remaining = sum
+    let mut index = 148
+    while index < 148 + 6 {
+        try tar_set(block, index, 48 + remaining / 32768)
+        remaining = (remaining % 32768) * 8
+        index += 1
+    }
+    try tar_set(block, 154, 0)
+    try tar_set(block, 155, 32)
+    return Ok(void)
+}
+
+fn tar_reset_checksum(block: ByteBuffer) -> Result[void, TarErr] {
+    let mut index = 148
+    while index < 156 {
+        try tar_set(block, index, 32)
+        index += 1
+    }
+    return Ok(void)
+}
+
+pub fn tar_rewrite_header_checksum(block: ByteBuffer) -> Result[void, TarErr] {
+    if block.len() < TAR_BLOCK_BYTES {
+        return Err(TarErr.TruncatedHeader)
+    }
+    try tar_reset_checksum(block)
+    return tar_write_checksum(block)
+}
+
+pub fn tar_type_from_flag(flag: i64) -> Result[TarType, TarErr] {
+    return match flag {
+        0 => Ok(TarType.Regular),
+        48 => Ok(TarType.Regular),
+        49 => Ok(TarType.HardLink),
+        50 => Ok(TarType.Symlink),
+        53 => Ok(TarType.Directory),
+        120 => Ok(TarType.PaxExtended),
+        103 => Ok(TarType.PaxGlobal),
+        _ => Err(TarErr.InvalidTypeFlag),
+    }
+}
+
+fn tar_type_flag(kind: TarType) -> i64 {
+    return match kind {
+        TarType.Regular => 48,
+        TarType.HardLink => 49,
+        TarType.Symlink => 50,
+        TarType.Directory => 53,
+        TarType.PaxExtended => 120,
+        TarType.PaxGlobal => 103,
+    }
+}
+
+fn tar_write_text(
+    block: ByteBuffer,
+    offset: i64,
+    width: i64,
+    value: String,
+) -> Result[void, TarErr] {
+    let size = byte_len(value)
+    if size > width {
+        return Err(TarErr.InvalidPath)
+    }
+    let mut index = 0
+    while index < size {
+        let octet = byte_at(value, index)
+        if octet == 0 {
+            return Err(TarErr.InvalidPath)
+        }
+        try tar_set(block, offset + index, octet)
+        index += 1
+    }
+    while index < width {
+        try tar_set(block, offset + index, 0)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn tar_read_text(block: ByteBuffer, offset: i64, width: i64) -> Result[String, TarErr] {
+    let end = offset + width
+    let mut stop = offset
+    while stop < end && tar_byte(block, stop) != 0 {
+        stop += 1
+    }
+    let mut index = stop
+    while index < end {
+        if tar_byte(block, index) != 0 {
+            return Err(TarErr.InvalidHeader)
+        }
+        index += 1
+    }
+    if stop == offset {
+        return Ok("")
+    }
+    let output = try tar_buffer(stop - offset)
+    output.set_len(stop - offset)
+    let mut cursor = offset
+    while cursor < stop {
+        let octet = tar_byte(block, cursor)
+        try tar_set(output, cursor - offset, octet)
+        cursor += 1
+    }
+    let decoded = output.to_str() catch |_| {
+        output.destroy()
+        return Err(TarErr.InvalidHeader)
+    }
+    output.destroy()
+    return Ok(decoded)
+}
+
+fn tar_write_magic(block: ByteBuffer) -> Result[void, TarErr] {
+    try tar_set(block, 257, 117)
+    try tar_set(block, 258, 115)
+    try tar_set(block, 259, 116)
+    try tar_set(block, 260, 97)
+    try tar_set(block, 261, 114)
+    try tar_set(block, 262, 0)
+    try tar_set(block, 263, 48)
+    try tar_set(block, 264, 48)
+    return Ok(void)
+}
+
+fn tar_magic_valid(block: ByteBuffer) -> bool {
+    return tar_byte(block, 257) == 117 && tar_byte(block, 258) == 115 &&
+    tar_byte(block, 259) == 116 && tar_byte(block, 260) == 97 &&
+    tar_byte(block, 261) == 114 && tar_byte(block, 262) == 0 &&
+    tar_byte(block, 263) == 48 && tar_byte(block, 264) == 48
+}
+
+// Split a path into the ustar prefix/name pair. A path that needs PAX returns
+// None after validating that it is nonempty and NUL-free.
+pub fn tar_ustar_path_parts(path: String) -> Result[Option[(String, String)], TarErr] {
+    let size = byte_len(path)
+    if size == 0 {
+        return Err(TarErr.InvalidPath)
+    }
+    let mut index = 0
+    while index < size {
+        if byte_at(path, index) == 0 {
+            return Err(TarErr.InvalidPath)
+        }
+        index += 1
+    }
+    if size <= 100 {
+        return Ok(Some(("", path)))
+    }
+    if size > 256 {
+        return Ok(None)
+    }
+    let mut split = 0
+    let mut candidate = if size < 155 { size - 1 } else { 155 }
+    while candidate > 0 {
+        if byte_at(path, candidate) == 47 &&
+        candidate <= 155 && size - candidate - 1 <= 100 {
+            split = candidate
+            break
+        }
+        candidate -= 1
+    }
+    if split == 0 {
+        return Ok(None)
+    }
+    return Ok(Some((byte_slice(path, 0, split), byte_slice(path, split + 1, size))))
+}
+
+fn tar_valid_type_size(kind: TarType, size: i64) -> bool {
+    if size < 0 {
+        return false
+    }
+    return match kind {
+        TarType.Directory => size == 0,
+        TarType.Symlink => size == 0,
+        TarType.HardLink => size == 0,
+        _ => true,
+    }
+}
+
+pub fn tar_encode_header(header: TarHeader) -> Result[ByteBuffer, TarErr] {
+    if !tar_valid_type_size(header.kind, header.size) {
+        return Err(TarErr.InvalidSize)
+    }
+    if header.mode < 0 || header.uid < 0 || header.gid < 0 || header.mtime < 0 {
+        return Err(TarErr.InvalidSize)
+    }
+    let split = try tar_ustar_path_parts(header.path)
+    let parts = split orelse { return Err(TarErr.Unsupported) }
+    let block = try tar_zero_block()
+    try tar_write_text(block, 0, 100, parts.1)
+    try tar_write_number(block, 100, 8, header.mode)
+    try tar_write_number(block, 108, 8, header.uid)
+    try tar_write_number(block, 116, 8, header.gid)
+    try tar_write_number(block, 124, 12, header.size)
+    try tar_write_number(block, 136, 12, header.mtime)
+    try tar_reset_checksum(block)
+    try tar_set(block, 156, tar_type_flag(header.kind))
+    try tar_write_text(block, 157, 100, header.link_path)
+    try tar_write_magic(block)
+    try tar_write_text(block, 345, 155, parts.0)
+    try tar_write_checksum(block)
+    return Ok(block)
+}
+
+pub fn tar_decode_header(block: ByteBuffer) -> Result[TarHeader, TarErr] {
+    if block.len() < TAR_BLOCK_BYTES {
+        return Err(TarErr.TruncatedHeader)
+    }
+    if !tar_magic_valid(block) {
+        return Err(TarErr.Unsupported)
+    }
+    let stored = try tar_read_checksum(block)
+    let actual = try tar_checksum(block)
+    if stored != actual {
+        return Err(TarErr.InvalidChecksum)
+    }
+    let kind = try tar_type_from_flag(tar_byte(block, 156))
+    let size = try tar_read_octal(block, 124, 12)
+    if !tar_valid_type_size(kind, size) {
+        return Err(TarErr.InvalidSize)
+    }
+    let name = try tar_read_text(block, 0, 100)
+    let prefix = try tar_read_text(block, 345, 155)
+    let path = if prefix == "" { name } else { prefix ++ "/" ++ name }
+    if path == "" {
+        return Err(TarErr.InvalidPath)
+    }
+    return Ok(TarHeader {
+        path: path,
+        link_path: try tar_read_text(block, 157, 100),
+        kind: kind,
+        size: size,
+        mode: try tar_read_octal(block, 100, 8),
+        uid: try tar_read_octal(block, 108, 8),
+        gid: try tar_read_octal(block, 116, 8),
+        mtime: try tar_read_octal(block, 136, 12),
+    })
+}
+
+pub fn tar_padding(size: i64) -> Result[i64, TarErr] {
+    if size < 0 {
+        return Err(TarErr.InvalidSize)
+    }
+    return Ok((TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+}

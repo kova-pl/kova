@@ -1,0 +1,120 @@
+package dwu.w1_007.header_test
+
+import std.archive.tar.{TarType, TarHeader, TarErr, TAR_BLOCK_BYTES, TAR_OCTAL_MAX,
+    tar_decode_header, tar_encode_header, tar_rewrite_header_checksum, tar_ustar_path_parts,
+}
+import std.bytes.{ByteBuffer}
+import std.text.{repeat}
+
+fn require(condition: bool, message: String) -> void {
+    if !condition {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn expect_invalid_checksum(block: ByteBuffer) -> bool {
+    return match tar_decode_header(block) {
+        Err(TarErr.InvalidChecksum) => true,
+        _ => false,
+    }
+}
+
+fn test_header_roundtrip() -> Result[void, TarErr] {
+    let path = "opt/kova/releases/2026.11.28/application-bundle.tar"
+    let header = try tar_encode_header(TarHeader {
+        path: path,
+        link_path: "",
+        kind: TarType.Regular,
+        size: 1234567,
+        mode: 420,
+        uid: 501,
+        gid: 20,
+        mtime: 1700000000,
+    })
+    defer header.destroy()
+    require(header.len() == TAR_BLOCK_BYTES, "header is one 512-byte record")
+    let decoded = try tar_decode_header(header)
+    require(decoded.path == path, "ustar prefix/name round-trip")
+    require(decoded.size == 1234567, "size round-trip")
+    require(decoded.mode == 420 && decoded.uid == 501 && decoded.gid == 20, "metadata round-trip")
+    require(decoded.mtime == 1700000000, "mtime round-trip")
+    return Ok(void)
+}
+
+fn test_base256_size() -> Result[void, TarErr] {
+    let large = TAR_OCTAL_MAX + 1
+    let header = try tar_encode_header(TarHeader {
+        path: "large.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: large,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+    defer header.destroy()
+    require(header.at(124) == Some(128 as u8), "large size uses base-256")
+    let decoded = try tar_decode_header(header)
+    require(decoded.size == large, "base-256 size round-trip")
+    return Ok(void)
+}
+
+fn test_prefix_split() -> Result[void, TarErr] {
+    let long_prefix = repeat("release/", 18)
+    let path = long_prefix ++ "binary"
+    let parts = try tar_ustar_path_parts(path)
+    let split = match parts {
+        Some(pair) => pair,
+        None => {
+            require(false, "expected a ustar split")
+            return Ok(void)
+        },
+    }
+    require(split.0 != "" && split.0 ++ "/" ++ split.1 == path, "ustar path split reconstructs")
+    return Ok(void)
+}
+
+fn test_checksum_rejection() -> Result[void, TarErr] {
+    let header = try tar_encode_header(TarHeader {
+        path: "checksum.txt",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+    defer header.destroy()
+    header.set(0, 98) catch |_| { return Err(TarErr.OutOfMemory) }
+    require(expect_invalid_checksum(header), "bad checksum is rejected")
+    header.set(0, 99) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(header)
+    let decoded = try tar_decode_header(header)
+    require(decoded.path == "checksum.txt", "rewritten checksum is accepted")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let first = match test_header_roundtrip() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let second = match test_base256_size() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let third = match test_prefix_split() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fourth = match test_checksum_rejection() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth, "header test failed")
+    println("dwu w1-007 header PASS")
+    return 0
+}
