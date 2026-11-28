@@ -38,7 +38,7 @@ try {
     }
 
     # The compiler's relocatable runtime lookup uses this name on every platform.
-    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_kview_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
+    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"

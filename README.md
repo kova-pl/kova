@@ -14,15 +14,14 @@
 
 ### 默认 v1.0 核心 vs 可选按需模块（消融收敛）
 - **默认 v1.0 核心（零额外体积/构建税）**：可变值语义（MVS）+ Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程运行时 + 24B German `String`（`<= 23B` SSO 零分配）+ Stage-1 自举单前端（冻结 Stage-0 C++ 自举种子）+ 零开销全命中全局 CAS（跳过文本 KIR 物化：500 包 Worktree-2 **16/16 CGU 命中，`kir_deserialize_us = 0`**，9/9 缓存自测通过）。
-- **按需启用配置与模块（Opt-in）**：Tier 2 `Region` / Tier 3 `Pinned` / Slab / `io_uring`；UI/View/Dev 套件经 CMake `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON` 显式开启；`keel-obsd` 独立 mTLS TLS 1.3 观测守护进程；基于真实轨迹的 AI 辅助 WASM 分块 `--apply-plan`（带首载净收益门禁）。
+- **按需启用配置与模块（Opt-in）**：Tier 2 `Region` / Tier 3 `Pinned` / Slab / `io_uring`；`keel-obsd` 独立 mTLS TLS 1.3 观测守护进程；基于真实轨迹的 AI 辅助 WASM 分块 `--apply-plan`（带首载净收益门禁）。
 
-### 核心语言、工具链与 RFC-0001–0008 能力全景
+### 核心语言与工具链
 - **语言人体工学与编译期安全**：支持真短路求值 `&&`/`||`、多元素元组 `(A, B, C)`、注解 `Option[T]` 默认值、编译期 `@no_alloc` / `@no_suspend` / `@effects_of(f)` 静态约束、`@unique` 线性句柄、`for x in slice/array`、`while let`、结构体字段简写、开放切片边界（`s[..i]` / `s[i..]` / `s[..]`）、后缀错误传播 `?`、泛型 `assert_eq`、`eprintln`、广义 `@derive(Json)` 与 `f"{x:?}"` 调试格式化插值。
 - **统一可组合 `Manager` 模型**：提供 `MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `PoolMgr` / `LocalGcMgr`）、`TaskManager`（`TaskMgr` / `LimitMgr`）、`ErrorManager`（`ServiceErrMgr` / `StrictErrMgr` + `std.err.isolate` 单协程隔离恢复）、三合一复合 `with (http_mgr)` 挂载与 `std.alloc`（`Allocator` / `FixedBufferAllocator` / `SystemAllocator` / `FaultInjectAllocator`）。
 - **受控 `comptime` 与编译期反射**：支持 `comptime` 复合字面量、`comptime for`、`std.meta` 类型信息反射与 `meta.builder[T]()` 结构化构建。
 - **AI 时代渐进式质量、Debug 与可观测性（RFC-0006）**：`keelc inspect ai-context --json`、`keelc lint --ack`、`keel.baseline.json`、`@allow(rule, reason)`、`--ai-hints`、`keelc build --timings` Chrome Trace、DWARF 5 / Split DWARF / Crash Packet v2 离线符号化与独立 mTLS TLS 1.3 `keel-obsd` 集群守护进程。
 - **WebAssembly 后端与 AI 轨迹分块（RFC-0001 / 0002 / 0007）**：`wasm32`/`wasm64` + `lldWasm`、确定性可复用分块 + `pack-base` + SRI、`rt_wasm_math.o`（**2,754 B** stripped gz，通过 202,688 项 MPFR 位精确校验）、WASI Preview 2 时钟与随机源（`rt_wasip2.c`），以及带净收益门禁的 `--apply-plan`（真实冷路径包首载 gzip **-51.4%**）。
-- **零新语法 UI、无闭包信号、保状态热刷与双轨视图后端（RFC-0003 / 0004 / 0005 / 0008）**：`x/ui/`、`keelc fmt` 与 5 项 UI `lint` 门禁；无闭包 Solid 2.0 `SlotMap` 信号、7 个 `x/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`（10k 节点绘制 **`0.042 µs`**、布局 **`0.875 µs`**、**0** 堆分配）；`keelc dev` 路径 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**）、Path A/B 状态迁移与 Redbox `--agent-stream` JSONL；`ViewHIR v1` + `.kview` `KVW1` 校验、流式 SSR（1,000 节点 **`31.17 µs` 无键 / `45.83 µs` 有键，0 堆分配**）、`keel-ui-resume.mjs`（**`3,463 B` gz**）、RFC-8032 Ed25519 `.kviewpkg` 沙箱及 macOS AppKit / Win32 DWM Mica / Linux GTK4 原生宿主。
 - **开箱即用标准库**：涵盖 `std.testing`、`std.rand`、`std.uuid`、`std.regex`（Thompson NFA）、`std.url`、`std.signal`、`std.process`、`std.alloc`、`std.io`、`std.err.AnyError`、`std.obs`、`std.json`、`std.cli.CliApp`、`std.sync`、`std.collections`（含 `SlotMap`）、`std.resilience`、`std.http`（SSE/WebSocket/`HttpTestClient`）、`std.os`、`std.fs`、`std.time`、`std.text`、`std.math`、`std.sql`。`x.sql`、`x.sqlite`、`x.pg`、`x.mysql`、`x.redis` 和 `x.kafka` 由独立的 `keel-data` 项目提供。
 
 ## 语言教程与官方文档 (`docs/`)
