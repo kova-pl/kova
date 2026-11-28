@@ -42,6 +42,225 @@ def terms(body):
             yield from terms(operand)
 
 
+def assert_source_span(report, source, span, spelling, offset):
+    raw = source.read_bytes()
+    end = offset + len(spelling)
+    assert raw[offset:end] == spelling
+    line = raw.count(b"\n", 0, offset) + 1
+    end_line = raw.count(b"\n", 0, end) + 1
+    source_record, = [record for record in report["sources"] if record["id"] == span["source_id"]]
+    assert source_record["path"] == span["file"] == source.name
+    assert (span["offset"], span["end_offset"]) == (offset, end)
+    assert (span["line"], span["col"]) == (line, offset - raw.rfind(b"\n", 0, offset))
+    assert (span["end_line"], span["end_col"]) == (end_line, end - raw.rfind(b"\n", 0, end))
+
+
+def check_same_name_origins(temp):
+    identities = []
+    for package, annotation in (("private_records", "@sensitive "), ("public_records", "")):
+        source = temp / f"{package}.keel"
+        schema = "@annotation(targets: [.field])\nstruct sensitive {}\n" if annotation else ""
+        source.write_text(f"""package samples.{package}
+
+{schema}
+pub struct Credentials {{ {annotation}pub token: String }}
+enum Status {{ Ready }}
+fn identity(status: Status) -> Status {{ return status }}
+""")
+        report = export(source, temp / f"{package}.json")
+        record = by_name(report["structs"])[f"samples.{package}.Credentials"]
+        field, = record["fields"]
+        enum, = report["enums"]
+        function, = report["functions"]
+        assert record["link_name"] == "Credentials"
+        assert record["decl_id"] == record["origin_decl_id"] == f"struct:samples.{package}.Credentials"
+        assert field["decl_id"] == field["origin_decl_id"] == record["decl_id"]
+        assert field["field_id"] == field["origin_field_id"] == f"field:{record['decl_id']}.token"
+        assert [item["name"] for item in field["annotations"]] == (["sensitive"] if annotation else [])
+        assert enum["decl_id"] == enum["origin_decl_id"] == f"enum:samples.{package}.Status"
+        assert function["decl_id"] == f"fn:samples.{package}.identity"
+        identities.append({record["decl_id"], field["field_id"], enum["decl_id"], function["decl_id"]})
+        assert export(source, temp / "same-name-filter.json", f"--analysis-filter=samples.{package}") == report
+    assert identities[0].isdisjoint(identities[1])
+
+
+def check_alias_origins(temp):
+    definitions = temp / "alias_defs.keel"
+    definitions.write_text("""package samples.alias_defs
+
+@annotation(targets: [.field])
+struct sensitive {}
+
+pub type SecretToken = String
+pub struct Credentials { @sensitive pub token: SecretToken }
+pub type Account = Credentials
+pub type AccountAlias = Account
+pub type UnusedAlias = i64
+""")
+    source = temp / "alias_entry.keel"
+    source.write_text("""package samples.alias_entry
+import alias_defs
+
+struct AccountHolder { account: AccountAlias }
+enum Source { Stored(SecretToken) }
+fn read_token(user: AccountAlias) -> SecretToken { return user.token }
+""")
+    out = temp / "alias-report.json"
+    report = export(source, out, "--analysis-filter=samples.alias_entry")
+    exported = out.read_bytes()
+    export(source, out, "--analysis-filter=samples.alias_entry")
+    assert out.read_bytes() == exported
+    aliases = by_name(report["type_aliases"])
+    assert set(aliases) == {f"samples.alias_defs.{name}" for name in ("SecretToken", "Account", "AccountAlias")}
+    secret, account, chained = (
+        aliases[f"samples.alias_defs.{name}"] for name in ("SecretToken", "Account", "AccountAlias")
+    )
+    for alias in aliases.values():
+        assert alias["decl_id"] == f"alias:{alias['qualified_name']}"
+        assert alias["package"] == "samples.alias_defs" and alias["pub"]
+        assert alias["annotations"] == []
+    records = by_name(report["structs"])
+    credentials = records["samples.alias_defs.Credentials"]
+    assert account["type_ref"] == chained["type_ref"] == credentials["type_ref"]
+    assert account["origin_decl_id"] == chained["origin_decl_id"] == credentials["decl_id"]
+    assert secret["origin_decl_id"] is None and secret["type_ref"] == "str"
+    assert not account["target_alias_refs"] and not secret["target_alias_refs"]
+    raw = definitions.read_bytes()
+    spelling = b"type AccountAlias = Account"
+    assert_source_span(report, definitions, chained["span"], spelling, raw.index(spelling))
+
+    def assert_alias(refs, alias, file, spelling, offset):
+        ref, = refs
+        assert ref["target_decl_id"] == alias["decl_id"]
+        assert_source_span(report, file, ref["span"], spelling, offset)
+
+    assert_alias(chained["target_alias_refs"], account, definitions, b"Account", raw.index(b"= Account\n") + 2)
+    token, = credentials["fields"]
+    assert [annotation["name"] for annotation in token["annotations"]] == ["sensitive"]
+    assert_alias(token["type_alias_refs"], secret, definitions, b"SecretToken", raw.index(b": SecretToken") + 2)
+    read_token, = report["functions"]
+    user, = read_token["params"]
+    account_field, = records["samples.alias_entry.AccountHolder"]["fields"]
+    raw = source.read_bytes()
+    assert user["type_ref"] == account_field["type_ref"] == credentials["type_ref"]
+    field_alias = raw.index(b": AccountAlias") + 2
+    assert_alias(account_field["type_alias_refs"], chained, source, b"AccountAlias", field_alias)
+    assert_alias(user["type_alias_refs"], chained, source, b"AccountAlias", raw.index(b": AccountAlias", field_alias) + 2)
+    assert_alias(read_token["return_type_alias_refs"], secret, source, b"SecretToken", raw.index(b"-> SecretToken") + 3)
+    enum, = report["enums"]
+    variant, = enum["variants"]
+    payload_refs, = variant["payload_type_alias_refs"]
+    assert_alias(payload_refs, secret, source, b"SecretToken", raw.index(b"Stored(") + len(b"Stored("))
+
+    projection, = read_token["references"]
+    assert projection["kind"] == "field"
+    assert projection["target_decl_id"] == projection["origin_decl_id"] == credentials["decl_id"]
+    assert projection["target_field_id"] == projection["origin_field_id"] == token["field_id"]
+    assert projection["term"] == ["field", ["var", "user"], "token", "0"]
+    assert_source_span(report, source, projection["span"], b"token", raw.index(b"user.token") + len(b"user."))
+
+
+def check_helper_references(temp):
+    helpers = temp / "helper_defs.keel"
+    helpers.write_text("""package samples.helper_defs
+@annotation(targets: [.field])
+struct sensitive {}
+
+pub struct User[T] {
+    @sensitive pub api_key: T,
+}
+
+@pure pub fn read_token(user: User[String]) -> String {
+    let label = "雪"; let first = user.api_key
+    return user.api_key
+}
+
+fn unrelated() {}
+""", encoding="utf-8")
+    source = temp / "helper_entry.keel"
+    source.write_text("""package samples.helper_entry
+import helper_defs
+
+fn forward(user: User[String]) -> String { return read_token(user) }
+fn select() -> @pure fn(User[String]) -> String { return read_token }
+""")
+    out = temp / "helper-refs.json"
+    report = export(source, out, "--analysis-filter=samples.helper_entry")
+    first_export = out.read_bytes()
+    export(source, out, "--analysis-filter=samples.helper_entry")
+    assert out.read_bytes() == first_export
+    functions = by_name(report["functions"])
+    assert set(functions) == {"samples.helper_entry.forward", "samples.helper_entry.select"}
+    helper, = report["symbols"]
+    assert helper["qualified_name"] == "samples.helper_defs.read_token"
+    records = by_name(report["structs"])
+    origin = records["samples.helper_defs.User"]
+    concrete = records["samples.helper_defs.User[String]"]
+    source_field, = origin["fields"]
+    field, = concrete["fields"]
+    assert concrete["origin_decl_id"] == origin["decl_id"] != concrete["decl_id"]
+    assert field["origin_field_id"] == source_field["field_id"] != field["field_id"]
+    assert [item["name"] for item in source_field["annotations"]] == ["sensitive"]
+
+    forward = functions["samples.helper_entry.forward"]
+    call, = forward["calls"]
+    assert call["target_decl_id"] == helper["decl_id"]
+    assert call["term"] in list(terms(forward["kir_body"]))
+    raw = source.read_bytes()
+    spelling = b"read_token(user)"
+    assert_source_span(report, source, call["span"], spelling, raw.index(spelling))
+    assert not forward["references"]
+
+    select = functions["samples.helper_entry.select"]
+    address, = select["references"]
+    assert address["kind"] == "function" and address["target_decl_id"] == helper["decl_id"]
+    assert address["term"] in list(terms(select["kir_body"]))
+    assert_source_span(report, source, address["span"], b"read_token", raw.rindex(b"read_token"))
+
+    raw = helpers.read_bytes()
+    first, second = helper["references"]
+    first_offset = raw.index(b"user.api_key") + len(b"user.")
+    second_offset = raw.rindex(b"user.api_key") + len(b"user.")
+    assert first["term"] == second["term"] == ["field", ["var", "user"], "api_key", "0"]
+    assert list(terms(helper["kir_body"])).count(first["term"]) == 2
+    for projection, offset in ((first, first_offset), (second, second_offset)):
+        assert projection["kind"] == "field"
+        assert projection["target_decl_id"] == concrete["decl_id"]
+        assert projection["target_field_id"] == field["field_id"]
+        assert projection["origin_decl_id"] == origin["decl_id"]
+        assert projection["origin_field_id"] == source_field["field_id"]
+        assert_source_span(report, helpers, projection["span"], b"api_key", offset)
+
+
+def check_specialization_ids(temp):
+    source = temp / "specializations.keel"
+    source.write_text("""package samples.specializations
+
+struct Slot[T] { value: T }
+fn same[T](value: T) -> T { return value }
+fn number(value: Slot[(i64, i64, i32)]) -> (i64, i64, i32) { return same(value.value) }
+fn text(value: Slot[(i64, i64, String)]) -> (i64, i64, String) { return same(value.value) }
+""")
+    report = export(source, temp / "specializations.json")
+    functions = {record["link_name"]: record for record in report["functions"]}
+    structs = {record["type_ref"]: record for record in report["structs"]}
+    target_ids, field_ids = set(), set()
+    for name in ("number", "text"):
+        function = functions[name]
+        call, = function["calls"]
+        reference, = function["references"]
+        param, = function["params"]
+        owner = structs[param["type_ref"]]
+        field, = owner["fields"]
+        target = functions[call["link_name"]]
+        assert call["target_decl_id"] == target["decl_id"] != functions["same"]["decl_id"]
+        assert reference["target_decl_id"] == owner["decl_id"] != reference["origin_decl_id"]
+        assert reference["target_field_id"] == field["field_id"] != reference["origin_field_id"]
+        target_ids.add(target["decl_id"])
+        field_ids.add(field["field_id"])
+    assert len(target_ids) == len(field_ids) == 2
+
+
 def check_schema(temp):
     source = temp / "sample.keel"
     source.write_text("""package demo.analysis
@@ -284,10 +503,90 @@ fn open[T](item: T) {
     assert first["term"] == second["term"] and first["span"]["offset"] < second["span"]["offset"]
     dynamic, = functions["demo.effects.invoke"]["calls"]
     assert dynamic["dispatch"] == "indirect" and dynamic["callee"] is None and dynamic["may_suspend"]
+    assert dynamic["target_decl_id"] is None
     generic = functions["demo.effects.open"]
     assert generic["is_generic"] and generic["kir_body"] is None
     loop, = generic["effects"]["while_spans"]
     assert source.read_bytes()[loop["offset"]:loop["end_offset"]] == b"while n < 1 { n += 1 }"
+
+
+def check_effect_proofs(temp):
+    definitions = temp / "proof_defs.keel"
+    definitions.write_text("""package samples.proof_defs
+
+@pure @no_alloc @no_suspend
+pub extern "c" fn abs(value: i32) -> i32
+
+@pure @no_alloc @no_suspend
+pub fn checked(value: i64) -> i64 { return value + 1 }
+
+@no_alloc
+pub fn no_alloc_only(value: i64) -> i64 { return value }
+
+@pure @no_alloc @no_suspend
+pub fn identity[T](value: T) -> T { return value }
+""")
+    source = temp / "proof_entry.keel"
+    source.write_text("""package samples.proof_entry
+import proof_defs
+
+fn use_checked(value: i64) -> i64 { return no_alloc_only(identity(checked(value))) }
+fn use_external(value: i32) -> i32 { return unsafe { abs(value) } }
+""")
+    all_effects = {"pure", "no_alloc", "no_suspend"}
+
+    def assert_proofs(function, declared, verified):
+        assert function["effects"]["proofs"] == {
+            effect: {"declared": effect in declared, "verified": effect in verified}
+            for effect in all_effects
+        }
+
+    report = export(source, temp / "proofs.json")
+    functions = by_name(report["functions"])
+    checked = functions["samples.proof_defs.checked"]
+    external = functions["samples.proof_defs.abs"]
+    open_generic = functions["samples.proof_defs.identity"]
+    specialized = functions["samples.proof_defs.identity[i64]"]
+    for record in (checked, external, open_generic, specialized):
+        assert all(record["effects"][flag] for flag in ("is_pure", "no_alloc", "no_suspend"))
+        assert not record["effects"]["may_suspend"]
+    assert checked["kir_body"] and specialized["kir_body"]
+    assert external["kir_body"] is None and open_generic["kir_body"] is None
+    assert open_generic["is_generic"] and not specialized["is_generic"]
+    for function in (checked, specialized):
+        assert_proofs(function, all_effects, all_effects)
+    for function in (external, open_generic):
+        assert_proofs(function, all_effects, set())
+    assert_proofs(functions["samples.proof_entry.use_checked"], set(), set())
+    assert_proofs(functions["samples.proof_defs.no_alloc_only"], {"no_alloc"}, {"no_alloc"})
+
+    out = temp / "proofs-filtered.json"
+    filtered = export(source, out, "--analysis-filter=samples.proof_entry")
+    snapshot = out.read_bytes()
+    export(source, out, "--analysis-filter=samples.proof_entry")
+    assert out.read_bytes() == snapshot
+    linked = by_name(filtered["symbols"])
+    assert set(linked) == {f"samples.proof_defs.{name}" for name in ("checked", "abs", "no_alloc_only", "identity[i64]")}
+    for name, record in linked.items():
+        assert record["effects"]["proofs"] == functions[name]["effects"]["proofs"]
+    assert linked["samples.proof_defs.no_alloc_only"]["kir_body"] is None
+
+    rejected = temp / "rejected-effect.keel"
+    for code, body in (
+        ("E0209", "@pure fn rejected() { ordinary() }"),
+        ("E0219", "@no_alloc fn rejected(a: String, b: String) -> String { return a ++ b }"),
+        ("E0220", "@no_suspend fn rejected() { ordinary() }"),
+    ):
+        rejected.write_text(f"fn ordinary() {{}}\n{body}\n")
+        result = subprocess.run([COMPILER, "check", rejected, f"--emit-analysis={out}"], capture_output=True, text=True)
+        assert result.returncode == 1 and f"error[{code}]" in result.stderr, result.stderr
+        assert out.read_bytes() == snapshot
+
+
+def check_exporter_boundaries():
+    exporter = Path(__file__).resolve().parents[1] / "stage1" / "analysis_export.keel"
+    assert not re.search(r"\b(?:ui|view|agent|policy)\b|agent_policy|ui_view|kview|widget|e_ui_",
+                         exporter.read_text(), re.IGNORECASE)
 
 
 def check_mutable_call(temp):
@@ -316,6 +615,7 @@ fn main() -> i64 {
     assert symbol["kir_body"][0][:2] == ["FN", lowered["link_name"]]
     for call, spelling in ((ordinary, b"advance(value)"), (lowered, b"advance(mut value)")):
         assert (call["callee"], call["resolved_pkg"]) == ("demo.mutable.advance", "demo.mutable")
+        assert call["target_decl_id"] == functions["demo.mutable.advance"]["decl_id"]
         assert call["term"][:2] == ["call", call["link_name"]]
         assert call["term"] in list(terms(caller["kir_body"]))
         span = call["span"]
@@ -646,7 +946,13 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_schema(temp)
     check_type_package(temp)
     check_target(temp)
+    check_same_name_origins(temp)
+    check_alias_origins(temp)
+    check_helper_references(temp)
+    check_specialization_ids(temp)
     check_effects(temp)
+    check_effect_proofs(temp)
+    check_exporter_boundaries()
     check_mutable_call(temp)
     check_state_layout(temp)
     check_view_inputs(temp)
