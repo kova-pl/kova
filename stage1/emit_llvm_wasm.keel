@@ -190,7 +190,7 @@ fn llvm_wasip2_text_length(body: LlvmBody, text: String, inline_value: String, m
     return llvm_select_value(body, inline_value, "i32", inline_length, byte_length)
 }
 
-fn llvm_wasip2_lower_string(body: LlvmBody, text: String) -> LlvmCanonicalSpan {
+fn llvm_wasip2_borrow_string(body: LlvmBody, text: String) -> LlvmCanonicalSpan {
     let ty = llvm_text_type()
     let slot = llvm_spill(body, LlvmValue { ty: ty, value: text })
     let meta = llvm_extract(body, ty.ir, text, "5, 3")
@@ -199,13 +199,19 @@ fn llvm_wasip2_lower_string(body: LlvmBody, text: String) -> LlvmCanonicalSpan {
     let pointer = llvm_extract(body, ty.ir, text, "0")
     let contents = llvm_select_value(body, is_inline, "ptr", slot, pointer)
     let length = llvm_wasip2_text_length(body, text, is_inline, meta)
+    return LlvmCanonicalSpan { address: contents, length: length }
+}
+
+fn llvm_wasip2_lower_string(body: LlvmBody, text: String) -> LlvmCanonicalSpan {
+    let input = llvm_wasip2_borrow_string(body, text)
+    let length = input.length
     let result = llvm_wasip2_realloc(body, "null", "0", "1", length)
     let empty = llvm_binary_instruction(body, "icmp eq", "i32", length, "0")
     let copy = llvm_fresh(body, "canon.copy.")
     let done = llvm_fresh(body, "canon.done.")
     llvm_cond_br(body, empty, done, copy)
     llvm_label(body, copy)
-    llvm_memory_transfer(body, result, contents, length, 1, 1, false)
+    llvm_memory_transfer(body, result, input.address, length, 1, 1, false)
     llvm_br(body, done)
     llvm_label(body, done)
     return LlvmCanonicalSpan { address: result, length: length }
@@ -293,4 +299,92 @@ fn llvm_wasip2_export(out: LlvmOutput, export_name: String, implementation: Stri
     llvm_return(body, LlvmValue { ty: result, value: lowered })
     llvm_define_function(out, body, export_name, LlvmSignature { result: result, parameters: params },
         "", llvm_wasm_export_attributes(export_name))
+}
+
+fn llvm_wasip2_import_signature(out: LlvmOutput, semantic: LlvmSignature) -> LlvmSignature {
+    let target = out.target
+    let word = llvm_scalar(target, "u32")
+    let ptr_ty = llvm_scalar(target, "ptr")
+    let params = Vec[LlvmType].new()
+    let mut i = 0
+    while i < semantic.parameters.len() {
+        let ty = semantic.parameters.index_get(i)
+        if ty.ir == "%kovar.text" {
+            params.push(word)
+            params.push(word)
+        } else {
+            if (ty.kind != LLVM_TY_INT && ty.kind != LLVM_TY_FLOAT) || ty.bits > 64 {
+                llvm_error(out, "WASIp2 parameter needs an explicit canonical ABI adapter")
+            }
+            params.push(if ty.kind == LLVM_TY_INT && ty.bits < 32 { word } else { ty })
+        }
+        i += 1
+    }
+    if params.len() > 16 {
+        llvm_error(out, "WASIp2 import requires an indirect argument area")
+    }
+    let mut result = semantic.result
+    if result.ir == "%kovar.text" {
+        params.push(ptr_ty)
+        result = llvm_scalar(target, "void")
+    } else if result.kind == LLVM_TY_INT && result.bits < 32 {
+        result = word
+    } else if result.kind != LLVM_TY_VOID && ((result.kind != LLVM_TY_INT && result.kind != LLVM_TY_FLOAT) || result.bits > 64) {
+        llvm_error(out, "WASIp2 result needs an explicit canonical ABI adapter")
+    }
+    return LlvmSignature { result: result, parameters: params }
+}
+
+fn llvm_wasip2_import(out: LlvmOutput, symbol: String, module_name: String, member: String, semantic: LlvmSignature) {
+    let sig = llvm_wasip2_import_signature(out, semantic)
+    llvm_wasm_import(out, symbol, sig, module_name, member)
+}
+
+fn llvm_wasip2_call(body: LlvmBody, symbol: String, semantic: LlvmSignature, values: Vec[LlvmValue]) -> String {
+    let physical = llvm_wasip2_import_signature(body.out, semantic)
+    let args = Vec[LlvmValue].new()
+    let target = body.out.target
+    let word = llvm_scalar(target, "u32")
+    let ptr_ty = llvm_scalar(target, "ptr")
+    let mut i = 0
+    while i < values.len() {
+        let value = values.index_get(i)
+        if value.ty.ir == "%kovar.text" {
+            let input = llvm_wasip2_borrow_string(body, value.value)
+            let address = llvm_cast(body, LlvmValue { ty: ptr_ty, value: input.address }, word)
+            args.push(LlvmValue { ty: word, value: address })
+            args.push(LlvmValue { ty: word, value: input.length })
+        } else {
+            let target_ty = physical.parameters.index_get(args.len())
+            args.push(LlvmValue { ty: target_ty, value: llvm_cast(body, value, target_ty) })
+        }
+        i += 1
+    }
+    if semantic.result.ir == "%kovar.text" {
+        let slot = llvm_alloca(body, llvm_wasip2_span_type(target))
+        args.push(LlvmValue { ty: ptr_ty, value: slot })
+        let _call = llvm_call(body, llvm_global(symbol), physical, args)
+        let result = llvm_wasip2_span_load(body, slot)
+        let text = llvm_wasip2_lift_string(body, result)
+        let _free = llvm_wasip2_realloc(body, result.address, result.length, "1", "0")
+        return text
+    }
+    let value = llvm_call(body, llvm_global(symbol), physical, args)
+    return llvm_cast(body, LlvmValue { ty: physical.result, value: value }, semantic.result)
+}
+
+fn llvm_wasm_chunk_import(out: LlvmOutput, symbol: String, signature: LlvmSignature, module_name: String,
+    standard_abi: bool) {
+    llvm_wasm_import(out, symbol, signature, module_name, llvm_wasm_chunk_symbol(symbol, standard_abi))
+}
+
+fn llvm_wasm_request_chunk(body: LlvmBody, module_name: String) {
+    if body.out.target.abi != LLVM_ABI_WASM {
+        llvm_error(body.out, "WASM chunk loading requires WebAssembly")
+        return
+    }
+    let arguments = Vec[LlvmValue].new()
+    let path = llvm_cstr_global(body.out, module_name)
+    arguments.push(LlvmValue { ty: llvm_scalar(body.out.target, "ptr"), value: path })
+    let _call = llvm_external_call(body, "wasm_require_chunk", "void", arguments, true)
 }
