@@ -130,6 +130,8 @@ int64_t keel_host_project_x_dependency(int64_t project);
 const char* keel_host_project_cwd(int64_t project);
 const char* keel_host_source_path(int64_t project, const char* candidate);
 const char* keel_host_source_text(int64_t project, const char* path);
+/* Source origin: -1 read failure, 0 disk, 1 project overlay, 2 bundled, 3 worker overlay. */
+const char* keel_host_read_source(int64_t project, const char* path, int64_t* origin);
 int64_t keel_backend_archive_kir(const char* kir, const char* output, const char* keep_object,
                                  int64_t opt_level, const char* native_objects, int64_t verify_llvm);
 int64_t keel_host_project_library_output(int64_t project);

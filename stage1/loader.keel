@@ -8,7 +8,7 @@ import bridge_paths
 import annotations
 import kinds
 
-extern "c" fn keel_host_source_read_failed() -> i64
+extern "c" fn keel_host_read_source(project: i64, path: String, origin: *mut i64) -> String
 extern "c" fn keel_host_frontend_bmeta(path: String) -> String
 extern "c" fn keel_host_frontend_imports(path: String) -> String
 extern "c" fn keel_host_frontend_record_imports(path: String, display: String, imports: String)
@@ -135,6 +135,18 @@ fn skip_semis(st: CompilerState) {
 
 const SNAPSHOT_SOURCE_ORIGIN: i64 = 6
 
+fn loader_comptime_asset(path: String, header: String) -> String {
+    let companion = str_slice(path, 0, str_len(path) - str_len(".bmeta")) ++ ".comptime"
+    let asset = build_read_text_file(companion, 67108864)
+    if asset == "" { return header }
+    let mut end = str_len(header)
+    if end > 0 && str_at(header, end - 1) == 10 { end -= 1 }
+    if end > 0 && str_at(header, end - 1) == 13 { end -= 1 }
+    let prefix = build_blake3_text(str_slice(header, 0, end)) ++ "\n"
+    if !str_starts_with(asset, prefix) { return header }
+    return str_slice(asset, str_len(prefix), str_len(asset))
+}
+
 fn snapshot_source(st: CompilerState, file: String, source: String, package_name: String, origin: i64) -> i64 {
     if read_state_cell(st.structured_output) == 0 && read_state_cell(st.syntax_dump) == 0 &&
         read_state_cell(st.analysis_site_index) == 0 { return 0 }
@@ -180,6 +192,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     let start = ivec_len(st.tok_kinds)
     let mut display = path_relative(root, file)
     let mut source = ""
+    let mut origin = 0
     let mut from_overlay = 0
     let mut from_metadata = 0
     let overlay_handle = read_state_cell(st.overlay_handle)
@@ -195,10 +208,20 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         from_overlay = 1
     }
     if from_metadata == 0 && from_overlay == 0 {
-        source = unsafe { keel_host_source_text(project, file) }
-        if unsafe { keel_host_source_read_failed() } != 0 {
+        let status = unsafe { keel_bytes_create_owned(8) }
+        if status == 0 {
+            report_error(st, "E0151", display, 1, 1, "cannot allocate a source read status")
+            return false
+        }
+        source = unsafe { keel_host_read_source(project, file, keel_bytes_data(status) as *mut i64) }
+        origin = unsafe { ptr_load[i64](build_bytes_address(status), 0) }
+        build_bytes_drop(status)
+        if origin < 0 {
             report_error(st, "E0151", display, 1, 1, "cannot read a stable source file")
             return false
+        }
+        if (origin == 0 || origin == 2) && source_has_extension(file, ".bmeta") {
+            source = loader_comptime_asset(file, source)
         }
     }
     // Deserialized metadata only parses when its token file carries the
@@ -217,8 +240,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             return false
         }
     }
-    let origin = if from_overlay != 0 { 0 } else { unsafe { keel_host_source_origin(project, file) } }
-    let snapshot = snapshot_source(st, display, source, logical_name, origin)
+    let snapshot = snapshot_source(st, display, source, logical_name, if origin == 3 { 0 } else { origin })
     lex_source(st, source, display)
     if error_count(st) != 0 {
         return false

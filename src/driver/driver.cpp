@@ -4061,29 +4061,27 @@ extern "C" const char* keel_host_cache_scratch() {
 
 namespace {
 thread_local bool source_read_failed;
-}
 
-extern "C" int64_t keel_host_source_read_failed() { return source_read_failed ? 1 : 0; }
-
-extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
-    source_read_failed = false;
-    if (!path) {
-        source_read_failed = true;
-        return "";
-    }
+const char* read_stage1_source(int64_t handle, const char* path, int64_t& origin, bool legacy) {
+    origin = -1;
+    if (!path) return "";
     auto* project = handle ? &host_project(handle) : nullptr;
     const auto key = fs::path(path).make_preferred().string();
-    if (project && project->analysis_sources && project->analysis_sources->overlays.contains(key))
+    if (project && project->analysis_sources && project->analysis_sources->overlays.contains(key)) {
+        origin = 3;
         return project->analysis_sources->read(key, project->overlay);
+    }
     if (project) {
         const auto found = project->overlay.find(key);
-        if (found != project->overlay.end()) return found->second.c_str();
+        if (found != project->overlay.end()) {
+            origin = 1;
+            return found->second.c_str();
+        }
     }
     thread_local std::string result;
     std::string error;
     auto bytes = build::read_workspace_source(path, error);
     if (!bytes) {
-        source_read_failed = true;
         if (frontend_session) frontend_session->cacheable = false;
         return "";
     }
@@ -4102,7 +4100,7 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
             frontend_session->cacheable = false;
         }
     }
-    if (fs::path(path).extension() == ".bmeta") {
+    if (legacy && fs::path(path).extension() == ".bmeta") {
         const auto asset_path = fs::path(path).replace_extension(".comptime");
         const auto asset = read_binary_file(asset_path, 64ull * 1024 * 1024);
         std::string_view header(*bytes);
@@ -4111,8 +4109,26 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
         const auto prefix = build::blake3_hex(header) + "\n";
         if (asset.starts_with(prefix)) bytes = asset.substr(prefix.size());
     }
+    if (!legacy) origin = keel_host_source_origin(0, path);
+    else origin = 0;
     result = std::move(*bytes);
     return result.c_str();
+}
+
+}  // namespace
+
+extern "C" int64_t keel_host_source_read_failed() { return source_read_failed ? 1 : 0; }
+
+extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
+    int64_t origin;
+    const auto* text = read_stage1_source(handle, path, origin, true);
+    source_read_failed = origin < 0;
+    return text;
+}
+
+extern "C" const char* keel_host_read_source(int64_t handle, const char* path, int64_t* origin) {
+    if (!origin) return "";
+    return read_stage1_source(handle, path, *origin, false);
 }
 
 // The KIR seed repairs its snapshot after reading an empty overlay as a space.
