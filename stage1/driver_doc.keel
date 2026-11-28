@@ -242,12 +242,13 @@ struct DriverDocModule {
     symbols: i64,
 }
 
-fn driver_doc_item(tokens: DriverSourceTokens, name: i64, signature: String, kind: String,
-                   description: String, visible: bool, members: i64) -> i64 {
+fn driver_doc_item(name: i64, signature: String, kind: String, description: String,
+                   deprecated: String, visible: bool, members: i64) -> i64 {
     let strings = svec_new()
     let _kind = svec_push(strings, kind)
     let _signature = svec_push(strings, signature)
     let _doc = svec_push(strings, description)
+    let _deprecated = svec_push(strings, deprecated)
     let item = ivec_new()
     let _position = ivec_push(item, name)
     let _visible = ivec_push(item, if visible { 1 } else { 0 })
@@ -286,6 +287,7 @@ fn driver_doc_end(tokens: DriverSourceTokens, start: i64) -> i64 {
 fn driver_doc_extract(tokens: DriverSourceTokens, start: i64, output: i64, container: String) -> i64 {
     let mut i = start
     let mut description = ""
+    let mut deprecated = "null"
     let mut visible = false
     let mut first = start
     while !str_eq(driver_token(tokens, i), "") {
@@ -306,16 +308,30 @@ fn driver_doc_extract(tokens: DriverSourceTokens, start: i64, output: i64, conta
             continue
         }
         if str_eq(word, "@") {
+            let deprecation = str_eq(driver_token(tokens, i + 1), "deprecated")
+            let fields = svec_new()
             i += 2
             if str_eq(driver_token(tokens, i), "(") {
                 let mut depth = 1
                 i += 1
                 while depth > 0 && !str_eq(driver_token(tokens, i), "") {
                     let annotation = driver_token(tokens, i)
+                    if deprecation && depth == 1 &&
+                        driver_word_in(" since note replace_with ", annotation) &&
+                        str_eq(driver_token(tokens, i + 1), ":") {
+                        let value = driver_token(tokens, i + 2)
+                        if str_starts_with(value, "\"") && json_valid(value) {
+                            let _field = svec_push(fields, driver_quote(annotation) ++ ":" ++ value)
+                        }
+                    }
                     if str_eq(annotation, "(") { depth += 1 }
                     if str_eq(annotation, ")") { depth -= 1 }
                     i += 1
                 }
+            }
+            if deprecation {
+                deprecated = if svec_len(fields) == 0 { "{\"note\":\"deprecated\"}" }
+                    else { "{" ++ driver_join(fields, ",") ++ "}" }
             }
             continue
         }
@@ -331,8 +347,8 @@ fn driver_doc_extract(tokens: DriverSourceTokens, start: i64, output: i64, conta
             let end = driver_doc_end(tokens, name)
             let children = ivec_new()
             if driver_alpha(str_at(driver_token(tokens, name), 0)) {
-                let _item = ivec_push(output, driver_doc_item(tokens, name, driver_doc_signature(tokens, first, end),
-                    kind, description, visible || variant || str_eq(container, "trait"), children))
+                let _item = ivec_push(output, driver_doc_item(name, driver_doc_signature(tokens, first, end),
+                    kind, description, deprecated, visible || variant || str_eq(container, "trait"), children))
             }
             i = end
             if str_eq(driver_token(tokens, i), "{") {
@@ -357,6 +373,7 @@ fn driver_doc_extract(tokens: DriverSourceTokens, start: i64, output: i64, conta
         }
         visible = false
         description = ""
+        deprecated = "null"
     }
     return i
 }
@@ -386,25 +403,60 @@ fn driver_doc_module(path: String, source: String) -> DriverDocModule {
     return DriverDocModule { path: path, package_name: package_name, description: description, tokens: tokens, symbols: symbols }
 }
 
-fn driver_doc_json_item(module: DriverDocModule, item: i64, out: i64) {
+fn driver_doc_metadata(path: String) -> i64 {
+    let report = driver_snapshot(path)
+    let symbols = driver_json_array(driver_json_raw(report.out, "symbols"))
+    let local = svec_new()
+    let mut i = 0
+    while i < svec_len(symbols) {
+        let symbol = svec_get(symbols, i)
+        i += 1
+        if str_eq(lint_report_path(path, driver_json_string(symbol, "file")), path) {
+            let _symbol = svec_push(local, symbol)
+        }
+    }
+    return local
+}
+
+fn driver_doc_json_item(module: DriverDocModule, item: i64, metadata: i64, out: i64) {
     let name = ivec_get(item, 0)
     let offset = ivec_get(module.tokens.starts, name)
     let line = driver_line_at(module.tokens.lines, offset)
     let column = offset - ivec_get(module.tokens.lines, line)
-    buf_push_str(out, "{\"kind\":" ++ driver_quote(driver_doc_symbol(item, 0)) ++
+    let mut semantic = ""
+    let mut i = 0
+    while i < svec_len(metadata) {
+        let candidate = svec_get(metadata, i)
+        i += 1
+        if driver_json_int(candidate, "offset", -1) == offset &&
+            str_eq(driver_json_string(candidate, "name"), driver_token(module.tokens, name)) {
+            semantic = candidate
+            break
+        }
+    }
+    let effects = driver_json_raw(semantic, "effects")
+    let mut mask = 0
+    if driver_find(effects, "\"no_suspend\"", 0) >= 0 { mask += 1 }
+    if driver_find(effects, "\"no_alloc\"", 0) >= 0 { mask += 2 }
+    if driver_find(effects, "\"pure\"", 0) >= 0 { mask += 4 }
+    let kind = driver_doc_symbol(item, 0)
+    buf_push_str(out, "{\"kind\":" ++ driver_quote(if str_eq(kind, "fn") { "function" } else { kind }) ++
         ",\"name\":" ++ driver_quote(driver_token(module.tokens, name)) ++
-        ",\"public\":true,\"type\":\"\",\"signature\":" ++ driver_quote(driver_doc_symbol(item, 1)) ++
+        ",\"public\":true,\"type\":" ++ driver_quote(driver_json_string(semantic, "type")) ++
+        ",\"signature\":" ++ driver_quote(driver_doc_symbol(item, 1)) ++
         ",\"doc\":" ++ driver_quote(driver_doc_symbol(item, 2)) ++ ",\"file\":" ++ driver_quote(module.path) ++
         ",\"line\":" ++ i64_text(line + 1) ++ ",\"col\":" ++ i64_text(column + 1) ++
-        ",\"effect_mask\":0,\"effects\":[],\"deprecated\":null,\"members\":[")
+        ",\"effect_mask\":" ++ i64_text(mask) ++ ",\"effects\":" ++
+        (if str_eq(effects, "") { "[]" } else { effects }) ++
+        ",\"deprecated\":" ++ driver_doc_symbol(item, 3) ++ ",\"members\":[")
     let members = ivec_get(item, 3)
-    let mut i = 0
+    i = 0
     let mut separate = false
     while i < ivec_len(members) {
         let child = ivec_get(members, i)
         if ivec_get(child, 1) != 0 {
             if separate { buf_push_byte(out, 44) }
-            driver_doc_json_item(module, child, out)
+            driver_doc_json_item(module, child, metadata, out)
             separate = true
         }
         i += 1
@@ -470,12 +522,13 @@ fn driver_doc_render(files: i64, format: String, title: String) -> String {
         if str_eq(package_doc, "") { package_doc = module.description }
         if str_eq(format, "json") {
             let symbols = svec_new()
+            let metadata = driver_doc_metadata(path)
             let mut j = 0
             while j < ivec_len(module.symbols) {
                 let item = ivec_get(module.symbols, j)
                 if ivec_get(item, 1) != 0 {
                     let json = buf_new()
-                    driver_doc_json_item(module, item, json)
+                    driver_doc_json_item(module, item, metadata, json)
                     let _symbol = svec_push(symbols, buf_as_str(json))
                     let _symbol = svec_push(all_symbols, buf_as_str(json))
                 }
