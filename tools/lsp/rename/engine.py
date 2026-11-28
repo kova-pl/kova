@@ -311,7 +311,7 @@ class Index:
     def add_methods(self, syntax):
         for method in syntax.methods:
             owner = self.type_of(self.chain(syntax, method.receiver))
-            if owner and owner.kind in TYPE_KINDS:
+            if owner and owner.kind in TYPE_KINDS | {"primitive"}:
                 method.owner = owner
                 if owner.members is None:
                     owner.members = Scope()
@@ -559,6 +559,8 @@ class Index:
             if target.key in group:
                 conflicts.update(group - {target.key})
 
+        if target.owner and target.owner.kind == "primitive":
+            collect(target.owner.members.bindings)
         for syntax in self.files.values():
             for scope in syntax.scopes:
                 collect(scope.bindings)
@@ -652,7 +654,8 @@ class Rename:
                 while owner and owner.owner:
                     owner = owner.owner
                 if owner:
-                    owners.add(owner)
+                    # A primitive has no declaring module. Use the implementation's visibility.
+                    owners.add(binding if owner.kind == "primitive" else owner)
             for (path, _, _), word in self.before.unknown_members.items():
                 if word in (self.target.name, name) and any(
                         self.before.modules[owner.path] is self.before.modules[path]
