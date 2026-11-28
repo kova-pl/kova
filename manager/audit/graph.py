@@ -119,7 +119,7 @@ def parse_graph(value):
             raise AuditInputError(f"duplicate locked identity {identity}")
         packages[identity] = package
 
-    packages = dict(sorted(packages.items()))
+    packages = dict(sorted(packages.items(), key=lambda entry: entry[1].key))
     body = {"format": GRAPH_FORMAT, "packages": [pkg.to_mapping() for pkg in packages.values()]}
     roots = None
     if "roots" in obj:

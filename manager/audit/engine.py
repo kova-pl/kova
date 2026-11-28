@@ -54,16 +54,33 @@ def audit_licenses(findings, manifests, policy):
             findings.add(identity, level, "license", code, message, details)
 
 
+def match_baseline_roots(graph, old_graph):
+    unchanged = graph.entry_points & old_graph.entry_points
+    matches = {root: root for root in unchanged}
+    current_by_name = defaultdict(list)
+    previous_by_name = defaultdict(list)
+    for root in graph.entry_points - unchanged:
+        current_by_name[graph.packages[root].name].append(root)
+    for root in old_graph.entry_points - unchanged:
+        previous_by_name[old_graph.packages[root].name].append(root)
+    for name, current in current_by_name.items():
+        previous = previous_by_name.get(name, ())
+        if len(current) == len(previous) == 1:
+            matches[current[0]] = previous[0]
+    return matches
+
+
 def audit_authority(findings, manifests, policy, grant, boundary, baseline):
     graph = findings.graph
     previous_requirements = defaultdict(set)
+    baseline_roots = {}
     if baseline is not None:
         old_graph, old_manifests = baseline
+        baseline_roots = match_baseline_roots(graph, old_graph)
         for identity, metadata in old_manifests.items():
             manifest = metadata.manifest
             for root in old_graph.roots[identity]:
-                root_name = old_graph.packages[root].name
-                previous_requirements[root_name, manifest.name].update(manifest.requirements)
+                previous_requirements[root, manifest.name].update(manifest.requirements)
 
     subtree_domains = {}
     complete_subtrees = set()
@@ -114,8 +131,8 @@ def audit_authority(findings, manifests, policy, grant, boundary, baseline):
             if baseline is None:
                 continue
             for root in sorted(graph.roots[identity]):
-                root_name = graph.packages[root].name
-                previous = previous_requirements.get((root_name, manifest.name), ())
+                previous_root = baseline_roots.get(root)
+                previous = previous_requirements.get((previous_root, manifest.name), ())
                 if not capability_set_subset(previous, (atom,)):
                     findings.add(
                         identity, "high", "authority", "capability_elevation",

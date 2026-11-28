@@ -266,6 +266,39 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report["baseline_lock_digest"], previous_lock.digest)
         self.assertEqual(len(report["findings"]), 2)
 
+    def test_baseline_authority_is_scoped_to_each_root(self):
+        dependencies = tuple(pkg for pkg in self.lock.packages if pkg.name != "app")
+        edges = self.lock.package("app").dependencies
+        dependency_records = tuple(entry for entry in self.index.packages if entry.name != "app")
+        baseline = (
+            *dependencies,
+            signed_package(record("app")),
+            signed_package(record("app", "2.0.0", deps=("left", "right")), edges),
+        )
+        scopes = {"env": [{"actions": ["read"], "keys": ["CI"]}]}
+        previous = manifests_for(Lockfile(baseline), scopes)
+        previous["packages"][APP]["manifest"]["capabilities"] = []
+        options = ("--previous-lock", self.write("before.json", versioned_graph(baseline)),
+                   "--previous-manifests", self.write("before-manifests.json", previous))
+        self.policy["grant_ceiling"] = self.grant["allow"] = scopes
+
+        for versions, elevated in (
+            ((V1, "2.0.0"), (V1,)),
+            ((V1, "3.0.0"), (V1,)),
+            (("3.0.0", "4.0.0"), ("3.0.0", "4.0.0")),
+        ):
+            with self.subTest(versions=versions):
+                releases = tuple(record("app", version, deps=("left", "right")) for version in versions)
+                packages = (*dependencies, *(signed_package(release, edges) for release in releases))
+                for release in releases:
+                    self.cache.store_bytes(artifact(release.name, release.version))
+                self.manifests = manifests_for(Lockfile(packages), scopes)
+                index = Snapshot(2, (*dependency_records, *releases))
+                report = self.report(1, *options, lock=versioned_graph(packages), index=index)
+                self.assert_paths(report, "capability_elevation", [
+                    [f"app@{version}", path[1], LEAF] for version in elevated for path in PATHS
+                ])
+
     def test_integrity_advisory_yank_corruption_and_untrusted_signer(self):
         self.set_advisories()
         leaf = self.lock.package("codec")
@@ -340,6 +373,19 @@ class AuditTests(unittest.TestCase):
         incomplete = versioned_graph(self.lock.packages, (LEFT,))
         self.assertIn(b"unreachable", self.run_audit(2, lock=incomplete).stderr)
 
+    def test_versioned_graph_digest_orders_packages_by_name_and_version(self):
+        lib, lib2 = record("lib", deps=("lib2",)), record("lib2")
+        packages = (signed_package(lib, (DependencyEdge("lib2", V1),)), signed_package(lib2))
+        for release in (lib, lib2):
+            self.cache.store_bytes(artifact(release.name, release.version))
+        self.manifests = manifests_for(Lockfile(packages))
+        index = Snapshot(2, (lib, lib2))
+        graph = versioned_graph(packages)
+        expected = self.run_audit(0, lock=graph, index=index).stdout
+        self.assertEqual(json.loads(expected)["lock_digest"], graph["digest"])
+        graph["packages"].reverse()
+        self.assertEqual(self.run_audit(0, lock=graph, index=index).stdout, expected)
+
     def test_versions_duplicated_across_independent_roots(self):
         release = record("codec", "2.0.0")
         other = "codec@2.0.0"
@@ -390,6 +436,13 @@ class AuditTests(unittest.TestCase):
         for option in ("--trust-digest", "--advisories-digest", "--index-digest"):
             with self.subTest(option=option):
                 self.assertIn(b"pin does not match", self.run_audit(2, option, sha256_bytes(b"wrong")).stderr)
+
+    def test_non_string_advisory_range_is_an_input_error(self):
+        self.set_advisories()
+        for value in ([], {}):
+            with self.subTest(value=value):
+                self.advisories["advisories"][0]["range"] = value
+                self.assertIn(b"advisory.range: must be a string", self.run_audit(2).stderr)
 
     def test_missing_current_manifest_is_a_finding(self):
         del self.manifests["packages"][LEAF]

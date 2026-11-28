@@ -146,7 +146,7 @@ def parse_advisories(value):
         if kind not in ADVISORY_KINDS:
             raise AuditInputError(f"advisory.kind is unknown: {kind!r}")
         code, level = ADVISORY_KINDS[kind]
-        requirement = parse_requirement(item["range"])
+        requirement = parse_requirement(string(item["range"], "advisory.range"))
         message = string(item["message"], "advisory.message")
         advisories[package].append(Advisory(identity, requirement, code, level, message))
         records[identity] = {**item, "range": requirement.text}
