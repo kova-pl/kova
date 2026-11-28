@@ -9,8 +9,7 @@ import annotations
 import kinds
 
 extern "c" fn keel_host_read_source(project: i64, path: String, origin: *mut i64) -> String
-extern "c" fn keel_host_frontend_bmeta(path: String) -> String
-extern "c" fn keel_host_frontend_imports(path: String) -> String
+extern "c" fn keel_host_frontend_package_source(path: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_record_imports(path: String, display: String, imports: String)
 
 struct SourceProject {
@@ -209,20 +208,21 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let mut source = ""
     let mut origin = 0
     let mut from_overlay = 0
-    let mut from_metadata = 0
+    let mut metadata = 0
     let overlay_handle = read_state_cell(st.overlay_handle)
     if patching {
-        source = unsafe { keel_host_frontend_bmeta(file) }
-        if !str_eq(source, "") {
-            from_metadata = 1
+        let fields = svec_new()
+        if unsafe { keel_host_frontend_package_source(file, fields) } != 0 {
+            metadata = fields
+            source = svec_get(fields, 0)
         }
     }
-    if from_metadata == 0 && overlay_handle != 0 &&
+    if metadata == 0 && overlay_handle != 0 &&
         unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
         source = unsafe { keel_host_overlay_read(overlay_handle, file) }
         from_overlay = 1
     }
-    if from_metadata == 0 && from_overlay == 0 {
+    if metadata == 0 && from_overlay == 0 {
         let status = unsafe { keel_bytes_create_owned(8) }
         if status == 0 {
             report_error(st, "E0151", display, 1, 1, "cannot allocate a source read status")
@@ -241,12 +241,12 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     }
     // Deserialized metadata only parses when its token file carries the
     // `.bmeta` suffix; that suffix is what permits `extern "keel"`.
-    if from_metadata != 0 && !source_has_extension(display, ".bmeta") {
+    if metadata != 0 && !source_has_extension(display, ".bmeta") {
         display = display ++ ".bmeta"
     }
-    if from_metadata != 0 || source_has_extension(file, ".bmeta") {
+    if metadata != 0 || source_has_extension(file, ".bmeta") {
         let before = error_count(st)
-        let imports = if from_metadata != 0 { unsafe { keel_host_frontend_imports(file) } } else { "" }
+        let imports = if metadata != 0 { svec_get(metadata, 1) } else { "" }
         source = bmeta_module_source(st, source, display, logical_name, imports)
         if str_eq(source, "") {
             if error_count(st) == before {
@@ -292,9 +292,9 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
     if read_state_cell(st.frontend_caching) != 0 {
-        let source_index = svec_push(st.frontend_sources, if from_metadata == 0 { source } else { "" })
+        let source_index = svec_push(st.frontend_sources, if metadata == 0 { source } else { "" })
         // Recursive imports can reuse the host reader's buffer.
-        if from_metadata == 0 { source = svec_get(st.frontend_sources, source_index) }
+        if metadata == 0 { source = svec_get(st.frontend_sources, source_index) }
         let _path = svec_push(st.frontend_sources, file)
     }
     if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {

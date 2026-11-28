@@ -3415,24 +3415,37 @@ extern "C" const char* keel_host_frontend_patch_file() {
     return frontend_session->patches[frontend_session->next_patch].absolute.c_str();
 }
 
+namespace {
+
+const FrontendCachePackage* frontend_metadata_package(const char* path, std::string& metadata) {
+    if (!frontend_session || frontend_session->mode != 2 || !path) return nullptr;
+    const auto* package = frontend_package_at(*frontend_session, path);
+    if (!package || package == frontend_session->patches[frontend_session->next_patch].package)
+        return nullptr;
+    // `main` must stay a definition, so its package is recompiled from source.
+    if (package->has_main || package->files.size() != 1) return nullptr;
+    return read_frontend_bmeta(frontend_session->root, package->bmeta_digest, metadata) ? package : nullptr;
+}
+
+}  // namespace
+
 extern "C" const char* keel_host_frontend_bmeta(const char* path) {
     thread_local std::string result;
     result.clear();
-    if (!frontend_session || frontend_session->mode != 2 || !path) return result.c_str();
-    const auto* package = frontend_package_at(*frontend_session, path);
-    if (!package || package == frontend_session->patches[frontend_session->next_patch].package)
-        return result.c_str();
-    // `main` must stay a definition, so its package is recompiled from source.
-    if (package->has_main || package->files.size() != 1) return result.c_str();
-    if (!read_frontend_bmeta(frontend_session->root, package->bmeta_digest, result))
-        result.clear();
-    return result.c_str();
+    return frontend_metadata_package(path, result) ? result.c_str() : "";
 }
 
 extern "C" const char* keel_host_frontend_imports(const char* path) {
     if (!frontend_session || frontend_session->mode != 2) return "";
     const auto* package = frontend_package_at(*frontend_session, path);
     return package ? package->imports.c_str() : "";
+}
+
+extern "C" int64_t keel_host_frontend_package_source(const char* path, int64_t fields) {
+    std::string metadata;
+    const auto* package = frontend_metadata_package(path, metadata);
+    return package && !metadata.empty() && keel_svec_push(fields, metadata.c_str()) >= 0 &&
+        keel_svec_push(fields, package->imports.c_str()) >= 0;
 }
 
 extern "C" void keel_host_frontend_record_imports(const char* path, const char* display, const char* imports) {
