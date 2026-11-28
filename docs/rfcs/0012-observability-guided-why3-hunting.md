@@ -94,8 +94,10 @@ scripts/obs_hunt/proof_artifacts.py
 - `semantics`：编译器定义的操作语义；
 - `path`：当前控制流路径条件；
 - `contract`：`requires` / `ensures` / callee summary；
-- `proved`：已验证的传递依赖，必须通过 proof dependency 提供；
+- `proved`：已验证的传递依赖，必须内嵌对应 program-scope `proved` artifact，并证明与 premise 完全相同的 typed goal；仅匹配 ID、名称或自报 `validated` 不足以授权；
 - `observation`：仅 trace scope 可用的观测事实。
+
+`origin.complete=false` 的 trace 捕获必须在任何求解前失败关闭为 `unknown`，不得产生或缓存 `witness` / `no_witness_within_bound`。
 
 ### 3.3 Expressions
 
@@ -135,13 +137,34 @@ scripts/obs_hunt/proof_artifacts.py
 
 `evidence` 保存查询、完整 transcript、manifest、model、unsat core、replay 结果与 solver identity。直接 Z3 成功只标注为 solver-checked；独立证书检查属于额外能力。
 
+`evidence.unsat_core` 在所有后端统一为一个对象，而不是裸字符串数组：
+
+```json
+{
+  "assertions": ["rfc12_premise_0", "rfc12_goal_negated"],
+  "premise_ids": ["p0"],
+  "includes_negated_goal": true,
+  "minimal": true,
+  "deletion_checks": [
+    {
+      "removed": "rfc12_premise_1",
+      "remaining": ["rfc12_premise_0", "rfc12_goal_negated"],
+      "status": "unsat"
+    }
+  ]
+}
+```
+
+`proved` / `no_witness_within_bound` 的 core 必须包含 negated goal；`infeasible` 的 core 必须不包含。缓存发布前还要求非空、自洽的 feasibility/refutation/model/core 与 solver identity evidence；伪造 verdict、空 evidence 或与 evidence 矛盾的结论不得命中。
+
 ### 3.5 `ProofArtifactV1`
 
 Proof artifact 是缓存发布单元，包含：
 
 - `vc` 与 `result`；
 - `cache_key` / `cache_key_algorithm`；
-- solver binary/version/options 与可选 Why3 driver identity；
+- `payload_digest`，绑定 `vc`、verdict、evidence、依赖、solver/driver 与 minimization provenance；
+- solver binary/version/options/`timeout_seconds` 与可选 Why3 driver identity；
 - 传递 contract/proof dependencies；
 - prelude/emitter digests；
 - unsat-core 最小化与 counterexample replay provenance；
@@ -283,19 +306,22 @@ end
 3. compiler semantic profile；
 4. 传递 contract/proof dependencies；
 5. prelude digest 与 emitter digest；
-6. solver binary、版本、完整 options；
+6. solver binary、版本、完整 options 与 effective `timeout_seconds`；
 7. 存在 Why3 时的 driver identity；
-8. `scope="trace"` 时的 `build_id` 与 `complete`。
+8. `origin.input_digest`；
+9. `scope="trace"` 时的 `build_id` 与 `complete`；
+10. 每个 proved dependency 的 artifact/digest。
 
 缓存键**不包含**纯源位置变化：文件路径、行号、列号、span 与 premise source ref 可在语义 obligation 不变时移动。VC ID 可重新绑定；premise ID 若变化则属于不同语义输入。
 
 ### 7.2 发布与读取
 
-- 发布前验证 `VCV1`、`ResultV1`、`ProofArtifactV1` 与语义 cache key；
+- 发布前验证 `VCV1`、`ResultV1`、`ProofArtifactV1`、语义 cache key 与 `payload_digest`；
 - 只允许有效结论进入缓存；
 - 在目标目录创建临时文件，写入后 `flush + fsync`，再 `os.replace` 原子发布；
 - 查找只读取最终 artifact；中断产生的 `.tmp` 文件不得参与命中；
-- 损坏、篡改、key 不匹配或 schema 失败的 artifact 一律视为 miss；
+- 查找必须先确认 `artifact["cache_key"] == expected_key`，再重绑 VC ID/source；放在错误 key 路径下的自洽 artifact 仍是 miss；
+- 损坏、篡改、payload digest 不匹配、无效 UTF-8、key 不匹配或 schema 失败的 artifact 一律视为 miss；
 - 命中时重新生成 `source_map`，保留语义 ref 到当前源位置的映射。
 
 ### 7.3 不可缓存集合
@@ -306,6 +332,7 @@ end
 - `unsupported`；
 - timeout；
 - `error`；
+- `origin.complete=false` 的 trace 结论；
 - 任何带 SMT `(error ...)`、工具失败或 contradictory output 的“成功”结果。
 
 ### 7.4 最小化 provenance
@@ -315,6 +342,7 @@ end
 - Z3 unsat core 默认只是 **sufficient subset**；
 - 只有执行逐 assertion 删除检查后，才能标记 `deletion_check`；
 - 只有删除检查通过后才能声明 `minimal=true`。
+- `assertions` / `premise_ids` / `includes_negated_goal` / `deletion_checks` 必须作为同一个 Track C 兼容对象保存，artifact 构造不得丢弃删除检查 provenance。
 
 对于 counterexample/witness：
 
@@ -388,9 +416,10 @@ RFC12_Z3=/opt/homebrew/bin/z3 python3 -m scripts.obs_hunt.run_all_demos
 最终合入 Track A/B/C 后，同一命令还会：
 
 - 通过 `trace_ingest` 归一化并校验三类真实 producer fixture；
-- 通过 `kir_vc` 从 captured analysis 降低真实 KIR VC；
-- 通过 `vc_backends` 用 Z3 复算四类 demo verdict 并发射 Why3 goal；
-- 通过 `solver_runner` CLI 验证正例 exit `0`、反例 exit `1`。
+- 通过 `kir_vc.invoke_compiler` 获取 live compiler analysis，并降低真实 KIR VC；
+- 直接 Z3 求解 compiler-derived guarded/weakened slice pair，要求分别为 `proved` / `countermodel`，且反例模型满足 premises、违反 goal、落在缺失上界的 boundary；
+- 通过 `vc_backends` 将同一组 compiler-derived VC 再跑一遍，并为每个 VC 发射 Why3 goal；
+- 通过 `solver_runner` CLI 对同一组 compiler-derived VC 验证正例 exit `0`、反例 exit `1`。
 
 ### 9.3 本地与 CI 分工
 
@@ -420,13 +449,14 @@ Track D 的冻结门禁覆盖：
 - schema 结构、表达式排序、重复 symbol/premise ID、未知操作符；
 - cache hit 与源位置重映射；
 - semantic/profile/prelude/emitter/dependency/solver-version 失效；
-- solver options、Why3 driver 与 trace build/completeness 失效；
-- 中断写、损坏 artifact、stray temp file；
+- solver options/effective timeout、Why3 driver、capture input digest 与 trace build/completeness 失效；
+- 错误 key 路径、payload digest 篡改、空/矛盾 proved evidence、中断写、损坏 artifact、invalid UTF-8 与 stray temp file；
 - `unknown` / `unsupported` / timeout / error 不入缓存；
-- deletion-check vs sufficient-subset、replay shrink budget；
+- proved premise 的 program-scope/exact typed goal/applicable assumptions 校验；
+- Track C 兼容 unsat-core 对象、deletion-check vs sufficient-subset、replay shrink budget；
 - batch 顺序 `1 > 3 > 2 > 0`；
 - 空 VC、SMT error、`unknown`、缺失/多余 expected VC；
-- 真实 `/opt/homebrew/bin/z3` 正负控制与 demo PASS。
+- 真实 `/opt/homebrew/bin/z3` 正负控制、live compiler-derived VC pair 与 demo PASS。
 
 验收命令：
 

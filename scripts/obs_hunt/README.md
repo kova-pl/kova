@@ -6,8 +6,8 @@
 
 - **双后端**：本地直接执行 Z3 SMT-LIB2 CLI；CI 生成并验证 Why3 `.mlw`（`Rfc12Bounds`）。两条路径消费同一份 `VCV1`。
 - **双范围**：`program` 只能产生 `proved` / `countermodel`；`trace` 只在显式 `bound` 内产生 `witness` / `no_witness_within_bound`。
-- **失败关闭**：空 VC 集合、SMT `(error ...)`、`unknown`、`unsupported`、timeout 与 `error` 不得成为证明或缓存命中。
-- **缓存健全性**：cache key 覆盖类型化 premises/goal、scope/bound、profile、传递依赖、prelude/emitter digest、solver binary/version/options、Why3 driver identity，以及 trace 的 `build_id`/`complete`。
+- **失败关闭**：空 VC 集合、SMT `(error ...)`、`unknown`、`unsupported`、timeout、`error`、以及 `origin.complete=false` 的 trace 结论不得成为证明或缓存命中。
+- **缓存健全性**：cache key 覆盖类型化 premises/goal、scope/bound、profile、`origin.input_digest`、传递 proof artifact/digest、prelude/emitter digest、solver binary/version/options/effective timeout、Why3 driver identity，以及 trace 的 `build_id`/`complete`；查找要求 artifact key 等于期望 key，`payload_digest` 绑定 verdict 与 evidence。
 - **零 Python 求解器绑定**：不得 `import z3`；只调用 `RFC12_Z3` 指定的 CLI。
 
 ## 模块
@@ -18,8 +18,8 @@
 - **`kir_vc.py`**：读取真实 `emit-analysis`/KIR，降低 `Slice`、`Overflow`、`Variant/ErrorUnion`、`Owned`/contracts 为 `program` scope `VCV1`；缺失语义事实时报告 `unsupported`。
 - **`vc_backends.py`**：严格校验 `VCV1`，发射 QF_LIA SMT-LIB2 与 Why3 goal，执行两阶段 Z3 检查、核心最小化与 model/core 解析。
 - **`solver_runner.py`**：单 VC / 批 VC CLI；退出码 `0/1/2/3`，批优先级 `1 > 3 > 2 > 0`（反例优先于 invalid/error，且保留每条失败记录）。
-- **`proof_artifacts.py`**：`TraceV1` / `VCV1` / `ResultV1` / `ProofArtifactV1` 校验，内容寻址 proof cache，原子发布，源跨度重映射，minimization/replay provenance 与 batch 聚合。
-- **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error，并在 Track A/B/C 模块存在时自动执行集成检查。
+- **`proof_artifacts.py`**：`TraceV1` / `VCV1` / `ResultV1` / `ProofArtifactV1` 校验，Track C 兼容 unsat-core 对象，内嵌 proof dependency 解析，内容寻址 proof cache，payload digest，原子发布，源跨度重映射，minimization/replay provenance 与 batch 聚合。
+- **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error。Track B/C 存在时，使用 live compiler analysis 求解真实 guarded/weak slice VC，并要求 Track C 与 CLI 复算同一组 verdict、boundary model 和 Why3 goal。
 - **`../../std/verify/keel_prelude.mlw`**：Why3 预置库，含半开区间 `Rfc12Bounds.in_bounds` / `in_slice` 定义。
 
 ## 本地运行
