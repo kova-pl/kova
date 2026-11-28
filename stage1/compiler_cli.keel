@@ -51,10 +51,9 @@ extern "c" fn keel_host_run_analysis_worker() -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64) -> i64
 extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
-extern "c" fn keel_host_frontend_store_package(name: String, files: String, functions: String,
+extern "c" fn keel_host_frontend_store_package_snapshot(name: String, files: i64, functions: String,
                                                main: i64, body: String) -> i64
-extern "c" fn keel_host_frontend_patch_input(kir: String, bmeta: String, fields: i64) -> i64
-extern "c" fn keel_host_frontend_disable_patch()
+extern "c" fn keel_host_frontend_apply_patch(kir: String, bmeta: String, fields: i64, accepted: i64) -> i64
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -208,7 +207,10 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> Strin
     }
     i = 0
     while i < ivec_len(starts) {
-        collect_signatures(st, ivec_get(starts, i), tests)
+        let start = ivec_get(starts, i)
+        let body_start = ivec_len(st.frontend_runtime_bodies)
+        collect_signatures(st, start, tests)
+        if read_state_cell(st.frontend_caching) != 0 { collect_frontend_surface(st, start, body_start) }
         i += 1
     }
     if error_count(st) != 0 {
@@ -818,15 +820,35 @@ fn frontend_cache_input(mode: i64, fields: i64) -> FrontendCacheInput {
     if mode == 1 { return FrontendCacheInput { mode: mode, kir: svec_get(fields, 0) } }
     if mode == 2 {
         let shadowed = svec_new()
-        let mut i = 2
+        let mut i = 5
         while i < svec_len(fields) {
             let _name = svec_push(shadowed, svec_get(fields, i))
             i += 1
         }
         return FrontendCacheInput { mode: mode, patch_file: svec_get(fields, 0), changed_package: svec_get(fields, 1),
-            shadowed_builtins: shadowed }
+            shadowed_builtins: shadowed, imports: svec_get(fields, 2), surface_digest: svec_get(fields, 3),
+            source_digest: svec_get(fields, 4) }
     }
     return FrontendCacheInput { mode: mode }
+}
+
+fn frontend_patch_matches(st: CompilerState, input: FrontendCacheInput) -> bool {
+    if read_state_cell(st.frontend_shadowed_used) != 0 { return false }
+    // The changed module is the first source loaded in patch mode.
+    let mut reason = ""
+    if svec_get(st.frontend_sources, FRONTEND_SOURCE_PATH) != input.patch_file ||
+        build_blake3_text(svec_get(st.frontend_sources, FRONTEND_SOURCE_TEXT)) != input.source_digest {
+        reason = "source changed after fingerprinting"
+    } else if svec_get(st.frontend_sources, FRONTEND_SOURCE_IMPORTS) != input.imports {
+        reason = "changed package imports changed, rebuilding"
+    } else {
+        let surface = svec_get(st.frontend_sources, FRONTEND_SOURCE_SURFACE)
+        if surface == "" || surface != input.surface_digest { reason = "declarations changed, rebuilding" }
+    }
+    if reason != "" && unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") } == "1" {
+        unsafe { keel_eprintln("[frontend-cache] patch: " ++ reason) }
+    }
+    return reason == ""
 }
 
 fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: CliOptions, timings: i64,
@@ -874,7 +896,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " ++ diagnostic_json(st, in_path)) }
         }
-        unsafe { keel_host_frontend_disable_patch() }
+        let _invalidated = unsafe { keel_host_frontend_apply_patch("", "", 0, 0) }
         return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
     }
     if opts.emit_sema_json {
@@ -887,11 +909,10 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         if patching {
             let changed_meta = canonical_bmeta_for(st, frontend.changed_package)
             let fields = svec_new()
-            let patched = if read_state_cell(st.frontend_shadowed_used) != 0 { 0 }
-                else { unsafe { keel_host_frontend_patch_input(kir, changed_meta, fields) } }
+            let accepted = frontend_patch_matches(st, frontend)
+            let patched = unsafe { keel_host_frontend_apply_patch(kir, changed_meta, fields, flag(accepted)) }
             let next_input = frontend_cache_input(patched, fields)
             if patched == 0 {
-                unsafe { keel_host_frontend_disable_patch() }
                 return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
             }
             let mut diagnostics = patch_diagnostics

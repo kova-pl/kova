@@ -147,6 +147,9 @@ int64_t keel_buf_clear(int64_t h);
 /* Copies a NUL-terminated string into a legacy compiler vector.
  * Returns the new index, or -1 if the string could not be appended. */
 int64_t keel_svec_push(int64_t h, const char* s);
+/* A borrowed entry remains valid until that entry is replaced. */
+const char* keel_svec_get(int64_t h, int64_t idx);
+int64_t keel_svec_len(int64_t h);
 
 /* O(1) bounds-checked byte load without an implicit strlen. */
 int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx);

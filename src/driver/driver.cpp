@@ -3004,6 +3004,32 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
 // Builds the KBM2 blob for one package from the exact interface summary
 // stage-1 already rendered. Doing the envelope framing and encoding here keeps
 // the (expensive) JSON string work out of the self-hosted frontend.
+bool store_frontend_package_summary(FrontendCachePackage package, const char* functions_json,
+                                    int64_t has_main, std::string_view body) {
+    try {
+        for (const auto& item : common::JsonReader(functions_json).read().items())
+            package.functions.push_back(item.text());
+    } catch (const std::exception&) {
+        return false;
+    }
+    package.has_main = has_main != 0;
+    const auto fingerprint = build::blake3_hex(body);
+    std::string envelope = "{\"version\":1,\"fingerprint\":";
+    render_json_string(envelope, fingerprint);
+    envelope += ",\"semantic_fingerprint\":";
+    render_json_string(envelope, fingerprint);
+    envelope += ",\"summary\":";
+    envelope += body;
+    envelope.push_back('}');
+    std::string error;
+    if (!store_frontend_bmeta(frontend_session->root, envelope, package, error)) {
+        frontend_debug("store package " + package.name + ": " + error);
+        return false;
+    }
+    frontend_session->pending_packages.push_back(std::move(package));
+    return true;
+}
+
 bool store_frontend_package(const char* name, const char* files_json,
                            const char* functions_json, int64_t has_main,
                            std::string_view body) {
@@ -3023,31 +3049,14 @@ bool store_frontend_package(const char* name, const char* files_json,
                 package.files.push_back(std::move(file));
             }
         }
-        for (const auto& item : common::JsonReader(functions_json).read().items())
-            package.functions.push_back(item.text());
     } catch (const std::exception&) {
         return false;
     }
-    package.has_main = has_main != 0;
     if (package.files.size() == 1) {
         const auto imports = frontend_session->imports_by_source.find(package.files.front());
         if (imports != frontend_session->imports_by_source.end()) package.imports = imports->second;
     }
-    const auto fingerprint = build::blake3_hex(body);
-    std::string envelope = "{\"version\":1,\"fingerprint\":";
-    render_json_string(envelope, fingerprint);
-    envelope += ",\"semantic_fingerprint\":";
-    render_json_string(envelope, fingerprint);
-    envelope += ",\"summary\":";
-    envelope += body;
-    envelope.push_back('}');
-    std::string error;
-    if (!store_frontend_bmeta(frontend_session->root, envelope, package, error)) {
-        frontend_debug("store package " + package.name + ": " + error);
-        return false;
-    }
-    frontend_session->pending_packages.push_back(std::move(package));
-    return true;
+    return store_frontend_package_summary(std::move(package), functions_json, has_main, body);
 }
 
 bool store_frontend_session(std::string_view kir, bool patchable, const char* shadowed_builtins) {
@@ -3098,7 +3107,7 @@ bool store_frontend_session(std::string_view kir, bool patchable, const char* sh
 
 // A batch becomes visible only after every edited package validates against
 // its original interface. Later packages can still use the original metadata.
-int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
+int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json, bool source_validated = false) {
     if (!frontend_session || frontend_session->mode != 2 || !frontend_session->base_valid)
         return 0;
     auto& session = *frontend_session;
@@ -3134,16 +3143,17 @@ int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json
     };
     const auto& patch = session.patches[session.next_patch];
     const auto* package = patch.package;
-    const auto imports = session.imports_by_source.find(patch.file);
-    if (imports == session.imports_by_source.end() ||
-        imports->second != package->imports) {
-        frontend_debug("patch: changed package imports changed, rebuilding");
-        return 0;
-    }
-    const auto surface = session.surfaces_by_source.find(patch.file);
-    if (surface == session.surfaces_by_source.end() || surface->second != package->surface_digest) {
-        frontend_debug("patch: declarations changed, rebuilding");
-        return 0;
+    if (!source_validated) {
+        const auto imports = session.imports_by_source.find(patch.file);
+        if (imports == session.imports_by_source.end() || imports->second != package->imports) {
+            frontend_debug("patch: changed package imports changed, rebuilding");
+            return 0;
+        }
+        const auto surface = session.surfaces_by_source.find(patch.file);
+        if (surface == session.surfaces_by_source.end() || surface->second != package->surface_digest) {
+            frontend_debug("patch: declarations changed, rebuilding");
+            return 0;
+        }
     }
 
     build::HostBmeta updated;
@@ -3374,7 +3384,10 @@ bool copy_frontend_input(int64_t fields) {
     if (session.mode == 2) {
         const auto& patch = session.patches[session.next_patch];
         if (keel_svec_push(fields, patch.absolute.c_str()) < 0 ||
-            keel_svec_push(fields, patch.package->name.c_str()) < 0) return false;
+            keel_svec_push(fields, patch.package->name.c_str()) < 0 ||
+            keel_svec_push(fields, patch.package->imports.c_str()) < 0 ||
+            keel_svec_push(fields, patch.package->surface_digest.c_str()) < 0 ||
+            keel_svec_push(fields, patch.digest.c_str()) < 0) return false;
         for (const auto& name : session.base.shadowed_builtins) {
             if (keel_svec_push(fields, name.c_str()) < 0) return false;
         }
@@ -3384,7 +3397,7 @@ bool copy_frontend_input(int64_t fields) {
 
 }  // namespace
 
-// fields holds the whole KIR on a hit, or the file, package and shadowed builtins for a patch.
+// fields holds the whole KIR on a hit, or the package source contract and shadowed builtins for a patch.
 extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields) {
     if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
     if (copy_frontend_input(fields)) return frontend_session->mode;
@@ -3497,6 +3510,32 @@ extern "C" int64_t keel_host_frontend_store_package(const char* name, const char
     return store_frontend_package(name, files_json, functions_json, has_main, body) ? 1 : 0;
 }
 
+extern "C" int64_t keel_host_frontend_store_package_snapshot(const char* name, int64_t files,
+                                                             const char* functions_json, int64_t has_main,
+                                                             const char* body) {
+    if (!frontend_session || !frontend_session->cacheable || !name || !*name || !functions_json || !body)
+        return 0;
+    const auto count = keel_svec_len(files);
+    if (count % 3 != 0) return 0;
+    try {
+        FrontendCachePackage package;
+        package.name = name;
+        std::unordered_set<std::string> seen;
+        for (int64_t i = 0; i < count; i += 3) {
+            const auto source = frontend_session->source_ids.find(keel_svec_get(files, i));
+            if (source == frontend_session->source_ids.end() || !seen.insert(source->second).second) continue;
+            if (package.files.empty()) package.imports = keel_svec_get(files, i + 1);
+            else package.imports.clear();
+            const auto* surface = keel_svec_get(files, i + 2);
+            if (*surface) package.surface_digest = surface;
+            package.files.push_back(source->second);
+        }
+        return store_frontend_package_summary(std::move(package), functions_json, has_main, body);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
 extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_json) {
     if (!kir || !bmeta_json) return 0;
     return patch_frontend_session(kir, bmeta_json);
@@ -3553,6 +3592,16 @@ extern "C" void keel_host_frontend_disable_patch() {
     frontend_session->source_by_display.clear();
     frontend_session->mode = 0;
     frontend_session->base_valid = false;
+}
+
+extern "C" int64_t keel_host_frontend_apply_patch(const char* kir, const char* bmeta, int64_t fields,
+                                                  int64_t accepted) {
+    if (accepted && kir && bmeta) {
+        const auto status = patch_frontend_session(kir, bmeta, true);
+        if (status != 0 && copy_frontend_input(fields)) return status;
+    }
+    keel_host_frontend_disable_patch();
+    return 0;
 }
 
 extern "C" const char* keel_host_frontend_stat(const char* name) {
