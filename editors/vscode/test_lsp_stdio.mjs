@@ -6,7 +6,8 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import clientModule from './src/lsp_client.js';
 
-const compiler = path.resolve(process.argv[2] ?? 'build/wave-eco-release/keelc');
+const executable = process.platform === 'win32' ? 'keelc.exe' : 'keelc';
+const compiler = path.resolve(process.argv[2] ?? path.join('build', 'release', executable));
 const { LspClient } = clientModule;
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp – ')));

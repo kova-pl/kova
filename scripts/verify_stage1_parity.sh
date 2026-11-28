@@ -93,6 +93,7 @@ cd -- "$work_dir"
 
 primary_diagnostic() {
     awk '
+        { sub(/\r$/, "") }
         /^error\[E[0-9]+\]:/ {
             if (code != "") exit
             code = substr($0, 7, index($0, "]") - 7)
@@ -113,12 +114,14 @@ primary_diagnostic() {
 verify_marked_diagnostics() {
     local source=$1 stderr=$2 code=$3
     awk -v name="${source##*/}" -v code="$code" '
+        { sub(/\r$/, "") }
         FNR == NR {
             if ($0 ~ ("// expect " code "$")) expected[FNR] = 1
             next
         }
         /^error\[E[0-9]+\]:/ { active = index($0, "error[" code "]:") == 1 }
         /^  --> / || /: error\[E[0-9]+\]:/ {
+            gsub(/\\/, "/")
             if (!match($0, /[^ \/:]+\.keel:[0-9]+:[0-9]+/)) next
             split(substr($0, RSTART, RLENGTH), span, ":")
             if (span[1] == name &&
@@ -134,6 +137,16 @@ verify_marked_diagnostics() {
             exit failed
         }
     ' "$source" "$stderr" >&2
+}
+
+# Native Windows programs may emit CRLF through the CRT. Keep the fixture and
+# output comparison line-ending agnostic there, with exact text on POSIX.
+diff_stdout() {
+    if [[ -n $suffix ]]; then
+        diff --strip-trailing-cr "$@"
+    else
+        diff "$@"
+    fi
 }
 
 total=0
@@ -169,9 +182,9 @@ verify() {
             printf '  Stage-0 primary diagnostic %s, expected %s with a source span\n' "${primary0:-missing}" "${code:-an error}" >&2
             failed=1
         fi
-    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
+    elif [[ $command == run && -n $expected_stdout ]] && ! diff_stdout -q "$expected_stdout" stage0.stdout >/dev/null; then
         printf '  Stage-0 stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
         failed=1
     fi
 
@@ -187,9 +200,9 @@ verify() {
                 failed=1
             fi
         fi
-        if ! cmp -s stage0.stdout stage1.stdout; then
+        if ! diff_stdout -q stage0.stdout stage1.stdout >/dev/null; then
             printf '  Stdout mismatch\n' >&2
-            diff -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
+            diff_stdout -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
             failed=1
         fi
     fi
@@ -257,9 +270,9 @@ verify_stage1() {
             printf '  Stage-1 primary diagnostic %s, expected %s\n' "${primary:-missing}" "$expected_code" >&2
             failed=1
         fi
-    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage1.stdout; then
+    elif [[ $command == run && -n $expected_stdout ]] && ! diff_stdout -q "$expected_stdout" stage1.stdout >/dev/null; then
         printf '  Stage-1 stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
         failed=1
     fi
 
@@ -529,7 +542,7 @@ verify_enum_dyn_trait() {
             ((total += 1))
             status=0
             "$compiler" run --opt="$optimizer" "$source" >enum_dyn.stdout 2>enum_dyn.stderr || status=$?
-            if ((status != 0)) || ! cmp -s "$expected" enum_dyn.stdout; then
+            if ((status != 0)) || ! diff_stdout -q "$expected" enum_dyn.stdout >/dev/null; then
                 printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
                 cat -- enum_dyn.stderr >&2
                 ((failures += 1))
@@ -942,10 +955,10 @@ verify_stage1_v02_case() {
     if [[ $command == check && -n $expected ]]; then
         if ((status != 1)) || [[ $(primary_diagnostic v02.stderr) != "$expected" ]]; then failed=1; fi
     elif [[ -n $expected ]]; then
-        if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" v02.stderr; then failed=1; fi
+        if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" <(sed 's/\r$//' v02.stderr); then failed=1; fi
     elif ((status != 0)); then
         failed=1
-    elif [[ -f ${source%.keel}.stdout ]] && ! diff -u "${source%.keel}.stdout" v02.stdout; then
+    elif [[ -f ${source%.keel}.stdout ]] && ! diff_stdout -u "${source%.keel}.stdout" v02.stdout; then
         failed=1
     fi
     if ((failed)); then
@@ -1026,9 +1039,9 @@ verify_s1_sound_ergo_demo() {
     "$stage1" run "$source" >demo.stdout 2>demo.stderr || status=$?
     if ((status != 0)); then
         failed=1
-    elif ! cmp -s "${source%.keel}.stdout" demo.stdout; then
+    elif ! diff_stdout -q "${source%.keel}.stdout" demo.stdout >/dev/null; then
         printf '  Demo stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
         failed=1
     fi
     if ((failed)); then
