@@ -60,9 +60,13 @@ spring transition can therefore have 23 local hours.
 and applying the supplied gap/fold policy. This distinguishes elapsed-time
 arithmetic from calendar arithmetic.
 
-`ZonedDateTime.to_string()` and `format_rfc3339()` emit a civil timestamp
-with `Z` for zero offset or `+HH:MM`; historical offsets with a second
-component are emitted as `+HH:MM:SS` so no offset information is lost.
+`ZonedDateTime.to_string()` emits a civil timestamp with the exact historical
+offset, including `+HH:MM:SS` when the offset has a second component.
+`format_rfc3339()` returns a `Result` and emits a parser-compatible `+HH:MM`
+offset or `Z`. When the local representation would require a sub-minute or
+out-of-range offset, or a year outside `0000..9999`, it emits the equivalent
+UTC timestamp instead. It returns `ZonedErr.TimeOverflow` when the UTC year
+cannot be represented by RFC 3339.
 
 ## Data metadata
 

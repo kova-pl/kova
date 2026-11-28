@@ -13,6 +13,7 @@ import std.fs.{OsFs}
 import std.time.tzdb.{
     CivilDateTime,
     Tzdb,
+    TzdbErr,
     TzifInput,
     ZoneLink,
     compile_tzdb,
@@ -147,6 +148,76 @@ fn make_links(reverse: bool) -> Vec[ZoneLink] {
         links.push(ZoneLink { alias: "Etc/UTC", target: "UTC" })
     }
     return links
+}
+
+fn push_zone_test_byte(output: Bytes, value: i64) -> Result[void, TzdbErr] {
+    output.push_byte(value as u8) catch |_| { return Err(TzdbErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn push_zone_test_u32(output: Bytes, value: i64) -> Result[void, TzdbErr] {
+    try push_zone_test_byte(output, (value >> 24) & 255)
+    try push_zone_test_byte(output, (value >> 16) & 255)
+    try push_zone_test_byte(output, (value >> 8) & 255)
+    try push_zone_test_byte(output, value & 255)
+    return Ok(void)
+}
+
+fn push_zone_test_header(output: Bytes, transition_count: i64, type_count: i64,
+    char_count: i64,
+) -> Result[void, TzdbErr] {
+    try push_zone_test_byte(output, 84)
+    try push_zone_test_byte(output, 90)
+    try push_zone_test_byte(output, 105)
+    try push_zone_test_byte(output, 102)
+    try push_zone_test_byte(output, 0)
+    let mut index = 0
+    while index < 15 {
+        try push_zone_test_byte(output, 0)
+        index += 1
+    }
+    try push_zone_test_u32(output, 0)
+    try push_zone_test_u32(output, 0)
+    try push_zone_test_u32(output, 0)
+    try push_zone_test_u32(output, transition_count)
+    try push_zone_test_u32(output, type_count)
+    try push_zone_test_u32(output, char_count)
+    return Ok(void)
+}
+
+fn push_zone_test_type(output: Bytes, offset: i64, is_dst: bool,
+    abbreviation_index: i64,
+) -> Result[void, TzdbErr] {
+    try push_zone_test_u32(output, offset)
+    try push_zone_test_byte(output, if is_dst { 1 } else { 0 })
+    try push_zone_test_byte(output, abbreviation_index)
+    return Ok(void)
+}
+
+fn make_chained_gap_tzif() -> Result[Bytes, TzdbErr] {
+    let output = Bytes.with_capacity(90) catch |_| { return Err(TzdbErr.OutOfMemory) }
+    errdefer output.destroy()
+    try push_zone_test_header(output, 2, 3, 12)
+    try push_zone_test_u32(output, 0)
+    try push_zone_test_u32(output, 1800)
+    try push_zone_test_byte(output, 1)
+    try push_zone_test_byte(output, 2)
+    try push_zone_test_type(output, 0, false, 0)
+    try push_zone_test_type(output, 3600, false, 4)
+    try push_zone_test_type(output, 7200, true, 8)
+    try push_zone_test_byte(output, 85)
+    try push_zone_test_byte(output, 84)
+    try push_zone_test_byte(output, 67)
+    try push_zone_test_byte(output, 0)
+    try push_zone_test_byte(output, 65)
+    try push_zone_test_byte(output, 65)
+    try push_zone_test_byte(output, 65)
+    try push_zone_test_byte(output, 0)
+    try push_zone_test_byte(output, 66)
+    try push_zone_test_byte(output, 66)
+    try push_zone_test_byte(output, 66)
+    try push_zone_test_byte(output, 0)
+    return Ok(output)
 }
 
 fn expect_civil(actual: CivilDateTime, year: i64, month: i64, day: i64,
@@ -287,6 +358,55 @@ fn check_gap(db: Tzdb, zone: ZoneId) -> void {
     expect_str(shifted.to_string(), "2024-03-10T03:30:00-04:00", "shifted format")
 }
 
+fn check_gap_offset_refresh() -> void {
+    let data = make_chained_gap_tzif() catch |_| {
+        fail("could not build chained-gap TZif")
+        return
+    }
+    let inputs = Vec[TzifInput].with_capacity(1)
+    inputs.push(TzifInput { zone: "Test/ChainedGap", data: data })
+    let links = Vec[ZoneLink].with_capacity(0)
+    let db = compile_tzdb("chained-gap-v1", inputs, links) catch |_| {
+        fail("chained-gap TZif compilation failed")
+        return
+    }
+    let zone = ZoneId.lookup(db, "Test/ChainedGap") catch |_| {
+        fail("chained-gap zone lookup failed")
+        return
+    }
+    let missing = local(1970, 1, 1, 0, 45, 0)
+    let shifted = resolve_local_with(
+        db,
+        zone,
+        missing,
+        GapPolicy.ShiftForward,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("chained-gap shift-forward failed")
+        return
+    }
+    expect_i64(shifted.unix_secs(), 2700, "chained-gap shifted instant")
+    expect_i64(shifted.offset_seconds, 7200, "chained-gap active offset")
+    expect_str(shifted.abbreviation, "BBB", "chained-gap active abbreviation")
+    expect_civil(shifted.local, 1970, 1, 1, 2, 45, 0, "chained-gap shifted local")
+
+    let direct = at_unix_secs(db, zone, 2700) catch |_| {
+        fail("chained-gap direct lookup failed")
+        return
+    }
+    expect_i64(direct.offset_seconds, shifted.offset_seconds, "chained-gap offset agreement")
+    expect_str(
+        direct.abbreviation,
+        shifted.abbreviation,
+        "chained-gap abbreviation agreement",
+    )
+
+    db.destroy()
+    links.destroy()
+    inputs.destroy()
+    data.destroy()
+}
+
 fn check_fold(db: Tzdb, zone: ZoneId) -> void {
     let repeated = local(2024, 11, 3, 1, 30, 0)
     let resolved = resolve(db, zone, repeated) catch |_| {
@@ -365,6 +485,11 @@ fn check_round_trips(db: Tzdb, new_york: ZoneId, utc: ZoneId) -> void {
     expect_bool(summer.is_dst, true, "summer noon DST")
     expect_str(summer.zone_name(), "America/New_York", "summer noon zone")
     expect_str(summer.to_string(), "2024-07-01T12:00:00-04:00", "summer noon format")
+    let summer_rfc3339 = summer.format_rfc3339() catch |_| {
+        fail("summer noon RFC 3339 formatting failed")
+        return
+    }
+    expect_str(summer_rfc3339, "2024-07-01T12:00:00-04:00", "summer noon RFC 3339")
 
     let from_instant = Instant.from_unix_secs(1719849600).at_zone(db, new_york) catch |_| {
         fail("instant to zoned failed")
@@ -381,6 +506,24 @@ fn check_round_trips(db: Tzdb, new_york: ZoneId, utc: ZoneId) -> void {
     }
     expect_str(utc_noon.to_string(), "2024-07-01T16:00:00Z", "zone conversion format")
     expect_civil(utc_noon.to_utc(), 2024, 7, 1, 16, 0, 0, "zone conversion UTC civil")
+}
+
+fn check_rfc3339_fallback(db: Tzdb, zone: ZoneId) -> void {
+    let historical = at_unix_secs(db, zone, -2717650801) catch |_| {
+        fail("historical New York lookup failed")
+        return
+    }
+    expect_i64(historical.offset_seconds, -17762, "historical local mean time offset")
+    expect_str(
+        historical.to_string(),
+        "1883-11-18T12:03:57-04:56:02",
+        "historical exact-offset string",
+    )
+    let formatted = historical.format_rfc3339() catch |_| {
+        fail("historical RFC 3339 formatting failed")
+        return
+    }
+    expect_str(formatted, "1883-11-18T16:59:59Z", "historical RFC 3339 UTC fallback")
 }
 
 fn check_arithmetic(db: Tzdb, zone: ZoneId) -> void {
@@ -501,6 +644,32 @@ fn check_boundaries(db: Tzdb, utc: ZoneId, new_york: ZoneId) -> void {
     }
 }
 
+fn check_calendar_upper_boundary(db: Tzdb, utc: ZoneId) -> void {
+    let source = at_unix_secs(db, utc, 253402300800) catch |_| {
+        fail("year-10000 instant lookup failed")
+        return
+    }
+    expect_civil(source.local, 10000, 1, 1, 0, 0, 0, "year-10000 source")
+    match source.format_rfc3339() {
+        Err(error) => {
+            expect_bool(error == ZonedErr.TimeOverflow, true, "unrepresentable RFC 3339 year")
+        },
+        Ok(_) => { fail("year-10000 RFC 3339 formatting accepted") },
+    }
+
+    let previous = source.plus_days(
+        db,
+        -1,
+        GapPolicy.Reject,
+        FoldChoice.Earlier,
+    ) catch |_| {
+        fail("calendar arithmetic from year 10000 failed")
+        return
+    }
+    expect_i64(previous.unix_secs(), 253402214400, "year-9999 instant")
+    expect_civil(previous.local, 9999, 12, 31, 0, 0, 0, "year-9999 destination")
+}
+
 fn check_metadata(db: Tzdb, reverse_db: Tzdb, alternate_db: Tzdb,
     zone: ZoneId,
 ) -> void {
@@ -573,10 +742,13 @@ fn main() -> void {
 
     check_zone_ids(db)
     check_gap(db, new_york)
+    check_gap_offset_refresh()
     check_fold(db, new_york)
     check_round_trips(db, new_york, utc)
+    check_rfc3339_fallback(db, new_york)
     check_arithmetic(db, new_york)
     check_boundaries(db, utc, new_york)
+    check_calendar_upper_boundary(db, utc)
     check_metadata(db, reverse_db, alternate_db, new_york)
 
     alternate_db.destroy()

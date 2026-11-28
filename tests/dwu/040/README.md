@@ -34,10 +34,12 @@ dwu/040: zoned date-time PASS (dirty_files=0)
 - Unambiguous local resolution and exact local/instant round trips
 - `America/New_York` spring-forward gap diagnostics
 - Gap rejection and shift-forward by the missing interval
+- Gap shifting re-reads the active offset and abbreviation at the destination
 - Both earlier and later choices for the fall-back overlap
-- Zoned formatting with daylight and standard offsets
+- Zoned formatting with daylight, standard, and historical second-granularity
+  offsets, including parser-compatible RFC 3339 UTC fallback
 - Elapsed-second arithmetic across spring-forward and calendar-day
-  arithmetic that preserves wall time
+  arithmetic that preserves wall time, including the year-9999/10000 boundary
 - Instant overflow and zone conversion
 - Leap-day resolution, the Unix epoch boundary, and invalid civil dates
 - Pinned fixture hashes, source/model digests, input-order reproducibility,
