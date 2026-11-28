@@ -1,0 +1,203 @@
+//! Shared ownership and cancellation-aware I/O helpers for TCP halves.
+
+package std.net.tcp_halves
+
+import std.collections.{Vec}
+import std.sync.{CoMutex}
+import std.task.{is_canceled}
+
+// Match the bounded socket read limit enforced by std.net.
+pub const TCP_HALF_IO_LIMIT: i64 = 16777216
+
+// `SHUT_WR` and `SD_SEND` share value 1 on Unix and Winsock.
+fn tcp_half_shutdown_write_how() -> i32 { return 1 }
+
+extern "c" fn keel_tcp_close(fd: i64) -> void
+extern "c" fn keel_tcp_send_str(fd: i64, text: String) -> i64
+extern "c" fn keel_net_send_buffer(fd: i64, buffer: i64) -> i64
+extern "c" fn keel_net_recv_buffer(fd: i64, buffer: i64) -> i64
+
+// The socket argument is wider than C `int` on Winsock. Unix forwards the low
+// 32 bits through the same native register, so one declaration is portable
+// across the supported hosts.
+extern "c" fn shutdown(socket: i64, how: i32) -> i32
+
+pub enum TcpHalfErr {
+    InvalidFd,
+    InvalidLimit,
+    ReadClosed,
+    WriteClosed,
+    WriteShutdown,
+    IoFailed,
+    Canceled,
+    OutOfMemory,
+}
+
+struct TcpHalfState {
+    fd: i64,
+    refs: i64,
+    read_open: bool,
+    write_open: bool,
+    write_shutdown: bool,
+}
+
+// Copies of this value share the gate and the one-element state vector. The
+// cell lives with the calling memory scope and remains readable after the
+// descriptor closes, so copied handles can repeat close safely.
+struct TcpHalfControl {
+    gate: CoMutex,
+    state: Vec[TcpHalfState],
+}
+
+fn tcp_half_error() -> TcpHalfErr {
+    if is_canceled() {
+        return TcpHalfErr.Canceled
+    }
+    return TcpHalfErr.IoFailed
+}
+
+impl TcpHalfControl {
+    fn create(fd: i64) -> TcpHalfControl {
+        let state = Vec[TcpHalfState].with_capacity(1)
+        state.push(TcpHalfState {
+            fd: fd,
+            refs: 2,
+            read_open: true,
+            write_open: true,
+            write_shutdown: false,
+        })
+        return TcpHalfControl { gate: CoMutex.create(), state: state }
+    }
+
+    fn snapshot(self) -> TcpHalfState {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.index_get(0)
+    }
+
+    fn store(self, state: TcpHalfState) -> void {
+        let _ = self.state.set(0, state)
+    }
+
+    fn finish_release(self, fd: i64, last: bool) -> void {
+        if last && fd >= 0 {
+            unsafe { keel_tcp_close(fd) }
+        }
+        // The coordination cell belongs to the calling memory scope. It stays
+        // valid so a copied half can safely repeat close or observe a closed
+        // role without touching freed storage.
+    }
+
+    fn release_read(self) -> void {
+        let mut close_fd = -1
+        self.gate.lock()
+        let mut state = self.state.index_get(0)
+        if state.read_open {
+            state.read_open = false
+            if state.refs > 0 {
+                state.refs -= 1
+            }
+            if state.refs == 0 {
+                close_fd = state.fd
+                state.fd = -1
+            }
+            self.store(state)
+        }
+        self.gate.unlock()
+        self.finish_release(close_fd, close_fd >= 0)
+    }
+
+    fn release_write(self) -> void {
+        let mut close_fd = -1
+        self.gate.lock()
+        let mut state = self.state.index_get(0)
+        if state.write_open {
+            state.write_open = false
+            if state.refs > 0 {
+                state.refs -= 1
+            }
+            if state.refs == 0 {
+                close_fd = state.fd
+                state.fd = -1
+            }
+            self.store(state)
+        }
+        self.gate.unlock()
+        self.finish_release(close_fd, close_fd >= 0)
+    }
+
+    fn acquire_write(self) -> Result[i64, TcpHalfErr] {
+        let state = self.snapshot()
+        if !state.write_open {
+            return Err(TcpHalfErr.WriteClosed)
+        }
+        if state.write_shutdown {
+            return Err(TcpHalfErr.WriteShutdown)
+        }
+        if is_canceled() {
+            return Err(TcpHalfErr.Canceled)
+        }
+        return Ok(state.fd)
+    }
+
+    fn begin_read(self) -> Result[i64, TcpHalfErr] {
+        let state = self.snapshot()
+        if !state.read_open {
+            return Err(TcpHalfErr.ReadClosed)
+        }
+        if is_canceled() {
+            return Err(TcpHalfErr.Canceled)
+        }
+        return Ok(state.fd)
+    }
+
+    fn shutdown_write(self) -> Result[void, TcpHalfErr] {
+        self.gate.lock()
+        let mut state = self.state.index_get(0)
+        if !state.write_open {
+            self.gate.unlock()
+            return Err(TcpHalfErr.WriteClosed)
+        }
+        if state.write_shutdown {
+            self.gate.unlock()
+            return Ok(void)
+        }
+        let fd = state.fd
+        let status = unsafe { shutdown(fd, tcp_half_shutdown_write_how()) }
+        if status != 0 {
+            self.gate.unlock()
+            return Err(tcp_half_error())
+        }
+        state.write_shutdown = true
+        self.store(state)
+        self.gate.unlock()
+        return Ok(void)
+    }
+
+    fn send_text(self, text: String) -> Result[i64, TcpHalfErr] {
+        let fd = try self.acquire_write()
+        let count = unsafe { keel_tcp_send_str(fd, text) }
+        if count < 0 {
+            return Err(tcp_half_error())
+        }
+        return Ok(count)
+    }
+
+    fn send_buffer(self, data: i64) -> Result[i64, TcpHalfErr] {
+        let fd = try self.acquire_write()
+        let count = unsafe { keel_net_send_buffer(fd, data) }
+        if count < 0 {
+            return Err(tcp_half_error())
+        }
+        return Ok(count)
+    }
+
+    fn recv_buffer(self, buffer: i64) -> Result[i64, TcpHalfErr] {
+        let fd = try self.begin_read()
+        let count = unsafe { keel_net_recv_buffer(fd, buffer) }
+        if count < 0 {
+            return Err(tcp_half_error())
+        }
+        return Ok(count)
+    }
+}
