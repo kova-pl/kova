@@ -64,6 +64,7 @@ typedef struct {
     size_t elem_size;
     size_t elem_align;
     void* owner_arena;
+    size_t embedded_bytes;
     uint32_t version;
     uint32_t iter_pin;
 } typed_buf_t;
@@ -100,6 +101,12 @@ static void typed_heap_free(void* data, size_t size) {
     keel_rt_audit_resize(size, 0);
 }
 
+static void typed_buf_free_data(typed_buf_t* buffer) {
+    uintptr_t address = (uintptr_t)buffer->data;
+    if (address - (uintptr_t)(buffer + 1) >= buffer->embedded_bytes)
+        typed_heap_free((void*)address, buffer->cap * buffer->elem_size);
+}
+
 static int64_t typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap,
                                 void* arena) {
     if (elem_size <= 0 || (uint64_t)elem_size > byte_limit() || elem_align <= 0 ||
@@ -132,14 +139,27 @@ KEEL_WASM_ABI int64_t keel_typed_buf_create_owned(int64_t elem_size, int64_t ele
 KEEL_WASM_ABI int64_t keel_typed_buf_clone_owned(int64_t handle) {
     const typed_buf_t* source = typed_buf(handle);
     if (!source) return 0;
-    int64_t copy = typed_buf_create(source->elem_size, source->elem_align, source->len, NULL);
-    if (copy && source->len) {
-        typed_buf_t* target = typed_buf(copy);
-        memcpy((void*)(uintptr_t)target->data, (const void*)(uintptr_t)source->data,
-               (size_t)source->len * source->elem_size);
-        target->len = source->len;
-    }
-    return copy;
+    if (!source->len) return typed_buf_create(source->elem_size, source->elem_align, 0, NULL);
+
+    /* Keep the header stable across growth. The initial data lives in the
+     * same allocation and is reclaimed with the header. */
+    const size_t bytes = (size_t)source->len * source->elem_size;
+    const size_t mask = source->elem_align - 1;
+    const size_t padding = source->elem_align > _Alignof(typed_buf_t) ? mask : 0;
+    if (bytes > SIZE_MAX - sizeof(typed_buf_t) - padding) return 0;
+    const size_t embedded = bytes + padding;
+    typed_buf_t* target = keel_rt_audit_malloc(sizeof(*target) + embedded);
+    if (!target) return 0;
+    const uintptr_t start = (uintptr_t)(target + 1);
+    const uintptr_t data = start + (-start & mask);
+    *target = (typed_buf_t){
+        .data = (int64_t)data, .len = source->len, .cap = (size_t)source->len,
+        .elem_size = source->elem_size, .elem_align = source->elem_align,
+        .embedded_bytes = embedded,
+    };
+    memcpy((void*)data, (const void*)(uintptr_t)source->data, bytes);
+    keel_rt_audit_change_handles(1);
+    return (int64_t)(uintptr_t)target;
 }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) {
@@ -177,7 +197,7 @@ KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap)
     }
     void* old_data = (void*)(uintptr_t)buffer->data;
     if (buffer->len) memcpy(data, old_data, (size_t)buffer->len * buffer->elem_size);
-    if (!arena) typed_heap_free(old_data, buffer->cap * buffer->elem_size);
+    if (!arena) typed_buf_free_data(buffer);
     buffer->data = (int64_t)(uintptr_t)data;
     buffer->cap = capacity;
     ++buffer->version;
@@ -198,8 +218,8 @@ KEEL_WASM_ABI void keel_typed_buf_destroy(int64_t handle) {
     typed_buf_t* buffer = typed_buf(handle);
     if (!buffer || !keel_collection_check_unpinned(buffer->iter_pin)) return;
     if (buffer->owner_arena) return;
-    typed_heap_free((void*)(uintptr_t)buffer->data, buffer->cap * buffer->elem_size);
-    keel_rt_audit_free(buffer, sizeof(*buffer));
+    typed_buf_free_data(buffer);
+    keel_rt_audit_free(buffer, sizeof(*buffer) + buffer->embedded_bytes);
     keel_rt_audit_change_handles(-1);
 }
 

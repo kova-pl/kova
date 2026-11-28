@@ -1,6 +1,16 @@
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+@align(64)
+struct Wide {
+    value: i64,
+}
+
 fn clone_values() -> Option[Vec[i64]] {
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
@@ -48,6 +58,27 @@ fn main() -> i64 {
     defer strings.destroy()
     assert_msg(strings[0] == inline, "inline String survives bulk copy")
     assert_msg(strings[1] == "abcdefghijklmnopqrstuvwxyz", "long String survives bulk copy")
+
+    let wide = Vec[Wide].with_capacity(2)
+    defer wide.destroy()
+    wide.push(Wide { value: 17 })
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed = wide.try_clone_owned()
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(failed.is_none(), "allocation failure preserves the source")
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(wide[0].value, 17)
+    let aligned = wide.try_clone_owned() orelse { return 1 }
+    aligned.push(Wide { value: 29 })
+    assert_eq(aligned[0].value, 17)
+    assert_eq(aligned[1].value, 29)
+    aligned.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
     println("owned Vec bulk copy ok")
     return 0
 }
