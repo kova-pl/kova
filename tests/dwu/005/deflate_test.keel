@@ -6,6 +6,7 @@ import std.compress.deflate.{DeflateErr, decode, decode_hex_bounded, encode, enc
     encode_stored_hex,
 }
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.mem.{ArenaMgr}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -246,6 +247,50 @@ test "encoder scratch allocation failure" {
     assert_msg(failed, "scratch allocation failure must return AllocationFailed")
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+}
+
+test "binary results are caller-owned under an arena" {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let source = ByteString.from_str("deflate ownership")
+        let stored = match encode_stored(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "stored encode failed")
+                return
+            },
+        }
+        defer stored.destroy()
+        let fixed = match encode_fixed(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "fixed encode failed")
+                return
+            },
+        }
+        defer fixed.destroy()
+        let dynamic = match encode_dynamic(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "dynamic encode failed")
+                return
+            },
+        }
+        defer dynamic.destroy()
+        let decoded = match decode(ByteString.from_bytes(fixed), source.len()) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "decode failed")
+                return
+            },
+        }
+        defer decoded.destroy()
+        assert_msg(!stored.is_arena_backed(), "stored output must be caller-owned")
+        assert_msg(!fixed.is_arena_backed(), "fixed output must be caller-owned")
+        assert_msg(!dynamic.is_arena_backed(), "dynamic output must be caller-owned")
+        assert_msg(!decoded.is_arena_backed(), "decoded output must be caller-owned")
+    }
 }
 
 fn dynamic_incomplete_cl() -> String {
