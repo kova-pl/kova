@@ -1,0 +1,77 @@
+# Kovar FS Capability
+
+`std.fs.capability` defines the bounded, object-safe filesystem capability
+contract for Kovar. The intended public source is `capability.kova`; the
+checked-in bridge alias is `capability.keel` while the current compiler
+consumes `.keel` source.
+
+The module defines contracts and values only. It performs no host I/O and does
+not duplicate lexical path processing from `std.path.components`.
+
+## Rooted Capability
+
+An `Fs` value is a capability over one backend root. `open` and `open_dir`
+accept backend-relative `PathView` values and return opaque, backend-owned
+`File` and `Dir` tokens. The tokens never contain a host path and cannot widen
+the capability.
+
+Confinement is a backend responsibility in the open operation itself. A
+backend must reject absolute paths, escaping parent components, symlink
+escapes, forbidden mount crossings, and component-swap races while opening.
+Checking a path lexically before a separate open is not sufficient.
+`std.path.components` supplies syntax and component processing; it does not
+resolve links or establish confinement.
+
+## Operations
+
+`Fs` is object-safe and can be used as `dyn Fs`. Its methods cover:
+
+- rooted `open` and `open_dir`
+- bounded `read_dir`, returning an owning `ReadDir` iterator
+- metadata and mutation operations
+- offset-based `read_at` and `write_at`
+- handle sync, close, and capability discovery
+
+`ReadDir.next` yields at most the snapshot bound supplied to `read_dir`.
+Backends return `FsError.LimitExceeded` instead of silently truncating an
+oversized directory. `ReadDir.close` is idempotent.
+
+Positional I/O never changes a shared file cursor. `read_at` returns a newly
+owned `ByteBuffer` limited by the explicit `max_bytes`; `write_at` writes all
+provided bytes at the requested offset and returns the byte count.
+
+## Capability Discovery
+
+`FsCapabilities` advertises individual operations, including read and write
+access, directory iteration, metadata, mutation, and positional read/write.
+`FsCapabilities.is_read_only()` is true when no write or mutation operation is
+advertised. `supports(FsOperation)` is the single admission check for callers
+and adapters. A backend must return `FsError.Unsupported` for an operation it
+does not advertise, and `FsError.ReadOnly` for a write attempted through a
+read-only capability.
+
+## Errors
+
+`FsError` distinguishes missing entries, permission failures, read-only
+capabilities, lexical escapes, symlink escapes, mount crossings, unsupported
+operations, invalid paths and options, invalid handles, type mismatches,
+limits, and closed handles. Escapes, permission failures, and unsupported
+operations are intentionally separate so callers can make policy decisions
+without parsing messages.
+
+## Example
+
+```kova
+import std.bytes.{ByteBuffer}
+import std.fs.capability.{Fs, OpenOptions}
+import std.path.components.{PathView}
+
+fn read_config(fs: dyn Fs) -> Result[ByteBuffer, std.fs.capability.FsError] {
+    let file = try fs.open(
+        PathView.posix("config/service.toml"),
+        OpenOptions.read_only(),
+    )
+    defer fs.close_file(file) catch |_| {}
+    return fs.read_at(file, 0, 65536)
+}
+```
