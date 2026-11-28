@@ -111,13 +111,23 @@ fn build_link_flavor(target: BuildTarget) -> i64 {
     return -1
 }
 
+fn build_coff_import_library(shared: String) -> String {
+    let dirs = svec_new()
+    let _dir = svec_push(dirs, build_parent(shared))
+    let library = build_runtime_find(dirs, "kovar_rt_shared.lib", "keel_rt_shared.lib")
+    if !str_eq(library, "") { return library }
+    return build_runtime_find(dirs, "libkovar_rt_shared.dll.a", "libkeel_rt_shared.dll.a")
+}
+
 fn build_shared_runtime(config: BuildLinkConfig, flavor: i64) -> String {
     let suffix = if flavor == 2 { ".dylib" } else if flavor == 3 { ".dll" } else { ".so" }
     if flavor == 3 {
         let dll = build_runtime_find(config.runtime_dirs, "kovar_rt_shared.dll", "keel_rt_shared.dll")
-        if !str_eq(dll, "") { return dll }
+        if !str_eq(dll, "") && !str_eq(build_coff_import_library(dll), "") { return dll }
     }
-    return build_runtime_find(config.runtime_dirs, "libkovar_rt_shared" ++ suffix, "libkeel_rt_shared" ++ suffix)
+    let shared = build_runtime_find(config.runtime_dirs, "libkovar_rt_shared" ++ suffix, "libkeel_rt_shared" ++ suffix)
+    if flavor == 3 && !str_eq(shared, "") && str_eq(build_coff_import_library(shared), "") { return "" }
+    return shared
 }
 
 fn build_link_runtime(config: BuildLinkConfig, flavor: i64, shared: String) -> i64 {
@@ -125,11 +135,7 @@ fn build_link_runtime(config: BuildLinkConfig, flavor: i64, shared: String) -> i
     let result = svec_new()
     if !str_eq(shared, "") {
         let mut path = shared
-        if flavor == 3 {
-            let dir = build_strings(build_parent(shared), 124)
-            path = build_runtime_find(dir, "kovar_rt_shared.lib", "keel_rt_shared.lib")
-            if str_eq(path, "") { path = build_runtime_find(dir, "libkovar_rt_shared.dll.a", "libkeel_rt_shared.dll.a") }
-        }
+        if flavor == 3 { path = build_coff_import_library(shared) }
         build_link_optional(result, path)
     } else {
         build_link_optional(result, build_runtime_find(dirs, "libkovar_rt.a", "libkeel_rt.a"))
@@ -422,9 +428,6 @@ fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
     if str_eq(error, "") { error = build_link_input_error(config.libraries, has_shared) }
     if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
     let runtime = build_link_runtime(config, flavor, shared)
-    if has_shared && flavor == 3 && svec_len(runtime) == 0 {
-        return BuildLinkRecipe { flavor: flavor, args: empty, error: "dynamic Kovar runtime lacks its COFF import library" }
-    }
     let rpaths = build_link_rpaths(config, shared, flavor)
     let mut compact = ""
     if !config.shared && str_eq(shared, "") && config.options.opt > 0 &&
