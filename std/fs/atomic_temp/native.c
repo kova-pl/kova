@@ -95,7 +95,12 @@ static int force_mkdir_collision;
 static int force_stage_error;
 static int force_file_sync_error;
 static int force_partial_write_error;
+static int (*created_directory_stat_error)(void);
 static void (*before_temp_publish)(int, const char *);
+
+void keel_atomic_temp_test_created_directory_stat_error(int (*hook)(void)) {
+    __atomic_store_n(&created_directory_stat_error, hook, __ATOMIC_RELEASE);
+}
 
 void keel_atomic_temp_test_before_temp_publish(void (*hook)(int, const char *)) {
     __atomic_store_n(&before_temp_publish, hook, __ATOMIC_RELEASE);
@@ -385,13 +390,31 @@ static int open_private_directory(int parent, const char *name, const struct sta
     return fail_status(error);
 }
 
-static int open_created_directory(int parent, const char *name, struct stat *identity) {
-    // Capture the new entry from its protected parent before needing another fd.
+static int stat_created_directory(int parent, const char *name, struct stat *identity) {
+#if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
+    int (*hook)(void) = __atomic_load_n(&created_directory_stat_error, __ATOMIC_ACQUIRE);
+    if (hook) {
+        int error = hook();
+        if (error != 0) return fail_status(error);
+    }
+#endif
     int status;
     do {
         status = fstatat(parent, name, identity, AT_SYMLINK_NOFOLLOW);
     } while (status < 0 && errno == EINTR);
-    if (status < 0) return -1;
+    return status;
+}
+
+static int open_created_directory(int parent, const char *name, struct stat *identity) {
+    // Capture the new entry from its protected parent before needing another fd.
+    if (stat_created_directory(parent, name, identity) < 0) {
+        int error = errno;
+        // With no inode to compare, remove only an empty directory from a
+        // parent that still excludes other writers.
+        if (verify_private_directory(parent) == 0)
+            (void)unlinkat(parent, name, AT_REMOVEDIR);
+        return fail_status(error);
+    }
     if (!S_ISDIR(identity->st_mode)) return fail_status(ENOTDIR);
     if (identity->st_uid != geteuid()) return fail_status(EACCES);
 

@@ -28,6 +28,7 @@ int64_t keel_atomic_temp_dir_create(int64_t root, const char *prefix, int64_t le
 int64_t keel_atomic_temp_dir_read_name(int64_t handle, uint8_t *out, int64_t capacity);
 int32_t keel_atomic_temp_dir_close(int64_t handle);
 int64_t keel_atomic_temp_live_handles(void);
+void keel_atomic_temp_test_created_directory_stat_error(int (*hook)(void));
 void keel_atomic_temp_test_before_temp_publish(void (*hook)(int, const char *));
 int64_t dwu071_root_entry_count(const char *path);
 
@@ -38,6 +39,7 @@ static int worker_pipe[2];
 static const char *exit_root;
 static char occupied_name[256];
 static int occupied_fd;
+static unsigned created_stat_calls_until_failure;
 
 static void occupy_temp_name(int root, const char *name) {
     assert(strlen(name) < sizeof(occupied_name));
@@ -111,6 +113,29 @@ static void test_staging_workspace(const char *path, int commit) {
     }
     assert(unlinkat((int)root, workspace, AT_REMOVEDIR) == 0);
     assert(unlinkat((int)root, "moved-workspace", AT_REMOVEDIR) == 0);
+    keel_atomic_temp_root_close(root);
+}
+
+static int inject_created_stat_error(void) {
+    assert(created_stat_calls_until_failure > 0);
+    return --created_stat_calls_until_failure == 0 ? EIO : 0;
+}
+
+static void test_created_directory_stat_failure(const char *path, int temp_dir,
+                                                unsigned failing_call) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+
+    created_stat_calls_until_failure = failing_call;
+    keel_atomic_temp_test_created_directory_stat_error(inject_created_stat_error);
+    int64_t result = temp_dir
+        ? keel_atomic_temp_dir_create(root, "stat-failure", 12)
+        : keel_atomic_temp_file_create(root, "destination", 11);
+    keel_atomic_temp_test_created_directory_stat_error(NULL);
+    assert(created_stat_calls_until_failure == 0);
+    assert(result == -EIO);
+    assert(dwu071_root_entry_count(path) == 0);
+    assert(keel_atomic_temp_live_handles() == 0);
     keel_atomic_temp_root_close(root);
 }
 
@@ -254,6 +279,9 @@ int main(int argc, char **argv) {
     test_staging_workspace(argv[1], 1);
     test_staging_workspace(argv[1], 0);
     test_temp_publication_collision(argv[1]);
+    test_created_directory_stat_failure(argv[1], 0, 1);
+    test_created_directory_stat_failure(argv[1], 1, 1);
+    test_created_directory_stat_failure(argv[1], 1, 2);
     // One slot only duplicates the parent. Two also open the workspace.
     test_descriptor_exhaustion(argv[1], 0, 1);
     test_descriptor_exhaustion(argv[1], 0, 2);
