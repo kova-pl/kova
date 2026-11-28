@@ -711,9 +711,7 @@ install(FILES "$<TARGET_FILE:keel_rt_obs_stub>" DESTINATION lib RENAME libkeel_r
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
-install(DIRECTORY std/ DESTINATION std
-    PATTERN "keel-ui-resume*.mjs" EXCLUDE)
-install(DIRECTORY x/ DESTINATION x)
+install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir")
     install(DIRECTORY bootstrap/ DESTINATION bootstrap)
@@ -740,171 +738,12 @@ add_test(NAME keelc_analysis_worker
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
             "${_keel_public_exe}")
 
-option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and their tests" OFF)
-option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
-option(KEEL_ENABLE_GTK4_NATIVE "Link ui.host_gtk4 against the system GTK 4 and Pango" OFF)
-if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
-    install(FILES
-        std/wasm/loader/keel-ui-resume.mjs
-        std/wasm/loader/keel-ui-resume.src.mjs
-        DESTINATION std/wasm/loader)
-
-    add_library(keel_kview_rt STATIC
-        src/runtime/rt_kview_vm.c
-        src/runtime/rt_view_sandbox.c
-    )
-    target_include_directories(keel_kview_rt PUBLIC include)
-    target_link_libraries(keel_kview_rt PRIVATE keel_crypto_rt)
-    set_target_properties(keel_kview_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    keel_enable_warnings(keel_kview_rt)
-    install(FILES "$<TARGET_FILE:keel_kview_rt>" DESTINATION lib RENAME libkeel_kview_rt.a)
-
-    add_test(NAME keelc_kview_runtime_link COMMAND "${_keel_public_exe}" run
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/kview_runtime_link.keel"
-        "--link-lib=$<TARGET_FILE:keel_kview_rt>")
-
-    add_library(keel_view_backend STATIC
-        src/view_backend/view_hir.cpp
-        src/view_backend/html_emitter.cpp
-        src/view_backend/kview_wire.cpp
-        src/view_backend/kview_verifier.cpp
-    )
-    target_include_directories(keel_view_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_compile_features(keel_view_backend PUBLIC cxx_std_20)
-    keel_enable_warnings(keel_view_backend)
-endif()
-
-if(KEEL_ENABLE_VIEW_BACKEND)
-    add_library(keel_dev STATIC
-        src/dev/redbox_stream.cpp
-        src/dev/fast_refresh.cpp
-        src/dev/dev_daemon.cpp
-    )
-    target_link_libraries(keel_dev PUBLIC keel_view_backend keel_obs PRIVATE keel_rt ${CMAKE_DL_LIBS})
-    keel_enable_warnings(keel_dev)
-    add_subdirectory(tools/keel_ui)
-
-    add_executable(keelc_ui_fmt_lint_tests tests/test_ui_fmt_lint.cpp)
-    target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_host_driver)
-    target_compile_definitions(keelc_ui_fmt_lint_tests PRIVATE KEEL_HOST_ONLY=1)
-    add_dependencies(keelc_ui_fmt_lint_tests keelc keel-ui)
-    keel_enable_warnings(keelc_ui_fmt_lint_tests)
-    keel_apply_rpath(keelc_ui_fmt_lint_tests)
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
-    add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests "${_keel_public_exe}"
-             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
-
-    foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
-        set(target keelc_${suite}_tests)
-        add_executable(${target} tests/test_${suite}.cpp)
-        target_link_libraries(${target} PRIVATE keel_dev)
-        keel_enable_warnings(${target})
-        add_test(NAME ${target} COMMAND ${target})
-    endforeach()
-    set_tests_properties(keelc_dev_daemon_tests PROPERTIES
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-
-    add_executable(keelc_view_wire_tests tests/test_view_wire.cpp)
-    target_link_libraries(keelc_view_wire_tests PRIVATE keel_view_backend)
-    keel_enable_warnings(keelc_view_wire_tests)
-    add_test(NAME keelc_view_wire_tests COMMAND keelc_view_wire_tests)
-    add_test(NAME keelc_stage1_ui_views
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_ui_views.py"
-                "${_keel_public_exe}" "$<TARGET_FILE:keelc_view_wire_tests>"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
-
-    add_executable(keel_stage1_state_snap_migration tests/test_stage1_state_snap_migration.cpp)
-    target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_rt ${CMAKE_DL_LIBS})
-    keel_enable_warnings(keel_stage1_state_snap_migration)
-    add_test(NAME keelc_stage1_state_snap
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_state_snap.py"
-                "${_keel_public_exe}" "$<TARGET_FILE:keel_stage1_state_snap_migration>")
-
-    add_executable(keelc_view_ssr_html_tests tests/test_view_ssr_html.cpp)
-    target_link_libraries(keelc_view_ssr_html_tests PRIVATE keel_view_backend)
-    target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
-    keel_enable_warnings(keelc_view_ssr_html_tests)
-    add_test(NAME keelc_view_ssr_html_tests COMMAND keelc_view_ssr_html_tests)
-
-    add_executable(keelc_rt_kview_vm_tests tests/test_rt_kview_vm.cpp)
-    target_link_libraries(keelc_rt_kview_vm_tests PRIVATE keel_kview_rt keel_view_backend)
-    keel_enable_warnings(keelc_rt_kview_vm_tests)
-    add_test(NAME keelc_rt_kview_vm_tests COMMAND keelc_rt_kview_vm_tests)
-
-    add_executable(keelc_ed25519_sandbox_tests tests/test_ed25519_sandbox.cpp)
-    target_link_libraries(keelc_ed25519_sandbox_tests PRIVATE keel_kview_rt)
-    keel_enable_warnings(keelc_ed25519_sandbox_tests)
-    add_test(NAME keelc_ed25519_sandbox_tests COMMAND keelc_ed25519_sandbox_tests)
-endif()
-
 add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
 keel_enable_warnings(keelc_ed25519_tests)
 add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
-
-if(KEEL_ENABLE_UI_SIM)
-    add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
-    target_link_libraries(keel_ui PUBLIC keel_view_backend)
-    keel_enable_warnings(keel_ui)
-
-    add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
-    target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
-    keel_enable_warnings(keel_ui_host_gtk4)
-    if(KEEL_ENABLE_GTK4_NATIVE)
-        find_package(PkgConfig REQUIRED)
-        pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
-        target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
-        target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
-    endif()
-
-    add_executable(keel_ui_sim src/ui/sim_main.cpp)
-    target_link_libraries(keel_ui_sim PRIVATE keel_ui)
-    keel_enable_warnings(keel_ui_sim)
-
-    add_executable(keel_ui_sim_pipeline_tests tests/test_ui_sim_pipeline.cpp)
-    target_link_libraries(keel_ui_sim_pipeline_tests PRIVATE keel_ui)
-    keel_enable_warnings(keel_ui_sim_pipeline_tests)
-    add_test(NAME keel_ui_sim_pipeline_tests COMMAND keel_ui_sim_pipeline_tests)
-
-    add_executable(keel_ui_host_gtk4_tests tests/test_ui_host_gtk4.cpp)
-    target_link_libraries(keel_ui_host_gtk4_tests PRIVATE keel_ui_host_gtk4)
-    keel_enable_warnings(keel_ui_host_gtk4_tests)
-    add_test(NAME keel_ui_host_gtk4_tests COMMAND keel_ui_host_gtk4_tests)
-
-    if(APPLE)
-        enable_language(OBJCXX)
-        add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
-        set_target_properties(keel_ui_host_macos PROPERTIES
-            OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
-        target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
-        target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
-            PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
-        keel_enable_warnings(keel_ui_host_macos)
-
-        add_executable(keel_ui_host_macos_tests tests/test_ui_host_macos.mm)
-        set_target_properties(keel_ui_host_macos_tests PROPERTIES
-            OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
-        target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
-        target_link_libraries(keel_ui_host_macos_tests PRIVATE keel_ui_host_macos)
-        keel_enable_warnings(keel_ui_host_macos_tests)
-        add_test(NAME keel_ui_host_macos_tests COMMAND keel_ui_host_macos_tests)
-    endif()
-
-    add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
-    target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
-    target_compile_features(keel_ui_host_win32 PUBLIC cxx_std_20)
-    if(WIN32)
-        target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32)
-    endif()
-    keel_enable_warnings(keel_ui_host_win32)
-
-    add_executable(keel_ui_host_win32_tests tests/test_ui_host_win32.cpp)
-    target_link_libraries(keel_ui_host_win32_tests PRIVATE keel_ui_host_win32)
-    keel_enable_warnings(keel_ui_host_win32_tests)
-    add_test(NAME keel_ui_host_win32_tests COMMAND keel_ui_host_win32_tests)
-endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
@@ -914,12 +753,6 @@ if(KEEL_NODE_EXECUTABLE)
     if(_keel_node_test_support STREQUAL "0")
         add_test(NAME keelc_wasm_loader_node_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_loader.mjs")
-        if(KEEL_ENABLE_VIEW_BACKEND)
-            add_test(NAME keelc_wasm_ui_resume COMMAND "${KEEL_NODE_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ui_resume.mjs")
-            set_tests_properties(keelc_wasm_ui_resume PROPERTIES
-                ENVIRONMENT "KEEL_SSR_TEST_BINARY=$<TARGET_FILE:keelc_view_ssr_html_tests>")
-        endif()
         if(KEEL_HAS_RUNTIME_wasm32)
             add_test(NAME keelc_wasm_trace_recorder_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_trace_recorder.mjs")
