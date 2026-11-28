@@ -510,6 +510,25 @@ add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
+add_library(keel_llvm_lld_shim STATIC src/shim/llvm_lld_shim.cpp)
+target_include_directories(keel_llvm_lld_shim PUBLIC include)
+target_include_directories(keel_llvm_lld_shim SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_lld_shim PRIVATE ${LLVM_DEFINITIONS_LIST})
+if(_keel_lld_is_shared)
+    set(_keel_shim_llvm_libs ${_keel_llvm_link_libs})
+elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
+    set(_keel_shim_llvm_libs ${keel_llvm_libs})
+else()
+    llvm_map_components_to_libnames(_keel_shim_llvm_libs
+        asmparser passes ${LLVM_TARGETS_TO_BUILD})
+endif()
+target_link_libraries(keel_llvm_lld_shim PRIVATE
+    lldELF lldMachO lldCOFF lldWasm lldCommon ${_keel_shim_llvm_libs})
+if(UNIX)
+    target_link_libraries(keel_llvm_lld_shim PRIVATE Threads::Threads)
+endif()
+keel_enable_warnings(keel_llvm_lld_shim)
+
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
     src/build/bmeta_bin.cpp)
