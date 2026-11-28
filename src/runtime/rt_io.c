@@ -1053,6 +1053,7 @@ struct reactor_watch {
     reactor_watch_t* fd_next;
     reactor_watch_t* generation_next;
 #if defined(KEEL_REACTOR_KQUEUE)
+    unsigned installed;
     reactor_watch_t* change_next;
     reactor_watch_t** change_link;
 #endif
@@ -1393,6 +1394,14 @@ static int reactor_kqueue_filters(const reactor_watch_t* watch, unsigned events,
     return count;
 }
 
+static int reactor_kqueue_arm(const reactor_watch_t* watch, unsigned arm, struct kevent* out) {
+    /* EV_DISPATCH leaves the filter disabled after delivery. Reenable its
+     * existing registration and retain the original generation in udata. */
+    int count = reactor_kqueue_filters(watch, arm & watch->installed, EV_ENABLE, out);
+    return count + reactor_kqueue_filters(watch, arm & ~watch->installed,
+                                          EV_ADD | EV_DISPATCH, out + count);
+}
+
 #endif
 
 static size_t reactor_watch_bucket(uintptr_t key, size_t buckets) {
@@ -1479,11 +1488,11 @@ static void reactor_index_unlink(reactor_shard_t* shard, reactor_watch_t* watch)
 static void reactor_drop_watch(reactor_shard_t* shard, reactor_watch_t* watch) {
 #if defined(KEEL_REACTOR_KQUEUE)
     reactor_remove_change(shard, watch);
-    if (watch->events && !shard->stopping) {
+    if (watch->installed && !shard->stopping) {
         struct kevent changes[2];
-        int count = reactor_kqueue_filters(watch, watch->events, EV_DELETE | EV_RECEIPT, changes);
-        /* A one-shot filter may already have been removed by the kernel.
-         * Give each delete its own receipt so ENOENT cannot skip the next. */
+        int count = reactor_kqueue_filters(watch, watch->installed, EV_DELETE | EV_RECEIPT, changes);
+        /* A failed add may have installed only part of a batch. Give each
+         * delete its own receipt so ENOENT cannot skip the next. */
         struct kevent receipts[2];
         struct timespec zero = {0};
         while (kevent(shard->poll_fd, changes, count, receipts, count, &zero) < 0 && errno == EINTR) {}
@@ -1524,8 +1533,9 @@ static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch
     if (shard->watch_count <= REACTOR_KQUEUE_INLINE_WATCHES && !shard->changes &&
         (arm == KEEL_REACTOR_READ || arm == KEEL_REACTOR_WRITE)) {
         struct kevent change;
-        reactor_kqueue_filters(watch, arm, EV_ADD | EV_ONESHOT, &change);
+        reactor_kqueue_arm(watch, arm, &change);
         if (reactor_kqueue_change(shard, &change, 1) == 0) {
+            watch->installed |= arm;
             watch->events |= arm;
         } else {
             reactor_fail_watch(shard, watch, errno == EBADF || errno == ENOENT
@@ -1677,7 +1687,8 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
         reactor_watch_t* watch = shard->changes;
         reactor_remove_change(shard, watch);
         unsigned arm = reactor_watch_events(watch) & ~watch->events;
-        count += reactor_kqueue_filters(watch, arm, EV_ADD | EV_ONESHOT, changes + count);
+        count += reactor_kqueue_arm(watch, arm, changes + count);
+        watch->installed |= arm;
         watch->events |= arm;
     }
     /* Cap a single kernel wait so the conversion also fits narrow time_t. */
@@ -2031,7 +2042,7 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
 #if defined(KEEL_REACTOR_KQUEUE)
         /* close removes the installed filters. Pending adds are unlinked by
          * drop_watch before the descriptor can be reused. */
-        watch->events = 0;
+        watch->installed = 0;
 #endif
         reactor_fail_watch(shard, watch, KEEL_IO_CLOSED, &wakes);
     }
