@@ -53,6 +53,18 @@ def _load_engine():
     return module
 
 
+def _load_server():
+    spec = importlib.util.spec_from_file_location(
+        "keel_mcp_server_under_test", SERVER
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load mcp-stdio server.py")
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"engine": engine_module}):
+        spec.loader.exec_module(module)
+    return module
+
+
 reference = _load_reference()
 engine_module = _load_engine()
 VALIDATOR = reference.SchemaValidator(reference.load_json(SCHEMA_PATH))
@@ -1234,6 +1246,60 @@ def test_cancellation_wins_during_open_snapshot_computation() -> None:
     assert engine.run_tool_call(base_open_request())["status"] == "ok"
     call = base_open_request("req:race-open", 0x141, workspace_revision=42)
     assert_cancelled_during_computation(engine, call, "_make_snapshot")
+
+
+@test
+def test_cancellation_wins_when_open_snapshot_hashing_raises() -> None:
+    server = _load_server().McpServer(CONTRACT, cancel_window_ms=0)
+    started = threading.Event()
+    release = threading.Event()
+    reply: Future[dict[str, Any]] = Future()
+    call = base_open_request("req:race-open-hash", 0x143, workspace_revision=42)
+    params = {"name": "open_snapshot", "arguments": call}
+    cancel = request(
+        "cancel",
+        "req:cancel-open-hash",
+        0x144,
+        {
+            "target_request_id": call["request_id"],
+            "target_cancellation_token": call["cancellation_token"],
+            "mode": "preemptive",
+        },
+    )
+
+    def fail_hash(_data: bytes) -> str:
+        started.set()
+        assert release.wait(10), "test did not release hashing"
+        raise RuntimeError("injected hash failure")
+
+    try:
+        assert server.engine.run_tool_call(base_open_request())["status"] == "ok"
+        before = server.engine.state()
+        with (
+            patch.object(engine_module, "sha256_bytes", fail_hash),
+            patch.object(server, "_send", reply.set_result),
+            patch.object(server, "_log_exception") as log_exception,
+        ):
+            assert server._handle_tools_call(1, params, async_mode=True) is None
+            assert started.wait(3), "open_snapshot did not reach hashing"
+            ack = server._handle_tools_call(
+                2, {"name": "cancel", "arguments": cancel}, async_mode=True
+            )
+            assert ack["result"]["payload"]["state"] == "cancelled"
+            release.set()
+            result = reply.result(timeout=5)["result"]
+            log_exception.assert_called_once_with(
+                "tool execution failed: injected hash failure"
+            )
+
+        validate_result(result)
+        assert result["error"]["code"] == "E_CANCELLED"
+        replay = server._handle_tools_call(3, params, async_mode=True)
+        assert_equal(result, replay["result"])
+        assert server.engine.state() == before
+    finally:
+        release.set()
+        server.close()
 
 
 @test
