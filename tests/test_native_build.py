@@ -180,9 +180,160 @@ test "native source on test artifact" {
     run([compiler, "test", root], work, env)
 
 
+def test_generated_root(work, env):
+    root = work / "generated_root"
+    write(root / "keel.mod", '.{ name: "generated_root", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let source = generator.add_output_file("main.keel")
+    let native = generator.add_output_file("value.c")
+    let app = b.add_exe("app", source)
+    app.add_c_source_files([native], [])
+}}
+""")
+    write(root / "generate.py", '''
+from pathlib import Path
+import sys
+with Path("invocations.txt").open("a") as invocations:
+    invocations.write("generate\\n")
+Path(sys.argv[1]).write_text(\'''extern "c" fn generated_value() -> i32
+fn main() -> i64 { return unsafe { generated_value() } as i64 }
+\''')
+Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
+''')
+    binary = root / "generated_app"
+    run([compiler, "build", root, "-o", binary], work, env)
+    run([binary], work, env, expect=17)
+    assert (root / "invocations.txt").read_text() == "generate\n"
+
+
+def test_command_only_install(work, env):
+    root = work / "command_install"
+    write(root / "keel.mod", '.{ name: "command_install", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let command = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let output = command.add_output_file("payload.txt")
+    b.add_install_file(output, "share/payload.txt")
+}}
+""")
+    write(root / "generate.py", """
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text(Path("input.txt").read_text())
+""")
+    installed = root / "keel-out/share/payload.txt"
+    for payload in ["first build\n", "second build\n"]:
+        write(root / "input.txt", payload)
+        run([compiler, "build", root], work, env)
+        assert installed.read_text() == payload
+
+
+def test_command_consumes_artifacts(work, env):
+    root = work / "artifact_command"
+    write(root / "keel.mod", '.{ name: "artifact_command", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let tool = b.add_exe("generator", b.path("tools/generator.keel"))
+    tool.add_c_source_files([b.path("tools/value.c")], ["-DGENERATED_VALUE=29"])
+    let generate = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "generator"])
+    generate.add_file_arg(tool.emitted_bin())
+    let source = generate.add_output_file("main.keel")
+    let app = b.add_exe("artifact_command", source)
+    b.install_artifact(app)
+    let report = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "artifact_command"])
+    report.add_file_arg(app.emitted_bin())
+    let payload = report.add_output_file("report.txt")
+    b.add_install_file(payload, "share/report.txt")
+}}
+""")
+    write(root / "tools/generator.keel", """
+extern "c" fn tool_value() -> i32
+fn main() -> i64 { return unsafe { tool_value() } as i64 }
+""")
+    write(root / "tools/value.c", "int tool_value(void) { return GENERATED_VALUE; }\n")
+    write(root / "consume.py", """
+from pathlib import Path
+import subprocess
+import sys
+name, binary, output = sys.argv[1:]
+assert Path(binary).parts[-3:] == (".keel-cache", "exe", name), binary
+value = subprocess.run([binary]).returncode
+assert value == 29, value
+if name == "generator":
+    Path(output).write_text(f"fn main() -> i64 {{ return {value} }}\\n")
+else:
+    Path(output).write_text(f"artifact exited {value}\\n")
+""")
+    output = root / "custom output"
+    run([compiler, "build", root, "-o", output], work, env)
+    run([output], work, env, expect=29)
+    assert (root / "keel-out/share/report.txt").read_text() == "artifact exited 29\n"
+
+
+def test_shared_test_root(work, env):
+    root = work / "shared_test_root"
+    write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    let first = b.add_test("first", b.path("checks/shared.keel"))
+    first.add_c_source_files([b.path("glue/first.c")], ["-DVALUE=11"])
+    let second = b.add_test("second", b.path("checks/shared.keel"))
+    second.add_c_source_files([b.path("glue/second.c")], ["-DVALUE=22"])
+}
+""")
+    for name, value in [("first", 11), ("second", 22)]:
+        write(root / f"glue/{name}.c", f"""
+#include <stdio.h>
+int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
+""")
+    write(root / "checks/shared.keel", """
+extern "c" fn test_value() -> i32
+test "shared test root" {
+    assert_eq(unsafe { test_value() } as i64, 0)
+}
+""")
+    result = run([compiler, "test", root], work, env)
+    assert result.stdout.count("native artifact first") == 1, result.stdout
+    assert result.stdout.count("native artifact second") == 1, result.stdout
+
+
+def test_explicit_native_sources(work, env):
+    root = work / "explicit"
+    write(root / "keel.mod", '.{ name: "explicit", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    b.add_exe("app", b.path("src/main.keel"))
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("native/test.c")], ["-DTEST_ARTIFACT"])
+}
+""")
+    write(root / "src/main.keel", "fn main() -> i64 { return 0 }\n")
+    write(root / "native/test.c", """
+#ifndef TEST_ARTIFACT
+#error "this source belongs to the test artifact"
+#endif
+int test_value(void) { return 23; }
+""")
+    write(root / "checks/custom.keel", """
+extern "c" fn test_value() -> i32
+test "explicit native input" {
+    assert_eq(unsafe { test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    run([compiler, "test", root], work, env)
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    test_generated_root(work, env)
+    test_command_only_install(work, env)
+    test_command_consumes_artifacts(work, env)
+    test_shared_test_root(work, env)
+    test_explicit_native_sources(work, env)

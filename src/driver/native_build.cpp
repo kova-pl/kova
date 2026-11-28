@@ -133,37 +133,24 @@ std::vector<fs::path> runtime_includes() {
     return paths;
 }
 
-void generate_inputs(const fs::path& root, const fs::path& generated, const build::StepDag& dag,
-                     build::StepId artifact, std::set<build::StepId>& completed) {
-    for (const auto id : dag.prune_and_schedule(artifact)) {
-        const auto& node = dag.steps()[id];
-        if (!completed.insert(id).second) continue;
-        if (node.kind == build::StepKind::WriteFiles) {
-            for (const auto& [path, bytes] : node.generated_files) {
-                const auto output = generated / path;
-                fs::create_directories(output.parent_path());
-                std::ofstream file(output, std::ios::binary);
-                file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-                file.close();
-                if (!file) throw std::runtime_error("cannot write " + output.string());
-            }
-        } else if (node.kind == build::StepKind::SystemCommand) {
-            auto args = node.args;
-            for (const auto& output : node.outputs) fs::create_directories((generated / output).parent_path());
-            for (auto& arg : args) {
-                if (std::ranges::find(node.outputs, arg) != node.outputs.end()) {
-                    arg = (generated / arg).string();
-                } else if (const auto input = std::ranges::find(node.inputs, arg, &build::LazyPath::rel_path);
-                           input != node.inputs.end()) {
-                    arg = input_path(root, generated, *input).string();
-                }
-            }
-            (void)run_tool(args, root, true);
-            for (const auto& output : node.outputs) {
-                if (!fs::is_regular_file(generated / output))
-                    throw std::runtime_error(node.name + " did not produce " + output);
-            }
+void run_system_command(const fs::path& root, const fs::path& generated, const build::BuildStep& node) {
+    auto args = node.args;
+    for (const auto& output : node.outputs) fs::create_directories((generated / output).parent_path());
+    for (auto& arg : args) {
+        if (std::ranges::find(node.outputs, arg) != node.outputs.end()) {
+            arg = (generated / arg).string();
+        } else if (const auto input = std::ranges::find(node.inputs, arg, &build::LazyPath::rel_path);
+                   input != node.inputs.end()) {
+            const auto path = input_path(root, generated, *input);
+            if (input->is_generated && !fs::exists(path))
+                throw std::runtime_error(node.name + " requires an unmaterialized input " + input->rel_path);
+            arg = path.string();
         }
+    }
+    (void)run_tool(args, root, true);
+    for (const auto& output : node.outputs) {
+        if (!fs::is_regular_file(generated / output))
+            throw std::runtime_error(node.name + " did not produce " + output);
     }
 }
 
@@ -253,35 +240,6 @@ void add_native_library(NativeLinkInputs& inputs, std::string_view name) {
 #endif
 }
 
-void build_artifact(const fs::path& root, const build::StepDag& dag, build::StepId id, build::StepId requested,
-                    const fs::path& cache, NativeLinkInputs& inputs) {
-    const auto& artifact = dag.steps().at(id);
-    for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
-    const auto order = dag.prune_and_schedule(requested);
-    if (artifact.native_sources.empty() && std::ranges::none_of(order, [&](auto dep) {
-            return dag.steps()[dep].kind == build::StepKind::SystemCommand;
-        })) return;
-    build::TargetTriple target;
-    build::TargetTriple host;
-    if (!build::TargetTriple::parse(artifact.target, target) ||
-        !build::TargetTriple::parse(native_host_target(), host) ||
-        target.os != host.os || target.arch != host.arch || target.abi != host.abi)
-        throw std::runtime_error("native sources require the host target, got " + artifact.target);
-
-    NativeScratch scratch(cache);
-    std::set<build::StepId> completed;
-    std::map<std::string, std::string> versions;
-    auto headers = runtime_includes();
-    generate_inputs(root, scratch.path / "generated", dag, requested, completed);
-    const auto generated = cache_generated_inputs(root, cache, scratch.path);
-    for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, generated, path));
-    for (const auto& source : artifact.native_sources) {
-        const auto path = input_path(root, generated, source.path);
-        append_unique(inputs.objects, compile_native(path, source.flags, headers, root, cache,
-                                                    scratch.path, versions, inputs).string());
-    }
-}
-
 fs::path extension_package_root(const fs::path& source) {
     for (auto dir = source.parent_path(); dir != dir.parent_path(); dir = dir.parent_path()) {
         if (dir.parent_path().filename() == "x" &&
@@ -311,25 +269,26 @@ build::StepId select_artifact(const build::StepDag& dag, const build::BuildEvalR
     return build::kInvalidStep;
 }
 
+bool is_native_target(const std::string& triple) {
+    build::TargetTriple target;
+    build::TargetTriple host;
+    return build::TargetTriple::parse(triple, target) && build::TargetTriple::parse(native_host_target(), host) &&
+        target.os == host.os && target.arch == host.arch && target.abi == host.abi;
+}
+
 void build_package(const fs::path& root, const build::Manifest& manifest, const std::set<fs::path>& sources,
                    const build::BuildEvalDomain& domain, const fs::path& cache, bool dependency,
                    bool testing, NativeLinkInputs& inputs) {
     build::StepDag dag;
+    build::BuildEvalResult evaluation;
     auto id = build::kInvalidStep;
-    auto requested = build::kInvalidStep;
     if (fs::is_regular_file(root / "build.keel")) {
         build::BuildOptions options;
-        build::BuildEvalResult evaluation;
         std::string error;
         if (!domain.evaluate(read_file(root / "build.keel"), manifest, dag, options, evaluation, error))
             throw std::runtime_error((root / "build.keel").string() + ": " + error);
         id = select_artifact(dag, evaluation, root, sources, dependency, testing);
-        if (!dependency && !testing && id == evaluation.entry_step && evaluation.default_target != build::kInvalidStep) {
-            const auto reachable = dag.prune_and_schedule(evaluation.default_target);
-            if (std::ranges::find(reachable, id) != reachable.end()) requested = evaluation.default_target;
-        }
-    }
-    if (id == build::kInvalidStep || dag.steps()[id].native_sources.empty()) {
+    } else {
         std::vector<fs::path> paths;
         if (fs::is_directory(root / "native")) {
             for (const auto& file : fs::directory_iterator(root / "native")) {
@@ -338,22 +297,137 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
             }
         }
         if (!paths.empty()) {
-            if (id == build::kInvalidStep) {
-                build::BuildStep step;
-                step.target = domain.target_triple;
-                id = dag.add_step(std::move(step));
-            }
+            build::BuildStep step;
+            step.target = domain.target_triple;
+            id = dag.add_step(std::move(step));
             std::ranges::sort(paths);
             for (const auto& path : paths)
                 dag.add_native_source(id, {build::kInvalidStep, path.generic_string(), false}, {});
         }
     }
-    if (id != build::kInvalidStep)
-        build_artifact(root, dag, id, requested == build::kInvalidStep ? id : requested, cache, inputs);
+    if (id != build::kInvalidStep) NativeBuild(root, cache, std::move(dag)).prepare(id, inputs);
     if (!manifest.links_native.empty()) add_native_library(inputs, manifest.links_native);
 }
 
 }  // namespace
+
+struct NativeBuild::State {
+    explicit State(const fs::path& cache) : scratch(cache), generated(scratch.path / "generated") {}
+
+    NativeScratch scratch;
+    fs::path generated;
+    std::set<build::StepId> completed;
+};
+
+NativeBuild::NativeBuild(const fs::path& root, fs::path cache, build::StepDag graph, build::BuildEvalResult result,
+                         Compile compile)
+    : dag(std::move(graph)), evaluation(std::move(result)), root_(fs::absolute(root).lexically_normal()),
+      cache_(cache.empty() ? root_ / ".keel-cache/native" : fs::absolute(cache)), compile_(std::move(compile)) {}
+
+NativeBuild::~NativeBuild() = default;
+
+NativeBuild::State& NativeBuild::state() {
+    if (!state_) state_ = std::make_unique<State>(cache_);
+    return *state_;
+}
+
+void NativeBuild::execute(build::StepId target, build::StepId skip) {
+    for (const auto id : dag.prune_and_schedule(target)) {
+        const auto& node = dag.steps()[id];
+        if (id == skip || (state_ && state_->completed.contains(id))) continue;
+        using enum build::StepKind;
+        switch (node.kind) {
+        case WriteFiles:
+            for (const auto& [path, bytes] : node.generated_files) {
+                const auto output = state().generated / path;
+                fs::create_directories(output.parent_path());
+                std::ofstream file(output, std::ios::binary);
+                file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                file.close();
+                if (!file) throw std::runtime_error("cannot write " + output.string());
+            }
+            break;
+        case SystemCommand:
+            run_system_command(root_, state().generated, node);
+            break;
+        case Install: {
+            const auto input = input_path(root_, state().generated, node.inputs.front());
+            const auto output = root_ / node.output_path;
+            fs::create_directories(output.parent_path());
+            fs::copy_file(input, output, fs::copy_options::overwrite_existing);
+            break;
+        }
+        case CompileExe:
+        case CompileLib:
+        case CompileTest:
+        case CompileBench: {
+            if (!compile_ || !is_native_target(node.target))
+                throw std::runtime_error("cannot materialize build prerequisite " + node.name + " for " + node.target);
+            const auto output = state().generated / node.output_path;
+            fs::create_directories(output.parent_path());
+            compile_(node, source(id), output);
+            if (!fs::is_regular_file(output)) throw std::runtime_error(node.name + " did not produce " + node.output_path);
+            break;
+        }
+        default:
+            continue;
+        }
+        if (state_) state_->completed.insert(id);
+    }
+}
+
+fs::path NativeBuild::source(build::StepId id) {
+    const auto& source = dag.steps().at(id).inputs.front();
+    if (!source.is_generated) return root_ / source.rel_path;
+    execute(source.producer);
+    const auto path = input_path(root_, state().generated, source);
+    if (!fs::is_regular_file(path)) throw std::runtime_error("could not materialize build root " + source.rel_path);
+    return path;
+}
+
+void NativeBuild::prepare(build::StepId id, NativeLinkInputs& inputs) {
+    const auto& artifact = dag.steps().at(id);
+    for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
+    execute(id, id);
+    if (artifact.native_sources.empty()) return;
+    if (!is_native_target(artifact.target))
+        throw std::runtime_error("native sources require the host target, got " + artifact.target);
+
+    auto& build = state();
+    const auto generated = cache_generated_inputs(root_, cache_, build.scratch.path);
+    std::map<std::string, std::string> versions;
+    auto headers = runtime_includes();
+    for (const auto& path : artifact.include_paths) headers.push_back(input_path(root_, generated, path));
+    for (const auto& source : artifact.native_sources) {
+        const auto path = input_path(root_, generated, source.path);
+        append_unique(inputs.objects, compile_native(path, source.flags, headers, root_, cache_,
+                                                    build.scratch.path, versions, inputs).string());
+    }
+}
+
+void NativeBuild::run_commands(build::StepId target) {
+    execute(target);
+}
+
+void NativeBuild::finish(build::StepId id, const fs::path& output) {
+    const auto target = evaluation.default_target;
+    if (target == build::kInvalidStep || target == id) return;
+    const auto order = dag.prune_and_schedule(target);
+    if (std::ranges::any_of(order, [&](auto consumer) {
+            return std::ranges::any_of(dag.steps()[consumer].inputs, [&](const auto& path) { return path.producer == id; });
+        })) {
+        const auto emitted = state().generated / dag.steps()[id].output_path;
+        fs::create_directories(emitted.parent_path());
+        fs::copy_file(output, emitted);
+    }
+    execute(target, id);
+}
+
+int native_artifact_opt_level(const build::BuildStep& artifact) {
+    if (artifact.optimize == "release_small") return 4;
+    if (artifact.optimize == "release_fast" || artifact.optimize == "release_safe") return 3;
+    return 0;
+}
 
 std::string native_host_target() {
     const auto arch = std::string(keel_host_arch());
@@ -368,7 +442,8 @@ bool native_dependency_path(const NativeProject& project, std::string_view path)
 
 NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const NativeProject& project,
                                        const std::vector<std::string>& loaded_paths, const fs::path& entry,
-                                       std::string_view target, bool testing, const fs::path& global_cache) {
+                                       std::string_view target, bool testing, const fs::path& global_cache,
+                                       build::StepId selected) {
     const auto host = native_host_target();
     const std::string triple = target.empty() ? host : std::string(target);
     const auto cache = project_root.empty() ? fs::absolute(global_cache) / "native"
@@ -400,7 +475,11 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
     std::string error;
     if (!build::validate_links_native_unique(closure, error)) throw std::runtime_error(error);
     NativeLinkInputs inputs;
-    if (!project_root.empty()) {
+    if (selected != build::kInvalidStep && project.script) {
+        auto& script = *project.script;
+        script.prepare(selected, inputs);
+        if (!project.manifest.links_native.empty()) add_native_library(inputs, project.manifest.links_native);
+    } else if (!project_root.empty()) {
         build_package(project_root, project.manifest, {fs::weakly_canonical(entry)},
                       {triple, host, project.flags}, cache, false, testing, inputs);
     }
@@ -408,12 +487,6 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
         build_package(root, manifest, dependency_sources.at(root), {triple, host, {}}, cache, true, false, inputs);
     }
     return inputs;
-}
-
-void run_build_commands(const fs::path& root, const build::StepDag& dag, build::StepId target) {
-    NativeScratch scratch(fs::absolute(root) / ".keel-cache/native");
-    std::set<build::StepId> completed;
-    generate_inputs(fs::absolute(root), scratch.path, dag, target, completed);
 }
 
 }  // namespace keel::driver
