@@ -2139,22 +2139,27 @@ std::filesystem::path GlobalCacheLayout::kir_manifest_path(std::string_view key)
     return root_ / "cas" / shard_slot(key) / ("kir-" + std::string(key) + ".cgu");
 }
 
-std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
+std::vector<std::string> parse_cgu_cache_index(std::string_view filename, std::string_view bytes) {
     constexpr size_t row_size = 65;  // 64 hex digits and a newline
-    std::string bytes;
-    if (!load_cache_or_base(path, kActionRecordLimit, bytes) ||
+    if (bytes.size() > kActionRecordLimit ||
         bytes.size() < 2 * row_size || bytes.size() % row_size != 0 ||
         bytes[64] != '\n' ||
-        bytes.compare(0, 64, blake3_hex(path.filename().string() + bytes.substr(row_size))) != 0) {
+        bytes.substr(0, 64) != blake3_hex(std::string(filename).append(bytes.substr(row_size)))) {
         return {};
     }
     std::vector<std::string> digests;
     for (size_t offset = row_size; offset < bytes.size(); offset += row_size) {
-        const auto digest = std::string_view(bytes).substr(offset, 64);
+        const auto digest = bytes.substr(offset, 64);
         if (!valid_digest(digest) || bytes[offset + 64] != '\n') return {};
         digests.emplace_back(digest);
     }
     return digests;
+}
+
+std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
+    std::string bytes;
+    if (!load_cache_or_base(path, kActionRecordLimit, bytes)) return {};
+    return parse_cgu_cache_index(path.filename().string(), bytes);
 }
 
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests) {

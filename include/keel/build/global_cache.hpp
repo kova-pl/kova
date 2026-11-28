@@ -102,6 +102,8 @@ private:
 
 // Small, checksummed indexes for module CGU keys and per-CGU artifact digests.
 // Missing or invalid indexes are cache misses. Publication is atomic.
+[[nodiscard]] std::vector<std::string> parse_cgu_cache_index(std::string_view filename,
+                                                              std::string_view bytes);
 [[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
 

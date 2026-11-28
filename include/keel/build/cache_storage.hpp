@@ -23,7 +23,8 @@ private:
 class CachePack {
 public:
     explicit CachePack(const std::filesystem::path& path);
-    [[nodiscard]] std::optional<std::string_view> find(std::string_view path) const;
+    [[nodiscard]] std::optional<std::string_view> find(std::string_view path,
+                                                       std::string_view expected_digest = {}) const;
     [[nodiscard]] std::string_view object_archive() const noexcept;
 
 private:
@@ -44,6 +45,18 @@ void seal_cache_pack(const CacheZones& zones, const std::filesystem::path& outpu
 [[nodiscard]] std::optional<std::string_view> find_base_cache_entry(
     std::string_view entry, const std::vector<std::filesystem::path>& bases);
 [[nodiscard]] std::optional<std::string_view> find_base_cache_entry(std::string_view entry);
+
+struct BaseCgu {
+    std::string_view object;
+    std::optional<std::string_view> dwo;
+    std::vector<std::string> digests;
+};
+
+// The index and all validated artifacts come from the same pack. The views
+// have the same lifetime as find_base_cache_entry's result.
+[[nodiscard]] std::optional<BaseCgu> find_base_cgu(
+    const std::filesystem::path& relative_object, bool split_dwarf,
+    const std::vector<std::filesystem::path>& bases);
 
 // Enumerate the shareable files below the hot cache, using normalized names.
 [[nodiscard]] std::map<std::string, std::filesystem::path> shareable_cache_files(

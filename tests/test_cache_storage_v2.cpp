@@ -206,6 +206,30 @@ void test_zones(const Commands& cmd) {
               "real compiler loads frontend and CGU hits from KPK1");
     }
 
+    fs::path cgu;
+    for (const auto& file : fs::recursive_directory_iterator(hot / "cas")) {
+        if (file.path().extension() == ".o" && file.path().filename().string().starts_with("cgu-")) {
+            cgu = file.path();
+            break;
+        }
+    }
+    check(!cgu.empty(), "cold build produced a CGU object");
+    const auto cgu_bytes = load(cgu);
+    publish_cache_file(cgu, "truncated", false);
+    const auto corrupt_pack = cmd.folder / "corrupt-cgu.kpk";
+    cmd.keel({"cache", "seal", corrupt_pack.string(), "--project", project.string()});
+    publish_cache_file(cgu, cgu_bytes, false);
+    {
+        const Environment base_pack("KEEL_BASE_CACHE_DIRS", corrupt_pack);
+        const auto repair_hot = cmd.folder / "repair-hot";
+        const Environment fresh_hot("KEEL_HOT_CACHE_DIR", repair_hot);
+        const auto repaired = keel::sema::JsonReader(build()).read();
+        check(repaired.at("cgu_hits").number<uint64_t>().value_or(0) == 3 &&
+              repaired.at("cgu_misses").number<uint64_t>().value_or(0) == 1 &&
+              load(repair_hot / cgu.lexically_relative(hot)) == cgu_bytes,
+              "sealing a truncated CGU does not turn it into a hit on a fresh hot tier");
+    }
+
     cmd.keel({"cache", "push", "--workspace", "compiler", "--branch", "main", "--client", "writer"});
     {
         const Environment pulled_hot("KEEL_HOT_CACHE_DIR", cmd.folder / "pulled-hot");
@@ -349,6 +373,34 @@ void test_wasm_blob_repair(const fs::path& root) {
     check(cache.run_wasm_chunk(chunk, compile, digest, error) && compiles == 3, error);
     check(cache.read_blob(digest, bytes) && bytes == wasm, "publication repairs same-size CAS corruption");
     check(cache.run_wasm_chunk(chunk, {}, digest, error), "repaired action is reusable: " + error);
+}
+
+void test_split_dwarf_base(const fs::path& root) {
+    CacheZones zones;
+    zones.workspace = root;
+    zones.hot_exec = root / "hot";
+    const fs::path relative = "cas/ab/cgu-unit.o";
+    const auto object = zones.hot_exec / relative;
+    const auto dwo = fs::path(object).concat(".dwo");
+    const auto index = fs::path(object).concat(".digests");
+    const auto orphan = root / "orphan.kpk";
+    const auto incomplete = root / "incomplete.kpk";
+    const auto corrupt = root / "corrupt.kpk";
+    const auto valid = root / "valid.kpk";
+    write(object, "object");
+    write(dwo, "debug");
+    seal_cache_pack(zones, orphan);
+    fs::remove(dwo);
+    write_cgu_cache_index(index, std::vector{blake3_hex("object"), blake3_hex("debug")});
+    seal_cache_pack(zones, incomplete);
+    check(!find_base_cgu(relative, true, {orphan, incomplete}), "split CGUs cannot span distinct packs");
+    write(dwo, "stale");
+    seal_cache_pack(zones, corrupt);
+    check(!find_base_cgu(relative, true, {corrupt}), "a matching pack checksum cannot certify a corrupt DWO");
+    write(dwo, "debug");
+    seal_cache_pack(zones, valid);
+    const auto base = find_base_cgu(relative, true, {corrupt, valid});
+    check(base && base->object == "object" && base->dwo == "debug", "lookup skips a corrupt earlier pack");
 }
 
 void test_pack_and_virtual_tree(const Commands& cmd) {
@@ -507,6 +559,7 @@ int main(int argc, char** argv) {
         test_zones(commands);
         test_atomic_and_hash(commands.folder / "atomic");
         test_wasm_blob_repair(commands.folder / "wasm-repair");
+        test_split_dwarf_base(commands.folder / "split-dwarf");
         test_pack_and_virtual_tree(commands);
         test_bundles(commands);
         std::cout << "Cache storage v2 passed\n";

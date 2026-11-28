@@ -162,10 +162,12 @@ CachePack::CachePack(const fs::path& path) : mapping_(path) {
     }
 }
 
-std::optional<std::string_view> CachePack::find(std::string_view path) const {
+std::optional<std::string_view> CachePack::find(std::string_view path,
+                                                std::string_view expected_digest) const {
     const auto found = entries_.find(path);
     if (found == entries_.end()) return std::nullopt;
     const auto& entry = found->second;
+    if (!expected_digest.empty() && entry.digest != expected_digest) return std::nullopt;
     const auto bytes = mapping_.bytes().substr(entry.offset, entry.size);
     if (blake3_hex(bytes) != entry.digest) return std::nullopt;
     return bytes;
@@ -237,9 +239,9 @@ void seal_cache_pack(const CacheZones& zones, const fs::path& output) {
     if (!temp.commit(output, true)) throw std::runtime_error("pack output already exists: " + output.string());
 }
 
-std::optional<std::string_view> find_base_cache_entry(
-    std::string_view entry, const std::vector<fs::path>& bases) {
-    if (bases.empty()) return std::nullopt;
+namespace {
+
+const std::vector<std::unique_ptr<CachePack>>& base_packs(const std::vector<fs::path>& bases) {
     struct BasePacks {
         std::vector<fs::path> roots;
         std::vector<std::unique_ptr<CachePack>> packs;
@@ -270,7 +272,15 @@ std::optional<std::string_view> find_base_cache_entry(
             }
         }
     }
-    for (const auto& pack : opened.packs) {
+    return opened.packs;
+}
+
+} // namespace
+
+std::optional<std::string_view> find_base_cache_entry(
+    std::string_view entry, const std::vector<fs::path>& bases) {
+    if (bases.empty()) return std::nullopt;
+    for (const auto& pack : base_packs(bases)) {
         if (const auto bytes = pack->find(entry)) return bytes;
     }
     return std::nullopt;
@@ -278,6 +288,29 @@ std::optional<std::string_view> find_base_cache_entry(
 
 std::optional<std::string_view> find_base_cache_entry(std::string_view entry) {
     return find_base_cache_entry(entry, current_cache_zones().read_only_base_dirs);
+}
+
+std::optional<BaseCgu> find_base_cgu(const fs::path& relative_object, bool split_dwarf,
+                                    const std::vector<fs::path>& bases) {
+    if (bases.empty()) return std::nullopt;
+    const auto object_path = relative_object.generic_string();
+    const auto dwo_path = object_path + ".dwo";
+    const auto index_path = object_path + ".digests";
+    const auto index_name = relative_object.filename().string() + ".digests";
+    const size_t count = split_dwarf ? 2 : 1;
+    for (const auto& pack : base_packs(bases)) {
+        const auto index = pack->find(index_path);
+        if (!index) continue;
+        auto digests = parse_cgu_cache_index(index_name, *index);
+        if (digests.size() != count && digests.size() != 2 * count) continue;
+        const auto object = pack->find(object_path, digests[0]);
+        if (!object || object->empty()) continue;
+        const auto dwo = split_dwarf ? pack->find(dwo_path, digests[1]) : std::nullopt;
+        if (split_dwarf && !dwo) continue;
+        digests.resize(count);
+        return BaseCgu{*object, dwo, std::move(digests)};
+    }
+    return std::nullopt;
 }
 
 } // namespace keel::build

@@ -9018,30 +9018,21 @@ public:
 
 private:
     [[nodiscard]] std::optional<std::filesystem::path> lookup_base(const std::string& key) const {
-        if (zones_.read_only_base_dirs.empty()) return std::nullopt;
         const auto object = layout_.cgu_object_path(key);
-        const auto dwo = dwo_path_for(key);
-        const auto find = [&](const auto& path) {
-            return build::find_base_cache_entry(path.lexically_relative(layout_.root()).generic_string(),
-                                                zones_.read_only_base_dirs);
-        };
-        const auto object_bytes = find(object);
-        if (!object_bytes || object_bytes->empty()) return std::nullopt;
-        const auto dwo_bytes = split_dwarf_ ? find(dwo) : std::optional<std::string_view>{};
-        if (split_dwarf_ && !dwo_bytes) return std::nullopt;
         try {
-            std::vector<std::string> digests{kir_cache_digest(*object_bytes)};
-            if (dwo_bytes) digests.push_back(kir_cache_digest(*dwo_bytes));
+            auto base = build::find_base_cgu(object.lexically_relative(layout_.root()), split_dwarf_,
+                                             zones_.read_only_base_dirs);
+            if (!base) return std::nullopt;
             const auto hydrate = [&](const auto& path, std::string_view bytes) {
                 build::CacheTempFile temp(path);
                 temp.write(bytes);
-                digests.push_back(cgu_stat_digest(temp.path()));
+                base->digests.push_back(cgu_stat_digest(temp.path()));
                 temp.commit(path, false);
                 build::cache_io_stats().sequential_bytes += bytes.size();
             };
-            hydrate(object, *object_bytes);
-            if (dwo_bytes) hydrate(dwo, *dwo_bytes);
-            build::write_cgu_cache_index(digest_path_for(key), digests);
+            hydrate(object, base->object);
+            if (base->dwo) hydrate(dwo_path_for(key), *base->dwo);
+            build::write_cgu_cache_index(digest_path_for(key), base->digests);
             return object;
         } catch (const std::exception&) {
             return std::nullopt;
