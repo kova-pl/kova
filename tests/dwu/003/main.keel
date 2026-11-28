@@ -8,6 +8,16 @@ package tests.dwu_003
 
 import std.path.components.{Component, PathBuf, PathStyle, PathView}
 
+struct NormalizeVector {
+    input: String,
+    expected: String,
+}
+
+struct RoundTripVector {
+    input: String,
+    style: PathStyle,
+}
+
 fn component_text(value: PathView) -> String {
     let mut cursor = value.components()
     let mut result = ""
@@ -73,6 +83,25 @@ fn assert_no_buf(actual: Option[PathBuf], label: String) -> void {
     }
 }
 
+fn check_normalize(cases: []NormalizeVector, style: PathStyle) -> void {
+    for item in cases {
+        let path = PathView.with_style(item.input, style)
+        assert_buf(path.normalize_lexical(), item.expected)
+    }
+}
+
+fn check_round_trips(cases: []RoundTripVector) -> void {
+    for item in cases {
+        let owned = PathBuf.with_style(item.input, item.style)
+        let borrowed = owned.as_path()
+        assert_eq(borrowed.as_str(), item.input)
+        assert_eq(borrowed.style(), item.style)
+        let copied = borrowed.to_path_buf()
+        assert_buf(copied, item.input)
+        assert_eq(copied.style(), item.style)
+    }
+}
+
 fn main() -> i64 {
     assert_eq(PathView.posix("").as_str(), "")
     assert_eq(component_text(PathView.posix("")), "")
@@ -114,6 +143,7 @@ fn main() -> i64 {
 
     assert_no_parent(PathView.posix("").parent(), "empty path has no parent")
     assert_no_parent(PathView.posix("/").parent(), "root has no parent")
+    assert_no_parent(PathView.posix("////").parent(), "repeated root has no parent")
     assert_parent(PathView.posix("/foo").parent(), "/", "root child parent")
     assert_parent(PathView.posix("foo/bar").parent(), "foo", "nested parent")
     assert_parent(PathView.posix("foo//bar/").parent(), "foo", "repeated separator parent")
@@ -127,6 +157,8 @@ fn main() -> i64 {
     assert_parent(PathView.windows("C:\\foo").parent(), "C:\\", "drive root child parent")
     assert_parent(PathView.windows("C:foo").parent(), "C:", "drive relative parent")
     assert_no_parent(PathView.windows("C:").parent(), "drive prefix has no parent")
+    assert_no_parent(PathView.windows("C:\\").parent(), "drive root has no parent")
+    assert_no_parent(PathView.windows("\\").parent(), "Windows root has no parent")
     let unc_child = PathView.windows("\\\\server\\share\\foo").parent()
     assert_parent(unc_child, "\\\\server\\share\\", "UNC child parent")
     assert_parent(
@@ -140,6 +172,7 @@ fn main() -> i64 {
     assert_no_text(PathView.posix("/").file_name(), "root filename")
     assert_no_text(PathView.posix("foo/..").file_name(), "parent filename")
     assert_no_text(PathView.windows("\\\\server\\share").file_name(), "UNC root filename")
+    assert_no_text(PathView.windows("C:\\").file_name(), "drive root filename")
     assert_some_text(PathView.posix("foo/").file_name(), "foo", "trailing slash filename")
     assert_some_text(PathView.posix("foo/.").file_name(), "foo", "trailing dot filename")
     assert_some_text(PathView.windows("C:\\a\\name.txt").file_name(), "name.txt", "drive filename")
@@ -154,6 +187,10 @@ fn main() -> i64 {
     assert_some_text(PathView.posix("foo..txt").extension(), "txt", "double dot extension")
     assert_some_text(PathView.posix("...").file_stem(), "..", "dots stem")
     assert_some_text(PathView.posix("...").extension(), "", "dots extension")
+    assert_some_text(PathView.posix(".a.b").file_stem(), ".a", "leading multi-dot stem")
+    assert_some_text(PathView.posix(".a.b").extension(), "b", "leading multi-dot extension")
+    assert_some_text(PathView.posix("..a").file_stem(), ".", "parent-like stem")
+    assert_some_text(PathView.posix("..a").extension(), "a", "parent-like extension")
 
     assert_eq(PathView.posix("foo/bar").starts_with(PathView.posix("foo")), true)
     assert_eq(PathView.posix("foo/bar").starts_with(PathView.posix("foo/")), true)
@@ -228,6 +265,8 @@ fn main() -> i64 {
     assert_buf(PathBuf.windows("C:\\a\\b").pop(), "C:\\a")
     assert_buf(PathBuf.windows("C:\\a").pop(), "C:\\")
     assert_buf(PathBuf.windows("C:").pop(), "C:")
+    assert_buf(PathBuf.windows("C:\\").pop(), "C:\\")
+    assert_buf(PathBuf.windows("\\").pop(), "\\")
     let unc_owned = PathBuf.windows("\\\\server\\share")
     assert_buf(unc_owned.pop(), "\\\\server\\share")
 
@@ -283,6 +322,43 @@ fn main() -> i64 {
     assert_no_buf(missing_buf, "PathBuf strip mismatch")
     assert_eq(PathBuf.posix("a") == PathBuf.posix("a"), true)
     assert_eq(PathBuf.posix("a") == PathBuf.windows("a"), false)
+    assert_eq(PathView.from_str("a").style(), PathStyle.Posix)
+    assert_eq(PathBuf.from_str("a").as_path().as_str(), "a")
+    assert_eq(PathView.posix("a").is_valid(), true)
+    assert_eq(PathBuf.windows("C:\\a").is_valid(), true)
+
+    let posix_extra: []NormalizeVector = [
+        NormalizeVector { input: "//", expected: "/" },
+        NormalizeVector { input: "/.", expected: "/" },
+        NormalizeVector { input: "a/b/..", expected: "a" },
+        NormalizeVector { input: "a/b/../..", expected: "." },
+        NormalizeVector { input: ".././../a", expected: "../../a" },
+        NormalizeVector { input: "a/../../..", expected: "../.." },
+    ]
+    check_normalize(posix_extra, PathStyle.Posix)
+
+    let windows_extra: []NormalizeVector = [
+        NormalizeVector { input: "C:/a/../b", expected: "C:\\b" },
+        NormalizeVector { input: "//server/share/./a", expected: "\\\\server\\share\\a" },
+        NormalizeVector { input: "\\\\.\\COM1\\..\\a", expected: "\\\\.\\COM1\\a" },
+        NormalizeVector { input: "..\\a\\..\\b", expected: "..\\b" },
+        NormalizeVector {
+            input: "\\\\?\\UNC\\server\\share\\..\\a",
+            expected: "\\\\?\\UNC\\server\\share\\a",
+        },
+    ]
+    check_normalize(windows_extra, PathStyle.Windows)
+
+    let round_trips: []RoundTripVector = [
+        RoundTripVector { input: "", style: PathStyle.Posix },
+        RoundTripVector { input: "/", style: PathStyle.Posix },
+        RoundTripVector { input: "a//b/", style: PathStyle.Posix },
+        RoundTripVector { input: "C:\\dir\\file.txt", style: PathStyle.Windows },
+        RoundTripVector { input: "\\\\server\\share\\x", style: PathStyle.Windows },
+        RoundTripVector { input: "\\\\?\\UNC\\server\\share", style: PathStyle.Windows },
+        RoundTripVector { input: "\\\\.\\COM1", style: PathStyle.Windows },
+    ]
+    check_round_trips(round_trips)
 
     println("dwu-003 path components PASS")
     return 0
