@@ -128,13 +128,56 @@ fn tar_write_number(
     return Ok(void)
 }
 
-fn tar_read_octal(block: ByteBuffer, offset: i64, width: i64) -> Result[i64, TarErr] {
+fn tar_read_negative_base256(
+    block: ByteBuffer,
+    offset: i64,
+    width: i64,
+) -> Result[i64, TarErr] {
+    if width < 8 {
+        return Err(TarErr.InvalidSize)
+    }
+    let extra = width - 8
+    let mut index = offset
+    while index < offset + extra {
+        if tar_byte(block, index) != 255 {
+            return Err(TarErr.InvalidSize)
+        }
+        index += 1
+    }
+    let mut bits: u64 = 0
+    while index < offset + width {
+        let octet = tar_byte(block, index)
+        if octet < 0 {
+            return Err(TarErr.TruncatedHeader)
+        }
+        bits = bits * 256 + (octet as u64)
+        index += 1
+    }
+    if bits < 9223372036854775808 {
+        return Err(TarErr.InvalidSize)
+    }
+    if bits == 9223372036854775808 {
+        return Ok(-9223372036854775807 - 1)
+    }
+    let magnitude = (~bits) + 1
+    return Ok(-(magnitude as i64))
+}
+
+fn tar_read_number(
+    block: ByteBuffer,
+    offset: i64,
+    width: i64,
+    allow_negative: bool,
+) -> Result[i64, TarErr] {
     let end = offset + width
     let first = tar_byte(block, offset)
     if first < 0 {
         return Err(TarErr.TruncatedHeader)
     }
     if (first & 128) != 0 {
+        if first == 255 && allow_negative {
+            return tar_read_negative_base256(block, offset, width)
+        }
         if first != 128 {
             return Err(TarErr.InvalidSize)
         }
@@ -179,6 +222,14 @@ fn tar_read_octal(block: ByteBuffer, offset: i64, width: i64) -> Result[i64, Tar
         index += 1
     }
     return Ok(value)
+}
+
+fn tar_read_octal(block: ByteBuffer, offset: i64, width: i64) -> Result[i64, TarErr] {
+    return tar_read_number(block, offset, width, false)
+}
+
+fn tar_read_timestamp(block: ByteBuffer, offset: i64, width: i64) -> Result[i64, TarErr] {
+    return tar_read_number(block, offset, width, true)
 }
 
 fn tar_read_checksum(block: ByteBuffer) -> Result[i64, TarErr] {
@@ -541,7 +592,7 @@ pub fn tar_decode_header(block: ByteBuffer) -> Result[TarHeader, TarErr] {
         mode: try tar_read_octal(block, 100, 8),
         uid: try tar_read_octal(block, 108, 8),
         gid: try tar_read_octal(block, 116, 8),
-        mtime: try tar_read_octal(block, 136, 12),
+        mtime: try tar_read_timestamp(block, 136, 12),
     })
 }
 

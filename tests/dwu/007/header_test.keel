@@ -141,6 +141,75 @@ fn test_encode_error_releases_block() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn set_byte_range(block: ByteBuffer, offset: i64, width: i64, value: i64) -> Result[void, TarErr] {
+    let mut index = 0
+    while index < width {
+        block.set(offset + index, value as u8) catch |_| { return Err(TarErr.OutOfMemory) }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn negative_mtime_header() -> Result[ByteBuffer, TarErr] {
+    return tar_encode_header(TarHeader {
+        path: "negative-time.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    })
+}
+
+fn test_signed_base256_mtime() -> Result[void, TarErr] {
+    let negative = try negative_mtime_header()
+    defer negative.destroy()
+    try set_byte_range(negative, 136, 12, 255)
+    try tar_rewrite_header_checksum(negative)
+    let decoded = try tar_decode_header(negative)
+    require(decoded.mtime == -1, "negative base-256 mtime decodes")
+
+    try set_byte_range(negative, 136, 12, 255)
+    negative.set(147, 254) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(negative)
+    let second = try tar_decode_header(negative)
+    require(second.mtime == -2, "negative base-256 mtime preserves magnitude")
+
+    try set_byte_range(negative, 136, 4, 255)
+    negative.set(140, 128) catch |_| { return Err(TarErr.OutOfMemory) }
+    try set_byte_range(negative, 141, 7, 0)
+    try tar_rewrite_header_checksum(negative)
+    let minimum = try tar_decode_header(negative)
+    require(minimum.mtime == -9223372036854775807 - 1, "minimum signed base-256 mtime decodes")
+
+    try set_byte_range(negative, 136, 4, 255)
+    negative.set(140, 127) catch |_| { return Err(TarErr.OutOfMemory) }
+    try set_byte_range(negative, 141, 7, 0)
+    try tar_rewrite_header_checksum(negative)
+    let overflow = match tar_decode_header(negative) {
+        Err(TarErr.InvalidSize) => true,
+        _ => false,
+    }
+    require(overflow, "negative base-256 mtime overflow is rejected")
+
+    let positive = try tar_encode_header(TarHeader {
+        path: "large-time.bin",
+        link_path: "",
+        kind: TarType.Regular,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: TAR_OCTAL_MAX + 1,
+    })
+    defer positive.destroy()
+    let large = try tar_decode_header(positive)
+    require(large.mtime == TAR_OCTAL_MAX + 1, "positive base-256 mtime still decodes")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_header_roundtrip() {
         Ok(_) => true,
@@ -162,7 +231,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth, "header test failed")
+    let sixth = match test_signed_base256_mtime() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth, "header test failed")
     println("dwu w1-007 header PASS")
     return 0
 }
