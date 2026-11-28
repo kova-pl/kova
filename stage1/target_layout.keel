@@ -3,6 +3,8 @@ package keelc_stage1
 import runtime_abi
 import state
 import kinds
+import bridge_codegen
+import std.collections.{HashMap, Vec}
 
 // Collect semantic type IDs before constructing the type-only KIR input.
 // Non-type components (array lengths, qualifiers and effects) stay out.
@@ -43,61 +45,199 @@ fn collect_layout_members(st: CompilerState, seen: i64, types: i64, members: i64
     }
 }
 
-fn target_layout_open(st: CompilerState, types: i64) -> i64 {
-    let out = buf_new()
-    buf_push_str(out, "KIR 2\n")
-    let mut i = 0
-    while i < ivec_len(types) {
-        let ty = ivec_get(types, i)
-        let kind = aggregate_kind(st, ty)
-        if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-            let decl = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
-            if str_eq(decl, "") { return 0 }
-            buf_push_str(out, decl ++ type_layout_attributes(st, ty, false) ++ "\n")
-        } else if kind == AGG_ARRAY {
-            buf_push_str(out, fixed_array_declaration(st, ty) ++ "\n")
-        } else if kind == AGG_TUPLE {
-            buf_push_str(out, tuple_declaration(st, ty) ++ "\n")
-        } else if kind == AGG_CLOSURE {
-            let members = member_types(st, ty)
-            buf_push_str(out, "STRUCT " ++ closure_environment_name(ivec_get(members, 1)))
-            let mut j = 2
-            while j < ivec_len(members) {
-                buf_push_str(out, " capture" ++ i64_text(j - 2) ++ ":" ++ ty_to_kir(st, ivec_get(members, j)))
-                j += 1
-            }
-            buf_push_byte(out, 10)
-        } else if kind == AGG_DYN {
-            // The value representation is independent of the trait's methods.
-            buf_push_str(out, "TRAIT " ++ dyn_contract_name(st, ty) ++ " [ ]\n")
-        }
-        i += 1
-    }
-    return unsafe { keel_backend_layout_open(buf_as_str(out), svec_get(st.target_config, 3)) }
+struct TargetLayoutEntry {
+    ty: LlvmType,
+    metrics: i64 = 0,
 }
 
-fn target_layout_get(st: CompilerState, handle: i64, ty: i64) -> i64 {
-    let text = unsafe { keel_backend_layout_get(handle, ty_to_kir(st, ty)) }
-    let result = ivec_new()
+struct TargetLayout {
+    target: LlvmTarget,
+    entries: HashMap[i64, TargetLayoutEntry],
+}
+
+fn target_layout_open(target: KirTarget) -> TargetLayout {
+    return TargetLayout { target: llvm_target_from_kir(target, false), entries: HashMap[i64, TargetLayoutEntry].new() }
+}
+
+fn target_layout_alignment(st: CompilerState, subject: i64) -> i64 {
+    let alignment = annotation_named(st, subject, "align")
+    return if alignment == 0 { 0 } else { annotation_small_integer(st, ivec_get(alignment, 1)) }
+}
+
+fn target_layout_scalar(ty: LlvmType) -> TargetLayoutEntry {
+    if ty.ir == "" { return TargetLayoutEntry { ty: ty } }
+    let metrics = ivec_new()
+    let _size = ivec_push(metrics, ty.size)
+    let _align = ivec_push(metrics, ty.align)
+    return TargetLayoutEntry { ty: ty, metrics: metrics }
+}
+
+fn target_layout_record(record: LlvmRecord) -> TargetLayoutEntry {
+    let entry = target_layout_scalar(record.ty)
     let mut i = 0
-    while i < str_len(text) {
-        let mut value = 0
-        while i < str_len(text) && str_at(text, i) != 32 {
-            value = value * 10 + str_at(text, i) - 48
-            i += 1
-        }
-        let _metric = ivec_push(result, value)
+    while i < record.fields.len() {
+        let _offset = ivec_push(entry.metrics, ivec_get(record.offsets, i))
+        let _size = ivec_push(entry.metrics, record.fields.index_get(i).ty.size)
+        let _align = ivec_push(entry.metrics, ivec_get(record.alignments, i))
         i += 1
     }
+    return entry
+}
+
+fn target_layout_field(ty: LlvmType) -> LlvmField {
+    return LlvmField { ty: ty, alignment: 0 }
+}
+
+fn target_layout_lower(st: CompilerState, layout: TargetLayout, id: i64) -> TargetLayoutEntry {
+    let target = layout.target
+    let invalid = TargetLayoutEntry { ty: llvm_scalar(target, "") }
+    let kind = aggregate_kind(st, id)
+    let pointer = llvm_scalar(target, "ptr")
+    let i32_ty = llvm_scalar(target, "i32")
+    let i64_ty = llvm_scalar(target, "i64")
+    let byte = llvm_scalar(target, "u8")
+    if kind == AGG_RAW_POINTER || kind == AGG_REF || kind == AGG_FN || kind == AGG_MEM {
+        return target_layout_scalar(pointer)
+    }
+    if kind == AGG_KEY { return target_layout_scalar(i64_ty) }
+    if kind == AGG_ARRAY {
+        let element = target_layout_type(st, layout, type_component(st, id, 0))
+        let count = type_component(st, id, 1)
+        if element.metrics == 0 || (element.ty.size > 0 && count > 9223372036854775807 / element.ty.size) {
+            return invalid
+        }
+        return target_layout_scalar(llvm_array_type(element.ty, count))
+    }
+    if kind == AGG_BUILTIN && id != TY_STRING {
+        return target_layout_scalar(llvm_scalar(target, primitive_kir_type(id)))
+    }
+
+    let fields = Vec[LlvmField].new()
+    defer fields.destroy()
+    let name = "layout." ++ i64_text(id)
+    if id == TY_STRING {
+        let mut i = 0
+        while i < 2 {
+            fields.push(target_layout_field(pointer))
+            if target.pointer_bytes == 4 { fields.push(target_layout_field(i32_ty)) }
+            i += 1
+        }
+        fields.push(target_layout_field(i32_ty))
+        fields.push(target_layout_field(llvm_array_type(byte, 4)))
+        fields.push(target_layout_field(llvm_array_type(i64_ty, 0)))
+    } else if kind == AGG_SLICE || kind == AGG_DYN {
+        fields.push(target_layout_field(pointer))
+        fields.push(target_layout_field(if kind == AGG_DYN { pointer } else { llvm_scalar(target, "usize") }))
+    } else if kind == AGG_OPTION || kind == AGG_RESULT {
+        let inner_id = type_component(st, id, 0)
+        let inner = target_layout_type(st, layout, inner_id)
+        if inner.metrics == 0 { return invalid }
+        let inner_kind = aggregate_kind(st, inner_id)
+        if kind == AGG_OPTION && (inner_kind == AGG_REF || inner_kind == AGG_DYN) { return inner }
+        let result = kind == AGG_RESULT
+        let error_id = if result { type_component(st, id, 1) } else { TY_VOID }
+        if result && aggregate_kind(st, error_id) == AGG_ERROR_UNION {
+            return target_layout_tagged(st, layout, error_id, inner.ty)
+        }
+        let error = target_layout_type(st, layout, error_id)
+        if error.metrics == 0 { return invalid }
+        let wrapper = llvm_wrapper_fields(target, inner.ty, error.ty, result)
+        defer wrapper.destroy()
+        return target_layout_record(llvm_record(name, wrapper, false, 0, false))
+    } else if kind == AGG_ENUM || kind == AGG_ERROR_UNION {
+        return target_layout_tagged(st, layout, id, llvm_scalar(target, "void"))
+    } else if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_TUPLE || kind == AGG_CLOSURE {
+        let named = kind == AGG_STRUCT || kind == AGG_C_STRUCT
+        let entry = if named { aggregate_entry(st, id) } else { 0 }
+        if named && str_eq(svec_get(ivec_get(entry, 4), 1), "") { return invalid }
+        let subject = if named { ivec_get(entry, 0) - 1 } else { -1 }
+        let repr = if named { annotation_named(st, subject, "repr") } else { 0 }
+        let mode = if repr == 0 { "" } else { annotation_mode(st, repr) }
+        let alignment = if named { target_layout_alignment(st, subject) } else { 0 }
+        let members = member_types(st, id)
+        let native_trap = kind == AGG_C_STRUCT &&
+            (aggregate_name(st, id) == "$isolate.native_trap" ||
+             (aggregate_base_name(st, id) == "NativeTrapInfo" && package_name(st, subject + 1) == "std.err"))
+        let mut i = if kind == AGG_CLOSURE { 2 } else { 0 }
+        while i < ivec_len(members) {
+            let member = target_layout_type(st, layout, ivec_get(members, i))
+            if member.metrics == 0 { return invalid }
+            let storage = if native_trap && svec_get(member_names(st, id), i) == "message" { pointer } else { member.ty }
+            let info = ivec_get(ivec_get(entry, 12), i)
+            let placement = if named && info != 0 { target_layout_alignment(st, ivec_get(info, 0)) } else { 0 }
+            fields.push(LlvmField { ty: storage, alignment: placement })
+            i += 1
+        }
+        return target_layout_record(llvm_record(name, fields, mode == "packed", alignment, mode == "transparent"))
+    } else if kind == AGG_GENERIC_VAR || kind == AGG_TRAIT_PROJECTION {
+        return invalid
+    } else {
+        return target_layout_scalar(i64_ty)
+    }
+    return target_layout_record(llvm_record(name, fields, false, 0, false))
+}
+
+fn target_layout_tagged(st: CompilerState, layout: TargetLayout, id: i64, success: LlvmType) -> TargetLayoutEntry {
+    let union_type = aggregate_kind(st, id) == AGG_ERROR_UNION
+    let target = layout.target
+    let invalid = TargetLayoutEntry { ty: llvm_scalar(target, "") }
+    let entry = if union_type { 0 } else { aggregate_entry(st, id) }
+    if !union_type && str_eq(svec_get(ivec_get(entry, 4), 1), "") { return invalid }
+    let subject = if union_type { -1 } else { ivec_get(entry, 0) - 1 }
+    let repr = if union_type { 0 } else { annotation_named(st, subject, "repr") }
+    let mode = if repr == 0 { "" } else { annotation_mode(st, repr) }
+    let alignment = if union_type { 0 } else { target_layout_alignment(st, subject) }
+    let tag_bits = if mode == "u8" { 8 } else if mode == "u16" { 16 } else if mode == "u64" { 64 } else { 32 }
+    let tag = llvm_scalar(target, "u" ++ i64_text(tag_bits))
+    let members = member_types(st, id)
+    let mut payload = if union_type { llvm_max(40, success.size) } else if repr == 0 { 32 } else { 0 }
+    let mut i = 0
+    while i < ivec_len(members) {
+        let variant = ivec_get(members, i)
+        let mut size = 0
+        if union_type {
+            let member = target_layout_type(st, layout, variant)
+            if member.metrics == 0 { return invalid }
+            size = member.ty.size
+        } else {
+            let mut j = 0
+            while j < ivec_len(variant) {
+                let member = target_layout_type(st, layout, ivec_get(variant, j))
+                if member.metrics == 0 { return invalid }
+                if member.ty.kind != LLVM_TY_VOID { size += llvm_align(llvm_max(8, member.ty.size), 8) }
+                j += 1
+            }
+        }
+        payload = llvm_max(payload, size)
+        i += 1
+    }
+    let fields = Vec[LlvmField].new()
+    defer fields.destroy()
+    fields.push(target_layout_field(tag))
+    fields.push(target_layout_field(llvm_array_type(llvm_scalar(target, "u8"), payload)))
+    if alignment > 1 { fields.push(target_layout_field(llvm_storage(llvm_alignment_field(alignment), 0, alignment))) }
+    let name = "layout.tagged." ++ i64_text(id)
+    return target_layout_record(llvm_record(name, fields, false, 0, false))
+}
+
+fn target_layout_type(st: CompilerState, layout: TargetLayout, ty: i64) -> TargetLayoutEntry {
+    let invalid = TargetLayoutEntry { ty: llvm_scalar(layout.target, "") }
+    if ty < 0 || layout.target.triple == "" { return invalid }
+    if let Some(known) = layout.entries.get(ty) { return known }
+    let _pending = layout.entries.insert(ty, invalid)
+    let result = target_layout_lower(st, layout, ty)
+    let _cached = layout.entries.insert(ty, result)
     return result
 }
 
+fn target_layout_get(st: CompilerState, layout: TargetLayout, ty: i64) -> i64 {
+    return target_layout_type(st, layout, ty).metrics
+}
+
 fn meta_layout_metric(st: CompilerState, pos: i64, ty: i64, index: i64) -> i64 {
-    let types = ivec_new()
-    collect_layout_types(st, sym_index_new(), types, ty)
-    let handle = target_layout_open(st, types)
-    let layout = target_layout_get(st, handle, ty)
-    unsafe { keel_backend_layout_close(handle) }
+    let query = target_layout_open(llvm_kir_target(svec_get(st.target_config, 3)))
+    defer query.entries.destroy()
+    let layout = target_layout_get(st, query, ty)
     if ivec_len(layout) <= index {
         report_error_at(st, pos, "E0815", "target layout is unavailable for " ++ type_name(st, ty))
         return -1
