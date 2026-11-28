@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -46,6 +47,14 @@ class AuthorityFixture:
 
 
 class AggregationTests(unittest.TestCase):
+    def test_manifest_version_is_not_overwritten_by_dependency_edges(self):
+        self.assertEqual(
+            AuthorityFixture.graph.packages["workspace_app"].version, "0.5.0"
+        )
+        self.assertEqual(
+            AuthorityFixture.graph.packages["image_codec"].version, "1.2.0"
+        )
+
     def test_transitive_capability_aggregation_is_exact(self):
         report = authority.audit_package_graph(AuthorityFixture.graph)
         self.assertEqual(report["diagnostics"], [])
@@ -171,6 +180,23 @@ class AggregationTests(unittest.TestCase):
                 authority.PackageGraph("workspace_app", packages)
             )
 
+    def test_dependency_version_edges_must_match_resolved_manifest(self):
+        packages = dict(AuthorityFixture.graph.packages)
+        packages["image_codec"] = replace(
+            packages["image_codec"], version="1.2.1"
+        )
+        graph = authority.PackageGraph("workspace_app", packages)
+        with self.assertRaisesRegex(
+            authority.AuthorityError, "dependency version mismatch"
+        ):
+            authority.audit_package_graph(graph)
+        with self.assertRaisesRegex(
+            authority.AuthorityError, "dependency version mismatch"
+        ):
+            authority.compile_check(
+                graph, AuthorityFixture.host_grant, "mcp_test"
+            )
+
 
 class CompileTests(unittest.TestCase):
     def test_reference_host_satisfies_all_supported_boundaries(self):
@@ -262,6 +288,149 @@ class CompileTests(unittest.TestCase):
             issue.code for issue in result.issues if issue.capability is not None
         }
         self.assertIn("explicit_denial", denied)
+
+    def test_host_grant_boundaries_limit_requests_and_compile_checks(self):
+        manifest = authority.Manifest.from_dict(
+            {
+                "schema": authority.MANIFEST_SCHEMA,
+                "name": "scoped_package",
+                "version": "1.0.0",
+                "capabilities": [".fs"],
+                "requires": {
+                    "fs": [
+                        {
+                            "actions": ["read"],
+                            "paths": ["/workspace/**"],
+                        }
+                    ]
+                },
+            }
+        )
+        grant = grant_from(
+            {
+                "schema": authority.GRANT_SCHEMA,
+                "id": "mcp-only",
+                "boundaries": ["mcp_test"],
+                "allow": {
+                    "fs": [
+                        {
+                            "actions": ["read"],
+                            "paths": ["/workspace/**"],
+                        }
+                    ]
+                },
+            }
+        )
+        graph = authority.PackageGraph(
+            manifest.name, {manifest.name: manifest}
+        )
+        self.assertTrue(
+            authority.compile_check(graph, grant, "mcp_test").ok
+        )
+        compile_result = authority.compile_check(graph, grant, "native_ui")
+        self.assertFalse(compile_result.ok)
+        self.assertIn(
+            "host_grant_missing",
+            {
+                issue.code
+                for issue in compile_result.issues
+                if issue.capability is not None
+            },
+        )
+
+        decision = authority.evaluate_request(
+            {
+                "schema": authority.REQUEST_SCHEMA,
+                "boundary": "native_ui",
+                "package": manifest.name,
+                "domain": "fs",
+                "action": "read",
+                "resource": {
+                    "type": "path",
+                    "path": "/workspace/src/main.keel",
+                },
+            },
+            manifest,
+            grant,
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason.code, "host_grant_missing")
+
+    def test_wildcard_host_requirement_intersects_cidr_deny(self):
+        manifest = authority.Manifest.from_dict(
+            {
+                "schema": authority.MANIFEST_SCHEMA,
+                "name": "wildcard_net",
+                "version": "1.0.0",
+                "capabilities": [".net"],
+                "requires": {
+                    "net": [
+                        {
+                            "actions": ["connect"],
+                            "hosts": ["*"],
+                            "ports": [9443],
+                        }
+                    ]
+                },
+            }
+        )
+        grant = grant_from(
+            {
+                "schema": authority.GRANT_SCHEMA,
+                "id": "wildcard-net-host",
+                "boundaries": ["mcp_test"],
+                "allow": {
+                    "net": [
+                        {
+                            "actions": ["connect"],
+                            "hosts": ["*"],
+                            "ports": [9443],
+                        }
+                    ]
+                },
+                "deny": [
+                    {
+                        "id": "deny-cidr",
+                        "domain": "net",
+                        "actions": ["connect"],
+                        "cidrs": ["203.0.113.0/24"],
+                        "ports": [9443],
+                    }
+                ],
+            }
+        )
+        graph = authority.PackageGraph(
+            manifest.name, {manifest.name: manifest}
+        )
+        result = authority.compile_check(graph, grant, "mcp_test")
+        self.assertFalse(result.ok)
+        self.assertIn(
+            "explicit_denial",
+            {
+                issue.code
+                for issue in result.issues
+                if issue.capability is not None
+            },
+        )
+
+        decision = authority.evaluate_request(
+            {
+                "schema": authority.REQUEST_SCHEMA,
+                "boundary": "mcp_test",
+                "package": manifest.name,
+                "domain": "net",
+                "action": "connect",
+                "resource": {
+                    "type": "host",
+                    "host": "203.0.113.7",
+                    "port": 9443,
+                },
+            },
+            manifest,
+            grant,
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason.code, "explicit_denial")
 
 
 class RequestMatrixTests(unittest.TestCase):
@@ -493,6 +662,30 @@ class RequestMatrixTests(unittest.TestCase):
         second = self.evaluate_case(case).to_dict()
         self.assertEqual(authority.canonical_json(first), authority.canonical_json(second))
 
+    def test_serialized_decisions_cannot_mutate_audit_history(self):
+        case = next(
+            item
+            for item in fixture("requests.json")["cases"]
+            if item["name"] == "mcp-fs-allow"
+        )
+        auditor = authority.AuditLog()
+        decision = self.evaluate_case(case, auditor)
+        before = authority.canonical_json(auditor.events)
+
+        serialized = decision.to_dict()
+        serialized["audit_event"]["capability"]["resource"]["path"] = "/redacted"
+        self.assertEqual(authority.canonical_json(auditor.events), before)
+        self.assertEqual(
+            decision.audit_event["capability"]["resource"]["path"],
+            "/workspace/src/main.keel",
+        )
+
+        snapshot = auditor.events
+        snapshot[0]["capability"]["resource"]["path"] = "/redacted"
+        self.assertEqual(authority.canonical_json(auditor.events), before)
+        decision.audit_event["capability"]["resource"]["path"] = "/redacted"
+        self.assertEqual(authority.canonical_json(auditor.events), before)
+
     def test_static_requirements_cannot_be_bypassed_by_host_grant(self):
         case = {
             "package": "workspace_app",
@@ -580,6 +773,57 @@ class DelegationTests(unittest.TestCase):
                 )
                 self.assertFalse(result.allowed)
                 self.assertEqual(result.reason.code, case["expect"])
+
+    def test_parent_deny_on_any_retained_boundary_blocks_delegation(self):
+        parent = grant_from(
+            {
+                "schema": authority.GRANT_SCHEMA,
+                "id": "restricted-parent",
+                "boundaries": ["mcp_test", "native_ui"],
+                "allow": {
+                    "fs": [
+                        {
+                            "actions": ["read"],
+                            "paths": ["/workspace/**"],
+                        }
+                    ]
+                },
+                "deny": [
+                    {
+                        "id": "parent-native-secret",
+                        "domain": "fs",
+                        "actions": ["read"],
+                        "paths": ["/workspace/secrets/**"],
+                        "boundaries": ["native_ui"],
+                    }
+                ],
+            }
+        )
+        requested = grant_from(
+            {
+                "schema": authority.GRANT_SCHEMA,
+                "id": "requested-secret",
+                "boundaries": ["mcp_test", "native_ui"],
+                "allow": {
+                    "fs": [
+                        {
+                            "actions": ["read"],
+                            "paths": ["/workspace/secrets/**"],
+                        }
+                    ]
+                },
+            }
+        )
+        result = authority.delegate_grant(parent, requested, "mcp_test")
+        self.assertFalse(result.allowed)
+        self.assertEqual(result.reason.code, "explicit_denial")
+        self.assertEqual(
+            result.reason.details["capabilities"][0]["resource"]["path"],
+            "/workspace/secrets/**",
+        )
+        self.assertEqual(
+            result.audit_event["deny_id"], "parent-native-secret"
+        )
 
     def test_child_deny_narrows_effective_authority(self):
         result = authority.delegate_grant(
@@ -679,20 +923,54 @@ class ValidationTests(unittest.TestCase):
                     authority.Manifest.from_dict(value)
 
     def test_concrete_request_rejects_wildcards(self):
-        base = {
-            "schema": authority.REQUEST_SCHEMA,
-            "boundary": "mcp_test",
-            "package": AuthorityFixture.probe.name,
-            "domain": "fs",
-            "action": "read",
-            "resource": {"type": "path", "path": "/workspace/**"},
-        }
-        with self.assertRaises(authority.AuthorityError):
-            authority.evaluate_request(
-                base,
-                AuthorityFixture.probe,
-                AuthorityFixture.host_grant,
-            )
+        for path in ("/workspace/**", "/**"):
+            with self.subTest(path=path):
+                base = {
+                    "schema": authority.REQUEST_SCHEMA,
+                    "boundary": "mcp_test",
+                    "package": AuthorityFixture.probe.name,
+                    "domain": "fs",
+                    "action": "read",
+                    "resource": {"type": "path", "path": path},
+                }
+                with self.assertRaises(authority.AuthorityError):
+                    authority.evaluate_request(
+                        base,
+                        AuthorityFixture.probe,
+                        AuthorityFixture.host_grant,
+                    )
+
+    def test_request_schema_rejects_subtree_selectors(self):
+        schema = json.loads(
+            (HERE / "request.schema.json").read_text(encoding="utf-8")
+        )
+        pattern = schema["$defs"]["fsResource"]["properties"]["path"]["pattern"]
+        for value in ("/**", "/workspace/**"):
+            with self.subTest(value=value):
+                self.assertIsNone(re.search(pattern, value))
+        self.assertIsNotNone(re.search(pattern, "/workspace/src/main.keel"))
+
+    def test_grant_schema_requires_ports_for_connect_and_listen_denies(self):
+        schema = json.loads(
+            (HERE / "grant.schema.json").read_text(encoding="utf-8")
+        )
+        conditions = schema["$defs"]["denyRule"]["allOf"]
+        guarded = any(
+            condition.get("if", {})
+            .get("properties", {})
+            .get("domain", {})
+            .get("const")
+            == "net"
+            and condition.get("if", {})
+            .get("properties", {})
+            .get("actions", {})
+            .get("contains", {})
+            .get("enum")
+            == ["connect", "listen"]
+            and condition.get("then", {}).get("required") == ["ports"]
+            for condition in conditions
+        )
+        self.assertTrue(guarded)
 
     def test_schema_documents_are_valid_json(self):
         expected = {

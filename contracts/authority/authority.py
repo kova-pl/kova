@@ -8,6 +8,7 @@ structured audit events.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import ipaddress
 import json
@@ -201,11 +202,11 @@ def _canonical_path(value: Any, where: str, *, allow_tree: bool) -> str:
         _fail(where, "must be an absolute POSIX path")
     if "\\" in path:
         _fail(where, "must use '/' separators")
-    if path == "/**":
-        return path
     recursive = path.endswith("/**")
     if recursive and not allow_tree:
         _fail(where, "subtree wildcard '/**' is not allowed here")
+    if path == "/**":
+        return path
     prefix = path[:-3] if recursive else path
     if prefix != "/":
         if prefix.endswith("/"):
@@ -216,7 +217,7 @@ def _canonical_path(value: Any, where: str, *, allow_tree: bool) -> str:
         if any("*" in segment for segment in segments):
             _fail(where, "only a terminal '/**' wildcard is supported")
     elif recursive:
-        return "/**"
+        _fail(where, "must be a canonical path without empty, '.', or '..' segments")
     return path
 
 
@@ -284,6 +285,18 @@ def _host_covers(parent: str, child: str) -> bool:
 
 def _host_intersects(left: str, right: str) -> bool:
     return _host_covers(left, right) or _host_covers(right, left)
+
+
+def _host_network_intersects(host: str, network: str) -> bool:
+    if host == "*":
+        return True
+    if host.startswith("*."):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+        return address in ipaddress.ip_network(network)
+    except ValueError:
+        return False
 
 
 def _canonical_network(value: Any, where: str) -> str:
@@ -449,10 +462,14 @@ def _resource_intersects(left: Resource, right: Resource) -> bool:
             return _program_intersects(left.value, right.value)
         if left.kind == "key":
             return _env_intersects(left.value, right.value)
-    if left.kind == "network" and right.kind == "host":
-        return _resource_covers(left, right)
     if left.kind == "host" and right.kind == "network":
-        return _resource_covers(right, left)
+        return left.port == right.port and _host_network_intersects(
+            left.value, right.value
+        )
+    if left.kind == "network" and right.kind == "host":
+        return left.port == right.port and _host_network_intersects(
+            right.value, left.value
+        )
     return _resource_covers(left, right) or _resource_covers(right, left)
 
 
@@ -624,7 +641,7 @@ class Manifest:
             dependency_where = f"{where}.deps.{alias}"
             if isinstance(item, str):
                 package = _package_name(item, dependency_where)
-                version = None
+                dependency_version = None
             else:
                 dependency = _require_dict(item, dependency_where)
                 _reject_unknown(
@@ -635,14 +652,14 @@ class Manifest:
                     f"{dependency_where}.package",
                 )
                 version_value = dependency.get("version")
-                version = (
+                dependency_version = (
                     None
                     if version_value is None
                     else _require_string(
                         version_value, f"{dependency_where}.version"
                     )
                 )
-            dependencies[alias_name] = Dependency(package, version)
+            dependencies[alias_name] = Dependency(package, dependency_version)
         return cls(
             name=name,
             version=version,
@@ -772,6 +789,8 @@ class Grant:
         return None
 
     def applies(self, boundary: str, capability: Capability) -> Capability | None:
+        if boundary not in self.boundaries:
+            return None
         for allowed in _sorted_capabilities(self.allow):
             if _capability_covers(allowed, capability):
                 return allowed
@@ -827,7 +846,13 @@ class AuditLog:
     """Append-only deterministic audit stream; no wall-clock fields."""
 
     def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
+        self._events: list[dict[str, Any]] = []
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Return a snapshot so callers cannot rewrite stored history."""
+
+        return deepcopy(self._events)
 
     def emit(
         self,
@@ -844,7 +869,7 @@ class AuditLog:
     ) -> dict[str, Any]:
         event: dict[str, Any] = {
             "schema": AUDIT_SCHEMA,
-            "sequence": len(self.events),
+            "sequence": len(self._events),
             "kind": kind,
             "decision": decision,
             "boundary": boundary,
@@ -856,8 +881,8 @@ class AuditLog:
         }
         if details:
             event["details"] = dict(details)
-        self.events.append(event)
-        return event
+        self._events.append(deepcopy(event))
+        return deepcopy(event)
 
 
 @dataclass(frozen=True)
@@ -881,7 +906,7 @@ class Decision:
             "reason": None if self.reason is None else self.reason.to_dict(),
             "grant_id": self.grant_id,
             "deny_id": self.deny_id,
-            "audit_event": dict(self.audit_event),
+            "audit_event": deepcopy(self.audit_event),
         }
 
 
@@ -1179,7 +1204,22 @@ def _topological(graph: PackageGraph) -> list[str]:
             raise AuthorityError(f"missing dependency package {name!r}")
         visiting.append(name)
         for alias in sorted(manifest.dependencies):
-            visit(manifest.dependencies[alias].package)
+            dependency = manifest.dependencies[alias]
+            target = graph.packages.get(dependency.package)
+            if target is None:
+                raise AuthorityError(
+                    f"missing dependency package {dependency.package!r}"
+                )
+            if (
+                dependency.version is not None
+                and dependency.version != target.version
+            ):
+                raise AuthorityError(
+                    f"dependency version mismatch: {name!r} requires "
+                    f"{dependency.package!r} {dependency.version!r}, "
+                    f"resolved {target.version!r}"
+                )
+            visit(dependency.package)
         visiting.pop()
         visited.add(name)
         order.append(name)
@@ -1315,7 +1355,7 @@ class CompileResult:
             "boundary": self.boundary,
             "issues": [issue.to_dict() for issue in self.issues],
             "audit": dict(self.audit),
-            "audit_log": [dict(event) for event in self.audit_log],
+            "audit_log": [deepcopy(event) for event in self.audit_log],
         }
 
 
@@ -1403,7 +1443,7 @@ class DelegationResult:
                 None if self.effective is None else self.effective.id
             ),
             "reason": None if self.reason is None else self.reason.to_dict(),
-            "audit_event": dict(self.audit_event),
+            "audit_event": deepcopy(self.audit_event),
         }
 
 
@@ -1461,7 +1501,11 @@ def delegate_grant(
                     details={"boundary": boundary},
                 )
                 break
-            deny = parent.matching_deny(boundary, capability)
+            deny = None
+            for retained_boundary in sorted(requested.boundaries):
+                deny = parent.matching_deny(retained_boundary, capability)
+                if deny is not None:
+                    break
             if deny is not None:
                 deny_id = deny.id
                 reacquired.append(capability)

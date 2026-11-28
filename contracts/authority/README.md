@@ -57,7 +57,8 @@ and fail-closed:
 
 The effective authority is always an allow-set minus explicit denies. A deny
 intersects both concrete requests and broad requirements; it is never bypassed
-by a wider allow.
+by a wider allow. A wildcard host selector intersects a CIDR deny when their
+ports match.
 
 ## `kovar.mod` declarations
 
@@ -95,7 +96,8 @@ Rules:
 3. A dependency's finer-grained requirements remain part of the aggregate
    scoped set; ancestor manifests do not have to repeat path/host selectors.
 4. Unknown domains, actions, scope fields, duplicate actions, dependency
-   cycles, and missing dependency nodes are hard errors.
+   cycles, missing dependency nodes, and mismatched resolved dependency
+   versions are hard errors.
 5. `ffi` and `unsafe` are outside this authority model. They remain separate
    compiler/supply-chain capabilities and must not be conflated with host
    authority.
@@ -136,7 +138,8 @@ grandchild (`pixel_core`) whose FS requirement is aggregated through
 ## Host grants and decision order
 
 A host grant is the runtime ceiling. It also names the boundaries at which it
-is valid.
+is valid; the same allow-list never applies at a boundary the grant did not
+list.
 
 ```json
 {
@@ -205,9 +208,10 @@ boundaries. Therefore a delegate can:
 - reduce the boundary set.
 
 It cannot add actions, widen resources, add boundaries, or reacquire any
-capability intersected by a parent deny. Child denies are unioned into the
-effective grant. The reference evaluator reports `delegation_escalation` or
-`explicit_denial`; it never returns a widened effective grant.
+capability intersected by a parent deny at any boundary retained by the child.
+Child denies are unioned into the effective grant. The reference evaluator
+reports `delegation_escalation` or `explicit_denial`; it never returns a
+widened effective grant.
 
 ## Execution boundaries
 
@@ -311,7 +315,11 @@ The suite proves:
   `action_not_granted`, `scope_not_granted`, `explicit_denial`, and
   `boundary_unavailable`;
 - narrowing and six escalation/reacquisition attempts across all four domains;
-- child-denial composition and parent-deny non-reacquisition;
+- child-denial composition and parent-deny non-reacquisition on every retained
+  boundary;
+- boundary-scoped grants, wildcard/CIDR deny overlap, and concrete-root
+  wildcard rejection;
+- resolved dependency-version edge validation;
 - stable decision/audit serialization across repeated runs.
 
 Fixtures:
