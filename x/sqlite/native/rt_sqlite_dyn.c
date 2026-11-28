@@ -670,14 +670,18 @@ const char* keel_sqlite_error_message(int64_t handle) {
 DB_CALL(int32_t, get_autocommit, (int64_t handle), 0, sqlite.sqlite3_get_autocommit(db->native))
 
 #define BACKUP_TEMP_SUFFIX ".keel-tmp-XXXXXXXXXXXXXXXX"
+#define BACKUP_SIDECAR_SIZE sizeof("-journal")
 
 typedef struct {
     char* path;
     size_t path_size;
+    size_t paths_size;
     bool created;
 #if defined(_WIN32)
     wchar_t* wide_path;
     wchar_t* wide_dest;
+    wchar_t* wide_sidecar;
+    int wide_sidecar_capacity;
     size_t wide_size;
 #endif
 } backup_temp_t;
@@ -694,18 +698,26 @@ static void randomize_backup_temp_path(backup_temp_t* temp) {
 }
 
 #if defined(_WIN32)
-static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
+static int prepare_backup_paths(backup_temp_t* temp, const char* dest_path) {
     int dest_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dest_path, -1, NULL, 0);
     int temp_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, NULL, 0);
-    if (!dest_len || !temp_len) return KEEL_SQLITE_CANTOPEN;
-    temp->wide_size = ((size_t)temp_len + (size_t)dest_len) * sizeof(wchar_t);
+    if (!dest_len || !temp_len || temp_len > INT_MAX - (int)BACKUP_SIDECAR_SIZE) return KEEL_SQLITE_CANTOPEN;
+    temp->wide_sidecar_capacity = temp_len + (int)BACKUP_SIDECAR_SIZE - 1;
+    size_t wide_count = (size_t)temp_len + dest_len;
+    if (wide_count > SIZE_MAX / sizeof(wchar_t) - temp->wide_sidecar_capacity) return KEEL_SQLITE_NOMEM;
+    temp->wide_size = (wide_count + temp->wide_sidecar_capacity) * sizeof(wchar_t);
     temp->wide_path = keel_rt_audit_malloc(temp->wide_size);
     if (!temp->wide_path) return KEEL_SQLITE_NOMEM;
     temp->wide_dest = temp->wide_path + temp_len;
+    temp->wide_sidecar = temp->wide_dest + dest_len;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dest_path, -1, temp->wide_dest, dest_len)) {
         return KEEL_SQLITE_CANTOPEN;
     }
+    return KEEL_SQLITE_OK;
+}
 
+static int create_backup_temp(backup_temp_t* temp) {
+    int temp_len = (int)(temp->wide_dest - temp->wide_path);
     for (int attempt = 0; attempt < 16; ++attempt) {
         randomize_backup_temp_path(temp);
         if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, temp->wide_path, temp_len)) {
@@ -727,15 +739,8 @@ static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
     (void)dest_path;
     return MoveFileExW(temp->wide_path, temp->wide_dest, MOVEFILE_REPLACE_EXISTING) != 0;
 }
-
-static void cleanup_backup_temp(const backup_temp_t* temp) {
-    if (temp->created) DeleteFileW(temp->wide_path);
-    keel_rt_audit_free(temp->wide_path, temp->wide_size);
-    keel_rt_audit_free(temp->path, temp->path_size);
-}
 #else
-static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
-    (void)dest_path;
+static int create_backup_temp(backup_temp_t* temp) {
     for (int attempt = 0; attempt < 16; ++attempt) {
         randomize_backup_temp_path(temp);
         int file = open(temp->path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
@@ -751,12 +756,59 @@ static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
 static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
     return rename(temp->path, dest_path) == 0;
 }
+#endif
+
+/* Only pass remove=true for the private file, after its SQLite handle closes. */
+static int backup_sidecars(const backup_temp_t* temp, const char* path, bool remove) {
+    static const char suffixes[][BACKUP_SIDECAR_SIZE] = {"-journal", "-wal", "-shm"};
+    char* sidecar = temp->path + temp->path_size;
+    size_t len = strlen(path);
+    memcpy(sidecar, path, len);
+    int status = KEEL_SQLITE_OK;
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        memcpy(sidecar + len, suffixes[i], sizeof(suffixes[i]));
+#if defined(_WIN32)
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, sidecar, -1,
+                                 temp->wide_sidecar, temp->wide_sidecar_capacity)) {
+            return KEEL_SQLITE_IOERR;
+        }
+        bool found = remove ? DeleteFileW(temp->wide_sidecar) != 0
+                            : GetFileAttributesW(temp->wide_sidecar) != INVALID_FILE_ATTRIBUTES;
+        bool missing = !found && GetLastError() == ERROR_FILE_NOT_FOUND;
+#else
+        struct stat info;
+        bool found = (remove ? unlink(sidecar) : lstat(sidecar, &info)) == 0;
+        bool missing = !found && errno == ENOENT;
+#endif
+        if (found && !remove) return KEEL_SQLITE_BUSY;
+        if (!found && !missing) {
+            if (!remove) return KEEL_SQLITE_IOERR;
+            status = KEEL_SQLITE_IOERR;
+        }
+    }
+    return status;
+}
+
+static int check_backup_sidecars(sqlite_db_t* db, const backup_temp_t* temp, const char* path) {
+    int status = backup_sidecars(temp, path, false);
+    if (status == KEEL_SQLITE_BUSY) {
+        return record(db, status, "SQLite backup destination has recovery sidecar files");
+    }
+    if (status != KEEL_SQLITE_OK) {
+        return record(db, status, "could not check SQLite backup destination recovery sidecar files");
+    }
+    return status;
+}
 
 static void cleanup_backup_temp(const backup_temp_t* temp) {
+#if defined(_WIN32)
+    if (temp->created) DeleteFileW(temp->wide_path);
+    keel_rt_audit_free(temp->wide_path, temp->wide_size);
+#else
     if (temp->created) unlink(temp->path);
-    keel_rt_audit_free(temp->path, temp->path_size);
-}
 #endif
+    keel_rt_audit_free(temp->path, temp->paths_size);
+}
 
 static bool backup_files_match(const char* source, const char* dest) {
     if (!source || !*source) return false;
@@ -846,16 +898,29 @@ static int backup_to(sqlite_db_t* db, const char* path) {
     const char* prefix = strncmp(path, "file:", 5) == 0 ? "./" : "";
     size_t prefix_len = strlen(prefix);
     size_t path_len = strlen(path);
-    if (path_len > SIZE_MAX - prefix_len - sizeof(BACKUP_TEMP_SUFFIX)) return record(db, KEEL_SQLITE_NOMEM, NULL);
+    if (path_len > (SIZE_MAX - BACKUP_SIDECAR_SIZE) / 2 - prefix_len - sizeof(BACKUP_TEMP_SUFFIX)) {
+        return record(db, KEEL_SQLITE_NOMEM, NULL);
+    }
     backup_temp_t temp = {.path_size = prefix_len + path_len + sizeof(BACKUP_TEMP_SUFFIX)};
-    temp.path = keel_rt_audit_malloc(temp.path_size);
+    temp.paths_size = temp.path_size * 2 + BACKUP_SIDECAR_SIZE - 1;
+    temp.path = keel_rt_audit_malloc(temp.paths_size);
     if (!temp.path) return record(db, KEEL_SQLITE_NOMEM, NULL);
     memcpy(temp.path, prefix, prefix_len);
     memcpy(temp.path + prefix_len, path, path_len);
     memcpy(temp.path + prefix_len + path_len, BACKUP_TEMP_SUFFIX, sizeof(BACKUP_TEMP_SUFFIX));
 
+#if defined(_WIN32)
+    status = prepare_backup_paths(&temp, path);
+    if (status != KEEL_SQLITE_OK) record(db, status, "could not prepare SQLite backup paths");
+#endif
+    if (status == KEEL_SQLITE_OK) status = check_backup_sidecars(db, &temp, path);
+    if (status != KEEL_SQLITE_OK) {
+        cleanup_backup_temp(&temp);
+        return status;
+    }
+
     sqlite3* dest = NULL;
-    status = create_backup_temp(&temp, path);
+    status = create_backup_temp(&temp);
     if (status == KEEL_SQLITE_OK) {
         status = sqlite.sqlite3_open_v2(temp.path, &dest, KEEL_SQLITE_OPEN_READWRITE, NULL);
     }
@@ -871,6 +936,13 @@ static int backup_to(sqlite_db_t* db, const char* path) {
             status = record(db, close_status, "could not close temporary SQLite backup database");
         }
     }
+    if (temp.created) {
+        int cleanup_status = backup_sidecars(&temp, temp.path, true);
+        if (status == KEEL_SQLITE_OK && cleanup_status != KEEL_SQLITE_OK) {
+            status = record(db, cleanup_status, "could not remove temporary SQLite backup sidecar files");
+        }
+    }
+    if (status == KEEL_SQLITE_OK) status = check_backup_sidecars(db, &temp, path);
     if (status == KEEL_SQLITE_OK) {
         if (publish_backup(&temp, path)) {
             temp.created = false;
