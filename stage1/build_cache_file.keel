@@ -4,18 +4,19 @@ import runtime_abi
 import build_options
 import build_cache_zones
 
+// The Bridge represents C buffer addresses as i64 on 64-bit compiler hosts.
 extern "c" fn keel_host_open(path: String, flags: u64, mode: u64) -> i64
 extern "c" fn keel_host_close(file: i64) -> i64
-extern "c" fn keel_host_read(file: i64, data: *mut u8, length: u64) -> i64
-extern "c" fn keel_host_write(file: i64, data: *u8, length: u64) -> i64
-extern "c" fn keel_host_stat(path: String, data: *mut u8) -> i64
+extern "c" fn keel_host_read(file: i64, data: i64, length: u64) -> i64
+extern "c" fn keel_host_write(file: i64, data: i64, length: u64) -> i64
+extern "c" fn keel_host_stat(path: String, data: i64) -> i64
 extern "c" fn keel_host_last_error(data: *mut u8, capacity: u64)
 extern "c" fn keel_host_mkdir_p(path: String) -> i64
 extern "c" fn keel_host_rename(from: String, to: String) -> i64
 extern "c" fn keel_host_unlink(path: String) -> i64
 extern "c" fn keel_host_rmdir(path: String) -> i64
 extern "c" fn keel_host_opendir(path: String) -> i64
-extern "c" fn keel_host_readdir_next(dir: i64, data: *mut u8, capacity: u64, length: *mut u64) -> i64
+extern "c" fn keel_host_readdir_next(dir: i64, data: i64, capacity: u64, length: i64) -> i64
 extern "c" fn keel_host_closedir(dir: i64) -> i64
 extern "c" fn keel_crypto_random_bytes(data: *mut u8, length: u64) -> i32
 
@@ -176,7 +177,7 @@ fn build_file_stat(path: String) -> BuildFileStat {
     let mut size = 0
     let mut mtime = 0
     let mut ctime = 0
-    if data != 0 && unsafe { keel_host_stat(path, keel_bytes_data(data)) } == 0 {
+    if data != 0 && unsafe { keel_host_stat(path, build_bytes_address(data)) } == 0 {
         let address = build_bytes_address(data)
         size = unsafe { ptr_load[i64](address, 0) }
         mtime = unsafe { ptr_load[i64](address, 1) }
@@ -230,7 +231,7 @@ fn build_random_suffix() -> String {
 }
 
 fn build_read_block(file: i64, block: i64, limit: i64) -> i64 {
-    let count = unsafe { keel_host_read(file, keel_bytes_data(block), limit as u64) }
+    let count = unsafe { keel_host_read(file, build_bytes_address(block), limit as u64) }
     if count >= 0 { unsafe { keel_bytes_commit(block, count) } }
     return count
 }
@@ -268,7 +269,7 @@ fn build_write_all(file: i64, data: i64) -> bool {
             block = unsafe { keel_bytes_slice_owned(data, position, end) }
             if block == 0 { return false }
         }
-        let count = unsafe { keel_host_write(file, keel_bytes_data(block) as *u8, (end - position) as u64) }
+        let count = unsafe { keel_host_write(file, build_bytes_address(block), (end - position) as u64) }
         if block != data { build_bytes_drop(block) }
         if count <= 0 { return false }
         position += count
@@ -405,7 +406,7 @@ fn build_read_directory(path: String) -> BuildDirectory {
     let mut error = ""
     if name == 0 || length == 0 { error = "cannot allocate directory entry" }
     while str_eq(error, "") {
-        let next = unsafe { keel_host_readdir_next(handle, keel_bytes_data(name), 4096, keel_bytes_data(length) as *mut u64) }
+        let next = unsafe { keel_host_readdir_next(handle, build_bytes_address(name), 4096, build_bytes_address(length)) }
         if next == 0 { break }
         if next < 0 {
             error = build_host_error("cannot list " ++ path)
