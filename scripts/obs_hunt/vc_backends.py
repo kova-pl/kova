@@ -9,9 +9,16 @@ stdout/stderr/exit-status tuple as untrusted solver evidence.
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -45,6 +52,44 @@ ONE_EXIT_STATUSES = frozenset({"countermodel", "witness"})
 TWO_EXIT_STATUSES = frozenset({"infeasible", "unknown", "unsupported"})
 
 SUPPORTED_PROFILES = frozenset({"QF_LIA"})
+
+DEFAULT_Z3_PATH = "/opt/homebrew/bin/z3"
+DEFAULT_TIMEOUT_SECONDS = 10.0
+SOLVER_PROBE_TIMEOUT_SECONDS = 2.0
+
+GOAL_ASSERTION_NAME = "rfc12_goal_negated"
+
+_SMT_SIMPLE_SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_SMT_RESERVED_NAMES = frozenset(
+    {
+        "!",
+        "_",
+        "and",
+        "as",
+        "assert",
+        "check-sat",
+        "declare-const",
+        "define-fun",
+        "exists",
+        "false",
+        "forall",
+        "get-model",
+        "get-unsat-core",
+        "=>",
+        "ite",
+        "let",
+        "not",
+        "or",
+        "set-logic",
+        "set-option",
+        "true",
+        "xor",
+        "Int",
+        "Bool",
+        "rfc12_in_bounds",
+        "rfc12_in_slice",
+    }
+)
 
 _VC_KEYS = frozenset(
     {
@@ -599,3 +644,1266 @@ def aggregate_exit_code(results: Sequence[Mapping[str, Any]]) -> int:
         if code in codes:
             return code
     return 0
+
+
+class SolverUnavailableError(RuntimeError):
+    """The requested solver executable cannot be used."""
+
+
+class SolverOutputError(RuntimeError):
+    """The solver response is malformed or internally inconsistent."""
+
+
+@dataclass(frozen=True)
+class SolverRun:
+    status: str
+    stdout: str
+    stderr: str
+    exit_code: int | None
+    timed_out: bool
+    elapsed_ms: float
+    errors: tuple[str, ...] = ()
+    reason: str = ""
+
+    @property
+    def has_smt_error(self) -> bool:
+        return bool(self.errors) or "(error" in (self.stdout + self.stderr)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "smt_errors": list(self.errors),
+            "reason": self.reason,
+        }
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "smt_errors": list(self.errors),
+            "reason": self.reason,
+        }
+
+
+def _as_validated_vc(vc: ValidatedVC | Mapping[str, Any]) -> ValidatedVC:
+    if isinstance(vc, ValidatedVC):
+        return vc
+    return validate_vc(vc)
+
+
+def _validated_vc_as_dict(vc: ValidatedVC) -> dict[str, Any]:
+    return {
+        "version": vc.version,
+        "id": vc.id,
+        "scope": vc.scope,
+        "profile": vc.profile,
+        "origin": dict(vc.origin),
+        "symbols": dict(vc.symbols),
+        "premises": [
+            {
+                "id": premise.id,
+                "basis": premise.basis,
+                "ref": premise.ref,
+                "expr": premise.expr,
+            }
+            for premise in vc.premises
+        ],
+        "goal": vc.goal,
+        "bound": vc.bound,
+    }
+
+
+def _smt_symbol_map(vc: ValidatedVC) -> dict[str, str]:
+    result: dict[str, str] = {}
+    used: set[str] = set()
+    for index, name in enumerate(vc.symbols):
+        if (
+            _SMT_SIMPLE_SYMBOL_RE.fullmatch(name)
+            and name not in _SMT_RESERVED_NAMES
+            and name not in used
+        ):
+            candidate = name
+        else:
+            candidate = f"rfc12_symbol_{index}"
+        while candidate in used:
+            candidate = f"{candidate}_x"
+        used.add(candidate)
+        result[name] = candidate
+    return result
+
+
+def _smt_int(value: int) -> str:
+    if value >= 0:
+        return str(value)
+    return f"(- {abs(value)})"
+
+
+def _emit_smt_expr(expr: Expr, symbols: Mapping[str, str]) -> str:
+    op = expr[0]
+    if op == "v":
+        return symbols[expr[1]]
+    if op == "int":
+        return _smt_int(int(expr[1], 10))
+    if op == "bool":
+        return "true" if expr[1] else "false"
+    if op == "not":
+        return f"(not {_emit_smt_expr(expr[1], symbols)})"
+    if op == "ite":
+        return (
+            f"(ite {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)} "
+            f"{_emit_smt_expr(expr[3], symbols)})"
+        )
+    if op == "mul_const":
+        coefficient = int(expr[1])
+        operand = _emit_smt_expr(expr[2], symbols)
+        if coefficient == 1:
+            return operand
+        return f"(* {_smt_int(coefficient)} {operand})"
+    if op == "and":
+        return (
+            f"(and {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "or":
+        return (
+            f"(or {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "implies":
+        return (
+            f"(=> {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "eq":
+        return (
+            f"(= {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "lt":
+        return (
+            f"(< {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "le":
+        return (
+            f"(<= {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "add":
+        return (
+            f"(+ {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "sub":
+        return (
+            f"(- {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "in_bounds":
+        return (
+            f"(rfc12_in_bounds {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)})"
+        )
+    if op == "in_slice":
+        return (
+            f"(rfc12_in_slice {_emit_smt_expr(expr[1], symbols)} "
+            f"{_emit_smt_expr(expr[2], symbols)} "
+            f"{_emit_smt_expr(expr[3], symbols)})"
+        )
+    raise AssertionError(f"validated expression has unknown operator {op!r}")
+
+
+def emit_smtlib2(
+    vc: ValidatedVC | Mapping[str, Any],
+    *,
+    premise_indices: Sequence[int] | None = None,
+    include_goal_negation: bool = False,
+    request: str | None = None,
+) -> str:
+    """Emit a complete QF_LIA SMT-LIB2 query for one phase.
+
+    ``request`` must be ``None``, ``"get-model"``, or ``"get-unsat-core"``.
+    The caller only appends a model/core request after observing the matching
+    satisfiability result, so an ``(error ...)`` response can never be hidden
+    behind an apparently successful ``sat``/``unsat`` line.
+    """
+
+    checked = _as_validated_vc(vc)
+    if request not in {None, "get-model", "get-unsat-core"}:
+        raise ValueError(f"unsupported SMT query request {request!r}")
+
+    if premise_indices is None:
+        selected = tuple(range(len(checked.premises)))
+    else:
+        selected = tuple(premise_indices)
+        if len(set(selected)) != len(selected):
+            raise ValueError("premise_indices contains duplicates")
+        for index in selected:
+            if (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or index < 0
+                or index >= len(checked.premises)
+            ):
+                raise ValueError(f"premise index out of range: {index!r}")
+
+    symbol_map = _smt_symbol_map(checked)
+    lines = [
+        "; RFC-0012 VCV1 QF_LIA query",
+        f"; vc_id={json.dumps(checked.id)} scope={checked.scope}",
+        "(set-option :print-success false)",
+        "(set-option :produce-models true)",
+        "(set-option :produce-unsat-cores true)",
+        "(set-logic QF_LIA)",
+        "(define-fun rfc12_in_bounds ((i Int) (len Int)) Bool",
+        "  (and (<= 0 i) (< i len)))",
+        "(define-fun rfc12_in_slice ((lo Int) (hi Int) (len Int)) Bool",
+        "  (and (<= 0 lo) (<= lo hi) (<= hi len)))",
+    ]
+
+    for name, sort in checked.symbols.items():
+        lines.append(f"(declare-const {symbol_map[name]} {sort})")
+
+    if selected:
+        lines.append("")
+    for index in selected:
+        premise = checked.premises[index]
+        label = f"rfc12_premise_{index}"
+        comment = json.dumps(
+            {"id": premise.id, "basis": premise.basis, "ref": premise.ref},
+            ensure_ascii=True,
+        )
+        lines.append(f"; premise[{index}] {comment}")
+        lines.append(
+            f"(assert (! {_emit_smt_expr(premise.expr, symbol_map)} "
+            f":named {label}))"
+        )
+
+    if include_goal_negation:
+        if selected:
+            lines.append("")
+        goal_expr = _emit_smt_expr(checked.goal, symbol_map)
+        lines.append(
+            f"(assert (! (not {goal_expr}) :named {GOAL_ASSERTION_NAME}))"
+        )
+
+    lines.append("")
+    lines.append("(check-sat)")
+    if request == "get-model":
+        lines.append("(get-model)")
+    elif request == "get-unsat-core":
+        lines.append("(get-unsat-core)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _coerce_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _extract_smt_errors(text: str) -> tuple[str, ...]:
+    errors: list[str] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if "(error" in line:
+            errors.append(line.strip())
+            if index + 1 < len(lines) and lines[index + 1].strip():
+                errors.append(lines[index + 1].strip())
+    return tuple(errors)
+
+
+def run_z3(
+    smtlib2: str,
+    *,
+    z3_path: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> SolverRun:
+    """Run one complete SMT-LIB2 script through the direct Z3 CLI."""
+
+    executable = z3_path or os.environ.get("RFC12_Z3") or _default_z3_path()
+    if not executable:
+        raise SolverUnavailableError("no z3 executable was found")
+
+    command = (executable, "-smt2", "-in")
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            list(command),
+            input=smtlib2,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout if timeout > 0 else 0.000001,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        stdout = _coerce_text(exc.stdout)
+        stderr = _coerce_text(exc.stderr)
+        errors = _extract_smt_errors(stdout + "\n" + stderr)
+        return SolverRun(
+            status="error" if errors else "unknown",
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=None,
+            timed_out=True,
+            elapsed_ms=elapsed_ms,
+            errors=errors,
+            reason="Z3 timed out",
+        )
+    except OSError as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return SolverRun(
+            status="error",
+            stdout="",
+            stderr=str(exc),
+            exit_code=None,
+            timed_out=False,
+            elapsed_ms=elapsed_ms,
+            errors=(str(exc),),
+            reason=f"failed to execute Z3: {exc}",
+        )
+
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    combined = stdout + "\n" + stderr
+    errors = _extract_smt_errors(combined)
+
+    result_tokens = re.findall(
+        r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$", stdout
+    )
+    unsupported = re.search(r"(?m)^[ \t]*unsupported[ \t]*$", combined) is not None
+
+    if errors:
+        status = "error"
+        reason = "Z3 emitted an SMT (error ...) response"
+    elif completed.returncode != 0:
+        status = "error"
+        reason = f"Z3 exited with status {completed.returncode}"
+    elif len(result_tokens) > 1:
+        status = "error"
+        reason = f"Z3 emitted multiple satisfiability results: {result_tokens}"
+    elif unsupported and not result_tokens:
+        status = "unsupported"
+        reason = "Z3 reported an unsupported operation"
+    elif not result_tokens:
+        status = "error"
+        reason = "Z3 emitted no sat/unsat/unknown result"
+    else:
+        status = result_tokens[0]
+        reason = f"Z3 returned {status}"
+
+    return SolverRun(
+        status=status,
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=completed.returncode,
+        timed_out=False,
+        elapsed_ms=elapsed_ms,
+        errors=errors,
+        reason=reason,
+    )
+
+
+def _default_z3_path() -> str | None:
+    if Path(DEFAULT_Z3_PATH).is_file():
+        return DEFAULT_Z3_PATH
+    return shutil.which("z3")
+
+
+def _probe_tool(name: str, path: str | None, version_flag: str) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "name": name,
+        "path": path,
+        "available": False,
+        "version": None,
+    }
+    if not path:
+        return info
+
+    try:
+        completed = subprocess.run(
+            [path, version_flag],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=SOLVER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["error"] = str(exc)
+        return info
+
+    version_text = "\n".join(
+        part.strip()
+        for part in (completed.stdout, completed.stderr)
+        if part.strip()
+    )
+    info["exit_code"] = completed.returncode
+    if completed.returncode == 0:
+        info["available"] = True
+        info["version"] = version_text.splitlines()[0] if version_text else None
+    else:
+        info["error"] = version_text or f"exit status {completed.returncode}"
+    return info
+
+
+def _find_optional_tool(
+    command: str,
+    env_names: Sequence[str],
+) -> str | None:
+    for env_name in env_names:
+        value = os.environ.get(env_name)
+        if value:
+            return value
+    return shutil.which(command)
+
+
+def discover_tools(z3_path: str | None = None) -> dict[str, dict[str, Any]]:
+    """Probe Z3 and record optional Why3/cvc5/Alt-Ergo availability."""
+
+    z3_candidate = (
+        z3_path
+        or os.environ.get("RFC12_Z3")
+        or _default_z3_path()
+    )
+    why3_candidate = _find_optional_tool(
+        "why3", ("RFC12_WHY3", "WHY3")
+    )
+    cvc5_candidate = _find_optional_tool(
+        "cvc5", ("RFC12_CVC5", "CVC5")
+    )
+    alt_ergo_candidate = _find_optional_tool(
+        "alt-ergo", ("RFC12_ALT_ERGO", "ALT_ERGO")
+    )
+
+    return {
+        "z3": _probe_tool("z3", z3_candidate, "--version"),
+        "why3": _probe_tool("why3", why3_candidate, "--version"),
+        "cvc5": _probe_tool("cvc5", cvc5_candidate, "--version"),
+        "alt-ergo": _probe_tool("alt-ergo", alt_ergo_candidate, "--version"),
+    }
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _safe_path_component(value: str, fallback: str = "vc") -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._")
+    if not sanitized:
+        sanitized = fallback
+    if len(sanitized) > 96:
+        sanitized = sanitized[:72] + "-" + _sha256(value)[:16]
+    return sanitized
+
+
+class _ArtifactStore:
+    def __init__(self, root: Path, vc_id: str) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        stem = _safe_path_component(vc_id)
+        candidate = root / stem
+        suffix = 2
+        while candidate.exists():
+            candidate = root / f"{stem}-{suffix}"
+            suffix += 1
+        candidate.mkdir(parents=True)
+        self.root = root
+        self.vc_dir = candidate
+        self.queries: dict[str, dict[str, str]] = {}
+        self.transcripts: dict[str, dict[str, str]] = {}
+        self.vc_file: str | None = None
+
+    def relative(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def write_vc(self, vc: ValidatedVC) -> str:
+        path = self.vc_dir / "vc.json"
+        text = json.dumps(
+            _validated_vc_as_dict(vc),
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        path.write_text(text + "\n", encoding="utf-8")
+        self.vc_file = self.relative(path)
+        return self.vc_file
+
+    def record_query(self, label: str, script: str) -> str:
+        path = self.vc_dir / f"{_safe_path_component(label)}.smt2"
+        suffix = 2
+        while path.exists():
+            path = self.vc_dir / (
+                f"{_safe_path_component(label)}-{suffix}.smt2"
+            )
+            suffix += 1
+        path.write_text(script, encoding="utf-8")
+        record = {
+            "path": self.relative(path),
+            "sha256": _sha256(script),
+        }
+        self.queries[label] = record
+        return record["path"]
+
+    def record_run(
+        self,
+        label: str,
+        run: SolverRun,
+        *,
+        query_path: str,
+        solver_path: str,
+    ) -> dict[str, Any]:
+        path = self.vc_dir / f"{_safe_path_component(label)}.transcript.json"
+        suffix = 2
+        while path.exists():
+            path = self.vc_dir / (
+                f"{_safe_path_component(label)}-{suffix}.transcript.json"
+            )
+            suffix += 1
+        payload = {
+            "query": query_path,
+            "solver": {"name": "z3", "path": solver_path},
+            **run.to_dict(),
+        }
+        path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        record = {
+            "path": self.relative(path),
+            "sha256": _sha256(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            ),
+        }
+        self.transcripts[label] = record
+        return record
+
+
+def _parse_smt_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if char == ";":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline + 1
+            continue
+        if char in "()":
+            tokens.append(char)
+            index += 1
+            continue
+        if char == "|":
+            end = text.find("|", index + 1)
+            if end < 0:
+                raise SolverOutputError("unterminated quoted SMT symbol")
+            tokens.append(text[index + 1 : end])
+            index = end + 1
+            continue
+        if char == '"':
+            cursor = index + 1
+            value: list[str] = []
+            while cursor < length:
+                if text[cursor] == '"':
+                    if cursor + 1 < length and text[cursor + 1] == '"':
+                        value.append('"')
+                        cursor += 2
+                        continue
+                    break
+                value.append(text[cursor])
+                cursor += 1
+            else:
+                raise SolverOutputError("unterminated SMT string")
+            tokens.append("".join(value))
+            index = cursor + 1
+            continue
+
+        cursor = index
+        while (
+            cursor < length
+            and not text[cursor].isspace()
+            and text[cursor] not in "();"
+        ):
+            cursor += 1
+        tokens.append(text[index:cursor])
+        index = cursor
+    return tokens
+
+
+def _parse_smt_sexprs(text: str) -> list[Any]:
+    tokens = _parse_smt_tokens(text)
+    index = 0
+
+    def parse_one() -> Any:
+        nonlocal index
+        if index >= len(tokens):
+            raise SolverOutputError("unexpected end of SMT response")
+        token = tokens[index]
+        index += 1
+        if token == "(":
+            values: list[Any] = []
+            while True:
+                if index >= len(tokens):
+                    raise SolverOutputError("unterminated SMT list")
+                if tokens[index] == ")":
+                    index += 1
+                    return values
+                values.append(parse_one())
+        if token == ")":
+            raise SolverOutputError("unexpected ')' in SMT response")
+        return token
+
+    expressions: list[Any] = []
+    while index < len(tokens):
+        expressions.append(parse_one())
+    return expressions
+
+
+def parse_unsat_core(stdout: str) -> tuple[str, ...]:
+    """Parse the symbol list from a ``(get-unsat-core)`` response."""
+
+    for expression in _parse_smt_sexprs(stdout):
+        if not isinstance(expression, list):
+            continue
+        if any(isinstance(item, list) for item in expression):
+            continue
+        return tuple(str(item) for item in expression)
+    raise SolverOutputError("Z3 unsat response contained no unsat core")
+
+
+def _walk_define_funs(node: Any) -> list[list[Any]]:
+    definitions: list[list[Any]] = []
+    if isinstance(node, list):
+        if node and node[0] == "define-fun":
+            definitions.append(node)
+        else:
+            for child in node:
+                definitions.extend(_walk_define_funs(child))
+    return definitions
+
+
+def _parse_model_value(value: Any, sort: str) -> Any:
+    if sort == "Bool":
+        if value == "true":
+            return True
+        if value == "false":
+            return False
+        raise SolverOutputError(f"non-Boolean Bool model value {value!r}")
+
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value):
+        return int(value, 10)
+    if (
+        isinstance(value, list)
+        and len(value) == 2
+        and value[0] == "-"
+        and isinstance(value[1], str)
+        and re.fullmatch(r"[0-9]+", value[1])
+    ):
+        return -int(value[1], 10)
+    raise SolverOutputError(f"unsupported Int model value {value!r}")
+
+
+def parse_model(
+    stdout: str,
+    symbols: Mapping[str, str] | ValidatedVC,
+) -> dict[str, Any]:
+    """Parse a Z3 model and map SMT identifiers back to VCV1 symbol names."""
+
+    if isinstance(symbols, ValidatedVC):
+        checked = symbols
+        symbol_map = _smt_symbol_map(checked)
+        sorts = dict(checked.symbols)
+    else:
+        symbol_map = dict(symbols)
+        sorts = {}
+
+    definitions: dict[str, list[Any]] = {}
+    for definition in _walk_define_funs(_parse_smt_sexprs(stdout)):
+        if len(definition) < 5:
+            raise SolverOutputError("malformed define-fun in Z3 model")
+        definitions[str(definition[1])] = definition
+
+    reverse_map = {smt_name: name for name, smt_name in symbol_map.items()}
+    model: dict[str, Any] = {}
+    for smt_name, original_name in reverse_map.items():
+        definition = definitions.get(smt_name)
+        if definition is None:
+            raise SolverOutputError(
+                f"Z3 model omitted declared symbol {original_name!r}"
+            )
+        sort = str(definition[3])
+        expected_sort = sorts.get(original_name)
+        if expected_sort is not None and sort != expected_sort:
+            raise SolverOutputError(
+                f"model sort mismatch for {original_name!r}: "
+                f"expected {expected_sort}, got {sort}"
+            )
+        model[original_name] = _parse_model_value(definition[4], sort)
+    return model
+
+
+def _labels_to_selection(
+    vc: ValidatedVC,
+    labels: Sequence[str],
+) -> tuple[tuple[int, ...], bool]:
+    selected: list[int] = []
+    includes_goal = False
+    for label in labels:
+        if label == GOAL_ASSERTION_NAME:
+            if includes_goal:
+                raise SolverOutputError("duplicate negated-goal label in unsat core")
+            includes_goal = True
+            continue
+        match = re.fullmatch(r"rfc12_premise_([0-9]+)", label)
+        if match is None:
+            raise SolverOutputError(f"unknown assertion label in unsat core: {label!r}")
+        index = int(match.group(1))
+        if index >= len(vc.premises):
+            raise SolverOutputError(f"out-of-range premise label in unsat core: {label!r}")
+        if index not in selected:
+            selected.append(index)
+    return tuple(selected), includes_goal
+
+
+class _MinimizationFailure(RuntimeError):
+    def __init__(self, status: str, reason: str) -> None:
+        self.status = status
+        self.reason = reason
+        super().__init__(reason)
+
+
+class _SolverSession:
+    def __init__(
+        self,
+        vc: ValidatedVC,
+        store: _ArtifactStore,
+        z3_info: Mapping[str, Any],
+        timeout: float,
+    ) -> None:
+        self.vc = vc
+        self.store = store
+        self.z3_info = z3_info
+        self.z3_path = str(z3_info["path"])
+        self.timeout = timeout
+        self.phase_summaries: dict[str, dict[str, Any]] = {}
+
+    def query(
+        self,
+        label: str,
+        *,
+        premise_indices: Sequence[int],
+        include_goal_negation: bool,
+        request: str | None = None,
+    ) -> SolverRun:
+        script = emit_smtlib2(
+            self.vc,
+            premise_indices=premise_indices,
+            include_goal_negation=include_goal_negation,
+            request=request,
+        )
+        query_path = self.store.record_query(label, script)
+        run = run_z3(
+            script,
+            z3_path=self.z3_path,
+            timeout=self.timeout,
+        )
+        self.store.record_run(
+            label,
+            run,
+            query_path=query_path,
+            solver_path=self.z3_path,
+        )
+        return run
+
+    def _query_selection(
+        self,
+        label: str,
+        labels: Sequence[str],
+        *,
+        request: str | None = None,
+    ) -> SolverRun:
+        premise_indices, includes_goal = _labels_to_selection(self.vc, labels)
+        return self.query(
+            label,
+            premise_indices=premise_indices,
+            include_goal_negation=includes_goal,
+            request=request,
+        )
+
+    def minimize_core(
+        self,
+        phase: str,
+        initial_core: Sequence[str],
+    ) -> dict[str, Any]:
+        current = list(initial_core)
+        if not current:
+            raise _MinimizationFailure(
+                "error", "Z3 returned an empty unsat core"
+            )
+
+        validation = self._query_selection(
+            f"{phase}-core-validate",
+            current,
+        )
+        if validation.status == "error":
+            raise _MinimizationFailure("error", validation.reason)
+        if validation.timed_out:
+            raise _MinimizationFailure(
+                "unknown", "timeout while validating the initial unsat core"
+            )
+        if validation.status == "unknown":
+            raise _MinimizationFailure(
+                "unknown", "Z3 returned unknown while validating the unsat core"
+            )
+        if validation.status == "unsupported":
+            raise _MinimizationFailure("unsupported", validation.reason)
+        if validation.status != "unsat":
+            raise _MinimizationFailure(
+                "error",
+                "the reported unsat core was satisfiable when checked independently",
+            )
+
+        deletion_checks: list[dict[str, Any]] = []
+        counter = 0
+        for label in list(current):
+            trial = [item for item in current if item != label]
+            counter += 1
+            label_text = (
+                f"{phase}-minimize-{counter:02d}-"
+                f"{_safe_path_component(label, 'assertion')}"
+            )
+            trial_run = self._query_selection(label_text, trial)
+            deletion_checks.append(
+                {
+                    "removed": label,
+                    "remaining": list(trial),
+                    "status": trial_run.status,
+                }
+            )
+            if trial_run.status == "unsat":
+                current = trial
+                continue
+            if trial_run.status == "sat":
+                continue
+            if trial_run.status == "error":
+                raise _MinimizationFailure(
+                    "error",
+                    f"unsat-core minimization failed at {label}: "
+                    f"{trial_run.reason}",
+                )
+            if trial_run.timed_out:
+                raise _MinimizationFailure(
+                    "unknown",
+                    f"timeout during unsat-core minimization at {label}",
+                )
+            if trial_run.status == "unknown":
+                raise _MinimizationFailure(
+                    "unknown",
+                    f"Z3 returned unknown during unsat-core minimization at {label}",
+                )
+            if trial_run.status == "unsupported":
+                raise _MinimizationFailure("unsupported", trial_run.reason)
+            raise _MinimizationFailure(
+                "error",
+                f"unexpected minimization result at {label}: {trial_run.status}",
+            )
+
+        premise_indices, includes_goal = _labels_to_selection(self.vc, current)
+        return {
+            "assertions": list(current),
+            "premise_ids": [
+                self.vc.premises[index].id for index in premise_indices
+            ],
+            "includes_negated_goal": includes_goal,
+            "minimal": True,
+            "deletion_checks": deletion_checks,
+        }
+
+    def retrieve_minimal_core(
+        self,
+        phase: str,
+        *,
+        premise_indices: Sequence[int],
+        include_goal_negation: bool,
+    ) -> dict[str, Any]:
+        core_run = self.query(
+            f"{phase}-core",
+            premise_indices=premise_indices,
+            include_goal_negation=include_goal_negation,
+            request="get-unsat-core",
+        )
+        if core_run.status == "error":
+            raise _MinimizationFailure("error", core_run.reason)
+        if core_run.timed_out:
+            raise _MinimizationFailure(
+                "unknown", "timeout while retrieving the unsat core"
+            )
+        if core_run.status == "unknown":
+            raise _MinimizationFailure(
+                "unknown", "Z3 returned unknown while retrieving the unsat core"
+            )
+        if core_run.status == "unsupported":
+            raise _MinimizationFailure("unsupported", core_run.reason)
+        if core_run.status != "unsat":
+            raise _MinimizationFailure(
+                "error",
+                "Z3 did not reproduce unsat while retrieving the unsat core",
+            )
+        try:
+            initial_core = parse_unsat_core(core_run.stdout)
+        except SolverOutputError as exc:
+            raise _MinimizationFailure("error", str(exc)) from exc
+        return self.minimize_core(phase, initial_core)
+
+
+def _base_backend_evidence(
+    vc: ValidatedVC,
+    store: _ArtifactStore,
+    tools: Mapping[str, Mapping[str, Any]],
+    timeout: float,
+) -> dict[str, Any]:
+    return {
+        "backend": "z3-cli",
+        "emitter": "rfc12-smtlib2-qf-lia-v1",
+        "solver": dict(tools["z3"]),
+        "tools": {name: dict(info) for name, info in tools.items()},
+        "timeout_seconds": timeout,
+        "vc": store.vc_file,
+        "queries": {},
+        "transcripts": {},
+    }
+
+
+def _failure_status(run: SolverRun) -> str:
+    if run.status == "error":
+        return "error"
+    if run.timed_out:
+        return "unknown"
+    if run.status == "unsupported":
+        return "unsupported"
+    if run.status == "unknown":
+        return "unknown"
+    return "error"
+
+
+def _failure_reason(phase: str, run: SolverRun) -> str:
+    if run.status == "error" and run.has_smt_error and not run.timed_out:
+        return f"{phase}: Z3 emitted an SMT error: {run.reason}"
+    if run.timed_out:
+        return f"{phase}: Z3 timed out"
+    if run.status == "unsupported":
+        return f"{phase}: Z3 reported an unsupported query"
+    if run.status == "unknown":
+        return f"{phase}: Z3 returned unknown"
+    return f"{phase}: {run.reason}"
+
+
+def _finalize_result(
+    vc: ValidatedVC,
+    store: _ArtifactStore,
+    status: str,
+    reason: str,
+    evidence: dict[str, Any],
+    tools: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    evidence["queries"] = dict(store.queries)
+    evidence["transcripts"] = dict(store.transcripts)
+    manifest = {
+        "version": 1,
+        "vc_id": vc.id,
+        "scope": vc.scope,
+        "profile": vc.profile,
+        "status": status,
+        "reason": reason,
+        "emitter": "rfc12-smtlib2-qf-lia-v1",
+        "vc": store.vc_file,
+        "queries": dict(store.queries),
+        "transcripts": dict(store.transcripts),
+        "solver": dict(tools["z3"]),
+        "tools": {name: dict(info) for name, info in tools.items()},
+    }
+    manifest_path = store.vc_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    evidence["manifest"] = store.relative(manifest_path)
+
+    result = make_result(vc.id, vc.scope, status, reason, evidence)
+    result_path = store.vc_dir / "result.json"
+    result_path.write_text(
+        json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return result
+
+
+def check_vc(
+    vc: ValidatedVC | Mapping[str, Any],
+    out_dir: str | Path | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    z3_path: str | None = None,
+    tools: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Type-check and check one VCV1 using the direct Z3 CLI backend.
+
+    The returned object is a complete ResultV1 record.  Every emitted query and
+    full solver transcript is retained below ``out_dir``.
+    """
+
+    raw_vc = vc if isinstance(vc, Mapping) else None
+    try:
+        checked = _as_validated_vc(vc)
+    except VCValidationError as exc:
+        return validation_error_result(raw_vc, exc)
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return make_result(
+            checked.id,
+            checked.scope,
+            "error",
+            "timeout must be a positive number",
+            {"kind": "configuration", "timeout": timeout},
+        )
+    if timeout <= 0:
+        return make_result(
+            checked.id,
+            checked.scope,
+            "error",
+            "timeout must be positive",
+            {"kind": "configuration", "timeout": timeout},
+        )
+    timeout = float(timeout)
+
+    root = (
+        Path(out_dir)
+        if out_dir is not None
+        else Path(tempfile.mkdtemp(prefix="rfc12-vc-"))
+    )
+    root = root.resolve()
+    store = _ArtifactStore(root, checked.id)
+    store.write_vc(checked)
+
+    tool_map: Mapping[str, Mapping[str, Any]]
+    if tools is None:
+        tool_map = discover_tools(z3_path)
+    else:
+        tool_map = tools
+    evidence = _base_backend_evidence(checked, store, tool_map, timeout)
+
+    if checked.normalized_profile not in SUPPORTED_PROFILES:
+        return _finalize_result(
+            checked,
+            store,
+            "unsupported",
+            f"unsupported VC profile {checked.profile!r}; supported: QF_LIA",
+            evidence,
+            tool_map,
+        )
+
+    z3_info = tool_map["z3"]
+    if not z3_info.get("available"):
+        if z3_info.get("path") is None:
+            status = "unsupported"
+            reason = "Z3 CLI is not installed or discoverable"
+        else:
+            status = "error"
+            reason = (
+                "Z3 CLI failed its version probe: "
+                f"{z3_info.get('error') or z3_info.get('version')}"
+            )
+        return _finalize_result(
+            checked, store, status, reason, evidence, tool_map
+        )
+
+    session = _SolverSession(checked, store, z3_info, timeout)
+    all_premises = tuple(range(len(checked.premises)))
+
+    feasibility = session.query(
+        "feasibility",
+        premise_indices=all_premises,
+        include_goal_negation=False,
+    )
+    evidence["feasibility"] = {
+        **feasibility.summary(),
+        "query": store.queries["feasibility"]["path"],
+        "transcript": store.transcripts["feasibility"]["path"],
+    }
+    if feasibility.status != "sat":
+        status = _failure_status(feasibility)
+        if feasibility.status == "unsat":
+            status = "infeasible"
+        if status == "infeasible":
+            try:
+                core = session.retrieve_minimal_core(
+                    "feasibility",
+                    premise_indices=all_premises,
+                    include_goal_negation=False,
+                )
+            except _MinimizationFailure as exc:
+                return _finalize_result(
+                    checked,
+                    store,
+                    exc.status,
+                    exc.reason,
+                    evidence,
+                    tool_map,
+                )
+            evidence["unsat_core"] = core
+            return _finalize_result(
+                checked,
+                store,
+                "infeasible",
+                "the premise conjunction is unsatisfiable",
+                evidence,
+                tool_map,
+            )
+        return _finalize_result(
+            checked,
+            store,
+            status,
+            _failure_reason("feasibility", feasibility),
+            evidence,
+            tool_map,
+        )
+
+    refutation = session.query(
+        "refutation",
+        premise_indices=all_premises,
+        include_goal_negation=True,
+    )
+    evidence["refutation"] = {
+        **refutation.summary(),
+        "query": store.queries["refutation"]["path"],
+        "transcript": store.transcripts["refutation"]["path"],
+    }
+
+    if refutation.status == "sat":
+        model_run = session.query(
+            "model",
+            premise_indices=all_premises,
+            include_goal_negation=True,
+            request="get-model",
+        )
+        evidence["model_query"] = {
+            **model_run.summary(),
+            "query": store.queries["model"]["path"],
+            "transcript": store.transcripts["model"]["path"],
+        }
+        if model_run.status != "sat":
+            status = _failure_status(model_run)
+            if model_run.status == "unsat":
+                status = "error"
+                reason = (
+                    "backend disagreement: refutation was sat but model "
+                    "retrieval was unsat"
+                )
+            else:
+                reason = _failure_reason("model", model_run)
+            return _finalize_result(
+                checked, store, status, reason, evidence, tool_map
+            )
+        try:
+            model = parse_model(model_run.stdout, checked)
+        except SolverOutputError as exc:
+            return _finalize_result(
+                checked,
+                store,
+                "error",
+                f"failed to parse Z3 countermodel: {exc}",
+                evidence,
+                tool_map,
+            )
+        evidence["model"] = model
+        if checked.scope == PROGRAM_SCOPE:
+            return _finalize_result(
+                checked,
+                store,
+                "countermodel",
+                "Z3 found a model satisfying the premises and negating the goal",
+                evidence,
+                tool_map,
+            )
+        return _finalize_result(
+            checked,
+            store,
+            "witness",
+            "Z3 found a trace witness satisfying the premises and negating the goal",
+            evidence,
+            tool_map,
+        )
+
+    if refutation.status == "unsat":
+        try:
+            core = session.retrieve_minimal_core(
+                "refutation",
+                premise_indices=all_premises,
+                include_goal_negation=True,
+            )
+        except _MinimizationFailure as exc:
+            return _finalize_result(
+                checked,
+                store,
+                exc.status,
+                exc.reason,
+                evidence,
+                tool_map,
+            )
+        if not core["includes_negated_goal"]:
+            return _finalize_result(
+                checked,
+                store,
+                "error",
+                "invalid unsat core: premises were feasible but the core omits "
+                "the negated goal",
+                evidence,
+                tool_map,
+            )
+        evidence["unsat_core"] = core
+        if checked.scope == PROGRAM_SCOPE:
+            return _finalize_result(
+                checked,
+                store,
+                "proved",
+                "premises are feasible and premises plus the negated goal are unsat",
+                evidence,
+                tool_map,
+            )
+        return _finalize_result(
+            checked,
+            store,
+            "no_witness_within_bound",
+            "no counterexample was found in the bounded QF_LIA encoding",
+            evidence,
+            tool_map,
+        )
+
+    status = _failure_status(refutation)
+    return _finalize_result(
+        checked,
+        store,
+        status,
+        _failure_reason("refutation", refutation),
+        evidence,
+        tool_map,
+    )
+
+
+solve_vc = check_vc
