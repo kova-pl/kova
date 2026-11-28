@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import runtime_abi
+import std.collections.{Vec}
 import build_options
 import build_cache_zones
 import build_cache_file
@@ -17,6 +18,29 @@ fn build_pack_uint(data: i64, offset: i64, width: i64) -> i64 {
         value = (value << 8) | build_byte(data, offset + i)
     }
     return value
+}
+
+fn build_mapped_uint(file: BuildFileMapping, offset: i64) -> i64 {
+    let mut value = 0
+    let mut i = 8
+    while i > 0 {
+        i -= 1
+        let byte = unsafe { ptr_load[u8](file.address, offset + i) }
+        value = (value << 8) | (byte as i64)
+    }
+    return value
+}
+
+fn build_pack_text(file: BuildFileMapping, start: i64, end: i64) -> String {
+    let out = buf_new()
+    let mut i = start
+    while i < end {
+        let byte = unsafe { ptr_load[u8](file.address, i) } as i64
+        if byte == 0 { return "" }
+        buf_push_byte(out, byte)
+        i += 1
+    }
+    return buf_as_str(out)
 }
 
 fn build_append_uint(out: i64, value: i64, width: i64) -> bool {
@@ -94,7 +118,7 @@ fn build_shareable_files(root: String) -> BuildDirectory {
 }
 
 struct BuildCachePack {
-    data: i64,
+    file: BuildFileMapping,
     names: i64,
     ranges: i64,
     store: i64,
@@ -102,33 +126,33 @@ struct BuildCachePack {
     error: String,
 }
 
-fn build_pack_failure(data: i64, error: String) -> BuildCachePack {
-    build_bytes_drop(data)
-    return BuildCachePack { data: 0, names: 0, ranges: 0, store: 0, archive_size: 0, error: error }
+fn build_pack_failure(file: BuildFileMapping, error: String) -> BuildCachePack {
+    build_unmap_file(file)
+    return BuildCachePack { file: BuildFileMapping { address: 0, size: 0 }, names: 0, ranges: 0, store: 0, archive_size: 0, error: error }
 }
 
 fn build_open_pack(path: String) -> BuildCachePack {
-    let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
-    if data == 0 { return build_pack_failure(data, "cannot open cache pack " ++ path) }
-    let size = build_bytes_len(data)
+    let file = build_map_file(path, BUILD_CACHE_MAX_FILE)
+    if file.address == 0 { return build_pack_failure(file, "cannot open cache pack " ++ path) }
+    let size = file.size
     let footer = size - BUILD_PACK_FOOTER
-    if footer < BUILD_PACK_START || !str_eq(build_byte_text(data, 0, 4), "KPK1") ||
-        !str_eq(build_byte_text(data, size - 4, size), "KEND") {
-        return build_pack_failure(data, "invalid KPK1 envelope")
+    if footer < BUILD_PACK_START || !str_eq(build_pack_text(file, 0, 4), "KPK1") ||
+        !str_eq(build_pack_text(file, size - 4, size), "KEND") {
+        return build_pack_failure(file, "invalid KPK1 envelope")
     }
-    let toc = build_pack_uint(data, footer, 8)
-    let length = build_pack_uint(data, footer + 8, 8)
-    let archive = build_pack_uint(data, footer + 16, 8)
+    let toc = build_mapped_uint(file, footer)
+    let length = build_mapped_uint(file, footer + 8)
+    let archive = build_mapped_uint(file, footer + 16)
     if toc < BUILD_PACK_START || toc > footer || length != footer - toc ||
         length > 134217728 || archive < 0 || archive > toc - BUILD_PACK_START {
-        return build_pack_failure(data, "invalid KPK1 table bounds")
+        return build_pack_failure(file, "invalid KPK1 table bounds")
     }
-    let table = unsafe { keel_bytes_slice_owned(data, toc, footer) }
-    if table == 0 { return build_pack_failure(data, "cannot allocate KPK1 table") }
+    let table = build_mapped_slice(file, toc, length)
+    if table == 0 { return build_pack_failure(file, "cannot allocate KPK1 table") }
     let digest = build_blake3(table)
     build_bytes_drop(table)
-    if !str_eq(digest, build_byte_text(data, footer + 24, footer + 88)) {
-        return build_pack_failure(data, "invalid KPK1 table checksum")
+    if !str_eq(digest, build_pack_text(file, footer + 24, footer + 88)) {
+        return build_pack_failure(file, "invalid KPK1 table checksum")
     }
 
     let names = svec_new()
@@ -136,19 +160,19 @@ fn build_open_pack(path: String) -> BuildCachePack {
     let ranges = ivec_new()
     let mut cur = toc
     while cur < footer {
-        if footer - cur < 88 { return build_pack_failure(data, "truncated KPK1 entry") }
-        let name_size = build_pack_uint(data, cur, 8)
-        let offset = build_pack_uint(data, cur + 8, 8)
-        let count = build_pack_uint(data, cur + 16, 8)
+        if footer - cur < 88 { return build_pack_failure(file, "truncated KPK1 entry") }
+        let name_size = build_mapped_uint(file, cur)
+        let offset = build_mapped_uint(file, cur + 8)
+        let count = build_mapped_uint(file, cur + 16)
         if name_size <= 0 || name_size > 4096 || name_size > footer - cur - 88 || offset < BUILD_PACK_START ||
             offset > toc || offset % 64 != 0 || count < 0 || count > toc - offset {
-            return build_pack_failure(data, "invalid KPK1 entry bounds")
+            return build_pack_failure(file, "invalid KPK1 entry bounds")
         }
-        let name = build_byte_text(data, cur + 88, cur + 88 + name_size)
-        let entry_digest = build_byte_text(data, cur + 24, cur + 88)
+        let name = build_pack_text(file, cur + 88, cur + 88 + name_size)
+        let entry_digest = build_pack_text(file, cur + 24, cur + 88)
         if (!str_eq(name, "base-tree.manifest") && !build_shareable_path(name)) ||
             build_string_index(names, name) >= 0 || !build_hex_digest(entry_digest, 64) {
-            return build_pack_failure(data, "invalid or duplicate KPK1 entry " ++ name)
+            return build_pack_failure(file, "invalid or duplicate KPK1 entry " ++ name)
         }
         let _name = svec_push(names, name)
         let _digest = svec_push(store, entry_digest)
@@ -156,7 +180,7 @@ fn build_open_pack(path: String) -> BuildCachePack {
         let _size = ivec_push(ranges, count)
         cur += 88 + name_size
     }
-    return BuildCachePack { data: data, names: names, ranges: ranges, store: store, archive_size: archive, error: "" }
+    return BuildCachePack { file: file, names: names, ranges: ranges, store: store, archive_size: archive, error: "" }
 }
 
 fn build_pack_find(pack: BuildCachePack, name: String, verify: bool) -> i64 {
@@ -165,7 +189,7 @@ fn build_pack_find(pack: BuildCachePack, name: String, verify: bool) -> i64 {
     if index < 0 { return 0 }
     let offset = ivec_get(pack.ranges, index * 2)
     let size = ivec_get(pack.ranges, index * 2 + 1)
-    let data = unsafe { keel_bytes_slice_owned(pack.data, offset, offset + size) }
+    let data = build_mapped_slice(pack.file, offset, size)
     if data != 0 && verify && !str_eq(build_blake3(data), svec_get(pack.store, index)) {
         build_bytes_drop(data)
         return 0
@@ -174,12 +198,12 @@ fn build_pack_find(pack: BuildCachePack, name: String, verify: bool) -> i64 {
 }
 
 fn build_pack_archive(pack: BuildCachePack) -> i64 {
-    if pack.data == 0 { return 0 }
-    return unsafe { keel_bytes_slice_owned(pack.data, 64, 64 + pack.archive_size) }
+    if pack.file.address == 0 { return 0 }
+    return build_mapped_slice(pack.file, BUILD_PACK_START, pack.archive_size)
 }
 
 fn build_close_pack(pack: BuildCachePack) {
-    build_bytes_drop(pack.data)
+    build_unmap_file(pack.file)
 }
 
 fn build_archive_field(text: String, width: i64) -> String {
@@ -301,39 +325,59 @@ fn build_seal_pack(zones: BuildCacheZones, destination: String, tree: String) ->
     return build_cache_commit(temp, destination, true)
 }
 
-fn build_base_packs(zones: BuildCacheZones) -> i64 {
-    let packs = svec_new()
+fn build_base_packs(zones: BuildCacheZones) -> Vec[BuildCachePack] {
+    let paths = svec_new()
     let mut i = 0
     while i < svec_len(zones.bases) {
         let path = svec_get(zones.bases, i)
         let kind = build_file_stat(path).kind
-        if kind == 1 { let _pack = svec_push(packs, path) }
+        if kind == 1 { let _pack = svec_push(paths, path) }
         if kind == 2 {
             let listing = build_read_directory(path)
             let mut j = 0
             while j < svec_len(listing.names) {
                 let name = svec_get(listing.names, j)
-                if build_ends(name, ".kpk") { let _pack = svec_push(packs, build_path(path, name)) }
+                if build_ends(name, ".kpk") { let _pack = svec_push(paths, build_path(path, name)) }
                 j += 1
             }
+        }
+        i += 1
+    }
+    let packs = Vec[BuildCachePack].new()
+    let opened = svec_new()
+    i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        if build_string_index(opened, path) < 0 {
+            let _path = svec_push(opened, path)
+            let pack = build_open_pack(path)
+            if str_eq(pack.error, "") { packs.push(pack) }
         }
         i += 1
     }
     return packs
 }
 
-fn build_base_lookup(packs: i64, name: String) -> i64 {
+fn build_close_base_packs(packs: Vec[BuildCachePack]) {
     let mut i = 0
-    while i < svec_len(packs) {
-        let pack = build_open_pack(svec_get(packs, i))
-        let data = build_pack_find(pack, name, true)
-        build_close_pack(pack)
-        if data != 0 { return data }
+    while i < packs.len() {
+        if let Some(pack) = packs.get(i) { build_close_pack(pack) }
+        i += 1
+    }
+    packs.destroy()
+}
+
+fn build_base_lookup(packs: Vec[BuildCachePack], name: String) -> i64 {
+    let mut i = 0
+    while i < packs.len() {
+        if let Some(pack) = packs.get(i) {
+            let data = build_pack_find(pack, name, true)
+            if data != 0 { return data }
+        }
         i += 1
     }
     return 0
 }
-
 
 struct BuildBaseCgu {
     object: i64,
@@ -359,13 +403,13 @@ fn build_read_cgu_index(name: String, text: String, split_dwarf: bool) -> i64 {
     return rows
 }
 
-fn build_base_cgu(packs: i64, object_path: String, split_dwarf: bool) -> BuildBaseCgu {
+fn build_base_cgu(packs: Vec[BuildCachePack], object_path: String, split_dwarf: bool) -> BuildBaseCgu {
     let index_path = object_path ++ ".digests"
     let parent = build_parent(index_path)
     let filename = if str_eq(parent, "") { index_path } else { build_tail(index_path, str_len(parent) + 1) }
     let mut i = 0
-    while i < svec_len(packs) {
-        let pack = build_open_pack(svec_get(packs, i))
+    while i < packs.len() {
+        let pack = packs.get(i) orelse { break }
         let record = build_pack_find(pack, index_path, true)
         if record != 0 {
             let text = build_byte_text(record, 0, build_bytes_len(record))
@@ -375,7 +419,6 @@ fn build_base_cgu(packs: i64, object_path: String, split_dwarf: bool) -> BuildBa
                 let debug = if split_dwarf { build_pack_find(pack, object_path ++ ".dwo", true) } else { 0 }
                 if object != 0 && build_bytes_len(object) > 0 && str_eq(build_blake3(object), svec_get(digests, 1)) &&
                     (!split_dwarf || (debug != 0 && str_eq(build_blake3(debug), svec_get(digests, 2)))) {
-                    build_close_pack(pack)
                     return BuildBaseCgu { object: object, debug: debug, digests: digests, index: record }
                 }
                 build_bytes_drop(object)
@@ -383,15 +426,14 @@ fn build_base_cgu(packs: i64, object_path: String, split_dwarf: bool) -> BuildBa
             }
             build_bytes_drop(record)
         }
-        build_close_pack(pack)
         i += 1
     }
     return BuildBaseCgu { object: 0, debug: 0, digests: 0, index: 0 }
 }
 
-fn build_hydrate_cgu(zones: BuildCacheZones, relative: String, split_dwarf: bool) -> String {
+fn build_hydrate_cgu(zones: BuildCacheZones, packs: Vec[BuildCachePack], relative: String, split_dwarf: bool) -> String {
     if !build_shareable_path(relative) || !build_ends(relative, ".o") { return "invalid CGU cache path" }
-    let entry = build_base_cgu(build_base_packs(zones), relative, split_dwarf)
+    let entry = build_base_cgu(packs, relative, split_dwarf)
     if entry.object == 0 { return "CGU absent from verified base packs" }
     let path = build_path(zones.hot_exec, relative)
     let mut error = build_publish_bytes(path, entry.object, false, 420)

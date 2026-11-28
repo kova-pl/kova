@@ -28,7 +28,7 @@ extern "c" fn link(source: String, destination: String) -> i32
 extern "c" fn FlushFileBuffers(file: i64) -> i32
 
 @cfg(target_os: "windows")
-extern "c" fn CreateHardLinkW(destination: *u8, source: *u8, attributes: *u8) -> i32
+extern "c" fn CreateHardLinkW(destination: *u8, source: *u8, attributes: i64) -> i32
 
 @cfg(target_os: "linux")
 fn build_sync_file(file: i64) -> bool { return unsafe { fsync(file as i32) } == 0 }
@@ -54,11 +54,107 @@ fn build_link_file(source: String, destination: String) -> bool {
     let from = build_wide_path(source)
     let to = build_wide_path(destination)
     let ok = from != 0 && to != 0 && unsafe {
-        CreateHardLinkW(keel_bytes_data(to) as *u8, keel_bytes_data(from) as *u8, 0 as *u8)
+        CreateHardLinkW(keel_bytes_data(to) as *u8, keel_bytes_data(from) as *u8, 0)
     } != 0
     build_bytes_drop(from)
     build_bytes_drop(to)
     return ok
+}
+
+extern "c" fn lseek(file: i32, offset: i64, whence: i32) -> i64
+extern "c" fn mmap(address: i64, length: u64, protect: i32, flags: i32, file: i32, offset: i64) -> i64
+extern "c" fn munmap(address: i64, length: u64) -> i32
+extern "c" fn memmove(destination: i64, source: i64, length: u64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn GetFileSizeEx(file: i64, size: *mut u8) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn CreateFileMappingW(file: i64, attributes: i64, protect: u32, high: u32, low: u32, name: i64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn MapViewOfFile(mapping: i64, access: u32, high: u32, low: u32, length: u64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn UnmapViewOfFile(address: i64) -> i32
+
+struct BuildFileMapping { address: i64, size: i64 }
+
+@cfg(target_os: "linux")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let size = unsafe { lseek(file as i32, 0, 2) } // SEEK_END
+    if size > 0 && size <= limit {
+        let address = unsafe { mmap(0, size as u64, 1, 1, file as i32, 0) } // PROT_READ, MAP_SHARED
+        if address != -1 { return BuildFileMapping { address: address, size: size } }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "macos")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let size = unsafe { lseek(file as i32, 0, 2) } // SEEK_END
+    if size > 0 && size <= limit {
+        let address = unsafe { mmap(0, size as u64, 1, 1, file as i32, 0) } // PROT_READ, MAP_SHARED
+        if address != -1 { return BuildFileMapping { address: address, size: size } }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "windows")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let buffer = unsafe { keel_bytes_create_owned(8) }
+    if buffer == 0 { return BuildFileMapping { address: 0, size: 0 } }
+    let size = if unsafe { GetFileSizeEx(file, keel_bytes_data(buffer)) } != 0 {
+        unsafe { ptr_load[i64](build_bytes_address(buffer), 0) }
+    } else { 0 }
+    build_bytes_drop(buffer)
+    if size > 0 && size <= limit {
+        let mapping = unsafe { CreateFileMappingW(file, 0, 2, 0, 0, 0) } // PAGE_READONLY
+        if mapping != 0 {
+            let address = unsafe { MapViewOfFile(mapping, 4, 0, 0, size as u64) } // FILE_MAP_READ
+            let _closed = unsafe { keel_host_close(mapping) }
+            if address != 0 { return BuildFileMapping { address: address, size: size } }
+        }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+fn build_map_file(path: String, limit: i64) -> BuildFileMapping {
+    if build_file_stat(path).kind == 1 {
+        let file = unsafe { keel_host_open(path, 1, 0) }
+        if file >= 0 {
+            let mapped = build_map_file_handle(file, limit)
+            let _closed = unsafe { keel_host_close(file) }
+            return mapped
+        }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "linux")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { munmap(file.address, file.size as u64) } }
+}
+
+@cfg(target_os: "macos")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { munmap(file.address, file.size as u64) } }
+}
+
+@cfg(target_os: "windows")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { UnmapViewOfFile(file.address) } }
+}
+
+fn build_mapped_slice(file: BuildFileMapping, offset: i64, size: i64) -> i64 {
+    let data = unsafe { keel_bytes_create_owned(size) }
+    if data != 0 && size > 0 {
+        unsafe {
+            let _copied = memmove(build_bytes_address(data), file.address + offset, size as u64)
+            keel_bytes_commit(data, size)
+        }
+    }
+    return data
 }
 
 const BUILD_IO_BLOCK: i64 = 4194304
