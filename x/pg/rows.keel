@@ -1,0 +1,251 @@
+//! Owned text results and column metadata.
+
+package x.pg
+
+import types
+import storage
+import wire
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+
+struct PgColumn {
+    name: PgOwnedText,
+    oid: u32,
+}
+
+// PgRow and returned strings borrow this result. Destroy the owner after
+// their last use. get_bytes returns a separate buffer owned by its caller.
+pub struct PgRows {
+    columns: Vec[PgColumn],
+    cells: Vec[Option[PgOwnedText]],
+    count: i64,
+    tag: Option[PgOwnedText],
+}
+
+pub struct PgRow {
+    rows: PgRows,
+    index: i64,
+}
+
+impl PgRows {
+    fn create() -> Result[PgRows, PgError] {
+        let columns = try pg_vec[PgColumn](0)
+        let cells = pg_vec[Option[PgOwnedText]](0) catch |error| {
+            columns.destroy()
+            return Err(error)
+        }
+        return Ok(PgRows { columns: columns, cells: cells, count: 0, tag: None })
+    }
+
+    pub fn row_count(self) -> i64 { return self.count }
+    pub fn col_count(self) -> i64 { return self.columns.len() }
+
+    pub fn col_name(self, index: i64) -> Option[String] {
+        let column = self.columns.get(index) orelse { return None }
+        return Some(column.name.text)
+    }
+
+    pub fn col_oid(self, col: i64) -> Option[u32] {
+        let column = self.columns.get(col) orelse { return None }
+        return Some(column.oid)
+    }
+
+    pub fn command_tag(self) -> String {
+        let tag = self.tag orelse { return "" }
+        return tag.text
+    }
+
+    fn copy_tag(self) -> Result[String, PgError] {
+        let tag = self.tag orelse { return Ok("") }
+        return tag.copy()
+    }
+
+    fn col_index(self, name: String) -> Option[i64] {
+        let mut i = 0
+        while i < self.col_count() {
+            if self.col_name(i) == Some(name) {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn row(self, index: i64) -> Option[PgRow] {
+        if index < 0 || index >= self.count { return None }
+        return Some(PgRow { rows: self, index: index })
+    }
+
+    pub fn iter_len(self) -> i64 { return self.count }
+
+    pub fn iter_get(self, index: i64) -> PgRow {
+        if index < 0 || index >= self.count {
+            assert_msg(false, "PgRows index out of bounds")
+            return PgRow { rows: self, index: 0 }
+        }
+        return PgRow { rows: self, index: index }
+    }
+
+    fn cell(self, row: i64, col: i64) -> Option[Option[PgOwnedText]] {
+        if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return None }
+        return self.cells.get(row * self.col_count() + col)
+    }
+
+    pub fn get(self, row: i64, col: i64) -> Option[String] { return self.get_str(row, col) }
+
+    pub fn get_str(self, row: i64, col: i64) -> Option[String] {
+        let value = (self.cell(row, col) orelse None) orelse { return None }
+        return Some(value.text)
+    }
+
+    pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
+        let text = self.get_str(row, col) orelse { return None }
+        let bytes = ByteString.from_str(text)
+        if bytes.len() < 2 || bytes.len() % 2 != 0 ||
+            bytes.at(0) != Some(92 as u8) || bytes.at(1) != Some(120 as u8) { return None }
+        let output = pg_bytes((bytes.len() - 2) / 2) catch |_| { return None }
+        pg_bytea_decode(bytes, output) catch |_| {
+            output.destroy()
+            return None
+        }
+        return Some(output)
+    }
+
+    pub fn get_i64(self, row: i64, col: i64) -> Option[i64] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_i64(text)
+    }
+
+    pub fn get_f64(self, row: i64, col: i64) -> Option[f64] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_f64(text)
+    }
+
+    pub fn get_bool(self, row: i64, col: i64) -> Option[bool] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_bool(text)
+    }
+
+    pub fn is_null(self, row: i64, col: i64) -> bool {
+        return match self.cell(row, col) {
+            Some(value) => value == None,
+            None => false,
+        }
+    }
+
+    fn clear(mut self) -> void {
+        let columns = self.columns
+        let cells = self.cells
+        while let Some(column) = columns.pop() { column.name.destroy() }
+        while let Some(cell) = cells.pop() {
+            if let Some(value) = cell { value.destroy() }
+        }
+        if let Some(tag) = self.tag { tag.destroy() }
+        self.count = 0
+        self.tag = None
+    }
+
+    pub fn destroy(self) -> void {
+        let columns = self.columns
+        let cells = self.cells
+        let mut rows = self
+        rows.clear()
+        columns.destroy()
+        cells.destroy()
+    }
+}
+
+impl PgRow {
+    pub fn get_str(self, col: i64) -> Option[String] { return self.rows.get_str(self.index, col) }
+    pub fn get_i64(self, col: i64) -> Option[i64] { return self.rows.get_i64(self.index, col) }
+    pub fn get_f64(self, col: i64) -> Option[f64] { return self.rows.get_f64(self.index, col) }
+    pub fn get_bool(self, col: i64) -> Option[bool] { return self.rows.get_bool(self.index, col) }
+    pub fn get_str_by_name(self, col_name: String) -> Option[String] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_str(col)
+    }
+    pub fn get_i64_by_name(self, col_name: String) -> Option[i64] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_i64(col)
+    }
+    pub fn get_f64_by_name(self, col_name: String) -> Option[f64] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_f64(col)
+    }
+    pub fn get_bool_by_name(self, col_name: String) -> Option[bool] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_bool(col)
+    }
+    pub fn is_null(self, col: i64) -> bool { return self.rows.is_null(self.index, col) }
+}
+
+fn pg_hex_digit(byte: u8) -> Option[u8] {
+    if byte >= 48 && byte <= 57 { return Some(byte - 48) }
+    if byte >= 65 && byte <= 70 { return Some(byte - 55) }
+    if byte >= 97 && byte <= 102 { return Some(byte - 87) }
+    return None
+}
+
+fn pg_bytea_decode(bytes: ByteString, output: ByteBuffer) -> Result[void, PgError] {
+    let invalid = pg_protocol("invalid hexadecimal bytea")
+    let mut i = 2
+    while i < bytes.len() {
+        let high = pg_hex_digit(bytes.at(i) orelse 0) orelse { return Err(invalid) }
+        let low = pg_hex_digit(bytes.at(i + 1) orelse 0) orelse { return Err(invalid) }
+        try pg_put(output, (high << 4) | low)
+        i += 2
+    }
+    return Ok(void)
+}
+
+fn pg_describe(input: ByteBuffer, columns: Option[Vec[PgColumn]]) -> Result[void, PgError] {
+    let count = (try pg_uint_at(input, 0, 2)) as i64
+    if count > 4096 { return Err(pg_limit()) }
+    let mut pos = 2
+    let mut i = 0
+    while i < count {
+        let end = try pg_cstring_end(input, pos)
+        let oid = try pg_uint_at(input, end + 7, 4)
+        let format = try pg_uint_at(input, end + 17, 2)
+        if format != 0 { return Err(pg_protocol("expected text column format")) }
+        if let Some(values) = columns {
+            let name = try pg_owned_text(input, pos, end)
+            pg_push(values, PgColumn { name: name, oid: oid }) catch |error| {
+                name.destroy()
+                return Err(error)
+            }
+        }
+        pos = end + 19
+        i += 1
+    }
+    if pos != input.len() { return Err(pg_protocol("invalid RowDescription size")) }
+    return Ok(void)
+}
+
+fn pg_data_row(input: ByteBuffer, rows: PgRows) -> Result[void, PgError] {
+    let count = (try pg_uint_at(input, 0, 2)) as i64
+    if count != rows.col_count() { return Err(pg_protocol("DataRow column count differs from RowDescription")) }
+    if count > 262144 - rows.cells.len() { return Err(pg_limit()) }
+    let mut pos = 2
+    let mut i = 0
+    while i < count {
+        let length = (try pg_uint_at(input, pos, 4)) as i32 as i64
+        pos += 4
+        if length == -1 {
+            try pg_push(rows.cells, None)
+        } else {
+            if length < 0 || length > input.len() - pos { return Err(pg_protocol("invalid DataRow column length")) }
+            let value = try pg_owned_text(input, pos, pos + length)
+            pg_push(rows.cells, Some(value)) catch |error| {
+                value.destroy()
+                return Err(error)
+            }
+            pos += length
+        }
+        i += 1
+    }
+    if pos != input.len() { return Err(pg_protocol("trailing bytes in DataRow")) }
+    return Ok(void)
+}

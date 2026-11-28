@@ -1,0 +1,50 @@
+//! Listen channels and asynchronous notification delivery.
+
+package x.pg
+
+import types
+import session
+import wire
+import storage
+import control
+import response
+
+import std.collections.{Vec}
+
+impl PgClient {
+    pub fn listen(self, channel: String) -> Result[void, PgError] { return self.identifier("LISTEN ", channel) }
+    pub fn unlisten(self, channel: String) -> Result[void, PgError] { return self.identifier("UNLISTEN ", channel) }
+
+    // Owns the returned vector and each notification in it. This drains
+    // messages already received by the driver without reading the socket.
+    pub fn drain_notifications(self) -> Vec[PgNotification] {
+        let conn = self.slot.acquire() catch |_| { return Vec[PgNotification].create() }
+        defer self.slot.release()
+        let mut state = conn.state.get()
+        let queue = state.notifications orelse { return Vec[PgNotification].create() }
+        state.notifications = None
+        conn.state.set(state)
+        return queue
+    }
+
+    pub fn wait_notification(self) -> Result[PgNotification, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let notice = conn.wait_notification() catch |error| {
+            conn.on_error(error)
+            return Err(error)
+        }
+        return Ok(notice)
+    }
+}
+
+impl PgConn {
+    fn wait_notification(self) -> Result[PgNotification, PgError] {
+        if let Some(notice) = self.pop_notification() { return Ok(notice) }
+        let mut reader = PgResponse.start(self)
+        let message = try reader.checked_message_with_notifications()
+        defer message.body.destroy()
+        if message.tag != 65 { return Err(pg_protocol("unexpected message while waiting for notification")) }
+        return pg_notification(message.body)
+    }
+}

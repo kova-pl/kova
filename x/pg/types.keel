@@ -2,13 +2,12 @@
 
 package x.pg
 
-import std.bytes.{Bytes, ByteBuffer}
-import std.collections.{Vec}
-import std.crypto.{random_bytes}
+import std.bytes.{ByteBuffer}
 import std.encoding.{ByteString}
 import std.json.{JsonCursor}
 import std.net.{NetErr}
 import std.tls.{TlsErr}
+import std.text.{starts_with}
 
 pub enum PgErrorKind {
     Network(NetErr),
@@ -30,6 +29,25 @@ pub struct PgError {
     pub message: String,
 }
 
+impl PgError {
+    pub fn is_deadlock(self) -> bool { return self.sqlstate == "40P01" }
+    pub fn is_serialization_failure(self) -> bool { return self.sqlstate == "40001" }
+    pub fn is_unique_violation(self) -> bool { return self.sqlstate == "23505" }
+
+    pub fn is_connection_lost(self) -> bool {
+        return match self.kind {
+            PgErrorKind.Network(_) => true,
+            PgErrorKind.Tls(_) => true,
+            PgErrorKind.Closed => true,
+            PgErrorKind.Server => starts_with(self.sqlstate, "08") ||
+                self.sqlstate == "57P01" || self.sqlstate == "57P02" || self.sqlstate == "57P03",
+            _ => false,
+        }
+    }
+
+    pub fn is_retryable(self) -> bool { return self.is_deadlock() || self.is_serialization_failure() }
+}
+
 pub enum PgTxStatus {
     Idle,
     InTransaction,
@@ -48,14 +66,10 @@ pub struct PgConfig {
     pub entropy: Option[PgEntropy],
 }
 
+extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
+
 fn pg_system_entropy(out: ByteBuffer) -> bool {
-    let bytes = random_bytes(32) catch |_| { return false }
-    defer bytes.destroy()
-    if bytes.len() != 32 {
-        return false
-    }
-    out.append_bytes(bytes) catch |_| { return false }
-    return true
+    return unsafe { keel_crypto_random_buffer(out.runtime_handle()) } == 0 && out.len() == 32
 }
 
 impl PgConfig {
@@ -100,117 +114,6 @@ fn pg_closed() -> PgError { return pg_error(PgErrorKind.Closed, "PostgreSQL conn
 pub struct PgBackendKey {
     pub process_id: u32,
     pub secret_key: u32,
-}
-
-// A view over one result set. Not `@unique`: `PgRow` carries a copy of these
-// views so rows can outlive the indexing expression, which a linear handle
-// cannot express. Destroy the owning `PgRows` once, after the last row use.
-pub struct PgRows {
-    names: Vec[String],
-    cells: Vec[Option[String]],
-    count: i64,
-    tag: String,
-}
-
-pub struct PgRow {
-    rows: PgRows,
-    index: i64,
-}
-
-impl PgRows {
-    pub fn row_count(self) -> i64 { return self.count }
-    pub fn col_count(self) -> i64 { return self.names.len() }
-    pub fn col_name(self, index: i64) -> Option[String] { return self.names.get(index) }
-    pub fn command_tag(self) -> String { return self.tag }
-
-    fn col_index(self, name: String) -> Option[i64] {
-        let mut i = 0
-        while i < self.names.len() {
-            if self.names.get(i) == Some(name) {
-                return Some(i)
-            }
-            i += 1
-        }
-        return None
-    }
-
-    pub fn row(self, index: i64) -> Option[PgRow] {
-        if index < 0 || index >= self.count { return None }
-        return Some(PgRow { rows: self, index: index })
-    }
-
-    pub fn iter_len(self) -> i64 { return self.count }
-
-    pub fn iter_get(self, index: i64) -> PgRow {
-        if index < 0 || index >= self.count {
-            assert_msg(false, "PgRows index out of bounds")
-            return PgRow { rows: self, index: 0 }
-        }
-        return PgRow { rows: self, index: index }
-    }
-
-    fn cell(self, row: i64, col: i64) -> Option[Option[String]] {
-        if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return None }
-        return self.cells.get(row * self.col_count() + col)
-    }
-
-    pub fn get_str(self, row: i64, col: i64) -> Option[String] {
-        return self.cell(row, col) orelse None
-    }
-
-    pub fn get_i64(self, row: i64, col: i64) -> Option[i64] {
-        let text = self.get_str(row, col) orelse { return None }
-        return pg_parse_i64(text)
-    }
-
-    pub fn get_f64(self, row: i64, col: i64) -> Option[f64] {
-        let text = self.get_str(row, col) orelse { return None }
-        return pg_parse_f64(text)
-    }
-
-    pub fn get_bool(self, row: i64, col: i64) -> Option[bool] {
-        let text = self.get_str(row, col) orelse { return None }
-        return pg_parse_bool(text)
-    }
-
-    pub fn is_null(self, row: i64, col: i64) -> bool {
-        return match self.cell(row, col) {
-            Some(value) => value == None,
-            None => false,
-        }
-    }
-
-    // A PgRow borrows these arrays. Destroy the PgRows after its last use.
-    pub fn destroy(self) -> void {
-        let names = self.names
-        let cells = self.cells
-        names.destroy()
-        cells.destroy()
-    }
-}
-
-impl PgRow {
-    pub fn get_str(self, col: i64) -> Option[String] { return self.rows.get_str(self.index, col) }
-    pub fn get_i64(self, col: i64) -> Option[i64] { return self.rows.get_i64(self.index, col) }
-    pub fn get_f64(self, col: i64) -> Option[f64] { return self.rows.get_f64(self.index, col) }
-    pub fn get_bool(self, col: i64) -> Option[bool] { return self.rows.get_bool(self.index, col) }
-    pub fn get_str_by_name(self, col_name: String) -> Option[String] {
-        let col = self.rows.col_index(col_name) orelse { return None }
-        return self.get_str(col)
-    }
-    pub fn get_i64_by_name(self, col_name: String) -> Option[i64] {
-        let col = self.rows.col_index(col_name) orelse { return None }
-        return self.get_i64(col)
-    }
-    pub fn get_f64_by_name(self, col_name: String) -> Option[f64] {
-        let col = self.rows.col_index(col_name) orelse { return None }
-        return self.get_f64(col)
-    }
-    pub fn get_bool_by_name(self, col_name: String) -> Option[bool] {
-        let col = self.rows.col_index(col_name) orelse { return None }
-        return self.get_bool(col)
-    }
-    pub fn is_null(self, col: i64) -> bool { return self.rows.is_null(self.index, col) }
 }
 
 fn pg_parse_i64(text: String) -> Option[i64] {

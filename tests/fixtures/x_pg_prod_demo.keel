@@ -1,0 +1,582 @@
+//! Loopback PostgreSQL v3 production API and leak regression fixture.
+
+import x.pg
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.fmt.{fmt_i64}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn fcntl(fd: i32, op: i32) -> i32
+
+const PREPARED_SQL: String = "SELECT $5::bytea WHERE $1::bool AND $2::bigint <> $3::float8 AND $4::text <> '' AND $6::json IS NOT NULL AND $7::text IS NULL"
+const COPY_INPUT: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+fn require(condition: bool, message: String) -> void { assert_msg(condition, message) }
+
+fn buf(text: String) -> ByteBuffer {
+    let result = Bytes.from_str(text) catch |_| { assert(false); return buf("") }
+    return result
+}
+fn put(out: ByteBuffer, value: u8) -> void {
+    out.push_byte(value) catch |_| { assert(false) }
+}
+fn word(out: ByteBuffer, value: u32, mut width: i64) -> void {
+    while width > 0 {
+        width -= 1
+        put(out, (value >> (width * 8) as u32) as u8)
+    }
+}
+fn append(out: ByteBuffer, text: String) -> void {
+    out.append_str(text) catch |_| { assert(false) }
+}
+fn cstr(out: ByteBuffer, text: String) -> void {
+    append(out, text)
+    put(out, 0)
+}
+
+fn read_uint(data: ByteBuffer, start: i64, width: i64) -> u32 {
+    let mut value: u32 = 0
+    for i in start..start + width {
+        let byte = data.at(i) orelse { assert(false); return 0 }
+        value = (value << 8) | byte as u32
+    }
+    return value
+}
+fn frame(out: ByteBuffer, tag: u8, body: ByteBuffer) -> void {
+    put(out, tag)
+    word(out, (body.len() + 4) as u32, 4)
+    out.append_bytes(body) catch |_| { assert(false) }
+}
+
+fn send(peer: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
+    let mut i = 0
+    while i < out.len() {
+        let data = out.slice(i, out.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer data.destroy()
+        let sent = try peer.send_bytes(data)
+        if sent <= 0 { return Err(NetErr.IoFailed) }
+        i += sent
+    }
+    return Ok(void)
+}
+
+fn read(peer: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
+    let out = buf("")
+    while out.len() < count {
+        let part = try peer.recv_bytes(count - out.len())
+        defer part.destroy()
+        if part.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(part) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(out)
+}
+fn front(peer: TcpStream, tag: u8) -> Result[ByteBuffer, NetErr] {
+    let header = try read(peer, 5)
+    let actual = header.at(0) orelse 0
+    let body = try read(peer, read_uint(header, 1, 4) as i64 - 4)
+    if actual != tag && (actual == 88 || actual == 102) { return Err(NetErr.IoFailed) }
+    require(actual == tag, "frontend message tag")
+    return Ok(body)
+}
+fn expect(peer: TcpStream, tag: u8, expected: ByteBuffer) -> Result[void, NetErr] {
+    let body = try front(peer, tag)
+    require(body.eq(expected), "frontend message payload")
+    return Ok(void)
+}
+fn expect_sql(peer: TcpStream, sql: String) -> Result[void, NetErr] {
+    let body = buf(sql)
+    put(body, 0)
+    return expect(peer, 81, body)
+}
+
+fn startup(peer: TcpStream) -> Result[void, NetErr] {
+    let length = read_uint(try read(peer, 4), 0, 4) as i64
+    let payload = try read(peer, length - 4)
+    require(read_uint(payload, 0, 4) == 196608, "startup version 3.0")
+    let out = buf("")
+    let body = buf("")
+    word(body, 0, 4)
+    frame(out, 82, body)
+    body.clear()
+    cstr(body, "server_version"); cstr(body, "17.0")
+    frame(out, 83, body)
+    body.clear()
+    word(body, 42, 4); word(body, 0xff102030, 4)
+    frame(out, 75, body)
+    frame(out, 90, buf("I"))
+    return send(peer, out)
+}
+fn command(out: ByteBuffer, tag: String) -> void {
+    let body = buf(tag)
+    put(body, 0)
+    frame(out, 67, body)
+}
+fn column(out: ByteBuffer, name: String, oid: u32) -> void {
+    let body = buf("")
+    word(body, 1, 2)
+    cstr(body, name)
+    word(body, 0, 4); word(body, 0, 2); word(body, oid, 4)
+    word(body, 65535, 2); word(body, 0xffffffff, 4); word(body, 0, 2)
+    frame(out, 84, body)
+}
+fn row(out: ByteBuffer, name: String, oid: u32, value: String) -> void {
+    column(out, name, oid)
+    let body = buf("")
+    word(body, 1, 2); word(body, value.len as u32, 4); append(body, value)
+    frame(out, 68, body)
+    command(out, "SELECT 1")
+}
+fn notice(out: ByteBuffer, payload: String) -> void {
+    let body = buf("")
+    word(body, 42, 4); cstr(body, "a\"b"); cstr(body, payload)
+    frame(out, 65, body)
+}
+fn complete(peer: TcpStream, sql: String, tag: String, status: String) -> Result[void, NetErr] {
+    try expect_sql(peer, sql)
+    let out = buf("")
+    command(out, tag)
+    frame(out, 90, buf(status))
+    return send(peer, out)
+}
+
+fn prepare(peer: TcpStream, name: String, sql: String, typed: bool) -> Result[String, NetErr] {
+    let body = buf("")
+    let parse = try front(peer, 80)
+    let end = parse.index_of_byte(0, 0) orelse { return Err(NetErr.IoFailed) }
+    let name_bytes = parse.slice(0, end) catch |_| { return Err(NetErr.OutOfMemory) }
+    let actual = name_bytes.to_str() catch |_| { return Err(NetErr.IoFailed) }
+    require(actual != "" && (name == "" || name == actual), "prepared name")
+    cstr(body, actual); cstr(body, sql); word(body, 0, 2)
+    require(parse.eq(body), "Parse payload")
+    body.clear()
+    put(body, 83); cstr(body, actual)
+    try expect(peer, 68, body)
+    try expect(peer, 83, buf(""))
+    let out = buf("")
+    frame(out, 49, buf(""))
+    body.clear()
+    word(body, if typed { 7 } else { 0 }, 2)
+    if typed {
+        word(body, 16, 4); word(body, 20, 4); word(body, 701, 4); word(body, 25, 4)
+        word(body, 17, 4); word(body, 114, 4); word(body, 25, 4)
+    }
+    frame(out, 116, body)
+    if typed { column(out, "data", 17) } else { frame(out, 110, buf("")) }
+    frame(out, 90, buf("I"))
+    try send(peer, out)
+    return Ok(actual)
+}
+fn target(peer: TcpStream, tag: u8, name: String) -> Result[void, NetErr] {
+    let body = buf("")
+    put(body, 83)
+    cstr(body, name)
+    try expect(peer, tag, body)
+    try expect(peer, 83, buf(""))
+    let out = buf("")
+    frame(out, 51, buf(""))
+    frame(out, 90, buf("I"))
+    return send(peer, out)
+}
+fn bind_value(body: ByteBuffer, value: String) -> void {
+    word(body, value.len as u32, 4)
+    append(body, value)
+}
+fn expect_execute(peer: TcpStream, body: ByteBuffer) -> Result[void, NetErr] {
+    try expect(peer, 66, body)
+    body.clear()
+    put(body, 80); put(body, 0)
+    try expect(peer, 68, body)
+    body.clear()
+    put(body, 0); word(body, 0, 4)
+    return expect(peer, 69, body)
+}
+
+fn prepared_peer(peer: TcpStream) -> Result[void, NetErr] {
+    let _named = try prepare(peer, "example", PREPARED_SQL, true)
+    let body = buf("")
+    put(body, 0); cstr(body, "example"); word(body, 0, 2); word(body, 7, 2)
+    bind_value(body, "true"); bind_value(body, "-9223372036854775808"); bind_value(body, "3.125")
+    bind_value(body, "text"); bind_value(body, "\\x00ff"); bind_value(body, "{\"value\":3}")
+    word(body, 0xffffffff, 4); word(body, 0, 2)
+    try expect_execute(peer, body)
+    try expect(peer, 83, buf(""))
+    let out = buf("")
+    frame(out, 50, buf(""))
+    row(out, "data", 17, "\\x00ff")
+    frame(out, 90, buf("I"))
+    try send(peer, out)
+    try target(peer, 67, "example")
+    let cached = try prepare(peer, "", "SELECT 9", false)
+    try target(peer, 67, cached)
+    let fresh = try prepare(peer, "", "SELECT 9", false)
+    require(fresh != cached, "cache allocates a fresh statement after clear")
+    return Ok(void)
+}
+
+fn batch_query(peer: TcpStream, sql: String, value: Option[String]) -> Result[void, NetErr] {
+    let body = buf("")
+    put(body, 0); cstr(body, sql); word(body, 0, 2)
+    try expect(peer, 80, body)
+    body.clear()
+    word(body, 0, 4)
+    word(body, if value == None { 0 } else { 1 }, 2)
+    if let Some(text) = value { bind_value(body, text) }
+    word(body, 0, 2)
+    return expect_execute(peer, body)
+}
+
+fn batch_peer(peer: TcpStream) -> Result[void, NetErr] {
+    try batch_query(peer, "SELECT $1::int8", Some("7"))
+    try batch_query(peer, "SELECT $1::int8", Some("invalid"))
+    try batch_query(peer, "SELECT 9", None)
+    try expect(peer, 83, buf(""))
+    let out = buf("")
+    frame(out, 49, buf("")); frame(out, 50, buf(""))
+    row(out, "v", 20, "7")
+    frame(out, 49, buf(""))
+    reject(out, "22P02")
+    frame(out, 90, buf("I"))
+    return send(peer, out)
+}
+
+fn reject(out: ByteBuffer, code: String) -> void {
+    let body = buf("C")
+    cstr(body, code); put(body, 77); cstr(body, "rejected"); put(body, 0)
+    frame(out, 69, body)
+}
+
+fn async_peer(peer: TcpStream) -> Result[void, NetErr] {
+    try expect_sql(peer, "LISTEN \"a\"\"b\"")
+    let out = buf("")
+    command(out, "LISTEN")
+    notice(out, "queued")
+    frame(out, 90, buf("I"))
+    notice(out, "socket")
+    try send(peer, out)
+    try expect_sql(peer, "SELECT 1")
+    out.clear()
+    notice(out, "drain")
+    row(out, "?column?", 23, "1")
+    frame(out, 90, buf("I"))
+    try send(peer, out)
+    return complete(peer, "UNLISTEN \"a\"\"b\"", "UNLISTEN", "I")
+}
+
+fn copy_peer(peer: TcpStream) -> Result[void, NetErr] {
+    let format = buf("")
+    put(format, 0); word(format, 1, 2); word(format, 0, 2)
+    let out = buf("")
+    try expect_sql(peer, "COPY logs FROM STDIN")
+    frame(out, 71, format)
+    try send(peer, out)
+    try expect(peer, 100, buf(COPY_INPUT))
+    try expect(peer, 100, buf("another\n"))
+    try expect(peer, 99, buf(""))
+    out.clear()
+    command(out, "COPY 2"); frame(out, 90, buf("I"))
+    try send(peer, out)
+    try expect_sql(peer, "COPY logs TO STDOUT")
+    out.clear()
+    frame(out, 72, format)
+    frame(out, 100, buf(COPY_INPUT)); frame(out, 100, buf("another\n"))
+    frame(out, 99, buf("")); command(out, "COPY 2"); frame(out, 90, buf("I"))
+    return send(peer, out)
+}
+
+fn script(peer: TcpStream, plan: i64) -> Result[void, NetErr] {
+    if plan == 3 {
+        let request = try read(peer, 16)
+        require(read_uint(request, 0, 4) == 16 && read_uint(request, 4, 4) == 80877102 &&
+            read_uint(request, 8, 4) == 42 && read_uint(request, 12, 4) == 0xff102030, "v3 CancelRequest fields")
+        return Ok(void)
+    }
+    try startup(peer)
+    if plan == 1 {
+        try prepared_peer(peer)
+        try batch_peer(peer)
+        try complete(peer, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "BEGIN", "T")
+        try complete(peer, "SAVEPOINT \"a\"\"b\"", "SAVEPOINT", "T")
+        try complete(peer, "SAVEPOINT \"nested\"", "SAVEPOINT", "T")
+        try complete(peer, "ROLLBACK TO SAVEPOINT \"nested\"", "ROLLBACK", "T")
+        try complete(peer, "RELEASE SAVEPOINT \"a\"\"b\"", "RELEASE", "T")
+        try expect_sql(peer, "SELECT rejected")
+        let out = buf("")
+        reject(out, "40001"); frame(out, 90, buf("E"))
+        try send(peer, out)
+        try complete(peer, "ROLLBACK", "ROLLBACK", "I")
+        try complete(peer, "DISCARD ALL", "DISCARD ALL", "I")
+        try async_peer(peer)
+        try copy_peer(peer)
+    }
+    return expect(peer, 88, buf(""))
+}
+fn signal(channel: Channel, value: i64) -> void { channel.send(value) catch |_| { assert(false) } }
+fn receive(channel: Channel) -> i64 {
+    let value = channel.recv() catch |_| { assert(false); return 0 }
+    return value
+}
+
+fn serve(listener: TcpListener, plans: Channel, done: Channel) -> void {
+    while true {
+        let plan = receive(plans)
+        if plan == 0 { return }
+        let mut peer = listener.accept() catch |_| { assert(false); return }
+        let scratch = ArenaMgr.create(262144)
+        let ok = with (mem: scratch) { script(peer, plan).is_ok() }
+        scratch.destroy()
+        peer.close()
+        signal(done, if ok { 1 } else { 0 })
+    }
+}
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+    fds: i64,
+}
+
+impl Audit {
+    fn snapshot() -> Audit {
+        let mut fds = 0
+        for i in 0..1024 {
+            if unsafe { fcntl(i as i32, 1) } >= 0 { fds += 1 }
+        }
+        return Audit { bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() }, fds: fds }
+    }
+
+    fn unchanged(self) -> void {
+        let now = Audit.snapshot()
+        require(now.bytes == self.bytes, "live_bytes_delta == 0")
+        require(now.handles == self.handles, "live_handles_delta == 0")
+        require(now.fds == self.fds, "fd_delta == 0")
+    }
+}
+
+struct Inputs {
+    typed: Vec[PgParam],
+    text: Vec[Option[String]],
+    chunks: Vec[ByteBuffer],
+    binary: ByteBuffer,
+}
+
+fn inputs() -> Inputs {
+    let binary = buf("")
+    put(binary, 0); put(binary, 255)
+    let typed = Vec[PgParam].with_capacity(7)
+    typed.push(PgParam.Bool(true)); typed.push(PgParam.Int(-9223372036854775807 - 1)); typed.push(PgParam.Float(3.125))
+    typed.push(PgParam.Text("text")); typed.push(PgParam.Bytea(binary)); typed.push(PgParam.Json("{\"value\":3}"))
+    typed.push(PgParam.Null)
+    let text = Vec[Option[String]].with_capacity(1)
+    text.push(Some("invalid"))
+    let chunks = Vec[ByteBuffer].with_capacity(2)
+    chunks.push(buf(COPY_INPUT)); chunks.push(buf("another\n"))
+    return Inputs { typed: typed, text: text, chunks: chunks, binary: binary }
+}
+
+fn destroy_inputs(values: Inputs) -> void {
+    let typed = values.typed
+    let text = values.text
+    let chunks = values.chunks
+    let binary = values.binary
+    typed.destroy(); text.destroy()
+    while let Some(chunk) = chunks.pop() { chunk.destroy() }
+    chunks.destroy(); binary.destroy()
+}
+
+fn check_rows(rows: PgRows, binary: ByteBuffer) -> Result[void, PgError] {
+    require(rows.col_oid(0) == Some(17 as u32) && rows.row_count() == 1, "bytea metadata")
+    let actual = rows.get_bytes(0, 0) orelse {
+        return Err(PgError { kind: PgErrorKind.OutOfMemory, sqlstate: "", message: "bytea allocation failed" })
+    }
+    defer actual.destroy()
+    require(binary.eq(actual), "owned bytea decode")
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let used = arena.used()
+    with (mem: arena) {
+        for _i in 0..300 {
+            require(rows.col_name(0) == Some("data") && rows.get_str(0, 0) == Some("\\x00ff"), "cached text")
+        }
+    }
+    require(arena.used() == used, "reading cached text has zero arena growth")
+    return Ok(void)
+}
+
+fn check_batch(client: PgClient, invalid: Vec[Option[String]]) -> Result[void, PgError] {
+    let batch = try PgBatch.create()
+    defer batch.destroy()
+    let input = Vec[PgParam].try_owned_with_capacity(1) orelse {
+        return Err(PgError { kind: PgErrorKind.OutOfMemory, sqlstate: "", message: "batch input allocation failed" })
+    }
+    defer input.destroy()
+    input.push(PgParam.Int(7))
+    try batch.queue_typed("SELECT $1::int8", input)
+    try batch.queue_params("SELECT $1::int8", invalid)
+    try batch.queue("SELECT 9")
+    let result = try client.send_batch(batch)
+    defer result.destroy()
+    require(result.len() == 3, "one batch item per query")
+    require(match result.get(0) { Some(PgBatchItem.Rows(rows)) => rows.get_i64(0, 0) == Some(7), _ => false }, "batch first result")
+    require(match result.get(1) { Some(PgBatchItem.Rejected(error)) => error.sqlstate == "22P02", _ => false }, "batch actual server error")
+    require(match result.get(2) { Some(PgBatchItem.Skipped) => true, _ => false }, "batch skipped after error")
+    require(client.is_open() && client.transaction_status() == PgTxStatus.Idle, "batch synchronization")
+    return Ok(void)
+}
+
+fn check_async(client: PgClient) -> Result[void, PgError] {
+    try client.listen("a\"b")
+    let first = try client.wait_notification()
+    defer first.destroy()
+    let second = try client.wait_notification()
+    defer second.destroy()
+    require(first.process_id == 42 && first.channel == "a\"b" && first.payload == "queued" &&
+        second.payload == "socket", "queued and incoming notifications")
+    try client.ping()
+    let drained = client.drain_notifications()
+    defer drained.destroy()
+    require(drained.len() == 1, "drained queue count")
+    let n = drained.get(0) orelse { assert(false); return Ok(void) }
+    defer n.destroy()
+    require(n.payload == "drain", "drained notification payload")
+    return client.unlisten("a\"b")
+}
+fn config() -> PgConfig { return PgConfig.create("demo", "demo", "") }
+
+fn copy_matches(output: Vec[ByteBuffer], input: Vec[ByteBuffer], index: i64) -> bool {
+    let actual = output.get(index) orelse { return false }
+    let expected = input.get(index) orelse { return false }
+    return actual.eq(expected)
+}
+
+fn exercise(port: i64, values: Inputs) -> Result[PgStmt, PgError] {
+    let client = try PgClient.connect("127.0.0.1", port, config())
+    defer { client.close() catch |_| {} }
+    let stmt = try client.prepare("example", PREPARED_SQL)
+    let rows = try stmt.query_typed(values.typed)
+    defer rows.destroy()
+    try check_rows(rows, values.binary)
+    try stmt.close()
+    let _cached = try client.prepare_cached("SELECT 9")
+    let hit = try client.prepare_cached("SELECT 9")
+    try client.clear_statement_cache()
+    require(match hit.exec_typed(values.typed) { Err(error) => error.kind == PgErrorKind.Closed, Ok(_) => false }, "cache hit invalidated")
+    let cache = try client.prepare_cached("SELECT 9")
+    try check_batch(client, values.text)
+    try client.begin_tx(PgTxOptions { isolation: PgIsolationLevel.Serializable, read_only: true, deferrable: true })
+    try client.savepoint("a\"b"); try client.savepoint("nested")
+    try client.rollback_to("nested"); try client.release_savepoint("a\"b")
+    require(client.transaction_status() == PgTxStatus.InTransaction, "transaction status before reset")
+    client.exec("SELECT rejected") catch |error| {
+        if error.kind == PgErrorKind.OutOfMemory { return Err(error) }
+        require(error.is_serialization_failure() && error.is_retryable(), "serialization failure classification")
+        ""
+    }
+    require(client.transaction_status() == PgTxStatus.FailedTransaction, "failed transaction status")
+    try client.reset_session()
+    require(match cache.exec_typed(values.typed) { Err(error) => error.kind == PgErrorKind.Closed, Ok(_) => false },
+        "DISCARD ALL invalidates cached statement handles")
+    require(client.transaction_status() == PgTxStatus.Idle, "transaction status after reset")
+    try check_async(client)
+    require(try client.copy_from("COPY logs FROM STDIN", values.chunks) == "COPY 2", "COPY IN tag")
+    let output = try client.copy_to("COPY logs TO STDOUT")
+    defer {
+        while let Some(chunk) = output.pop() { chunk.destroy() }
+        output.destroy()
+    }
+    require(output.len() == 2, "COPY OUT chunk count")
+    require(copy_matches(output, values.chunks, 0) && copy_matches(output, values.chunks, 1), "COPY OUT bytes")
+    try client.close()
+    require(!client.is_open() && match client.ping() { Err(e) => e.kind == PgErrorKind.Closed, Ok(_) => false },
+        "closed client copy returns Closed")
+    return Ok(cache)
+}
+
+fn lifecycle(port: i64, plans: Channel, done: Channel, stale: PgStmt, values: Inputs) -> void {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let before = arena.used()
+    let audit = Audit.snapshot()
+    with (mem: arena) {
+        for _i in 0..1100 {
+            signal(plans, 2)
+            let client = PgClient.connect("127.0.0.1", port, config()) catch |_| { assert(false); return }
+            require(client.is_open(), "new session is live")
+            require(match stale.exec_typed(values.typed) { Err(error) => error.kind == PgErrorKind.Closed, Ok(_) => false },
+                "statement generation stays closed while a new session is open")
+            client.close() catch |_| { assert(false) }
+            require(!client.is_open() && receive(done) == 1, "reclaimed session")
+        }
+    }
+    require(arena.used() == before, "1,100 lifetimes leave 64 KiB arena untouched")
+    audit.unchanged()
+}
+
+fn oom_sweep(port: i64, plans: Channel, done: Channel, values: Inputs) -> void {
+    let audit = Audit.snapshot()
+    let mut i = 0
+    while i < 8192 {
+        let scratch = ArenaMgr.create(65536)
+        signal(plans, 1)
+        unsafe { keel_rt_audit_oom_arm(i) }
+        let kind: Option[PgErrorKind] = with (mem: scratch) {
+            match exercise(port, values) { Ok(_) => None, Err(error) => Some(error.kind) }
+        }
+        let hits = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        scratch.destroy()
+        let complete = receive(done)
+        audit.unchanged()
+        if hits == 0 {
+            require(kind == None && complete == 1 && i > 0, "sweep reached successful end of all allocation points")
+            println("OOM allocation points exercised = " ++ fmt_i64(i))
+            return
+        }
+        if hits != 1 || kind != Some(PgErrorKind.OutOfMemory) {
+            println("OOM sweep mismatch at allocation " ++ fmt_i64(i))
+            assert_msg(false, "every injected allocation failure returned OutOfMemory")
+        }
+        i += 1
+    }
+    assert_msg(false, "OOM sweep did not terminate")
+}
+
+fn main() -> i64 {
+    let dsn = PgConfig.from_dsn("postgresql://alice:%40p%20@[::1]:5433/db%2Fone?sslmode=verify-full&application_name=prod") catch |_| { assert(false); return 1 }
+    require(dsn.host == "::1" && dsn.port == 5433 && dsn.config.user == "alice" && dsn.config.password == "@p " &&
+        dsn.config.database == "db/one" && dsn.sslmode == "verify-full" && dsn.config.application_name == "prod", "URL DSN")
+    let keyword = PgConfig.from_dsn("host=localhost port=5434 user=demo password='a b' dbname=other sslmode=disable application_name=keel\\ prod") catch |_| { assert(false); return 1 }
+    require(keyword.port == 5434 && keyword.config.password == "a b" && keyword.config.database == "other" &&
+        keyword.config.application_name == "keel prod" && keyword.sslmode == "disable", "keyword DSN")
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { assert(false); return 1 }
+    defer listener.close()
+    let plans = Channel.create(1)
+    let done = Channel.create(1)
+    defer plans.destroy(); defer done.destroy()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    mgr.spawn(move || { serve(listener, plans, done) }) catch |_| { assert(false) }
+    let values = inputs()
+    defer destroy_inputs(values)
+    signal(plans, 1)
+    let stale = exercise(listener.port, values) catch |error| { println(error.message); assert(false); return 1 }
+    require(receive(done) == 1, "complete scripted protocol")
+    let cancel_audit = Audit.snapshot()
+    signal(plans, 3)
+    cancel_query("127.0.0.1", listener.port, PgBackendKey { process_id: 42, secret_key: 0xff102030 }) catch |e| { println(e.message); assert(false) }
+    require(receive(done) == 1, "cancel connection released")
+    cancel_audit.unchanged()
+    lifecycle(listener.port, plans, done, stale, values)
+    oom_sweep(listener.port, plans, done, values)
+    signal(plans, 0)
+    require(mgr.join(monotonic_now_ns() + 5000000000), "scripted server joined")
+    println("x.pg production PASS, live_bytes_delta=0 live_handles_delta=0 fd_delta=0")
+    return 0
+}

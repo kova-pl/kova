@@ -1,0 +1,136 @@
+//! Extended-query pipelines with one synchronization boundary.
+
+package x.pg
+
+import types
+import wire
+import storage
+import rows
+import session
+import commands
+import response
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.task.{monotonic_now_ns}
+
+const PG_BATCH_LIMIT: i64 = 1024
+
+// Queue methods copy the encoded command. The batch can be reused after
+// send_batch and owns its memory independently of all input parameters.
+pub struct PgBatch {
+    frames: ByteBuffer,
+}
+
+impl PgBatch {
+    pub fn create() -> Result[PgBatch, PgError] {
+        let frames = try pg_bytes(128)
+        pg_uint(frames, 0, 4) catch |error| {
+            frames.destroy()
+            return Err(error)
+        }
+        return Ok(PgBatch { frames: frames })
+    }
+
+    pub fn queue(self, sql: String) -> Result[void, PgError] {
+        return self.enqueue(sql, PgBindings.Empty)
+    }
+
+    pub fn queue_params(self, sql: String, params: Vec[Option[String]]) -> Result[void, PgError] {
+        return self.enqueue(sql, PgBindings.Text(params))
+    }
+
+    pub fn queue_typed(self, sql: String, params: Vec[PgParam]) -> Result[void, PgError] {
+        return self.enqueue(sql, PgBindings.Typed(params))
+    }
+
+    pub fn destroy(self) -> void { self.frames.destroy() }
+
+    fn count(self) -> Result[i64, PgError] { return Ok((try pg_uint_at(self.frames, 0, 4)) as i64) }
+
+    fn enqueue(self, sql: String, params: PgBindings) -> Result[void, PgError] {
+        let count = try self.count()
+        if count == PG_BATCH_LIMIT { return Err(pg_limit()) }
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        try pg_pipeline_query(out, sql, "", params)
+        if out.len() > max_frame() - self.frames.len() - 5 { return Err(pg_limit()) }
+        try pg_append_buffer(self.frames, out)
+        return pg_set_uint(self.frames, 0, (count + 1) as u32)
+    }
+}
+
+pub enum PgBatchItem {
+    Rows(PgRows),
+    Rejected(PgError),
+    Skipped,
+}
+
+// Items are ordered like the queued commands. A server error rejects its
+// item and skips all later items through Sync. The owner destroys all rows.
+pub struct PgBatchResults {
+    items: Vec[PgBatchItem],
+}
+
+impl PgBatchResults {
+    pub fn len(self) -> i64 { return self.items.len() }
+    pub fn get(self, index: i64) -> Option[PgBatchItem] { return self.items.get(index) }
+
+    pub fn destroy(self) -> void {
+        let items = self.items
+        while let Some(item) = items.pop() {
+            if let PgBatchItem.Rows(rows) = item { rows.destroy() }
+        }
+        items.destroy()
+    }
+}
+
+impl PgClient {
+    pub fn send_batch(self, batch: PgBatch) -> Result[PgBatchResults, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let count = try batch.count()
+        let results = PgBatchResults { items: pg_vec[PgBatchItem](count) catch |error| {
+            conn.disconnect(false)
+            return Err(error)
+        } }
+        if count > 0 {
+            conn.batch_exchange(batch, results, count) catch |error| {
+                results.destroy()
+                conn.on_error(error)
+                return Err(error)
+            }
+        }
+        return Ok(results)
+    }
+}
+
+impl PgConn {
+    fn batch_exchange(self, batch: PgBatch, results: PgBatchResults, count: i64) -> Result[void, PgError] {
+        let out = batch.frames.slice_owned(4, batch.frames.len()) catch |_| { return Err(pg_memory()) }
+        defer out.destroy()
+        try pg_empty_message(out, 83)
+
+        // Apply one TLS write deadline across all records. TCP writes use
+        // the caller's task deadline. A partial write discards the session.
+        let deadline = monotonic_now_ns().checked_add(30000000000) orelse 1
+        try self.wire.write_until(out, deadline)
+        let mut reader = PgResponse.start(self)
+        let mut index = 0
+        while index < count {
+            let rows = reader.result_set(PgQueryMode.Extended) catch |error| {
+                try reader.recover(error)
+                results.items.push(PgBatchItem.Rejected(error))
+                index += 1
+                while index < count {
+                    results.items.push(PgBatchItem.Skipped)
+                    index += 1
+                }
+                return Ok(void)
+            }
+            results.items.push(PgBatchItem.Rows(rows))
+            index += 1
+        }
+        return reader.ready()
+    }
+}

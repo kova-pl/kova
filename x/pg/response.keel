@@ -1,0 +1,165 @@
+//! Backend response boundaries shared by queries, statements, and pipelines.
+
+package x.pg
+
+import types
+import wire
+import session
+import storage
+import rows
+
+enum PgQueryMode { Simple, Extended, Prepared }
+
+struct PgResponse {
+    conn: PgConn,
+    bytes_left: i64,
+    frames_left: i64,
+}
+
+impl PgResponse {
+    fn start(conn: PgConn) -> PgResponse {
+        return PgResponse { conn: conn, bytes_left: 67108864, frames_left: 262144 }
+    }
+
+    fn message(mut self) -> Result[PgMessage, PgError] {
+        return self.next(false)
+    }
+
+    fn next(mut self, notifications: bool) -> Result[PgMessage, PgError] {
+        while self.frames_left > 0 {
+            let message = try self.conn.reader.message(self.conn.wire)
+            self.frames_left -= 1
+            self.bytes_left -= message.body.len() + 5
+            if self.bytes_left < 0 {
+                message.body.destroy()
+                return Err(pg_limit())
+            }
+            if message.tag != 78 && message.tag != 83 && (notifications || message.tag != 65) {
+                return Ok(message)
+            }
+            let body = message.body
+            defer body.destroy()
+            if message.tag == 83 { try self.conn.update_parameter(body) }
+            if message.tag == 65 { try self.conn.accept_notification(body) }
+        }
+        return Err(pg_limit())
+    }
+
+    fn checked_message(mut self) -> Result[PgMessage, PgError] {
+        let message = try self.message()
+        return pg_check_error(message)
+    }
+
+    fn checked_message_with_notifications(mut self) -> Result[PgMessage, PgError] {
+        let message = try self.next(true)
+        return pg_check_error(message)
+    }
+
+    fn ready(mut self) -> Result[void, PgError] {
+        let message = try self.checked_message()
+        defer message.body.destroy()
+        if message.tag != 90 { return Err(pg_protocol("expected PostgreSQL ReadyForQuery")) }
+        return self.conn.update_ready(message.body)
+    }
+
+    fn recover(mut self, error: PgError) -> Result[void, PgError] {
+        if error.kind != PgErrorKind.Server || error.is_connection_lost() { return Err(error) }
+        return self.ready()
+    }
+
+    fn result_set(mut self, mode: PgQueryMode) -> Result[PgRows, PgError] {
+        let mut collector = PgRowCollector {
+            rows: try PgRows.create(),
+            phase: if mode == PgQueryMode.Prepared { 1 } else { 0 },
+            described: false,
+            completed: false,
+        }
+        while true {
+            let message = self.checked_message() catch |error| {
+                collector.rows.destroy()
+                return Err(error)
+            }
+            let body = message.body
+            defer body.destroy()
+            collector.consume(message, mode, self.conn) catch |error| {
+                collector.rows.destroy()
+                return Err(error)
+            }
+            if mode != PgQueryMode.Simple && collector.completed { return Ok(collector.rows) }
+            if collector.phase == 4 { return Ok(collector.rows) }
+        }
+        return Err(pg_protocol("incomplete PostgreSQL result"))
+    }
+}
+
+fn pg_check_error(message: PgMessage) -> Result[PgMessage, PgError] {
+    if message.tag != 69 { return Ok(message) }
+    let body = message.body
+    defer body.destroy()
+    return Err(try pg_fields(body))
+}
+
+
+struct PgRowCollector {
+    rows: PgRows,
+    phase: i64,
+    described: bool,
+    completed: bool,
+}
+
+impl PgRowCollector {
+    fn consume(mut self, message: PgMessage, mode: PgQueryMode, conn: PgConn) -> Result[void, PgError] {
+        let body = message.body
+        let extended = mode != PgQueryMode.Simple
+        match message.tag {
+            90 => {
+                if extended || self.described || !self.completed { return Err(pg_protocol("query missing command completion")) }
+                try conn.update_ready(body)
+                self.phase = 4
+            },
+            49 => {
+                if mode != PgQueryMode.Extended || self.phase != 0 || !body.is_empty() {
+                    return Err(pg_protocol("unexpected ParseComplete"))
+                }
+                self.phase = 1
+            },
+            50 => {
+                if !extended || self.phase != 1 || !body.is_empty() { return Err(pg_protocol("unexpected BindComplete")) }
+                self.phase = 2
+            },
+            110 => {
+                if !extended || self.phase != 2 || !body.is_empty() { return Err(pg_protocol("unexpected NoData")) }
+                self.phase = 3
+            },
+            84 => {
+                if self.described || (extended && self.phase != 2) { return Err(pg_protocol("unexpected RowDescription")) }
+                self.rows.clear()
+                try pg_describe(body, Some(self.rows.columns))
+                self.phase = 3
+                self.described = true
+                self.completed = false
+            },
+            68 => {
+                if !self.described { return Err(pg_protocol("DataRow without RowDescription")) }
+                try pg_data_row(body, self.rows)
+                self.rows.count += 1
+            },
+            67 => {
+                if extended && self.phase != 3 { return Err(pg_protocol("unexpected CommandComplete")) }
+                if !self.described { self.rows.clear() }
+                self.rows.tag = Some(try pg_owned_cstring(body))
+                self.described = false
+                self.completed = true
+            },
+            73 => {
+                if self.described || !body.is_empty() || (extended && self.phase != 3) {
+                    return Err(pg_protocol("unexpected EmptyQueryResponse"))
+                }
+                self.rows.clear()
+                self.completed = true
+            },
+            _ => { return Err(pg_protocol("unexpected backend query message")) },
+        }
+        return Ok(void)
+    }
+}

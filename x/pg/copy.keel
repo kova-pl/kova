@@ -1,0 +1,194 @@
+//! COPY streaming over the simple-query protocol.
+
+package x.pg
+
+import types
+import wire
+import storage
+import session
+import commands
+import response
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.task.{monotonic_now_ns}
+
+impl PgClient {
+    // The SQL must be a single COPY FROM STDIN statement. Input buffers
+    // are borrowed for the duration of this call.
+    pub fn copy_from(self, sql: String, chunks: Vec[ByteBuffer]) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let tag = conn.copy_from(sql, chunks) catch |error| {
+            conn.on_error(error)
+            return Err(error)
+        }
+        return Ok(tag)
+    }
+
+    // The SQL must be a single COPY TO STDOUT statement. The caller owns
+    // the vector and must destroy every returned buffer.
+    pub fn copy_to(self, sql: String) -> Result[Vec[ByteBuffer], PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let chunks = try conn.copy_buffers()
+        conn.copy_to(sql, chunks) catch |error| {
+            pg_destroy_copy_buffers(chunks)
+            conn.on_error(error)
+            return Err(error)
+        }
+        return Ok(chunks)
+    }
+}
+
+impl PgConn {
+    fn copy_buffers(self) -> Result[Vec[ByteBuffer], PgError] {
+        let chunks = pg_vec[ByteBuffer](8) catch |error| {
+            self.disconnect(false)
+            return Err(error)
+        }
+        return Ok(chunks)
+    }
+
+    fn copy_from(self, sql: String, chunks: Vec[ByteBuffer]) -> Result[String, PgError] {
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        let fail = try pg_bytes(64)
+        defer fail.destroy()
+        try pg_copy_fail(fail)
+        try self.send_copy_query(out, sql)
+        let mut reader = PgResponse.start(self)
+        reader.copy_start(71, fail) catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+
+        try self.write_copy_chunks(out, fail, chunks)
+        out.clear()
+        try pg_empty_message(out, 99)
+        try self.wire.write_all(out)
+
+        let tag = reader.copy_complete() catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+        defer tag.destroy()
+        try reader.ready()
+        return tag.copy()
+    }
+
+    fn send_copy_query(self, out: ByteBuffer, sql: String) -> Result[void, PgError] {
+        try pg_simple(out, sql)
+        return self.wire.write_all(out)
+    }
+
+    fn write_copy_chunks(self, out: ByteBuffer, fail: ByteBuffer, chunks: Vec[ByteBuffer]) -> Result[void, PgError] {
+        let mut i = 0
+        while i < chunks.len() {
+            let chunk = chunks.get(i) orelse { return Err(pg_protocol("missing COPY input chunk")) }
+            let mut start = 0
+            while start < chunk.len() {
+                let stop = if chunk.len() - start <= max_frame() - 5 { chunk.len() } else { start + max_frame() - 5 }
+                out.clear()
+                pg_copy_data(out, chunk, start, stop) catch |error| {
+                    // Nothing from the failed frame reached the socket.
+                    let deadline = monotonic_now_ns().checked_add(2000000000) orelse 1
+                    self.wire.write_until(fail, deadline) catch |_| {}
+                    return Err(error)
+                }
+                try self.wire.write_all(out)
+                start = stop
+            }
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn copy_to(self, sql: String, chunks: Vec[ByteBuffer]) -> Result[void, PgError] {
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        let fail = try pg_bytes(64)
+        defer fail.destroy()
+        try pg_copy_fail(fail)
+        try self.send_copy_query(out, sql)
+        let mut reader = PgResponse.start(self)
+        reader.read_copy(chunks, fail) catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+        return reader.ready()
+    }
+}
+
+impl PgResponse {
+    fn copy_start(mut self, expected: u8, fail: ByteBuffer) -> Result[void, PgError] {
+        let message = try self.checked_message()
+        let body = message.body
+        defer body.destroy()
+        if message.tag == 71 && expected != 71 {
+            let deadline = monotonic_now_ns().checked_add(2000000000) orelse 1
+            try self.conn.wire.write_until(fail, deadline)
+        }
+        if message.tag != expected { return Err(pg_protocol("unexpected COPY response")) }
+        let format = try pg_uint_at(body, 0, 1)
+        let count = (try pg_uint_at(body, 1, 2)) as i64
+        if format > 1 || body.len() != 3 + count * 2 { return Err(pg_protocol("invalid COPY format")) }
+        let mut i = 0
+        while i < count {
+            if (try pg_uint_at(body, 3 + i * 2, 2)) > 1 { return Err(pg_protocol("invalid COPY column format")) }
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn copy_complete(mut self) -> Result[PgOwnedText, PgError] {
+        let message = try self.checked_message()
+        defer message.body.destroy()
+        if message.tag != 67 { return Err(pg_protocol("missing COPY CommandComplete")) }
+        return pg_owned_cstring(message.body)
+    }
+
+    fn read_copy(mut self, chunks: Vec[ByteBuffer], fail: ByteBuffer) -> Result[void, PgError] {
+        try self.copy_start(72, fail)
+        while true {
+            let message = try self.checked_message()
+            let body = message.body
+            if message.tag == 100 {
+                pg_push(chunks, body) catch |error| {
+                    body.destroy()
+                    return Err(error)
+                }
+                continue
+            }
+            defer body.destroy()
+            if message.tag != 99 || !body.is_empty() { return Err(pg_protocol("expected CopyData or CopyDone")) }
+            let tag = try self.copy_complete()
+            tag.destroy()
+            return Ok(void)
+        }
+        return Err(pg_protocol("incomplete COPY OUT response"))
+    }
+}
+
+fn pg_copy_data(out: ByteBuffer, chunk: ByteBuffer, start: i64, end: i64) -> Result[void, PgError] {
+    let frame = try pg_start(out, 100)
+    if start == 0 && end == chunk.len() {
+        try pg_append_buffer(out, chunk)
+    } else {
+        let slice = chunk.slice_owned(start, end) catch |_| { return Err(pg_memory()) }
+        defer slice.destroy()
+        try pg_append_buffer(out, slice)
+    }
+    return pg_finish(out, frame)
+}
+
+fn pg_copy_fail(out: ByteBuffer) -> Result[void, PgError] {
+    let frame = try pg_start(out, 102)
+    try pg_cstring(out, "client could not supply COPY data")
+    return pg_finish(out, frame)
+}
+
+fn pg_destroy_copy_buffers(chunks: Vec[ByteBuffer]) -> void {
+    while let Some(chunk) = chunks.pop() { chunk.destroy() }
+    chunks.destroy()
+}

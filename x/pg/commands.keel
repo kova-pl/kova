@@ -1,0 +1,188 @@
+//! Frontend query messages and typed parameter encoding.
+
+package x.pg
+
+import types
+import wire
+import storage
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.internal.rt.{string_base}
+
+extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
+extern "c" fn keel_json_decimal_point() -> String
+
+pub enum PgParam {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytea(ByteBuffer),
+    Json(String),
+}
+
+enum PgBindings {
+    Empty,
+    Text(Vec[Option[String]]),
+    Typed(Vec[PgParam]),
+}
+
+impl PgBindings {
+    fn len(self) -> i64 {
+        return match self {
+            PgBindings.Empty => 0,
+            PgBindings.Text(values) => values.len(),
+            PgBindings.Typed(values) => values.len(),
+        }
+    }
+
+    fn encode(self, out: ByteBuffer, index: i64) -> Result[void, PgError] {
+        return match self {
+            PgBindings.Empty => Err(pg_protocol("missing PostgreSQL parameter")),
+            PgBindings.Text(values) => {
+                let value = values.get(index) orelse { return Err(pg_protocol("missing PostgreSQL parameter")) }
+                if let Some(text) = value { return pg_bind_text(out, text) }
+                pg_uint(out, 0xffffffff, 4)
+            },
+            PgBindings.Typed(values) => {
+                let value = values.get(index) orelse { return Err(pg_protocol("missing PostgreSQL parameter")) }
+                pg_bind_typed(out, value)
+            },
+        }
+    }
+}
+
+fn pg_simple(out: ByteBuffer, sql: String) -> Result[void, PgError] {
+    let offset = try pg_start(out, 81)
+    try pg_cstring(out, sql)
+    return pg_finish(out, offset)
+}
+
+fn pg_parse(out: ByteBuffer, name: String, sql: String) -> Result[void, PgError] {
+    let parse = try pg_start(out, 80)
+    try pg_cstring(out, name)
+    try pg_cstring(out, sql)
+    try pg_uint(out, 0, 2) // Infer parameter OIDs in the SQL context.
+    return pg_finish(out, parse)
+}
+
+fn pg_target(out: ByteBuffer, tag: u8, target: u8, name: String) -> Result[void, PgError] {
+    let frame = try pg_start(out, tag)
+    try pg_put(out, target)
+    try pg_cstring(out, name)
+    return pg_finish(out, frame)
+}
+
+fn pg_bound(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> Result[void, PgError] {
+    try pg_pipeline_query(out, sql, name, params)
+    return pg_empty_message(out, 83)
+}
+
+fn pg_pipeline_query(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> Result[void, PgError] {
+    if params.len() > 65535 { return Err(pg_limit()) }
+    if name == "" { try pg_parse(out, "", sql) }
+    let bind = try pg_start(out, 66)
+    try pg_put(out, 0) // Unnamed portal.
+    try pg_cstring(out, name)
+    try pg_uint(out, 0, 2) // Text parameters.
+    try pg_uint(out, params.len() as u32, 2)
+    let mut i = 0
+    while i < params.len() {
+        try params.encode(out, i)
+        i += 1
+    }
+    try pg_uint(out, 0, 2) // Text results.
+    try pg_finish(out, bind)
+
+    try pg_target(out, 68, 80, "") // Describe portal.
+    let execute = try pg_start(out, 69)
+    try pg_put(out, 0)
+    try pg_uint(out, 0, 4)
+    return pg_finish(out, execute)
+}
+
+fn pg_bind_text(out: ByteBuffer, text: String) -> Result[void, PgError] {
+    if text.len > max_frame() - out.len() - 4 { return Err(pg_limit()) }
+    try pg_uint(out, text.len as u32, 4)
+    return pg_append(out, text)
+}
+
+fn pg_bind_typed(out: ByteBuffer, value: PgParam) -> Result[void, PgError] {
+    return match value {
+        PgParam.Null => pg_uint(out, 0xffffffff, 4),
+        PgParam.Bool(flag) => pg_bind_text(out, if flag { "true" } else { "false" }),
+        PgParam.Int(number) => pg_bind_int(out, number),
+        PgParam.Float(number) => pg_bind_float(out, number),
+        PgParam.Text(text) => pg_bind_text(out, text),
+        PgParam.Json(text) => pg_bind_text(out, text),
+        PgParam.Bytea(bytes) => pg_bind_bytea(out, bytes),
+    }
+}
+
+fn pg_decimal(out: ByteBuffer, mut value: u64) -> Result[void, PgError] {
+    let mut place: u64 = 1
+    while value / place >= 10 { place *= 10 }
+    while place > 0 {
+        try pg_put(out, (value / place) as u8 + 48)
+        value %= place
+        place /= 10
+    }
+    return Ok(void)
+}
+
+fn pg_bind_int(out: ByteBuffer, value: i64) -> Result[void, PgError] {
+    let scratch = try pg_bytes(20)
+    defer scratch.destroy()
+    if value < 0 { try pg_put(scratch, 45) }
+    let magnitude = if value < 0 { (-(value + 1)) as u64 + 1 } else { value as u64 }
+    try pg_decimal(scratch, magnitude)
+    try pg_uint(out, scratch.len() as u32, 4)
+    return pg_append_buffer(out, scratch)
+}
+
+fn pg_bind_float(out: ByteBuffer, value: f64) -> Result[void, PgError] {
+    let scratch = try pg_bytes(80)
+    defer scratch.destroy()
+    // Borrow the stable scratch address through the runtime String ABI.
+    try pg_put(scratch, 0)
+    let base = unsafe { keel_bytes_borrow_cstr(scratch.runtime_handle(), 0) }
+    let address = string_base(base)
+    let text = unsafe { keel_json_format_f64(value, address) }
+    if text == "inf" { return pg_bind_text(out, "Infinity") }
+    if text == "-inf" { return pg_bind_text(out, "-Infinity") }
+    if text == "nan" || text == "-nan" { return pg_bind_text(out, "NaN") }
+    let decimal = unsafe { keel_json_decimal_point() }
+    let glyphs = ByteString.from_str(text)
+    let mut i = 0
+    let offset = out.len()
+    try pg_uint(out, 0, 4)
+    while i < glyphs.len() {
+        let byte = glyphs.at(i) orelse 0
+        if (byte >= 48 && byte <= 57) || byte == 45 || byte == 43 || byte == 69 || byte == 101 {
+            try pg_put(out, byte)
+            i += 1
+        } else {
+            try pg_put(out, 46)
+            i += decimal.len
+        }
+    }
+    return pg_set_uint(out, offset, (out.len() - offset - 4) as u32)
+}
+
+fn pg_bind_bytea(out: ByteBuffer, bytes: ByteBuffer) -> Result[void, PgError] {
+    if bytes.len() > (max_frame() - out.len() - 6) / 2 { return Err(pg_limit()) }
+    try pg_uint(out, (bytes.len() * 2 + 2) as u32, 4)
+    try pg_append(out, "\\x")
+    let digits = ByteString.from_str("0123456789abcdef")
+    let mut i = 0
+    while i < bytes.len() {
+        let byte = bytes.at(i) orelse 0
+        try pg_put(out, digits.at((byte >> 4) as i64) orelse 0)
+        try pg_put(out, digits.at((byte & 15) as i64) orelse 0)
+        i += 1
+    }
+    return Ok(void)
+}

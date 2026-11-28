@@ -4,407 +4,130 @@ package x.pg
 
 import types
 import wire
-import auth
+import session
+import rows
+import commands
+import response
 
-import std.bytes.{Bytes, ByteBuffer}
-import std.collections.{Vec, HashMap}
-import std.encoding.{ByteString}
-import std.mem.{UnsafeCell}
-import std.net.{TcpStream}
-import std.tls.{TlsClientConfig, TlsStream}
-
-fn pg_describe(input: ByteBuffer, names: Vec[String]) -> Result[void, PgError] {
-    let count = (try pg_uint_at(input, 0, 2)) as i64
-    if count > 4096 { return Err(pg_limit()) }
-    let mut pos = 2
-    let mut i = 0
-    while i < count {
-        let name = try pg_read_cstring(input, pos)
-        let format = try pg_uint_at(input, name.next + 16, 2)
-        if format != 0 { return Err(pg_protocol("expected text column format")) }
-        names.push(name.text)
-        pos = name.next + 18
-        i += 1
-    }
-    if pos != input.len() { return Err(pg_protocol("invalid RowDescription size")) }
-    return Ok(void)
-}
-
-fn pg_data_row(input: ByteBuffer, cols: i64, cells: Vec[Option[String]]) -> Result[void, PgError] {
-    let count = (try pg_uint_at(input, 0, 2)) as i64
-    if count != cols { return Err(pg_protocol("DataRow column count differs from RowDescription")) }
-    if count > 262144 - cells.len() { return Err(pg_limit()) }
-    let mut pos = 2
-    let mut i = 0
-    while i < count {
-        let length = (try pg_uint_at(input, pos, 4)) as i32 as i64
-        pos += 4
-        if length == -1 {
-            cells.push(None)
-        } else {
-            if length < 0 || length > input.len() - pos {
-                return Err(pg_protocol("invalid DataRow column length"))
-            }
-            cells.push(Some(try pg_text(input, pos, pos + length)))
-            pos += length
-        }
-        i += 1
-    }
-    if pos != input.len() { return Err(pg_protocol("trailing bytes in DataRow")) }
-    return Ok(void)
-}
-
-fn pg_simple(out: ByteBuffer, sql: String) -> Result[void, PgError] {
-    let offset = try pg_start(out, 81)
-    try pg_cstring(out, sql)
-    return pg_finish(out, offset)
-}
-
-fn pg_extended(out: ByteBuffer, sql: String, params: Vec[Option[String]]) -> Result[void, PgError] {
-    if params.len() > 65535 { return Err(pg_limit()) }
-
-    let parse = try pg_start(out, 80)
-    try pg_put(out, 0) // Unnamed statement.
-    try pg_cstring(out, sql)
-    try pg_uint(out, 0, 2) // Infer parameter types from the statement.
-    try pg_finish(out, parse)
-
-    let bind = try pg_start(out, 66)
-    try pg_uint(out, 0, 2) // Unnamed portal and statement.
-    try pg_uint(out, 0, 2) // All parameter formats are text.
-    try pg_uint(out, params.len() as u32, 2)
-    let mut i = 0
-    while i < params.len() {
-        let param = params.get(i) orelse { return Err(pg_protocol("missing parameter")) }
-        match param {
-            Some(text) => {
-                try pg_uint(out, ByteString.from_str(text).len() as u32, 4)
-                try pg_append(out, text)
-            },
-            None => { try pg_uint(out, 0xffffffff, 4) },
-        }
-        i += 1
-    }
-    try pg_uint(out, 0, 2) // All result formats are text.
-    try pg_finish(out, bind)
-
-    let describe = try pg_start(out, 68)
-    try pg_put(out, 80) // Describe the portal.
-    try pg_put(out, 0)
-    try pg_finish(out, describe)
-
-    let execute = try pg_start(out, 69)
-    try pg_put(out, 0) // Unnamed portal.
-    try pg_uint(out, 0, 4) // Fetch all rows.
-    try pg_finish(out, execute)
-    return pg_empty_message(out, 83)
-}
-
-fn pg_empty_message(out: ByteBuffer, tag: u8) -> Result[void, PgError] {
-    let offset = try pg_start(out, tag)
-    return pg_finish(out, offset)
-}
-
-struct PgSession {
-    wire: Option[PgWire],
-    params: HashMap[String, String],
-    backend_key: Option[PgBackendKey],
-    status: PgTxStatus,
-}
-
-// One owner serializes exchanges. Server errors preserve synchronization.
-// Transport and framing failures close the connection.
-// Deliberately not `@unique`: the session lives behind a shared
-// `UnsafeCell[PgSession]`, so the value is already an alias-capable handle and
-// every read borrows it (`query`, `exec`, `close`). Linearising it would fight
-// that interior mutability; `close()` remains the caller's obligation.
-pub struct PgClient {
-    reader: PgReader,
-    state: UnsafeCell[PgSession],
-}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
 
 impl PgClient {
-    // On plaintext connections a server may request a cleartext password.
-    pub fn connect(host: String, port: i64, config: PgConfig) -> Result[PgClient, PgError] {
-        let tcp = TcpStream.connect(host, port) catch |error| {
-            return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
-        }
-        return PgClient.open(PgWire.Tcp(tcp), config)
-    }
-
-    pub fn connect_tls(host: String, port: i64, config: PgConfig, tls_cfg: TlsClientConfig) -> Result[PgClient, PgError] {
-        let mut tcp = TcpStream.connect(host, port) catch |error| {
-            return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
-        }
-        pg_ssl_request(PgWire.Tcp(tcp)) catch |error| {
-            tcp.close()
-            return Err(error)
-        }
-        let tls = TlsStream.connect(tcp, tls_cfg) catch |error| {
-            tcp.close()
-            return Err(pg_error(PgErrorKind.Tls(error), "PostgreSQL TLS handshake failed"))
-        }
-        return PgClient.open(PgWire.Tls(tls), config)
-    }
-
-    fn open(wire: PgWire, config: PgConfig) -> Result[PgClient, PgError] {
-        let session = PgSession {
-            wire: Some(wire), params: HashMap[String, String].create(), backend_key: None, status: PgTxStatus.Idle,
-        }
-        let client = PgClient { reader: PgReader.create(), state: UnsafeCell[PgSession].create(session) }
-        client.start(wire, config) catch |error| {
-            client.disconnect()
-            return Err(error)
-        }
-        return Ok(client)
-    }
-
-    fn start(self, wire: PgWire, config: PgConfig) -> Result[void, PgError] {
-        try pg_startup(wire, config)
-        let mut auth = PgAuthStep.Initial
-        let mut count = 0
-        while count < 256 {
-            let message = try self.reader.message(wire)
-            let body = message.body
-            defer body.destroy()
-            count += 1
-            if body.len() > 65536 { return Err(pg_limit()) }
-            if message.tag == 69 { return Err(try pg_fields(body)) }
-            if message.tag == 82 {
-                auth = try pg_auth(wire, body, config, auth)
-            } else if message.tag != 78 {
-                if let PgAuthStep.Authenticated = auth {
-                    match message.tag {
-                        83 => { try self.update_parameter(body) },
-                        75 => { try self.update_key(body) },
-                        90 => {
-                            try self.update_ready(body)
-                            return Ok(void)
-                        },
-                        _ => { return Err(pg_protocol("unexpected startup message")) },
-                    }
-                } else {
-                    return Err(pg_auth_error("startup completed before authentication"))
-                }
-            }
-        }
-        return Err(pg_limit())
-    }
-
-    fn update_parameter(self, body: ByteBuffer) -> Result[void, PgError] {
-        if body.len() > 8192 { return Err(pg_limit()) }
-        let name = try pg_read_cstring(body, 0)
-        let value = try pg_read_cstring(body, name.next)
-        if name.text == "" || value.next != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
-        let params = self.state.get().params
-        if params.len() == 128 && !params.contains(name.text) { return Err(pg_limit()) }
-        let _previous = params.insert(name.text, value.text)
-        return Ok(void)
-    }
-
-    fn update_key(self, body: ByteBuffer) -> Result[void, PgError] {
-        if body.len() != 8 { return Err(pg_protocol("invalid BackendKeyData")) }
-        let mut state = self.state.get()
-        state.backend_key = Some(PgBackendKey {
-            process_id: try pg_uint_at(body, 0, 4),
-            secret_key: try pg_uint_at(body, 4, 4),
-        })
-        self.state.set(state)
-        return Ok(void)
-    }
-
-    fn update_ready(self, body: ByteBuffer) -> Result[void, PgError] {
-        let mut state = self.state.get()
-        state.status = try pg_ready(body)
-        self.state.set(state)
-        return Ok(void)
-    }
-
-    pub fn parameter(self, name: String) -> Option[String] {
-        if self.state.get().wire == None { return None }
-        return self.state.get().params.get(name)
-    }
-
-    pub fn backend_key(self) -> Option[PgBackendKey] { return self.state.get().backend_key }
-
-    pub fn transaction_status(self) -> PgTxStatus { return self.state.get().status }
-
-    fn disconnect(self) -> void {
-        let mut state = self.state.get()
-        if let Some(wire) = state.wire {
-            state.wire = None
-            state.backend_key = None
-            self.state.set(state)
-            self.reader.clear()
-            state.params.destroy()
-            wire.close()
-        }
-    }
-
-    pub fn close(self) -> Result[void, PgError] {
-        let wire = self.state.get().wire orelse { return Ok(void) }
-        defer self.disconnect()
-        let out = try pg_bytes(5)
-        defer out.destroy()
-        try pg_empty_message(out, 88)
-        return wire.write_all(out)
-    }
-
     pub fn query(self, sql: String) -> Result[PgRows, PgError] {
-        let out = try pg_bytes(128)
-        defer out.destroy()
-        try pg_simple(out, sql)
-        return self.exchange(out, false)
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.query(sql)
     }
 
     pub fn query_params(self, sql: String, params: Vec[Option[String]]) -> Result[PgRows, PgError] {
-        let out = try pg_bytes(128)
-        defer out.destroy()
-        try pg_extended(out, sql, params)
-        return self.exchange(out, true)
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.query_bound(sql, "", PgBindings.Text(params))
     }
 
     pub fn exec(self, sql: String) -> Result[String, PgError] {
-        let rows = try self.query(sql)
-        defer rows.destroy()
-        return Ok(rows.command_tag())
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.exec_tag(try conn.query(sql))
     }
 
     pub fn exec_params(self, sql: String, params: Vec[Option[String]]) -> Result[String, PgError] {
-        let rows = try self.query_params(sql, params)
+        return self.exec_bound(sql, PgBindings.Text(params))
+    }
+
+    pub fn query_typed(self, sql: String, params: Vec[PgParam]) -> Result[PgRows, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.query_bound(sql, "", PgBindings.Typed(params))
+    }
+
+    pub fn exec_typed(self, sql: String, params: Vec[PgParam]) -> Result[String, PgError] {
+        return self.exec_bound(sql, PgBindings.Typed(params))
+    }
+
+    fn exec_bound(self, sql: String, params: PgBindings) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.exec_tag(try conn.query_bound(sql, "", params))
+    }
+
+    pub fn begin(self) -> Result[void, PgError] { return self.simple_control("BEGIN") }
+    pub fn commit(self) -> Result[void, PgError] { return self.simple_control("COMMIT") }
+    pub fn rollback(self) -> Result[void, PgError] { return self.simple_control("ROLLBACK") }
+
+    fn simple_control(self, sql: String) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.control(sql)
+    }
+}
+
+impl PgConn {
+    fn exec_tag(self, rows: PgRows) -> Result[String, PgError] {
         defer rows.destroy()
-        return Ok(rows.command_tag())
-    }
-
-    pub fn begin(self) -> Result[void, PgError] {
-        let _tag = try self.exec("BEGIN")
-        return Ok(void)
-    }
-
-    pub fn commit(self) -> Result[void, PgError] {
-        let _tag = try self.exec("COMMIT")
-        return Ok(void)
-    }
-
-    pub fn rollback(self) -> Result[void, PgError] {
-        let _tag = try self.exec("ROLLBACK")
-        return Ok(void)
-    }
-
-    fn exchange(self, out: ByteBuffer, extended: bool) -> Result[PgRows, PgError] {
-        let wire = self.state.get().wire orelse { return Err(pg_closed()) }
-        wire.write_all(out) catch |error| {
-            self.disconnect()
+        let tag = rows.copy_tag() catch |error| {
+            self.disconnect(false)
             return Err(error)
         }
-        let mut rows = PgRows { names: Vec[String].create(), cells: Vec[Option[String]].create(), count: 0, tag: "" }
-        rows = self.collect(wire, rows, extended) catch |error| {
-            rows.destroy()
-            if error.kind != PgErrorKind.Server { self.disconnect() }
+        return Ok(tag)
+    }
+
+    fn control(self, sql: String) -> Result[void, PgError] {
+        let rows = try self.query(sql)
+        rows.destroy()
+        return Ok(void)
+    }
+
+    fn output(self, capacity: i64) -> Result[ByteBuffer, PgError] {
+        let out = pg_bytes(capacity) catch |error| {
+            self.disconnect(false)
             return Err(error)
+        }
+        return Ok(out)
+    }
+
+    fn query(self, sql: String) -> Result[PgRows, PgError] {
+        let out = try self.output(128)
+        defer out.destroy()
+        pg_simple(out, sql) catch |error| {
+            if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
+            return Err(error)
+        }
+        return self.exchange(out, PgQueryMode.Simple)
+    }
+
+    fn query_bound(self, sql: String, name: String, params: PgBindings) -> Result[PgRows, PgError] {
+        let out = try self.output(128)
+        defer out.destroy()
+        pg_bound(out, sql, name, params) catch |error| {
+            if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
+            return Err(error)
+        }
+        let mode = if name == "" { PgQueryMode.Extended } else { PgQueryMode.Prepared }
+        return self.exchange(out, mode)
+    }
+
+    fn exchange(self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
+        let response = self.query_response(out, mode) catch |error| {
+            self.on_error(error)
+            return Err(error)
+        }
+        return Ok(response)
+    }
+
+    fn query_response(self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
+        try self.wire.write_all(out)
+        let mut reader = PgResponse.start(self)
+        let rows = reader.result_set(mode) catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+        if mode != PgQueryMode.Simple {
+            reader.ready() catch |error| {
+                rows.destroy()
+                return Err(error)
+            }
         }
         return Ok(rows)
-    }
-
-    // As with PQexec, a multi-statement simple query returns its last result.
-    fn collect(self, wire: PgWire, mut rows: PgRows, extended: bool) -> Result[PgRows, PgError] {
-        let mut remaining = 67108864
-        let mut frames = 0
-        let mut query_error: Option[PgError] = None
-        let mut described = false
-        let mut completed = false
-        let mut phase = 0
-        while frames < 262144 {
-            let message = try self.reader.message(wire)
-            let body = message.body
-            defer body.destroy()
-            remaining -= body.len() + 5
-            if remaining < 0 { return Err(pg_limit()) }
-            frames += 1
-
-            if message.tag == 90 {
-                try self.update_ready(body)
-                if let Some(error) = query_error { return Err(error) }
-                if described || !completed { return Err(pg_protocol("query missing command completion")) }
-                return Ok(rows)
-            }
-            if message.tag == 69 {
-                if query_error == None {
-                    let diagnostic = pg_fields(body) catch |error| { error }
-                    query_error = Some(diagnostic)
-                }
-                continue
-            }
-            if message.tag == 83 {
-                try self.update_parameter(body)
-                continue
-            }
-            if message.tag == 78 || message.tag == 65 { continue } // Notice or asynchronous notification.
-            // Sync is already on the wire. Keep reading through ReadyForQuery.
-            if query_error != None { continue }
-
-            match message.tag {
-                49 => {
-                    if !extended || phase != 0 || !body.is_empty() {
-                        return Err(pg_protocol("unexpected ParseComplete"))
-                    }
-                    phase = 1
-                },
-                50 => {
-                    if !extended || phase != 1 || !body.is_empty() {
-                        return Err(pg_protocol("unexpected BindComplete"))
-                    }
-                    phase = 2
-                },
-                110 => {
-                    if !extended || phase != 2 || !body.is_empty() {
-                        return Err(pg_protocol("unexpected NoData"))
-                    }
-                    phase = 3
-                },
-                84 => {
-                    if described || (extended && phase != 2) {
-                        return Err(pg_protocol("unexpected RowDescription"))
-                    }
-                    rows.names.clear()
-                    rows.cells.clear()
-                    rows.count = 0
-                    try pg_describe(body, rows.names)
-                    phase = 3
-                    described = true
-                    completed = false
-                },
-                68 => {
-                    if !described { return Err(pg_protocol("DataRow without RowDescription")) }
-                    try pg_data_row(body, rows.col_count(), rows.cells)
-                    rows.count += 1
-                },
-                67 => {
-                    if extended && (phase != 3 || completed) {
-                        return Err(pg_protocol("unexpected CommandComplete"))
-                    }
-                    if !described {
-                        rows.names.clear()
-                        rows.cells.clear()
-                        rows.count = 0
-                    }
-                    rows.tag = try pg_one_cstring(body)
-                    described = false
-                    completed = true
-                },
-                73 => {
-                    if described || !body.is_empty() || (extended && (phase != 3 || completed)) {
-                        return Err(pg_protocol("unexpected EmptyQueryResponse"))
-                    }
-                    rows.names.clear()
-                    rows.cells.clear()
-                    rows.count = 0
-                    rows.tag = ""
-                    completed = true
-                },
-                _ => { return Err(pg_protocol("unexpected backend query message")) },
-            }
-        }
-        return Err(pg_limit())
     }
 }

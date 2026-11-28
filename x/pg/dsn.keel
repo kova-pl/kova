@@ -1,0 +1,230 @@
+//! PostgreSQL URL and libpq-style keyword connection strings.
+
+package x.pg
+
+import types
+import wire
+import rows
+
+import std.bytes.{BytesErr}
+import std.encoding.{ByteString}
+import std.text.{starts_with}
+import std.internal.rt.{byte_slice_raw}
+
+pub struct PgConnectSpec {
+    pub host: String,
+    pub port: i64,
+    pub config: PgConfig,
+    // The caller chooses how to connect and supplies its TLS trust settings.
+    pub sslmode: String,
+}
+
+impl PgConfig {
+    pub fn from_dsn(raw: String) -> Result[PgConnectSpec, PgError] {
+        if raw.len > 16384 { return Err(pg_limit()) }
+        let mut spec = PgConnectSpec {
+            host: "localhost", port: 5432, config: PgConfig.create_with_system_entropy("", "", ""),
+            sslmode: "prefer",
+        }
+        let input = ByteString.from_str(raw)
+        if starts_with(raw, "postgresql://") {
+            try spec.parse_url(input, 13)
+        } else if starts_with(raw, "postgres://") {
+            try spec.parse_url(input, 11)
+        } else {
+            try spec.parse_keywords(raw, input)
+        }
+        if spec.config.database == "" { spec.config.database = spec.config.user }
+        return Ok(spec)
+    }
+}
+
+impl PgConnectSpec {
+    fn option(mut self, key: String, value: String) -> Result[void, PgError] {
+        if key == "host" {
+            if pg_dsn_find(ByteString.from_str(value), 0, value.len, 44) != value.len {
+                return Err(pg_protocol("PostgreSQL DSN requires a single host"))
+            }
+            self.host = if value == "" { "localhost" } else { value }
+        } else if key == "port" {
+            self.port = if value == "" { 5432 } else { try pg_dsn_port(value) }
+        } else if key == "user" {
+            self.config.user = value
+        } else if key == "password" {
+            self.config.password = value
+        } else if key == "dbname" {
+            self.config.database = value
+        } else if key == "application_name" {
+            self.config.application_name = value
+        } else if key == "sslmode" {
+            if value != "disable" && value != "allow" && value != "prefer" &&
+                value != "require" && value != "verify-ca" && value != "verify-full" {
+                return Err(pg_protocol("invalid PostgreSQL sslmode"))
+            }
+            self.sslmode = value
+        } else {
+            return Err(pg_protocol("unsupported PostgreSQL DSN keyword"))
+        }
+        return Ok(void)
+    }
+
+    fn parse_url(mut self, input: ByteString, start: i64) -> Result[void, PgError] {
+        let query = pg_dsn_find(input, start, input.len(), 63)
+        let path = pg_dsn_find(input, start, query, 47)
+        if pg_dsn_find(input, start, input.len(), 35) != input.len() {
+            return Err(pg_protocol("PostgreSQL URL does not accept a fragment"))
+        }
+        let user_end = pg_dsn_find(input, start, path, 64)
+        let mut host = start
+        if user_end < path {
+            let separator = pg_dsn_find(input, start, user_end, 58)
+            try self.option("user", try pg_dsn_url_value(input, start, separator))
+            if separator < user_end { try self.option("password", try pg_dsn_url_value(input, separator + 1, user_end)) }
+            host = user_end + 1
+        }
+        try self.parse_authority(input, host, path)
+        if path < query { try self.option("dbname", try pg_dsn_url_value(input, path + 1, query)) }
+        let mut cursor = query + 1
+        while cursor < input.len() {
+            let end = pg_dsn_find(input, cursor, input.len(), 38)
+            let equal = pg_dsn_find(input, cursor, end, 61)
+            if equal == end { return Err(pg_protocol("URL option requires a value")) }
+            let key = try pg_dsn_url_value(input, cursor, equal)
+            let value = try pg_dsn_url_value(input, equal + 1, end)
+            try self.option(key, value)
+            cursor = end + 1
+        }
+        return Ok(void)
+    }
+
+    fn parse_authority(mut self, input: ByteString, start: i64, end: i64) -> Result[void, PgError] {
+        if start == end { return Ok(void) }
+        if pg_dsn_find(input, start, end, 64) != end { return Err(pg_protocol("invalid PostgreSQL URL authority")) }
+        let mut port = end
+        if input.at(start) == Some(91 as u8) {
+            let close = pg_dsn_find(input, start + 1, end, 93)
+            if close == end || close == start + 1 { return Err(pg_protocol("invalid bracketed PostgreSQL host")) }
+            try self.option("host", try pg_dsn_url_value(input, start + 1, close))
+            port = close + 1
+            if port < end && input.at(port) != Some(58 as u8) { return Err(pg_protocol("invalid PostgreSQL URL port")) }
+        } else {
+            port = pg_dsn_find(input, start, end, 58)
+            try self.option("host", try pg_dsn_url_value(input, start, port))
+        }
+        if port < end { try self.option("port", try pg_dsn_url_value(input, port + 1, end)) }
+        return Ok(void)
+    }
+
+    fn parse_keywords(mut self, raw: String, input: ByteString) -> Result[void, PgError] {
+        let mut pos = pg_dsn_skip_space(input, 0)
+        while pos < input.len() {
+            let start = pos
+            while pos < input.len() {
+                let byte = input.at(pos) orelse 0
+                if byte == 61 || pg_dsn_space(byte) { break }
+                pos += 1
+            }
+            let key = byte_slice_raw(raw, start, pos)
+            pos = pg_dsn_skip_space(input, pos)
+            if input.at(pos) != Some(61 as u8) { return Err(pg_protocol("DSN keyword requires '='")) }
+            pos = pg_dsn_skip_space(input, pos + 1)
+            let field = try pg_dsn_keyword_value(input, pos)
+            try self.option(key, field.value)
+            pos = pg_dsn_skip_space(input, field.next)
+        }
+        return Ok(void)
+    }
+}
+
+fn pg_dsn_port(value: String) -> Result[i64, PgError] {
+    let input = ByteString.from_str(value)
+    let invalid = pg_protocol("invalid PostgreSQL port")
+    let mut port = 0
+    let mut i = 0
+    while i < input.len() {
+        let byte = input.at(i) orelse 0
+        if byte < 48 || byte > 57 { return Err(invalid) }
+        port = port * 10 + (byte - 48) as i64
+        if port > 65535 { return Err(invalid) }
+        i += 1
+    }
+    if port == 0 { return Err(invalid) }
+    return Ok(port)
+}
+
+fn pg_dsn_find(input: ByteString, start: i64, end: i64, byte: u8) -> i64 {
+    let mut i = start
+    while i < end {
+        if input.at(i) == Some(byte) { return i }
+        i += 1
+    }
+    return end
+}
+
+fn pg_dsn_url_value(input: ByteString, start: i64, end: i64) -> Result[String, PgError] {
+    if start == end { return Ok("") }
+    let out = try pg_bytes(end - start)
+    defer out.destroy()
+    let mut i = start
+    while i < end {
+        let byte = input.at(i) orelse 0
+        if byte == 37 {
+            let invalid = pg_protocol("invalid percent escape in PostgreSQL URL")
+            if i + 2 >= end { return Err(invalid) }
+            let high = pg_hex_digit(input.at(i + 1) orelse 0) orelse { return Err(invalid) }
+            let low = pg_hex_digit(input.at(i + 2) orelse 0) orelse { return Err(invalid) }
+            try pg_put(out, high * 16 + low)
+            i += 3
+        } else {
+            try pg_put(out, byte)
+            i += 1
+        }
+    }
+    let text = out.to_str() catch |error| {
+        if error == BytesErr.OutOfMemory { return Err(pg_memory()) }
+        return Err(pg_protocol("invalid PostgreSQL DSN text"))
+    }
+    return Ok(text)
+}
+
+fn pg_dsn_space(byte: u8) -> bool { return byte == 32 || (byte >= 9 && byte <= 13) }
+
+fn pg_dsn_skip_space(input: ByteString, mut pos: i64) -> i64 {
+    while pg_dsn_space(input.at(pos) orelse 0) { pos += 1 }
+    return pos
+}
+
+struct PgDsnField {
+    value: String,
+    next: i64,
+}
+
+fn pg_dsn_keyword_value(input: ByteString, mut pos: i64) -> Result[PgDsnField, PgError] {
+    let out = try pg_bytes(64)
+    defer out.destroy()
+    let quoted = input.at(pos) == Some(39 as u8)
+    if quoted { pos += 1 }
+    let mut closed = !quoted
+    while pos < input.len() {
+        let mut byte = input.at(pos) orelse 0
+        if !quoted && pg_dsn_space(byte) { break }
+        pos += 1
+        if quoted && byte == 39 {
+            closed = true
+            break
+        }
+        if byte == 92 {
+            byte = input.at(pos) orelse { return Err(pg_protocol("unfinished PostgreSQL DSN escape")) }
+            pos += 1
+        }
+        try pg_put(out, byte)
+    }
+    if !closed || (quoted && pos < input.len() && !pg_dsn_space(input.at(pos) orelse 0)) {
+        return Err(pg_protocol("invalid quoted PostgreSQL DSN value"))
+    }
+    let value = out.to_str() catch |error| {
+        if error == BytesErr.OutOfMemory { return Err(pg_memory()) }
+        return Err(pg_protocol("invalid PostgreSQL DSN text"))
+    }
+    return Ok(PgDsnField { value: value, next: pos })
+}

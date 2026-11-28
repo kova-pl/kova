@@ -1,0 +1,146 @@
+//! Transaction control, session reset, and out-of-band cancellation.
+
+package x.pg
+
+import types
+import wire
+import storage
+import session
+import client
+
+import std.net.{NetErr}
+import std.bytes.{ByteBuffer}
+import std.internal.rt.{keel_str_byte_at}
+
+pub enum PgIsolationLevel {
+    Default,
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+pub struct PgTxOptions {
+    pub isolation: PgIsolationLevel,
+    pub read_only: bool,
+    pub deferrable: bool,
+}
+
+impl PgTxOptions {
+    pub fn create() -> PgTxOptions {
+        return PgTxOptions { isolation: PgIsolationLevel.Default, read_only: false, deferrable: false }
+    }
+}
+
+impl PgClient {
+    pub fn ping(self) -> Result[void, PgError] { return self.simple_control("SELECT 1") }
+
+    pub fn begin_tx(self, opts: PgTxOptions) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let isolation = match opts.isolation {
+            PgIsolationLevel.Default => "",
+            PgIsolationLevel.ReadUncommitted => " ISOLATION LEVEL READ UNCOMMITTED",
+            PgIsolationLevel.ReadCommitted => " ISOLATION LEVEL READ COMMITTED",
+            PgIsolationLevel.RepeatableRead => " ISOLATION LEVEL REPEATABLE READ",
+            PgIsolationLevel.Serializable => " ISOLATION LEVEL SERIALIZABLE",
+        }
+        let access = if opts.read_only { " READ ONLY" } else { " READ WRITE" }
+        let deferrable = if opts.deferrable { " DEFERRABLE" } else { " NOT DEFERRABLE" }
+        let text = try conn.output(80)
+        defer text.destroy()
+        // The fixed capacity holds the longest combination including NUL.
+        try pg_append(text, "BEGIN")
+        try pg_append(text, isolation)
+        try pg_append(text, access)
+        try pg_append(text, deferrable)
+        let command = try pg_terminate_text(text)
+        return conn.control(command.text)
+    }
+
+    pub fn savepoint(self, name: String) -> Result[void, PgError] { return self.identifier("SAVEPOINT ", name) }
+    pub fn rollback_to(self, name: String) -> Result[void, PgError] { return self.identifier("ROLLBACK TO SAVEPOINT ", name) }
+    pub fn release_savepoint(self, name: String) -> Result[void, PgError] { return self.identifier("RELEASE SAVEPOINT ", name) }
+
+    fn identifier(self, prefix: String, name: String) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let command = pg_quote_identifier(prefix, name) catch |error| {
+            if error.kind == PgErrorKind.OutOfMemory { conn.disconnect(false) }
+            return Err(error)
+        }
+        defer command.destroy()
+        return conn.control(command.text)
+    }
+
+    pub fn reset_session(self) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        conn.reset() catch |error| {
+            if self.is_open() { conn.disconnect(false) }
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    pub fn cancel_query(host: String, port: i64, key: PgBackendKey) -> Result[void, PgError] {
+        return cancel_query(host, port, key)
+    }
+}
+
+impl PgConn {
+    fn reset(self) -> Result[void, PgError] {
+        if self.state.get().status != PgTxStatus.Idle { try self.control("ROLLBACK") }
+        try self.control("DISCARD ALL")
+        if self.state.get().status != PgTxStatus.Idle { return Err(pg_protocol("DISCARD ALL left a transaction open")) }
+        self.clear_prepared()
+        self.clear_notifications()
+        return Ok(void)
+    }
+}
+
+fn pg_quote_identifier(prefix: String, name: String) -> Result[PgOwnedText, PgError] {
+    if name.len == 0 { return Err(pg_protocol("missing PostgreSQL identifier")) }
+    if name.len > (max_frame() - prefix.len - 3) / 2 { return Err(pg_limit()) }
+    let bytes = try pg_bytes(prefix.len + name.len * 2 + 3)
+    let text = pg_quoted_text(bytes, prefix, name) catch |error| {
+        bytes.destroy()
+        return Err(error)
+    }
+    return Ok(text)
+}
+
+fn pg_quoted_text(bytes: ByteBuffer, prefix: String, name: String) -> Result[PgOwnedText, PgError] {
+    try pg_append(bytes, prefix)
+    try pg_put(bytes, 34)
+    let mut i = 0
+    while i < name.len {
+        let byte = unsafe { keel_str_byte_at(name, i) } as u8
+        if byte == 34 { try pg_put(bytes, byte) }
+        try pg_put(bytes, byte)
+        i += 1
+    }
+    try pg_put(bytes, 34)
+    return pg_terminate_text(bytes)
+}
+
+// PostgreSQL protocol 3.0 cancellation uses a new socket. Server EOF
+// acknowledges receipt before the caller may reuse the original session.
+pub fn cancel_query(host: String, port: i64, key: PgBackendKey) -> Result[void, PgError] {
+    let out = try pg_bytes(16)
+    defer out.destroy()
+    try pg_uint(out, 16, 4)
+    try pg_uint(out, 80877102, 4)
+    try pg_uint(out, key.process_id, 4)
+    try pg_uint(out, key.secret_key, 4)
+    let mut tcp = try pg_dial(host, port)
+    defer tcp.close()
+    try PgWire.Tcp(tcp).write_all(out)
+    let ack = tcp.recv_owned_bytes(1) catch |error| {
+        if error == NetErr.OutOfMemory { return Err(pg_memory()) }
+        return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL cancellation acknowledgement failed"))
+    }
+    defer ack.destroy()
+    if !ack.is_empty() { return Err(pg_protocol("unexpected PostgreSQL CancelRequest reply")) }
+    return Ok(void)
+}

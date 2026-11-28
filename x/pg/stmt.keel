@@ -1,0 +1,283 @@
+//! Named prepared statements and a per-connection LRU.
+
+package x.pg
+
+import types
+import wire
+import storage
+import session
+import client
+import commands
+import response
+import rows
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+const PG_CACHE_CAPACITY: i64 = 32
+const PG_PREPARED_LIMIT: i64 = 1024
+
+// Statement IDs are never reused within a session. Handles remain safe
+// after deallocation, cache eviction, DISCARD ALL, or connection close.
+pub struct PgStmt {
+    slot: PgSlot,
+    id: u64,
+}
+
+impl PgStmt {
+    pub fn query(self, params: Vec[Option[String]]) -> Result[PgRows, PgError] {
+        return self.query_bound(PgBindings.Text(params))
+    }
+
+    pub fn query_typed(self, params: Vec[PgParam]) -> Result[PgRows, PgError] {
+        return self.query_bound(PgBindings.Typed(params))
+    }
+
+    pub fn exec(self, params: Vec[Option[String]]) -> Result[String, PgError] {
+        return self.exec_bound(PgBindings.Text(params))
+    }
+
+    pub fn exec_typed(self, params: Vec[PgParam]) -> Result[String, PgError] {
+        return self.exec_bound(PgBindings.Typed(params))
+    }
+
+    fn exec_bound(self, params: PgBindings) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.exec_tag(try self.run(conn, params))
+    }
+
+    fn query_bound(self, params: PgBindings) -> Result[PgRows, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return self.run(conn, params)
+    }
+
+    fn run(self, conn: PgConn, params: PgBindings) -> Result[PgRows, PgError] {
+        let index = conn.prepared_index(self.id) orelse { return Err(pg_closed()) }
+        let entry = try conn.touch_statement(index)
+        return conn.query_bound("", entry.name.text, params)
+    }
+
+    pub fn close(self) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let index = conn.prepared_index(self.id) orelse { return Err(pg_closed()) }
+        return conn.close_statement(index)
+    }
+}
+
+impl PgClient {
+    pub fn prepare(self, name: String, sql: String) -> Result[PgStmt, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        if name == "" { return Err(pg_protocol("a PostgreSQL prepared statement requires a name")) }
+        if let Some(entry) = conn.named_statement(name) {
+            if entry.sql.text != sql { return Err(pg_protocol("statement name already identifies different SQL")) }
+            return Ok(PgStmt { slot: self.slot, id: entry.id })
+        }
+        let id = try conn.prepare_statement(name, sql, false)
+        return Ok(PgStmt { slot: self.slot, id: id })
+    }
+
+    pub fn prepare_cached(self, sql: String) -> Result[PgStmt, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let mut i = 0
+        let mut count = 0
+        let mut oldest: Option[i64] = None
+        let mut last_used: u64 = 0
+        while i < conn.prepared.len() {
+            let entry = conn.prepared.get(i) orelse { break }
+            if entry.cached {
+                if entry.sql.text == sql {
+                    let used = try conn.touch_statement(i)
+                    return Ok(PgStmt { slot: self.slot, id: used.id })
+                }
+                count += 1
+                if oldest == None || entry.last_used < last_used {
+                    oldest = Some(i)
+                    last_used = entry.last_used
+                }
+            }
+            i += 1
+        }
+        if count == PG_CACHE_CAPACITY {
+            let index = oldest orelse { return Err(pg_protocol("missing cached statement")) }
+            try conn.close_statement(index)
+        }
+        let name = conn.cache_name() catch |error| {
+            if error.kind == PgErrorKind.OutOfMemory { conn.disconnect(false) }
+            return Err(error)
+        }
+        defer name.destroy()
+        let id = try conn.prepare_statement(name.text, sql, true)
+        return Ok(PgStmt { slot: self.slot, id: id })
+    }
+
+    pub fn clear_statement_cache(self) -> Result[void, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let mut i = conn.prepared.len()
+        while i > 0 {
+            i -= 1
+            let entry = conn.prepared.get(i) orelse { break }
+            if entry.cached { try conn.close_statement(i) }
+        }
+        return Ok(void)
+    }
+}
+
+impl PgConn {
+    fn prepared_index(self, id: u64) -> Option[i64] {
+        let mut i = 0
+        while i < self.prepared.len() {
+            let entry = self.prepared.get(i) orelse { break }
+            if entry.id == id { return Some(i) }
+            i += 1
+        }
+        return None
+    }
+
+    fn named_statement(self, name: String) -> Option[PgPrepared] {
+        let mut i = 0
+        while i < self.prepared.len() {
+            let entry = self.prepared.get(i) orelse { break }
+            if entry.name.text == name { return Some(entry) }
+            i += 1
+        }
+        return None
+    }
+
+    fn statement_sequence(self) -> Result[u64, PgError] {
+        let mut state = self.state.get()
+        if state.statement_seq == 18446744073709551615 { return Err(pg_limit()) }
+        state.statement_seq += 1
+        self.state.set(state)
+        return Ok(state.statement_seq)
+    }
+
+    fn touch_statement(self, index: i64) -> Result[PgPrepared, PgError] {
+        let mut entry = self.prepared.get(index) orelse { return Err(pg_closed()) }
+        if entry.cached {
+            entry.last_used = try self.statement_sequence()
+            let _updated = self.prepared.set(index, entry)
+        }
+        return Ok(entry)
+    }
+
+    fn cache_name(self) -> Result[PgOwnedText, PgError] {
+        while true {
+            let id = try self.statement_sequence()
+            let bytes = try pg_bytes(32)
+            let name = pg_format_cache_name(bytes, id) catch |error| {
+                bytes.destroy()
+                return Err(error)
+            }
+            if let Some(_) = self.named_statement(name.text) { name.destroy() }
+            else { return Ok(name) }
+        }
+        return Err(pg_limit())
+    }
+
+    fn prepare_statement(self, name: String, sql: String, cached: bool) -> Result[u64, PgError] {
+        if self.prepared.len() == PG_PREPARED_LIMIT || name.len > 1024 || sql.len > max_frame() {
+            return Err(pg_limit())
+        }
+        let id = try self.statement_sequence()
+        self.install_statement(id, name, sql, cached) catch |error| {
+            self.on_error(error)
+            return Err(error)
+        }
+        return Ok(id)
+    }
+
+    fn install_statement(self, id: u64, name: String, sql: String, cached: bool) -> Result[void, PgError] {
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        try pg_parse(out, name, sql)
+        try pg_target(out, 68, 83, name)
+        try pg_empty_message(out, 83)
+        let entry = try pg_prepared_entry(id, name, sql, cached)
+        self.prepare_exchange(out, entry) catch |error| {
+            entry.destroy()
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn prepare_exchange(self, out: ByteBuffer, entry: PgPrepared) -> Result[void, PgError] {
+        try self.wire.write_all(out)
+        let mut reader = PgResponse.start(self)
+        reader.prepare_result() catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+        try reader.ready()
+        return pg_push(self.prepared, entry)
+    }
+
+    fn close_statement(self, index: i64) -> Result[void, PgError] {
+        let entry = self.prepared.get(index) orelse { return Err(pg_closed()) }
+        self.deallocate(entry.name.text) catch |error| {
+            self.on_error(error)
+            return Err(error)
+        }
+        if let Some(removed) = self.prepared.swap_remove(index) { removed.destroy() }
+        return Ok(void)
+    }
+
+    fn deallocate(self, name: String) -> Result[void, PgError] {
+        let out = try pg_bytes(32)
+        defer out.destroy()
+        try pg_target(out, 67, 83, name)
+        try pg_empty_message(out, 83)
+        try self.wire.write_all(out)
+        let mut reader = PgResponse.start(self)
+        reader.expect_empty(51) catch |error| {
+            try reader.recover(error)
+            return Err(error)
+        }
+        return reader.ready()
+    }
+}
+
+fn pg_prepared_entry(id: u64, name: String, sql: String, cached: bool) -> Result[PgPrepared, PgError] {
+    let owned_name = try pg_string_owner(name)
+    let owned_sql = pg_string_owner(sql) catch |error| {
+        owned_name.destroy()
+        return Err(error)
+    }
+    return Ok(PgPrepared { id: id, name: owned_name, sql: owned_sql, cached: cached, last_used: id })
+}
+
+fn pg_format_cache_name(bytes: ByteBuffer, id: u64) -> Result[PgOwnedText, PgError] {
+    try pg_append(bytes, "keel_cache_")
+    try pg_decimal(bytes, id)
+    return pg_terminate_text(bytes)
+}
+
+impl PgResponse {
+    fn expect_empty(mut self, tag: u8) -> Result[void, PgError] {
+        let message = try self.checked_message()
+        defer message.body.destroy()
+        if message.tag != tag || !message.body.is_empty() {
+            return Err(pg_protocol("unexpected PostgreSQL statement response"))
+        }
+        return Ok(void)
+    }
+
+    fn prepare_result(mut self) -> Result[void, PgError] {
+        try self.expect_empty(49)
+        let parameters = try self.checked_message()
+        defer parameters.body.destroy()
+        if parameters.tag != 116 { return Err(pg_protocol("expected ParameterDescription")) }
+        let count = (try pg_uint_at(parameters.body, 0, 2)) as i64
+        if parameters.body.len() != 2 + 4 * count { return Err(pg_protocol("invalid ParameterDescription")) }
+        let result = try self.checked_message()
+        defer result.body.destroy()
+        if result.tag == 84 { return pg_describe(result.body, None) }
+        if result.tag != 110 || !result.body.is_empty() { return Err(pg_protocol("expected statement RowDescription or NoData")) }
+        return Ok(void)
+    }
+}

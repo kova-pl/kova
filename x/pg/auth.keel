@@ -236,37 +236,69 @@ fn pg_iterations(text: String) -> Result[i64, PgError] {
 
 // PBKDF2-HMAC-SHA-256, one 32-byte block. Hash APIs expose hex digests,
 // so decode each U value before feeding it back into the next HMAC.
-fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -> Result[ByteString, PgError] {
+fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -> Result[ByteBuffer, PgError] {
     let input = try pg_bytes(salt.len() + 4)
     defer input.destroy()
     let mut j = 0
     while j < salt.len() {
-        let byte = salt.at(j) orelse { return Err(pg_scram_error()) }
-        try pg_put(input, byte)
+        try pg_put(input, salt.at(j) orelse 0)
         j += 1
     }
     try pg_uint(input, 1, 4)
-    let initial = try pg_decode_hex(try pg_hex(input))
-    let mut u = try pg_decode_hex(hmac_sha256_hex_bytes(password, initial))
+    let first = try pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(input)))
+    let current = try pg_bytes(32)
+    defer current.destroy()
     let folded = try pg_bytes(32)
-    defer folded.destroy()
-    j = 0
+    pg_fold_password(password, current, folded, first, iterations) catch |error| {
+        folded.destroy()
+        return Err(error)
+    }
+    return Ok(folded)
+}
+
+fn pg_fold_password(password: ByteString, current: ByteBuffer, folded: ByteBuffer, first: ByteString, iterations: i64) -> Result[void, PgError] {
+    let mut j = 0
     while j < 32 {
-        try pg_put(folded, u.at(j) orelse 0)
+        let byte = first.at(j) orelse { return Err(pg_scram_error()) }
+        try pg_put(current, byte)
+        try pg_put(folded, byte)
         j += 1
     }
-    let mut i = 1
-    while i < iterations {
-        u = try pg_decode_hex(hmac_sha256_hex_bytes(password, u))
-        j = 0
+    let mut remaining = iterations - 1
+    while remaining > 0 {
+        let count = if remaining > 64 { 64 } else { remaining }
+        try pg_fold_rounds(password, current, folded, count)
+        remaining -= count
+    }
+    return Ok(void)
+}
+
+fn pg_fold_rounds(password: ByteString, current: ByteBuffer, folded: ByteBuffer, count: i64) -> Result[void, PgError] {
+    // std.crypto formats digests as strings. Retire that scratch after each
+    // group of rounds and keep only the two 32-byte accumulators.
+    let scratch = try pg_auth_scratch(PgAuthStep.Initial)
+    defer scratch.arena.destroy()
+    let ok = with (mem: scratch.arena) {
+        pg_fold_group(password, current, folded, count)
+    }
+    if !ok { return Err(pg_scram_error()) }
+    return Ok(void)
+}
+
+fn pg_fold_group(password: ByteString, current: ByteBuffer, folded: ByteBuffer, count: i64) -> bool {
+    let mut i = 0
+    while i < count {
+        let next = pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(current))) catch |_| { return false }
+        let mut j = 0
         while j < 32 {
-            let byte = (folded.at(j) orelse 0) ^ (u.at(j) orelse 0)
-            folded.set(j, byte) catch |_| { return Err(pg_scram_error()) }
+            let byte = next.at(j) orelse { return false }
+            current.set(j, byte) catch |_| { return false }
+            folded.set(j, (folded.at(j) orelse 0) ^ byte) catch |_| { return false }
             j += 1
         }
         i += 1
     }
-    return pg_decode_hex(try pg_hex(folded))
+    return true
 }
 
 fn pg_scram_continue(wire: PgWire, body: ByteBuffer, start: PgScramStart, password: String) -> Result[String, PgError] {
@@ -283,7 +315,9 @@ fn pg_scram_continue(wire: PgWire, body: ByteBuffer, start: PgScramStart, passwo
     let salt = try pg_base64(salt_field.text)
     if salt.len() == 0 || salt.len() > 1024 { return Err(pg_scram_error()) }
     let iterations = try pg_iterations(count.text)
-    let salted = try pg_salted_password(ByteString.from_str(password), salt, iterations)
+    let salted_bytes = try pg_salted_password(ByteString.from_str(password), salt, iterations)
+    defer salted_bytes.destroy()
+    let salted = ByteString.from_bytes(salted_bytes)
     let client_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Client Key")))
     let stored = try pg_decode_hex(sha256_hex_bytes(client_key))
     let server_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Server Key")))
