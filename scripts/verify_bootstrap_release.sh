@@ -204,6 +204,6 @@ export TMPDIR="$work/tmp"
     grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$' ||
     fail 'expected the packaged Stage-1 self-hosted compiler'
 cmake -S "$root" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEEL_LEGACY_STAGE0=OFF -DKEELC_BOOTSTRAP="$compiler"
+    -DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEELC_BOOTSTRAP="$compiler"
 cmake --build "$work/build" --target keelc
 bash "$root/scripts/verify_bootstrap.sh" "$work/build"

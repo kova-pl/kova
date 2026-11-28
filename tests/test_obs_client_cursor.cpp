@@ -1,6 +1,6 @@
 #include "keel/obs/obs_client.hpp"
 #include "keel/runtime/rt_stackless.h"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 #include "../src/driver/lint_tool.hpp"
 
 #include <array>

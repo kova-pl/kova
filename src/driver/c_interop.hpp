@@ -4,12 +4,7 @@
 
 #include "keel/kir/ir.hpp"
 
-namespace keel { struct AstContext; struct FnDecl; }
-namespace keel::sema { struct FnSymbol; struct SemaResult; }
-
 namespace keel::driver {
-
-struct LoadedProgram;
 
 class CHeader {
 public:
@@ -33,11 +28,7 @@ public:
         return render();
     }
 
-    std::string emit(const LoadedProgram& program, const sema::SemaResult& sema);
-
 private:
-    void add_export(const AstContext& ast, const FnDecl& fn, const sema::FnSymbol* signature);
-
     std::string render() const {
         std::ostringstream out;
         out << "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n";

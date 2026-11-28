@@ -13,7 +13,7 @@
 
 #include "keel/build/build_timings.hpp"
 #include "keel/build/wasm_size.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <array>

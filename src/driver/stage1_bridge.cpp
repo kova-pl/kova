@@ -349,9 +349,7 @@ bool has_stage1_analyzer() {
 }
 
 std::string_view stage1_analysis_error() {
-#if KEEL_HOST_ONLY
     if (!has_stage1_analyzer()) return "Stage-1 analyzer is not linked";
-#endif
     return "Stage-1 analysis did not return a semantic snapshot";
 }
 

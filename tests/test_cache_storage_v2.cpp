@@ -3,7 +3,7 @@
 #include "keel/build/step_dag.hpp"
 #include "keel/build/virtual_workspace.hpp"
 #include "keel/build/wasm_chunks.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <atomic>

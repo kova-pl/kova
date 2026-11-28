@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|v1|stage1-core|stage1-v02|s1-sound-ergo|s1-catch-match|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=s1-catch-match|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|s1-catch-match|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -604,8 +604,7 @@ verify_format_roundtrip() {
 verify_fmt() {
     local source label compiler
     local retired="$fixtures/neg_v1_legacy_error_union.keel"
-    for compiler in "$stage0" "$stage1"; do
-        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
+    for compiler in "$formatter"; do
         ((total += 1))
         if ! "$compiler" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
             grep -Fq 'use `Result[T, E]`' fmt.stderr; then
@@ -1078,6 +1077,14 @@ verify_s1_sound_ergo() {
     verify_s1_sound_ergo_demo
 }
 
+verify_s1_catch_match() {
+    verify_stage1_v02_case run s1_pos_catch_match_resilience.keel
+    verify_stage1_v02_case check s1_neg_catch_match_unhandled.keel E0846
+    verify_stage1_v02_case check s1_neg_catch_match_unreachable.keel E0847
+    verify_stage1_v02_case check s1_neg_catch_match_void_result.keel E0202
+    verify_stage1_v02_case run s1_pos_catch_match_island.keel
+}
+
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
@@ -1334,6 +1341,7 @@ case "$gate" in
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
     s1-sound-ergo) verify_s1_sound_ergo ;;
+    s1-catch-match) verify_s1_catch_match ;;
     cross-wave) verify_cross_wave ;;
     we57) verify_we57 ;;
     wf) verify_wf ;;

@@ -1,7 +1,7 @@
 #include "keel/build/global_cache.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <chrono>
 #include <cstdlib>

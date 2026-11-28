@@ -364,9 +364,7 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
         return 0;
     }
     if (watch_once) watch = true;
-#if KEEL_HOST_ONLY
     if (!has_stage1_analyzer()) watch = false;
-#endif
 
     detail::TargetDiscovery discovery;
     std::string error;
@@ -386,7 +384,6 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
 
     const bool raw_output = syntax_only || emit_bmeta || emit_llvm || emit_mgr_graph || emit_sema_json;
     if (raw_output) {
-#if KEEL_HOST_ONLY
         if (!has_stage1_analyzer()) {
             std::cerr << "error: " << stage1_analysis_error() << '\n';
             return 2;
@@ -394,9 +391,6 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
         // A normal Stage-1 check resolves the project's manifest and mounted dependencies.
         if (emit_sema_json && compiler_exe.empty() && !syntax_only && !emit_bmeta && !emit_llvm &&
             !emit_mgr_graph && passthrough.empty()) {
-#else
-        if (emit_sema_json && compiler_exe.empty() && has_stage1_analyzer()) {
-#endif
             int status = 0;
             bool emitted = false;
             for (const auto& target : discovery.files) {
