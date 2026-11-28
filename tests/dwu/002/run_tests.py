@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Acceptance tests for Kovar's pinned Unicode 16.0.0 table pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+sys.dont_write_bytecode = True
+
+TEST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TEST_DIR.parents[2]
+TOOL_DIR = REPO_ROOT / "tools" / "unicode16"
+GENERATOR = TOOL_DIR / "generate.py"
+INPUT_MANIFEST = TOOL_DIR / "UNICODE16_INPUT_MANIFEST.json"
+DATA_ROOT = TOOL_DIR / "data" / "16.0.0"
+GOLDEN = TEST_DIR / "golden"
+FIXTURE = TEST_DIR / "fixtures" / "edge_cases.json"
+OUTPUT_NAMES = {
+    "unicode16_tables.h",
+    "unicode16_tables.json",
+    "unicode16_manifest.json",
+}
+
+if str(TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR))
+
+from lookup import Unicode16LookupError, Unicode16Tables  # noqa: E402
+
+
+def digest_lines(entries: list[tuple[str, str]]) -> str:
+    payload = "".join(f"{digest}  {path}\n" for path, digest in sorted(entries))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def code_points(fields: list[str]) -> tuple[int, ...]:
+    return tuple(int(field, 16) for field in fields)
+
+
+def text_from_hex(fields: list[str]) -> str:
+    return "".join(chr(code_point) for code_point in code_points(fields))
+
+
+class Unicode16Acceptance(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        cls.temporary = tempfile.TemporaryDirectory(
+            prefix="kovar-unicode16-dwu002-"
+        )
+        cls.addClassCleanup(cls.temporary.cleanup)
+        cls.temp = Path(cls.temporary.name)
+
+        shuffled_manifest = json.loads(INPUT_MANIFEST.read_text(encoding="utf-8"))
+        shuffled_manifest["data_root"] = str(DATA_ROOT.resolve())
+        shuffled_manifest["sources"] = list(reversed(shuffled_manifest["sources"]))
+        cls.shuffled_manifest = cls.temp / "shuffled-input-manifest.json"
+        cls.shuffled_manifest.write_text(
+            json.dumps(shuffled_manifest, indent=1) + "\n",
+            encoding="utf-8",
+        )
+
+        cls.generated: dict[str, tuple[Path, dict[str, bytes]]] = {}
+        cls.generated["primary"] = cls.generate(
+            "primary", "1", INPUT_MANIFEST
+        )
+        cls.generated["repeat"] = cls.generate(
+            "repeat", "987654", INPUT_MANIFEST
+        )
+        cls.generated["shuffled"] = cls.generate(
+            "shuffled", "random", cls.shuffled_manifest
+        )
+        cls.tables = Unicode16Tables(cls.generated["primary"][0])
+
+    @classmethod
+    def generate(
+        cls,
+        label: str,
+        hash_seed: str,
+        manifest: Path,
+    ) -> tuple[Path, dict[str, bytes]]:
+        output_dir = cls.temp / label
+        environment = os.environ.copy()
+        environment["PYTHONHASHSEED"] = hash_seed
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(GENERATOR),
+                "--input-manifest",
+                str(manifest),
+                "--output-dir",
+                str(output_dir),
+            ],
+            cwd=REPO_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            raise AssertionError(
+                f"generator failed for {label}:\n{completed.stdout}\n{completed.stderr}"
+            )
+        names = {path.name for path in output_dir.iterdir()}
+        if names != OUTPUT_NAMES:
+            raise AssertionError(f"unexpected outputs for {label}: {sorted(names)}")
+        payloads = {
+            path.name: path.read_bytes()
+            for path in sorted(output_dir.iterdir())
+        }
+        return output_dir, payloads
+
+    def test_pinned_manifest_hashes(self) -> None:
+        document = json.loads(INPUT_MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(document["unicode_version"], "16.0.0")
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(len(document["archive"]["sha256"]), 64)
+        self.assertEqual(len(document["sources"]), 17)
+
+        required = {
+            "UnicodeData.txt",
+            "PropertyAliases.txt",
+            "PropertyValueAliases.txt",
+            "PropList.txt",
+            "DerivedCoreProperties.txt",
+            "DerivedNormalizationProps.txt",
+            "Scripts.txt",
+            "ScriptExtensions.txt",
+            "CompositionExclusions.txt",
+            "NormalizationTest.txt",
+            "auxiliary/GraphemeBreakProperty.txt",
+            "auxiliary/GraphemeBreakTest.txt",
+            "emoji/emoji-data.txt",
+            "emoji/emoji-sequences.txt",
+            "emoji/emoji-zwj-sequences.txt",
+        }
+        sources = {source["path"]: source for source in document["sources"]}
+        self.assertTrue(required.issubset(sources))
+        entries: list[tuple[str, str]] = []
+        for relative, source in sources.items():
+            path = DATA_ROOT / relative
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(actual, source["sha256"], relative)
+            entries.append((relative, actual))
+        self.assertEqual(
+            digest_lines(entries),
+            self.fixture["input_set_sha256"],
+        )
+
+    def test_repeated_and_shuffled_generation_is_byte_identical(self) -> None:
+        primary = self.generated["primary"][1]
+        for label in ("repeat", "shuffled"):
+            self.assertEqual(primary, self.generated[label][1], label)
+
+    def test_same_directory_rerun_is_stable(self) -> None:
+        output_dir, before = self.generated["primary"]
+        _, after = self.generate("primary", "7", INPUT_MANIFEST)
+        self.assertEqual(before, after)
+        for path in output_dir.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o444, path.name)
+
+    def test_golden_artifacts_match(self) -> None:
+        primary = self.generated["primary"][1]
+        for name in OUTPUT_NAMES:
+            self.assertEqual(
+                primary[name],
+                (GOLDEN / name).read_bytes(),
+                name,
+            )
+
+    def test_outputs_are_read_only_and_leave_no_staging_files(self) -> None:
+        for label, (output_dir, _) in self.generated.items():
+            for path in output_dir.iterdir():
+                self.assertEqual(
+                    path.stat().st_mode & 0o777,
+                    0o444,
+                    f"{label}/{path.name}",
+                )
+                self.assertNotIn(".tmp", path.name)
+            self.assertEqual({path.name for path in output_dir.iterdir()}, OUTPUT_NAMES)
+
+    def test_dataset_digest_is_stable_and_verifiable(self) -> None:
+        expected = self.fixture["dataset_sha256"]
+        manifests = []
+        for label, (_, payloads) in self.generated.items():
+            manifest = json.loads(payloads["unicode16_manifest.json"])
+            manifests.append(manifest)
+            self.assertEqual(manifest["dataset_sha256"], expected, label)
+            entries = [
+                (artifact["path"], artifact["sha256"])
+                for artifact in manifest["artifacts"]
+            ]
+            self.assertEqual(digest_lines(entries), expected, label)
+            self.assertEqual(
+                manifest["input_set_sha256"],
+                self.fixture["input_set_sha256"],
+                label,
+            )
+        self.assertTrue(all(manifest == manifests[0] for manifest in manifests))
+        self.assertEqual(self.tables.dataset_sha256, expected)
+        self.assertEqual(self.tables.recompute_dataset_digest(), expected)
+
+    def test_code_point_edge_fixtures(self) -> None:
+        for entry in self.fixture["code_points"]:
+            code_point = entry["code_point"]
+            for property_name, expected in entry["properties"].items():
+                with self.subTest(
+                    label=entry["label"],
+                    code_point=f"U+{code_point:04X}",
+                    property=property_name,
+                ):
+                    actual = self.tables.property_value(code_point, property_name)
+                    if property_name == "Script_Extensions":
+                        actual = list(actual)
+                    self.assertEqual(actual, expected)
+
+    def test_alias_fixtures(self) -> None:
+        for alias, canonical in self.fixture["property_aliases"]:
+            with self.subTest(property_alias=alias):
+                self.assertEqual(self.tables.canonical_property(alias), canonical)
+        for property_name, alias, expected in self.fixture["value_aliases"]:
+            with self.subTest(property=property_name, value_alias=alias):
+                self.assertEqual(
+                    self.tables.canonical_value(property_name, alias),
+                    expected,
+                )
+
+    def test_property_match_fixtures(self) -> None:
+        for entry in self.fixture["matches"]:
+            with self.subTest(
+                code_point=f"U+{entry['code_point']:04X}",
+                query=entry["query"],
+            ):
+                self.assertEqual(
+                    self.tables.matches_code_point(
+                        entry["code_point"], entry["query"]
+                    ),
+                    entry["expected"],
+                )
+
+    def test_string_property_fixtures(self) -> None:
+        for entry in self.fixture["string_properties"]:
+            text = text_from_hex(entry["code_points_hex"])
+            with self.subTest(property=entry["property"], text=entry["code_points_hex"]):
+                self.assertEqual(
+                    self.tables.matches_string(text, entry["property"]),
+                    entry["expected"],
+                )
+                self.assertEqual(
+                    self.tables.matches_string(text, "RGI_Emoji"),
+                    entry["rgi"],
+                )
+        self.assertEqual(
+            set(self.tables.document["v_mode_string_properties"]),
+            {
+                "Basic_Emoji",
+                "Emoji_Keycap_Sequence",
+                "RGI_Emoji_Modifier_Sequence",
+                "RGI_Emoji_Flag_Sequence",
+                "RGI_Emoji_Tag_Sequence",
+                "RGI_Emoji_ZWJ_Sequence",
+                "RGI_Emoji",
+            },
+        )
+
+    def test_normalization_edge_fixtures(self) -> None:
+        for entry in self.fixture["normalization"]:
+            source = text_from_hex(entry["source_hex"])
+            expected = code_points(entry["nfc_hex"])
+            with self.subTest(source=entry["source_hex"]):
+                actual = tuple(ord(char) for char in self.tables.nfc(source))
+                self.assertEqual(actual, expected)
+
+    def test_grapheme_edge_fixtures(self) -> None:
+        for entry in self.fixture["graphemes"]:
+            text = text_from_hex(entry["code_points_hex"])
+            with self.subTest(label=entry["label"]):
+                self.assertEqual(
+                    self.tables.grapheme_boundaries(text),
+                    entry["boundaries"],
+                )
+
+    def test_normalization_conformance(self) -> None:
+        path = DATA_ROOT / "NormalizationTest.txt"
+        failures: list[str] = []
+        count = 0
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            payload = line.split("#", 1)[0].strip()
+            if not payload or payload.startswith("@"):
+                continue
+            fields = [field.strip() for field in payload.split(";")]
+            if len(fields) < 5:
+                continue
+            sequences = [code_points(field.split()) if field else () for field in fields[:5]]
+            c1, c2, c3, c4, c5 = sequences
+            texts = ["".join(chr(value) for value in sequence) for sequence in sequences]
+            checks = (
+                (texts[0], c2),
+                (texts[1], c2),
+                (texts[2], c2),
+                (texts[3], c4),
+                (texts[4], c4),
+            )
+            count += 1
+            for source, expected in checks:
+                actual = tuple(ord(char) for char in self.tables.nfc(source))
+                if actual != expected:
+                    failures.append(
+                        f"line {line_number}: expected {expected!r}, got {actual!r}"
+                    )
+                    break
+            if len(failures) == 8:
+                break
+        self.assertGreater(count, 19000)
+        if failures:
+            self.fail("\n".join(failures))
+
+    def test_grapheme_conformance(self) -> None:
+        path = DATA_ROOT / "auxiliary" / "GraphemeBreakTest.txt"
+        failures: list[str] = []
+        count = 0
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            payload = line.split("#", 1)[0].strip()
+            if not payload:
+                continue
+            expected: list[int] = []
+            values: list[int] = []
+            offset = 0
+            for token in payload.split():
+                if token == "÷":
+                    expected.append(offset)
+                elif token == "×":
+                    continue
+                else:
+                    values.append(int(token, 16))
+                    offset += 1
+            count += 1
+            text = "".join(chr(value) for value in values)
+            actual = self.tables.grapheme_boundaries(text)
+            if actual != expected:
+                failures.append(
+                    f"line {line_number}: expected {expected!r}, got {actual!r}"
+                )
+                if len(failures) == 8:
+                    break
+        self.assertGreater(count, 1000)
+        if failures:
+            self.fail("\n".join(failures))
+
+    def test_c_header_compiles_and_looks_up(self) -> None:
+        compiler = shutil.which(os.environ.get("CC", "cc"))
+        if compiler is None:
+            self.skipTest("no C compiler available")
+        source = self.temp / "c_header_smoke.c"
+        executable = self.temp / "c_header_smoke"
+        source.write_text(
+            r'''
+#include <stdint.h>
+#include <string.h>
+#include "unicode16_tables.h"
+
+static const kovar_unicode16_binary_table *find_binary(const char *name)
+{
+    size_t index;
+    for (index = 0; index < kovar_unicode16_binary_property_count; ++index) {
+        if (strcmp(kovar_unicode16_binary_properties[index].name, name) == 0)
+            return &kovar_unicode16_binary_properties[index];
+    }
+    return 0;
+}
+
+static const kovar_unicode16_string_table *find_string(const char *name)
+{
+    size_t index;
+    for (index = 0; index < kovar_unicode16_string_property_count; ++index) {
+        if (strcmp(kovar_unicode16_string_properties[index].name, name) == 0)
+            return &kovar_unicode16_string_properties[index];
+    }
+    return 0;
+}
+
+int main(void)
+{
+    const kovar_unicode16_binary_table *extended_pictographic;
+    const kovar_unicode16_string_table *keycap;
+    const kovar_unicode16_set_range *script_extensions;
+    const uint32_t keycap_sequence[] = {0x0023u, 0xFE0Fu, 0x20E3u};
+    size_t index;
+    int found_alias = 0;
+
+    if (strcmp(kovar_unicode16_general_category(0x41u), "Lu") != 0)
+        return 1;
+    if (strcmp(kovar_unicode16_script(0x30FCu), "Common") != 0)
+        return 2;
+    if (kovar_unicode16_combining_class(0x0301u) != 230u)
+        return 3;
+    if (strcmp(kovar_unicode16_grapheme_break(0x1F1E6u), "Regional_Indicator") != 0)
+        return 4;
+
+    extended_pictographic = find_binary("Extended_Pictographic");
+    if (extended_pictographic == 0 ||
+        !kovar_unicode16_span_contains(
+            extended_pictographic->spans,
+            extended_pictographic->span_count,
+            0x1F600u))
+        return 5;
+
+    script_extensions = kovar_unicode16_find_set_range(
+        kovar_unicode16_script_extensions,
+        sizeof(kovar_unicode16_script_extensions) /
+            sizeof(kovar_unicode16_script_extensions[0]),
+        0x30FCu);
+    if (script_extensions == 0)
+        return 6;
+    for (index = 0; index < script_extensions->value_count; ++index) {
+        if (strcmp(script_extensions->values[index], "Katakana") == 0)
+            break;
+    }
+    if (index == script_extensions->value_count)
+        return 7;
+
+    keycap = find_string("Emoji_Keycap_Sequence");
+    if (keycap == 0 ||
+        !kovar_unicode16_string_equals(
+            keycap, keycap_sequence,
+            sizeof(keycap_sequence) / sizeof(keycap_sequence[0])))
+        return 8;
+
+    for (index = 0; index < kovar_unicode16_property_alias_count; ++index) {
+        if (strcmp(
+                kovar_unicode16_property_aliases[index].canonical,
+                "General_Category") == 0) {
+            found_alias = 1;
+            break;
+        }
+    }
+    if (!found_alias)
+        return 9;
+    return 0;
+}
+''',
+            encoding="utf-8",
+        )
+        completed = subprocess.run(
+            [
+                compiler,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-const-variable",
+                "-Wno-unused-function",
+                f"-I{GOLDEN}",
+                str(source),
+                "-o",
+                str(executable),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            self.fail(f"C header compile failed:\n{completed.stderr}")
+        executed = subprocess.run(
+            [str(executable)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+
+    def test_lookup_rejects_tampered_tables(self) -> None:
+        tampered = self.temp / "tampered"
+        shutil.copytree(self.generated["primary"][0], tampered)
+        for path in tampered.iterdir():
+            path.chmod(0o644)
+        table = tampered / "unicode16_tables.json"
+        table.write_bytes(table.read_bytes() + b"\n")
+        with self.assertRaises(Unicode16LookupError):
+            Unicode16Tables(tampered)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
