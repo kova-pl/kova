@@ -2,6 +2,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/build/virtual_workspace.hpp"
+#include "keel/build/wasm_chunks.hpp"
 #include "keel/sema/json.hpp"
 
 #include <algorithm>
@@ -321,6 +322,35 @@ void test_atomic_and_hash(const fs::path& root) {
           "all candidates in a directory share a single snapshot");
 }
 
+void test_wasm_blob_repair(const fs::path& root) {
+    const Environment no_base("KEEL_BASE_CACHE_DIRS", nullptr);
+    ActionCache cache(root);
+    WasmChunk chunk{};
+    chunk.package.name = "example";
+    chunk.key = blake3_hex("wasm repair");
+    const std::string wasm("\0asm\1\0\0\0", 8);
+    int compiles = 0;
+    const auto compile = [&](const WasmChunk&, std::string& output, std::string&) {
+        ++compiles;
+        output = wasm;
+        return true;
+    };
+    std::string digest, error, bytes;
+    check(cache.run_wasm_chunk(chunk, compile, digest, error), error);
+    const auto blob = GlobalCacheLayout(root).cas_path(digest);
+    fs::permissions(blob, fs::perms::owner_write, fs::perm_options::add);
+    write(blob, "short");
+    check(cache.run_wasm_chunk(chunk, compile, digest, error) && compiles == 2, error);
+    check(cache.read_blob(digest, bytes) && bytes == wasm, "rebuild repairs a truncated WASM CAS blob");
+
+    fs::permissions(blob, fs::perms::owner_write, fs::perm_options::add);
+    write(blob, "tampered");
+    chunk.key = blake3_hex("another action with the same wasm");
+    check(cache.run_wasm_chunk(chunk, compile, digest, error) && compiles == 3, error);
+    check(cache.read_blob(digest, bytes) && bytes == wasm, "publication repairs same-size CAS corruption");
+    check(cache.run_wasm_chunk(chunk, {}, digest, error), "repaired action is reusable: " + error);
+}
+
 void test_pack_and_virtual_tree(const Commands& cmd) {
     const auto repo = cmd.folder / "git-project";
     const auto worktree = cmd.folder / "git-worktree";
@@ -476,6 +506,7 @@ int main(int argc, char** argv) {
         const Environment scratch("KEEL_SCRATCH_DIR", commands.folder / "test-scratch");
         test_zones(commands);
         test_atomic_and_hash(commands.folder / "atomic");
+        test_wasm_blob_repair(commands.folder / "wasm-repair");
         test_pack_and_virtual_tree(commands);
         test_bundles(commands);
         std::cout << "Cache storage v2 passed\n";

@@ -2014,8 +2014,9 @@ bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
         lock.lock();
         const auto save_blob = [&](const std::string& digest, std::string_view bytes) {
             const auto path = layout.cas_path(digest);
-            std::error_code error;
-            if (!fs::is_regular_file(fs::symlink_status(path, error))) publish_cache_file(path, bytes);
+            std::string existing;
+            if (load_cache_file(path, bytes.size(), existing) && existing == bytes) return;
+            publish_cache_file(path, bytes, false, kRecordMode);
         };
         for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
         if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
