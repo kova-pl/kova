@@ -562,7 +562,6 @@ add_custom_command(
             # multi-config generators).
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     DEPENDS ${_keel_stage1_sources} ${_keel_stage1_bootstrap_dep} keel_codegen keel_driver keel_rt
-            std/ui/style.keel
             scripts/gen_backend_rsp.py
     VERBATIM
     COMMENT "Bootstrapping the self-hosted keelc"
