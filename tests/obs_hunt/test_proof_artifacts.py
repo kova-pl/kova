@@ -1164,6 +1164,15 @@ class ProvenanceTests(unittest.TestCase):
                 **identity_kwargs(dependencies=[bad_digest]),
             )
 
+        contradictory_status = copy.deepcopy(dependency)
+        contradictory_status["status"] = "no_witness_within_bound"
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(
+                vc,
+                result,
+                **identity_kwargs(dependencies=[contradictory_status]),
+            )
+
         wrong_goal = copy.deepcopy(proof_vc)
         wrong_goal["id"] = "vc:proof:wrong-goal"
         wrong_goal["goal"] = ["le", ["int", "0"], ["v", "len"]]

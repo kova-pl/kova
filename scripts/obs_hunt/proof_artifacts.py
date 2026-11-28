@@ -928,6 +928,22 @@ def _proof_establishes_premise(
             f"got {result['status']!r}",
         )
 
+    for field in ("status", "result_status"):
+        declared_status = dependency.get(field)
+        if declared_status is not None and declared_status != result["status"]:
+            _fail(
+                f"VCV1.premises[{premise['id']}]",
+                f"dependency {premise['ref']!r} declares contradictory status "
+                f"{declared_status!r}",
+            )
+    declared_scope = dependency.get("scope")
+    if declared_scope is not None and declared_scope != proof_vc["scope"]:
+        _fail(
+            f"VCV1.premises[{premise['id']}]",
+            f"dependency {premise['ref']!r} declares contradictory scope "
+            f"{declared_scope!r}",
+        )
+
     declared_digest = dependency.get("digest", dependency.get("cache_key"))
     if declared_digest is not None and declared_digest != artifact["cache_key"]:
         _fail(
@@ -1567,7 +1583,14 @@ def validate_result_evidence(
         _fail("ResultV1.vc_id", f"does not match VCV1.id {vc['id']!r}")
     if result["scope"] != vc["scope"]:
         _fail("ResultV1.scope", f"does not match VCV1.scope {vc['scope']!r}")
-    if result["status"] in {"proved", "countermodel", "witness", "no_witness_within_bound", "infeasible"}:
+    conclusive = {
+        "proved",
+        "countermodel",
+        "witness",
+        "no_witness_within_bound",
+        "infeasible",
+    }
+    if result["status"] in conclusive:
         _validate_conclusive_evidence(result, vc)
 
 
