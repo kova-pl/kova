@@ -419,10 +419,12 @@ class Index:
                           if binding.public or binding.kind == "variant" or binding.path == path
                           or owner.kind == "trait"
                           or self.modules[binding.path] is self.modules[path]]
-            if call_opening is not None:
-                inherent = [binding for binding in candidates if binding.kind == "method" and binding.trait is None]
-                if inherent:
-                    candidates = inherent
+            if call_opening is None:
+                candidates = [binding for binding in candidates if binding.kind != "method"]
+            else:
+                methods = [binding for binding in candidates if binding.kind == "method"]
+                inherent = [binding for binding in methods if binding.trait is None]
+                candidates = inherent or methods or candidates
             if candidates or owner.kind != "ref_type":
                 return candidates[0] if len(candidates) == 1 else None
             owner = owner.result_type
