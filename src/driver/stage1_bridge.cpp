@@ -20,7 +20,21 @@ std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 // analyzer is also reachable through the symbol it emits for the capture-free
 // `stage1_analyze_snapshot` function. Keep the weak reference optional: the
 // private bootstrap and standalone tool tests must not gain a fake analyzer.
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER)
+extern "C" const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t);
+extern "C" int64_t keel_fn_stage1_analyzer_available();
+extern "C" const char* keel_fn_stage1_format_source(const char*, const char*);
+extern "C" int64_t keel_fn_stage1_format_available();
+
+#pragma comment(linker, "/alternatename:keel_fn_stage1_analyze_snapshot=keel_missing_stage1_analyzer")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_analyzer_available=keel_missing_stage1_callback")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_format_source=keel_missing_stage1_formatter")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_format_available=keel_missing_stage1_callback")
+
+extern "C" const char* keel_missing_stage1_analyzer(const char*, int64_t, int64_t) { return nullptr; }
+extern "C" const char* keel_missing_stage1_formatter(const char*, const char*) { return nullptr; }
+extern "C" int64_t keel_missing_stage1_callback() { return 0; }
+#elif defined(__GNUC__) || defined(__clang__)
 extern "C" __attribute__((weak))
 const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
     return nullptr;
@@ -41,7 +55,7 @@ extern "C" __attribute__((weak)) int64_t keel_fn_stage1_format_available() {
 #endif
 
 keel_stage1_analyze_fn linked_analyzer() {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return &keel_fn_stage1_analyze_snapshot;
 #else
     return nullptr;
@@ -326,7 +340,7 @@ std::optional<Stage1Snapshot> parse_stage1_snapshot(std::string_view text) {
 
 bool has_stage1_analyzer() {
     if (stage1_analyzer.load(std::memory_order_acquire)) return true;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_analyzer_available != nullptr &&
         keel_fn_stage1_analyzer_available() != 0;
 #else
@@ -342,7 +356,7 @@ std::string_view stage1_analysis_error() {
 }
 
 bool has_stage1_formatter() {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_format_available != nullptr &&
         keel_fn_stage1_format_available() != 0;
 #else
@@ -353,7 +367,7 @@ bool has_stage1_formatter() {
 Stage1FormatResult format_with_stage1(const std::string& path,
                                       const std::string& content) {
     Stage1FormatResult result;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     if (!has_stage1_formatter()) {
         result.error = "Stage-1 formatter is not linked";
         return result;
