@@ -7,6 +7,11 @@ import std.compress.deflate.{DeflateErr, decode, decode_hex_bounded, encode, enc
 }
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
 fn bytes_hex(input: ByteString) -> String {
     return hex_encode_bytes(input)
 }
@@ -218,6 +223,29 @@ test "automatic dynamic block selection" {
     }
     defer back.destroy()
     assert_eq(bytes_hex(ByteString.from_bytes(back)), bytes_hex(source))
+}
+
+test "encoder scratch allocation failure" {
+    let mut text = ""
+    while text.len < 600 {
+        text = text ++ "abcdefghij"
+    }
+    let input = ByteString.from_str(text)
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { keel_rt_audit_oom_arm(2) }
+    let failed = match encode_fixed(input) {
+        Ok(output) => {
+            output.destroy()
+            false
+        },
+        Err(DeflateErr.AllocationFailed) => true,
+        Err(_) => false,
+    }
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(failed, "scratch allocation failure must return AllocationFailed")
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
 }
 
 fn dynamic_incomplete_cl() -> String {
