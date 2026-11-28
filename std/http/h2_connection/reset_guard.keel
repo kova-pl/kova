@@ -1,0 +1,122 @@
+//! Bounded admission for rapid open-then-reset HTTP/2 streams.
+
+package std.http.h2_connection
+
+import std.collections.{Vec}
+
+import types
+
+pub struct H2ResetConfig {
+    pub window_ms: i64,
+    pub window_limit: i64,
+    pub burst_ms: i64,
+    pub burst_limit: i64,
+    pub lifetime_ms: i64,
+}
+
+impl H2ResetConfig {
+    pub fn defaults() -> H2ResetConfig {
+        return H2ResetConfig {
+            window_ms: 10000,
+            window_limit: 100,
+            burst_ms: 100,
+            burst_limit: 10,
+            lifetime_ms: 1000,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, H2Error] {
+        if self.window_ms <= 0 || self.window_limit <= 0 ||
+        self.burst_ms <= 0 || self.burst_limit <= 0 || self.lifetime_ms < 0 {
+            return Err(h2_protocol_error(0))
+        }
+        if self.burst_limit > self.window_limit || self.burst_ms > self.window_ms {
+            return Err(h2_protocol_error(0))
+        }
+        return Ok(void)
+    }
+}
+
+// Each admitted rapid reset consumes one slot in both a short burst window and
+// the longer connection window. Rejecting is sticky for the caller: the
+// connection sends ENHANCE_YOUR_CALM and retires the connection.
+pub struct H2ResetGuard {
+    window_ns: i64,
+    window_limit: i64,
+    burst_ns: i64,
+    burst_limit: i64,
+    lifetime_ns: i64,
+    window: Vec[i64],
+    burst: Vec[i64],
+    rejected: i64,
+}
+
+fn reset_prune(values: Vec[i64], cutoff_ns: i64) -> void {
+    while !values.is_empty() {
+        let oldest = values.first() orelse { break }
+        if oldest > cutoff_ns {
+            break
+        }
+        let _ = values.remove(0)
+    }
+}
+
+fn reset_push(values: Vec[i64], now_ns: i64) -> Result[void, H2Error] {
+    if !values.try_reserve(values.len() + 1) {
+        return Err(h2_out_of_memory())
+    }
+    values.push(now_ns)
+    return Ok(void)
+}
+
+impl H2ResetGuard {
+    pub fn create(config: H2ResetConfig) -> Result[H2ResetGuard, H2Error] {
+        try config.validate()
+        return Ok(H2ResetGuard {
+            window_ns: config.window_ms * 1000000,
+            window_limit: config.window_limit,
+            burst_ns: config.burst_ms * 1000000,
+            burst_limit: config.burst_limit,
+            lifetime_ns: config.lifetime_ms * 1000000,
+            window: Vec[i64].with_capacity(config.window_limit),
+            burst: Vec[i64].with_capacity(config.burst_limit),
+            rejected: 0,
+        })
+    }
+
+    pub fn counts_rapid_reset(self, opened_at_ns: i64, now_ns: i64) -> bool {
+        if now_ns < opened_at_ns {
+            return false
+        }
+        return now_ns - opened_at_ns <= self.lifetime_ns
+    }
+
+    // Returns false exactly when this reset must terminate the connection.
+    pub fn note(mut self, opened_at_ns: i64, now_ns: i64) -> Result[bool, H2Error] {
+        if !self.counts_rapid_reset(opened_at_ns, now_ns) {
+            return Ok(true)
+        }
+        let window = self.window
+        let burst = self.burst
+        reset_prune(window, now_ns - self.window_ns)
+        reset_prune(burst, now_ns - self.burst_ns)
+        if window.len() >= self.window_limit || burst.len() >= self.burst_limit {
+            self.rejected += 1
+            return Ok(false)
+        }
+        try reset_push(window, now_ns)
+        try reset_push(burst, now_ns)
+        return Ok(true)
+    }
+
+    pub fn window_count(self) -> i64 { return self.window.len() }
+    pub fn burst_count(self) -> i64 { return self.burst.len() }
+    pub fn rejected(self) -> i64 { return self.rejected }
+
+    pub fn destroy(self) -> void {
+        let window = self.window
+        let burst = self.burst
+        window.destroy()
+        burst.destroy()
+    }
+}

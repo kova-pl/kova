@@ -1,0 +1,1732 @@
+//! DWU 073 protocol engine acceptance corpus.
+
+package dwu_073_engine
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.fmt.{fmt_i64}
+import std.http.h2_connection.{
+    H2_CANCEL,
+    H2_COMPRESSION_ERROR,
+    H2_ENHANCE_YOUR_CALM,
+    H2_FLAG_ACK,
+    H2_FLAG_END_HEADERS,
+    H2_FLAG_END_STREAM,
+    H2_FLOW_CONTROL_ERROR,
+    H2_FRAME_CONTINUATION,
+    H2_FRAME_DATA,
+    H2_FRAME_GOAWAY,
+    H2_FRAME_HEADERS,
+    H2_FRAME_PING,
+    H2_FRAME_RST_STREAM,
+    H2_FRAME_SETTINGS,
+    H2_FRAME_WINDOW_UPDATE,
+    H2_FRAME_PRIORITY,
+    H2_FRAME_SIZE_ERROR,
+    H2_MAX_WINDOW,
+    H2_NO_ERROR,
+    H2_PROTOCOL_ERROR,
+    H2Connection,
+    H2ConnectionConfig,
+    H2Event,
+    H2ResetConfig,
+    H2Role,
+    H2Settings,
+    H2StreamState,
+    H2Window,
+    destroy_events,
+    encode_frame,
+    encode_frame_bytes,
+    encode_settings,
+    parse_frame_header,
+}
+import std.http.hpack.{HeaderField, HpackEncoder}
+import std.text.{repeat}
+
+struct Wire {
+    bytes: Bytes,
+    offset: i64,
+}
+
+struct TestFrame {
+    length: i64,
+    kind: i64,
+    flags: i64,
+    stream_id: i64,
+    payload: Bytes,
+}
+
+impl TestFrame {
+    fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+impl Wire {
+    fn next_frame(mut self) -> Option[TestFrame] {
+        let view = ByteString.from_bytes(self.bytes)
+        let parsed = parse_frame_header(view, self.offset, 16777215) catch |_| {
+            return None
+        }
+        let header = parsed orelse { return None }
+        let total = self.offset + 9 + header.length
+        if total > self.bytes.len() {
+            return None
+        }
+        let payload = self.bytes.slice(self.offset + 9, total) catch |_| {
+            return None
+        }
+        self.offset = total
+        return Some(TestFrame {
+            length: header.length,
+            kind: header.kind,
+            flags: header.flags,
+            stream_id: header.stream_id,
+            payload: payload,
+        })
+    }
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn require_eq(label: String, actual: i64, expected: i64) -> void {
+    if actual != expected {
+        println("FAIL: " ++ label ++ " expected=" ++ fmt_i64(expected) ++
+            " actual=" ++ fmt_i64(actual))
+    }
+    assert_msg(actual == expected, label)
+}
+
+fn no_bytes() -> Bytes {
+    assert_msg(false, "test allocation failed")
+    return Bytes.create() catch |_| {
+        return no_bytes()
+    }
+}
+
+fn frame_bytes(kind: i64, flags: i64, stream_id: i64, payload: Bytes) -> Bytes {
+    return encode_frame_bytes(kind, flags, stream_id, payload) catch |_| {
+        require("encode frame bytes", false)
+        return no_bytes()
+    }
+}
+
+fn frame_text(kind: i64, flags: i64, stream_id: i64, payload: String) -> Bytes {
+    return encode_frame(kind, flags, stream_id, ByteString.from_str(payload)) catch |_| {
+        require("encode frame", false)
+        return no_bytes()
+    }
+}
+
+fn u32_payload(value: i64) -> Bytes {
+    let output = Bytes.with_capacity(4) catch |_| {
+        require("allocate u32", false)
+        return no_bytes()
+    }
+    output.push_byte(((value >> 24) & 255) as u8) catch |_| { require("u32", false) }
+    output.push_byte(((value >> 16) & 255) as u8) catch |_| { require("u32", false) }
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| { require("u32", false) }
+    output.push_byte((value & 255) as u8) catch |_| { require("u32", false) }
+    return output
+}
+
+fn u32_at(payload: Bytes, offset: i64) -> i64 {
+    return ((payload.at(offset) orelse 0) as i64) * 16777216 +
+    ((payload.at(offset + 1) orelse 0) as i64) * 65536 +
+    ((payload.at(offset + 2) orelse 0) as i64) * 256 +
+    ((payload.at(offset + 3) orelse 0) as i64)
+}
+
+fn last_goaway_code(output: Bytes) -> i64 {
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let mut code = -1
+    while true {
+        let next = reader.next_frame()
+        if let Some(frame) = next {
+            if frame.kind == H2_FRAME_GOAWAY && frame.length >= 8 {
+                code = u32_at(frame.payload, 4)
+            }
+            frame.destroy()
+        } else {
+            break
+        }
+    }
+    return code
+}
+
+fn request_headers(path: String) -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", path),
+    ]
+}
+
+fn response_headers() -> []HeaderField {
+    return [
+        HeaderField.new(":status", "200"),
+        HeaderField.new("content-type", "text/plain"),
+        HeaderField.new("content-length", "2"),
+    ]
+}
+
+fn handshake(mut client: H2Connection, mut server: H2Connection)
+-> (H2Connection, H2Connection) {
+    let client_hello = client.take_output() catch |_| {
+        require("client hello", false)
+        return (client, server)
+    }
+    let server_hello = server.take_output() catch |_| {
+        client_hello.destroy()
+        require("server hello", false)
+        return (client, server)
+    }
+    let server_events = server.feed(client_hello) catch |_| {
+        client_hello.destroy()
+        server_hello.destroy()
+        require("server handshake", false)
+        return (client, server)
+    }
+    destroy_events(server_events)
+    client_hello.destroy()
+    let client_events = client.feed(server_hello) catch |_| {
+        server_hello.destroy()
+        require("client handshake", false)
+        return (client, server)
+    }
+    destroy_events(client_events)
+    server_hello.destroy()
+    let client_ack = client.take_output() catch |_| {
+        require("client ACK", false)
+        return (client, server)
+    }
+    let server_ack = server.take_output() catch |_| {
+        client_ack.destroy()
+        require("server ACK", false)
+        return (client, server)
+    }
+    client_ack.destroy()
+    server_ack.destroy()
+    return (client, server)
+}
+
+fn create_pair(server_config: H2ConnectionConfig) -> (H2Connection, H2Connection) {
+    let client = H2Connection.create(H2ConnectionConfig.defaults(H2Role.Client)) catch |_| {
+        require("create client", false)
+        return (fallback_client(), fallback_server(server_config))
+    }
+    let server = H2Connection.create(server_config) catch |_| {
+        require("create server", false)
+        return (fallback_client(), fallback_server(server_config))
+    }
+    return handshake(client, server)
+}
+
+fn fallback_client() -> H2Connection {
+    assert_msg(false, "client create fallback")
+    return H2Connection.client() catch |_| {
+        return fallback_client()
+    }
+}
+
+fn fallback_server(config: H2ConnectionConfig) -> H2Connection {
+    assert_msg(false, "server create fallback")
+    return H2Connection.create(config) catch |_| {
+        return fallback_server(config)
+    }
+}
+
+fn events_have_headers(events: Vec[H2Event]) -> bool {
+    let mut found = false
+    let mut index = 0
+    while index < events.len() {
+        if let H2Event.Headers(_) = events.get(index) orelse H2Event.SettingsAck {
+            found = true
+        }
+        index += 1
+    }
+    return found
+}
+
+fn headers_event_fields(events: Vec[H2Event], stream_id: i64) -> i64 {
+    let mut count = -1
+    let mut index = 0
+    while index < events.len() {
+        if let H2Event.Headers(headers) = events.get(index) orelse H2Event.SettingsAck {
+            if headers.stream_id == stream_id {
+                count = headers.fields.len()
+            }
+        }
+        index += 1
+    }
+    return count
+}
+
+fn test_hpack_dynamic_table_update() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let settings = H2Settings.defaults().with_header_table_size(0)
+    server.update_local_settings(settings) catch |_| {
+        require("server shrink header table", false)
+        return
+    }
+    let settings_wire = server.take_output() catch |_| {
+        require("settings output", false)
+        return
+    }
+    defer settings_wire.destroy()
+    let settings_events = client.feed(settings_wire) catch |_| {
+        require("client applies header table setting", false)
+        return
+    }
+    destroy_events(settings_events)
+    let client_ack = client.take_output() catch |_| {
+        require("client header ACK", false)
+        return
+    }
+    client_ack.destroy()
+
+    let stream_id = client.open_stream(request_headers("/hpack")) catch |_| {
+        require("open hpack stream", false)
+        return
+    }
+    require_eq("hpack stream id", stream_id, 1)
+    let headers_wire = client.take_output() catch |_| {
+        require("headers output", false)
+        return
+    }
+    defer headers_wire.destroy()
+    let mut reader = Wire { bytes: headers_wire, offset: 0 }
+    let headers_frame = reader.next_frame() orelse {
+        require("headers frame", false)
+        return
+    }
+    defer headers_frame.destroy()
+    require_eq("headers frame kind", headers_frame.kind, H2_FRAME_HEADERS)
+    require("headers END_HEADERS", (headers_frame.flags & H2_FLAG_END_HEADERS) != 0)
+    require_eq("HPACK size update prefix", (headers_frame.payload.at(0) orelse 255) as i64, 32)
+
+    let server_events = server.feed(headers_wire) catch |_| {
+        require("server decodes resized HPACK block", false)
+        return
+    }
+    require_eq("server decoded field count", headers_event_fields(server_events, 1), 4)
+    destroy_events(server_events)
+
+    let grow = H2Settings.defaults().with_header_table_size(4096)
+    server.update_local_settings(grow) catch |_| {
+        require("server grows header table", false)
+        return
+    }
+    let grow_wire = server.take_output() catch |_| {
+        require("header growth output", false)
+        return
+    }
+    let grow_events = client.feed(grow_wire) catch |_| {
+        grow_wire.destroy()
+        require("client applies header growth", false)
+        return
+    }
+    destroy_events(grow_events)
+    grow_wire.destroy()
+    let grow_ack = client.take_output() catch |_| {
+        require("header growth ACK", false)
+        return
+    }
+    grow_ack.destroy()
+    let second_stream = client.open_stream(request_headers("/hpack-grow")) catch |_| {
+        require("open growth stream", false)
+        return
+    }
+    let second_wire = client.take_output() catch |_| {
+        require("growth headers output", false)
+        return
+    }
+    defer second_wire.destroy()
+    let mut second_reader = Wire { bytes: second_wire, offset: 0 }
+    let second_headers = second_reader.next_frame() orelse {
+        require("growth headers frame", false)
+        return
+    }
+    let prefix = (second_headers.payload.at(0) orelse 0) as i64 & 224
+    require_eq("HPACK growth update prefix", prefix, 32)
+    let second_events = server.feed(second_wire) catch |_| {
+        second_headers.destroy()
+        require("server decodes grown HPACK block", false)
+        return
+    }
+    require_eq(
+        "server decodes growth block fields",
+        headers_event_fields(second_events, second_stream),
+        4,
+    )
+    destroy_events(second_events)
+    second_headers.destroy()
+}
+
+fn test_hpack_local_limit_enforced() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let settings = H2Settings.defaults().with_header_table_size(0)
+    server.update_local_settings(settings) catch |_| {
+        require("server local HPACK limit", false)
+        return
+    }
+    let ignored = server.take_output() catch |_| {
+        require("local limit settings output", false)
+        return
+    }
+    ignored.destroy()
+
+    let mut raw_encoder = HpackEncoder.create(4096, false)
+    defer raw_encoder.destroy()
+    let block = raw_encoder.encode(request_headers("/missing-update")) catch |_| {
+        require("raw HPACK encode", false)
+        return
+    }
+    let headers = frame_bytes(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, block)
+    block.destroy()
+    let result = server.feed(headers) catch |error| {
+        headers.destroy()
+        require_eq("missing HPACK size update code", error.code, H2_COMPRESSION_ERROR)
+        return
+    }
+    destroy_events(result)
+    headers.destroy()
+    require("missing HPACK size update rejected", false)
+}
+
+fn test_pseudo_header_validation() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let invalid: []HeaderField = [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", "/invalid"),
+        HeaderField.new("UPPER-CASE", "value"),
+    ]
+    let stream_id = client.open_stream(invalid) catch |_| {
+        require("open invalid pseudo stream", false)
+        return
+    }
+    let headers = client.take_output() catch |_| {
+        require("invalid pseudo headers", false)
+        return
+    }
+    let events = server.feed(headers) catch |_| {
+        headers.destroy()
+        require("invalid pseudo is stream-scoped", false)
+        return
+    }
+    destroy_events(events)
+    headers.destroy()
+    require("invalid pseudo keeps connection", !server.failed())
+    require(
+        "invalid pseudo closes stream",
+        (server.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
+    )
+    let output = server.take_output() catch |_| {
+        require("invalid pseudo RST", false)
+        return
+    }
+    defer output.destroy()
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let rst = reader.next_frame() orelse {
+        require("invalid pseudo RST frame", false)
+        return
+    }
+    require_eq("invalid pseudo RST kind", rst.kind, H2_FRAME_RST_STREAM)
+    require_eq("invalid pseudo RST code", u32_at(rst.payload, 0), H2_PROTOCOL_ERROR)
+    rst.destroy()
+}
+
+fn test_request_response_roundtrip() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let stream_id = client.open_stream_ends(request_headers("/roundtrip")) catch |_| {
+        require("open roundtrip stream", false)
+        return
+    }
+    let request_wire = client.take_output() catch |_| {
+        require("roundtrip request wire", false)
+        return
+    }
+    let request_events = server.feed(request_wire) catch |_| {
+        request_wire.destroy()
+        require("server roundtrip request", false)
+        return
+    }
+    let mut saw_request = false
+    let mut request_index = 0
+    while request_index < request_events.len() {
+        if let H2Event.Headers(headers) = request_events.get(request_index) orelse H2Event.SettingsAck {
+            if headers.stream_id == stream_id && headers.end_stream && !headers.trailers {
+                saw_request = true
+            }
+        }
+        request_index += 1
+    }
+    destroy_events(request_events)
+    request_wire.destroy()
+    require("server receives END_STREAM request", saw_request)
+    require(
+        "server request half closed",
+        (server.stream_state(stream_id) orelse H2StreamState.Idle) ==
+        H2StreamState.HalfClosedRemote,
+    )
+
+    server.send_headers(stream_id, response_headers(), true) catch |_| {
+        require("server sends response", false)
+        return
+    }
+    let response_wire = server.take_output() catch |_| {
+        require("response wire", false)
+        return
+    }
+    let response_events = client.feed(response_wire) catch |_| {
+        response_wire.destroy()
+        require("client response", false)
+        return
+    }
+    let mut saw_response = false
+    let mut response_index = 0
+    while response_index < response_events.len() {
+        if let H2Event.Headers(headers) = response_events.get(response_index) orelse H2Event.SettingsAck {
+            if headers.stream_id == stream_id && headers.end_stream {
+                saw_response = headers.fields.len() == 3
+            }
+        }
+        response_index += 1
+    }
+    destroy_events(response_events)
+    response_wire.destroy()
+    require("client receives response", saw_response)
+    require(
+        "client stream closed",
+        (client.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
+    )
+    require(
+        "server stream closed",
+        (server.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
+    )
+    require_eq("roundtrip active streams", client.active_stream_count(), 0)
+}
+
+fn test_informational_response() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let stream_id = client.open_stream_ends(request_headers("/early-hints")) catch |_| {
+        require("open informational stream", false)
+        return
+    }
+    let request = client.take_output() catch |_| {
+        require("informational request", false)
+        return
+    }
+    let request_events = server.feed(request) catch |_| {
+        request.destroy()
+        require("informational server request", false)
+        return
+    }
+    destroy_events(request_events)
+    request.destroy()
+
+    let early: []HeaderField = [
+        HeaderField.new(":status", "103"),
+        HeaderField.new("link", "</style.css>; rel=preload"),
+    ]
+    server.send_headers(stream_id, early, false) catch |_| {
+        require("send informational response", false)
+        return
+    }
+    let early_wire = server.take_output() catch |_| {
+        require("informational wire", false)
+        return
+    }
+    let early_events = client.feed(early_wire) catch |_| {
+        early_wire.destroy()
+        require("client informational response", false)
+        return
+    }
+    let mut saw_early = false
+    let mut early_index = 0
+    while early_index < early_events.len() {
+        if let H2Event.Headers(headers) = early_events.get(early_index) orelse H2Event.SettingsAck {
+            if headers.stream_id == stream_id && !headers.end_stream && !headers.trailers {
+                saw_early = headers.fields.len() == 2
+            }
+        }
+        early_index += 1
+    }
+    destroy_events(early_events)
+    early_wire.destroy()
+    require("client accepts 103", saw_early)
+
+    server.send_headers(stream_id, response_headers(), true) catch |_| {
+        require("send final response", false)
+        return
+    }
+    let final_wire = server.take_output() catch |_| {
+        require("final response wire", false)
+        return
+    }
+    let final_events = client.feed(final_wire) catch |_| {
+        final_wire.destroy()
+        require("client final response", false)
+        return
+    }
+    let mut saw_final = false
+    let mut final_index = 0
+    while final_index < final_events.len() {
+        if let H2Event.Headers(headers) = final_events.get(final_index) orelse H2Event.SettingsAck {
+            if headers.stream_id == stream_id && headers.end_stream && !headers.trailers {
+                saw_final = headers.fields.len() == 3
+            }
+        }
+        final_index += 1
+    }
+    destroy_events(final_events)
+    final_wire.destroy()
+    require("client accepts final response", saw_final)
+    require(
+        "informational stream closes",
+        (client.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
+    )
+}
+
+fn large_request_headers() -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", "/large"),
+        HeaderField.new("x-padding", repeat("x", 17000)),
+    ]
+}
+
+fn test_continuation_validation() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let stream_id = client.open_stream(large_request_headers()) catch |_| {
+        require("open fragmented stream", false)
+        return
+    }
+    let output = client.take_output() catch |_| {
+        require("fragmented output", false)
+        return
+    }
+    defer output.destroy()
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let first = reader.next_frame() orelse {
+        require("fragmented HEADERS", false)
+        return
+    }
+    require_eq("fragmented first kind", first.kind, H2_FRAME_HEADERS)
+    require("first has no END_HEADERS", (first.flags & H2_FLAG_END_HEADERS) == 0)
+    let first_wire = frame_bytes(first.kind, first.flags, first.stream_id, first.payload)
+    defer first_wire.destroy()
+
+    let first_events = server.feed(first_wire) catch |_| {
+        require("server accepts first fragment", false)
+        first.destroy()
+        return
+    }
+    require("no headers before END_HEADERS", !events_have_headers(first_events))
+    destroy_events(first_events)
+    first.destroy()
+
+    let interleaved = frame_text(H2_FRAME_PING, 0, 0, "12345678")
+    defer interleaved.destroy()
+    let outcome = server.feed(interleaved) catch |error| {
+        require_eq("continuation interleave protocol error", error.code, H2_PROTOCOL_ERROR)
+        return
+    }
+    require("continuation interleave rejected", false)
+    destroy_events(outcome)
+
+    let goaway = server.take_output() catch |_| {
+        require("continuation GOAWAY", false)
+        return
+    }
+    defer goaway.destroy()
+    require_eq("continuation GOAWAY code", last_goaway_code(goaway), H2_PROTOCOL_ERROR)
+    require_eq("fragmented stream id", stream_id, 1)
+}
+
+fn test_valid_continuation() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    client.open_stream(large_request_headers()) catch |_| {
+        require("open valid fragmented stream", false)
+        return
+    }
+    let output = client.take_output() catch |_| {
+        require("valid continuation output", false)
+        return
+    }
+    defer output.destroy()
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let first = reader.next_frame() orelse {
+        require("valid first fragment", false)
+        return
+    }
+    let second = reader.next_frame() orelse {
+        first.destroy()
+        require("valid second fragment", false)
+        return
+    }
+    let first_wire = frame_bytes(first.kind, first.flags, first.stream_id, first.payload)
+    let second_wire = frame_bytes(second.kind, second.flags, second.stream_id, second.payload)
+    require_eq("second frame continuation", second.kind, H2_FRAME_CONTINUATION)
+    require("second END_HEADERS", (second.flags & H2_FLAG_END_HEADERS) != 0)
+    let first_events = server.feed(first_wire) catch |_| {
+        require("serve first valid fragment", false)
+        first_wire.destroy()
+        second_wire.destroy()
+        first.destroy()
+        second.destroy()
+        return
+    }
+    destroy_events(first_events)
+    let second_events = server.feed(second_wire) catch |_| {
+        require("serve second valid fragment", false)
+        first_wire.destroy()
+        second_wire.destroy()
+        first.destroy()
+        second.destroy()
+        return
+    }
+    require_eq("valid continuation fields", headers_event_fields(second_events, 1), 5)
+    destroy_events(second_events)
+    first_wire.destroy()
+    second_wire.destroy()
+    first.destroy()
+    second.destroy()
+}
+
+fn test_window_update_limits() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let saturate = frame_bytes(
+        H2_FRAME_WINDOW_UPDATE,
+        0,
+        0,
+        u32_payload(H2_MAX_WINDOW - 65535),
+    )
+    let saturate_events = server.feed(saturate) catch |_| {
+        saturate.destroy()
+        require("connection window saturates", false)
+        return
+    }
+    destroy_events(saturate_events)
+    saturate.destroy()
+    require_eq("connection window at max", server.connection_send_window(), H2_MAX_WINDOW)
+
+    let overflow = frame_bytes(H2_FRAME_WINDOW_UPDATE, 0, 0, u32_payload(1))
+    let overflow_result = server.feed(overflow) catch |error| {
+        overflow.destroy()
+        require_eq("connection overflow code", error.code, H2_FLOW_CONTROL_ERROR)
+        return
+    }
+    destroy_events(overflow_result)
+    overflow.destroy()
+    require("connection overflow rejected", false)
+    let output = server.take_output() catch |_| {
+        require("connection overflow GOAWAY", false)
+        return
+    }
+    defer output.destroy()
+    require_eq("connection overflow GOAWAY", last_goaway_code(output), H2_FLOW_CONTROL_ERROR)
+
+    let (mut stream_client, mut stream_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer stream_client.destroy()
+    defer stream_server.destroy()
+    let stream_id = stream_client.open_stream(request_headers("/window")) catch |_| {
+        require("open window stream", false)
+        return
+    }
+    let headers = stream_client.take_output() catch |_| {
+        require("window headers", false)
+        return
+    }
+    let stream_events = stream_server.feed(headers) catch |_| {
+        headers.destroy()
+        require("server window stream", false)
+        return
+    }
+    destroy_events(stream_events)
+    headers.destroy()
+
+    let stream_saturate = frame_bytes(
+        H2_FRAME_WINDOW_UPDATE,
+        0,
+        stream_id,
+        u32_payload(H2_MAX_WINDOW - 65535),
+    )
+    let stream_saturate_events = stream_server.feed(stream_saturate) catch |_| {
+        stream_saturate.destroy()
+        require("stream window saturates", false)
+        return
+    }
+    destroy_events(stream_saturate_events)
+    stream_saturate.destroy()
+    require_eq(
+        "stream window at max",
+        stream_server.stream_send_window(stream_id) orelse - 1,
+        H2_MAX_WINDOW,
+    )
+
+    let stream_overflow = frame_bytes(H2_FRAME_WINDOW_UPDATE, 0, stream_id, u32_payload(1))
+    let stream_overflow_events = stream_server.feed(stream_overflow) catch |_| {
+        stream_overflow.destroy()
+        require("stream overflow is stream-scoped", false)
+        return
+    }
+    destroy_events(stream_overflow_events)
+    stream_overflow.destroy()
+    require(
+        "overflow closes stream",
+        (stream_server.stream_state(stream_id) orelse H2StreamState.Idle) ==
+        H2StreamState.Closed,
+    )
+    require("stream overflow keeps connection", !stream_server.failed())
+    let rst_output = stream_server.take_output() catch |_| {
+        require("stream overflow RST", false)
+        return
+    }
+    defer rst_output.destroy()
+    let mut rst_reader = Wire { bytes: rst_output, offset: 0 }
+    let rst = rst_reader.next_frame() orelse {
+        require("stream overflow RST frame", false)
+        return
+    }
+    require_eq("stream overflow RST kind", rst.kind, H2_FRAME_RST_STREAM)
+    require_eq("stream overflow RST code", u32_at(rst.payload, 0), H2_FLOW_CONTROL_ERROR)
+    rst.destroy()
+
+    let zero = frame_bytes(H2_FRAME_WINDOW_UPDATE, 0, 0, u32_payload(0))
+    let zero_result = stream_server.feed(zero) catch |error| {
+        zero.destroy()
+        require_eq("zero increment code", error.code, H2_PROTOCOL_ERROR)
+        return
+    }
+    destroy_events(zero_result)
+    zero.destroy()
+    require("zero increment rejected", false)
+
+    let mut window = H2Window.create(H2_MAX_WINDOW)
+    match window.increase(1) {
+        Err(error) => require_eq("window primitive overflow", error.code, H2_FLOW_CONTROL_ERROR),
+        Ok(_) => require("window primitive overflow", false),
+    }
+}
+
+fn test_fair_scheduling() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let settings = H2Settings.defaults().with_initial_window_size(5)
+    server.update_local_settings(settings) catch |_| {
+        require("small stream window settings", false)
+        return
+    }
+    let settings_wire = server.take_output() catch |_| {
+        require("small window settings output", false)
+        return
+    }
+    let settings_events = client.feed(settings_wire) catch |_| {
+        settings_wire.destroy()
+        require("apply small stream window", false)
+        return
+    }
+    destroy_events(settings_events)
+    settings_wire.destroy()
+    let ack = client.take_output() catch |_| {
+        require("small window ACK", false)
+        return
+    }
+    ack.destroy()
+
+    let first = client.open_stream(request_headers("/one")) catch |_| {
+        require("open first fair stream", false)
+        return
+    }
+    let first_headers = client.take_output() catch |_| {
+        require("first fair headers", false)
+        return
+    }
+    first_headers.destroy()
+    let second = client.open_stream(request_headers("/two")) catch |_| {
+        require("open second fair stream", false)
+        return
+    }
+    let second_headers = client.take_output() catch |_| {
+        require("second fair headers", false)
+        return
+    }
+    second_headers.destroy()
+
+    client.queue_text(first, repeat("a", 20), false) catch |_| {
+        require("queue first stream", false)
+        return
+    }
+    client.queue_text(second, "bbbbb", false) catch |_| {
+        require("queue second stream", false)
+        return
+    }
+    let sent = client.pump(30) catch |_| {
+        require("pump fair data", false)
+        return
+    }
+    require_eq("fair windows send ten bytes", sent, 10)
+    require_eq("first stream retains data", client.stream_queued_bytes(first) orelse - 1, 15)
+    require_eq("first stream window exhausted", client.stream_send_window(first) orelse - 1, 0)
+    require_eq("second stream window exhausted", client.stream_send_window(second) orelse - 1, 0)
+
+    let output = client.take_output() catch |_| {
+        require("fair DATA output", false)
+        return
+    }
+    defer output.destroy()
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let data_one = reader.next_frame() orelse {
+        require("first fair DATA", false)
+        return
+    }
+    let data_two = reader.next_frame() orelse {
+        data_one.destroy()
+        require("second fair DATA", false)
+        return
+    }
+    require_eq("first fair frame kind", data_one.kind, H2_FRAME_DATA)
+    require_eq("first fair frame stream", data_one.stream_id, first)
+    require_eq("first fair frame size", data_one.length, 5)
+    require_eq("second fair frame kind", data_two.kind, H2_FRAME_DATA)
+    require_eq("second fair frame stream", data_two.stream_id, second)
+    require_eq("second fair frame size", data_two.length, 5)
+    data_one.destroy()
+    data_two.destroy()
+}
+
+fn test_initial_window_delta() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let small = H2Settings.defaults().with_initial_window_size(5)
+    server.update_local_settings(small) catch |_| {
+        require("initial delta small settings", false)
+        return
+    }
+    let small_wire = server.take_output() catch |_| {
+        require("initial delta small output", false)
+        return
+    }
+    let small_events = client.feed(small_wire) catch |_| {
+        small_wire.destroy()
+        require("client small initial window", false)
+        return
+    }
+    destroy_events(small_events)
+    small_wire.destroy()
+    let ack = client.take_output() catch |_| {
+        require("initial delta ACK", false)
+        return
+    }
+    ack.destroy()
+
+    let stream_id = client.open_stream(request_headers("/delta")) catch |_| {
+        require("open delta stream", false)
+        return
+    }
+    let headers = client.take_output() catch |_| {
+        require("delta headers", false)
+        return
+    }
+    headers.destroy()
+    client.queue_text(stream_id, repeat("z", 20), false) catch |_| {
+        require("queue delta data", false)
+        return
+    }
+    let first_sent = client.pump(20) catch |_| {
+        require("pump delta data", false)
+        return
+    }
+    require_eq("initial delta first send", first_sent, 5)
+    require_eq("delta window consumed", client.stream_send_window(stream_id) orelse - 1, 0)
+    let first_output = client.take_output() catch |_| {
+        require("delta first output", false)
+        return
+    }
+    first_output.destroy()
+
+    let zero = H2Settings.defaults().with_initial_window_size(0)
+    server.update_local_settings(zero) catch |_| {
+        require("initial delta zero settings", false)
+        return
+    }
+    let zero_wire = server.take_output() catch |_| {
+        require("initial delta zero output", false)
+        return
+    }
+    let zero_events = client.feed(zero_wire) catch |_| {
+        zero_wire.destroy()
+        require("client zero initial window", false)
+        return
+    }
+    destroy_events(zero_events)
+    zero_wire.destroy()
+    let zero_ack = client.take_output() catch |_| {
+        require("zero delta ACK", false)
+        return
+    }
+    zero_ack.destroy()
+    require_eq("negative delta retained", client.stream_send_window(stream_id) orelse 0, -5)
+    let stalled = client.pump(20) catch |_| {
+        require("negative delta stalls", false)
+        return
+    }
+    require_eq("negative delta sends nothing", stalled, 0)
+
+    let credit = frame_bytes(H2_FRAME_WINDOW_UPDATE, 0, stream_id, u32_payload(13))
+    let credit_events = client.feed(credit) catch |_| {
+        credit.destroy()
+        require("negative delta credit", false)
+        return
+    }
+    destroy_events(credit_events)
+    credit.destroy()
+    require_eq("delta credit restores window", client.stream_send_window(stream_id) orelse 0, 8)
+    let second_sent = client.pump(20) catch |_| {
+        require("delta resumes send", false)
+        return
+    }
+    require_eq("delta resumed bytes", second_sent, 8)
+    require_eq("delta leaves queued bytes", client.stream_queued_bytes(stream_id) orelse - 1, 7)
+    let second_output = client.take_output() catch |_| {
+        require("delta second output", false)
+        return
+    }
+    second_output.destroy()
+
+    let (mut overflow_client, mut overflow_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer overflow_client.destroy()
+    defer overflow_server.destroy()
+    let overflow_stream = overflow_client.open_stream(request_headers("/delta-overflow")) catch |_| {
+        require("open delta overflow stream", false)
+        return
+    }
+    let overflow_headers = overflow_client.take_output() catch |_| {
+        require("delta overflow headers", false)
+        return
+    }
+    overflow_headers.destroy()
+    let max_credit = frame_bytes(
+        H2_FRAME_WINDOW_UPDATE,
+        0,
+        overflow_stream,
+        u32_payload(H2_MAX_WINDOW - 65535),
+    )
+    let max_events = overflow_client.feed(max_credit) catch |_| {
+        max_credit.destroy()
+        require("delta max credit", false)
+        return
+    }
+    destroy_events(max_events)
+    max_credit.destroy()
+    require_eq(
+        "delta max window",
+        overflow_client.stream_send_window(overflow_stream) orelse - 1,
+        H2_MAX_WINDOW,
+    )
+    let max_initial = H2Settings.defaults().with_initial_window_size(H2_MAX_WINDOW)
+    overflow_server.update_local_settings(max_initial) catch |_| {
+        require("delta max settings", false)
+        return
+    }
+    let max_settings_wire = overflow_server.take_output() catch |_| {
+        require("delta max settings output", false)
+        return
+    }
+    let overflow_result = overflow_client.feed(max_settings_wire) catch |error| {
+        max_settings_wire.destroy()
+        require_eq("initial window overflow code", error.code, H2_FLOW_CONTROL_ERROR)
+        return
+    }
+    destroy_events(overflow_result)
+    max_settings_wire.destroy()
+    require("initial window overflow rejected", false)
+}
+
+fn test_partial_settings_preserve_values() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let initial = H2Settings.defaults().with_initial_window_size(7)
+    server.update_local_settings(initial) catch |_| {
+        require("partial initial settings", false)
+        return
+    }
+    let initial_wire = server.take_output() catch |_| {
+        require("partial initial output", false)
+        return
+    }
+    let initial_events = client.feed(initial_wire) catch |_| {
+        initial_wire.destroy()
+        require("client partial initial", false)
+        return
+    }
+    destroy_events(initial_events)
+    initial_wire.destroy()
+    let initial_ack = client.take_output() catch |_| {
+        require("partial initial ACK", false)
+        return
+    }
+    initial_ack.destroy()
+
+    let header_only = H2Settings.defaults().with_header_table_size(128)
+    server.update_local_settings(header_only) catch |_| {
+        require("partial header settings", false)
+        return
+    }
+    require_eq("server local initial preserved", server.local_settings().initial_window_size, 7)
+    let header_wire = server.take_output() catch |_| {
+        require("partial header output", false)
+        return
+    }
+    let header_events = client.feed(header_wire) catch |_| {
+        header_wire.destroy()
+        require("client partial header", false)
+        return
+    }
+    destroy_events(header_events)
+    header_wire.destroy()
+    let header_ack = client.take_output() catch |_| {
+        require("partial header ACK", false)
+        return
+    }
+    header_ack.destroy()
+
+    let stream_id = client.open_stream(request_headers("/partial-settings")) catch |_| {
+        require("open partial settings stream", false)
+        return
+    }
+    require_eq(
+        "peer initial preserved",
+        client.stream_send_window(stream_id) orelse - 1,
+        7,
+    )
+    let headers = client.take_output() catch |_| {
+        require("partial settings headers", false)
+        return
+    }
+    headers.destroy()
+}
+
+fn test_frame_and_stream_id_errors() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let priority = frame_text(H2_FRAME_PRIORITY, 0, 99, "abcde")
+    let priority_events = server.feed(priority) catch |_| {
+        priority.destroy()
+        require("PRIORITY ignored", false)
+        return
+    }
+    destroy_events(priority_events)
+    priority.destroy()
+    require_eq("PRIORITY does not open stream", server.stream_count(), 0)
+
+    let odd = client.open_stream(request_headers("/first")) catch |_| {
+        require("open first id", false)
+        return
+    }
+    let odd_headers = client.take_output() catch |_| {
+        require("first id headers", false)
+        return
+    }
+    let odd_events = server.feed(odd_headers) catch |_| {
+        odd_headers.destroy()
+        require("priority did not advance stream id", false)
+        return
+    }
+    destroy_events(odd_events)
+    odd_headers.destroy()
+    require_eq("first client stream id", odd, 1)
+
+    let unsolicited = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 2, "")
+    let unsolicited_code = match client.feed(unsolicited) {
+        Ok(events) => {
+            destroy_events(events)
+            - 1
+        },
+        Err(error) => {
+            error.code
+        },
+    }
+    unsolicited.destroy()
+    require_eq("unsolicited server stream code", unsolicited_code, H2_PROTOCOL_ERROR)
+
+    let (mut parity_client, mut parity_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer parity_client.destroy()
+    defer parity_server.destroy()
+    let wrong_parity = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 2, "")
+    let parity_result = parity_server.feed(wrong_parity) catch |error| {
+        wrong_parity.destroy()
+        require_eq("client wrong parity code", error.code, H2_PROTOCOL_ERROR)
+        return
+    }
+    destroy_events(parity_result)
+    wrong_parity.destroy()
+    require("client wrong parity rejected", false)
+
+    let (mut order_client, mut order_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer order_client.destroy()
+    defer order_server.destroy()
+    let high = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 3, "")
+    let high_events = order_server.feed(high) catch |_| {
+        high.destroy()
+        require("higher stream id admitted", false)
+        return
+    }
+    destroy_events(high_events)
+    high.destroy()
+    let low = frame_text(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1, "")
+    let low_result = order_server.feed(low) catch |error| {
+        low.destroy()
+        require_eq("decreasing stream id code", error.code, H2_PROTOCOL_ERROR)
+        return
+    }
+    destroy_events(low_result)
+    low.destroy()
+    require("decreasing stream id rejected", false)
+
+    let (mut size_client, mut size_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer size_client.destroy()
+    defer size_server.destroy()
+    let oversized_payload = Bytes.from_str(repeat("f", 16385)) catch |_| {
+        require("oversized payload", false)
+        return
+    }
+    let oversized = frame_bytes(H2_FRAME_DATA, 0, 1, oversized_payload)
+    oversized_payload.destroy()
+    let size_result = size_server.feed(oversized) catch |error| {
+        oversized.destroy()
+        require_eq("oversized frame code", error.code, H2_FRAME_SIZE_ERROR)
+        return
+    }
+    destroy_events(size_result)
+    oversized.destroy()
+    require("oversized frame rejected", false)
+    let size_goaway = size_server.take_output() catch |_| {
+        require("oversized GOAWAY", false)
+        return
+    }
+    defer size_goaway.destroy()
+    require_eq("oversized GOAWAY code", last_goaway_code(size_goaway), H2_FRAME_SIZE_ERROR)
+}
+
+fn test_idle_data_and_priority_size() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+    let idle = frame_text(H2_FRAME_DATA, 0, 1, "idle")
+    let idle_result = server.feed(idle) catch |error| {
+        idle.destroy()
+        require_eq("DATA on idle stream code", error.code, H2_PROTOCOL_ERROR)
+        return
+    }
+    destroy_events(idle_result)
+    idle.destroy()
+    require("DATA on idle stream rejected", false)
+
+    let (mut bad_client, mut bad_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer bad_client.destroy()
+    defer bad_server.destroy()
+    let bad_priority = frame_text(H2_FRAME_PRIORITY, 0, 1, "abcd")
+    let bad_result = bad_server.feed(bad_priority) catch |error| {
+        bad_priority.destroy()
+        require_eq("short PRIORITY code", error.code, H2_FRAME_SIZE_ERROR)
+        return
+    }
+    destroy_events(bad_result)
+    bad_priority.destroy()
+    require("short PRIORITY rejected", false)
+}
+
+fn test_receive_flow_control() -> void {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_initial_window_size(100)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    let stream_id = client.open_stream(request_headers("/recv-window")) catch |_| {
+        require("open receive window stream", false)
+        return
+    }
+    let headers = client.take_output() catch |_| {
+        require("receive window headers", false)
+        return
+    }
+    let header_events = server.feed(headers) catch |_| {
+        headers.destroy()
+        require("receive window server headers", false)
+        return
+    }
+    destroy_events(header_events)
+    headers.destroy()
+    require_eq(
+        "stream receive window starts negotiated",
+        server.stream_recv_window(stream_id) orelse - 1,
+        100,
+    )
+
+    let over_stream = frame_text(H2_FRAME_DATA, 0, stream_id, repeat("d", 101))
+    let over_events = server.feed(over_stream) catch |_| {
+        over_stream.destroy()
+        require("stream receive overflow is stream-scoped", false)
+        return
+    }
+    destroy_events(over_events)
+    over_stream.destroy()
+    require(
+        "stream receive overflow closes stream",
+        (server.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
+    )
+    require("stream receive overflow keeps connection", !server.failed())
+    let rst_output = server.take_output() catch |_| {
+        require("receive overflow RST", false)
+        return
+    }
+    defer rst_output.destroy()
+    let mut rst_reader = Wire { bytes: rst_output, offset: 0 }
+    let rst = rst_reader.next_frame() orelse {
+        require("receive overflow RST frame", false)
+        return
+    }
+    require_eq("receive overflow RST code", u32_at(rst.payload, 0), H2_FLOW_CONTROL_ERROR)
+    rst.destroy()
+
+    let (mut conn_client, mut conn_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer conn_client.destroy()
+    defer conn_server.destroy()
+    let stream_one = conn_client.open_stream(request_headers("/c1")) catch |_| {
+        require("open connection flow stream", false)
+        return
+    }
+    let headers_one = conn_client.take_output() catch |_| {
+        require("connection flow headers one", false)
+        return
+    }
+    let events_one = conn_server.feed(headers_one) catch |_| {
+        headers_one.destroy()
+        require("connection flow server one", false)
+        return
+    }
+    destroy_events(events_one)
+    headers_one.destroy()
+    let stream_two = conn_client.open_stream(request_headers("/c2")) catch |_| {
+        require("open second connection flow stream", false)
+        return
+    }
+    let headers_two = conn_client.take_output() catch |_| {
+        require("connection flow headers two", false)
+        return
+    }
+    let events_two = conn_server.feed(headers_two) catch |_| {
+        headers_two.destroy()
+        require("connection flow server two", false)
+        return
+    }
+    destroy_events(events_two)
+    headers_two.destroy()
+    let stream_three = conn_client.open_stream(request_headers("/c3")) catch |_| {
+        require("open third connection flow stream", false)
+        return
+    }
+    let headers_three = conn_client.take_output() catch |_| {
+        require("connection flow headers three", false)
+        return
+    }
+    let events_three = conn_server.feed(headers_three) catch |_| {
+        headers_three.destroy()
+        require("connection flow server three", false)
+        return
+    }
+    destroy_events(events_three)
+    headers_three.destroy()
+    let stream_four = conn_client.open_stream(request_headers("/c4")) catch |_| {
+        require("open fourth connection flow stream", false)
+        return
+    }
+    let headers_four = conn_client.take_output() catch |_| {
+        require("connection flow headers four", false)
+        return
+    }
+    let events_four = conn_server.feed(headers_four) catch |_| {
+        headers_four.destroy()
+        require("connection flow server four", false)
+        return
+    }
+    destroy_events(events_four)
+    headers_four.destroy()
+    let stream_five = conn_client.open_stream(request_headers("/c5")) catch |_| {
+        require("open fifth connection flow stream", false)
+        return
+    }
+    let headers_five = conn_client.take_output() catch |_| {
+        require("connection flow headers five", false)
+        return
+    }
+    let events_five = conn_server.feed(headers_five) catch |_| {
+        headers_five.destroy()
+        require("connection flow server five", false)
+        return
+    }
+    destroy_events(events_five)
+    headers_five.destroy()
+
+    let payload = Bytes.from_str(repeat("d", 16000)) catch |_| {
+        require("connection flow payload", false)
+        return
+    }
+    let data_one = frame_bytes(H2_FRAME_DATA, 0, stream_one, payload)
+    let one_events = conn_server.feed(data_one) catch |_| {
+        data_one.destroy()
+        payload.destroy()
+        require("connection flow data one", false)
+        return
+    }
+    destroy_events(one_events)
+    data_one.destroy()
+    let data_two = frame_bytes(H2_FRAME_DATA, 0, stream_two, payload)
+    let two_events = conn_server.feed(data_two) catch |_| {
+        data_two.destroy()
+        payload.destroy()
+        require("connection flow data two", false)
+        return
+    }
+    destroy_events(two_events)
+    data_two.destroy()
+    let data_three = frame_bytes(H2_FRAME_DATA, 0, stream_three, payload)
+    let three_events = conn_server.feed(data_three) catch |_| {
+        data_three.destroy()
+        payload.destroy()
+        require("connection flow data three", false)
+        return
+    }
+    destroy_events(three_events)
+    data_three.destroy()
+    let data_four = frame_bytes(H2_FRAME_DATA, 0, stream_four, payload)
+    let four_events = conn_server.feed(data_four) catch |_| {
+        data_four.destroy()
+        payload.destroy()
+        require("connection flow data four", false)
+        return
+    }
+    destroy_events(four_events)
+    data_four.destroy()
+    let data_five = frame_bytes(H2_FRAME_DATA, 0, stream_five, payload)
+    let five_result = conn_server.feed(data_five) catch |error| {
+        data_five.destroy()
+        payload.destroy()
+        require_eq("connection receive overflow code", error.code, H2_FLOW_CONTROL_ERROR)
+        return
+    }
+    destroy_events(five_result)
+    data_five.destroy()
+    payload.destroy()
+    require("connection receive overflow rejected", false)
+}
+
+fn test_rapid_reset_defense() -> void {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.reset = H2ResetConfig {
+        window_ms: 10000,
+        window_limit: 10,
+        burst_ms: 10000,
+        burst_limit: 2,
+        lifetime_ms: 10000,
+    }
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    let mut rejected = false
+    let mut cycle = 0
+    while cycle < 3 {
+        let stream_id = client.open_stream(request_headers("/reset")) catch |_| {
+            require("open reset stream", false)
+            return
+        }
+        let headers = client.take_output() catch |_| {
+            require("reset stream headers", false)
+            return
+        }
+        let opened = server.feed(headers) catch |_| {
+            headers.destroy()
+            require("server opens reset stream", false)
+            return
+        }
+        destroy_events(opened)
+        headers.destroy()
+
+        client.reset_stream(stream_id, H2_CANCEL) catch |_| {
+            require("client rapid reset", false)
+            return
+        }
+        let reset = client.take_output() catch |_| {
+            require("client reset frame", false)
+            return
+        }
+        let result = server.feed(reset)
+        reset.destroy()
+        match result {
+            Ok(events) => {
+                destroy_events(events)
+            },
+            Err(error) => {
+                rejected = true
+                require_eq("rapid reset GOAWAY code", error.code, H2_ENHANCE_YOUR_CALM)
+            },
+        }
+        cycle += 1
+    }
+    require("third rapid reset rejected", rejected)
+    let output = server.take_output() catch |_| {
+        require("rapid reset output", false)
+        return
+    }
+    defer output.destroy()
+    require_eq(
+        "rapid reset GOAWAY",
+        last_goaway_code(output),
+        H2_ENHANCE_YOUR_CALM,
+    )
+}
+
+fn test_goaway_drain_and_shutdown() -> void {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let stream_id = client.open_stream(request_headers("/drain")) catch |_| {
+        require("open drain stream", false)
+        return
+    }
+    let headers = client.take_output() catch |_| {
+        require("drain headers", false)
+        return
+    }
+    let events = server.feed(headers) catch |_| {
+        headers.destroy()
+        require("server drain headers", false)
+        return
+    }
+    destroy_events(events)
+    headers.destroy()
+
+    server.begin_goaway(H2_NO_ERROR) catch |_| {
+        require("begin GOAWAY", false)
+        return
+    }
+    require("server draining", server.is_draining())
+    require("active stream blocks drain", !server.is_drained())
+    let goaway = server.take_output() catch |_| {
+        require("GOAWAY output", false)
+        return
+    }
+    defer goaway.destroy()
+    require_eq("GOAWAY code", last_goaway_code(goaway), H2_NO_ERROR)
+    let mut goaway_reader = Wire { bytes: goaway, offset: 0 }
+    let goaway_frame = goaway_reader.next_frame() orelse {
+        require("GOAWAY frame", false)
+        return
+    }
+    require_eq("GOAWAY last stream", u32_at(goaway_frame.payload, 0), stream_id)
+    goaway_frame.destroy()
+
+    let client_events = client.feed(goaway) catch |_| {
+        require("client receives GOAWAY", false)
+        return
+    }
+    let mut saw_goaway = false
+    let mut event_index = 0
+    while event_index < client_events.len() {
+        if let H2Event.GoAway(info) = client_events.get(event_index) orelse H2Event.SettingsAck {
+            saw_goaway = info.error_code == H2_NO_ERROR
+        }
+        event_index += 1
+    }
+    destroy_events(client_events)
+    require("client observes GOAWAY", saw_goaway)
+    match client.open_stream(request_headers("/after-goaway")) {
+        Err(_) => {},
+        Ok(_) => require("new stream after GOAWAY rejected", false),
+    }
+
+    client.reset_stream(stream_id, H2_CANCEL) catch |_| {
+        require("drain reset", false)
+        return
+    }
+    let reset = client.take_output() catch |_| {
+        require("drain reset output", false)
+        return
+    }
+    let reset_events = server.feed(reset) catch |_| {
+        reset.destroy()
+        require("server drains reset", false)
+        return
+    }
+    destroy_events(reset_events)
+    reset.destroy()
+    require("server fully drained", server.is_drained())
+    server.finish_goaway(H2_NO_ERROR) catch |_| {
+        require("finish GOAWAY", false)
+        return
+    }
+    let final_goaway = server.take_output() catch |_| {
+        require("final GOAWAY output", false)
+        return
+    }
+    final_goaway.destroy()
+
+    let (mut shutdown_client, mut shutdown_server) = create_pair(
+        H2ConnectionConfig.defaults(H2Role.Server),
+    )
+    defer shutdown_client.destroy()
+    defer shutdown_server.destroy()
+    let shutdown_stream = shutdown_client.open_stream(request_headers("/shutdown")) catch |_| {
+        require("open shutdown stream", false)
+        return
+    }
+    let shutdown_headers = shutdown_client.take_output() catch |_| {
+        require("shutdown headers", false)
+        return
+    }
+    let shutdown_events = shutdown_server.feed(shutdown_headers) catch |_| {
+        shutdown_headers.destroy()
+        require("server shutdown stream", false)
+        return
+    }
+    destroy_events(shutdown_events)
+    shutdown_headers.destroy()
+
+    shutdown_server.request_shutdown(H2_NO_ERROR)
+    let first_poll = shutdown_server.poll_shutdown() catch |_| {
+        require("shutdown poll", false)
+        return
+    }
+    require("shutdown waits for active stream", !first_poll)
+    let shutdown_goaway = shutdown_server.take_output() catch |_| {
+        require("shutdown GOAWAY", false)
+        return
+    }
+    defer shutdown_goaway.destroy()
+    require_eq(
+        "shutdown GOAWAY code",
+        last_goaway_code(shutdown_goaway),
+        H2_NO_ERROR,
+    )
+
+    shutdown_client.reset_stream(shutdown_stream, H2_CANCEL) catch |_| {
+        require("shutdown reset", false)
+        return
+    }
+    let shutdown_reset = shutdown_client.take_output() catch |_| {
+        require("shutdown reset output", false)
+        return
+    }
+    let shutdown_reset_events = shutdown_server.feed(shutdown_reset) catch |_| {
+        shutdown_reset.destroy()
+        require("server shutdown reset", false)
+        return
+    }
+    destroy_events(shutdown_reset_events)
+    shutdown_reset.destroy()
+    let second_poll = shutdown_server.poll_shutdown() catch |_| {
+        require("shutdown completion poll", false)
+        return
+    }
+    require("shutdown drains after stream close", second_poll)
+}
+
+fn test_preface_failure() -> void {
+    let mut server = H2Connection.server() catch |_| {
+        require("create bad preface server", false)
+        return
+    }
+    defer server.destroy()
+    let wrong = frame_text(H2_FRAME_PING, 0, 0, "12345678")
+    defer wrong.destroy()
+    match server.feed(wrong) {
+        Err(error) => require_eq("bad preface classified", error.code, H2_PROTOCOL_ERROR),
+        Ok(events) => {
+            destroy_events(events)
+            require("bad preface rejected", false)
+        },
+    }
+}
+
+fn main() -> void {
+    test_hpack_dynamic_table_update()
+    test_hpack_local_limit_enforced()
+    test_pseudo_header_validation()
+    test_request_response_roundtrip()
+    test_informational_response()
+    test_continuation_validation()
+    test_valid_continuation()
+    test_window_update_limits()
+    test_fair_scheduling()
+    test_initial_window_delta()
+    test_partial_settings_preserve_values()
+    test_frame_and_stream_id_errors()
+    test_idle_data_and_priority_size()
+    test_receive_flow_control()
+    test_rapid_reset_defense()
+    test_goaway_drain_and_shutdown()
+    test_preface_failure()
+    println("DWU 073 engine PASS")
+}

@@ -1,0 +1,75 @@
+//! Optional adapter from split TCP halves to the transport-independent engine.
+//!
+//! The application keeps ownership of `H2Connection`: feed octets returned by
+//! `recv_bytes` into `H2Connection.feed`, then send `take_output` through
+//! `send_bytes`.
+
+package std.http.h2_connection
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.net.tcp_halves.{
+    TcpHalfErr,
+    TcpHalves,
+    TcpReadHalf,
+    TcpWriteHalf,
+}
+
+import types
+
+fn transport_error(error: TcpHalfErr) -> H2Error {
+    return match error {
+        TcpHalfErr.InvalidLimit => h2_error(H2Err.Protocol, H2_PROTOCOL_ERROR, 0),
+        TcpHalfErr.Canceled => h2_error(H2Err.Shutdown, H2_CANCEL, 0),
+        TcpHalfErr.OutOfMemory => h2_out_of_memory(),
+        _ => h2_error(H2Err.Transport, H2_INTERNAL_ERROR, 0),
+    }
+}
+
+@unique
+pub struct H2Transport {
+    read: TcpReadHalf,
+    write: TcpWriteHalf,
+}
+
+impl H2Transport {
+    pub fn create(move halves: TcpHalves) -> H2Transport {
+        let TcpHalves { read: move read, write: move write } = move halves
+        return H2Transport { read: move read, write: move write }
+    }
+
+    // `None` is a clean peer EOF.
+    pub fn recv_bytes(self, max_bytes: i64) -> Result[Option[ByteBuffer], H2Error] {
+        let chunk = self.read.recv_bytes(max_bytes) catch |error| {
+            return Err(transport_error(error))
+        }
+        return Ok(chunk)
+    }
+
+    // Reports actual progress; a large outbound buffer may be sent partially.
+    pub fn send_bytes(self, data: ByteBuffer) -> Result[i64, H2Error] {
+        let count = self.write.send_bytes(data) catch |error| {
+            return Err(transport_error(error))
+        }
+        return Ok(count)
+    }
+
+    pub fn send_text(self, text: String) -> Result[i64, H2Error] {
+        let count = self.write.send(text) catch |error| {
+            return Err(transport_error(error))
+        }
+        return Ok(count)
+    }
+
+    pub fn shutdown_write(self) -> Result[void, H2Error] {
+        self.write.shutdown_write() catch |error| {
+            return Err(transport_error(error))
+        }
+        return Ok(void)
+    }
+
+    pub fn close(move self) -> void {
+        let H2Transport { read: move read, write: move write } = move self
+        read.close()
+        write.close()
+    }
+}

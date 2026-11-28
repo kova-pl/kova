@@ -1,0 +1,72 @@
+//! RFC 9113 signed flow-control windows.
+
+package std.http.h2_connection
+
+import types
+
+pub struct H2Window {
+    value: i64,
+}
+
+impl H2Window {
+    pub fn create(initial: i64) -> H2Window {
+        assert_msg(initial >= 0 && initial <= H2_MAX_WINDOW, "invalid HTTP/2 window")
+        return H2Window { value: initial }
+    }
+
+    pub fn value(self) -> i64 {
+        return self.value
+    }
+
+    pub fn available(self) -> i64 {
+        return if self.value > 0 { self.value } else { 0 }
+    }
+
+    pub fn is_positive(self) -> bool {
+        return self.value > 0
+    }
+
+    pub fn would_overflow(self, increment: i64) -> bool {
+        return increment < 0 || increment > H2_MAX_WINDOW - self.value
+    }
+
+    // Consume outbound capacity. A stream send window may be negative after a
+    // SETTINGS_INITIAL_WINDOW_SIZE reduction, but capacity remains zero until
+    // queued WINDOW_UPDATE credit makes it positive again.
+    pub fn consume(mut self, amount: i64) -> Result[void, H2Error] {
+        if amount < 0 || amount > self.value {
+            return Err(h2_flow_control_error(0))
+        }
+        self.value -= amount
+        return Ok(void)
+    }
+
+    // Receive accounting rejects a DATA payload that exceeds the advertised
+    // window instead of silently clamping it.
+    pub fn receive(mut self, amount: i64) -> Result[void, H2Error] {
+        if amount < 0 || amount > self.value {
+            return Err(h2_flow_control_error(0))
+        }
+        self.value -= amount
+        return Ok(void)
+    }
+
+    pub fn increase(mut self, increment: i64) -> Result[void, H2Error] {
+        if increment <= 0 || increment > H2_MAX_WINDOW - self.value {
+            return Err(h2_flow_control_error(0))
+        }
+        self.value += increment
+        return Ok(void)
+    }
+
+    // Apply a peer SETTINGS_INITIAL_WINDOW_SIZE delta. Positive overflow is a
+    // connection FLOW_CONTROL_ERROR; negative values are retained so future
+    // WINDOW_UPDATE credit must first pay back the deficit.
+    pub fn adjust_initial(mut self, delta: i64) -> Result[void, H2Error] {
+        if delta > 0 && delta > H2_MAX_WINDOW - self.value {
+            return Err(h2_flow_control_error(0))
+        }
+        self.value += delta
+        return Ok(void)
+    }
+}

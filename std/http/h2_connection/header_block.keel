@@ -1,0 +1,300 @@
+//! HPACK integration and HTTP/2 header-list validation.
+
+package std.http.h2_connection
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.http.hpack.{
+    DecodedHeader,
+    HeaderField,
+    HpackDecoder,
+    HpackEncoder,
+    HpackErr,
+}
+
+import types
+
+pub struct H2HeaderCodec {
+    decoder: HpackDecoder,
+    encoder: HpackEncoder,
+}
+
+impl H2HeaderCodec {
+    pub fn create(local_table_size: i64, local_header_list_size: i64) -> H2HeaderCodec {
+        return H2HeaderCodec {
+            decoder: HpackDecoder.create_with_header_list_limit(
+                local_table_size,
+                local_header_list_size,
+            ),
+            encoder: HpackEncoder.create(H2_DEFAULT_HEADER_TABLE_SIZE, false),
+        }
+    }
+
+    // Peer SETTINGS_HEADER_TABLE_SIZE constrains the encoder. Queueing an
+    // explicit update for both growth and shrink keeps the peer dynamic table
+    // synchronized on the next encoded block.
+    pub fn apply_peer_table_size(mut self, value: i64) -> Result[void, H2Error] {
+        self.encoder.set_table_limit(value) catch |_| {
+            return Err(h2_compression_error())
+        }
+        self.encoder.set_max_table_size(value) catch |_| {
+            return Err(h2_compression_error())
+        }
+        return Ok(void)
+    }
+
+    // Local SETTINGS_HEADER_TABLE_SIZE constrains what the peer may send. A
+    // decrease arms the HPACK decoder's required size-update check.
+    pub fn apply_local_table_size(mut self, value: i64) -> Result[void, H2Error] {
+        self.decoder.set_table_limit(value) catch |_| {
+            return Err(h2_compression_error())
+        }
+        return Ok(void)
+    }
+
+    pub fn decode(mut self, block: Bytes) -> Result[Vec[DecodedHeader], H2Error] {
+        let view = ByteString.from_bytes(block)
+        let fields = self.decoder.decode(view) catch |error| {
+            return Err(hpack_error(error))
+        }
+        return Ok(fields)
+    }
+
+    pub fn encode(mut self, fields: []HeaderField) -> Result[Bytes, H2Error] {
+        let block = self.encoder.encode(fields) catch |error| {
+            return Err(hpack_error(error))
+        }
+        return Ok(block)
+    }
+
+    pub fn encoder_table_size(self) -> i64 {
+        return self.encoder.max_table_size()
+    }
+
+    pub fn decoder_table_size(self) -> i64 {
+        return self.decoder.max_table_size()
+    }
+
+    pub fn destroy(self) -> void {
+        let mut decoder = self.decoder
+        let mut encoder = self.encoder
+        decoder.destroy()
+        encoder.destroy()
+    }
+}
+
+fn hpack_error(error: HpackErr) -> H2Error {
+    return match error {
+        HpackErr.HeaderListTooLarge => h2_error(
+            H2Err.HeaderListTooLarge,
+            H2_ENHANCE_YOUR_CALM,
+            0,
+        ),
+        _ => h2_compression_error(),
+    }
+}
+
+fn header_byte_eq_text(input: Bytes, text: String) -> bool {
+    let expected = ByteString.from_str(text)
+    if input.len() != expected.len() {
+        return false
+    }
+    let mut index = 0
+    while index < input.len() {
+        let actual = input.at(index) orelse { return false }
+        let wanted = expected.at(index) orelse { return false }
+        if actual != wanted {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn header_is_pseudo(input: Bytes) -> bool {
+    let first = input.at(0) orelse { return false }
+    return first == 58
+}
+
+fn header_name_valid(input: Bytes) -> bool {
+    if input.is_empty() {
+        return false
+    }
+    if header_is_pseudo(input) && input.len() == 1 {
+        return false
+    }
+    let mut index = 0
+    while index < input.len() {
+        let byte = (input.at(index) orelse 0) as i64
+        if index == 0 && byte == 58 {
+            index += 1
+            continue
+        }
+        let lower = byte >= 97 && byte <= 122
+        let digit = byte >= 48 && byte <= 57
+        let punctuation = byte == 33 || byte == 35 || byte == 36 || byte == 37 ||
+        byte == 38 || byte == 39 || byte == 42 || byte == 43 || byte == 45 ||
+        byte == 46 || byte == 94 || byte == 95 || byte == 96 || byte == 124 ||
+        byte == 126
+        if !lower && !digit && !punctuation {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn header_value_valid(input: Bytes) -> bool {
+    let mut index = 0
+    while index < input.len() {
+        let byte = (input.at(index) orelse 0) as i64
+        if byte == 0 || byte == 10 || byte == 13 || (byte < 32 && byte != 9) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn header_status_valid(input: Bytes) -> bool {
+    if input.len() != 3 {
+        return false
+    }
+    let mut index = 0
+    while index < input.len() {
+        let byte = (input.at(index) orelse 0) as i64
+        if byte < 48 || byte > 57 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn header_is_connection_specific(name: Bytes) -> bool {
+    return header_byte_eq_text(name, "connection") ||
+    header_byte_eq_text(name, "keep-alive") ||
+    header_byte_eq_text(name, "proxy-connection") ||
+    header_byte_eq_text(name, "transfer-encoding") ||
+    header_byte_eq_text(name, "upgrade")
+}
+
+// Validates one decoded request or response block. Header-list framing errors
+// terminate the stream; this function deliberately has no allocation.
+pub fn validate_headers(headers: Vec[DecodedHeader], request: bool) -> bool {
+    let mut saw_regular = false
+    let mut has_method = false
+    let mut method_is_connect = false
+    let mut has_scheme = false
+    let mut has_authority = false
+    let mut has_path = false
+    let mut has_status = false
+    let mut valid = true
+    let mut index = 0
+    while index < headers.len() && valid {
+        let field = headers.get(index) orelse {
+            valid = false
+            break
+        }
+        if !header_name_valid(field.name) || !header_value_valid(field.value) {
+            valid = false
+            break
+        }
+        if header_is_pseudo(field.name) {
+            if saw_regular {
+                valid = false
+                break
+            }
+            if header_byte_eq_text(field.name, ":method") {
+                if has_method || !request {
+                    valid = false
+                } else {
+                    has_method = true
+                    method_is_connect = header_byte_eq_text(field.value, "CONNECT")
+                }
+            } else if header_byte_eq_text(field.name, ":scheme") {
+                if has_scheme || !request || field.value.is_empty() {
+                    valid = false
+                } else {
+                    has_scheme = true
+                }
+            } else if header_byte_eq_text(field.name, ":authority") {
+                if has_authority || field.value.is_empty() {
+                    valid = false
+                } else {
+                    has_authority = true
+                }
+            } else if header_byte_eq_text(field.name, ":path") {
+                if has_path || !request || field.value.is_empty() {
+                    valid = false
+                } else {
+                    has_path = true
+                }
+            } else if header_byte_eq_text(field.name, ":status") {
+                if has_status || request || !header_status_valid(field.value) {
+                    valid = false
+                } else {
+                    has_status = true
+                }
+            } else {
+                valid = false
+            }
+        } else {
+            saw_regular = true
+            if header_is_connection_specific(field.name) {
+                valid = false
+            } else if header_byte_eq_text(field.name, "te") {
+                if !header_byte_eq_text(field.value, "trailers") {
+                    valid = false
+                }
+            }
+        }
+        index += 1
+    }
+
+    if valid {
+        if request {
+            if !has_method {
+                valid = false
+            } else if method_is_connect {
+                valid = has_authority && !has_scheme && !has_path
+            } else {
+                valid = has_scheme && has_path
+            }
+        } else {
+            valid = has_status && !has_method && !has_scheme && !has_authority && !has_path
+        }
+    }
+
+    return valid
+}
+
+pub fn validate_trailers(headers: Vec[DecodedHeader]) -> bool {
+    let mut index = 0
+    while index < headers.len() {
+        let field = headers.get(index) orelse { return false }
+        if !header_name_valid(field.name) || !header_value_valid(field.value) ||
+        header_is_pseudo(field.name) || header_is_connection_specific(field.name) {
+            return false
+        }
+        if header_byte_eq_text(field.name, "te") &&
+        !header_byte_eq_text(field.value, "trailers") {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+pub fn headers_have_status(headers: Vec[DecodedHeader]) -> bool {
+    let mut index = 0
+    while index < headers.len() {
+        let field = headers.get(index) orelse { return false }
+        if header_byte_eq_text(field.name, ":status") {
+            return true
+        }
+        index += 1
+    }
+    return false
+}

@@ -1,0 +1,295 @@
+//! RFC 9113 SETTINGS payload parsing and serialization.
+
+package std.http.h2_connection
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+
+import types
+
+pub const H2_SETTING_HEADER_TABLE_SIZE_BIT: i64 = 1
+pub const H2_SETTING_ENABLE_PUSH_BIT: i64 = 2
+pub const H2_SETTING_MAX_CONCURRENT_STREAMS_BIT: i64 = 4
+pub const H2_SETTING_INITIAL_WINDOW_SIZE_BIT: i64 = 8
+pub const H2_SETTING_MAX_FRAME_SIZE_BIT: i64 = 16
+pub const H2_SETTING_MAX_HEADER_LIST_SIZE_BIT: i64 = 32
+
+pub struct H2Settings {
+    pub header_table_size: i64,
+    pub enable_push: i64,
+    pub max_concurrent_streams: i64,
+    pub initial_window_size: i64,
+    pub max_frame_size: i64,
+    pub max_header_list_size: i64,
+    pub mask: i64,
+}
+
+impl H2Settings {
+    pub fn defaults() -> H2Settings {
+        return H2Settings {
+            header_table_size: H2_DEFAULT_HEADER_TABLE_SIZE,
+            enable_push: 1,
+            max_concurrent_streams: -1,
+            initial_window_size: H2_DEFAULT_WINDOW,
+            max_frame_size: H2_DEFAULT_MAX_FRAME_SIZE,
+            max_header_list_size: H2_DEFAULT_MAX_HEADER_LIST_SIZE,
+            mask: 0,
+        }
+    }
+
+    pub fn with_header_table_size(self, value: i64) -> H2Settings {
+        let mut output = self
+        output.header_table_size = value
+        output.mask |= H2_SETTING_HEADER_TABLE_SIZE_BIT
+        return output
+    }
+
+    pub fn with_enable_push(self, value: bool) -> H2Settings {
+        let mut output = self
+        output.enable_push = if value { 1 } else { 0 }
+        output.mask |= H2_SETTING_ENABLE_PUSH_BIT
+        return output
+    }
+
+    pub fn with_max_concurrent_streams(self, value: i64) -> H2Settings {
+        let mut output = self
+        output.max_concurrent_streams = value
+        output.mask |= H2_SETTING_MAX_CONCURRENT_STREAMS_BIT
+        return output
+    }
+
+    pub fn with_initial_window_size(self, value: i64) -> H2Settings {
+        let mut output = self
+        output.initial_window_size = value
+        output.mask |= H2_SETTING_INITIAL_WINDOW_SIZE_BIT
+        return output
+    }
+
+    pub fn with_max_frame_size(self, value: i64) -> H2Settings {
+        let mut output = self
+        output.max_frame_size = value
+        output.mask |= H2_SETTING_MAX_FRAME_SIZE_BIT
+        return output
+    }
+
+    pub fn with_max_header_list_size(self, value: i64) -> H2Settings {
+        let mut output = self
+        output.max_header_list_size = value
+        output.mask |= H2_SETTING_MAX_HEADER_LIST_SIZE_BIT
+        return output
+    }
+
+    pub fn is_present(self, bit: i64) -> bool {
+        return (self.mask & bit) != 0
+    }
+}
+
+// Apply only the identifiers present in `updates`; RFC 9113 settings retain
+// their previous values across partial updates.
+pub fn merge_settings(base: H2Settings, updates: H2Settings) -> H2Settings {
+    let mut output = base
+    if updates.is_present(H2_SETTING_HEADER_TABLE_SIZE_BIT) {
+        output.header_table_size = updates.header_table_size
+    }
+    if updates.is_present(H2_SETTING_ENABLE_PUSH_BIT) {
+        output.enable_push = updates.enable_push
+    }
+    if updates.is_present(H2_SETTING_MAX_CONCURRENT_STREAMS_BIT) {
+        output.max_concurrent_streams = updates.max_concurrent_streams
+    }
+    if updates.is_present(H2_SETTING_INITIAL_WINDOW_SIZE_BIT) {
+        output.initial_window_size = updates.initial_window_size
+    }
+    if updates.is_present(H2_SETTING_MAX_FRAME_SIZE_BIT) {
+        output.max_frame_size = updates.max_frame_size
+    }
+    if updates.is_present(H2_SETTING_MAX_HEADER_LIST_SIZE_BIT) {
+        output.max_header_list_size = updates.max_header_list_size
+    }
+    output.mask |= updates.mask
+    return output
+}
+
+pub fn validate_settings(settings: H2Settings) -> Result[void, H2Error] {
+    if settings.header_table_size < 0 || settings.header_table_size > 4294967295 ||
+    settings.max_concurrent_streams < -1 ||
+    (settings.is_present(H2_SETTING_MAX_CONCURRENT_STREAMS_BIT) &&
+        settings.max_concurrent_streams < 0) ||
+    settings.max_concurrent_streams > 4294967295 ||
+    settings.max_header_list_size < 0 ||
+    settings.max_header_list_size > 4294967295 ||
+    (settings.enable_push != 0 && settings.enable_push != 1) {
+        return Err(h2_protocol_error(0))
+    }
+    if settings.initial_window_size < 0 || settings.initial_window_size > H2_MAX_WINDOW {
+        return Err(h2_flow_control_error(0))
+    }
+    if settings.max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE ||
+    settings.max_frame_size > H2_MAX_FRAME_SIZE {
+        return Err(h2_protocol_error(0))
+    }
+    return Ok(void)
+}
+
+fn settings_push_u32(output: Bytes, value: i64) -> Result[void, H2Error] {
+    output.push_byte(((value >> 24) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte(((value >> 16) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte((value & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    return Ok(void)
+}
+
+fn settings_push_u16(output: Bytes, value: i64) -> Result[void, H2Error] {
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte((value & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    return Ok(void)
+}
+
+fn settings_append(output: Bytes, id: i64, value: i64) -> Result[void, H2Error] {
+    try settings_push_u16(output, id)
+    try settings_push_u32(output, value)
+    return Ok(void)
+}
+
+fn settings_read_u16(payload: ByteString, offset: i64) -> Result[i64, H2Error] {
+    if offset < 0 || payload.len() - offset < 2 {
+        return Err(h2_frame_size_error(0))
+    }
+    return Ok(((payload.at(offset) orelse 0) as i64) * 256 +
+        ((payload.at(offset + 1) orelse 0) as i64))
+}
+
+pub fn settings_parameter_count(settings: H2Settings) -> i64 {
+    let mut count = 0
+    if settings.is_present(H2_SETTING_HEADER_TABLE_SIZE_BIT) { count += 1 }
+    if settings.is_present(H2_SETTING_ENABLE_PUSH_BIT) { count += 1 }
+    if settings.is_present(H2_SETTING_MAX_CONCURRENT_STREAMS_BIT) { count += 1 }
+    if settings.is_present(H2_SETTING_INITIAL_WINDOW_SIZE_BIT) { count += 1 }
+    if settings.is_present(H2_SETTING_MAX_FRAME_SIZE_BIT) { count += 1 }
+    if settings.is_present(H2_SETTING_MAX_HEADER_LIST_SIZE_BIT) { count += 1 }
+    return count
+}
+
+pub fn encode_settings(settings: H2Settings) -> Result[Bytes, H2Error] {
+    try validate_settings(settings)
+    let output = Bytes.with_capacity(settings_parameter_count(settings) * 6) catch |_| {
+        return Err(h2_out_of_memory())
+    }
+    if settings.is_present(H2_SETTING_HEADER_TABLE_SIZE_BIT) {
+        settings_append(
+            output,
+            H2_SETTINGS_HEADER_TABLE_SIZE,
+            settings.header_table_size,
+        ) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    if settings.is_present(H2_SETTING_ENABLE_PUSH_BIT) {
+        settings_append(output, H2_SETTINGS_ENABLE_PUSH, settings.enable_push) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    if settings.is_present(H2_SETTING_MAX_CONCURRENT_STREAMS_BIT) {
+        settings_append(
+            output,
+            H2_SETTINGS_MAX_CONCURRENT_STREAMS,
+            settings.max_concurrent_streams,
+        ) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    if settings.is_present(H2_SETTING_INITIAL_WINDOW_SIZE_BIT) {
+        settings_append(
+            output,
+            H2_SETTINGS_INITIAL_WINDOW_SIZE,
+            settings.initial_window_size,
+        ) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    if settings.is_present(H2_SETTING_MAX_FRAME_SIZE_BIT) {
+        settings_append(output, H2_SETTINGS_MAX_FRAME_SIZE, settings.max_frame_size) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    if settings.is_present(H2_SETTING_MAX_HEADER_LIST_SIZE_BIT) {
+        settings_append(
+            output,
+            H2_SETTINGS_MAX_HEADER_LIST_SIZE,
+            settings.max_header_list_size,
+        ) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    return Ok(output)
+}
+
+fn settings_apply_value(mut settings: H2Settings, id: i64, value: i64, role: H2Role)
+-> Result[H2Settings, H2Error] {
+    if id == H2_SETTINGS_HEADER_TABLE_SIZE {
+        settings.header_table_size = value
+        settings.mask |= H2_SETTING_HEADER_TABLE_SIZE_BIT
+        return Ok(settings)
+    }
+    if id == H2_SETTINGS_ENABLE_PUSH {
+        if value != 0 && value != 1 {
+            return Err(h2_protocol_error(0))
+        }
+        if role == H2Role.Client {
+            // RFC 9113 section 6.5.2: servers must not send ENABLE_PUSH.
+            return Err(h2_protocol_error(0))
+        }
+        settings.enable_push = value
+        settings.mask |= H2_SETTING_ENABLE_PUSH_BIT
+        return Ok(settings)
+    }
+    if id == H2_SETTINGS_MAX_CONCURRENT_STREAMS {
+        settings.max_concurrent_streams = value
+        settings.mask |= H2_SETTING_MAX_CONCURRENT_STREAMS_BIT
+        return Ok(settings)
+    }
+    if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+        if value > H2_MAX_WINDOW {
+            return Err(h2_flow_control_error(0))
+        }
+        settings.initial_window_size = value
+        settings.mask |= H2_SETTING_INITIAL_WINDOW_SIZE_BIT
+        return Ok(settings)
+    }
+    if id == H2_SETTINGS_MAX_FRAME_SIZE {
+        if value < H2_DEFAULT_MAX_FRAME_SIZE || value > H2_MAX_FRAME_SIZE {
+            return Err(h2_protocol_error(0))
+        }
+        settings.max_frame_size = value
+        settings.mask |= H2_SETTING_MAX_FRAME_SIZE_BIT
+        return Ok(settings)
+    }
+    if id == H2_SETTINGS_MAX_HEADER_LIST_SIZE {
+        settings.max_header_list_size = value
+        settings.mask |= H2_SETTING_MAX_HEADER_LIST_SIZE_BIT
+        return Ok(settings)
+    }
+    // Unknown identifier: retain for forward compatibility but do not surface it.
+    return Ok(settings)
+}
+
+pub fn decode_settings(payload: ByteString, role: H2Role) -> Result[H2Settings, H2Error] {
+    if payload.len() % 6 != 0 {
+        return Err(h2_frame_size_error(0))
+    }
+    let mut settings = H2Settings.defaults()
+    let mut offset = 0
+    while offset < payload.len() {
+        let id = try settings_read_u16(payload, offset)
+        let value = try frame_payload_u32(payload, offset + 2)
+        settings = try settings_apply_value(settings, id, value, role)
+        offset += 6
+    }
+    return Ok(settings)
+}

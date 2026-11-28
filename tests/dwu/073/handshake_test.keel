@@ -1,0 +1,191 @@
+//! DWU 073 client/server preface, SETTINGS, and frame smoke coverage.
+
+package dwu_073_handshake
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.http.h2_connection.{
+    H2_CLIENT_PREFACE,
+    H2_FLAG_ACK,
+    H2_FRAME_SETTINGS,
+    H2Connection,
+    H2Event,
+    H2Settings,
+    destroy_events,
+    encode_settings,
+    parse_frame_header,
+}
+
+struct Wire {
+    bytes: Bytes,
+    offset: i64,
+}
+
+struct TestFrame {
+    length: i64,
+    kind: i64,
+    flags: i64,
+    stream_id: i64,
+    payload: Bytes,
+}
+
+impl TestFrame {
+    fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+impl Wire {
+    fn next_frame(mut self) -> Option[TestFrame] {
+        let view = ByteString.from_bytes(self.bytes)
+        let parsed = parse_frame_header(view, self.offset, 16777215) catch |_| {
+            return None
+        }
+        let header = parsed orelse { return None }
+        let total = self.offset + 9 + header.length
+        if total > self.bytes.len() {
+            return None
+        }
+        let payload = self.bytes.slice(self.offset + 9, total) catch |_| {
+            return None
+        }
+        self.offset = total
+        return Some(TestFrame {
+            length: header.length,
+            kind: header.kind,
+            flags: header.flags,
+            stream_id: header.stream_id,
+            payload: payload,
+        })
+    }
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn test_handshake() -> void {
+    let mut client = H2Connection.client() catch |_| {
+        require("create client", false)
+        return
+    }
+    defer client.destroy()
+    let mut server = H2Connection.server() catch |_| {
+        require("create server", false)
+        return
+    }
+    defer server.destroy()
+
+    let client_wire = client.take_output() catch |_| {
+        require("client output", false)
+        return
+    }
+    defer client_wire.destroy()
+    require("client preface length", client_wire.len() > 24)
+    let preface = ByteString.from_str(H2_CLIENT_PREFACE)
+    let mut index = 0
+    while index < preface.len() {
+        require("client preface byte", client_wire.at(index) == preface.at(index))
+        index += 1
+    }
+    let mut client_frames = Wire { bytes: client_wire, offset: 24 }
+    let first = client_frames.next_frame() orelse {
+        require("client initial SETTINGS", false)
+        return
+    }
+    require("client first frame is SETTINGS", first.kind == H2_FRAME_SETTINGS)
+    require("client SETTINGS ACK clear", (first.flags & H2_FLAG_ACK) == 0)
+    require("client SETTINGS stream zero", first.stream_id == 0)
+    first.destroy()
+    let extra = client_frames.next_frame()
+    require("client emits one initial frame", extra == None)
+
+    let server_output = server.take_output() catch |_| {
+        require("server output", false)
+        return
+    }
+    defer server_output.destroy()
+    let mut server_frames = Wire { bytes: server_output, offset: 0 }
+    let server_settings = server_frames.next_frame() orelse {
+        require("server initial SETTINGS", false)
+        return
+    }
+    require("server first frame is SETTINGS", server_settings.kind == H2_FRAME_SETTINGS)
+    server_settings.destroy()
+
+    let events = server.feed(client_wire) catch |_| {
+        require("server accepts client preface", false)
+        return
+    }
+    let mut saw_settings = false
+    let mut event_index = 0
+    while event_index < events.len() {
+        match events.get(event_index) orelse H2Event.SettingsAck {
+            H2Event.Settings(_) => {
+                saw_settings = true
+            },
+            _ => {},
+        }
+        event_index += 1
+    }
+    destroy_events(events)
+    require("server parses client SETTINGS", saw_settings)
+
+    let server_ack = server.take_output() catch |_| {
+        require("server ACK output", false)
+        return
+    }
+    defer server_ack.destroy()
+    let mut ack_frames = Wire { bytes: server_ack, offset: 0 }
+    let ack = ack_frames.next_frame() orelse {
+        require("server SETTINGS ACK", false)
+        return
+    }
+    require("server ACK kind", ack.kind == H2_FRAME_SETTINGS)
+    require("server ACK flag", (ack.flags & H2_FLAG_ACK) != 0)
+    require("server ACK empty", ack.length == 0)
+    ack.destroy()
+
+    let mut client_reader = Wire { bytes: server_output, offset: 0 }
+    let server_settings_frame = client_reader.next_frame() orelse {
+        require("client reads server SETTINGS", false)
+        return
+    }
+    let before_ack_len = client.output_len()
+    let client_events = client.feed(server_output) catch |_| {
+        require("client accepts server SETTINGS", false)
+        server_settings_frame.destroy()
+        return
+    }
+    let mut saw_server_settings = false
+    let mut client_event_index = 0
+    while client_event_index < client_events.len() {
+        match client_events.get(client_event_index) orelse H2Event.SettingsAck {
+            H2Event.Settings(_) => {
+                saw_server_settings = true
+            },
+            _ => {},
+        }
+        client_event_index += 1
+    }
+    destroy_events(client_events)
+    server_settings_frame.destroy()
+    require("client parses server SETTINGS", saw_server_settings)
+    require("client queues SETTINGS ACK", client.output_len() > before_ack_len)
+
+    let custom = H2Settings.defaults().with_max_frame_size(32768)
+    let encoded = encode_settings(custom) catch |_| {
+        require("encode custom SETTINGS", false)
+        return
+    }
+    defer encoded.destroy()
+    require("custom SETTINGS payload", encoded.len() == 6)
+    println("DWU 073 handshake PASS")
+}
+
+fn main() -> void {
+    test_handshake()
+}

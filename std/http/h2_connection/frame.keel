@@ -1,0 +1,159 @@
+//! RFC 9113 frame header parsing and frame serialization.
+
+package std.http.h2_connection
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+
+import types
+
+pub struct H2FrameHeader {
+    pub length: i64,
+    pub kind: i64,
+    pub flags: i64,
+    pub stream_id: i64,
+}
+
+pub struct H2Frame {
+    pub length: i64,
+    pub kind: i64,
+    pub flags: i64,
+    pub stream_id: i64,
+    pub payload: Bytes,
+}
+
+impl H2Frame {
+    pub fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+fn frame_u24(high: i64, middle: i64, low: i64) -> i64 {
+    return ((high & 255) << 16) | ((middle & 255) << 8) | (low & 255)
+}
+
+fn frame_read_byte(input: ByteString, offset: i64) -> i64 {
+    return (input.at(offset) orelse 0) as i64
+}
+
+// Parse a frame header when nine bytes are available. The frame size is
+// checked as soon as the header is visible, before waiting for the payload.
+pub fn parse_frame_header(input: ByteString, offset: i64, max_frame_size: i64)
+-> Result[Option[H2FrameHeader], H2Error] {
+    if offset < 0 || offset > input.len() {
+        return Err(h2_protocol_error(0))
+    }
+    if input.len() - offset < 9 {
+        return Ok(None)
+    }
+    let length = frame_u24(
+        frame_read_byte(input, offset),
+        frame_read_byte(input, offset + 1),
+        frame_read_byte(input, offset + 2),
+    )
+    if length > max_frame_size {
+        return Err(h2_frame_size_error(0))
+    }
+    let kind = frame_read_byte(input, offset + 3)
+    let flags = frame_read_byte(input, offset + 4)
+    let stream_id = (
+        (frame_read_byte(input, offset + 5) << 24) |
+        (frame_read_byte(input, offset + 6) << 16) |
+        (frame_read_byte(input, offset + 7) << 8) |
+        frame_read_byte(input, offset + 8)
+    ) & H2_MAX_WINDOW
+    return Ok(Some(H2FrameHeader {
+        length: length,
+        kind: kind,
+        flags: flags,
+        stream_id: stream_id,
+    }))
+}
+
+fn frame_push_u24(output: Bytes, value: i64) -> Result[void, H2Error] {
+    output.push_byte(((value >> 16) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte((value & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    return Ok(void)
+}
+
+fn frame_push_u32(output: Bytes, value: i64) -> Result[void, H2Error] {
+    output.push_byte(((value >> 24) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte(((value >> 16) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte(((value >> 8) & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte((value & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    return Ok(void)
+}
+
+pub fn append_frame_header(output: Bytes, length: i64, kind: i64, flags: i64, stream_id: i64)
+-> Result[void, H2Error] {
+    if length < 0 || length > H2_MAX_FRAME_SIZE || stream_id < 0 || stream_id > H2_MAX_WINDOW {
+        return Err(h2_protocol_error(0))
+    }
+    try frame_push_u24(output, length)
+    output.push_byte((kind & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    output.push_byte((flags & 255) as u8) catch |_| { return Err(h2_out_of_memory()) }
+    try frame_push_u32(output, stream_id)
+    return Ok(void)
+}
+
+pub fn append_byte_string(output: Bytes, input: ByteString) -> Result[void, H2Error] {
+    let mut index = 0
+    while index < input.len() {
+        let byte = input.at(index) orelse {
+            return Err(h2_protocol_error(0))
+        }
+        output.push_byte(byte) catch |_| { return Err(h2_out_of_memory()) }
+        index += 1
+    }
+    return Ok(void)
+}
+
+pub fn append_bytes(output: Bytes, input: Bytes) -> Result[void, H2Error] {
+    output.append_bytes(input) catch |_| { return Err(h2_out_of_memory()) }
+    return Ok(void)
+}
+
+pub fn encode_frame(kind: i64, flags: i64, stream_id: i64, payload: ByteString)
+-> Result[Bytes, H2Error] {
+    let output = Bytes.with_capacity(payload.len() + 9) catch |_| {
+        return Err(h2_out_of_memory())
+    }
+    append_frame_header(output, payload.len(), kind, flags, stream_id) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    append_byte_string(output, payload) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(output)
+}
+
+pub fn encode_frame_bytes(kind: i64, flags: i64, stream_id: i64, payload: Bytes)
+-> Result[Bytes, H2Error] {
+    let output = Bytes.with_capacity(payload.len() + 9) catch |_| {
+        return Err(h2_out_of_memory())
+    }
+    append_frame_header(output, payload.len(), kind, flags, stream_id) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    append_bytes(output, payload) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(output)
+}
+
+pub fn frame_payload_u32(payload: ByteString, offset: i64) -> Result[i64, H2Error] {
+    if offset < 0 || payload.len() - offset < 4 {
+        return Err(h2_frame_size_error(0))
+    }
+    return Ok(
+        (frame_read_byte(payload, offset) << 24) |
+        (frame_read_byte(payload, offset + 1) << 16) |
+        (frame_read_byte(payload, offset + 2) << 8) |
+        frame_read_byte(payload, offset + 3),
+    )
+}
