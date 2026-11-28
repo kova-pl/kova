@@ -322,42 +322,35 @@ fn main() -> i64 {
         assert source.read_bytes()[span["offset"]:span["end_offset"]] == spelling
 
 
+def check_builtin_annotation():
+    diagnostics = json.loads(run(
+        "check", FIXTURES / "ui_view_builtin_fn_neg.keel", "--format=json", expected=1
+    ))["diagnostics"]
+    assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
+
+
 def check_state_layout(temp):
     fixture = FIXTURES / "ui_state_snap_gen1.keel"
-    selected = export(fixture, temp / "state-alias.json", "--analysis-filter=ui.state")
+    selected = export(fixture, temp / "state-qualified.json", "--analysis-filter=x.ui.state")
     assert selected == export(fixture, temp / "state-bare.json", "--analysis-filter=state")
-    assert selected["structs"]
+    state, = selected["structs"]
+    assert [annotation["qualified_name"] for annotation in state["annotations"]] == ["x.ui.state"]
+    assert (state["size_bytes"], state["align_bytes"]) == (40, 8)
+    assert [
+        (field["name"], field["offset_bytes"], field["size_bytes"], field["align_bytes"],
+         field["has_default"], field["default_bytes_hex"])
+        for field in state["fields"]
+    ] == [
+        ("count", 0, 8, 4, False, ""),
+        ("title", 8, 24, 8, True, "7631"),
+        ("legacy_flag", 32, 1, 1, True, "00"),
+    ]
     excluded = export(fixture, temp / "unrelated-state.json", "--analysis-filter=unrelated.state")
     assert not excluded["structs"] and not excluded["enums"] and not excluded["functions"]
 
-    for name in ("ui_state_snap_gen1", "ui_state_snap_nested"):
-        fixture = FIXTURES / f"{name}.keel"
-        legacy = temp / "state.jsonl"
-        out = temp / "state-analysis.json"
-        run("check", fixture, f"--emit-view-hir={legacy}", f"--emit-analysis={out}", "--analysis-filter=state")
-        report = json.loads(out.read_text())
-        records = by_name(report["structs"])
-        previous = json.loads(legacy.read_text().splitlines()[0])
-        if name.endswith("_nested"):
-            assert (compact(replay_state_schemas(report)) + "\n").encode() == legacy.read_bytes()
-        for schema in previous["ui_state_schemas"]:
-            record = records[schema["declaring_type"]]
-            assert (record["size_bytes"], record["align_bytes"]) == (schema["width"], schema["align"])
-            for field, old in zip(record["fields"], schema["fields"], strict=True):
-                assert (field["name"], field["offset_bytes"], field["size_bytes"], field["align_bytes"]) == (
-                    old["field_name"], old["offset"], old["width"], old["align"]
-                )
-                assert field["has_default"] == old["has_default"]
-                if old["codec_id"] == 10:
-                    # The storage layout includes the payload reserve, while the
-                    # snapshot codec copies only the enum's discriminant.
-                    assert field["default_bytes_hex"].startswith(bytes(old["default_value"]).hex())
-                elif isinstance(old["default_value"], list):
-                    assert field["default_bytes_hex"] == bytes(old["default_value"]).hex(), field
-                elif isinstance(old["default_value"], dict):
-                    assert field["default_value"][0] == "struct"
-                    assert field["default_value"][3] == ["bool", "1"]
-
+    nested = export(FIXTURES / "ui_state_snap_nested.keel", temp / "nested.json", "--analysis-filter=x.ui.state")
+    payload = (compact(replay_state_schemas(nested)) + "\n").encode()
+    assert hashlib.sha256(payload).hexdigest() == "3b7abe8d4db205009fd4f06166a44d76c0b98569fc3374bb92196ca0cb9c4200"
 
 
 def compact(value):
@@ -438,7 +431,7 @@ def replay_state_schemas(report):
 
     abi = 65536 + report["pointer_bytes"]
     schemas = [schema_for(r) for _, r in sorted(records.items())
-               if any(a["name"] == "state" for a in r["annotations"])]
+               if any(a["qualified_name"] == "x.ui.state" for a in r["annotations"])]
     hashes = ",".join(str(schema["state_layout_fingerprint"]) for schema in schemas)
     return {
         "schema": "keel.ui_state_schemas.v1", "target_abi_id": abi,
@@ -621,17 +614,16 @@ class BasicViewLowering:
 
 def check_view_inputs(temp):
     fixture = FIXTURES / "ui_view_basic.keel"
-    legacy = temp / "view.jsonl"
-    out = temp / "view-analysis.json"
-    run("check", fixture, f"--emit-view-hir={legacy}", f"--emit-analysis={out}", "--analysis-filter=ui.view")
-    report = json.loads(out.read_bytes())
+    report = export(fixture, temp / "view-analysis.json", "--analysis-filter=x.ui.view")
     assert [record["name"] for record in report["functions"]] == ["panel"]
     panel, = report["functions"]
+    assert [annotation["qualified_name"] for annotation in panel["annotations"]] == ["x.ui.view"]
     symbols = {symbol["link_name"]: symbol for symbol in report["symbols"]}
     sites = [*panel["calls"], *(call for symbol in symbols.values() for call in symbol["calls"])]
     spans = {tuple(site["span"][k] for k in ("line", "col", "end_line", "end_col")) for site in sites}
-    assert (compact(BasicViewLowering(report).lower(panel)) + "\n").encode() == legacy.read_bytes()
-    gold = json.loads(legacy.read_bytes())
+    gold = BasicViewLowering(report).lower(panel)
+    payload = (compact(gold) + "\n").encode()
+    assert hashlib.sha256(payload).hexdigest() == "b766ed43054a39b993b88c795dd04b4a8e2438b57334d293dcc66ac4b559b1a3"
     for template in gold["templates"]:
         for node in template["nodes"]:
             location = node["source_span"]
@@ -648,5 +640,6 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_target(temp)
     check_effects(temp)
     check_mutable_call(temp)
+    check_builtin_annotation()
     check_state_layout(temp)
     check_view_inputs(temp)

@@ -25,7 +25,6 @@ import native_spawn
 import native_channel
 import const_generics
 import dyn_traits
-import ui_view
 
 // ── Semantic snapshot capture ────────────────────────────────────────────────
 
@@ -215,7 +214,6 @@ fn parse_primary(st: CompilerState) -> String {
     }
     if at_kw(st, "unsafe") {
         let first = cur_pos(st)
-        if ui_in_view(st) { ui_subset_error(st, cur_pos(st), "an unsafe block") }
         advance(st)
         let depth: i64 = read_state_cell(st.unsafe_depth)
         write_state_cell(st.unsafe_depth, depth + 1)
@@ -942,7 +940,6 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         if peek_kind(st) == 58 {
             advance(st)
             value_pos = cur_pos(st)
-            if ui_in_view(st) { ui_mark_render_closure(st, ty, field, value_pos) }
             let previous: i64 = begin_capture(st)
             value = parse_expected(st, field_ty)
             flow_value_use(st, value_pos, value, get_last_ty(st), 8)
@@ -1590,10 +1587,6 @@ fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: 
     }
     mark_suspend_root(st)
     let caller = read_state_cell(st.current_fn_flags)
-    if has_decl_flag(caller, 8) {
-        ui_suspend_error(st, pos, name)
-        return
-    }
     if has_decl_flag(caller, 128) || err_boundary_active(st) {
         report_error_at(st, pos, "E0920", "cannot call lazy-imported module inside @no_suspend function")
         return
@@ -1690,9 +1683,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         let flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
         check_function_access(st, pos, id, "call")
-        if !is_extern_c(flags) || !ui_in_view(st) {
-            check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
-        }
+        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -1703,7 +1694,6 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    if id >= 0 { ui_mark_call_closure(st, pos, -1) }
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     set_last_ty(st, ret_ty)
     return finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
@@ -1807,14 +1797,10 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         }
     }
     let foreign = has_decl_flag(effects, 8)
-    if foreign && ui_in_view(st) {
-        ui_subset_error(st, pos, "a call to an extern C function value")
-    } else {
-        if foreign && read_state_cell(st.unsafe_depth) == 0 {
-            report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
-        }
-        check_call_effects(st, pos, "function value", effects)
+    if foreign && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
+    check_call_effects(st, pos, "function value", effects)
     let params: i64 = ivec_new()
     let _handle: i64 = ivec_push(params, ty)
     add_operand(operands, value, "", ty)
@@ -1928,10 +1914,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let old_ret: i64 = read_state_cell(st.return_ty)
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
-    let old_ui_mode = read_state_cell(st.ui_closure_mode)
-    if read_state_cell(st.has_ui_views) != 0 {
-        write_state_cell(st.ui_closure_mode, old_ui_mode | ui_closure_at(st, pos))
-    }
     let old_isolate = read_state_cell(st.isolate_base)
     if isolating {
         write_state_cell(st.isolate_base, base)
@@ -1959,11 +1941,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     write_state_cell(st.closure_base, base)
     write_state_cell(st.closure_return_ty, -1)
     if ret < 0 { write_state_cell(st.return_ty, -3) } else { write_state_cell(st.return_ty, ret) }
-    let ui_mode = read_state_cell(st.ui_closure_mode)
-    let view_closure = has_decl_flag(old_flags, 8) &&
-        (has_decl_flag(ui_mode, UI_TRACKED) || has_decl_flag(ui_mode, UI_RENDER))
-    let flags = effect_flags(effects)
-    write_state_cell(st.current_fn_flags, if view_closure { add_decl_flag(flags, 128) + 8 } else { flags })
+    write_state_cell(st.current_fn_flags, effect_flags(effects))
     move_flow_start(st)
     write_state_cell(st.loop_depth, 0)
     let param_kir: i64 = buf_new()
@@ -2023,7 +2001,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     write_state_cell(st.return_ty, old_ret)
     write_state_cell(st.closure_return_ty, old_inferred)
     write_state_cell(st.current_fn_flags, old_flags)
-    write_state_cell(st.ui_closure_mode, old_ui_mode)
     write_state_cell(st.placed_refs, old_placed)
     write_state_cell(st.placement_depths, old_depths)
     write_state_cell(st.parameter_count, old_parameters)
@@ -2163,7 +2140,6 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     if owner >= 0 {
         noun = "method"
     }
-    ui_mark_call_closure(st, pos, owner)
     let flags: i64 = ivec_get(template, 6)
     if !through_bound {
         check_decl_access(st, pos, ivec_get(template, 0), flags, noun, "call")
@@ -2789,7 +2765,6 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         } else {
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
-        ui_mark_call_closure(st, pos, owner)
         check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), owner)
         check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
@@ -2865,9 +2840,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
                 name ++ "` because its contract does not guarantee `@no_suspend`")
         }
     }
-    if has_decl_flag(read_state_cell(st.current_fn_flags), 8) && !has_decl_flag(guarantees, 1) {
-        ui_suspend_error(st, pos, name)
-    } else if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
+    if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
         report_error_at(st, pos, "E0886", "erased method `" ++ name ++ "` does not provide the required effects")
     }
     if ivec_get(ivec_get(signature, 2), 0) != 0 && !dyn_receiver_mutable(st, receiver) {
@@ -3164,13 +3137,6 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
     check_arena_collection(st, pos, get_last_ty(st))
     let call = "(call " ++ target ++ args ++ ")"
     let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
-    if read_state_cell(st.ui_source_index) != 0 && id >= 0 && ui_in_view(st) {
-        let scope = read_state_cell(st.suspend_scope)
-        let owner = if scope <= -2 { closure_function_name(-2 - scope) }
-            else { svec_get(st.fn_names, read_state_cell(st.current_fn_id)) }
-        ui_record_call(st, id, owner, call, pos, cur_pos(st) - 1)
-    }
-    if id >= 0 && read_state_cell(st.has_ui_views) != 0 { ui_check_write_call(st, pos, id, operands) }
     if !has_mutable_arguments(operands) || id < 0 {
         if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call) }
         return call
@@ -4721,9 +4687,6 @@ fn parse_assignment(st: CompilerState, op: i64) {
     flow_capture_assignment(st, id)
     record_closure_capture(st, id)
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
-    if id >= 0 && ui_view_constructing(st) && ui_external_place(st, id, !whole_binding) {
-        ui_subset_error(st, pos, "a write to external mutable state")
-    }
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&
         modal_contains_writable(st, var_type(st, id))
     if id >= 0 && !modal_projection && read_state_cell(st.closure_base) != 0 && id < read_state_cell(st.closure_base) {
@@ -4944,7 +4907,6 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     if consume_kw(st, "while") {
         let first = cur_pos(st) - 1
-        if ui_in_view(st) { ui_subset_error(st, cur_pos(st) - 1, "a while loop") }
         if consume_kw(st, "let") {
             parse_while_let(st)
             if read_state_cell(st.analysis_site_index) != 0 {
@@ -6496,9 +6458,7 @@ fn bootstrap_foreign_signature(st: CompilerState, id: i64) -> bool {
 
 fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
     if !is_extern_c(flags) { return }
-    if ui_in_view(st) {
-        ui_subset_error(st, pos, "a call to extern C function `" ++ name ++ "`")
-    } else if read_state_cell(st.unsafe_depth) == 0 {
+    if read_state_cell(st.unsafe_depth) == 0 {
         report_error_at(st, pos, "E0224", "calling extern C function `" ++ name ++ "` requires an unsafe block")
     }
 }
@@ -6623,7 +6583,6 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
 
 fn collect_function_template(st: CompilerState, name_pos: i64, name: String, parameters: i64, owner: i64, impl_type: i64, impl_count: i64, flags: i64) -> bool {
     let start: i64 = cur_pos(st)
-    if has_decl_flag(flags, 8) { write_state_cell(st.has_ui_views, 1) }
     write_state_cell(st.active_type_params, parameters)
     write_state_cell(st.active_type_args, empty_type_arguments(parameters))
     let signature: i64 = read_signature(st, false, owner)
@@ -6859,10 +6818,6 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
             return false
         }
         let method_pos: i64 = cur_pos(st)
-        if has_decl_flag(flags, 8) {
-            report_error_at(st, method_pos, "E0801", "`@view` requires a function body")
-            return false
-        }
         let method: String = peek_text(st)
         check_error_manager_decide(st, trait_ty, method_pos, flags)
         if !expect_kind(st, 1, "a method name") {
@@ -7917,10 +7872,6 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         write_state_cell(st.active_impl, 0)
         write_state_cell(st.active_trait, -1)
         write_state_cell(st.active_impl_owner, old_owner)
-        if fn_is_view(st, id) {
-            write_state_cell(st.current_fn_id, -1)
-            write_state_cell(st.current_fn_flags, 0)
-        }
     }
     write_state_cell(st.active_type_params, 0)
     write_state_cell(st.active_type_args, 0)

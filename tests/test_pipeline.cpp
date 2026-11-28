@@ -770,6 +770,7 @@ void test_issue7_comptime_and_annotations() {
 
     for (const auto& [source, expected] : std::vector<std::pair<std::string, std::string>>{
              {"@inline struct S {}", "E0801"},
+             {"@view fn f() {}", "E0801"},
              {"@cold @hot fn f() {}", "E0802"},
              {"@annotation(targets: [.fn]) struct Tag { count: i64 } @Tag(count: false) fn f() {}", "E0803"},
              {"@annotation(targets: [.fn]) @unique struct Tag {}", "E0804"},

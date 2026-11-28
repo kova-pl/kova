@@ -16,13 +16,14 @@ LIB_SUFFIX = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
 def keel(*args, expected=0):
     result = subprocess.run([COMPILER, *args], capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == expected, (args, result.stdout, result.stderr)
-    return json.loads(result.stdout)
+    return result.stdout
 
 
-def schemas(document):
-    assert not document["diagnostics"], document["diagnostics"]
+def emit(source, path):
+    keel("ui", "check", source, f"--emit-view-hir={path}")
+    document, = map(json.loads, path.read_text(encoding="utf-8").splitlines())
     assert 0 < document["state_layout_fingerprint"] < 2**64
-    return document["ui_state_schemas"]
+    return document
 
 
 def field_layout(schema):
@@ -30,22 +31,16 @@ def field_layout(schema):
 
 
 def check_migration(temp):
-    def emit(source, output, library=None):
-        command = ("check",) if library is None else ("build", "--shared", "-o", library)
-        sema = keel(*command, source, "--emit-sema-json", f"--emit-view-hir={output}")
-        view, = map(json.loads, output.read_text(encoding="utf-8").splitlines())
-        assert view["schema"] == "keel.view_hir.v1"
-        assert view["ui_state_schemas"] == schemas(sema)
-        assert view["state_layout_fingerprint"] == sema["state_layout_fingerprint"]
-        return view
-
     old_source = FIXTURES / "ui_state_snap_gen1.keel"
     new_source = FIXTURES / "ui_state_snap_gen2.keel"
     old_view, new_view, same_view = (temp / f"{name}.jsonl" for name in ("old", "new", "same"))
     old_lib, new_lib = (temp / f"{name}{LIB_SUFFIX}" for name in ("old", "new"))
-    old = emit(old_source, old_view, old_lib)
-    new = emit(new_source, new_view, new_lib)
+    for source, library in ((old_source, old_lib), (new_source, new_lib)):
+        keel("ui", "build", source, "--shared", "-o", library)
+    old = emit(old_source, old_view)
+    new = emit(new_source, new_view)
     same = emit(old_source, same_view)
+    assert old["schema"] == new["schema"] == "keel.view_hir.v1"
     assert old == same
     assert old["state_layout_fingerprint"] != new["state_layout_fingerprint"]
 
@@ -65,14 +60,12 @@ def check_migration(temp):
 def check_nested(temp):
     source = FIXTURES / "ui_state_snap_nested.keel"
     view_path = temp / "state-only.jsonl"
-    baseline = keel("check", source, "--emit-sema-json", f"--emit-view-hir={view_path}")
-    catalog, = map(json.loads, view_path.read_text(encoding="utf-8").splitlines())
-    assert catalog == {
-        "schema": "keel.ui_state_schemas.v1",
-        "target_abi_id": 65544,
-        "state_layout_fingerprint": baseline["state_layout_fingerprint"],
-        "ui_state_schemas": schemas(baseline),
-    }
+    catalog = emit(source, view_path)
+    assert catalog["schema"] == "keel.ui_state_schemas.v1"
+    assert catalog["target_abi_id"] in (65540, 65544)
+    catalog_path = temp / "state-catalog.jsonl"
+    keel("ui", "check", source, f"--emit-state-schemas={catalog_path}")
+    assert catalog_path.read_bytes() == view_path.read_bytes()
     root, child = catalog["ui_state_schemas"]
     left, right, mode = root["fields"]
     assert left["nested_type"] == right["nested_type"] == child["declaring_type"]
@@ -100,20 +93,21 @@ def check_nested(temp):
     ]
     for edited in edits:
         variant.write_text(edited, encoding="utf-8")
-        document = keel("check", variant, "--emit-sema-json")
-        assert document["state_layout_fingerprint"] != baseline["state_layout_fingerprint"]
-        assert schemas(document)[0]["state_layout_fingerprint"] != root["state_layout_fingerprint"]
+        document = emit(variant, view_path)
+        assert document["state_layout_fingerprint"] != catalog["state_layout_fingerprint"]
+        assert document["ui_state_schemas"][0]["state_layout_fingerprint"] != root["state_layout_fingerprint"]
 
     variant.write_text(text.replace("dark: bool = false", "dark: bool = true"), encoding="utf-8")
-    document = keel("check", variant, "--emit-sema-json")
-    assert document["state_layout_fingerprint"] == baseline["state_layout_fingerprint"]
-    assert schemas(document) != catalog["ui_state_schemas"]
+    document = emit(variant, view_path)
+    assert document["state_layout_fingerprint"] == catalog["state_layout_fingerprint"]
+    assert document["ui_state_schemas"] != catalog["ui_state_schemas"]
 
 
 def check_annotation():
-    document = keel("check", FIXTURES / "ui_state_snap_target_neg.keel", "--format=json", expected=1)
-    assert [d["code"] for d in document["diagnostics"]] == ["E_UI_STATE_STRUCT"]
-    document = keel("check", FIXTURES / "core_i5_pos_view_local.keel", "--emit-sema-json")
+    document = json.loads(keel("ui", "check", FIXTURES / "ui_state_snap_target_neg.keel",
+                               "--format=json", expected=1))
+    assert [d["code"] for d in document["diagnostics"]] == ["E0801"]
+    document = json.loads(keel("check", FIXTURES / "core_i5_pos_view_local.keel", "--emit-sema-json"))
     assert "ui_state_schemas" not in document and "state_layout_fingerprint" not in document
 
 

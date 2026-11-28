@@ -80,7 +80,7 @@ std::string source(std::string_view text, std::string_view padding,
     return "package ui.card\n"
            "struct AppStore { " + std::string(fields) + " }\n"
            "@pure fn card_style() -> ui.Style { return Style { padding: " + std::string(padding) + " } }\n"
-           "@view\npub fn card() -> View { return Text { text: " + std::string(text) + " } }\n"
+           "@x.ui.view\npub fn card() -> View { return Text { text: " + std::string(text) + " } }\n"
            "fn update() -> i32 { return " + std::string(business) + " }\n";
 }
 
@@ -130,7 +130,7 @@ void test_workspace_watcher() {
              WorkspaceEditKind::StateLayout);
     classify(source(R"(f"tile {format("}")}")", "9", "3", "count: Signal[i32]"),
              WorkspaceEditKind::StateLayout);
-    classify("// @view fn fake() {}\n" +
+    classify("// @x.ui.view fn fake() {}\n" +
               source(R"(f"tile {format("}")}")", "9", "3", "count: Signal[i32]"),
              WorkspaceEditKind::Unchanged);
 
@@ -218,7 +218,7 @@ void test_fifty_package_path0_latency() {
         return "package " + std::string(package) +
             "\n@pure fn card_style() -> Style { return Style { padding: " + std::string(padding) +
             ", color: " + std::string(color) + " } }\n"
-            "@view fn card() -> View { return Text { style: card_style(), text: \"" +
+            "@x.ui.view fn card() -> View { return Text { style: card_style(), text: \"" +
             std::string(text) + "\" } }\n"
             "fn update() -> i32 { return 0 }\n";
     };
@@ -311,7 +311,7 @@ void test_refresh_routing_and_retry() {
     const fs::path logic_file = "math/update.keel";
     const auto base = make_view(1, cards.package, 8, 0x123456ff, "initial");
     auto next = make_view(1, cards.package, 12, 0x654321ff, "patched");
-    workspace.write(view_file, "@view fn card() { Text { text: \"initial\" } }\n");
+    workspace.write(view_file, "@x.ui.view fn card() { Text { text: \"initial\" } }\n");
     workspace.write(hir_file, serialize_view_hir_json(base));
     workspace.write(state_file, "struct AppStore { count: i32 }\n");
     workspace.write(logic_file, "fn update() -> i32 { return 1 }\n");
@@ -327,7 +327,7 @@ void test_refresh_routing_and_retry() {
     }), std::move(options));
     engine.initialize();
     const auto original = engine.cached_view(1);
-    workspace.write(view_file, "@view fn card() { Text { text: \"patched\" } }\n");
+    workspace.write(view_file, "@x.ui.view fn card() { Text { text: \"patched\" } }\n");
     rejects([&] { (void)engine.refresh(); }, "cards/card.keel");
     check(engine.generation() == 0 && engine.cached_view(1) == original);
     fail = false;

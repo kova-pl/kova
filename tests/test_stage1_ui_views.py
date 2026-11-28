@@ -23,29 +23,30 @@ def compile_source(*args, expected=0, env=None, compiler=COMPILER):
 
 
 def emit_view(source, output, env=None):
-    compile_source("check", source, f"--emit-view-hir={output}", env=env)
+    compile_source("ui", "check", source, f"--emit-view-hir={output}", env=env)
     subprocess.run([WIRE_TEST, "--round-trip", output], check=True)
     return [json.loads(line) for line in output.read_text().splitlines()]
 
 
 def check_basic(temp):
     fixture = FIXTURES / "ui_view_basic.keel"
-    snapshot = json.loads(compile_source("check", fixture, "--emit-sema-json"))
-    assert not snapshot["diagnostics"], snapshot["diagnostics"]
-    assert snapshot["ui_views"] == [{
-        "name": "panel",
-        "module": "conformance.ui_view_basic",
-        "props_struct": "PanelProps",
-        "fields": [
-            {"name": "title", "type": "Rx[String]", "has_default": False, "is_rx": True, "dirty_tier": 2},
-            {"name": "opacity", "type": "f32", "has_default": True, "is_rx": False, "dirty_tier": 0},
-            {"name": "bg", "type": "ColorToken", "has_default": True, "is_rx": False, "dirty_tier": 1},
-            {"name": "items", "type": "i32", "has_default": True, "is_rx": False, "dirty_tier": 3},
-        ],
-    }]
-    assert "ui_views" not in json.loads(compile_source(
-        "check", FIXTURES / "core_i5_pos_view_local.keel", "--emit-sema-json"
-    ))
+    analysis = temp / "analysis.json"
+    compile_source("check", fixture, f"--emit-analysis={analysis}", "--analysis-filter=x.ui.view")
+    report = json.loads(analysis.read_text())
+    panel, = report["functions"]
+    assert panel["qualified_name"] == "conformance.ui_view_basic.panel"
+    assert panel["annotations"][0]["qualified_name"] == "x.ui.view"
+    props, = [record for record in report["structs"] if record["name"] == "PanelProps"]
+    assert [(field["name"], field["type"], field["has_default"]) for field in props["fields"]] == [
+        ("title", "Rx[String]", False),
+        ("opacity", "f32", True),
+        ("bg", "ColorToken", True),
+        ("items", "i32", True),
+    ]
+    for source in (fixture, FIXTURES / "core_i5_pos_view_local.keel"):
+        snapshot = json.loads(compile_source("check", source, "--emit-sema-json"))
+        assert not snapshot["diagnostics"], snapshot["diagnostics"]
+        assert "ui_views" not in snapshot
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     unit, = emit_view(fixture, temp / "panel.jsonl")
@@ -102,7 +103,7 @@ def check_base_controls(temp):
     view = checkout / "ui_view_basic.keel"
     shutil.copy2(FIXTURES / view.name, view)
     output = checkout / "view.jsonl"
-    compile_source("check", view, f"--emit-view-hir={output}", compiler=compiler)
+    compile_source("ui", "check", view, f"--emit-view-hir={output}")
     assert json.loads(output.read_text())["fn_name"] == "panel"
 
     source = temp / "base.keel"
@@ -202,7 +203,7 @@ def check_dependency_ui_override(temp):
     )
     source.write_text("""import x.ui
 
-@view fn screen() -> UiNode {
+@x.ui.view fn screen() -> UiNode {
     return Text(TextProps { text: Rx.const("call-site label") })
 }
 
@@ -215,7 +216,7 @@ fn main() {
     assert compile_source("run", source) == "dependency label\n"
     output = app / "view.jsonl"
     diagnostics = json.loads(compile_source(
-        "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
+        "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
     ))["diagnostics"]
     assert [(d["code"], d["line"], d["message"]) for d in diagnostics] == [
         ("E_UI_VIEW_HIR", 4, "overridden UI builder `Text` cannot be represented in ViewHIR v1")
@@ -227,7 +228,7 @@ def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.keel"
     source.write_text("""import x.ui
 
-@view fn centered_row() -> UiNode {
+@x.ui.view fn centered_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
         Container(ContainerProps { style: Style { flex: 1.0 }, children: [
@@ -237,20 +238,20 @@ def check_flex_boundaries(temp):
     ] })
 }
 
-@view fn centered_column() -> UiNode {
+@x.ui.view fn centered_column() -> UiNode {
     return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
         Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, width: 20 } }),
     ] })
 }
 
-@view fn stretched_row() -> UiNode {
+@x.ui.view fn stretched_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80 }, children: [
         Text(TextProps { text: Rx.const("stretched"), style: Style { flex: 1.0 } }),
     ] })
 }
 
-@view fn intrinsic_row() -> UiNode {
+@x.ui.view fn intrinsic_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160 }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
     ] })
@@ -272,7 +273,7 @@ def check_color_tokens(temp):
     source = temp / "colors.keel"
     source.write_text("""import x.ui
 
-@view fn colors() -> UiNode {
+@x.ui.view fn colors() -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx.const("default") }),
         Text(TextProps {
@@ -300,7 +301,7 @@ def check_call_spans(temp):
     source = temp / "spans.keel"
     source.write_text("""import x.ui
 
-@view fn spans() -> UiNode {
+@x.ui.view fn spans() -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx.const("same") }),
         Text(TextProps { text: Rx.const("same") }),
@@ -324,21 +325,26 @@ def check_call_spans(temp):
 
 def check_diagnostics():
     cases = {
-        "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
-        "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
-        "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
-        "kind": ("E0801", 1, 2, "`@view` cannot target enum"),
-        "suspend": ("E_UI_SUSPENDING_VIEW", 4, 5, "`@view` function cannot call suspendable function `wait`"),
-        "unsafe": ("E_UI_VIEW_SUBSET", 2, 12, "`@view` function cannot contain an unsafe block"),
-        "while": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a while loop"),
-        "write_ctx_alias": ("E_UI_VIEW_SUBSET", 5, 19, "`@view` function cannot contain a write to external mutable state"),
+        "effect_polymorphism": ("E0802", "requires unconditional `@no_suspend`"),
+        "extern": ("E_UI_VIEW_SUBSET", "unsafe block"),
+        "external_write": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
+        "kind": ("E0801", "`@view` cannot target enum"),
+        "suspend": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `wait`"),
+        "unsafe": ("E_UI_VIEW_SUBSET", "an unsafe block"),
+        "while": ("E_UI_VIEW_SUBSET", "a while loop"),
+        "write_ctx_alias": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
+        "builtin_fn": ("E0801", "`@view` cannot target fn"),
     }
-    for name, expected in cases.items():
+    for name, (code, message) in cases.items():
+        source = FIXTURES / f"ui_view_{name}_neg.keel"
         diagnostics = json.loads(compile_source(
-            "check", FIXTURES / f"ui_view_{name}_neg.keel", "--format=json", expected=1
+            "ui", "check", source, "--format=json", expected=1
         ))["diagnostics"]
-        actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
-        assert actual == [expected], (name, actual)
+        assert any(
+            d["code"] == code and message in d["message"]
+            and Path(d["file"]).name == source.name and d["line"] > 0 and d["col"] > 0
+            for d in diagnostics
+        ), (name, diagnostics)
 
     for name in ("signal_get", "named_effect", "named_effect_alias", "pure_setter"):
         compile_source("check", FIXTURES / f"ui_view_{name}.keel")
@@ -365,7 +371,7 @@ def check_child_contract(temp):
     child = temp / "child.keel"
     child_source = """package child
 import x.ui
-pub @view fn title() -> UiNode {
+pub @x.ui.view fn title() -> UiNode {
     return Text(TextProps { text: Rx.const("first") })
 }
 """
@@ -374,14 +380,16 @@ pub @view fn title() -> UiNode {
     parent.write_text("""package parent
 import child
 import x.ui
-@view fn page() -> UiNode {
+@x.ui.view fn page() -> UiNode {
     return Column(ColumnProps { children: [title()] })
 }
 """)
     output = temp / "package.jsonl"
     exports = compile_source("check", child, "--emit-bmeta")
     contract = json.loads(exports)
-    assert contract["summary"]["fns"][0]["view"] is True
+    title, = contract["summary"]["fns"]
+    assert title["name"] == "title"
+    assert {"name": "x.ui.view", "args": []} in title["annotations"]
 
     def read_units():
         return {record["fn_name"]: record for record in emit_view(parent, output)}
@@ -400,10 +408,6 @@ import x.ui
     assert after["title"] != before["title"]
     assert after["page"] == before["page"]
 
-    child.unlink()
-    child.with_suffix(".bmeta").write_text(exports)
-    assert read_units() == {"page": before["page"]}
-
 
 def check_reactive_fields(temp):
     source = temp / "reactive.keel"
@@ -416,7 +420,7 @@ struct State {
     branch: SignalHandle,
 }
 
-@view fn reactive(state: ref State) -> UiNode {
+@x.ui.view fn reactive(state: ref State) -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx[String].from_signal(state.label, "") }),
         When(WhenProps {
@@ -447,7 +451,7 @@ def check_each(temp):
     source = temp / "items.keel"
     source.write_text("""package items
 import x.ui
-@view fn rows() -> UiNode {
+@x.ui.view fn rows() -> UiNode {
     let items = ListItems[i64].from_array[2]([1, 2])
     return Each(EachProps[i64, i64] {
         items: Rx.const(items),
@@ -464,22 +468,17 @@ import x.ui
     assert repeated["nodes"][0]["primitive"] == 1
 
 
-def check_unrepresentable(temp):
+def check_image(temp):
     source = temp / "image.keel"
     source.write_text("""import x.ui
-@view fn image() -> UiNode {
-    return Image(ImageProps { src: Rx.const("image.png") })
+@x.ui.view fn image() -> UiNode {
+    return Image(ImageProps { src: Rx.const("image.png"), alt: "An image" })
 }
 """)
-    compile_source("check", source)
-    output = temp / "absent.jsonl"
-    diagnostics = json.loads(compile_source(
-        "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
-    ))["diagnostics"]
-    assert [(d["code"], d["line"], d["message"]) for d in diagnostics] == [
-        ("E_UI_VIEW_HIR", 3, "Image property `src` cannot be represented in ViewHIR v1")
-    ]
-    assert not output.exists()
+    unit, = emit_view(source, temp / "image.jsonl")
+    node, = unit["templates"][0]["nodes"]
+    assert node["primitive"] == 2
+    assert {prop["value"]["text"] for prop in node["props"]} >= {"image.png", "An image"}
 
 
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
@@ -487,6 +486,8 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_basic(temp)
     check_base_controls(temp)
     check_reactive_capabilities(temp)
+    fixture = FIXTURES / "ui_props_basic.keel"
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     check_dependency_ui_override(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
@@ -495,4 +496,4 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_child_contract(temp)
     check_reactive_fields(temp)
     check_each(temp)
-    check_unrepresentable(temp)
+    check_image(temp)

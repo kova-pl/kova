@@ -100,7 +100,7 @@ def keel_source(package, edit=0, imports=""):
     data = view_data(package, edit)
     return (
         f"package p{package:03}\nimport x.ui\n{imports}"
-        f"pub @view fn card_{package:03}() -> UiNode {{\n"
+        f"pub @x.ui.view fn card_{package:03}() -> UiNode {{\n"
         f'    return Text(TextProps {{ text: Rx.const("{data["text"]}"), '
         f'style: Style {{ padding: Edges.all({data["padding"]}) }} }})\n'
         "}\n"

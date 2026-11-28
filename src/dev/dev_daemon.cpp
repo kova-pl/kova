@@ -212,12 +212,16 @@ SourceShape source_shape(std::string_view source) {
         bool ordinary = true;
         while (at(i) == "@" || at(i) == "pub" || at(i) == "comptime") {
             if (at(i++) != "@") continue;
-            const auto annotation = at(i);
-            if (annotation.empty() || !word_byte(annotation.front())) break;
+            const auto first = i;
+            if (at(i).empty() || !word_byte(at(i).front())) break;
             ++i;
-            view |= annotation == "view";
+            while (at(i) == "." && !at(i + 1).empty() && word_byte(at(i + 1).front())) i += 2;
+            const bool ui_view = i == first + 5 && at(first) == "x" &&
+                at(first + 2) == "ui" && at(first + 4) == "view";
+            view |= ui_view;
+            const auto annotation = i == first + 1 ? at(first) : std::string_view{};
             pure |= annotation == "pure";
-            ordinary &= annotation == "view" || annotation == "pure" || annotation == "no_alloc";
+            ordinary &= ui_view || annotation == "pure" || annotation == "no_alloc" || annotation == "no_suspend";
             if (at(i) == "(") i = next(i);
             while (at(i) == ";") ++i;
         }
