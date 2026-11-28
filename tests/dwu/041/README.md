@@ -11,9 +11,11 @@ This gate covers the Unix-domain socket capability under `std/net/unix/`:
 - capability reporting for non-Unix targets and Linux-only abstract sockets;
 - clean mapping for missing paths, stale endpoints, connection refusal,
   occupied paths, unnamed addresses, and permission denial;
-- staging with restrictive umasks, parent renames before and after native bind,
-  inode exhaustion with an occupied pathname, and a long Linux address without
-  procfs under default, ignored, and `SA_NOCLDWAIT` SIGCHLD dispositions.
+- descriptor-relative staging with restrictive umasks, maximum-length paths,
+  parent renames before and after native bind, and inode exhaustion with an
+  occupied pathname.
+- rollback after a denied `waitpid` and helper exit while an unrelated child is
+  alive, under default, ignored, and `SA_NOCLDWAIT` SIGCHLD dispositions.
 
 Path limits are 103 bytes on macOS and 107 bytes on Linux because the trailing
 NUL must fit in the native address structure. Linux abstract names allow up to

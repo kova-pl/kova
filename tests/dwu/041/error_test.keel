@@ -3,9 +3,7 @@
 package dwu.w3_041_error
 
 import std.fmt.{fmt_i64}
-import std.net.unix.{UnixAddr, UnixError, UnixListener, UnixStream, unix_path_max,
-    unix_supports_abstract,
-}
+import std.net.unix.{UnixAddr, UnixError, UnixListener, UnixStream, unix_path_max}
 import std.os.{cwd, env_get, pid}
 
 extern "c" fn mkdir(path: String, mode: i32) -> i32
@@ -221,7 +219,7 @@ fn test_parent_rename(before_bind: bool) -> Result[void, UnixError] {
     return Ok(void)
 }
 
-fn test_bind_without_procfs() -> Result[void, UnixError] {
+fn test_relative_bind() -> Result[void, UnixError] {
     // The requested address fits exactly, but the staging suffix does not.
     let mut directory = test_root() ++ "/"
     while directory.len < unix_path_max() - 2 {
@@ -234,15 +232,6 @@ fn test_bind_without_procfs() -> Result[void, UnixError] {
         unsafe { rmdir(parent) } == 0,
     ) }
     let addr = try UnixAddr.from_path(parent ++ "/s")
-    require("simulate a procfs lookalike", unsafe { setenv("DWU041_FAKE_PROC", "1", 1) } == 0)
-    let fake_proc_bound = UnixListener.bind_cleanup(addr)
-    let _cleared_fake = unsafe { unsetenv("DWU041_FAKE_PROC") }
-    let fake_proc_listener = try fake_proc_bound
-    fake_proc_listener.close()
-
-    require("simulate missing procfs", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
-    defer { let _cleared = unsafe { unsetenv("DWU041_NO_PROC") } }
-
     require(
         "simulate relative bind failure",
         unsafe { setenv("DWU041_RELATIVE_EACCES", "1", 1) } == 0,
@@ -276,14 +265,12 @@ fn test_helper_exit() -> Result[void, UnixError] {
     let parent = test_root() ++ "/helper-exit"
     require("create helper exit directory", unsafe { mkdir(parent, 448) } == 0)
     let addr = try UnixAddr.from_path(parent ++ "/endpoint")
-    require("force the relative bind helper", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
     require(
         "simulate helper exit before reporting",
         unsafe { setenv("DWU041_HELPER_DIES", "1", 1) } == 0,
     )
     let interrupted = UnixListener.bind_cleanup(addr)
     let _cleared_exit = unsafe { unsetenv("DWU041_HELPER_DIES") }
-    let _cleared_proc = unsafe { unsetenv("DWU041_NO_PROC") }
     require("a helper that exits without reporting returns IoFailed", match interrupted {
         Err(UnixError.IoFailed) => true,
         Err(_) => false,
@@ -301,11 +288,9 @@ fn test_wait_denied() -> Result[void, UnixError] {
     let parent = test_root() ++ "/wait-denied"
     require("create wait denial directory", unsafe { mkdir(parent, 448) } == 0)
     let addr = try UnixAddr.from_path(parent ++ "/endpoint")
-    require("force the relative bind helper", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
     require("simulate waitpid denial", unsafe { setenv("DWU041_WAIT_DENIED", "1", 1) } == 0)
     let bound = UnixListener.bind_cleanup(addr)
     let _cleared_denial = unsafe { unsetenv("DWU041_WAIT_DENIED") }
-    let _cleared_proc = unsafe { unsetenv("DWU041_NO_PROC") }
     require("waitpid denial preserves the error", match bound {
         Err(UnixError.PermissionDenied) => true,
         Err(_) => false,
@@ -372,11 +357,9 @@ fn main() {
         }
         test_wait_denied() catch |_| { assert(false) }
         test_helper_exit() catch |_| { assert(false) }
-        if unix_supports_abstract() {
-            test_bind_without_procfs() catch |error| {
-                reject("bind without procfs", error)
-                assert(false)
-            }
+        test_relative_bind() catch |error| {
+            reject("relative staged bind", error)
+            assert(false)
         }
     }
     println("DWU 041 Unix errors PASS")
