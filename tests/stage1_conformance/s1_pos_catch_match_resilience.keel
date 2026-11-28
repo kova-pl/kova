@@ -278,10 +278,10 @@ fn main() -> i64 {
 
     // Pure v1.0 PolicyErrMgr: 16B stack evidence frame, non-void `with` body, zero-malloc `decide`
     let err_mgr = PolicyErrMgr.service()
-    defer err_mgr.destroy()
+    assert_msg(err_mgr.last_trap() == "", "PolicyErrMgr starts with no trap message")
     let isolated_status = with (err: err_mgr) {
         match isolate(|| -> i64 {
-            assert_msg(false, "plugin quota boom")
+            assert_msg(false, "first plugin exceeded its memory quota")
             return 200
         }) {
             Ok(code) => code,
@@ -290,12 +290,29 @@ fn main() -> i64 {
     }
     assert_eq(isolated_status, 500)
     assert_eq(err_mgr.trap_count(), 1)
-    assert_msg(err_mgr.last_trap() == "plugin quota boom", "PolicyErrMgr snapshots trap message")
+    let first_trap = err_mgr.last_trap()
+    assert_msg(first_trap == "first plugin exceeded its memory quota", "PolicyErrMgr snapshots trap message")
     let recorded_kind = match err_mgr.last_trap_kind() {
         Some(TrapKind.ExplicitPanic) => 1,
         _ => 0,
     }
     assert_eq(recorded_kind, 1)
+
+    let second_status = with (err: err_mgr) {
+        match isolate(|| -> i64 {
+            assert_msg(false, "second plugin exceeded its time quota")
+            return 200
+        }) {
+            Ok(code) => code,
+            Err(_) => 500,
+        }
+    }
+    assert_eq(second_status, 500)
+    assert_eq(err_mgr.trap_count(), 2)
+    let second_trap = err_mgr.last_trap()
+    assert_msg(first_trap == "first plugin exceeded its memory quota", "later traps preserve earlier snapshots")
+    err_mgr.destroy()
+    assert_msg(second_trap == "second plugin exceeded its time quota", "snapshot survives manager destruction")
 
     println("catch match, union subtraction, resilience policy, and PolicyErrMgr PASS")
     return 0
