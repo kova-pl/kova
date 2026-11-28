@@ -472,7 +472,7 @@ impl UnixListener {
     // close-time cleanup enabled. An active listener at the same path may be
     // unlinked too; callers should use this only for known-abandoned endpoints.
     pub fn bind_reclaim(addr: UnixAddr) -> Result[UnixListener, UnixError] {
-        let listener = UnixListener.bind_policy(addr, false) catch |error| {
+        let listener = UnixListener.bind_policy(addr, true) catch |error| {
             if error != UnixError.AddrInUse {
                 return Err(error)
             }
@@ -677,7 +677,18 @@ impl UnixStream {
 
     pub fn shutdown(self, how: Shutdown) -> Result[void, UnixError] {
         if unix_os_shutdown(self.fd, unix_shutdown_how(how)) != 0 {
-            return Err(unix_last_error())
+            let error = unix_last_error()
+            // Darwin reports ENOTCONN once the opposite direction has already
+            // observed EOF. The stream was connected at construction, so an
+            // already-closed direction is idempotent. For Both, still try the
+            // write half so the peer observes EOF even after a read shutdown.
+            if error == UnixError.NotConnected {
+                if how == Shutdown.Both && unix_os_shutdown(self.fd, 1) != 0 {
+                    return Err(unix_last_error())
+                }
+                return Ok(void)
+            }
+            return Err(error)
         }
         return Ok(void)
     }
