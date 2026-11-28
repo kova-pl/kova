@@ -72,6 +72,17 @@ INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
 }
 #endif
 
+#ifdef __APPLE__
+INTERPOSE(int, pipe, (int descriptors[2]))
+{
+    if (getenv("DWU041_RENAME_FROM")) {
+        fputs("staged bind created an inheritable pipe\n", stderr);
+        abort();
+    }
+    return CALL_REAL(pipe, descriptors);
+}
+#endif
+
 INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
 {
 #ifdef __linux__
