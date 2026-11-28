@@ -69,6 +69,7 @@ class Token:
     kind: str
     span: Span
     scope: int
+    after_newline: bool
 
 
 class Document:
@@ -204,19 +205,23 @@ def template_end(text, start):
 def tokenize(text):
     scopes = [-1]
     offset = 0
+    after_newline = False
     while offset < len(text):
         token = _TOKEN.match(text, offset)
         start, offset = token.span()
         kind = token.lastgroup
         if kind == "comment":
             offset = comment_end(text, token)
-        if kind in ("space", "comment"):
+            continue
+        if kind == "space":
+            after_newline = after_newline or "\n" in token.group()
             continue
         if kind == "template":
             offset = template_end(text, offset)
         value = text[start:offset]
         if value == "}" and len(scopes) > 1:
             scopes.pop()
-        yield Token(value, kind, Span(start, offset), scopes[-1])
+        yield Token(value, kind, Span(start, offset), scopes[-1], after_newline)
+        after_newline = False
         if value == "{":
             scopes.append(start)

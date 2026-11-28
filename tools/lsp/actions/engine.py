@@ -44,8 +44,9 @@ _IMPORT = re.compile(
 _IMPORT_MESSAGE = re.compile(r"unused import `([^`]+)`")
 _VARIABLE_MESSAGE = re.compile(
     rf"(?:unused variable|variable|cannot assign to immutable binding|"
-    rf"cannot assign through immutable variable or field|undefined variable) `({IDENTIFIER})`"
+    rf"cannot assign through immutable variable or field) `({IDENTIFIER})`"
 )
+_UNDEFINED_MESSAGE = re.compile(rf"undefined (?:variable|identifier) `({IDENTIFIER})`")
 _EXPECTED_PUNCTUATION = re.compile(r"expected `([;=,])`(?:[,\s]|$)")
 _INTEGER = re.compile(
     r"(?:[0-9][0-9_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+)"
@@ -56,7 +57,7 @@ _WORD = re.compile(IDENTIFIER)
 _LINTS = {"W0101", "W0102", "W0103"}
 _ASSIGNMENT = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 _ARITHMETIC = {"+", "-", "*", "/", "%"}
-_NEWLINE_CONTINUATIONS = {".", "catch", "orelse", "else"}
+_NEWLINE_CONTINUATIONS = {".", "catch", "orelse", "else", ")", "]", ","}
 
 
 def canonical_json(value):
@@ -212,7 +213,8 @@ class Actions:
 
         if code not in ("W0102", "W0103", "E0203", "E0201"):
             return None
-        name = _VARIABLE_MESSAGE.match(message)
+        pattern = _UNDEFINED_MESSAGE if code == "E0201" else _VARIABLE_MESSAGE
+        name = pattern.match(message)
         index = document.token_at(span.start)
         if not name or index is None:
             return None
@@ -242,7 +244,7 @@ class Actions:
                     start = tokens[binding].span.start
                     return fix(f"Make `{token.text}` mutable", Edit(Span(start, start), "mut "))
 
-        if code == "E0201" and message.startswith("undefined variable "):
+        if code == "E0201":
             locals_ = self.prior_locals(index)
             candidates = [name for name in locals_ if is_one_typo(token.text, name)]
             if token.text not in locals_ and len(candidates) == 1:
@@ -295,7 +297,7 @@ class Actions:
                 nesting += 1
             elif token.text in (")", "]"):
                 nesting = max(0, nesting - 1)
-            elif token.text == "let" and nesting == 0:
+            elif token.text == "let" and nesting == 0 and tokens[i - 1].text != "if":
                 name = i + 2 if tokens[i + 1].text == "mut" else i + 1
                 pending = name if name < index and self.is_local(name) else None
                 in_initializer = False
@@ -330,12 +332,15 @@ class Actions:
             if inferred is None:
                 continue
 
-            # Keel's newline semicolon insertion allows these continuations.
+            # A physical line can end inside a block comment. Check for a
+            # statement boundary in the token stream before rewriting the value.
             if end != -1:
                 last = document.token_at(tokens[-1].span.start)
-                following = document.tokens[last + 1:last + 2]
-                if following and following[0].text in _NEWLINE_CONTINUATIONS:
-                    continue
+                if last + 1 < len(document.tokens):
+                    following = document.tokens[last + 1]
+                    if (following.text not in (";", "}")
+                            and (not following.after_newline or following.text in _NEWLINE_CONTINUATIONS)):
+                        continue
 
             value = Span(expression[0].span.start, expression[-1].span.end)
             if selection.intersects(Span(name.span.start, value.end)):

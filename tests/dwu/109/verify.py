@@ -142,6 +142,16 @@ def check_unicode_edits(responses, transcript):
     assert apply_edits(changed, after[0]["edits"]) == changed.replace("let idle", "let _idle")
 
 
+def check_shadowing_edits(scratch, transcript, responses):
+    uri = "file:///workspace/shadowing.keel"
+    source = opened_texts(transcript)[uri]
+    edits = [edit for key in ("make-outer-mutable", "stage0-typo")
+             for action in responses[key] for edit in action["edit"]["changes"][uri]]
+    repaired = apply_edits(source, edits)
+    assert repaired == source.replace("let count = 1", "let mut count = 1").replace("coutn", "count")
+    (scratch / "shadowing.keel").write_text(repaired, encoding="utf-8")
+
+
 def main(scratch):
     directory = HERE / "transcripts"
     for requests in sorted(directory.glob("*.requests.jsonl")):
@@ -149,6 +159,8 @@ def main(scratch):
             responses = replay(requests, transport)
         if requests.name == "actions.requests.jsonl":
             compiler_inputs(scratch, requests, responses)
+        if requests.name == "regressions.requests.jsonl":
+            check_shadowing_edits(scratch, requests, responses)
         if requests.name == "resolve.requests.jsonl":
             check_unicode_edits(responses, requests)
         print(f"passed {requests.name} in both transports")

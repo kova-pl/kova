@@ -83,7 +83,12 @@ def read_diagnostics(value, document):
             uri_param(location.get("uri"))
             read_range(location.get("range"))
         if document is not None:
-            result.append(Diagnostic(document.span(positions), item))
+            try:
+                span = document.span(positions)
+            except InvalidParams:
+                # The diagnostic can outlive the document revision it describes.
+                continue
+            result.append(Diagnostic(span, item))
     return result
 
 
