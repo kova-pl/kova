@@ -1,0 +1,317 @@
+//! Bounded, traversal-safe ZIP extraction over a confined `Fs` capability.
+//!
+//! The extractor validates the EOCD, central directory, and every local
+//! header before it mutates the destination. Entry payloads are decoded with
+//! bounded Deflate limits and checked against the declared sizes and CRC32
+//! before commit. Paths are canonical POSIX-relative names rooted at the
+//! supplied `Fs`; absolute paths, drive prefixes, parent traversal, alternate
+//! separators, and non-regular special entries are rejected.
+//!
+//! The destination commit is fail-stop. Parse, decode, checksum, path, and
+//! preflight failures leave the destination untouched. If the backend itself
+//! fails after commit starts, entries already created by this call remain and
+//! the error is returned; callers may treat that as a partial extraction.
+
+package std.archive.zip_extract
+
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.collections.{Vec}
+import std.compress.bounded_stream.deflate_stream.{
+    BoundedError,
+    BoundedLimits,
+    DeflateReader,
+    MAX_WINDOW_BYTES,
+}
+import std.fs.capability.{FileKind, Fs, FsError, Metadata, OpenOptions}
+import std.internal.rt.{byte_slice_raw, keel_str_byte_at, keel_str_byte_len}
+import std.path.components.{PathView}
+
+pub enum OverwritePolicy {
+    ForbidOverwrite,
+    ReplaceRegularFile,
+}
+
+pub struct ExtractLimits {
+    pub max_entries: i64,
+    pub max_entry_uncompressed_bytes: i64,
+    pub max_total_uncompressed_bytes: i64,
+    pub max_compression_ratio: i64,
+    pub max_path_depth: i64,
+    pub max_path_bytes: i64,
+    pub overwrite_policy: OverwritePolicy,
+}
+
+impl ExtractLimits {
+    pub fn new() -> ExtractLimits {
+        return ExtractLimits {
+            max_entries: 1024,
+            max_entry_uncompressed_bytes: 16777216,
+            max_total_uncompressed_bytes: 67108864,
+            max_compression_ratio: 256,
+            max_path_depth: 32,
+            max_path_bytes: 4096,
+            overwrite_policy: OverwritePolicy.ForbidOverwrite,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, ExtractError] {
+        if self.max_entries <= 0 ||
+        self.max_entry_uncompressed_bytes < 0 ||
+        self.max_total_uncompressed_bytes < 0 ||
+        self.max_compression_ratio <= 0 ||
+        self.max_path_depth <= 0 ||
+        self.max_path_bytes <= 0 {
+            return Err(ExtractError.InvalidLimits)
+        }
+        return Ok(void)
+    }
+}
+
+pub enum ExtractError {
+    InvalidLimits,
+    InvalidArchive,
+    TruncatedArchive,
+    UnsupportedCompression,
+    UnsupportedFlags,
+    Zip64Unsupported,
+    MultiDiskUnsupported,
+    EntryLimitExceeded,
+    EntrySizeLimitExceeded,
+    TotalSizeLimitExceeded,
+    CompressionRatioExceeded,
+    PathDepthLimitExceeded,
+    PathLengthLimitExceeded,
+    UnsafePath,
+    InvalidEntryName,
+    UnsafeEntryType,
+    DuplicateEntry,
+    EntryConflict,
+    HeaderMismatch,
+    ChecksumMismatch,
+    DecompressionFailed,
+    AllocationFailed,
+    AlreadyExists,
+    DestinationUnsupported,
+    DestinationIo,
+}
+
+impl ExtractError {
+    pub fn label(self) -> String {
+        return match self {
+            ExtractError.InvalidLimits => "invalid limits",
+            ExtractError.InvalidArchive => "invalid archive",
+            ExtractError.TruncatedArchive => "truncated archive",
+            ExtractError.UnsupportedCompression => "unsupported compression",
+            ExtractError.UnsupportedFlags => "unsupported flags",
+            ExtractError.Zip64Unsupported => "zip64 unsupported",
+            ExtractError.MultiDiskUnsupported => "multi-disk unsupported",
+            ExtractError.EntryLimitExceeded => "entry limit exceeded",
+            ExtractError.EntrySizeLimitExceeded => "entry size limit exceeded",
+            ExtractError.TotalSizeLimitExceeded => "total size limit exceeded",
+            ExtractError.CompressionRatioExceeded => "compression ratio exceeded",
+            ExtractError.PathDepthLimitExceeded => "path depth limit exceeded",
+            ExtractError.PathLengthLimitExceeded => "path length limit exceeded",
+            ExtractError.UnsafePath => "unsafe path",
+            ExtractError.InvalidEntryName => "invalid entry name",
+            ExtractError.UnsafeEntryType => "unsafe entry type",
+            ExtractError.DuplicateEntry => "duplicate entry",
+            ExtractError.EntryConflict => "entry conflict",
+            ExtractError.HeaderMismatch => "header mismatch",
+            ExtractError.ChecksumMismatch => "checksum mismatch",
+            ExtractError.DecompressionFailed => "decompression failed",
+            ExtractError.AllocationFailed => "allocation failed",
+            ExtractError.AlreadyExists => "already exists",
+            ExtractError.DestinationUnsupported => "destination unsupported",
+            ExtractError.DestinationIo => "destination io",
+        }
+    }
+}
+
+pub struct ExtractReport {
+    pub entries: i64,
+    pub files: i64,
+    pub directories: i64,
+    pub uncompressed_bytes: i64,
+}
+
+const ZIP_EOCD_SIGNATURE: i64 = 0x06054b50
+const ZIP_CENTRAL_SIGNATURE: i64 = 0x02014b50
+const ZIP_LOCAL_SIGNATURE: i64 = 0x04034b50
+const ZIP_EOCD_BYTES: i64 = 22
+const ZIP_CENTRAL_BYTES: i64 = 46
+const ZIP_LOCAL_BYTES: i64 = 30
+const ZIP_MAX_COMMENT_BYTES: i64 = 65535
+const ZIP_METHOD_STORED: i64 = 0
+const ZIP_METHOD_DEFLATE: i64 = 8
+const ZIP_FLAG_ALLOWED: i64 = 0x0806
+const ZIP_UNIX_TYPE_MASK: i64 = 0xf000
+const ZIP_UNIX_REGULAR: i64 = 0x8000
+const ZIP_UNIX_DIRECTORY: i64 = 0x4000
+const ZIP_DOS_DIRECTORY: i64 = 0x10
+const ZIP_DOS_DEVICE: i64 = 0x40
+const ZIP_DOS_REPARSE: i64 = 0x400
+const ZIP_DOS_ENCRYPTED: i64 = 0x4000
+
+struct ZipPath {
+    path: String,
+    depth: i64,
+    is_dir: bool,
+}
+
+fn zip_text_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn zip_text_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn zip_text_less(left: String, right: String) -> bool {
+    let left_len = zip_text_len(left)
+    let right_len = zip_text_len(right)
+    let shared = if left_len < right_len { left_len } else { right_len }
+    let mut index = 0
+    while index < shared {
+        let left_byte = zip_text_byte(left, index)
+        let right_byte = zip_text_byte(right, index)
+        if left_byte != right_byte {
+            return left_byte < right_byte
+        }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn zip_text_prefix(parent: String, child: String) -> bool {
+    let parent_len = zip_text_len(parent)
+    let child_len = zip_text_len(child)
+    if child_len <= parent_len || zip_text_byte(child, parent_len) != 47 {
+        return false
+    }
+    let mut index = 0
+    while index < parent_len {
+        if zip_text_byte(parent, index) != zip_text_byte(child, index) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn zip_ascii_alpha(value: i64) -> bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122)
+}
+
+fn zip_forbidden_segment_byte(value: i64) -> bool {
+    // Keep extraction portable and reject Windows alternate separators,
+    // stream separators, wildcard syntax, and control bytes.
+    return value == 58 || value == 92 || value == 42 || value == 63 ||
+    value == 34 || value == 60 || value == 62 || value == 124 ||
+    value < 32 || value == 127
+}
+
+fn zip_path_slice(input: ByteBuffer, start: i64, end: i64) -> Result[ZipPath, ExtractError] {
+    let name = input.slice(start, end) catch |_| {
+        return Err(ExtractError.AllocationFailed)
+    }
+    let text = name.to_str() catch |_| {
+        name.destroy()
+        return Err(ExtractError.InvalidEntryName)
+    }
+    name.destroy()
+    return Ok(ZipPath { path: text, depth: 0, is_dir: false })
+}
+
+fn zip_validate_path(
+    input: ByteBuffer,
+    start: i64,
+    end: i64,
+    limits: ExtractLimits,
+) -> Result[ZipPath, ExtractError] {
+    if end <= start {
+        return Err(ExtractError.InvalidEntryName)
+    }
+    let mut effective_end = end
+    let mut is_dir = false
+    if zip_byte(input, end - 1) == 47 {
+        is_dir = true
+        effective_end -= 1
+    }
+    if effective_end <= start {
+        return Err(ExtractError.UnsafePath)
+    }
+    let path_bytes = effective_end - start
+    if path_bytes > limits.max_path_bytes {
+        return Err(ExtractError.PathLengthLimitExceeded)
+    }
+    if zip_byte(input, start) == 47 {
+        return Err(ExtractError.UnsafePath)
+    }
+
+    let mut index = start
+    while index < end {
+        let value = zip_byte(input, index)
+        if value == 0 {
+            return Err(ExtractError.InvalidEntryName)
+        }
+        if value == 92 {
+            return Err(ExtractError.UnsafePath)
+        }
+        if zip_forbidden_segment_byte(value) {
+            return Err(ExtractError.InvalidEntryName)
+        }
+        index += 1
+    }
+
+    let mut depth = 0
+    let mut segment_start = start
+    index = start
+    while index <= effective_end {
+        if index == effective_end || zip_byte(input, index) == 47 {
+            let segment_len = index - segment_start
+            if segment_len == 0 {
+                return Err(ExtractError.UnsafePath)
+            }
+            if segment_len == 1 && zip_byte(input, segment_start) == 46 {
+                return Err(ExtractError.UnsafePath)
+            }
+            if segment_len == 2 &&
+            zip_byte(input, segment_start) == 46 &&
+            zip_byte(input, segment_start + 1) == 46 {
+                return Err(ExtractError.UnsafePath)
+            }
+            if segment_len >= 2 &&
+            zip_ascii_alpha(zip_byte(input, segment_start)) &&
+            zip_byte(input, segment_start + 1) == 58 {
+                return Err(ExtractError.UnsafePath)
+            }
+            let last = zip_byte(input, index - 1)
+            if last == 46 || last == 32 {
+                return Err(ExtractError.UnsafePath)
+            }
+            depth += 1
+            if depth > limits.max_path_depth {
+                return Err(ExtractError.PathDepthLimitExceeded)
+            }
+            segment_start = index + 1
+        }
+        index += 1
+    }
+
+    let path = try zip_path_slice(input, start, effective_end)
+    return Ok(ZipPath {
+        path: path.path,
+        depth: depth,
+        is_dir: is_dir,
+    })
+}
+
+fn zip_byte(input: ByteBuffer, offset: i64) -> i64 {
+    if offset < 0 || offset >= input.len() {
+        return -1
+    }
+    return match input.at(offset) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
