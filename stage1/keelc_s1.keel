@@ -708,7 +708,8 @@ fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
 }
 
 fn wasm_target(target: String) -> bool {
-    return str_starts_with(target, "wasm32-") || str_starts_with(target, "wasm64-")
+    return str_eq(target, "wasm32-unknown-unknown") || str_eq(target, "wasm64-unknown-unknown") ||
+        str_eq(target, "wasm32-wasip2") || str_eq(target, "wasm32-unknown-wasip2")
 }
 
 fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
@@ -848,6 +849,11 @@ fn debug_object_path(project: i64, output: String) -> String {
 
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
+    let library_output: i64 = unsafe { keel_host_project_library_output(project) }
+    if wasm_target(opts.target) && library_output != 0 {
+        cli_error("WebAssembly targets require an executable build")
+        return 2
+    }
     unsafe { keel_host_reset_loaded_sources(project) }
     if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
         str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
@@ -891,7 +897,6 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         if rc != 0 || (!opts.shared && !str_eq(opts.header_path, "")) { return rc }
     }
     if str_eq(command, "check") { return 0 }
-    let library_output: i64 = unsafe { keel_host_project_library_output(project) }
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
     let mut libraries: String = buf_as_str(opts.libraries)
@@ -1038,10 +1043,18 @@ fn stage1_format_available() -> i64 {
 }
 
 fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
-    let opts: CliOptions = parse_cli(argc, command, first)
+    let mut opts: CliOptions = parse_cli(argc, command, first)
     if !opts.valid {
         print_usage()
         return 2
+    }
+    if !str_eq(opts.target, "") && !wasm_target(opts.target) {
+        if unsafe { keel_backend_is_host_target(opts.target) } == 0 {
+            cli_error("unsupported target '" ++ opts.target ++ "'. Use the host or a supported WebAssembly target")
+            return 2
+        }
+        // Native linking and project evaluation use the default host target.
+        opts.target = ""
     }
     if !str_eq(opts.analysis_filter, "") && str_eq(opts.analysis_path, "") {
         cli_error("--analysis-filter requires --emit-analysis")

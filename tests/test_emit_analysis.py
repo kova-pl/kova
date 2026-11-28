@@ -27,6 +27,14 @@ def by_name(records):
     return {record["qualified_name"]: record for record in records}
 
 
+def unversioned_host_triple(triple):
+    arch, vendor, os_and_environment = triple.split("-", 2)
+    os_name = os_and_environment.split("-", 1)[0]
+    if os_name.startswith(("macosx", "darwin")):
+        return f"{arch}-apple-darwin"
+    return f"{arch}-{vendor}-{os_name}"
+
+
 def terms(body):
     if isinstance(body, list):
         yield body
@@ -163,6 +171,23 @@ fn main() {
     assert not bad.exists()
 
 
+def check_type_package(temp):
+    source = temp / "types.keel"
+    source.write_text("""package demo.types
+
+@repr(.c)
+struct Record { value: i64 }
+
+fn main() {}
+""")
+    report = export(source, temp / "types.json", "--analysis-filter=repr")
+    assert not report["functions"] and not report["symbols"]
+    record, = report["structs"]
+    package, = report["packages"]
+    assert package["name"] == record["package"] == "demo.types"
+    assert re.fullmatch(r"[0-9a-f]{16}", package["bmeta_contract_hash"])
+
+
 def check_target(temp):
     source = temp / "target.keel"
     source.write_text("""package demo.layout
@@ -180,8 +205,32 @@ struct Packed {
     @align(4)
     three: i16,
 }
-fn main() {}
+fn main() {
+    print_i64(std.meta.size_of[* const u8]())
+}
 """)
+    native = export(source, temp / "native.json")
+    host_flag = f"--target={native['target_triple']}"
+    binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
+    built = temp / "native-build.json"
+    run("build", source, host_flag, f"--emit-analysis={built}", "-o", binary)
+    assert json.loads(built.read_bytes()) == native
+    assert int(subprocess.check_output([binary])) == native["pointer_bytes"] == struct.calcsize("P")
+
+    host_equivalent = unversioned_host_triple(native["target_triple"])
+    equivalent_binary = temp / ("equivalent.exe" if sys.platform == "win32" else "equivalent")
+    equivalent_built = temp / "equivalent-build.json"
+    run("build", source, f"--target={host_equivalent}", f"--emit-analysis={equivalent_built}",
+        "-o", equivalent_binary)
+    assert json.loads(equivalent_built.read_bytes()) == native
+    assert int(subprocess.check_output([equivalent_binary])) == native["pointer_bytes"]
+
+    for target in ("i386-unknown-linux-gnu", "wasm32-unknown-unsupported"):
+        rejected = temp / "rejected.json"
+        output = temp / "rejected-bin"
+        run("build", source, f"--target={target}", f"--emit-analysis={rejected}", "-o", output, expected=2)
+        assert not rejected.exists() and not output.exists()
+
     wasm32 = export(source, temp / "wasm32.json", "--target=wasm32-unknown-unknown")
     assert wasm32["pointer_bytes"] == 4 and wasm32["target_triple"] == "wasm32-unknown-unknown"
     wasm64 = export(source, temp / "wasm64.json", "--target=wasm64-unknown-unknown")
@@ -241,7 +290,46 @@ fn open[T](item: T) {
     assert source.read_bytes()[loop["offset"]:loop["end_offset"]] == b"while n < 1 { n += 1 }"
 
 
+def check_mutable_call(temp):
+    source = temp / "mutable.keel"
+    source.write_text("""package demo.mutable
+
+fn advance(mut value: i64) -> i64 {
+    value += 1
+    return value
+}
+
+fn main() -> i64 {
+    let mut value = 40
+    let unchanged = advance(value)
+    return unchanged + advance(mut value)
+}
+""")
+    report = export(source, temp / "mutable.json")
+    functions = by_name(report["functions"])
+    caller = functions["demo.mutable.main"]
+    ordinary, lowered = caller["calls"]
+    base_link = functions["demo.mutable.advance"]["link_name"]
+    assert ordinary["link_name"] == base_link
+    assert lowered["link_name"] == base_link + ".$mut"
+    symbol, = [item for item in report["symbols"] if item["link_name"] == lowered["link_name"]]
+    assert symbol["kir_body"][0][:2] == ["FN", lowered["link_name"]]
+    for call, spelling in ((ordinary, b"advance(value)"), (lowered, b"advance(mut value)")):
+        assert (call["callee"], call["resolved_pkg"]) == ("demo.mutable.advance", "demo.mutable")
+        assert call["term"][:2] == ["call", call["link_name"]]
+        assert call["term"] in list(terms(caller["kir_body"]))
+        span = call["span"]
+        assert source.read_bytes()[span["offset"]:span["end_offset"]] == spelling
+
+
 def check_state_layout(temp):
+    fixture = FIXTURES / "ui_state_snap_gen1.keel"
+    selected = export(fixture, temp / "state-alias.json", "--analysis-filter=ui.state")
+    assert selected == export(fixture, temp / "state-bare.json", "--analysis-filter=state")
+    assert selected["structs"]
+    excluded = export(fixture, temp / "unrelated-state.json", "--analysis-filter=unrelated.state")
+    assert not excluded["structs"] and not excluded["enums"] and not excluded["functions"]
+
     for name in ("ui_state_snap_gen1", "ui_state_snap_nested"):
         fixture = FIXTURES / f"{name}.keel"
         legacy = temp / "state.jsonl"
@@ -556,7 +644,9 @@ def check_view_inputs(temp):
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     temp = Path(temporary)
     check_schema(temp)
+    check_type_package(temp)
     check_target(temp)
     check_effects(temp)
+    check_mutable_call(temp)
     check_state_layout(temp)
     check_view_inputs(temp)

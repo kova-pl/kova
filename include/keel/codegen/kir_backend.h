@@ -88,6 +88,9 @@ int64_t keel_backend_layout_open(const char* declarations, const char* triple);
 const char* keel_backend_layout_get(int64_t handle, const char* type);
 void keel_backend_layout_close(int64_t handle);
 
+// Whether the requested triple can use the backend's default native link path.
+int64_t keel_backend_is_host_target(const char* triple);
+
 // The JSON result is valid until the next decode call on the same thread.
 const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
 
