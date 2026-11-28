@@ -1461,6 +1461,11 @@ void test_check_raw_modes(const std::string& compiler) {
         "package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
     const auto second = fixture.write("app/src/second.keel",
         "package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
+    {
+        const ScopedDirectory cwd(fixture.path / "app");
+        const auto fetch = keel::driver::detail::run_process(compiler, {"fetch"});
+        require(fetch.status == 0, "could not fetch the fixture's local manifest dependency: " + fetch.out + fetch.err);
+    }
     const auto first_snapshot = run_check(compiler, {first.string(), "--emit-sema-json"});
     const auto second_snapshot = run_check(compiler, {second.string(), "--emit-sema-json"});
     require(first_snapshot.code == 0 && second_snapshot.code == 0,
