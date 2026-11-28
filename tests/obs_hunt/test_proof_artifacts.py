@@ -349,6 +349,12 @@ class ContractSchemaTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_strict_json_loader_rejects_duplicate_object_keys(self):
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.loads_json_strict(
+                '{"symbols":{"i":"Int","i":"Bool"},"goal":["bool",true]}'
+            )
+
 
 class CacheIdentityTests(unittest.TestCase):
     def test_source_locations_and_premise_refs_do_not_change_identity(self):
@@ -667,6 +673,14 @@ class ProvenanceTests(unittest.TestCase):
                 minimal=True,
             )
 
+    def test_minimal_core_requires_actual_deletion_checks(self):
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.make_minimization_provenance(
+                unsat_core_mode="deletion_check",
+                assertion_ids=("p:path",),
+                minimal=True,
+            )
+
     def test_proved_premise_requires_validated_transitive_dependency(self):
         vc = program_vc()
         vc["premises"].append(
@@ -754,6 +768,16 @@ class BatchVerdictTests(unittest.TestCase):
         )
         self.assertEqual(mismatch.exit_code, 3)
         self.assertFalse(mismatch.ok)
+
+    def test_expected_error_is_never_successful(self):
+        vc = program_vc()
+        batch = artifacts.aggregate_verdicts(
+            [result_for(vc, "error")],
+            expected={vc["id"]: "error"},
+        )
+        self.assertEqual(batch.exit_code, 3)
+        self.assertFalse(batch.ok)
+        self.assertTrue(batch.failures)
 
     def test_smt_error_escalates_even_with_proved_status(self):
         vc = program_vc()

@@ -176,6 +176,37 @@ def _ensure_json_value(value: Any, path: str = "$") -> None:
         _fail(path, f"is not lossless JSON: {exc}")
 
 
+def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            _fail("$", f"duplicate JSON object key {key!r}")
+        result[key] = value
+    return result
+
+
+def loads_json_strict(text: str | bytes) -> Any:
+    """Decode JSON while rejecting duplicate object keys."""
+
+    if isinstance(text, bytes):
+        try:
+            text = text.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ContractValidationError(f"$: invalid UTF-8: {exc}") from exc
+    try:
+        return json.loads(text, object_pairs_hook=_reject_duplicate_pairs)
+    except ContractValidationError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise ContractValidationError(f"$: invalid JSON: {exc}") from exc
+
+
+def load_json_file_strict(path: str | os.PathLike[str]) -> Any:
+    """Read and strictly decode a JSON contract file."""
+
+    return loads_json_strict(Path(path).read_bytes())
+
+
 def _validate_source_ref(value: Any, path: str) -> None:
     if value is None:
         return
@@ -609,8 +640,26 @@ def validate_minimization_provenance(provenance: Mapping[str, Any]) -> None:
     minimal = _require_bool(core["minimal"], f"{path}.unsat_core.minimal")
     if minimal and core["mode"] != "deletion_check":
         _fail(f"{path}.unsat_core.minimal", "minimality requires deletion_check provenance")
-    if "deletion_checks" in core:
-        _require_nonnegative_int(core["deletion_checks"], f"{path}.unsat_core.deletion_checks")
+    if core["mode"] == "deletion_check":
+        if "deletion_checks" not in core:
+            _fail(
+                f"{path}.unsat_core.deletion_checks",
+                "deletion_check provenance requires the number of deletion checks",
+            )
+        deletion_checks = _require_nonnegative_int(
+            core["deletion_checks"],
+            f"{path}.unsat_core.deletion_checks",
+        )
+        if minimal and deletion_checks == 0:
+            _fail(
+                f"{path}.unsat_core.deletion_checks",
+                "minimality requires at least one successful deletion check",
+            )
+    elif "deletion_checks" in core:
+        _require_nonnegative_int(
+            core["deletion_checks"],
+            f"{path}.unsat_core.deletion_checks",
+        )
     if "deleted_assertion_ids" in core:
         deleted = _require_array(
             core["deleted_assertion_ids"],
@@ -1181,8 +1230,10 @@ def is_valid_record(record: Mapping[str, Any], *, kind: str | None = None) -> bo
 def load_contract_schema() -> dict[str, Any]:
     """Load the frozen schema used by contract consumers and CI."""
 
-    with SCHEMA_PATH.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    schema = load_json_file_strict(SCHEMA_PATH)
+    if not isinstance(schema, dict):
+        raise ContractValidationError("$: contract schema must be a JSON object")
+    return schema
 
 
 def probe_solver_identity(
@@ -1335,7 +1386,7 @@ class ProofCache:
         except (FileNotFoundError, IsADirectoryError, PermissionError):
             return None
         try:
-            artifact = json.loads(payload)
+            artifact = loads_json_strict(payload)
             validate_proof_artifact(artifact)
         except (json.JSONDecodeError, ContractValidationError, TypeError, ValueError):
             return None
@@ -1434,8 +1485,6 @@ def aggregate_verdicts(
     *,
     expected: Mapping[str, Any] | Sequence[str] | None = None,
     expected_vc_ids: Iterable[str] | None = None,
-    require_nonempty: bool = True,
-    fail_on_unknown: bool = True,
 ) -> BatchVerdict:
     """Aggregate results with precedence ``3 > 1 > 2 > 0``.
 
@@ -1446,7 +1495,7 @@ def aggregate_verdicts(
     """
 
     raw_results = _normalize_results(results)
-    if not raw_results and require_nonempty:
+    if not raw_results:
         return BatchVerdict(
             exit_code=3,
             ok=False,
@@ -1477,10 +1526,12 @@ def aggregate_verdicts(
         normalized_results.append(raw)
         statuses[vc_id] = status
         exit_code = merge_exit_codes(exit_code, VERDICT_EXIT_CODES[status])
+        if status == "error":
+            failures.append(f"VC {vc_id!r} has error status")
         if _has_smt_error_evidence(raw):
             failures.append(f"VC {vc_id!r} has SMT/tool error evidence")
             exit_code = merge_exit_codes(exit_code, 3)
-        if fail_on_unknown and status in {"unknown", "unsupported"}:
+        if status in {"unknown", "unsupported"}:
             failures.append(f"VC {vc_id!r} has non-conclusive status {status!r}")
 
     normalized_expected = _normalize_expected(expected, list(statuses))
@@ -1522,9 +1573,7 @@ def aggregate_verdicts(
             expected_ok = False
             exit_code = merge_exit_codes(exit_code, 3)
 
-    if not raw_results and not require_nonempty:
-        ok = True
-    elif expectation_asserted:
+    if expectation_asserted:
         ok = not failures and expected_ok
     else:
         ok = not failures and exit_code == 0
@@ -1544,8 +1593,6 @@ def aggregate_results(
     *,
     expected: Mapping[str, Any] | Sequence[str] | None = None,
     expected_vc_ids: Iterable[str] | None = None,
-    require_nonempty: bool = True,
-    fail_on_unknown: bool = True,
 ) -> BatchVerdict:
     """Compatibility alias for :func:`aggregate_verdicts`."""
 
@@ -1553,8 +1600,6 @@ def aggregate_results(
         results,
         expected=expected,
         expected_vc_ids=expected_vc_ids,
-        require_nonempty=require_nonempty,
-        fail_on_unknown=fail_on_unknown,
     )
 
 
@@ -1570,8 +1615,6 @@ def assert_expected_verdicts(
         results,
         expected=expected,
         expected_vc_ids=expected_vc_ids,
-        require_nonempty=True,
-        fail_on_unknown=True,
     )
     if not batch.ok:
         details = "; ".join(batch.failures) or f"exit code {batch.exit_code}"
@@ -1608,7 +1651,9 @@ __all__ = [
     "default_minimization_provenance",
     "is_cacheable_result",
     "is_valid_record",
+    "load_json_file_strict",
     "load_contract_schema",
+    "loads_json_strict",
     "make_minimization_provenance",
     "merge_exit_codes",
     "probe_solver_identity",
