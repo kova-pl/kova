@@ -7,10 +7,10 @@ the intended Kovar source name is `mount.kova`.
 ## Routing Contract
 
 `MountFs.create(issuer)` creates a router whose handles are bound to that
-positive issuer. Choose an issuer distinct from every child backend and from
-other router instances. Register child capabilities with `mount`,
-`mount_read_only`, or `mount_with_access`. Register one optional root fallback
-with `mount_root` or `mount_root_read_only`.
+positive issuer. Choose an issuer distinct from other router instances and
+register child capabilities with `mount`, `mount_read_only`, or
+`mount_with_access`. Register one optional root fallback with `mount_root` or
+`mount_root_read_only`.
 
 Every path is validated and normalized before mount selection:
 
@@ -30,9 +30,16 @@ Without a matching mount or root fallback, routing returns `FsError.NotFound`.
 
 `File` and `Dir` values returned by the router are wrapper-issued handles. Each
 one records its owning mount and delegates only to that mount's child handle.
-Handles from another `MountFs` issuer, or a raw child handle, fail with
-`FsError.InvalidHandle`; a handle closed through the router fails with
-`FsError.Closed`. Closing is idempotent. The router stores child capabilities
+Router handles occupy the negative `i64` token domain, while mounted child
+backends must keep their opaque file and directory tokens non-negative. This
+domain separation prevents a raw child handle from selecting a router record.
+The router closes and rejects a negative child handle instead of wrapping it.
+Handles from another `MountFs` issuer, a foreign handle kind, or a raw child
+handle fail with `FsError.InvalidHandle`.
+
+Handle IDs are issued monotonically and only live records are stored. Closing
+removes a record; a later operation on that token fails with `FsError.Closed`,
+while closing it again remains idempotent. The router stores child capabilities
 but does not own their host resources or provide backend teardown; callers must
 keep children alive until the router and its handles are no longer used.
 
@@ -48,6 +55,12 @@ the endpoints resolve to different mount entries, it returns
 both stripped relative paths to the owning backend. A mount point cannot be
 created, removed, or used as a rename endpoint.
 
+Mount points are synthetic directory children. Removing a directory that has a
+descendant mount fails with `FsError.DirectoryNotEmpty`, and renaming either an
+ancestor of a descendant mount or a destination that is such an ancestor fails
+with `FsError.PermissionDenied`. These preflight checks leave the backing
+directory and every mounted child unchanged.
+
 Error mapping is stable and structured:
 
 | Condition | `FsError` |
@@ -57,6 +70,8 @@ Error mapping is stable and structured:
 | Child backend denies access | `PermissionDenied` |
 | Explicitly read-only mount | `ReadOnly` |
 | No matching mount and no root fallback | `NotFound` |
+| Removing a directory with a descendant mount | `DirectoryNotEmpty` |
+| Renaming a mount ancestor | `PermissionDenied` |
 
 Current `Fs` has no link operation. A future link method must apply the same
 preflight rule: different mount entries return `CrossMount` before either

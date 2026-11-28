@@ -1106,6 +1106,82 @@ fn check_rename_routing(mut last_issuer: i64) -> void {
     read_only.destroy()
 }
 
+fn check_handle_lifecycle(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_file("file.txt", "lifecycle")
+    backend.add_dir("directory")
+    let router = expect_mount(MountFs.create(707))
+    expect_void(router.mount(PathView.posix("m"), backend))
+
+    let mut previous_file = 0
+    let mut file_iteration = 0
+    while file_iteration < 256 {
+        let file = expect_file(
+            router.open(PathView.posix("m/file.txt"), OpenOptions.read_only()),
+        )
+        assert_msg(file.token() < previous_file, "file tokens must not be reused")
+        previous_file = file.token()
+        assert_eq(router.live_file_handle_count(), 1)
+        expect_void(router.close_file(file))
+        assert_eq(router.live_file_handle_count(), 0)
+        expect_error(router.read_at(file, 0, 8), FsError.Closed)
+        expect_void(router.close_file(file))
+        file_iteration += 1
+    }
+
+    let mut previous_dir = 0
+    let mut dir_iteration = 0
+    while dir_iteration < 256 {
+        let dir = expect_dir(router.open_dir(PathView.posix("m/directory")))
+        assert_msg(dir.token() < previous_dir, "directory tokens must not be reused")
+        previous_dir = dir.token()
+        assert_eq(router.live_dir_handle_count(), 1)
+        expect_void(router.close_dir(dir))
+        assert_eq(router.live_dir_handle_count(), 0)
+        expect_error(router.read_dir(dir, 4), FsError.Closed)
+        expect_void(router.close_dir(dir))
+        dir_iteration += 1
+    }
+
+    router.destroy()
+    backend.destroy()
+}
+
+fn check_mount_ancestor_mutations(mut last_issuer: i64) -> void {
+    let root = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    root.add_dir("parent")
+    root.add_file("source.txt", "source")
+    let mounted = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    mounted.add_file("inside.txt", "mounted")
+
+    let router = expect_mount(MountFs.create(708))
+    expect_void(router.mount_root(root, false))
+    expect_void(router.mount(PathView.posix("parent/child"), mounted))
+
+    expect_entry_summary(router, "parent", 1, "child:d")
+    expect_error(router.remove_dir(PathView.posix("parent")), FsError.DirectoryNotEmpty)
+    expect_file_text(router, "parent/child/inside.txt", "mounted")
+    let metadata = expect_metadata(router.metadata(PathView.posix("parent"), false))
+    assert_eq(metadata.kind, FileKind.Directory)
+
+    expect_error(
+        router.rename(PathView.posix("parent"), PathView.posix("moved")),
+        FsError.PermissionDenied,
+    )
+    expect_error(router.metadata(PathView.posix("moved"), false), FsError.NotFound)
+    expect_entry_summary(router, "parent", 1, "child:d")
+    expect_file_text(router, "parent/child/inside.txt", "mounted")
+    expect_error(
+        router.rename(PathView.posix("source.txt"), PathView.posix("parent")),
+        FsError.PermissionDenied,
+    )
+    expect_file_text(router, "source.txt", "source")
+
+    router.destroy()
+    root.destroy()
+    mounted.destroy()
+}
+
 fn check_handle_issuers(mut last_issuer: i64) -> void {
     let first = fake_fs(mut last_issuer, FsCapabilities.read_write())
     first.add_file("file.txt", "first")
@@ -1128,11 +1204,15 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
         other.open(PathView.posix("one/file.txt"), OpenOptions.read_only()),
     )
     assert_msg(one.token() != two.token(), "mounted handles must have distinct slots")
+    assert_msg(one.token() < 0 && two.token() < 0, "router handles must use the wrapper domain")
     expect_error(other.read_at(one, 0, 8), FsError.InvalidHandle)
     expect_error(other.close_file(one), FsError.InvalidHandle)
 
     let raw = expect_file(first.open(PathView.posix("file.txt"), OpenOptions.read_only()))
+    assert_msg(raw.token() >= 0, "child handles must remain outside the wrapper domain")
     expect_error(router.read_at(raw, 0, 8), FsError.InvalidHandle)
+    expect_error(router.close_file(raw), FsError.InvalidHandle)
+    expect_void(router.sync_file(one))
     expect_void(first.close_file(raw))
 
     expect_void(router.close_file(one))
@@ -1143,6 +1223,12 @@ fn check_handle_issuers(mut last_issuer: i64) -> void {
 
     let dir_one = expect_dir(router.open_dir(PathView.posix("one")))
     let dir_two = expect_dir(router.open_dir(PathView.posix("two")))
+    assert_msg(
+        dir_one.token() < 0 && dir_two.token() < 0,
+        "router dirs must use the wrapper domain",
+    )
+    expect_error(router.close_file(File.from_token(dir_one.token())), FsError.InvalidHandle)
+    expect_error(router.close_dir(Dir.from_token(two.token())), FsError.InvalidHandle)
     expect_error(other.read_dir(dir_one, 4), FsError.InvalidHandle)
     expect_void(router.close_dir(dir_one))
     expect_error(router.read_dir(dir_one, 4), FsError.Closed)
@@ -1259,6 +1345,8 @@ fn main() -> i64 {
     check_normalization_and_unmounted(mut last_issuer)
     check_read_only_mounts(mut last_issuer)
     check_rename_routing(mut last_issuer)
+    check_handle_lifecycle(mut last_issuer)
+    check_mount_ancestor_mutations(mut last_issuer)
     check_handle_issuers(mut last_issuer)
     check_child_error_mapping(mut last_issuer)
     check_read_dir_overlay(mut last_issuer)

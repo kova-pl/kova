@@ -41,12 +41,16 @@ dirty_files=0
   reads and sync remain available
 - Same-mount rename delegation and deterministic cross-mount `CrossMount`
   errors with no partial mutation on either side
-- Wrapper-issued file and directory handles, mount binding, idempotent close,
-  closed-handle errors, and issuer isolation across router instances
+- Wrapper-issued file and directory handles in the negative token domain,
+  mount binding, issuer isolation across router instances, live-handle
+  compaction across repeated opens and closes, idempotent close, and
+  closed-handle errors
 - Child `Unsupported` capability gaps and per-handle `PermissionDenied`
   failures preserved through mount delegation
 - Direct-child mount exposure in `read_dir`, including replacement of an
   underlying same-name file and nested mount overlays
+- Descendant-mount protection for directory removal and rename preflight,
+  including unchanged routing after a rejected mutation
 - Bounded merged snapshots, over-limit `LimitExceeded`, negative bounds,
   closed directory handles, and continued reads after a failed bounded call
 - Compile-time rejection of copying the move-only `ReadDir` snapshot
