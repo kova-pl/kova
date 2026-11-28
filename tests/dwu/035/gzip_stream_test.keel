@@ -271,6 +271,42 @@ test "gzip concatenated members and trailing data policy" {
     trailing_ceiling.close()
 }
 
+test "gzip concatenated reader reports a lone second-member magic byte as truncated" {
+    let mut limits = BoundedLimits.new()
+    limits.max_members = 2
+    let wire = gcd_compress(ByteString.from_str("first member"), limits, 4) catch |_| {
+        assert_msg(false, "first member compression failed")
+        return
+    }
+    defer wire.destroy()
+    let prefix = gcd_buffer()
+    defer prefix.destroy()
+    prefix.push_byte(0x1f) catch |_| { assert_msg(false, "second header setup failed") }
+    let mut reader = GzipReader.create_with_policy(
+        limits,
+        GzipMemberPolicy.Concatenated,
+    ) catch |_| {
+        assert_msg(false, "reader create failed")
+        return
+    }
+    defer reader.close()
+    reader.feed(ByteString.from_bytes(wire)) catch |_| {
+        assert_msg(false, "first member feed failed")
+    }
+    reader.feed(ByteString.from_bytes(prefix)) catch |_| {
+        assert_msg(false, "second header feed failed")
+    }
+    let truncated = match reader.finish_input() {
+        Err(BoundedError.Truncated) => true,
+        _ => false,
+    }
+    assert_msg(truncated, "lone second-member magic byte must report truncation")
+    assert(match reader.error() {
+        Some(BoundedError.Truncated) => true,
+        _ => false,
+    })
+}
+
 test "gzip truncation and trailer corruption" {
     let limits = BoundedLimits.new()
     let wire = gcd_compress(ByteString.from_str("trailer check"), limits, 1) catch |_| {
