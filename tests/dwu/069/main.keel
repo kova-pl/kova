@@ -26,6 +26,10 @@ import std.fs.sim.{
 }
 import std.path.components.{PathView}
 
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 fn empty_bytes() -> ByteBuffer {
     return match ByteBuffer.with_capacity(0) {
         Ok(value) => value,
@@ -1097,7 +1101,21 @@ fn check_directory_handle_identity() -> void {
     expect_void(fs.close_dir(stale))
 }
 
+fn check_create_snapshot_failure() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    // Allow the root, filesystem vectors, and image vector header to allocate.
+    // Fail the root's byte buffer copy in the initial durable snapshot.
+    unsafe { keel_rt_audit_oom_arm(14) }
+    expect_error(SimFs.create(8141), FsError.LimitExceeded)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    let fs = expect_sim(SimFs.create(8141))
+    fs.destroy()
+}
+
 fn main() -> i64 {
+    check_create_snapshot_failure()
     check_capabilities_and_prng()
     check_crud()
     check_confinement()
