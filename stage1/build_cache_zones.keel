@@ -424,29 +424,30 @@ fn build_wide_path(path: String) -> i64 {
 }
 
 @cfg(target_os: "windows")
-fn build_network_volume(path: String) -> bool {
+fn build_volume_medium(path: String) -> i64 {
     let wide = build_wide_path(path)
     let volume = unsafe { keel_bytes_create_owned(65536) }
-    let network = wide != 0 && volume != 0 && unsafe {
-        GetVolumePathNameW(keel_bytes_data(wide) as *u8, keel_bytes_data(volume), 32768) != 0 &&
-            GetDriveTypeW(keel_bytes_data(volume) as *u8) == 4
+    let found = wide != 0 && volume != 0 && unsafe {
+        GetVolumePathNameW(keel_bytes_data(wide) as *u8, keel_bytes_data(volume), 32768) != 0
     }
+    let kind = if found { unsafe { GetDriveTypeW(keel_bytes_data(volume) as *u8) } } else { 0 as u32 }
     build_bytes_drop(wide)
     build_bytes_drop(volume)
-    return network
+    if kind <= 1 { return -1 } // DRIVE_UNKNOWN or DRIVE_NO_ROOT_DIR
+    return if kind == 4 { 1 } else { 0 }
 }
 
 @cfg(target_os: "linux")
-fn build_network_volume(path: String) -> bool {
+fn build_volume_medium(path: String) -> i64 {
     let data = unsafe { keel_bytes_create_owned(256) }
-    if data == 0 { return false }
-    let kind = if unsafe { statfs(path, keel_bytes_data(data)) } == 0 {
-        unsafe { ptr_load[u32](build_bytes_address(data), 0) }
-    } else { 0 as u32 }
+    if data == 0 { return -1 }
+    let found = unsafe { statfs(path, keel_bytes_data(data)) } == 0
+    let kind = if found { unsafe { ptr_load[u32](build_bytes_address(data), 0) } } else { 0 as u32 }
     build_bytes_drop(data)
+    if !found { return -1 }
     // NFS, SMB, CIFS, SMB2, and FUSE.
-    return kind == 0x6969 || kind == 0x517b || kind == 0xff534d42 ||
-        kind == 0xfe534d42 || kind == 0x65735546
+    return if kind == 0x6969 || kind == 0x517b || kind == 0xff534d42 ||
+        kind == 0xfe534d42 || kind == 0x65735546 { 1 } else { 0 }
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
@@ -460,14 +461,15 @@ fn build_darwin_statfs(path: String, data: *mut u8) -> i32 {
 }
 
 @cfg(target_os: "macos")
-fn build_network_volume(path: String) -> bool {
+fn build_volume_medium(path: String) -> i64 {
     let data = unsafe { keel_bytes_create_owned(4096) }
-    if data == 0 { return false }
+    if data == 0 { return -1 }
     // Darwin's 64-bit statfs layout stores f_flags at byte 64.
-    let network = unsafe { build_darwin_statfs(path, keel_bytes_data(data)) } == 0 &&
-        (unsafe { ptr_load[u32](build_bytes_address(data), 16) } & 0x1000) == 0
+    let found = unsafe { build_darwin_statfs(path, keel_bytes_data(data)) } == 0
+    let local = (unsafe { ptr_load[u32](build_bytes_address(data), 16) } & 0x1000) != 0
     build_bytes_drop(data)
-    return network
+    if !found { return -1 }
+    return if local { 0 } else { 1 }
 }
 
 fn build_hot_cache_default(os: String, cwd: String, scratch: String) -> String {
@@ -477,10 +479,8 @@ fn build_hot_cache_default(os: String, cwd: String, scratch: String) -> String {
     if !str_eq(build_env("KOVAR_GLOBAL_CACHE_DIR"), "") { return hot }
     let mut path = build_normal_path(build_path(cwd, hot))
     while !str_eq(path, "") {
-        if unsafe { keel_file_exists(path) } != 0 {
-            if build_network_volume(path) { return build_path(scratch, "hot") }
-            break
-        }
+        let medium = build_volume_medium(path)
+        if medium >= 0 { return if medium == 1 { build_path(scratch, "hot") } else { hot } }
         let parent = build_parent(path)
         if str_eq(parent, path) { break }
         path = parent
