@@ -400,11 +400,13 @@ class Index:
         else:
             if kinds is not None:
                 return None
-            owner = self.type_of(receiver)
-            if call_opening is not None and owner and owner.kind == "primitive":
-                builtin = self.primitive_method(owner, name, self.files[path], call_opening)
+            receiver_type = self.value_type(receiver)
+            # The compiler checks built-ins before unwrapping references for impl lookup.
+            if call_opening is not None and receiver_type and receiver_type.kind == "primitive":
+                builtin = self.primitive_method(receiver_type, name, self.files[path], call_opening)
                 if builtin:
                     return builtin
+            owner = self.type_of(receiver_type)
             if call_opening is not None and owner and owner.kind == "generic":
                 syntax = self.files[owner.path]
                 traits = [self.follow(self.chain(syntax, bound)) for bound in owner.bounds]
@@ -423,22 +425,34 @@ class Index:
         return candidates[0] if len(candidates) == 1 else None
 
     def chain(self, syntax, start):
-        i = syntax.skip_lines(start)
+        start = i = syntax.skip_lines(start)
+        is_ref = syntax.word(start) == "ref"
         while syntax.word(i) in ("ref", "mut", "own", "move", "dyn", "frozen", "*", "&"):
             i = syntax.skip_lines(i + 1)
         if syntax.word(i) == "[" and i in syntax.groups:
             return None
         if syntax.word(i) == "(" and i in syntax.groups:
-            return self.chain(syntax, i + 1)
-        while syntax.word(i + 1) in (".", "::") and identifier(syntax.word(syntax.skip_lines(i + 2))):
-            i = syntax.skip_lines(i + 2)
-        return self.name_at(syntax, i) or self.primitives.get(syntax.word(i))
+            target = self.chain(syntax, i + 1)
+        else:
+            while syntax.word(i + 1) in (".", "::") and identifier(syntax.word(syntax.skip_lines(i + 2))):
+                i = syntax.skip_lines(i + 2)
+            target = self.name_at(syntax, i) or self.primitives.get(syntax.word(i))
+        if not is_ref:
+            return target
+        inner = self.type_of(target)
+        if inner:
+            return Binding(syntax.path, start, "ref", "ref_type", syntax.context[start], result_type=inner)
+        return None
 
     def type_of(self, binding):
+        value = self.value_type(binding)
+        return value.result_type if value and value.kind == "ref_type" else value
+
+    def value_type(self, binding):
         binding = self.follow(binding)
         if binding is None or binding in self.constructing_types:
             return None
-        if binding.kind in TYPE_KINDS | {"variant", "primitive", "generic"}:
+        if binding.kind in TYPE_KINDS | {"variant", "primitive", "generic", "ref_type"}:
             return binding
         if binding.kind == "builtin_method":
             return binding.result_type
@@ -450,15 +464,15 @@ class Index:
             syntax = self.files[binding.path]
             if binding.annotation:
                 start, _ = binding.annotation
-                return self.type_of(self.chain(syntax, start))
+                return self.value_type(self.chain(syntax, start))
             if binding.kind == "param" and binding.name == "self" and binding.receiver is not None:
-                return self.type_of(self.chain(syntax, binding.receiver))
+                return self.value_type(self.chain(syntax, binding.receiver))
             if binding.source_field is not None:
-                return self.type_of(self.label_at(syntax, binding.source_field)[1])
+                return self.value_type(self.label_at(syntax, binding.source_field)[1])
             if binding.iteration is not None:
-                return self.type_of(self.element_at(syntax, *binding.iteration))
+                return self.value_type(self.element_at(syntax, *binding.iteration))
             if binding.initializer is not None:
-                return self.type_of(self.value_at(syntax, binding.initializer))
+                return self.value_type(self.value_at(syntax, binding.initializer))
             return None
         finally:
             self.constructing_types.remove(binding)
@@ -506,7 +520,7 @@ class Index:
                     return base
                 return self.element_at(syntax, previous) if base else None
             if base:
-                return self.type_of(base)
+                return self.value_type(base)
             return self.value_at(syntax, syntax.previous(i))
         return self.name_at(syntax, i)
 
