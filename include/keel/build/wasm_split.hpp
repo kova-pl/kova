@@ -2,9 +2,7 @@
 
 #include "keel/build/global_cache.hpp"
 #include "keel/build/wasm_chunks.hpp"
-#include "keel/frontend/formatter.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/parser.hpp"
+#include "keel/build/detail/source_imports.hpp"
 #include "keel/sema/json.hpp"
 
 #include <charconv>
@@ -1137,14 +1135,6 @@ inline void replace_source(const fs::path& root, const std::string& name, const 
     fs::rename(output_path, source);
 }
 
-inline bool parses(const SourceFile& source) {
-    DiagEngine diagnostics;
-    AstContext ast;
-    const auto tokens = Lexer(source, diagnostics).tokenize();
-    (void)Parser(source, tokens, ast, diagnostics).parse_file();
-    return !diagnostics.has_errors();
-}
-
 }  // namespace wasm_split_detail
 
 using WasmSplitSources = std::map<std::string, std::string>;
@@ -1198,30 +1188,22 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
             auto text = read_source(path);
             if (text.size() > UINT32_MAX) invalid("project source exceeds the parser's offset range");
             SourceFile source(file, text);
-            DiagEngine diagnostics;
-            AstContext ast;
-            const auto tokens = Lexer(source, diagnostics).tokenize();
-            const auto parsed = Parser(source, tokens, ast, diagnostics).parse_file();
-            if (diagnostics.has_errors()) invalid("source does not parse with the Keel frontend");
+            const auto parsed = detail::scan_source_imports(text);
+            if (!parsed) invalid("source has invalid Keel tokens, delimiters or imports");
 
             struct Patch { uint32_t offset, length; bool make_lazy; };
             std::vector<Patch> patches;
             std::vector<size_t> edits;
             std::set<std::string> matched;
-            const auto declared = package_name(parsed.package_path);
-            for (const auto& import : parsed.imports) {
+            const auto declared = package_name(parsed->package);
+            for (const auto& import : parsed->imports) {
                 const auto package = package_name(import.path);
                 const auto target = targets.find(package);
                 if (target == targets.end()) continue;
                 matched.insert(package);
-                if (import.is_lazy == target->second) continue;
-                const auto start = std::ranges::lower_bound(tokens, import.span.offset, {}, &Token::offset);
-                const auto end = std::ranges::lower_bound(tokens, import.span.end(), {}, &Token::offset);
-                if (start == end || (start->kind != TokenKind::KwImport && start->kind != TokenKind::KwLazy))
-                    invalid("cannot locate import tokens");
-                const auto last = std::prev(end);
-                const auto before = std::string(source.slice({start->offset, last->span().end() - start->offset}));
-                const uint32_t prefix = import.is_lazy ? std::next(start)->offset - start->offset : 0;
+                const uint32_t prefix = import.import_offset - import.span.offset;
+                if ((prefix != 0) == target->second) continue;
+                const auto before = std::string(source.slice(import.span));
                 const auto after = target->second ? "lazy " + before : before.substr(prefix);
                 std::string reason;
                 if (!validation.ok) {
@@ -1236,9 +1218,9 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
                 }
                 if (!reason.empty()) result.ok = false;
                 edits.push_back(result.edits.size());
-                result.edits.push_back({file, source.line_col(start->offset).line, package, before, after,
+                result.edits.push_back({file, source.line_col(import.span.offset).line, package, before, after,
                     false, std::move(reason)});
-                patches.push_back({start->offset, prefix, target->second});
+                patches.push_back({import.span.offset, prefix, target->second});
             }
             for (const auto& [package, make_lazy] : targets)
                 if (!matched.contains(package)) blocked(file, package, "import is absent from project source");
@@ -1247,13 +1229,6 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
             auto updated = text;
             for (const auto& patch : patches | std::views::reverse)
                 updated.replace(patch.offset, patch.length, patch.make_lazy ? "lazy " : "");
-            const SourceFile candidate(file, updated);
-            DiagEngine format_diagnostics;
-            const auto formatted = Formatter::format(candidate, format_diagnostics);
-            // Keep the token patch so import diffs are exact and existing
-            // whitespace, ordering and comment placement survive unchanged.
-            if (!parses(candidate) || !formatted || !parses(SourceFile(file, *formatted)))
-                invalid("rewritten file failed Keel parser or formatter checks");
             staged.emplace(file, StagedSource{std::move(path), std::move(text), std::move(updated), std::move(edits)});
         } catch (const std::exception& error) {
             if (result.edits.size() == first_edit) {

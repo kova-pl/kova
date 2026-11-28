@@ -61,6 +61,7 @@ struct Token {
     bool synthetic = false;
     uint32_t offset;
     uint32_t length;
+    bool after_newline = false;
 
     Span span() const { return {offset, length}; }
     bool is_synthetic_semi() const { return synthetic; }
@@ -215,7 +216,7 @@ public:
                 !continues_statement(*kind)) {
                 tokens.push_back({Semi, true, *newline, 0});
             }
-            tokens.push_back({*kind, false, start, position_ - start});
+            tokens.push_back({*kind, false, start, position_ - start, newline.has_value()});
             newline.reset();
         }
         if (newline && !tokens.empty() && can_end_statement(tokens.back().kind))
