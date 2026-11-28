@@ -59,6 +59,7 @@ ln "$scratch/outside/secret.txt" "$scratch/root/hardlink"
 
 "${CC:-cc}" -std=c11 -pthread -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
 "${CC:-cc}" -std=c11 -c "$here/file_size_limit.c" -o "$scratch/file_size_limit.o"
+bash "$here/run_native_smoke.sh"
 
 cd "$root"
 "$compiler" fmt --check \

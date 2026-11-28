@@ -19,9 +19,13 @@ escapes did not modify the outside directory, and runs `git diff --check`.
 Expected output:
 
 ```text
+dwu-072 native staging PASS
 dwu-072 zip extraction PASS
 dirty_files=0
 ```
+
+Run the native staging checks independently on Linux or macOS without
+`keelc` using `bash tests/dwu/072/run_native_smoke.sh`.
 
 ## Coverage
 
@@ -51,6 +55,9 @@ dirty_files=0
 - An OS file-size limit interrupts a staged write. The final path and staging
   entry are absent after failure, an earlier file remains intact, and an
   occupied destination rejects atomic publication.
+- At the native sync boundary, the destination directory is empty. Publication
+  uses the synced inode, a sync failure discards the stage, and a symlink
+  created by another writer before publication stays in place.
 - Real `OsFs` extraction of flat archives plus top-level and nested symlink
   escape attempts against a host directory. A hard-linked destination rejects
   replacement before mutation on `OsFs`.
