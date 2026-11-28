@@ -455,6 +455,66 @@ fn check_links(db: Tzdb) -> void {
     }
 }
 
+fn check_link_limit(data: Vec[Bytes]) -> void {
+    let utc = data.get(0) orelse {
+        fail("missing UTC bytes for link limit")
+        return
+    }
+    let one = Vec[TzifInput].create()
+    one.push(TzifInput { zone: "UTC", data: utc })
+    let links = Vec[ZoneLink].with_capacity(4096)
+    let mut index = 4095
+    while index >= 0 {
+        let alias = "L" ++ fmt_i64(index)
+        let target = if index == 4095 {
+            "UTC"
+        } else {
+            "L" ++ fmt_i64(index + 1)
+        }
+        links.push(ZoneLink { alias: alias, target: target })
+        index -= 1
+    }
+    let db = compile_tzdb("link-limit-v1", one, links) catch |_| {
+        fail("maximum-length link chain rejected")
+        return
+    }
+    expect_i64(db.link_count(), 4096, "maximum link count")
+    expect_str(db.canonical_zone("L0") orelse "", "UTC",
+        "maximum-length link chain",
+    )
+    expect_str(db.canonical_zone("L4095") orelse "", "UTC",
+        "terminal maximum-length link",
+    )
+    db.destroy()
+    links.destroy()
+
+    let cycle = Vec[ZoneLink].with_capacity(4096)
+    index = 4095
+    while index >= 0 {
+        let alias = "L" ++ fmt_i64(index)
+        let target = if index == 0 {
+            "L4095"
+        } else {
+            "L" ++ fmt_i64(index - 1)
+        }
+        cycle.push(ZoneLink { alias: alias, target: target })
+        index -= 1
+    }
+    match compile_tzdb("link-cycle-v1", one, cycle) {
+        Err(error) => {
+            expect_bool(error == TzdbErr.InvalidLink, true,
+                "maximum-length link cycle",
+            )
+        },
+        Ok(value) => {
+            value.destroy()
+            fail("maximum-length link cycle accepted")
+        },
+    }
+    cycle.destroy()
+    one.destroy()
+}
+
 fn push_test_byte(output: Bytes, value: i64) -> Result[void, TzdbErr] {
     output.push_byte(value as u8) catch |_| { return Err(TzdbErr.OutOfMemory) }
     return Ok(void)
@@ -1295,6 +1355,7 @@ fn main() -> i64 {
     check_offsets(db)
     check_local_resolution(db)
     check_links(db)
+    check_link_limit(data)
     check_unsigned_posix_dst_offset()
     check_permanent_posix_dst()
     check_low_posix_boundary()
