@@ -432,7 +432,15 @@ class Z3BackendTests(unittest.TestCase):
         text = emit_smtlib2(base_vc(), include_goal_negation=True)
         self.assertIn("(set-option :print-success false)", text)
         self.assertIn("(set-option :produce-models true)", text)
-        self.assertIn("(set-option :produce-unsat-cores true)", text)
+        self.assertNotIn("(set-option :produce-unsat-cores true)", text)
+        core_text = emit_smtlib2(
+            base_vc(),
+            include_goal_negation=True,
+            request="get-unsat-core",
+        )
+        self.assertIn(
+            "(set-option :produce-unsat-cores true)", core_text
+        )
         self.assertIn("(set-logic QF_LIA)", text)
         self.assertIn("(define-fun rfc12_in_bounds", text)
         self.assertIn("(define-fun rfc12_in_slice", text)

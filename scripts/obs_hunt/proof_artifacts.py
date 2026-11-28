@@ -283,6 +283,10 @@ def _validate_origin(origin: Any, path: str) -> Mapping[str, Any]:
         _fail(path, "origin requires build_id and input_digest")
     _require_nonempty_string(origin["build_id"], f"{path}.build_id")
     _require_nonempty_string(origin["input_digest"], f"{path}.input_digest")
+    if "file_digest" in origin:
+        _require_nonempty_string(
+            origin["file_digest"], f"{path}.file_digest"
+        )
     if "operation_ids" in origin:
         operation_ids = _require_array(origin["operation_ids"], f"{path}.operation_ids")
         seen: set[str] = set()

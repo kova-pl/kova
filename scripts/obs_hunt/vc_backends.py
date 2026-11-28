@@ -8,14 +8,19 @@ stdout/stderr/exit-status tuple as untrusted solver evidence.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -259,6 +264,8 @@ def _expect_nonempty_string(value: Any, path: str) -> str:
 def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
     origin = _expect_mapping(origin, path)
 
+    if "file_digest" in origin:
+        _expect_nonempty_string(origin["file_digest"], f"{path}.file_digest")
     for key in ("operation_ids", "event_ids", "compiler_operation_ids"):
         if key not in origin:
             continue
@@ -586,12 +593,26 @@ def _check_proof_dependency_context(
             "proof dependency has a different symbol context",
             path,
         )
-    for key in ("build_id", "input_digest"):
-        if dependency.origin.get(key) != checked.origin.get(key):
+    if dependency.origin.get("build_id") != checked.origin.get("build_id"):
+        _fail(
+            "proof dependency has a different semantic origin",
+            path,
+        )
+    checked_file_digest = checked.origin.get("file_digest")
+    dependency_file_digest = dependency.origin.get("file_digest")
+    if checked_file_digest is not None or dependency_file_digest is not None:
+        if checked_file_digest != dependency_file_digest:
             _fail(
                 "proof dependency has a different semantic origin",
                 path,
             )
+    elif dependency.origin.get("input_digest") != checked.origin.get(
+        "input_digest"
+    ):
+        _fail(
+            "proof dependency has a different semantic origin",
+            path,
+        )
     if dependency.goal != premise.expr:
         _fail(
             "proof dependency does not bind the exact premise expression",
@@ -1085,7 +1106,8 @@ def emit_smtlib2(
     ``request`` must be ``None``, ``"get-model"``, or ``"get-unsat-core"``.
     The caller only appends a model/core request after observing the matching
     satisfiability result, so an ``(error ...)`` response can never be hidden
-    behind an apparently successful ``sat``/``unsat`` line.
+    behind an apparently successful ``sat``/``unsat`` line. Unsat-core
+    production is enabled only for the dedicated core query.
     """
 
     checked = _as_validated_vc(vc)
@@ -1113,13 +1135,14 @@ def emit_smtlib2(
         f"; vc_id={json.dumps(checked.id)} scope={checked.scope}",
         "(set-option :print-success false)",
         "(set-option :produce-models true)",
-        "(set-option :produce-unsat-cores true)",
         "(set-logic QF_LIA)",
         "(define-fun rfc12_in_bounds ((i Int) (len Int)) Bool",
         "  (and (<= 0 i) (< i len)))",
         "(define-fun rfc12_in_slice ((lo Int) (hi Int) (len Int)) Bool",
         "  (and (<= 0 lo) (<= lo hi) (<= hi len)))",
     ]
+    if request == "get-unsat-core":
+        lines.insert(4, "(set-option :produce-unsat-cores true)")
 
     for name, sort in checked.symbols.items():
         lines.append(f"(declare-const {symbol_map[name]} {sort})")
@@ -1400,6 +1423,41 @@ def _infer_z3_request(smtlib2: str) -> str | None:
     return None
 
 
+def _resolve_z3_executable(z3_path: str | None) -> str | None:
+    return z3_path or os.environ.get("RFC12_Z3") or _default_z3_path()
+
+
+def _classify_z3_output(
+    stdout: str,
+    stderr: str,
+    returncode: int | None,
+    expected_request: str | None,
+) -> tuple[str, str]:
+    combined = stdout + "\n" + stderr
+    errors = _extract_smt_errors(combined)
+    unsupported = re.search(
+        r"(?m)^[ \t]*unsupported[ \t]*$", combined
+    ) is not None
+
+    if errors:
+        return "error", "Z3 emitted an SMT (error ...) response"
+    if returncode != 0:
+        return "error", f"Z3 exited with status {returncode}"
+    if unsupported:
+        if stdout.strip() == "unsupported" and not stderr.strip():
+            return "unsupported", "Z3 reported an unsupported operation"
+        return "unknown", "Z3 emitted unsupported together with another response"
+    if stderr.strip():
+        return "unknown", "Z3 wrote unrecognized data to stderr"
+    try:
+        status, _payload = _validate_z3_response(
+            stdout, expected_request
+        )
+    except (SolverOutputError, RecursionError) as exc:
+        return "unknown", f"malformed Z3 response: {exc}"
+    return status, f"Z3 returned {status}"
+
+
 def _validate_z3_response(
     stdout: str,
     request: str | None,
@@ -1482,7 +1540,7 @@ def run_z3(
 ) -> SolverRun:
     """Run one complete SMT-LIB2 script through the direct Z3 CLI."""
 
-    executable = z3_path or os.environ.get("RFC12_Z3") or _default_z3_path()
+    executable = _resolve_z3_executable(z3_path)
     if not executable:
         raise SolverUnavailableError("no z3 executable was found")
     if request not in {None, "get-model", "get-unsat-core"}:
@@ -1532,38 +1590,13 @@ def run_z3(
     elapsed_ms = (time.monotonic() - started) * 1000.0
     stdout = completed.stdout or ""
     stderr = completed.stderr or ""
-    combined = stdout + "\n" + stderr
-    errors = _extract_smt_errors(combined)
-    unsupported = re.search(
-        r"(?m)^[ \t]*unsupported[ \t]*$", combined
-    ) is not None
-
-    if errors:
-        status = "error"
-        reason = "Z3 emitted an SMT (error ...) response"
-    elif completed.returncode != 0:
-        status = "error"
-        reason = f"Z3 exited with status {completed.returncode}"
-    elif unsupported:
-        if stdout.strip() == "unsupported" and not stderr.strip():
-            status = "unsupported"
-            reason = "Z3 reported an unsupported operation"
-        else:
-            status = "unknown"
-            reason = "Z3 emitted unsupported together with another response"
-    elif stderr.strip():
-        status = "unknown"
-        reason = "Z3 wrote unrecognized data to stderr"
-    else:
-        try:
-            status, _payload = _validate_z3_response(
-                stdout, expected_request
-            )
-        except (SolverOutputError, RecursionError) as exc:
-            status = "unknown"
-            reason = f"malformed Z3 response: {exc}"
-        else:
-            reason = f"Z3 returned {status}"
+    errors = _extract_smt_errors(stdout + "\n" + stderr)
+    status, reason = _classify_z3_output(
+        stdout,
+        stderr,
+        completed.returncode,
+        expected_request,
+    )
 
     return SolverRun(
         status=status,
@@ -1579,6 +1612,636 @@ def run_z3(
 
 run_z3_cli = run_z3
 run_smt_query = run_z3
+
+
+_SAFE_PERSISTENT_OPTIONS = frozenset(
+    {
+        ("print-success", "false"),
+        ("produce-models", "true"),
+    }
+)
+_SAFE_PERSISTENT_OPTION_RE = re.compile(
+    r"^\s*\(set-option\s+:(print-success|produce-models)\s+"
+    r"(false|true)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _requires_fresh_z3_context(
+    smtlib2: str,
+    expected_request: str | None,
+) -> bool:
+    """Return whether a script contains state Z3 does not clear on reset.
+
+    Z3 preserves several global options, including
+    ``:produce-unsat-cores``, across ``(reset)``. Running such scripts in a
+    disposable process is the only way to prevent the option from changing the
+    cost or semantics of later verification conditions.
+    """
+
+    if expected_request == "get-unsat-core":
+        return True
+    for line in smtlib2.splitlines():
+        if "set-option" not in line:
+            continue
+        match = _SAFE_PERSISTENT_OPTION_RE.fullmatch(line)
+        if match is None:
+            return True
+        if (
+            match.group(1).lower(),
+            match.group(2).lower(),
+        ) not in _SAFE_PERSISTENT_OPTIONS:
+            return True
+    return False
+
+
+class PersistentZ3Worker:
+    """A reusable ``z3 -in -smt2`` process with query-boundary isolation.
+
+    Every query is preceded by ``(reset)`` and an internal readiness marker.
+    Output produced by the reset/setup protocol is discarded, while the exact
+    stdout/stderr of the requested SMT script is returned for artifact capture.
+    A dead, timed-out, crashed, or EOF-terminated process is retired and a
+    fresh one is spawned by the next query.
+    """
+
+    def __init__(self, z3_path: str | None = None) -> None:
+        self.z3_path = _resolve_z3_executable(z3_path)
+        self._process: subprocess.Popen[bytes] | None = None
+        self._events: queue.Queue[tuple[str, str | None]] | None = None
+        self._readers: list[threading.Thread] = []
+        self._stop_event: threading.Event | None = None
+        self._stderr_drain_request: threading.Event | None = None
+        self._closed = False
+        self._generation = 0
+        self._queries = 0
+
+    @property
+    def pid(self) -> int | None:
+        process = self._process
+        if process is None or process.poll() is not None:
+            return None
+        return process.pid
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def query_count(self) -> int:
+        return self._queries
+
+    def __enter__(self) -> "PersistentZ3Worker":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._closed = True
+        self._retire_process()
+
+    def _spawn(self) -> None:
+        executable = self.z3_path
+        if not executable:
+            raise SolverUnavailableError("no z3 executable was found")
+        self._retire_process()
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            kwargs["start_new_session"] = True
+        process = subprocess.Popen(
+            [executable, "-smt2", "-in"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            **kwargs,
+        )
+        events: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        stop_event = threading.Event()
+        stderr_drain_request = threading.Event()
+        readers = [
+            threading.Thread(
+                target=self._pump_stream,
+                args=(process.stdout.fileno(), "stdout", events, stop_event),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._pump_stream,
+                args=(
+                    process.stderr.fileno(),
+                    "stderr",
+                    events,
+                    stop_event,
+                    stderr_drain_request,
+                ),
+                daemon=True,
+            ),
+        ]
+        for reader in readers:
+            reader.start()
+        self._process = process
+        self._events = events
+        self._readers = readers
+        self._stop_event = stop_event
+        self._stderr_drain_request = stderr_drain_request
+        self._generation += 1
+
+    @staticmethod
+    def _pump_stream(
+        fd: int,
+        kind: str,
+        events: queue.Queue[tuple[str, str | None]],
+        stop_event: threading.Event,
+        drain_request: threading.Event | None = None,
+    ) -> None:
+        try:
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            pass
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
+
+        def emit_pending() -> None:
+            nonlocal pending
+            if pending:
+                events.put((kind, pending))
+                pending = ""
+
+        def request_is_due() -> None:
+            if drain_request is None or not drain_request.is_set():
+                return
+            emit_pending()
+            events.put(("drain", kind))
+            drain_request.clear()
+
+        try:
+            while not stop_event.is_set():
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    request_is_due()
+                    stop_event.wait(0.01)
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                pending += decoder.decode(chunk)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    events.put((kind, line + "\n"))
+        finally:
+            pending += decoder.decode(b"", final=True)
+            emit_pending()
+            if drain_request is not None and drain_request.is_set():
+                events.put(("drain", kind))
+                drain_request.clear()
+            events.put(("eof", kind))
+
+    @staticmethod
+    def _signal_process_group(
+        process: subprocess.Popen[bytes],
+        sig: signal.Signals,
+    ) -> None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                process.send_signal(sig)
+            except OSError:
+                pass
+
+    def _retire_process(self) -> None:
+        process = self._process
+        readers = self._readers
+        stop_event = self._stop_event
+        self._process = None
+        self._events = None
+        self._readers = []
+        self._stop_event = None
+        self._stderr_drain_request = None
+        if process is None:
+            return
+
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        self._signal_process_group(process, signal.SIGTERM)
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self._signal_process_group(process, signal.SIGKILL)
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        join_deadline = time.monotonic() + 0.25
+        for reader in readers:
+            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        if stop_event is not None and any(
+            reader.is_alive() for reader in readers
+        ):
+            stop_event.set()
+            join_deadline = time.monotonic() + 0.5
+            for reader in readers:
+                reader.join(
+                    timeout=max(0.0, join_deadline - time.monotonic())
+                )
+        for stream in (process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _drain_events(
+        events: queue.Queue[tuple[str, str | None]],
+        *,
+        ready_seen: bool,
+        stdout_parts: list[str],
+        stderr_parts: list[str],
+        ready_marker: str,
+        end_marker: str,
+    ) -> None:
+        while True:
+            try:
+                kind, line = events.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "drain":
+                continue
+            if kind == "eof" or line is None:
+                continue
+            if kind == "stderr":
+                if ready_seen:
+                    stderr_parts.append(line)
+                continue
+            if not ready_seen:
+                if line.rstrip("\r\n") == ready_marker:
+                    ready_seen = True
+                continue
+            if line.rstrip("\r\n") == end_marker:
+                continue
+            stdout_parts.append(line)
+
+    @staticmethod
+    def _write_wire(
+        fd: int,
+        payload: bytes,
+        deadline: float,
+    ) -> tuple[str, str | None]:
+        try:
+            os.set_blocking(fd, False)
+        except (AttributeError, OSError):
+            pass
+        view = memoryview(payload)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None
+            try:
+                written = os.write(fd, view[:65536])
+            except BlockingIOError:
+                time.sleep(min(0.005, remaining))
+                continue
+            except (BrokenPipeError, OSError) as exc:
+                return "error", str(exc)
+            if written <= 0:
+                return "error", "Z3 closed stdin before accepting the query"
+            view = view[written:]
+        return "ok", None
+
+    def query(
+        self,
+        smtlib2: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        request: str | None = None,
+    ) -> SolverRun:
+        """Run one SMT-LIB2 script, preserving its complete authentic output."""
+
+        if self._closed:
+            raise RuntimeError("persistent Z3 worker is closed")
+        if request not in {None, "get-model", "get-unsat-core"}:
+            raise ValueError(f"unsupported SMT request {request!r}")
+        expected_request = request or _infer_z3_request(smtlib2)
+        self._queries += 1
+        if _requires_fresh_z3_context(smtlib2, expected_request):
+            return run_z3(
+                smtlib2,
+                z3_path=self.z3_path,
+                timeout=timeout,
+                request=request,
+            )
+
+        started = time.monotonic()
+        deadline = started + (timeout if timeout > 0 else 0.000001)
+        if self._process is None or self._process.poll() is not None:
+            self._retire_process()
+            try:
+                self._spawn()
+            except Exception as exc:
+                return SolverRun(
+                    status="error",
+                    stdout="",
+                    stderr=str(exc),
+                    exit_code=None,
+                    timed_out=False,
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    errors=(str(exc),),
+                    reason=f"failed to execute Z3: {exc}",
+                )
+
+        process = self._process
+        events = self._events
+        drain_request = self._stderr_drain_request
+        assert process is not None and process.stdin is not None
+        assert events is not None and drain_request is not None
+
+        ready_marker = f"rfc12-ready-{uuid.uuid4().hex}"
+        end_marker = f"rfc12-end-{uuid.uuid4().hex}"
+        script = smtlib2 if smtlib2.endswith("\n") else smtlib2 + "\n"
+        setup_wire = (
+            "(reset)\n"
+            "(set-option :print-success false)\n"
+            "(set-option :produce-models false)\n"
+            f"(echo {json.dumps(ready_marker)})\n"
+        )
+        query_wire = script + f"(echo {json.dumps(end_marker)})\n"
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
+        setup_stdout_parts: list[str] = []
+        setup_stderr_parts: list[str] = []
+        ready_seen = False
+        end_seen = False
+        stderr_drained = False
+        stderr_eof = False
+        timed_out = False
+        setup_failed = False
+
+        def failed_write_result(
+            write_status: str,
+            write_error: str | None,
+        ) -> SolverRun:
+            self._retire_process()
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self._drain_events(
+                events,
+                ready_seen=ready_seen,
+                stdout_parts=stdout_parts,
+                stderr_parts=stderr_parts,
+                ready_marker=ready_marker,
+                end_marker=end_marker,
+            )
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+            errors = _extract_smt_errors(stdout + "\n" + stderr)
+            if write_status == "timeout":
+                return SolverRun(
+                    status="error" if errors else "unknown",
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=None,
+                    timed_out=True,
+                    elapsed_ms=elapsed_ms,
+                    errors=errors,
+                    reason="Z3 timed out",
+                )
+            error_text = write_error or "failed to write to Z3"
+            return SolverRun(
+                status="error",
+                stdout=stdout,
+                stderr=stderr or error_text,
+                exit_code=None,
+                timed_out=False,
+                elapsed_ms=elapsed_ms,
+                errors=(error_text,),
+                reason=f"failed to write to Z3: {error_text}",
+            )
+
+        write_status, write_error = self._write_wire(
+            process.stdin.fileno(),
+            setup_wire.encode("utf-8"),
+            deadline,
+        )
+        if write_status != "ok":
+            return failed_write_result(write_status, write_error)
+
+        while not (ready_seen and (stderr_drained or stderr_eof)):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                kind, line = events.get(timeout=remaining)
+            except queue.Empty:
+                timed_out = True
+                break
+            if kind == "drain":
+                if line == "stderr":
+                    stderr_drained = True
+                continue
+            if kind == "eof":
+                if line == "stderr":
+                    stderr_eof = True
+                    continue
+                if line == "stdout":
+                    break
+                continue
+            assert line is not None
+            if kind == "stderr":
+                setup_stderr_parts.append(line)
+                continue
+            if line.rstrip("\r\n") == ready_marker:
+                ready_seen = True
+                if not stderr_eof:
+                    drain_request.set()
+                continue
+            setup_stdout_parts.append(line)
+
+        if ready_seen:
+            setup_text = "".join(setup_stdout_parts)
+            setup_failed = bool(
+                _extract_smt_errors(setup_text)
+                or re.search(
+                    r"(?m)^[ \t]*unsupported[ \t]*$",
+                    setup_text,
+                )
+                or "".join(setup_stderr_parts).strip()
+            )
+
+        if not (setup_failed or timed_out or not ready_seen):
+            stderr_drained = False
+            write_status, write_error = self._write_wire(
+                process.stdin.fileno(),
+                query_wire.encode("utf-8"),
+                deadline,
+            )
+            if write_status != "ok":
+                return failed_write_result(write_status, write_error)
+
+            while not (
+                end_seen and (stderr_drained or stderr_eof)
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    kind, line = events.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if kind == "drain":
+                    if line == "stderr":
+                        stderr_drained = True
+                    continue
+                if kind == "eof":
+                    if line == "stderr":
+                        stderr_eof = True
+                        continue
+                    if line == "stdout":
+                        break
+                    continue
+                assert line is not None
+                if kind == "stderr":
+                    stderr_parts.append(line)
+                    continue
+                if line.rstrip("\r\n") == end_marker:
+                    end_seen = True
+                    if not stderr_eof:
+                        drain_request.set()
+                    continue
+                stdout_parts.append(line)
+
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        exit_code = process.poll()
+        if setup_failed or timed_out or not end_seen:
+            self._retire_process()
+            self._drain_events(
+                events,
+                ready_seen=ready_seen,
+                stdout_parts=stdout_parts,
+                stderr_parts=stderr_parts,
+                ready_marker=ready_marker,
+                end_marker=end_marker,
+            )
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+            if setup_failed:
+                stdout = "".join(setup_stdout_parts) + stdout
+                stderr = (
+                    "".join(setup_stderr_parts)
+                    + stderr
+                    or "Z3 failed while resetting the query context"
+                )
+            errors = _extract_smt_errors(stdout + "\n" + stderr)
+            if timed_out:
+                return SolverRun(
+                    status="error" if errors else "unknown",
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=None,
+                    timed_out=True,
+                    elapsed_ms=elapsed_ms,
+                    errors=errors,
+                    reason="Z3 timed out",
+                )
+            if setup_failed:
+                return SolverRun(
+                    status="error",
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=exit_code,
+                    timed_out=False,
+                    elapsed_ms=elapsed_ms,
+                    errors=errors,
+                    reason="Z3 failed while resetting the query context",
+                )
+            if not stderr:
+                stderr = (
+                    "Z3 closed stdin/stdout before completing the query"
+                )
+            status, reason = _classify_z3_output(
+                stdout,
+                stderr,
+                exit_code,
+                expected_request,
+            )
+            if exit_code is None and not errors:
+                status = "error"
+                reason = "Z3 closed stdin/stdout before completing the query"
+            return SolverRun(
+                status=status,
+                stdout=stdout,
+                stderr=stderr,
+                exit_code=exit_code,
+                timed_out=False,
+                elapsed_ms=elapsed_ms,
+                errors=errors,
+                reason=reason,
+            )
+
+        self._drain_events(
+            events,
+            ready_seen=True,
+            stdout_parts=stdout_parts,
+            stderr_parts=stderr_parts,
+            ready_marker=ready_marker,
+            end_marker=end_marker,
+        )
+        stdout = "".join(stdout_parts)
+        stderr = "".join(stderr_parts)
+        errors = _extract_smt_errors(stdout + "\n" + stderr)
+        if exit_code is not None:
+            self._retire_process()
+        else:
+            exit_code = 0
+        status, reason = _classify_z3_output(
+            stdout,
+            stderr,
+            exit_code,
+            expected_request,
+        )
+        return SolverRun(
+            status=status,
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=exit_code,
+            timed_out=False,
+            elapsed_ms=elapsed_ms,
+            errors=errors,
+            reason=reason,
+        )
+
+    run = query
+    run_query = query
 
 
 def _default_z3_path() -> str | None:
@@ -2154,12 +2817,14 @@ class _SolverSession:
         store: _ArtifactStore,
         z3_info: Mapping[str, Any],
         timeout: float,
+        z3_worker: Any | None = None,
     ) -> None:
         self.vc = vc
         self.store = store
         self.z3_info = z3_info
         self.z3_path = str(z3_info["path"])
         self.timeout = timeout
+        self.z3_worker = z3_worker
         self.phase_summaries: dict[str, dict[str, Any]] = {}
 
     def query(
@@ -2177,12 +2842,19 @@ class _SolverSession:
             request=request,
         )
         query_path = self.store.record_query(label, script)
-        run = run_z3(
-            script,
-            z3_path=self.z3_path,
-            timeout=self.timeout,
-            request=request,
-        )
+        if self.z3_worker is None:
+            run = run_z3(
+                script,
+                z3_path=self.z3_path,
+                timeout=self.timeout,
+                request=request,
+            )
+        else:
+            run = self.z3_worker.query(
+                script,
+                timeout=self.timeout,
+                request=request,
+            )
         self.store.record_run(
             label,
             run,
@@ -2491,6 +3163,7 @@ def check_vc(
     fallback_vc_id: str | None = None,
     proof_registry: Mapping[str, Any] | None = None,
     publish_result: bool = True,
+    z3_worker: Any | None = None,
 ) -> dict[str, Any]:
     """Type-check and check one VCV1 using the direct Z3 CLI backend.
 
@@ -2577,7 +3250,13 @@ def check_vc(
             checked, store, "error", reason, evidence, tool_map
         )
 
-    session = _SolverSession(checked, store, z3_info, timeout)
+    session = _SolverSession(
+        checked,
+        store,
+        z3_info,
+        timeout,
+        z3_worker=z3_worker,
+    )
     all_premises = tuple(range(len(checked.premises)))
 
     feasibility = session.query(

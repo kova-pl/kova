@@ -36,6 +36,73 @@ def _digest(data):
     return sha256(data).hexdigest()
 
 
+_FUNCTION_LOCATION_KEYS = frozenset(
+    {
+        "file",
+        "span",
+        "while_spans",
+        "unsafe_spans",
+        "extern_spans",
+    }
+)
+
+
+def _strip_function_locations(value):
+    if isinstance(value, dict):
+        return {
+            key: _strip_function_locations(child)
+            for key, child in value.items()
+            if key not in _FUNCTION_LOCATION_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_function_locations(item) for item in value]
+    return value
+
+
+def function_input_digest(source, function, report=None):
+    """Hash one function's source and location-independent analysis facts."""
+
+    if isinstance(source, str):
+        source = source.encode("utf-8")
+    span = function.get("span") or {}
+    start = span.get("offset")
+    end = span.get("end_offset")
+    if (
+        type(start) is int
+        and type(end) is int
+        and 0 <= start <= end <= len(source)
+    ):
+        function_source = source[start:end]
+    else:
+        function_source = b""
+    semantic = {
+        key: value
+        for key, value in function.items()
+        if key not in {"file", "span"}
+    }
+    payload = {
+        "domain": "keel-rfc12-function-input-v1",
+        "function": _strip_function_locations(semantic),
+        "source_sha256": _digest(function_source),
+    }
+    if report is not None:
+        payload["global"] = _strip_function_locations(
+            {
+                key: value
+                for key, value in report.items()
+                if key not in {"sources", "functions"}
+            }
+        )
+    return _digest(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+    )
+
+
 def invoke_compiler(source, keelc=None):
     """Return the actual analysis export produced by keelc check."""
     compiler = keelc or os.environ.get("KEELC", DEFAULT_KEELC)
@@ -331,6 +398,7 @@ class _Function:
         self.file = file
         self.build_id = build_id
         self.output = output
+        self.input_digest = function_input_digest(source, function, report)
         self.symbols = {}
         self.semantics = []
         self.preconditions = []
@@ -430,7 +498,8 @@ class _Function:
     def origin(self, path, span):
         return {
             "build_id": self.build_id,
-            "input_digest": self.file["content_sha256"],
+            "input_digest": self.input_digest,
+            "file_digest": self.file["content_sha256"],
             "operation_ids": [self.operation_id(path)],
             "source": span,
         }
