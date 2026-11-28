@@ -1,0 +1,300 @@
+//! Window- and quota-bounded RFC 1951 fixed-block emission.
+
+package std.compress.bounded_stream.deflate_stream
+
+import std.bytes.{ByteBuffer}
+import std.encoding.{ByteString}
+
+const BOUNDED_ENCODE_MAX_WINDOW: i64 = 32768
+const BOUNDED_ENCODE_MAX_MATCH: i64 = 258
+const BOUNDED_ENCODE_HASH_SIZE: i64 = 4096
+
+struct BoundedFixedCode {
+    code: i64,
+    width: i64,
+}
+
+struct BoundedLengthCode {
+    symbol: i64,
+    extra_bits: i64,
+    extra_value: i64,
+}
+
+struct BoundedEmitWriter {
+    output: ByteBuffer,
+    limit: i64,
+    bits: u64,
+    count: i64,
+}
+
+fn bounded_emit_reverse_bits(value: u64, width: i64) -> u64 {
+    let mut source = value
+    let mut result: u64 = 0
+    let mut index = 0
+    while index < width {
+        result = (result << 1) | (source & 1)
+        source >>= 1
+        index += 1
+    }
+    return result
+}
+
+fn bounded_emit_fixed_literal(symbol: i64)
+-> Result[BoundedFixedCode, BoundedError] {
+    if symbol >= 0 && symbol <= 143 {
+        return Ok(BoundedFixedCode { code: 48 + symbol, width: 8 })
+    }
+    if symbol >= 144 && symbol <= 255 {
+        return Ok(BoundedFixedCode { code: 400 + symbol - 144, width: 9 })
+    }
+    if symbol >= 256 && symbol <= 279 {
+        return Ok(BoundedFixedCode { code: symbol - 256, width: 7 })
+    }
+    if symbol >= 280 && symbol <= 287 {
+        return Ok(BoundedFixedCode { code: 192 + symbol - 280, width: 8 })
+    }
+    return Err(BoundedError.InvalidArgument)
+}
+
+fn bounded_emit_fixed_distance(symbol: i64)
+-> Result[BoundedFixedCode, BoundedError] {
+    if symbol < 0 || symbol > 29 {
+        return Err(BoundedError.InvalidArgument)
+    }
+    return Ok(BoundedFixedCode { code: symbol, width: 5 })
+}
+
+fn bounded_emit_encoded_length(length: i64)
+-> Result[BoundedLengthCode, BoundedError] {
+    if length < 3 || length > BOUNDED_ENCODE_MAX_MATCH {
+        return Err(BoundedError.InvalidArgument)
+    }
+    if length <= 10 {
+        return Ok(BoundedLengthCode {
+            symbol: 257 + length - 3,
+            extra_bits: 0,
+            extra_value: 0,
+        })
+    }
+    if length <= 18 {
+        return Ok(BoundedLengthCode {
+            symbol: 265 + (length - 11) / 2,
+            extra_bits: 1,
+            extra_value: (length - 11) % 2,
+        })
+    }
+    if length <= 34 {
+        return Ok(BoundedLengthCode {
+            symbol: 269 + (length - 19) / 4,
+            extra_bits: 2,
+            extra_value: (length - 19) % 4,
+        })
+    }
+    if length <= 66 {
+        return Ok(BoundedLengthCode {
+            symbol: 273 + (length - 35) / 8,
+            extra_bits: 3,
+            extra_value: (length - 35) % 8,
+        })
+    }
+    if length <= 130 {
+        return Ok(BoundedLengthCode {
+            symbol: 277 + (length - 67) / 16,
+            extra_bits: 4,
+            extra_value: (length - 67) % 16,
+        })
+    }
+    if length <= 257 {
+        return Ok(BoundedLengthCode {
+            symbol: 281 + (length - 131) / 32,
+            extra_bits: 5,
+            extra_value: (length - 131) % 32,
+        })
+    }
+    return Ok(BoundedLengthCode {
+        symbol: 285,
+        extra_bits: 0,
+        extra_value: 0,
+    })
+}
+
+fn bounded_emit_encoded_distance(distance: i64)
+-> Result[BoundedLengthCode, BoundedError] {
+    if distance < 1 || distance > BOUNDED_ENCODE_MAX_WINDOW {
+        return Err(BoundedError.InvalidArgument)
+    }
+    if distance <= 4 {
+        return Ok(BoundedLengthCode {
+            symbol: distance - 1,
+            extra_bits: 0,
+            extra_value: 0,
+        })
+    }
+    let mut code = 4
+    let mut base = 5
+    let mut width = 1
+    while code < 30 {
+        let span = (1 as i64) << width
+        if distance < base + span {
+            return Ok(BoundedLengthCode {
+                symbol: code,
+                extra_bits: width,
+                extra_value: distance - base,
+            })
+        }
+        base += span
+        code += 1
+        if code % 2 == 0 {
+            width += 1
+        }
+    }
+    return Err(BoundedError.InvalidArgument)
+}
+
+fn bounded_emit_hash(input: ByteString, index: i64) -> i64 {
+    let first = (input.at(index) orelse 0) as i64
+    let second = (input.at(index + 1) orelse 0) as i64
+    let third = (input.at(index + 2) orelse 0) as i64
+    return (((first * 251 + second) * 251 + third) &
+        (BOUNDED_ENCODE_HASH_SIZE - 1))
+}
+
+impl BoundedEmitWriter {
+    fn create(output: ByteBuffer, limit: i64) -> BoundedEmitWriter {
+        return BoundedEmitWriter {
+            output: output,
+            limit: limit,
+            bits: 0,
+            count: 0,
+        }
+    }
+
+    fn push_byte(mut self, byte: u8)
+    -> Result[void, BoundedError] {
+        if self.output.len() >= self.limit {
+            return Err(BoundedError.CompressedLimitExceeded)
+        }
+        self.output.push_byte(byte) catch |_| {
+            return Err(BoundedError.AllocationFailed)
+        }
+        return Ok(void)
+    }
+
+    fn write_bits(mut self, value: u64, width: i64)
+    -> Result[void, BoundedError] {
+        if width < 0 || width > 32 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if width == 0 {
+            return Ok(void)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        self.bits |= (value & mask) << (self.count as u64)
+        self.count += width
+        while self.count >= 8 {
+            try self.push_byte((self.bits & 255) as u8)
+            self.bits >>= 8
+            self.count -= 8
+        }
+        return Ok(void)
+    }
+
+    fn write_code(mut self, code: BoundedFixedCode)
+    -> Result[void, BoundedError] {
+        let reversed = bounded_emit_reverse_bits(code.code as u64, code.width)
+        return self.write_bits(reversed, code.width)
+    }
+
+    fn finish(mut self)
+    -> Result[void, BoundedError] {
+        let padding = (8 - self.count % 8) % 8
+        if padding != 0 {
+            try self.write_bits(0, padding)
+        }
+        return Ok(void)
+    }
+}
+
+// Emit one final fixed-Huffman block. Match distances never exceed `window`,
+// and `limit` is checked before every output byte reaches the caller's buffer.
+pub fn bounded_emit_fixed(
+    input: ByteString,
+    output: ByteBuffer,
+    window: i64,
+    limit: i64,
+) -> Result[void, BoundedError] {
+    if window < 0 || window > BOUNDED_ENCODE_MAX_WINDOW || limit < 0 {
+        return Err(BoundedError.InvalidArgument)
+    }
+    let mut writer = BoundedEmitWriter.create(output, limit)
+    try writer.write_bits(1, 1)
+    try writer.write_bits(1, 2)
+    let mut head: [4096]i64 = [0; 4096]
+    let size = input.len()
+    let mut position = 0
+    while position < size {
+        let mut best_length = 0
+        let mut best_distance = 0
+        if window > 0 && position + 2 < size {
+            let hash = bounded_emit_hash(input, position)
+            let entry = head[hash]
+            if entry != 0 {
+                let candidate = entry - 1
+                let candidate_distance = position - candidate
+                if candidate_distance > 0 &&
+                candidate_distance <= window {
+                    let match_limit = if BOUNDED_ENCODE_MAX_MATCH < size - position {
+                        BOUNDED_ENCODE_MAX_MATCH
+                    } else {
+                        size - position
+                    }
+                    let mut matched = 0
+                    while matched < match_limit &&
+                    input.at(position + matched) == input.at(candidate + matched) {
+                        matched += 1
+                    }
+                    if matched >= 3 {
+                        best_length = matched
+                        best_distance = candidate_distance
+                    }
+                }
+            }
+        }
+        let mut advance = 1
+        if best_length >= 3 {
+            let length_code = try bounded_emit_encoded_length(best_length)
+            try writer.write_code(try bounded_emit_fixed_literal(length_code.symbol))
+            if length_code.extra_bits > 0 {
+                try writer.write_bits(
+                    length_code.extra_value as u64,
+                    length_code.extra_bits,
+                )
+            }
+            let distance_code = try bounded_emit_encoded_distance(best_distance)
+            try writer.write_code(try bounded_emit_fixed_distance(distance_code.symbol))
+            if distance_code.extra_bits > 0 {
+                try writer.write_bits(
+                    distance_code.extra_value as u64,
+                    distance_code.extra_bits,
+                )
+            }
+            advance = best_length
+        } else {
+            let value = (input.at(position) orelse {
+                return Err(BoundedError.Truncated)
+            }) as i64
+            try writer.write_code(try bounded_emit_fixed_literal(value))
+        }
+
+        let end = position + advance
+        while position < end {
+            if position + 2 < size {
+                let hash = bounded_emit_hash(input, position)
+                head[hash] = position + 1
+            }
+            position += 1
+        }
+    }
+    try writer.write_code(try bounded_emit_fixed_literal(256))
+    return writer.finish()
+}
