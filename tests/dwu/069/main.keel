@@ -1248,6 +1248,65 @@ fn check_sync_dir_snapshot_failure() -> void {
     expect_void(after.close_dir(expect_dir(after.open_dir(PathView.posix("child")))))
 }
 
+fn setup_sync_dir_scratch_boundary(arena: ArenaMgr) -> (SimFs, Dir) {
+    with (mem: arena) {
+        let fs = expect_sim(SimFs.create_with_issuer(8147, FsCapabilities.read_write(), 44))
+        expect_void(fs.create_dir(PathView.posix("src")))
+        expect_void(fs.create_dir(PathView.posix("src/long-child-directory-name")))
+        expect_void(fs.flush())
+        expect_void(fs.create_dir(PathView.posix("added")))
+        expect_void(fs.rename(PathView.posix("src"), PathView.posix("dst")))
+        return (fs, expect_dir(fs.open_dir(PathView.posix("."))))
+    }
+}
+
+fn run_sync_dir_scratch_boundary(budget: i64, fits: bool) -> i64 {
+    let arena = ArenaMgr.create(budget)
+    defer arena.destroy()
+    let (fs, root) = setup_sync_dir_scratch_boundary(arena)
+    assert_eq(fs.pending_metadata_count(), 2)
+
+    let caller = ArenaMgr.create(65536)
+    with (mem: caller) {
+        if fits {
+            expect_void(fs.sync_dir(root))
+        } else {
+            expect_error(fs.sync_dir(root), FsError.LimitExceeded)
+        }
+    }
+    caller.destroy()
+
+    let replay = expect_sim(fs.crash_and_replay(8147, fs.current_step(), 0))
+    defer replay.destroy()
+    if fits {
+        assert_eq(fs.pending_metadata_count(), 0)
+        expect_void(replay.close_dir(expect_dir(replay.open_dir(PathView.posix("added")))))
+        expect_void(replay.close_dir(expect_dir(
+            replay.open_dir(PathView.posix("dst/long-child-directory-name")),
+        )))
+        expect_error(replay.open_dir(PathView.posix("src")), FsError.NotFound)
+    } else {
+        assert_eq(fs.pending_metadata_count(), 2)
+        expect_error(replay.open_dir(PathView.posix("added")), FsError.NotFound)
+        expect_error(replay.open_dir(PathView.posix("dst")), FsError.NotFound)
+        expect_void(replay.close_dir(expect_dir(
+            replay.open_dir(PathView.posix("src/long-child-directory-name")),
+        )))
+    }
+    return arena.used()
+}
+
+fn check_sync_dir_scratch_boundary() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let used = run_sync_dir_scratch_boundary(65536, true)
+    // The final arena allocation stores the renamed descendant path.
+    // Leave room for the snapshot and earlier journal entry, then fail that copy.
+    let _ = run_sync_dir_scratch_boundary(used - 1, false)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+}
+
 fn check_flush_snapshot_failure() -> void {
     let fs = expect_sim(SimFs.create(8144))
     defer fs.destroy()
@@ -1294,6 +1353,7 @@ fn main() -> i64 {
     check_create_snapshot_failure()
     check_sync_file_snapshot_failure()
     check_sync_dir_snapshot_failure()
+    check_sync_dir_scratch_boundary()
     check_flush_snapshot_failure()
     check_capabilities_and_prng()
     check_crud()
