@@ -299,10 +299,17 @@ class LockedPackage:
     def payload(self) -> dict[str, Any]:
         """Return the canonical, signature-excluded package identity."""
 
+        dependencies = sorted(
+            self.dependencies,
+            key=lambda item: (
+                item.name,
+                SemVer.parse(item.version).sort_key,
+            ),
+        )
         return {
             "dependencies": [
                 dependency.to_mapping()
-                for dependency in self.dependencies
+                for dependency in dependencies
             ],
             "format": PACKAGE_PAYLOAD_FORMAT,
             "name": self.name,
@@ -492,8 +499,9 @@ class Lockfile:
         return result
 
     def to_mapping(self) -> dict[str, Any]:
-        result = self.body()
-        result["digest"] = self.digest
+        canonical = validate_lockfile(self, require_signatures=False)
+        result = canonical.body()
+        result["digest"] = sha256_bytes(canonical_json_bytes(result))
         return result
 
     def package(self, name: str) -> LockedPackage:
@@ -883,6 +891,20 @@ def canonicalize_payload(payload: Any) -> bytes:
         ) from error
 
 
+def canonical_signing_payload(payload: Any) -> bytes:
+    """Return the canonical signed bytes for a model value or raw payload."""
+
+    if isinstance(payload, LockedPackage):
+        return locked_package_payload_bytes(payload)
+    if isinstance(payload, PackageRecord):
+        return index_package_payload_bytes(payload)
+    if isinstance(payload, Snapshot):
+        return canonical_index_payload(payload)
+    if isinstance(payload, Lockfile):
+        return canonical_lock_payload(payload)
+    return canonicalize_payload(payload)
+
+
 # Common import aliases used by registry tooling.
 parse_lock = parse_lockfile
 serialize_lock = serialize_lockfile
@@ -905,6 +927,7 @@ __all__ = [
     "canonical_index_payload",
     "canonical_lock_payload",
     "canonical_package_payload",
+    "canonical_signing_payload",
     "canonicalize_lockfile",
     "canonicalize_payload",
     "dependency_edge_from_mapping",
