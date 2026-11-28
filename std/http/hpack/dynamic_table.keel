@@ -23,6 +23,8 @@ pub struct DynamicTable {
     size: i64,
     first: i64,
     entries: Vec[FieldBytes],
+    // A staged table borrows its oldest surviving entries from the live table.
+    borrowed_entries: i64,
 }
 
 impl DynamicTable {
@@ -34,6 +36,7 @@ impl DynamicTable {
             size: 0,
             first: 0,
             entries: Vec[FieldBytes].create(),
+            borrowed_entries: 0,
         }
     }
 
@@ -47,7 +50,11 @@ impl DynamicTable {
         let oldest = self.entries[self.first]
         self.size -= header_field_size(oldest.view())
         self.first += 1
-        oldest.destroy()
+        if self.borrowed_entries > 0 {
+            self.borrowed_entries -= 1
+        } else {
+            oldest.destroy()
+        }
     }
 
     fn trim(mut self) -> void {
@@ -67,6 +74,30 @@ impl DynamicTable {
             self.entries.pop()
         }
         self.first = 0
+    }
+
+    fn stage(self) -> Result[DynamicTable, HpackErr] {
+        let entries = self.entries.try_clone_owned() orelse { return Err(HpackErr.BufferError) }
+        return Ok(DynamicTable {
+            max_size: self.max_size,
+            limit: self.limit,
+            size: self.size,
+            first: self.first,
+            entries: entries,
+            borrowed_entries: self.len(),
+        })
+    }
+
+    fn commit(mut self, staged: DynamicTable) -> void {
+        // Release entries dropped by the staged block and transfer the rest with its vector.
+        while self.len() > staged.borrowed_entries {
+            self.evict_oldest()
+        }
+        let previous = self.entries
+        self.entries = staged.entries
+        self.first = staged.first
+        self.size = staged.size
+        previous.destroy()
     }
 
     // Index is the HPACK wire index: 62 is newest and 61 is static. Dynamic

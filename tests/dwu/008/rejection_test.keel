@@ -18,6 +18,12 @@ import std.http.hpack.{
     huffman_decode,
 }
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
 fn wire_hex(bytes: Bytes) -> String {
     return hex_encode_bytes(ByteString.from_bytes(bytes))
 }
@@ -416,6 +422,78 @@ fn check_opaque_fields(huffman: bool) -> Result[void, HpackErr] {
     return Ok(void)
 }
 
+fn check_encode_allocation_failure(fail_after: i64, force_literal: bool,
+    original: []HeaderField,
+    fields: []HeaderField,
+) -> Result[bool, HpackErr] {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+    let mut encoder = HpackEncoder.create(128, false)
+    let seed = try encoder.encode(original)
+    seed.destroy()
+    try encoder.set_max_table_size(84)
+    try encoder.set_max_table_size(112)
+
+    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { keel_rt_audit_oom_arm(fail_after) }
+    let result = if force_literal {
+        encoder.encode_with_policy(fields, HeaderIndexing.Incremental)
+    } else {
+        encoder.encode(fields)
+    }
+    unsafe { keel_rt_audit_oom_disarm() }
+    let failed = match result {
+        Err(error) => {
+            assert_eq(error == HpackErr.BufferError, true)
+            assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+            assert_eq(unsafe { keel_rt_audit_live_bytes() }, before_bytes)
+            assert_eq(unsafe { keel_rt_audit_live_handles() }, before_handles)
+            assert_eq(encoder.table_len(), 2)
+            assert_eq(encoder.table_size(), 82)
+
+            let retry = try encoder.encode(original)
+            assert_eq(wire_hex(retry), "3f353f51bfbe")
+            retry.destroy()
+            let following = try encoder.encode(original)
+            assert_eq(wire_hex(following), "bfbe")
+            following.destroy()
+            true
+        },
+        Ok(block) => {
+            assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+            assert_eq(encoder.table_len(), 2)
+            assert_eq(encoder.table_size(), 76)
+            block.destroy()
+            false
+        },
+    }
+    encoder.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, baseline_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline_handles)
+    return Ok(failed)
+}
+
+fn check_encoder_rollback(force_literal: bool) -> Result[void, HpackErr] {
+    let original: []HeaderField = [
+        HeaderField.new("x-old", "keep"),
+        HeaderField.new("x-survive", ""),
+    ]
+    // Earlier fields evict live entries and later fields can evict staged entries.
+    let fields: []HeaderField = [
+        HeaderField.new("x-large", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        HeaderField.new("x-two", "e"),
+        HeaderField.new("x-end", "f"),
+        HeaderField.new("x-end", "f"),
+    ]
+    let mut fail_after = 0
+    while try check_encode_allocation_failure(fail_after, force_literal, original, fields) {
+        fail_after += 1
+    }
+    assert_msg(fail_after > 0, "allocation failure was exercised")
+    return Ok(void)
+}
+
 fn main() {
     check_integer_rejections()
     check_huffman_rejections()
@@ -427,5 +505,8 @@ fn main() {
     check_header_list_limit() catch |_| { assert_eq(0, 1) }
     check_opaque_fields(false) catch |_| { assert_eq(0, 1) }
     check_opaque_fields(true) catch |_| { assert_eq(0, 1) }
+    check_encoder_rollback(false) catch |_| { assert_eq(0, 1) }
+    check_encoder_rollback(true) catch |_| { assert_eq(0, 1) }
+    println("encoder allocation rollback PASS")
     println("invalid-encoding corpus PASS")
 }

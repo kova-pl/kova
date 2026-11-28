@@ -66,7 +66,7 @@ impl HpackEncoder {
         return Ok(void)
     }
 
-    fn begin_block(mut self, output: Bytes) -> Result[void, HpackErr] {
+    fn write_size_updates(self, output: Bytes) -> Result[void, HpackErr] {
         if self.pending_final_size < 0 {
             return Ok(void)
         }
@@ -74,8 +74,6 @@ impl HpackEncoder {
             try encoder_append(output, try encode_table_size_update(self.pending_min_size))
         }
         try encoder_append(output, try encode_table_size_update(self.pending_final_size))
-        self.pending_min_size = -1
-        self.pending_final_size = -1
         return Ok(void)
     }
 
@@ -86,9 +84,7 @@ impl HpackEncoder {
         indexing: HeaderIndexing,
     ) -> Result[void, HpackErr] {
         let name_index = self.table.find_name_bytes(field.name) orelse 0
-        let encoded = encode_literal(field, name_index, indexing, self.huffman) catch |error| {
-            return Err(error)
-        }
+        let encoded = try encode_literal(field, name_index, indexing, self.huffman)
         try encoder_append(output, encoded)
         if indexing == HeaderIndexing.Incremental {
             try self.table.add(field)
@@ -101,52 +97,64 @@ impl HpackEncoder {
         output: Bytes,
         field: HeaderField,
     ) -> Result[void, HpackErr] {
-        let exact = self.table.find_exact_bytes(field.name, field.value)
-        if exact != None {
-            let index = exact orelse 0
-            let encoded = encode_indexed(index) catch |error| { return Err(error) }
-            return encoder_append(output, encoded)
+        let index = self.table.find_exact_bytes(field.name, field.value) orelse {
+            return self.encode_one(output, field, HeaderIndexing.Incremental)
         }
-        return self.encode_one(output, field, HeaderIndexing.Incremental)
+        return encoder_append(output, try encode_indexed(index))
+    }
+
+    fn write_fields(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[void, HpackErr] {
+        for field in fields {
+            match policy {
+                Some(indexing) => try self.encode_one(output, field, indexing),
+                None => try self.encode_indexed_or_literal(output, field),
+            }
+        }
+        return Ok(void)
+    }
+
+    fn write_block(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[void, HpackErr] {
+        try self.write_size_updates(output)
+        if fields.len == 0 || (policy != None && policy != Some(HeaderIndexing.Incremental)) {
+            return self.write_fields(output, fields, policy)
+        }
+
+        // Lookups within the block see prior insertions and evictions. The live
+        // table owns its existing entries until the entire block succeeds.
+        let mut staged = self
+        staged.table = try self.table.stage()
+        staged.write_fields(output, fields, policy) catch |error| {
+            staged.table.destroy()
+            return Err(error)
+        }
+        self.table.commit(staged.table)
+        return Ok(void)
+    }
+
+    fn encode_block(mut self, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[Bytes, HpackErr] {
+        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
+        self.write_block(output, fields, policy) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        self.pending_min_size = -1
+        self.pending_final_size = -1
+        return Ok(output)
     }
 
     // Encode a complete header block. Exact static or dynamic matches become
     // indexed fields; all other fields use incremental indexing.
     pub fn encode(mut self, fields: []HeaderField) -> Result[Bytes, HpackErr] {
-        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
-        self.begin_block(output) catch |error| {
-            output.destroy()
-            return Err(error)
-        }
-        let mut index = 0
-        while index < fields.len {
-            self.encode_indexed_or_literal(output, fields[index]) catch |error| {
-                output.destroy()
-                return Err(error)
-            }
-            index += 1
-        }
-        return Ok(output)
+        return self.encode_block(fields, None)
     }
 
     // Force one literal representation class for every field in the block.
-    pub fn encode_with_policy(mut self, fields: []HeaderField,
-        indexing: HeaderIndexing,
-    ) -> Result[Bytes, HpackErr] {
-        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
-        self.begin_block(output) catch |error| {
-            output.destroy()
-            return Err(error)
-        }
-        let mut index = 0
-        while index < fields.len {
-            self.encode_one(output, fields[index], indexing) catch |error| {
-                output.destroy()
-                return Err(error)
-            }
-            index += 1
-        }
-        return Ok(output)
+    pub fn encode_with_policy(mut self, fields: []HeaderField, indexing: HeaderIndexing)
+    -> Result[Bytes, HpackErr] {
+        return self.encode_block(fields, Some(indexing))
     }
 
     pub fn destroy(mut self) -> void {
