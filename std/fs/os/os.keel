@@ -69,6 +69,12 @@ extern "c" fn keel_confined_fs_metadata(root: i32, path: String, size: *mut u8) 
 extern "c" fn keel_confined_fs_create_dir(root: i32, path: String) -> i32
 extern "c" fn keel_confined_fs_remove(root: i32, path: String, directory: bool) -> i32
 extern "c" fn keel_confined_fs_rename(root: i32, from: String, to: String) -> i32
+extern "c" fn keel_confined_fs_create_file_atomic(
+    root: i32,
+    path: String,
+    data: *mut u8,
+    count: i64,
+) -> i32
 extern "c" fn keel_confined_fs_sync_dir(fd: i32) -> i32
 extern "c" fn keel_confined_fs_dir_stream(dir: i32) -> i64
 extern "c" fn keel_confined_fs_next(stream: i64) -> i64
@@ -680,6 +686,35 @@ impl Fs for OsFs {
             return Err(FsError.InvalidPath)
         }
         if unsafe { keel_confined_fs_rename(self.root_fd, source, target) } != 0 {
+            return Err(path_error(errno_read()))
+        }
+        return Ok(void)
+    }
+
+    pub fn create_file_atomic(self, path: PathView, data: ByteBuffer) -> Result[void, FsError] {
+        if !self.is_active() {
+            return Err(FsError.Closed)
+        }
+        if !cap_write() {
+            return Err(FsError.ReadOnly)
+        }
+        let relative = try os_normalize_path(path)
+        if self.enter() == 0 {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
+        if relative == "." {
+            return Err(FsError.AlreadyExists)
+        }
+        let status = unsafe {
+            keel_confined_fs_create_file_atomic(
+                self.root_fd,
+                relative,
+                data.as_mut_ptr(),
+                data.len(),
+            )
+        }
+        if status != 0 {
             return Err(path_error(errno_read()))
         }
         return Ok(void)

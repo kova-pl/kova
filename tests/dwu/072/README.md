@@ -37,13 +37,20 @@ dirty_files=0
   actual decoded bytes even when the declared uncompressed size is forged.
 - Entry-count ceilings, duplicate names under both overwrite policies, and
   file/directory prefix conflicts.
-- EOCD signatures in archive comments with invalid or ambiguous directories.
+- EOCD signatures in archive comments with invalid or ambiguous directories,
+  including a structurally valid directory with a nonzero disk number.
 - Local/central name, flags, method, size, and CRC mismatches; data corruption;
   Zip64 markers; unsupported compression; truncated archives; directory data.
 - Failure before commit leaves the destination unchanged, including an archive
   whose first entry is valid and whose later entry is rejected.
 - `ForbidOverwrite` rejects existing files. `ReplaceRegularFile` publishes a new
   file through the atomic replacement capability and preserves existing handles.
+- Case-insensitive destination aliases and file/directory prefixes reject
+  before creating entries. The real filesystem fixture checks its own case
+  behavior.
+- An OS file-size limit interrupts a staged write. The final path and staging
+  entry are absent after failure, an earlier file remains intact, and an
+  occupied destination rejects atomic publication.
 - Real `OsFs` extraction of flat archives plus top-level and nested symlink
   escape attempts against a host directory. A hard-linked destination rejects
   replacement before mutation on `OsFs`.

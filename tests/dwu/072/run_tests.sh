@@ -58,6 +58,7 @@ ln -s ../outside "$scratch/root/dir"
 ln "$scratch/outside/secret.txt" "$scratch/root/hardlink"
 
 "${CC:-cc}" -std=c11 -pthread -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
+"${CC:-cc}" -std=c11 -c "$here/file_size_limit.c" -o "$scratch/file_size_limit.o"
 
 cd "$root"
 "$compiler" fmt --check \
@@ -68,7 +69,7 @@ cd "$root"
     cd "$scratch"
     TMPDIR="$scratch" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" \
         "$compiler" run "$here/main.keel" --sanitize=mem \
-        "--link-lib=$scratch/os.o"
+        "--link-lib=$scratch/os.o" "--link-lib=$scratch/file_size_limit.o"
 ) | tee "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"
 
@@ -79,5 +80,8 @@ diff -u "$here/main.stdout" "$scratch/stdout"
 [[ ! -e "$scratch/outside/file.txt" ]]
 [[ "$(cat "$scratch/root/one.txt")" == "one" ]]
 [[ "$(cat "$scratch/root/two.txt")" == "$(printf 'real-%.0s' {1..20})" ]]
+[[ "$(cat "$scratch/root/before-write-failure.txt")" == "ok" ]]
+[[ ! -e "$scratch/root/failed-write.txt" ]]
+[[ -z "$(find "$scratch/root" -name '.keel-stage-*' -print)" ]]
 
 git diff --check

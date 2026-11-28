@@ -36,11 +36,12 @@ manifest through the confined filesystem capability.
 | `max_path_bytes` | 4096 | Normalized UTF-8 path bytes |
 | `overwrite_policy` | `ForbidOverwrite` | Existing destination handling |
 
-`OverwritePolicy.ForbidOverwrite` uses exclusive creation for files and rejects
-existing regular files. Directories may already exist, so several archives can
-share a destination tree. `OverwritePolicy.ReplaceRegularFile` requires
-`extract_with_replacement` and an `AtomicReplaceFs` backend when a destination
-file already exists. That backend publishes a fully written file by atomically
+`OverwritePolicy.ForbidOverwrite` stages and syncs each file before publishing
+it atomically at a vacant destination. Directories may already exist, so
+several archives can share a destination tree.
+`OverwritePolicy.ReplaceRegularFile` requires `extract_with_replacement` and
+an `AtomicReplaceFs` backend when a destination file already exists.
+That backend publishes a fully written file by atomically
 replacing the directory entry within the same confined root. Existing handles
 and other hard links retain the original inode and contents. With plain
 `extract`, a request to replace an existing regular file fails preflight with
@@ -90,17 +91,18 @@ decompression, CRC verification, and destination preflight all complete before
 the first destination mutation. Archive, policy, checksum, decompression, or
 preflight failures therefore leave the destination unchanged.
 
-The commit phase itself is fail-stop. Directories are created before files, and
-each file is written only after all of its bytes and CRC have been verified.
-If the backend fails during commit, entries already committed by that call
-remain and the error is returned. Callers that need all-or-nothing directory
-replacement should extract into a fresh backend root and publish it with their
-own atomic rename.
+The commit phase itself is fail-stop. Directories are created before files. A
+file becomes visible at its final path after the backend finishes writing and
+syncing it. If the backend fails during commit, entries already committed by
+that call remain and the error is returned. Callers that need all-or-nothing
+directory replacement should extract into a fresh backend root and publish it
+with their own atomic rename.
 
-The extractor requires a backend that can create nested directories and open
-nested files through the capability. `std.fs.os.OsFs` currently supports
-mutation only for direct children of its root, so it handles flat archives and
-returns `DestinationUnsupported` for a new nested directory. The DWU-072 suite
+Extracting nested entries requires a backend that can create directories and
+atomically publish files through the capability at nested paths.
+`std.fs.os.OsFs` currently supports mutation for direct children of its root,
+so it handles flat archives and returns `DestinationUnsupported` for a
+nested name change. The DWU-072 suite
 uses a deterministic capability backend for nested coverage and `OsFs` for
 real host confinement checks.
 

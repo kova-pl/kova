@@ -45,6 +45,9 @@ import std.internal.rt.{
 import std.path.components.{PathView}
 import std.text.{to_lower}
 
+extern "c" fn dwu_072_limit_file_size() -> i32
+extern "c" fn dwu_072_restore_file_size() -> i32
+
 fn d072_text_len(text: String) -> i64 {
     return unsafe { keel_str_byte_len(text) }
 }
@@ -634,6 +637,14 @@ fn test_metadata(
     return Ok(Metadata { kind: node.kind, len: length as u64 })
 }
 
+fn test_require_parent(fs: TestFs, path: String) -> Result[void, FsError] {
+    let metadata = try test_metadata(fs.nodes, parent_path(path), false)
+    if metadata.kind != FileKind.Directory {
+        return Err(FsError.NotADirectory)
+    }
+    return Ok(void)
+}
+
 fn test_open(
     fs: TestFs,
     path: String,
@@ -670,15 +681,7 @@ fn test_open(
             if !options.create {
                 return Err(FsError.NotFound)
             }
-            let parent = parent_path(path)
-            match test_metadata(fs.nodes, parent, false) {
-                Ok(metadata) => {
-                    if metadata.kind != FileKind.Directory {
-                        return Err(FsError.NotADirectory)
-                    }
-                },
-                Err(error) => { return Err(error) },
-            }
+            try test_require_parent(fs, path)
             fs.nodes.push(test_node(path, FileKind.File, "", ""))
             node_value = fs.nodes.len() - 1
         },
@@ -815,6 +818,22 @@ impl Fs for TestFs {
             return Err(FsError.InvalidPath)
         }
         return Err(FsError.Unsupported)
+    }
+
+    pub fn create_file_atomic(self, path: PathView, data: ByteBuffer) -> Result[void, FsError] {
+        let name = test_path_key(self, path.as_str())
+        match test_metadata(self.nodes, name, true) {
+            Ok(_) => { return Err(FsError.AlreadyExists) },
+            Err(FsError.NotFound) => {},
+            Err(error) => { return Err(error) },
+        }
+        try test_require_parent(self, name)
+        if !self.nodes.try_reserve(self.nodes.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
+        let content = data.slice(0, data.len()) catch |_| { return Err(FsError.LimitExceeded) }
+        self.nodes.push(TestNode { path: name, kind: FileKind.File, data: content, target: "" })
+        return Ok(void)
     }
 
     pub fn read_at(
@@ -1609,6 +1628,36 @@ fn test_destination_aliases() -> void {
     assert_eq(fs.nodes.len(), 1)
 }
 
+fn test_osfs_staged_publish(fs: OsFs) -> void {
+    let specs = vec_specs()
+    defer specs.destroy()
+    specs.push(spec_stored("before-write-failure.txt", "ok"))
+    specs.push(spec_stored("failed-write.txt", repeat_text("0123456789", 1024)))
+    let archive = make_zip(specs)
+    defer archive.destroy()
+
+    assert_eq(unsafe { dwu_072_limit_file_size() }, 0)
+    let result = extract(fs, archive, default_limits())
+    assert_eq(unsafe { dwu_072_restore_file_size() }, 0)
+    match result {
+        Err(ExtractError.DestinationIo) => {},
+        _ => { assert_msg(false, "expected file size limit to fail extraction") },
+    }
+    assert_eq(os_read(fs, "before-write-failure.txt"), "ok")
+    assert(os_missing(fs, "failed-write.txt"))
+
+    let bytes = Bytes.from_str("replacement") catch |_| {
+        assert_msg(false, "cannot allocate publish fixture")
+        return
+    }
+    defer bytes.destroy()
+    match fs.create_file_atomic(PathView.posix("before-write-failure.txt"), bytes) {
+        Err(FsError.AlreadyExists) => {},
+        _ => { assert_msg(false, "atomic publish must reject an occupied path") },
+    }
+    assert_eq(os_read(fs, "before-write-failure.txt"), "ok")
+}
+
 fn test_osfs_confinement(root: String, outside: String) -> void {
     let fs = match OsFs.rooted(root) {
         Ok(value) => value,
@@ -1708,6 +1757,7 @@ fn test_osfs_confinement(root: String, outside: String) -> void {
     assert_eq(report.files, 2)
     assert_eq(os_read(fs, "one.txt"), "one")
     assert_eq(os_read(fs, "two.txt"), content)
+    test_osfs_staged_publish(fs)
 }
 
 fn main() -> i64 {

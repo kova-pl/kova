@@ -25,6 +25,11 @@ truncation happens on the validated file descriptor. Rename uses an atomic
 no-replace operation and returns `FsError.AlreadyExists` for an occupied
 destination.
 
+`create_file_atomic` stages the contents in an exclusively created temporary
+file under the root, syncs it, then publishes it with the same atomic
+no-replace rename. It removes the staging entry on failure and supports direct
+children of the root.
+
 Path keys reflect the destination directory's filename rules. On macOS,
 `OsFs` supplies ASCII keys for APFS and HFS volumes using the volume's case
 setting. On Linux, it supplies keys for ext4, F2FS, tmpfs, OverlayFS, and Btrfs.

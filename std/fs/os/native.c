@@ -3,12 +3,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -470,6 +472,15 @@ int32_t keel_confined_fs_remove(int32_t root, const char *path, bool directory) 
     return unlinkat(root, path, AT_REMOVEDIR);
 }
 
+static int rename_no_replace(int root, const char *from, const char *to) {
+#if defined(__linux__)
+    int status = (int)syscall(SYS_renameat2, root, from, root, to, RENAME_NOREPLACE);
+#elif defined(__APPLE__)
+    int status = renameatx_np(root, from, root, to, RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH);
+#endif
+    return status < 0 && errno == EINVAL ? fail(ENOTSUP) : status;
+}
+
 int32_t keel_confined_fs_rename(int32_t root, const char *from, const char *to) {
     struct entry_info entry;
     if (path_info(root, from, &entry) < 0) return -1;
@@ -478,12 +489,53 @@ int32_t keel_confined_fs_rename(int32_t root, const char *from, const char *to) 
     if (path_info(root, to, &entry) == 0) return fail(entry.kind == ENTRY_SYMLINK ? ELOOP : EEXIST);
     if (errno != ENOENT) return -1;
     if (nested(from) || nested(to)) return fail(ENOTSUP);
+    return rename_no_replace(root, from, to);
+}
+
+static bool staging_entry_matches(int root, const char *name, int file) {
+    struct stat opened, named;
+    return fstat(file, &opened) == 0 &&
+        fstatat(root, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
+int32_t keel_confined_fs_create_file_atomic(int32_t root, const char *path,
+                                           const uint8_t *data, int64_t count) {
+    if (nested(path)) return fail(ENOTSUP);
+    char staging[sizeof(".keel-stage-") + 16];
+    int file = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t nonce;
 #if defined(__linux__)
-    int status = (int)syscall(SYS_renameat2, root, from, root, to, RENAME_NOREPLACE);
+        if (getentropy(&nonce, sizeof(nonce)) < 0) return -1;
 #elif defined(__APPLE__)
-    int status = renameatx_np(root, from, root, to, RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH);
+        arc4random_buf(&nonce, sizeof(nonce));
 #endif
-    return status < 0 && errno == EINVAL ? fail(ENOTSUP) : status;
+        snprintf(staging, sizeof(staging), ".keel-stage-%016" PRIx64, nonce);
+        if (strcasecmp(staging, path) == 0) continue;
+        do {
+            file = openat(root, staging, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        } while (file < 0 && errno == EINTR);
+        if (file >= 0) break;
+        if (errno != EEXIST) return -1;
+    }
+    if (file < 0) return fail(EBUSY);
+
+    int status = -1;
+    if (keel_confined_fs_write_at(file, data, count, 0) >= 0) {
+        do { status = fsync(file); } while (status < 0 && errno == EINTR);
+        if (status == 0) {
+            status = staging_entry_matches(root, staging, file)
+                ? rename_no_replace(root, staging, path) : fail(EPERM);
+        }
+    }
+    int error = errno;
+    if (status < 0 && staging_entry_matches(root, staging, file)) {
+        int removed;
+        do { removed = unlinkat(root, staging, 0); } while (removed < 0 && errno == EINTR);
+    }
+    close(file);
+    return status < 0 ? fail(error) : 0;
 }
 
 int32_t keel_confined_fs_sync_dir(int32_t fd) {
