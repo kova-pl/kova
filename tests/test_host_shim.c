@@ -511,6 +511,11 @@ int main(int argc, char** argv) {
     check(keel_host_getcwd(initial_cwd, sizeof(initial_cwd), &initial_length) == 0,
           "getcwd succeeds");
     check(initial_length == strlen(initial_cwd), "getcwd reports its length");
+    char scratch_root[sizeof(initial_cwd)];
+    check(keel_host_scratch_root(initial_cwd, scratch_root, sizeof(scratch_root)) == (int64_t)initial_length &&
+              strcmp(scratch_root, initial_cwd) == 0, "scratch root preserves an absolute override");
+    check(keel_host_scratch_root(initial_cwd, scratch_root, 1) == -1,
+          "scratch root rejects an undersized buffer");
 
     char test_executable[1024];
     uint64_t test_executable_length = 0;

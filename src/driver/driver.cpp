@@ -4047,18 +4047,6 @@ extern "C" int64_t keel_host_set_io_profile(const char* value) {
     return 0;
 }
 
-extern "C" const char* keel_host_cache_scratch() {
-    try {
-        thread_local std::string path;
-        path = build::create_cache_scratch_directory(build::current_cache_zones().scratch,
-                                                     "keel-stage1-").generic_string();
-        return path.c_str();
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return "";
-    }
-}
-
 namespace {
 thread_local bool source_read_failed;
 

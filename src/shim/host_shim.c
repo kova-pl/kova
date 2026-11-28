@@ -1876,6 +1876,58 @@ int64_t keel_host_getcwd(char* buf, uint64_t cap, uint64_t* out_len) {
 #endif
 }
 
+int64_t keel_host_scratch_root(const char* path, char* buf, uint64_t cap) {
+    if (!path) {
+        set_error_detail("scratch", "invalid path");
+        return -1;
+    }
+    uint64_t size;
+#if defined(_WIN32)
+    if (*path) return copy_string_out(path, buf, cap, &size, "scratch") == 0 ? (int64_t)size : -1;
+    wchar_t temp[MAX_PATH + 1];
+    DWORD length = GetTempPathW((DWORD)(sizeof(temp) / sizeof(*temp)), temp);
+    if (length == 0) {
+        set_windows_error("GetTempPathW");
+        return -1;
+    }
+    if (length >= sizeof(temp) / sizeof(*temp)) {
+        set_error_detail("GetTempPathW", "temporary directory path is too long");
+        return -1;
+    }
+    wchar_t root[MAX_PATH + 16];
+    wcscpy(root, temp);
+    wcscat(root, L"keel\\scratch");
+    char* utf8 = narrow_utf8(root, "scratch");
+    if (!utf8) return -1;
+    const int64_t result = copy_string_out(utf8, buf, cap, &size, "scratch");
+    free(utf8);
+    return result == 0 ? (int64_t)size : -1;
+#else
+    const uid_t uid = getuid();
+    char parent[64];
+    snprintf(parent, sizeof(parent), "/var/tmp/keel-%llu", (unsigned long long)uid);
+    const size_t length = strlen(parent);
+    char fallback[sizeof(parent) + sizeof("/scratch")];
+    if (!*path) {
+        snprintf(fallback, sizeof(fallback), "%s/scratch", parent);
+        path = fallback;
+    }
+    if (strncmp(path, parent, length) == 0 && (path[length] == '/' || path[length] == '\0')) {
+        if (mkdir(parent, 0700) != 0 && errno != EEXIST) {
+            set_errno_error("create per-user scratch parent");
+            return -1;
+        }
+        struct stat status;
+        if (lstat(parent, &status) != 0 || !S_ISDIR(status.st_mode) ||
+            status.st_uid != uid || (status.st_mode & 0022) != 0) {
+            set_error_detail("scratch", "unsafe per-user scratch parent");
+            return -1;
+        }
+    }
+    return copy_string_out(path, buf, cap, &size, "scratch") == 0 ? (int64_t)size : -1;
+#endif
+}
+
 int64_t keel_host_stdin_fd(void) {
 #if defined(_WIN32)
     return (int64_t)(intptr_t)GetStdHandle(STD_INPUT_HANDLE);

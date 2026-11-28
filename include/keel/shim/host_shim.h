@@ -82,6 +82,9 @@ int64_t kovar_process_run(const char* const* argv, const char* const* overrides,
  * copied with its length excluding the terminator. */
 int64_t keel_host_getenv(const char* name, char* buf, uint64_t cap, uint64_t* out_len);
 int64_t keel_host_getcwd(char* buf, uint64_t cap, uint64_t* out_len);
+/* Copies the scratch root, returning its UTF-8 length or -1 on error. An empty
+ * path selects the per-user default. Unix verifies ownership of its parent. */
+int64_t keel_host_scratch_root(const char* path, char* buf, uint64_t cap);
 int64_t keel_host_stdin_fd(void);
 int64_t keel_host_stdout_fd(void);
 int64_t keel_host_stderr_fd(void);
