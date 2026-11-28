@@ -1,0 +1,245 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "keel/shim/host_shim.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#define TEST_GETPID _getpid
+#else
+#include <unistd.h>
+#define TEST_GETPID getpid
+#endif
+
+static int failures;
+
+static void check(int condition, const char* message) {
+    if (condition) return;
+    fprintf(stderr, "FAIL: %s\n", message);
+    ++failures;
+}
+
+static int64_t write_all(int64_t handle, const char* text) {
+    size_t length = strlen(text);
+    while (length) {
+        int64_t written = keel_host_write(handle, text, length);
+        if (written <= 0) return -1;
+        text += written;
+        length -= (size_t)written;
+    }
+    return 0;
+}
+
+static int child_mode(int argc, char** argv) {
+    if (argc < 2 || strcmp(argv[1], "--host-shim-child") != 0) return 0;
+    char cwd[1024];
+    uint64_t cwd_length = 0;
+    if (keel_host_getcwd(cwd, sizeof(cwd), &cwd_length) != 0) return 20;
+    const char* environment = getenv("KEEL_HOST_SHIM_CHILD_ENV");
+    if (!environment) environment = "";
+    for (int i = 2; i < argc; ++i) {
+        if (write_all(keel_host_stdout_fd(), "arg=") != 0 ||
+            write_all(keel_host_stdout_fd(), argv[i]) != 0 ||
+            write_all(keel_host_stdout_fd(), "\n") != 0) {
+            return 21;
+        }
+    }
+    if (write_all(keel_host_stdout_fd(), "cwd=") != 0 ||
+        write_all(keel_host_stdout_fd(), cwd) != 0 ||
+        write_all(keel_host_stdout_fd(), "\nenv=") != 0 ||
+        write_all(keel_host_stdout_fd(), environment) != 0 ||
+        write_all(keel_host_stdout_fd(), "\n") != 0) {
+        return 22;
+    }
+    return 0;
+}
+
+static int64_t read_all(int64_t handle, char* buffer, uint64_t capacity) {
+    uint64_t used = 0;
+    while (used + 1 < capacity) {
+        int64_t count = keel_host_read(handle, buffer + used, capacity - used - 1);
+        if (count < 0) return -1;
+        if (count == 0) break;
+        used += (uint64_t)count;
+    }
+    buffer[used] = '\0';
+    return (int64_t)used;
+}
+
+static int contains(const char* text, const char* needle) {
+    return strstr(text, needle) != NULL;
+}
+
+static int set_test_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
+static void remove_path(const char* path) {
+    if (path && *path) keel_host_unlink(path);
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--host-shim-child") == 0) return child_mode(argc, argv);
+
+    char initial_cwd[1024];
+    uint64_t initial_length = 0;
+    check(keel_host_getcwd(initial_cwd, sizeof(initial_cwd), &initial_length) == 0,
+          "getcwd succeeds");
+    check(initial_length == strlen(initial_cwd), "getcwd reports its length");
+
+    char root[1024];
+    snprintf(root, sizeof(root), "%s/keel-host-shim-%ld-%llu", initial_cwd,
+             (long)TEST_GETPID(), (unsigned long long)keel_host_monotonic_ns());
+    check(keel_host_mkdir_p(root) == 0, "mkdir_p creates a nested root");
+    char nested[1200];
+    snprintf(nested, sizeof(nested), "%s/sub/nested", root);
+    check(keel_host_mkdir_p(nested) == 0, "mkdir_p creates nested directories");
+
+    char file[1200];
+    char renamed[1200];
+    char link_path[1200];
+    snprintf(file, sizeof(file), "%s/file.txt", root);
+    snprintf(renamed, sizeof(renamed), "%s/renamed.txt", root);
+    snprintf(link_path, sizeof(link_path), "%s/link.txt", root);
+
+    int64_t handle = keel_host_open(file, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
+                                              KEEL_HOST_OPEN_TRUNCATE,
+                                    0644);
+    check(handle >= 0, "open creates a file");
+    check(handle >= 0 && keel_host_write(handle, "hello", 5) == 5, "write transfers all bytes");
+    check(handle >= 0 && keel_host_close(handle) == 0, "close succeeds");
+
+    keel_host_stat_t status;
+    check(keel_host_stat(file, &status) == 0, "stat reads a file");
+    check(status.size == 5, "stat reports file size");
+    check(status.is_file == 1 && status.is_dir == 0 && status.is_symlink == 0,
+          "stat classifies a regular file");
+    check(status.mtime_ns > 0 && status.ctime_ns > 0, "stat reports timestamps");
+    check(keel_host_rename(file, renamed) == 0, "rename replaces the file name");
+    check(keel_host_open(file, KEEL_HOST_OPEN_READ, 0) < 0, "missing open fails");
+    char error[256];
+    keel_host_last_error(error, sizeof(error));
+    check(error[0] != '\0', "last_error reports a failed operation");
+
+    handle = keel_host_open(renamed, KEEL_HOST_OPEN_READ, 0);
+    check(handle >= 0, "open reads the renamed file");
+    char chunk[3] = {0};
+    check(handle >= 0 && keel_host_read(handle, chunk, 2) == 2, "read returns a partial buffer");
+    check(strcmp(chunk, "he") == 0, "read preserves file contents");
+    char rest[16] = {0};
+    check(handle >= 0 && keel_host_read(handle, rest, sizeof(rest)) == 3, "read returns the rest");
+    check(strcmp(rest, "llo") == 0, "read reaches the end of the content");
+    check(handle >= 0 && keel_host_read(handle, rest, sizeof(rest)) == 0, "read reports EOF");
+    check(handle >= 0 && keel_host_close(handle) == 0, "read handle closes");
+
+    int64_t directory = keel_host_opendir(root);
+    check(directory >= 0, "opendir opens the root");
+    int saw_file = 0;
+    int saw_directory = 0;
+    for (int i = 0; i < 16; ++i) {
+        char name[256];
+        uint64_t name_length = 0;
+        int64_t next = keel_host_readdir_next(directory, name, sizeof(name), &name_length);
+        if (next == 0) break;
+        check(next == 1, "readdir returns entries");
+        if (next != 1) break;
+        check(name_length == strlen(name), "readdir reports the name length");
+        if (strcmp(name, "renamed.txt") == 0) saw_file = 1;
+        if (strcmp(name, "sub") == 0) saw_directory = 1;
+    }
+    check(directory >= 0 && keel_host_closedir(directory) == 0, "closedir succeeds");
+    check(saw_file && saw_directory, "directory walk finds files and directories");
+
+    char resolved[1024];
+    uint64_t resolved_length = 0;
+    check(keel_host_realpath(root, resolved, sizeof(resolved), &resolved_length) == 0,
+          "realpath resolves the root");
+    check(resolved_length == strlen(resolved), "realpath reports its length");
+
+    check(set_test_env("KEEL_HOST_SHIM_TEST", "present") == 0, "test environment is writable");
+    char value[64];
+    uint64_t value_length = 0;
+    check(keel_host_getenv("KEEL_HOST_SHIM_TEST", value, sizeof(value), &value_length) == 1,
+          "getenv finds a value");
+    check(strcmp(value, "present") == 0 && value_length == 7, "getenv copies the value");
+    check(keel_host_getenv("KEEL_HOST_SHIM_MISSING", value, sizeof(value), &value_length) == 0,
+          "getenv reports a missing variable");
+    check(value_length == 0, "missing getenv has zero length");
+    check(keel_host_getenv("KEEL_HOST_SHIM_TEST", value, 2, &value_length) < 0,
+          "short getenv buffer fails");
+
+    int64_t pipe_read = -1;
+    int64_t pipe_write = -1;
+    check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "pipe creates both ends");
+    check(pipe_read >= 0 && pipe_write >= 0, "pipe handles are live");
+    check(pipe_write >= 0 && keel_host_write(pipe_write, "pipe", 4) == 4, "pipe write succeeds");
+    char pipe_bytes[8] = {0};
+    check(pipe_read >= 0 && keel_host_read(pipe_read, pipe_bytes, sizeof(pipe_bytes)) == 4,
+          "pipe read succeeds");
+    check(strcmp(pipe_bytes, "pipe") == 0, "pipe preserves bytes");
+    check(pipe_read >= 0 && keel_host_close(pipe_read) == 0, "pipe read end closes");
+    check(pipe_write >= 0 && keel_host_close(pipe_write) == 0, "pipe write end closes");
+
+    pipe_read = pipe_write = -1;
+    check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "spawn pipe is created");
+    const char* child_args[] = {
+        argv[0], "--host-shim-child", "alpha beta", "", "quote\"slash\\", NULL,
+    };
+    const char* child_env[] = {"KEEL_HOST_SHIM_CHILD_ENV=child value", NULL};
+    keel_host_spawn_opts_t options = {
+        child_args, child_env, root, KEEL_HOST_INHERIT_FD, pipe_write, KEEL_HOST_INHERIT_FD,
+    };
+    int64_t process = keel_host_spawn(&options);
+    check(process >= 0, "spawn starts a child");
+    if (pipe_write >= 0) check(keel_host_close(pipe_write) == 0, "parent closes the pipe writer");
+    char output[4096] = {0};
+    int64_t output_length = process >= 0 ? read_all(pipe_read, output, sizeof(output)) : -1;
+    check(output_length >= 0, "parent reads child output");
+    if (pipe_read >= 0) check(keel_host_close(pipe_read) == 0, "parent closes the pipe reader");
+    int64_t exit_code = -1;
+    check(process >= 0 && keel_host_wait(process, &exit_code) == 0, "wait reaps the child");
+    check(exit_code == 0, "child exits successfully");
+    check(contains(output, "arg=alpha beta\n"), "spawn preserves an argument with spaces");
+    check(contains(output, "arg=\n"), "spawn preserves an empty argument");
+    check(contains(output, "arg=quote\"slash\\\n"), "spawn preserves quotes and backslashes");
+    check(contains(output, "env=child value\n"), "spawn forwards an explicit environment");
+    char cwd_line[1200];
+    snprintf(cwd_line, sizeof(cwd_line), "cwd=%s\n", resolved);
+    check(contains(output, cwd_line), "spawn applies the requested working directory");
+
+    check(keel_host_isatty(keel_host_stdin_fd()) >= 0, "isatty accepts stdin");
+    check(keel_host_isatty(keel_host_stdout_fd()) >= 0, "isatty accepts stdout");
+    check(keel_host_isatty(keel_host_stderr_fd()) >= 0, "isatty accepts stderr");
+    check(keel_host_isatty(-2) < 0, "isatty rejects an invalid handle");
+
+#if !defined(_WIN32)
+    if (symlink("renamed.txt", link_path) == 0) {
+        keel_host_stat_t link_status;
+        check(keel_host_stat(link_path, &link_status) == 0, "stat reads a symbolic link");
+        check(link_status.is_symlink == 1 && link_status.is_file == 0,
+              "stat does not follow a symbolic link");
+    }
+#endif
+
+    remove_path(link_path);
+    remove_path(renamed);
+    check(keel_host_unlink(renamed) < 0, "unlink reports a missing file");
+    check(keel_host_rmdir(nested) == 0, "rmdir removes the nested directory");
+    snprintf(nested, sizeof(nested), "%s/sub", root);
+    check(keel_host_rmdir(nested) == 0, "rmdir removes the parent directory");
+    check(keel_host_rmdir(root) == 0, "rmdir removes the test root");
+    return failures ? 1 : 0;
+}
