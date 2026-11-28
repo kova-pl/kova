@@ -1,0 +1,534 @@
+//! Versioned binary framing for the core RPC protocol.
+//!
+//! Every frame starts with a fixed 28-byte big-endian header:
+//!
+//! | offset | width | field             |
+//! |--------|-------|-------------------|
+//! | 0      | 4     | magic (`KRPC`)    |
+//! | 4      | 2     | protocol version  |
+//! | 6      | 1     | message kind      |
+//! | 7      | 1     | reserved (zero)   |
+//! | 8      | 8     | request id        |
+//! | 16     | 8     | deadline_ms       |
+//! | 24     | 4     | payload length    |
+//!
+//! `deadline_ms` is an absolute Unix-epoch millisecond instant. Zero means no
+//! deadline. Declared payload lengths are validated against the configured
+//! frame limit before the decoder allocates the payload.
+
+package std.rpc.core
+
+import std.bytes.{Bytes}
+
+pub const RPC_MAGIC: u32 = 0x4b525043
+pub const RPC_PROTOCOL_VERSION: u16 = 1
+pub const RPC_HEADER_BYTES: i64 = 28
+pub const RPC_NO_DEADLINE: i64 = 0
+
+pub const RPC_DEFAULT_MAX_FRAME_BYTES: i64 = 1048576
+pub const RPC_DEFAULT_MAX_INFLIGHT: i64 = 64
+pub const RPC_MAX_FRAME_BYTES: i64 = 16777216
+
+pub enum RpcError {
+    InvalidConfig,
+    InvalidMagic,
+    VersionMismatch,
+    InvalidMessageKind,
+    InvalidDeadline,
+    PayloadTooLarge,
+    PayloadLengthMismatch,
+    Truncated,
+    Malformed,
+    OutOfMemory,
+    EmptyRequestId,
+    DuplicateRequestId,
+    UnknownRequestId,
+    InflightLimit,
+    Canceled,
+    DeadlineExceeded,
+    PeerClosed,
+    Disconnected,
+    Shutdown,
+    WriteFailed,
+    HandlerFailed,
+    ProtocolError,
+    Closed,
+}
+
+pub fn rpc_error_code(error: RpcError) -> i64 {
+    return match error {
+        RpcError.InvalidConfig => 1,
+        RpcError.InvalidMagic => 2,
+        RpcError.VersionMismatch => 3,
+        RpcError.InvalidMessageKind => 4,
+        RpcError.InvalidDeadline => 5,
+        RpcError.PayloadTooLarge => 6,
+        RpcError.PayloadLengthMismatch => 7,
+        RpcError.Truncated => 8,
+        RpcError.Malformed => 9,
+        RpcError.OutOfMemory => 10,
+        RpcError.EmptyRequestId => 11,
+        RpcError.DuplicateRequestId => 12,
+        RpcError.UnknownRequestId => 13,
+        RpcError.InflightLimit => 14,
+        RpcError.Canceled => 15,
+        RpcError.DeadlineExceeded => 16,
+        RpcError.PeerClosed => 17,
+        RpcError.Disconnected => 18,
+        RpcError.Shutdown => 19,
+        RpcError.WriteFailed => 20,
+        RpcError.HandlerFailed => 21,
+        RpcError.ProtocolError => 22,
+        RpcError.Closed => 23,
+    }
+}
+
+pub fn rpc_error_from_code(code: i64) -> RpcError {
+    return match code {
+        1 => RpcError.InvalidConfig,
+        2 => RpcError.InvalidMagic,
+        3 => RpcError.VersionMismatch,
+        4 => RpcError.InvalidMessageKind,
+        5 => RpcError.InvalidDeadline,
+        6 => RpcError.PayloadTooLarge,
+        7 => RpcError.PayloadLengthMismatch,
+        8 => RpcError.Truncated,
+        9 => RpcError.Malformed,
+        10 => RpcError.OutOfMemory,
+        11 => RpcError.EmptyRequestId,
+        12 => RpcError.DuplicateRequestId,
+        13 => RpcError.UnknownRequestId,
+        14 => RpcError.InflightLimit,
+        15 => RpcError.Canceled,
+        16 => RpcError.DeadlineExceeded,
+        17 => RpcError.PeerClosed,
+        18 => RpcError.Disconnected,
+        19 => RpcError.Shutdown,
+        20 => RpcError.WriteFailed,
+        21 => RpcError.HandlerFailed,
+        22 => RpcError.ProtocolError,
+        23 => RpcError.Closed,
+        _ => RpcError.Malformed,
+    }
+}
+
+pub struct RpcConfig {
+    pub max_frame_bytes: i64,
+    pub max_inflight: i64,
+}
+
+impl RpcConfig {
+    pub fn create() -> RpcConfig {
+        return RpcConfig {
+            max_frame_bytes: RPC_DEFAULT_MAX_FRAME_BYTES,
+            max_inflight: RPC_DEFAULT_MAX_INFLIGHT,
+        }
+    }
+
+    pub fn new(max_frame_bytes: i64, max_inflight: i64) -> RpcConfig {
+        return RpcConfig { max_frame_bytes: max_frame_bytes, max_inflight: max_inflight }
+    }
+
+    pub fn with_limits(max_frame_bytes: i64, max_inflight: i64) -> RpcConfig {
+        return RpcConfig.new(max_frame_bytes, max_inflight)
+    }
+
+    pub fn validate(self) -> Result[void, RpcError] {
+        if self.max_frame_bytes < 0 || self.max_frame_bytes > RPC_MAX_FRAME_BYTES {
+            return Err(RpcError.InvalidConfig)
+        }
+        if self.max_inflight <= 0 {
+            return Err(RpcError.InvalidConfig)
+        }
+        return Ok(void)
+    }
+}
+
+pub type RpcLimits = RpcConfig
+
+pub enum MsgKind {
+    Request,
+    Response,
+    Cancel,
+    Error,
+    Ping,
+    Close,
+}
+
+impl MsgKind {
+    pub fn code(self) -> u8 {
+        return match self {
+            MsgKind.Request => 1,
+            MsgKind.Response => 2,
+            MsgKind.Cancel => 3,
+            MsgKind.Error => 4,
+            MsgKind.Ping => 5,
+            MsgKind.Close => 6,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Result[MsgKind, RpcError] {
+        return match code {
+            1 => Ok(MsgKind.Request),
+            2 => Ok(MsgKind.Response),
+            3 => Ok(MsgKind.Cancel),
+            4 => Ok(MsgKind.Error),
+            5 => Ok(MsgKind.Ping),
+            6 => Ok(MsgKind.Close),
+            _ => Err(RpcError.InvalidMessageKind),
+        }
+    }
+}
+
+pub struct FrameHeader {
+    pub magic: u32,
+    pub protocol_version: u16,
+    pub msg_kind: MsgKind,
+    pub request_id: u64,
+    pub deadline_ms: i64,
+    pub payload_len: u32,
+}
+
+impl FrameHeader {
+    pub fn new(kind: MsgKind, request_id: u64, deadline_ms: i64, payload_len: i64) -> FrameHeader {
+        return FrameHeader {
+            magic: RPC_MAGIC,
+            protocol_version: RPC_PROTOCOL_VERSION,
+            msg_kind: kind,
+            request_id: request_id,
+            deadline_ms: deadline_ms,
+            payload_len: payload_len as u32,
+        }
+    }
+
+    pub fn is_expired(self, now_ms: i64) -> bool {
+        return self.deadline_ms > 0 && now_ms >= self.deadline_ms
+    }
+}
+
+pub struct Frame {
+    pub header: FrameHeader,
+    pub payload: Bytes,
+}
+
+impl Frame {
+    pub fn new(kind: MsgKind, request_id: u64, deadline_ms: i64, payload: Bytes) -> Frame {
+        return Frame {
+            header: FrameHeader.new(kind, request_id, deadline_ms, payload.len()),
+            payload: payload,
+        }
+    }
+
+    pub fn from_text(kind: MsgKind, request_id: u64, deadline_ms: i64,
+        text: String,
+    ) -> Result[Frame, RpcError] {
+        let payload = Bytes.from_str(text) catch |_| { return Err(RpcError.OutOfMemory) }
+        return Ok(Frame.new(kind, request_id, deadline_ms, payload))
+    }
+
+    pub fn request(request_id: u64, deadline_ms: i64, payload: Bytes) -> Frame {
+        return Frame.new(MsgKind.Request, request_id, deadline_ms, payload)
+    }
+
+    pub fn response(request_id: u64, deadline_ms: i64, payload: Bytes) -> Frame {
+        return Frame.new(MsgKind.Response, request_id, deadline_ms, payload)
+    }
+
+    pub fn cancel(request_id: u64, reason: i64) -> Result[Frame, RpcError] {
+        let payload = try control_payload(reason)
+        return Ok(Frame.new(MsgKind.Cancel, request_id, 0, payload))
+    }
+
+    pub fn error(request_id: u64, error: RpcError) -> Result[Frame, RpcError] {
+        let payload = try control_payload(rpc_error_code(error))
+        return Ok(Frame.new(MsgKind.Error, request_id, 0, payload))
+    }
+
+    pub fn ping(request_id: u64) -> Frame {
+        return Frame.new(MsgKind.Ping, request_id, 0, empty_bytes())
+    }
+
+    pub fn close(request_id: u64) -> Frame {
+        return Frame.new(MsgKind.Close, request_id, 0, empty_bytes())
+    }
+
+    pub fn payload_text(self) -> Result[String, RpcError] {
+        let text = self.payload.to_str() catch |_| { return Err(RpcError.Malformed) }
+        return Ok(text)
+    }
+
+    pub fn cancel_reason(self) -> i64 {
+        return decode_control_payload(self.payload)
+    }
+
+    pub fn error_code(self) -> RpcError {
+        return rpc_error_from_code(decode_control_payload(self.payload))
+    }
+
+    pub fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+// A tiny byte payload is used for local control frames. The reserved zero byte
+// is allocated through the runtime instead of borrowing a static address.
+fn empty_bytes() -> Bytes {
+    return match Bytes.with_capacity(0) {
+        Ok(data) => data,
+        Err(_) => {
+            assert_msg(false, "RPC byte allocation failed")
+            return empty_bytes()
+        },
+    }
+}
+
+fn control_payload(code: i64) -> Result[Bytes, RpcError] {
+    let payload = Bytes.with_capacity(1) catch |_| { return Err(RpcError.OutOfMemory) }
+    payload.set_len(1)
+    payload.set(0, code as u8) catch |_| {
+        payload.destroy()
+        return Err(RpcError.OutOfMemory)
+    }
+    return Ok(payload)
+}
+
+fn decode_control_payload(payload: Bytes) -> i64 {
+    if payload.len() == 0 {
+        return 0
+    }
+    let code = payload.at(0) orelse 0
+    return code as i64
+}
+
+fn frame_byte(data: Bytes, index: i64) -> u8 {
+    return data.at(index) orelse 0
+}
+
+fn read_u16_be(data: Bytes, offset: i64) -> u16 {
+    return ((frame_byte(data, offset) as u16) << 8) |
+    (frame_byte(data, offset + 1) as u16)
+}
+
+fn read_u32_be(data: Bytes, offset: i64) -> u32 {
+    return ((frame_byte(data, offset) as u32) << 24) |
+    ((frame_byte(data, offset + 1) as u32) << 16) |
+    ((frame_byte(data, offset + 2) as u32) << 8) |
+    (frame_byte(data, offset + 3) as u32)
+}
+
+fn read_u64_be(data: Bytes, offset: i64) -> u64 {
+    let high = read_u32_be(data, offset) as u64
+    let low = read_u32_be(data, offset + 4) as u64
+    return (high << 32) | low
+}
+
+fn write_u8(data: Bytes, offset: i64, value: u8) -> void {
+    match data.set(offset, value) {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "RPC frame header write failed") },
+    }
+}
+
+fn write_u16_be(data: Bytes, offset: i64, value: u16) -> void {
+    write_u8(data, offset, (value >> 8) as u8)
+    write_u8(data, offset + 1, value as u8)
+}
+
+fn write_u32_be(data: Bytes, offset: i64, value: u32) -> void {
+    write_u8(data, offset, (value >> 24) as u8)
+    write_u8(data, offset + 1, (value >> 16) as u8)
+    write_u8(data, offset + 2, (value >> 8) as u8)
+    write_u8(data, offset + 3, value as u8)
+}
+
+fn write_u64_be(data: Bytes, offset: i64, value: u64) -> void {
+    write_u32_be(data, offset, (value >> 32) as u32)
+    write_u32_be(data, offset + 4, value as u32)
+}
+
+fn validate_header(header: FrameHeader, max_frame_bytes: i64) -> Result[void, RpcError] {
+    if header.magic != RPC_MAGIC {
+        return Err(RpcError.InvalidMagic)
+    }
+    if header.protocol_version != RPC_PROTOCOL_VERSION {
+        return Err(RpcError.VersionMismatch)
+    }
+    if header.deadline_ms < 0 {
+        return Err(RpcError.InvalidDeadline)
+    }
+    if max_frame_bytes < 0 {
+        return Err(RpcError.InvalidConfig)
+    }
+    if (header.payload_len as i64) > max_frame_bytes ||
+    (header.payload_len as i64) > RPC_MAX_FRAME_BYTES {
+        return Err(RpcError.PayloadTooLarge)
+    }
+    return Ok(void)
+}
+
+pub fn decode_header(data: Bytes, max_frame_bytes: i64) -> Result[FrameHeader, RpcError] {
+    if data.len() < RPC_HEADER_BYTES {
+        return Err(RpcError.Truncated)
+    }
+    let magic = read_u32_be(data, 0)
+    if magic != RPC_MAGIC {
+        return Err(RpcError.InvalidMagic)
+    }
+    let version = read_u16_be(data, 4)
+    if version != RPC_PROTOCOL_VERSION {
+        return Err(RpcError.VersionMismatch)
+    }
+    if frame_byte(data, 7) != 0 {
+        return Err(RpcError.Malformed)
+    }
+    let kind = try MsgKind.from_code(frame_byte(data, 6))
+    let header = FrameHeader {
+        magic: magic,
+        protocol_version: version,
+        msg_kind: kind,
+        request_id: read_u64_be(data, 8),
+        deadline_ms: read_u64_be(data, 16) as i64,
+        payload_len: read_u32_be(data, 24),
+    }
+    try validate_header(header, max_frame_bytes)
+    return Ok(header)
+}
+
+pub fn encode_header(header: FrameHeader, max_frame_bytes: i64) -> Result[Bytes, RpcError] {
+    try validate_header(header, max_frame_bytes)
+    let output = Bytes.with_capacity(RPC_HEADER_BYTES) catch |_| {
+        return Err(RpcError.OutOfMemory)
+    }
+    output.set_len(RPC_HEADER_BYTES)
+    write_u32_be(output, 0, header.magic)
+    write_u16_be(output, 4, header.protocol_version)
+    write_u8(output, 6, header.msg_kind.code())
+    write_u8(output, 7, 0)
+    write_u64_be(output, 8, header.request_id)
+    write_u64_be(output, 16, header.deadline_ms as u64)
+    write_u32_be(output, 24, header.payload_len)
+    return Ok(output)
+}
+
+pub fn encode_frame(frame: Frame, max_frame_bytes: i64) -> Result[Bytes, RpcError] {
+    try validate_header(frame.header, max_frame_bytes)
+    let actual = frame.payload.len()
+    if actual > 4294967295 || (actual as u32) != frame.header.payload_len {
+        return Err(RpcError.PayloadLengthMismatch)
+    }
+    if actual > max_frame_bytes || actual > RPC_MAX_FRAME_BYTES {
+        return Err(RpcError.PayloadTooLarge)
+    }
+    let total = RPC_HEADER_BYTES + actual
+    let output = Bytes.with_capacity(total) catch |_| {
+        return Err(RpcError.OutOfMemory)
+    }
+    output.set_len(RPC_HEADER_BYTES)
+    write_u32_be(output, 0, frame.header.magic)
+    write_u16_be(output, 4, frame.header.protocol_version)
+    write_u8(output, 6, frame.header.msg_kind.code())
+    write_u8(output, 7, 0)
+    write_u64_be(output, 8, frame.header.request_id)
+    write_u64_be(output, 16, frame.header.deadline_ms as u64)
+    write_u32_be(output, 24, frame.header.payload_len)
+    if actual > 0 {
+        output.append_bytes(frame.payload) catch |_| {
+            output.destroy()
+            return Err(RpcError.OutOfMemory)
+        }
+    }
+    return Ok(output)
+}
+
+// Parses exactly one complete frame. Extra trailing bytes are rejected so
+// callers cannot accidentally accept two concatenated frames as one message.
+pub fn decode_frame(data: Bytes, max_frame_bytes: i64) -> Result[Frame, RpcError] {
+    let header = try decode_header(data, max_frame_bytes)
+    let total = RPC_HEADER_BYTES + (header.payload_len as i64)
+    if data.len() < total {
+        return Err(RpcError.Truncated)
+    }
+    if data.len() != total {
+        return Err(RpcError.Malformed)
+    }
+    let payload = data.slice(RPC_HEADER_BYTES, total) catch |_| {
+        return Err(RpcError.OutOfMemory)
+    }
+    return Ok(Frame { header: header, payload: payload })
+}
+
+// Incremental decoder over an ordered byte stream. `feed` may contain partial
+// or multiple frames. `next` returns one frame at a time. A protocol error
+// means the stream is no longer trustworthy and the caller should discard it.
+pub struct FrameDecoder {
+    buffer: Bytes,
+    max_frame_bytes: i64,
+}
+
+impl FrameDecoder {
+    pub fn create(max_frame_bytes: i64) -> Result[FrameDecoder, RpcError] {
+        if max_frame_bytes < 0 || max_frame_bytes > RPC_MAX_FRAME_BYTES {
+            return Err(RpcError.InvalidConfig)
+        }
+        let buffer = Bytes.with_capacity(0) catch |_| {
+            return Err(RpcError.OutOfMemory)
+        }
+        return Ok(FrameDecoder { buffer: buffer, max_frame_bytes: max_frame_bytes })
+    }
+
+    pub fn feed(self, chunk: Bytes) -> Result[void, RpcError] {
+        self.buffer.append_bytes(chunk) catch |_| {
+            return Err(RpcError.OutOfMemory)
+        }
+        return Ok(void)
+    }
+
+    pub fn buffered(self) -> i64 {
+        return self.buffer.len()
+    }
+
+    pub fn next(mut self) -> Result[Option[Frame], RpcError] {
+        if self.buffer.len() == 0 {
+            return Ok(None)
+        }
+        if self.buffer.len() < RPC_HEADER_BYTES {
+            return Ok(None)
+        }
+        let header = try decode_header(self.buffer, self.max_frame_bytes)
+        let total = RPC_HEADER_BYTES + (header.payload_len as i64)
+        if self.buffer.len() < total {
+            return Ok(None)
+        }
+        let payload = self.buffer.slice(RPC_HEADER_BYTES, total) catch |_| {
+            return Err(RpcError.OutOfMemory)
+        }
+        if self.buffer.len() == total {
+            self.buffer.clear()
+        } else {
+            let remaining = self.buffer.len() - total
+            let mut index = 0
+            while index < remaining {
+                let value = self.buffer.at(total + index) orelse 0
+                match self.buffer.set(index, value) {
+                    Ok(_) => {},
+                    Err(_) => { return Err(RpcError.Malformed) },
+                }
+                index += 1
+            }
+            self.buffer.set_len(remaining)
+        }
+        return Ok(Some(Frame { header: header, payload: payload }))
+    }
+
+    // Verifies that EOF occurred exactly on a frame boundary.
+    pub fn finish(self) -> Result[void, RpcError] {
+        if self.buffer.len() != 0 {
+            return Err(RpcError.Truncated)
+        }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}

@@ -1,0 +1,1012 @@
+//! DWU w5-124 acceptance corpus for the versioned RPC core.
+
+package dwu.w5_124
+
+import std.bytes.{Bytes}
+import std.io.{Reactor}
+import std.mem.{__alloc_state, __free_state}
+import std.net.tcp_halves.{TcpHalves}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.rpc.core.{
+    Frame,
+    FrameDecoder,
+    FrameHeader,
+    MsgKind,
+    RpcClient,
+    RpcConfig,
+    RpcError,
+    RpcServer,
+    RPC_DEFAULT_MAX_FRAME_BYTES,
+    RPC_HEADER_BYTES,
+    RPC_MAGIC,
+    RPC_PROTOCOL_VERSION,
+    decode_frame,
+    decode_header,
+    encode_frame,
+    rpc_error_code,
+}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset}
+
+extern "c" fn shutdown(socket: i64, how: i32) -> i32
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn bytes_of(text: String) -> Bytes {
+    return Bytes.from_str(text) catch |_| {
+        assert_msg(false, "test payload allocation failed")
+        return Bytes.with_capacity(0) catch |_| {
+            assert_msg(false, "empty payload allocation failed")
+            return bytes_of("")
+        }
+    }
+}
+
+fn text_of(data: Bytes) -> String {
+    return data.to_str() catch |_| {
+        assert_msg(false, "test payload is not UTF-8")
+        return ""
+    }
+}
+
+fn poke(data: Bytes, index: i64, value: u8) -> void {
+    match data.set(index, value) {
+        Ok(_) => {},
+        Err(_) => { require("poke byte", false) },
+    }
+}
+
+fn poke_u32(data: Bytes, offset: i64, value: u32) -> void {
+    poke(data, offset, (value >> 24) as u8)
+    poke(data, offset + 1, (value >> 16) as u8)
+    poke(data, offset + 2, (value >> 8) as u8)
+    poke(data, offset + 3, value as u8)
+}
+
+fn test_header_round_trip() -> void {
+    let payload = bytes_of("hello-rpc")
+    let frame = Frame.new(MsgKind.Request, 42, 123456789, payload)
+    let wire = encode_frame(frame, RPC_DEFAULT_MAX_FRAME_BYTES) catch |_| {
+        frame.destroy()
+        require("encode request", false)
+        return
+    }
+    let header = decode_header(wire, RPC_DEFAULT_MAX_FRAME_BYTES) catch |_| {
+        frame.destroy()
+        wire.destroy()
+        require("decode header", false)
+        return
+    }
+    require("magic round trip", header.magic == RPC_MAGIC)
+    require("version round trip", header.protocol_version == RPC_PROTOCOL_VERSION)
+    require("kind round trip", match header.msg_kind {
+        MsgKind.Request => true,
+        _ => false,
+    },
+    )
+    require("request id round trip", header.request_id == 42)
+    require("deadline round trip", header.deadline_ms == 123456789)
+    require("payload length round trip", header.payload_len == 9)
+
+    let decoded = decode_frame(wire, RPC_DEFAULT_MAX_FRAME_BYTES) catch |_| {
+        frame.destroy()
+        wire.destroy()
+        require("decode complete frame", false)
+        return
+    }
+    require("payload round trip", text_of(decoded.payload) == "hello-rpc")
+    decoded.destroy()
+    frame.destroy()
+    wire.destroy()
+
+    let other = FrameHeader.new(MsgKind.Ping, 0, 0, 0)
+    require("ping header constructor", other.msg_kind.code() == 5 && !other.is_expired(1))
+}
+
+fn test_version_and_shape_rejection() -> void {
+    let frame = Frame.new(MsgKind.Response, 9, 0, bytes_of("ok"))
+    let wire = encode_frame(frame, 128) catch |_| {
+        frame.destroy()
+        require("encode version fixture", false)
+        return
+    }
+    poke(wire, 4, 0)
+    poke(wire, 5, 2)
+    require("version mismatch is explicit", match decode_header(wire, 128) {
+        Err(RpcError.VersionMismatch) => true,
+        _ => false,
+    },
+    )
+    poke(wire, 4, 0)
+    poke(wire, 5, RPC_PROTOCOL_VERSION as u8)
+    poke(wire, 6, 99)
+    require("unknown message kind is rejected", match decode_header(wire, 128) {
+        Err(RpcError.InvalidMessageKind) => true,
+        _ => false,
+    },
+    )
+    poke(wire, 6, MsgKind.Response.code())
+    poke(wire, 7, 1)
+    require("reserved byte is rejected", match decode_header(wire, 128) {
+        Err(RpcError.Malformed) => true,
+        _ => false,
+    },
+    )
+    poke(wire, 7, 0)
+    poke(wire, 0, 0)
+    require("bad magic is rejected", match decode_header(wire, 128) {
+        Err(RpcError.InvalidMagic) => true,
+        _ => false,
+    },
+    )
+    poke(wire, 0, (RPC_MAGIC >> 24) as u8)
+    frame.destroy()
+    wire.destroy()
+
+    let bad_deadline = Frame.new(MsgKind.Request, 1, 0, bytes_of("x"))
+    let bad_wire = encode_frame(bad_deadline, 128) catch |_| {
+        bad_deadline.destroy()
+        require("encode deadline fixture", false)
+        return
+    }
+    poke(bad_wire, 16, 255)
+    require("negative deadline is rejected", match decode_header(bad_wire, 128) {
+        Err(RpcError.InvalidDeadline) => true,
+        _ => false,
+    },
+    )
+    bad_deadline.destroy()
+    bad_wire.destroy()
+}
+
+fn test_oversized_before_payload() -> void {
+    let frame = Frame.new(MsgKind.Request, 3, 0, bytes_of("tiny"))
+    let wire = encode_frame(frame, 128) catch |_| {
+        frame.destroy()
+        require("encode oversized fixture", false)
+        return
+    }
+    poke_u32(wire, 24, 129)
+    require("oversized declaration rejected from header", match decode_header(wire, 128) {
+        Err(RpcError.PayloadTooLarge) => true,
+        _ => false,
+    },
+    )
+    let mut decoder = FrameDecoder.create(128) catch |_| {
+        frame.destroy()
+        wire.destroy()
+        require("decoder create", false)
+        return
+    }
+    let header_only = wire.slice(0, RPC_HEADER_BYTES) catch |_| bytes_of("")
+    decoder.feed(header_only) catch |_| {}
+    header_only.destroy()
+    require("oversized decoder rejects before payload arrival", match decoder.next() {
+        Err(RpcError.PayloadTooLarge) => true,
+        _ => false,
+    },
+    )
+    decoder.destroy()
+    frame.destroy()
+    wire.destroy()
+}
+
+fn test_partial_and_truncated() -> void {
+    let frame = Frame.new(MsgKind.Response, 5, 0, bytes_of("abcdef"))
+    let wire = encode_frame(frame, 64) catch |_| {
+        frame.destroy()
+        require("encode partial fixture", false)
+        return
+    }
+    let mut decoder = FrameDecoder.create(64) catch |_| {
+        frame.destroy()
+        wire.destroy()
+        require("partial decoder create", false)
+        return
+    }
+    let prefix = wire.slice(0, 11) catch |_| bytes_of("")
+    decoder.feed(prefix) catch |_| {}
+    prefix.destroy()
+    require("partial header waits", match decoder.next() {
+        Ok(None) => true,
+        _ => false,
+    },
+    )
+    require("partial header is truncated at EOF", match decoder.finish() {
+        Err(RpcError.Truncated) => true,
+        _ => false,
+    },
+    )
+    decoder.destroy()
+
+    let mut second = FrameDecoder.create(64) catch |_| {
+        frame.destroy()
+        wire.destroy()
+        require("second decoder create", false)
+        return
+    }
+    let body = wire.slice(0, RPC_HEADER_BYTES + 3) catch |_| bytes_of("")
+    second.feed(body) catch |_| {}
+    body.destroy()
+    require("partial payload waits", match second.next() {
+        Ok(None) => true,
+        _ => false,
+    },
+    )
+    require("partial payload is truncated at EOF", match second.finish() {
+        Err(RpcError.Truncated) => true,
+        _ => false,
+    },
+    )
+    second.destroy()
+    frame.destroy()
+    wire.destroy()
+}
+
+fn test_incremental_multiplex_order() -> void {
+    let first = Frame.new(MsgKind.Response, 2, 0, bytes_of("two"))
+    let second = Frame.new(MsgKind.Error, 1, 0, bytes_of("one"))
+    let third = Frame.new(MsgKind.Cancel, 3, 0, bytes_of("three"))
+    let a = encode_frame(first, 64) catch |_| {
+        require("encode frame a", false)
+        return
+    }
+    let b = encode_frame(second, 64) catch |_| {
+        require("encode frame b", false)
+        return
+    }
+    let c = encode_frame(third, 64) catch |_| {
+        require("encode frame c", false)
+        return
+    }
+    let joined = Bytes.with_capacity(a.len() + b.len() + c.len()) catch |_| {
+        require("joined allocation", false)
+        return
+    }
+    joined.append_bytes(a) catch |_| {}
+    joined.append_bytes(b) catch |_| {}
+    joined.append_bytes(c) catch |_| {}
+
+    let mut decoder = FrameDecoder.create(64) catch |_| {
+        require("multiplex decoder create", false)
+        return
+    }
+    let split = joined.slice(0, 5) catch |_| bytes_of("")
+    decoder.feed(split) catch |_| {}
+    split.destroy()
+    require("split prefix waits", match decoder.next() {
+        Ok(None) => true,
+        _ => false,
+    },
+    )
+    let rest = joined.slice(5, joined.len()) catch |_| bytes_of("")
+    decoder.feed(rest) catch |_| {}
+    rest.destroy()
+    let one = match decoder.next() {
+        Ok(Some(frame)) => frame,
+        _ => {
+            require("first decoded frame", false)
+            return
+        },
+    }
+    let two = match decoder.next() {
+        Ok(Some(frame)) => frame,
+        _ => {
+            require("second decoded frame", false)
+            return
+        },
+    }
+    let three = match decoder.next() {
+        Ok(Some(frame)) => frame,
+        _ => {
+            require("third decoded frame", false)
+            return
+        },
+    }
+    require("first request id", one.header.request_id == 2 && text_of(one.payload) == "two")
+    require("second request id", two.header.request_id == 1 && text_of(two.payload) == "one")
+    require("third request id", three.header.request_id == 3 && text_of(three.payload) == "three")
+    require("decoder drains exactly", match decoder.next() {
+        Ok(None) => true,
+        _ => false,
+    },
+    )
+    one.destroy()
+    two.destroy()
+    three.destroy()
+    decoder.destroy()
+    joined.destroy()
+    a.destroy()
+    b.destroy()
+    c.destroy()
+    first.destroy()
+    second.destroy()
+    third.destroy()
+}
+
+fn test_handler(payload: Bytes, state: i64) -> Result[Bytes, RpcError] {
+    let text = payload.to_str() catch |_| { return Err(RpcError.Malformed) }
+    let mut delay_ms = 0
+    let mut body = text
+    if let Some(separator) = find_byte_offset(text, "|", 0) {
+        let delay = byte_slice(text, 0, separator)
+        let size = byte_len(delay)
+        let mut index = 0
+        while index < size {
+            let digit = byte_at(delay, index) - 48
+            if digit < 0 || digit > 9 {
+                delay_ms = 0
+                break
+            }
+            delay_ms = delay_ms * 10 + digit
+            index += 1
+        }
+        body = byte_slice(text, separator + 1, byte_len(text))
+    }
+    if delay_ms > 0 {
+        let reactor = Reactor.create()
+        defer reactor.destroy()
+        reactor.sleep_ns(delay_ms * 1000000) catch |_| {}
+    }
+    if body == "fail" {
+        return Err(RpcError.HandlerFailed)
+    }
+    if state != 0 {
+        let order = unsafe { ptr_load[Mutex[String]](state, 0) }
+        let _ = order.update(|value| { return value ++ body ++ "," })
+    }
+    let reply = Bytes.from_str(body) catch |_| { return Err(RpcError.OutOfMemory) }
+    return Ok(reply)
+}
+
+fn loopback_pair() -> Result[(TcpStream, TcpStream), RpcError] {
+    let mut listener = tcp_listen_loopback() catch |_| { return Err(RpcError.Disconnected) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch |_| {
+        return Err(RpcError.Disconnected)
+    }
+    let server = listener.accept() catch |_| {
+        client.close()
+        return Err(RpcError.Disconnected)
+    }
+    return Ok((client, server))
+}
+
+fn order_create() -> i64 {
+    let order = Mutex[String].create("")
+    let address = __alloc_state(sizeof[Mutex[String]]())
+    assert_msg(address != 0, "test order cell allocation failed")
+    unsafe { ptr_store[Mutex[String]](address, 0, order) }
+    return address
+}
+
+fn order_text(address: i64) -> String {
+    let order = unsafe { ptr_load[Mutex[String]](address, 0) }
+    return order.get()
+}
+
+fn order_destroy(address: i64) -> void {
+    let order = unsafe { ptr_load[Mutex[String]](address, 0) }
+    order.destroy()
+    __free_state(address)
+}
+
+fn sleep_ms(milliseconds: i64) -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(milliseconds * 1000000) catch |_| {}
+}
+
+fn wait_client_inflight(client: RpcClient, expected: i64, timeout_ms: i64) -> bool {
+    let deadline = monotonic_now_ns() + timeout_ms * 1000000
+    while client.inflight_count() != expected {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(1)
+    }
+    return true
+}
+
+fn wait_server_active(server: RpcServer, expected: i64, timeout_ms: i64) -> bool {
+    let deadline = monotonic_now_ns() + timeout_ms * 1000000
+    while server.active_count() != expected {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(1)
+    }
+    return true
+}
+
+fn wait_server_canceled(server: RpcServer, expected: i64, timeout_ms: i64) -> bool {
+    let deadline = monotonic_now_ns() + timeout_ms * 1000000
+    while server.canceled_count() < expected {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(1)
+    }
+    return true
+}
+
+fn wait_client_closed(client: RpcClient, timeout_ms: i64) -> bool {
+    let deadline = monotonic_now_ns() + timeout_ms * 1000000
+    while !client.is_closed() {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(1)
+    }
+    return true
+}
+
+fn send_all(stream: TcpStream, data: Bytes) -> bool {
+    let total = data.len()
+    let mut offset = 0
+    while offset < total {
+        let chunk = if offset == 0 {
+            data
+        } else {
+            data.slice(offset, total) catch |_| { return false }
+        }
+        let sent = stream.send_bytes(chunk) catch |_| {
+            if offset > 0 {
+                chunk.destroy()
+            }
+            return false
+        }
+        if offset > 0 {
+            chunk.destroy()
+        }
+        if sent <= 0 || sent > total - offset {
+            return false
+        }
+        offset += sent
+    }
+    return true
+}
+
+fn open_pair_with_state(config: RpcConfig,
+    handler_state: i64,
+) -> Result[(RpcClient, RpcServer), RpcError] {
+    let (mut client_stream, mut server_stream) = try loopback_pair()
+    let server_halves = TcpHalves.split(move server_stream) catch |_| {
+        client_stream.close()
+        return Err(RpcError.Disconnected)
+    }
+    let server = RpcServer.open(
+        move server_halves,
+        config,
+        test_handler,
+        handler_state,
+    ) catch |error| {
+        client_stream.close()
+        return Err(error)
+    }
+    let client_halves = TcpHalves.split(move client_stream) catch |_| {
+        server.destroy()
+        return Err(RpcError.Disconnected)
+    }
+    let client = RpcClient.open(move client_halves, config) catch |error| {
+        server.destroy()
+        return Err(error)
+    }
+    return Ok((client, server))
+}
+
+fn open_pair(config: RpcConfig) -> Result[(RpcClient, RpcServer), RpcError] {
+    return open_pair_with_state(config, 0)
+}
+
+fn test_loopback_echo() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (client, server) = open_pair(config) catch |_| {
+        require("open loopback session", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    let reply = client.call_text("hello") catch |_| {
+        require("echo call", false)
+        return
+    }
+    require("echo response", text_of(reply) == "hello")
+    reply.destroy()
+    require("echo leaves no waiter", client.inflight_count() == 0)
+    require("echo server drains slot", server.active_count() == 0)
+    require("handler error maps to the wire error", match client.call_text("fail") {
+        Err(RpcError.HandlerFailed) => true,
+        _ => false,
+    },
+    )
+    require("handler error leaves no waiter", client.inflight_count() == 0)
+}
+
+fn test_concurrent_out_of_order() -> void {
+    let order_state = order_create()
+    defer order_destroy(order_state)
+    let config = RpcConfig.new(4096, 16)
+    let (client, server) = open_pair_with_state(config, order_state) catch |_| {
+        require("open out-of-order pair", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    let manager = TaskMgr.isolated(3, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let outcomes = Mutex[i64].create(0)
+    defer outcomes.destroy()
+
+    match scope.spawn(move || {
+        match client.call_text("200|alpha") {
+            Ok(data) => {
+                if text_of(data) == "alpha" {
+                    let _ = outcomes.update(|value| { return value | 1 })
+                }
+                data.destroy()
+            },
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn alpha", false) },
+    }
+    match scope.spawn(move || {
+        match client.call_text("10|beta") {
+            Ok(data) => {
+                if text_of(data) == "beta" {
+                    let _ = outcomes.update(|value| { return value | 2 })
+                }
+                data.destroy()
+            },
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn beta", false) },
+    }
+    match scope.spawn(move || {
+        match client.call_text("50|gamma") {
+            Ok(data) => {
+                if text_of(data) == "gamma" {
+                    let _ = outcomes.update(|value| { return value | 4 })
+                }
+                data.destroy()
+            },
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn gamma", false) },
+    }
+
+    require("out-of-order caller scope", scope.join() == 0)
+    require("every response matched its request", outcomes.get() == 7)
+    require("out-of-order leaves no client waiter", client.inflight_count() == 0)
+    require("out-of-order leaves no server slot", wait_server_active(server, 0, 1000))
+    require(
+        "responses complete out of request order",
+        order_text(order_state) == "beta,gamma,alpha,",
+    )
+}
+
+fn test_deadline_expiration() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (client, server) = open_pair(config) catch |_| {
+        require("open deadline pair", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    let started = monotonic_now_ns()
+    require("deadline returns DeadlineExceeded", match client.call_timeout(
+        bytes_of("2000|slow"),
+        30,
+    ) {
+        Err(RpcError.DeadlineExceeded) => true,
+        _ => false,
+    },
+    )
+    let elapsed = monotonic_now_ns() - started
+    require("deadline aborts promptly", elapsed >= 15000000 && elapsed < 1500000000)
+    require("deadline removes client waiter", client.inflight_count() == 0)
+    require("deadline sends a cancel frame", wait_server_canceled(server, 1, 1000))
+    require("canceled handler drains promptly", wait_server_active(server, 0, 500))
+
+    let reply = client.call_text("after-deadline") catch |_| {
+        require("client remains usable after deadline", false)
+        return
+    }
+    require("post-deadline response", text_of(reply) == "after-deadline")
+    reply.destroy()
+}
+
+fn test_caller_cancellation() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (client, server) = open_pair(config) catch |_| {
+        require("open cancellation pair", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match client.call_text("2000|cancel-me") {
+            Err(RpcError.Canceled) => {
+                let _ = outcome.update(|_| { return 1 })
+            },
+            _ => {
+                let _ = outcome.update(|_| { return 2 })
+            },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn canceled caller", false) },
+    }
+    require("canceled call registers", wait_client_inflight(client, 1, 1000))
+    require("canceled request reaches handler", wait_server_active(server, 1, 1000))
+    scope.cancel()
+    require("cancellation scope joins", scope.join() == -1)
+    require("caller observes Canceled", outcome.get() == 1)
+    require("cancellation removes client waiter", client.inflight_count() == 0)
+    require("cancellation sends a cancel frame", wait_server_canceled(server, 1, 1000))
+    require("canceled handler slot drains promptly", wait_server_active(server, 0, 500))
+}
+
+fn test_peer_disconnect_inflight() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (client, server) = open_pair(config) catch |_| {
+        require("open disconnect pair", false)
+        return
+    }
+    defer client.destroy()
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match client.call_text("1000|hang") {
+            Err(RpcError.PeerClosed) => {
+                let _ = outcome.update(|_| { return 1 })
+            },
+            _ => {
+                let _ = outcome.update(|_| { return 2 })
+            },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn disconnected caller", false) },
+    }
+    require("disconnect call registers", wait_client_inflight(client, 1, 1000))
+    require("disconnect call reaches handler", wait_server_active(server, 1, 1000))
+    server.shutdown()
+    require("disconnect caller scope joins", scope.join() == 0)
+    require("peer disconnect fails in-flight call", outcome.get() == 1)
+    require("disconnect removes client waiter", client.inflight_count() == 0)
+    server.destroy()
+}
+
+fn test_inflight_limit() -> void {
+    let config = RpcConfig.new(4096, 1)
+    let (client, server) = open_pair(config) catch |_| {
+        require("open inflight-limit pair", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match client.call_text("150|first") {
+            Ok(data) => {
+                if text_of(data) == "first" {
+                    let _ = outcome.update(|_| { return 1 })
+                }
+                data.destroy()
+            },
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn inflight holder", false) },
+    }
+    require("first call occupies the only slot", wait_client_inflight(client, 1, 1000))
+    require("second call is rejected before admission", match client.call_text("second") {
+        Err(RpcError.InflightLimit) => true,
+        _ => false,
+    },
+    )
+    require("inflight holder joins", scope.join() == 0)
+    require("inflight holder succeeds", outcome.get() == 1)
+    require("rejected call did not consume a slot", client.inflight_count() == 0)
+}
+
+fn test_session_version_mismatch() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (mut raw_server, mut client_stream) = loopback_pair() catch |_| {
+        require("open version-mismatch pair", false)
+        return
+    }
+    let halves = TcpHalves.split(move client_stream) catch |_| {
+        raw_server.close()
+        require("split version client", false)
+        return
+    }
+    let client = RpcClient.open(move halves, config) catch |_| {
+        raw_server.close()
+        require("open version client", false)
+        return
+    }
+    defer client.destroy()
+    let frame = Frame.new(MsgKind.Response, 1, 0, bytes_of("wrong-version"))
+    let wire = encode_frame(frame, 128) catch |_| {
+        frame.destroy()
+        raw_server.close()
+        require("encode version response", false)
+        return
+    }
+    poke(wire, 4, 0)
+    poke(wire, 5, 2)
+    require("inject version-mismatched frame", send_all(raw_server, wire))
+    wire.destroy()
+    frame.destroy()
+    require("version mismatch closes session", wait_client_closed(client, 1000))
+    require("closed session reports VersionMismatch", match client.call_text("never") {
+        Err(RpcError.VersionMismatch) => true,
+        _ => false,
+    },
+    )
+    raw_server.close()
+}
+
+fn test_session_truncated_frame() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (mut raw_server, mut client_stream) = loopback_pair() catch |_| {
+        require("open truncated-frame pair", false)
+        return
+    }
+    let halves = TcpHalves.split(move client_stream) catch |_| {
+        raw_server.close()
+        require("split truncated client", false)
+        return
+    }
+    let client = RpcClient.open(move halves, config) catch |_| {
+        raw_server.close()
+        require("open truncated client", false)
+        return
+    }
+    defer client.destroy()
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match client.call_text("wait-for-truncation") {
+            Err(error) => {
+                let _ = outcome.update(|_| { return rpc_error_code(error) })
+            },
+            Ok(data) => {
+                data.destroy()
+                let _ = outcome.update(|_| { return -1 })
+            },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn truncated caller", false) },
+    }
+    require("truncated call registers", wait_client_inflight(client, 1, 1000))
+
+    let frame = Frame.new(MsgKind.Response, 1, 0, bytes_of("partial"))
+    let wire = encode_frame(frame, 128) catch |_| {
+        frame.destroy()
+        raw_server.close()
+        require("encode truncated frame", false)
+        return
+    }
+    let prefix = wire.slice(0, 13) catch |_| bytes_of("")
+    require("send a prefix then disconnect", send_all(raw_server, prefix))
+    prefix.destroy()
+    wire.destroy()
+    frame.destroy()
+    let _ = unsafe { shutdown(raw_server.fd, 1) }
+
+    require("truncated caller scope joins", scope.join() == 0)
+    raw_server.close()
+    require(
+        "truncated peer frame fails the waiter",
+        outcome.get() == rpc_error_code(RpcError.Truncated),
+    )
+    require("truncated frame leaves no client waiter", client.inflight_count() == 0)
+}
+
+fn test_duplicate_and_unknown_ids() -> void {
+    let config = RpcConfig.new(4096, 8)
+    let (mut raw, mut server_stream) = loopback_pair() catch |_| {
+        require("open duplicate-id pair", false)
+        return
+    }
+    let halves = TcpHalves.split(move server_stream) catch |_| {
+        raw.close()
+        require("split duplicate server", false)
+        return
+    }
+    let server = RpcServer.open(move halves, config, test_handler, 0) catch |_| {
+        raw.close()
+        require("open duplicate server", false)
+        return
+    }
+    defer server.destroy()
+
+    let first = Frame.new(MsgKind.Request, 7, 0, bytes_of("80|dup"))
+    let second = Frame.new(MsgKind.Request, 7, 0, bytes_of("80|other"))
+    let first_wire = encode_frame(first, 4096) catch |_| {
+        first.destroy()
+        second.destroy()
+        raw.close()
+        require("encode duplicate first", false)
+        return
+    }
+    let second_wire = encode_frame(second, 4096) catch |_| {
+        first.destroy()
+        second.destroy()
+        first_wire.destroy()
+        raw.close()
+        require("encode duplicate second", false)
+        return
+    }
+    require("send duplicate request ids", send_all(raw, first_wire) && send_all(raw, second_wire))
+    first.destroy()
+    second.destroy()
+    first_wire.destroy()
+    second_wire.destroy()
+
+    let mut decoder = FrameDecoder.create(4096) catch |_| {
+        raw.close()
+        require("duplicate response decoder", false)
+        return
+    }
+    defer decoder.destroy()
+    let mut received = 0
+    let mut saw_response = false
+    let mut saw_duplicate = false
+    let deadline = monotonic_now_ns() + 2000000000
+    while received < 2 && monotonic_now_ns() < deadline {
+        let chunk = raw.recv_bytes(4096) catch |_| {
+            require("read duplicate responses", false)
+            return
+        }
+        if chunk.len() == 0 {
+            chunk.destroy()
+            break
+        }
+        decoder.feed(chunk) catch |_| {}
+        chunk.destroy()
+        while received < 2 {
+            let next = decoder.next() catch |_| {
+                require("decode duplicate responses", false)
+                return
+            }
+            match next {
+                Some(frame) => {
+                    if frame.header.request_id != 7 {
+                        frame.destroy()
+                        continue
+                    }
+                    match frame.header.msg_kind {
+                        MsgKind.Response => {
+                            if text_of(frame.payload) == "dup" {
+                                saw_response = true
+                            }
+                        },
+                        MsgKind.Error => {
+                            if frame.error_code() == RpcError.DuplicateRequestId {
+                                saw_duplicate = true
+                            }
+                        },
+                        _ => {},
+                    }
+                    frame.destroy()
+                    received += 1
+                },
+                None => { break },
+            }
+        }
+    }
+    require("original request receives one response", saw_response)
+    require("duplicate request receives DuplicateRequestId", saw_duplicate)
+    require("server counted the duplicate", server.rejected_count() >= 1)
+
+    let unknown = Frame.new(MsgKind.Response, 999, 0, bytes_of("stale"))
+    let ping = Frame.ping(55)
+    let unknown_wire = encode_frame(unknown, 4096) catch |_| {
+        unknown.destroy()
+        ping.destroy()
+        raw.close()
+        require("encode unknown response", false)
+        return
+    }
+    let ping_wire = encode_frame(ping, 4096) catch |_| {
+        unknown.destroy()
+        ping.destroy()
+        unknown_wire.destroy()
+        raw.close()
+        require("encode ping", false)
+        return
+    }
+    require("unknown id does not poison the session",
+        send_all(raw, unknown_wire) && send_all(raw, ping_wire),
+    )
+    unknown.destroy()
+    ping.destroy()
+    unknown_wire.destroy()
+    ping_wire.destroy()
+
+    let mut saw_pong = false
+    while monotonic_now_ns() < deadline {
+        let chunk = raw.recv_bytes(4096) catch |_| { break }
+        if chunk.len() == 0 {
+            chunk.destroy()
+            break
+        }
+        decoder.feed(chunk) catch |_| {}
+        chunk.destroy()
+        let next = decoder.next() catch |_| { break }
+        match next {
+            Some(frame) => {
+                if frame.header.msg_kind == MsgKind.Ping && frame.header.request_id == 55 {
+                    saw_pong = true
+                    frame.destroy()
+                    break
+                }
+                frame.destroy()
+            },
+            None => {},
+        }
+    }
+    require("unknown response is ignored and later ping works", saw_pong)
+    raw.close()
+}
+
+fn main() {
+    test_header_round_trip()
+    test_version_and_shape_rejection()
+    test_oversized_before_payload()
+    test_partial_and_truncated()
+    test_incremental_multiplex_order()
+    test_loopback_echo()
+    test_concurrent_out_of_order()
+    test_deadline_expiration()
+    test_caller_cancellation()
+    test_peer_disconnect_inflight()
+    test_inflight_limit()
+    test_session_version_mismatch()
+    test_session_truncated_frame()
+    test_duplicate_and_unknown_ids()
+    println("DWU 124 RPC core PASS")
+}
