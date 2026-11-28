@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import struct
 import tempfile
@@ -28,7 +29,7 @@ from scripts.obs_hunt.trace_ingest import (
 
 
 FIXTURES = Path(__file__).with_name("fixtures")
-KEELC = Path(os.environ.get("RFC12_KEELC", "/Users/jihuayu/code/keel/build/keelc"))
+REPO_ROOT = Path(__file__).resolve().parents[2]
 _WIRE_HEADER = struct.Struct("<IHHIIQII")
 _RING_RECORD = struct.Struct("<QQQIIIHHQQQ")
 _PRODUCER_RECORD_V1 = 0x1000
@@ -79,9 +80,49 @@ def _flight_recorder_capture(times=None):
     return _manifest(b"track-a-flight") + _poll(first, dropped=1) + _poll(second, dropped=1)
 
 
+def _keelc_candidates(env=None):
+    env = os.environ if env is None else env
+    candidates = []
+    for name in ("KEELC_BIN", "RFC12_KEELC"):
+        if env.get(name):
+            candidates.append(Path(env[name]).expanduser())
+    candidates.append(REPO_ROOT / "build" / "keelc")
+    try:
+        worktrees = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        if worktrees.returncode == 0:
+            for line in worktrees.stdout.splitlines():
+                if line.startswith("worktree "):
+                    candidates.append(Path(line[len("worktree "):]) / "build" / "keelc")
+                    break
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    found = shutil.which("keelc")
+    if found:
+        candidates.append(Path(found))
+    return candidates
+
+
+def resolve_keelc(env=None):
+    env = os.environ if env is None else env
+    candidates = _keelc_candidates(env)
+    if env.get("KEELC_BIN") or env.get("RFC12_KEELC"):
+        return candidates[0]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+KEELC = resolve_keelc()
+
+
 def run_keel_test(source):
-    if not KEELC.is_file():
-        raise AssertionError(f"Keel compiler not found at {KEELC}")
+    if KEELC is None or not KEELC.is_file():
+        searched = ", ".join(str(path) for path in _keelc_candidates())
+        raise AssertionError(f"Keel compiler not found; searched: {searched}")
     with tempfile.TemporaryDirectory() as tmpdir:
         path = Path(tmpdir) / "rfc12_regression_test.keel"
         path.write_text(source, encoding="utf-8")
@@ -95,6 +136,14 @@ def run_keel_test(source):
 
 
 class TraceIngestTests(unittest.TestCase):
+    def test_keelc_resolution_prefers_explicit_override(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            compiler = Path(tmpdir) / "keelc"
+            compiler.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            compiler.chmod(0o755)
+            self.assertEqual(resolve_keelc({"KEELC_BIN": str(compiler)}), compiler)
+            self.assertEqual(resolve_keelc({"RFC12_KEELC": str(compiler)}), compiler)
+
     def test_obsd_causal_slice(self):
         trace = load_trace(FIXTURES / "obsd_trace.jsonl", "keel-obsd")
         validate_trace(trace)
