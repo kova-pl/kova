@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
 
 from .canonical import canonical_json, strict_json_loads
 from .errors import DigestMismatchError, JSONParseError, ValidationError
