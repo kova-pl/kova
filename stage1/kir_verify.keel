@@ -102,11 +102,6 @@ fn kir_verify_scopes(cfg: KirCfg) -> bool {
     return cfg.scopes.len() > 0
 }
 
-struct KirDefinitions {
-    block: Vec[i64],
-    position: Vec[i64],
-}
-
 fn kir_define_value(cfg: KirCfg, defs: KirDefinitions, id: KirValueId, block: i64, pos: i64) -> bool {
     if id.slot < 0 || id.slot >= cfg.values.len() || defs.block.index_get(id.slot) >= 0 { return false }
     let _block = defs.block.set(id.slot, block)
@@ -334,8 +329,7 @@ fn kir_dominator_intersect(rank: Vec[i64], parents: Vec[i64], left: i64, right: 
     return a
 }
 
-fn kir_dominators(cfg: KirCfg, post: Vec[KirBlockId]) -> Vec[i64] {
-    let pred = kir_cfg_predecessors(cfg)
+fn kir_dominators(cfg: KirCfg, post: Vec[KirBlockId], pred: Vec[Vec[KirBlockId]]) -> Vec[i64] {
     let parent = kir_fill_i64(cfg.blocks.len(), -1)
     let rank = kir_fill_i64(cfg.blocks.len(), -1)
     let _entry = parent.set(cfg.entry.slot, cfg.entry.slot)
@@ -375,6 +369,7 @@ struct KirUses {
     cfg: KirCfg,
     defs: KirDefinitions,
     dominators: Vec[i64],
+    predecessors: Vec[Vec[KirBlockId]],
 }
 
 fn kir_frozen_value(types: KirTypeTable, id: TypeId) -> bool {
@@ -457,6 +452,7 @@ fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId, 
         }
         let manager = cfg.values.index_get(inst.manager.slot)
         if (kir_type_facts(types, manager.ty) & KIR_CAP_MANAGER) == 0 ||
+            !kir_value_lives(cfg, manager, cfg.regions.index_get(inst.region.slot).parent) ||
             !kir_uses_value(ctx, kir_operand(inst.manager, manager.ty), at, pos) { return false }
     }
     if op == KIR_OP_EVACUATE {
@@ -466,7 +462,6 @@ fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId, 
         let result = cfg.values.index_get(inst.result.slot)
         let facts = kir_type_facts(types, source.ty)
         return kir_evacuable(facts) && !source.stack && result.region.slot == inst.destination.slot &&
-            (source.region.slot == active.slot || (facts & KIR_CAP_BUFFER) == 0) &&
             inst.copies_buffers == ((facts & KIR_CAP_BUFFER) != 0) && !result.stack && result.retained_by.slot == -1
     }
     if op == KIR_OP_REGION_ENTER || op == KIR_OP_REGION_LEAVE {
@@ -646,6 +641,10 @@ fn kir_verify_uses(ctx: KirUses, decl: KirDecl, order: Vec[KirBlockId], out: Vec
                 }
                 k += 1
             }
+            if inst.opcode == KIR_OP_PAYLOAD && !kir_payload_guarded(cfg, ctx.defs,
+                ctx.predecessors, ctx.dominators, inst, at) {
+                return kir_issue(out, "KIR_PAYLOAD_WITHOUT_TAG_PROOF", decl.symbol, inst.span)
+            }
             if !kir_op_lifetime(ctx, inst, scope.region, at, j) {
                 return kir_issue(out, "KIR_ISLAND_ESCAPE_OR_EVACUATE", decl.symbol, inst.span)
             }
@@ -721,7 +720,10 @@ fn kir_verify_body(mod: KirModule, decl: KirDecl, cfg: KirCfg, out: Vec[KirDiagn
     if post.len() != cfg.blocks.len() {
         return kir_issue(out, "KIR_UNREACHABLE_BLOCK", decl.symbol, decl.span)
     }
-    let ctx = KirUses { mod: mod, cfg: cfg, defs: defs, dominators: kir_dominators(cfg, post) }
+    let pred = kir_cfg_predecessors(cfg)
+    let ctx = KirUses {
+        mod: mod, cfg: cfg, defs: defs, dominators: kir_dominators(cfg, post, pred), predecessors: pred,
+    }
     return kir_verify_uses(ctx, decl, post, out)
 }
 

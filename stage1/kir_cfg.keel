@@ -443,3 +443,70 @@ fn kir_value_numbers(cfg: KirCfg, blocks: KirBlockOrder) -> Vec[i64] {
     }
     return result
 }
+
+struct KirDefinitions {
+    block: Vec[i64],
+    position: Vec[i64],
+}
+
+fn kir_defining_inst(cfg: KirCfg, defs: KirDefinitions, operand: KirOperand) -> Option[KirInstruction] {
+    let slot = operand.value.slot
+    if operand.kind != KIR_OPERAND_VALUE || slot < 0 || slot >= cfg.values.len() { return None }
+    let position = defs.position.index_get(slot)
+    if position < 0 { return None }
+    return Some(cfg.blocks.index_get(defs.block.index_get(slot)).instructions.index_get(position))
+}
+
+fn kir_tag_tests(cfg: KirCfg, defs: KirDefinitions, tag: KirOperand, value: KirOperand) -> bool {
+    let inst = kir_defining_inst(cfg, defs, tag) orelse { return false }
+    if inst.opcode != KIR_OP_TAG { return false }
+    let input = inst.operands.index_get(0)
+    return input.kind == KIR_OPERAND_VALUE && input.value.slot == value.value.slot
+}
+
+fn kir_case_proves_tag(cfg: KirCfg, defs: KirDefinitions, term: KirTerminator, block: i64,
+    input: KirOperand, index: i64) -> bool {
+    if term.kind == KIR_TERM_SWITCH && kir_tag_tests(cfg, defs, term.value, input) {
+        let mut i = 0
+        while i < term.cases.len() {
+            let arm = term.cases.index_get(i)
+            if arm.edge.target.slot == block && arm.key.lo == (index as u64) { return true }
+            i += 1
+        }
+    }
+    if term.kind != KIR_TERM_BRANCH { return false }
+    let compare = kir_defining_inst(cfg, defs, term.value) orelse { return false }
+    if compare.opcode != KIR_OP_BINARY { return false }
+    let equal = str_eq(compare.operator, "==")
+    if (!equal && !str_eq(compare.operator, "!=")) ||
+        term.first.index_get(if equal { 0 } else { 1 }).target.slot != block { return false }
+    let a = compare.operands.index_get(0)
+    let b = compare.operands.index_get(1)
+    let constant = if a.kind == KIR_OPERAND_CONST { a } else { b }
+    let tag = if a.kind == KIR_OPERAND_CONST { b } else { a }
+    return constant.kind == KIR_OPERAND_CONST && constant.constant.kind == KIR_CONST_INT &&
+        constant.constant.lo == (index as u64) && kir_tag_tests(cfg, defs, tag, input)
+}
+
+// A projection is total when its construction is known or the single
+// incoming edge of a dominating block supplies the corresponding tag proof.
+fn kir_payload_guarded(cfg: KirCfg, defs: KirDefinitions, preds: Vec[Vec[KirBlockId]],
+    dominators: Vec[i64], projection: KirInstruction, block: i64) -> bool {
+    let input = projection.operands.index_get(0)
+    if input.kind != KIR_OPERAND_VALUE { return false }
+    let def = kir_defining_inst(cfg, defs, input)
+    if let Some(inst) = def {
+        if (inst.opcode == KIR_OP_WRAP || inst.opcode == KIR_OP_ENUM || inst.opcode == KIR_OP_ERROR_WIDEN) &&
+            inst.index == projection.index { return true }
+    }
+    let mut cursor = block
+    while cursor != cfg.entry.slot {
+        let incoming = preds.index_get(cursor)
+        if incoming.len() == 1 {
+            let predecessor = cfg.blocks.index_get(incoming.index_get(0).slot)
+            if kir_case_proves_tag(cfg, defs, predecessor.term, cursor, input, projection.index) { return true }
+        }
+        cursor = dominators.index_get(cursor)
+    }
+    return false
+}
