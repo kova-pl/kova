@@ -2,6 +2,10 @@
 
 #include "keel/common/source.hpp"
 
+#if !KEEL_HOST_ONLY
+#include "keel/frontend/token.hpp"
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -172,7 +176,19 @@ private:
     }
 
     std::string keel_name(Lexeme token) const {
-        if (token.text == "_" || lookup_keyword(token.text) != TokenKind::Ident)
+#if KEEL_HOST_ONLY
+        // Bindgen also runs without a linked Keel frontend in the seed executable.
+        constexpr std::string_view reserved[] = {
+            "_", "as", "bench", "break", "catch", "comptime", "const", "context", "continue",
+            "defer", "dyn", "else", "enum", "errdefer", "extern", "false", "fn", "for", "fuzz",
+            "if", "impl", "import", "in", "let", "match", "move", "mut", "new", "orelse", "own",
+            "package", "pub", "ref", "return", "select", "struct", "test", "trait", "true",
+            "try", "type", "unsafe", "using", "void", "while", "with",
+        };
+        if (std::ranges::find(reserved, token.text) != std::end(reserved))
+#else
+        if (lookup_keyword(token.text) != TokenKind::Ident)
+#endif
             fail(token, "name cannot be represented as a Keel identifier: " + std::string(token.text));
         return std::string(token.text);
     }
