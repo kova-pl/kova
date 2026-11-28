@@ -320,6 +320,40 @@ fn test_path_rejections() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_global_size_rejected() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let rejected = match writer.add_global("size", "512") {
+        Err(TarErr.InvalidPax) => true,
+        _ => false,
+    }
+    require(rejected, "writer rejects a global PAX size")
+    let empty_deletion = match writer.add_global("size", "") {
+        Err(TarErr.InvalidPax) => true,
+        _ => false,
+    }
+    require(empty_deletion, "writer rejects global PAX size deletion")
+
+    let data = try bytes_of("")
+    let entry = try TarEntry.regular("empty.txt", data)
+    try writer.add(entry)
+    entry.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let value = first orelse {
+        require(false, "missing entry after rejected global size")
+        return Ok(void)
+    }
+    require(value.path == "empty.txt" && value.size == 0,
+        "rejected global size leaves archive framing intact",
+    )
+    value.destroy()
+    require(match try reader.next() { None => true, _ => false }, "global size rejection EOF")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_ustar_roundtrip() {
         Ok(_) => true,
@@ -349,7 +383,13 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth && sixth && seventh, "writer test failed")
+    let eighth = match test_global_size_rejected() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth && seventh && eighth,
+        "writer test failed",
+    )
     println("dwu w1-007 writer PASS")
     return 0
 }
