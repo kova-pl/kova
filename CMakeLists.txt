@@ -784,6 +784,16 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     keel_enable_warnings(keel_dev)
     add_subdirectory(tools/keel_ui)
 
+    add_executable(keelc_ui_fmt_lint_tests tests/test_ui_fmt_lint.cpp)
+    target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_host_driver)
+    target_compile_definitions(keelc_ui_fmt_lint_tests PRIVATE KEEL_HOST_ONLY=1)
+    add_dependencies(keelc_ui_fmt_lint_tests keelc keel-ui)
+    keel_enable_warnings(keelc_ui_fmt_lint_tests)
+    keel_apply_rpath(keelc_ui_fmt_lint_tests)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
+    add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests "${_keel_public_exe}"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
+
     foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
         set(target keelc_${suite}_tests)
         add_executable(${target} tests/test_${suite}.cpp)
@@ -1121,16 +1131,6 @@ if(KEEL_LEGACY_STAGE0)
         COMMAND keelc_lint_check_tests "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
 endif()
-
-add_executable(keelc_ui_fmt_lint_tests tests/test_ui_fmt_lint.cpp)
-target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_host_driver)
-target_compile_definitions(keelc_ui_fmt_lint_tests PRIVATE KEEL_HOST_ONLY=1)
-add_dependencies(keelc_ui_fmt_lint_tests keelc)
-keel_enable_warnings(keelc_ui_fmt_lint_tests)
-keel_apply_rpath(keelc_ui_fmt_lint_tests)
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
-add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests "${_keel_public_exe}"
-         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ui-fmt-lint-tests")
 
 add_executable(keelc_cgu_codegen_tests tests/test_cgu_codegen.cpp)
 target_link_libraries(keelc_cgu_codegen_tests PRIVATE keel_codegen)
