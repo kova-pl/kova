@@ -8986,9 +8986,22 @@ extern "C" const char* keel_backend_layout_target(const char* triple) {
 }
 
 extern "C" int64_t keel_backend_is_host_target(const char* triple) {
-    const auto requested = normalized_target(triple).str();
-    return requested == normalized_target({}).str() ||
-        requested == llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple());
+    const auto requested = normalized_target(triple);
+    const auto host = normalized_target({});
+    const auto requested_os = requested.getOS();
+    const auto host_os = host.getOS();
+    const auto same_os = requested_os == host_os ||
+        (host.isOSDarwin() &&
+         (requested_os == llvm::Triple::Darwin || requested_os == llvm::Triple::MacOSX) &&
+         (host_os == llvm::Triple::Darwin || host_os == llvm::Triple::MacOSX));
+    const auto requested_environment = requested.getEnvironment();
+    const auto environment_matches = requested_environment == llvm::Triple::UnknownEnvironment ||
+        requested_environment == host.getEnvironment();
+    const auto requested_object_format = requested.getObjectFormat();
+    const auto object_format_matches = requested_object_format == llvm::Triple::UnknownObjectFormat ||
+        requested_object_format == host.getObjectFormat();
+    return requested.getArch() == host.getArch() && same_os && environment_matches &&
+        object_format_matches;
 }
 
 extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {

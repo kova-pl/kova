@@ -27,6 +27,14 @@ def by_name(records):
     return {record["qualified_name"]: record for record in records}
 
 
+def unversioned_host_triple(triple):
+    arch, vendor, os_and_environment = triple.split("-", 2)
+    os_name = os_and_environment.split("-", 1)[0]
+    if os_name.startswith(("macosx", "darwin")):
+        return f"{arch}-apple-darwin"
+    return f"{arch}-{vendor}-{os_name}"
+
+
 def terms(body):
     if isinstance(body, list):
         yield body
@@ -208,6 +216,14 @@ fn main() {
     run("build", source, host_flag, f"--emit-analysis={built}", "-o", binary)
     assert json.loads(built.read_bytes()) == native
     assert int(subprocess.check_output([binary])) == native["pointer_bytes"] == struct.calcsize("P")
+
+    host_equivalent = unversioned_host_triple(native["target_triple"])
+    equivalent_binary = temp / ("equivalent.exe" if sys.platform == "win32" else "equivalent")
+    equivalent_built = temp / "equivalent-build.json"
+    run("build", source, f"--target={host_equivalent}", f"--emit-analysis={equivalent_built}",
+        "-o", equivalent_binary)
+    assert json.loads(equivalent_built.read_bytes()) == native
+    assert int(subprocess.check_output([equivalent_binary])) == native["pointer_bytes"]
 
     for target in ("i386-unknown-linux-gnu", "wasm32-unknown-unsupported"):
         rejected = temp / "rejected.json"
