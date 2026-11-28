@@ -909,12 +909,26 @@ fn analysis_sources(st: CompilerState, index: AnalysisIndex, filter: String) -> 
     return "[" ++ bmeta_join(sources, ",") ++ "]"
 }
 
-fn analysis_packages(st: CompilerState, index: AnalysisIndex) -> String {
+fn analysis_referenced_packages(st: CompilerState, index: AnalysisIndex, roots: i64) -> i64 {
+    let packages = sym_index_new()
+    let mut i = 0
+    while i < svec_len(index.symbols) {
+        let id = sym_index_find(roots, svec_get(index.symbols, i))
+        if id >= 0 {
+            sym_index_insert(packages, package_name(st, ivec_get(st.fn_positions, id)), 0)
+        }
+        i += 1
+    }
+    return packages
+}
+
+fn analysis_packages(st: CompilerState, index: AnalysisIndex, referenced: i64) -> String {
     let packages = svec_new()
     let mut i = 0
     while i < svec_len(st.module_packages) {
         let pkg = svec_get(st.module_packages, i)
-        if sym_index_find(index.used_packages, pkg) == i {
+        if sym_index_find(index.used_packages, pkg) == i &&
+            (referenced == 0 || sym_index_find(referenced, pkg) >= 0) {
             let contracts = read_state_cell(st.bmeta_contracts)
             let cached = if contracts == 0 { -1 } else { sym_index_find(contracts, pkg) }
             let mut hash = ""
@@ -979,7 +993,10 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: String,
     return functions
 }
 
-fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, version: String) -> bool {
+fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String, version: String) -> bool {
+    let prefix = "@referenced-contracts:"
+    let limit_contracts = str_starts_with(selection, prefix)
+    let filter = if limit_contracts { str_slice(selection, str_len(prefix), str_len(selection)) } else { selection }
     let target = unsafe { keel_backend_layout_target(svec_get(st.target_config, 3)) }
     if str_eq(target, "") {
         report_error(st, "E0917", path, 1, 1, "analysis export requires a supported target")
@@ -1059,10 +1076,11 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, v
         }
         i += 1
     }
+    let referenced = if limit_contracts { analysis_referenced_packages(st, index, roots) } else { 0 }
     let document = "{\"schema\":\"keel.analysis.v1\",\"compiler_version\":" ++ bmeta_quote(version) ++
         ",\"target_triple\":" ++ bmeta_quote(triple) ++ ",\"pointer_bytes\":" ++ pointer ++
         ",\"byte_order\":" ++ bmeta_quote(if little { "little" } else { "big" }) ++
-        ",\"sources\":" ++ analysis_sources(st, index, filter) ++ ",\"packages\":" ++ analysis_packages(st, index) ++
+        ",\"sources\":" ++ analysis_sources(st, index, filter) ++ ",\"packages\":" ++ analysis_packages(st, index, referenced) ++
         ",\"enums\":[" ++ bmeta_join(enums, ",") ++ "],\"structs\":[" ++ bmeta_join(structs, ",") ++
         "],\"functions\":[" ++ bmeta_join(functions, ",") ++ "],\"symbols\":[" ++ bmeta_join(symbols, ",") ++
         "],\"synthetic_types\":[" ++ bmeta_join(shapes, ",") ++ "]}\n"

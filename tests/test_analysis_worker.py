@@ -277,6 +277,31 @@ def check_failed_graph_cache(root):
         assert recovered["ok"] and recovered["analysis"] == original["analysis"], recovered
 
 
+def check_referenced_contracts(root):
+    root.mkdir()
+    entry = root / "main.keel"
+    entry.write_text("""package app
+import x.ui
+import leaf.{child}
+@x.ui.state struct Settings { count: i64 = 1 }
+@x.ui.view fn parent() -> UiNode { return child() }
+""")
+    (root / "leaf.keel").write_text("""package leaf
+import x.ui
+pub @x.ui.view fn child() -> UiNode {
+    return Text(TextProps { text: Rx.const("child") })
+}
+""")
+    selection = "x.ui.view,x.ui.state"
+    full = json.loads(export(entry, root / "full.json", selection))
+    assert {"app", "leaf", "x.ui"} <= {p["name"] for p in full["packages"]}
+    assert any(item["qualified_name"] == "app.Settings" for item in full["structs"])
+    full["packages"] = [package for package in full["packages"] if package["name"] == "leaf"]
+    with analysis_worker() as send:
+        _, reply = send({"id": 1, "entry": str(entry), "filter": selection, "referenced_contracts": True})
+        assert reply["ok"] and reply["analysis"] == full, reply
+
+
 def check_warm_edit_latency(project):
     source = project / "src"
     source.mkdir(parents=True)
@@ -323,4 +348,5 @@ with TemporaryDirectory(prefix="keel-analysis-worker-") as temporary:
     check_overlay_parity(root / "parity")
     check_unsaved_entry(root)
     check_failed_graph_cache(root / "failed-graphs")
+    check_referenced_contracts(root / "referenced-contracts")
     check_warm_edit_latency(root / "latency")

@@ -353,7 +353,7 @@ KeelcAnalysisWorker::~KeelcAnalysisWorker() = default;
 
 ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& output,
                                          std::string_view filter, const SourceOverlays& overlays,
-                                         const std::vector<fs::path>& changed) {
+                                         const std::vector<fs::path>& changed, bool referenced_contracts) {
     const auto one_shot = [&] {
         auto result = client_.check(entry, output, {}, filter);
         if (result.status != 0 || (filter != "x.ui.view" && filter != "x.ui.view,x.ui.state") ||
@@ -434,10 +434,12 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             invalidated.push_back(JsonValue::string(fs::absolute(path).string()));
         const auto output_path = fs::absolute(output).string();
         const auto id = ++session_->id;
-        const auto request = JsonValue::object({{"id", JsonValue::integer(id)},
+        JsonValue::Object fields{{"id", JsonValue::integer(id)},
             {"entry", JsonValue::string(fs::absolute(entry).string())},
             {"filter", JsonValue::string(std::string(filter))}, {"output", JsonValue::string(output_path)},
-            {"overlays", JsonValue::object(std::move(sources))}, {"changed", JsonValue::array(std::move(invalidated))}});
+            {"overlays", JsonValue::object(std::move(sources))}, {"changed", JsonValue::array(std::move(invalidated))}};
+        if (referenced_contracts) fields.emplace_back("referenced_contracts", JsonValue::boolean(true));
+        const auto request = JsonValue::object(std::move(fields));
         const auto line = session_->exchange(request.serialize() + '\n', timeout_);
         try {
             const auto response = sema::JsonReader(line).read();

@@ -42,7 +42,7 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
                                           const fs::path& workspace = {}) {
     std::map<uint64_t, dev::DevViewInput> views;
     for (const auto& entry : entries) {
-        const auto checked = worker.check(entry, analysis, preview_filter, overlays, changed);
+        const auto checked = worker.check(entry, analysis, preview_filter, overlays, changed, true);
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }

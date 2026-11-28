@@ -5382,7 +5382,11 @@ public:
         if (fs::is_directory(entry)) throw std::runtime_error("entry must be a source file");
         const auto root = worker_project_root(entry, worker_option(request, "project_root"));
         const auto target = worker_option(request, "target");
-        const auto filter = worker_option(request, "filter");
+        auto filter = worker_option(request, "filter");
+        const auto& contracts = request.at("referenced_contracts");
+        if (!contracts.source.empty() && !std::holds_alternative<bool>(contracts.value))
+            throw std::runtime_error("referenced_contracts must be a boolean");
+        if (contracts.flag()) filter.insert(0, "@referenced-contracts:");
         const auto output = worker_option(request, "output");
         if (!request.at("output").source.empty()) (void)worker_path(output, "output");
 

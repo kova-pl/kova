@@ -61,7 +61,8 @@ public:
     ~KeelcAnalysisWorker();
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
                         std::string_view filter, const SourceOverlays& overlays = {},
-                        const std::vector<std::filesystem::path>& changed = {});
+                        const std::vector<std::filesystem::path>& changed = {},
+                        bool referenced_contracts = false);
 
 private:
     struct Session;
