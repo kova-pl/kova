@@ -128,6 +128,8 @@ int64_t keel_host_resolve_project_snapshot(const char* input, const char* comman
                                           const char* definitions, const char* cache,
                                           int64_t fields, int64_t inputs);
 void keel_host_close_project(int64_t project);
+/* End the frontend cache session belonging to this project and close it. */
+void keel_host_finalize_project(int64_t project);
 const char* keel_host_project_error(void);
 int64_t keel_host_project_input_count(int64_t project);
 const char* keel_host_project_input(int64_t project, int64_t index);
@@ -144,6 +146,8 @@ int64_t keel_backend_archive_kir(const char* kir, const char* output, const char
 int64_t keel_host_project_library_output(int64_t project);
 void keel_host_reset_loaded_sources(int64_t project);
 void keel_host_record_loaded_source(int64_t project, const char* path);
+/* Replace the loaded source list with a copy of the caller's compiler vector. */
+int64_t keel_host_set_loaded_sources(int64_t project, int64_t paths);
 int64_t keel_host_prepare_native_link(int64_t project, int64_t index, const char* target,
                                       int64_t testing, const char* libraries, const char* cache, int64_t archive);
 /* Copies discovered paths into the caller's compiler string vectors. */

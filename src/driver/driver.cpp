@@ -3399,6 +3399,7 @@ bool copy_frontend_input(int64_t fields) {
 
 // fields holds the whole KIR on a hit, or the package source contract and shadowed builtins for a patch.
 extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields) {
+    if (handle) host_project(handle).loaded_paths.clear();
     if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
     if (copy_frontend_input(fields)) return frontend_session->mode;
     frontend_session->project->loaded_paths.clear();
@@ -3998,6 +3999,20 @@ extern "C" void keel_host_reset_loaded_sources(int64_t handle) {
 
 extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path) {
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
+}
+
+extern "C" int64_t keel_host_set_loaded_sources(int64_t handle, int64_t paths) {
+    if (!handle) return 0;
+    try {
+        std::vector<std::string> sources;
+        const auto count = keel_svec_len(paths);
+        sources.reserve(static_cast<size_t>(count));
+        for (int64_t i = 0; i < count; ++i) sources.emplace_back(keel_svec_get(paths, i));
+        host_project(handle).loaded_paths = std::move(sources);
+        return 1;
+    } catch (const std::exception&) {
+        return 0;
+    }
 }
 
 extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
