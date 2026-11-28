@@ -511,6 +511,78 @@ fn test_addr_port() -> void {
     }
 }
 
+fn test_addr_port_boundaries() -> void {
+    let inputs: [8]String = [
+        "192.0.2.1:1",
+        "192.0.2.1:00001",
+        "255.255.255.255:65535",
+        "0.0.0.0:00000",
+        "[2001:db8::1%eth0]:0",
+        "[::ffff:192.0.2.1]:65535",
+        "[0:0:0:0:0:0:0:0]:80",
+        "[1:0:0:2:0:0:3:4]:80",
+    ]
+    let expected: [8]String = [
+        "192.0.2.1:1",
+        "192.0.2.1:1",
+        "255.255.255.255:65535",
+        "0.0.0.0:0",
+        "[2001:db8::1%eth0]:0",
+        "[::ffff:192.0.2.1]:65535",
+        "[::]:80",
+        "[1::2:0:0:3:4]:80",
+    ]
+    let mut index = 0
+    while index < 8 {
+        let parsed = AddrPort.parse(inputs[index]) catch |_| {
+            return require("AddrPort boundary parse " ++ inputs[index], false)
+        }
+        require("AddrPort boundary format " ++ inputs[index], parsed.to_string() == expected[index])
+        index += 1
+    }
+
+    let maximum = AddrPort.parse("[::]:65535") catch |_| {
+        return require("AddrPort maximum parse", false)
+    }
+    require("AddrPort maximum fields", maximum.port == 65535 && maximum.is_ipv6() &&
+        maximum.addr.is_unspecified(),
+    )
+    require("AddrPort negative construction", match AddrPort.new(
+        IpAddr.parse("::1") catch |_| maximum.addr,
+        -1,
+    ) {
+        Err(AddrErr.InvalidPort) => true,
+        _ => false,
+    },
+    )
+
+    let invalid: [14]String = [
+        "1.2.3.4:000000",
+        "1.2.3.4: 00080",
+        "1.2.3.4::80",
+        "1.2.3.4:80 ",
+        "[::1]:080 ",
+        "[::1]:+80",
+        "[::1]: 80",
+        "[::1]::",
+        "[::1]:٨٠",
+        "[[::1]]:80",
+        "[::1]:80]",
+        "[::1]:0x50",
+        "192.0.2.1:65535\n",
+        "1.2.3.4:65535\t",
+    ]
+    index = 0
+    while index < 14 {
+        require("reject AddrPort boundary " ++ invalid[index], match AddrPort.parse(invalid[index]) {
+            Err(_) => true,
+            Ok(_) => false,
+        },
+        )
+        index += 1
+    }
+}
+
 fn test_ip_prefix() -> void {
     let inputs: [15]String = [
         "0.0.0.0/0",
@@ -663,6 +735,124 @@ fn test_ip_prefix() -> void {
     }
 }
 
+fn test_ip_prefix_boundaries() -> void {
+    let inputs: [15]String = [
+        "128.0.0.0/1",
+        "255.0.0.0/1",
+        "10.0.0.1/32",
+        "0.0.0.1/0",
+        "255.255.255.255/31",
+        "255.255.255.255/24",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/1",
+        "2001:db8:ffff::/48",
+        "2001:db8:1234:5678:9abc:def0:1234:5678/1",
+        "2001:db8::1/64",
+        "2001:db8::1/127",
+        "::ffff:192.0.2.255/128",
+        "8000::/1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        "::ffff:192.0.2.255/120",
+    ]
+    let expected: [15]String = [
+        "128.0.0.0/1",
+        "128.0.0.0/1",
+        "10.0.0.1/32",
+        "0.0.0.0/0",
+        "255.255.255.254/31",
+        "255.255.255.0/24",
+        "8000::/1",
+        "2001:db8:ffff::/48",
+        "::/1",
+        "2001:db8::/64",
+        "2001:db8::/127",
+        "::ffff:192.0.2.255/128",
+        "8000::/1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        "::ffff:192.0.2.0/120",
+    ]
+    let mut index = 0
+    while index < 15 {
+        let parsed = IpPrefix.parse(inputs[index]) catch |_| {
+            return require("IpPrefix boundary parse " ++ inputs[index], false)
+        }
+        require("IpPrefix boundary format " ++ inputs[index], parsed.to_string() == expected[index])
+        index += 1
+    }
+
+    let v4_one = IpPrefix.parse("128.0.0.0/1") catch |_| {
+        return require("IPv4 /1 parse", false)
+    }
+    require("IPv4 /1 containment", v4_one.contains_v4(Ipv4Addr.new(128, 0, 0, 0)) &&
+        v4_one.contains_v4(Ipv4Addr.new(255, 255, 255, 255)) &&
+        !v4_one.contains_v4(Ipv4Addr.new(127, 255, 255, 255)) &&
+        v4_one.mask().to_string() == "128.0.0.0",
+    )
+
+    let pair = IpPrefix.parse("255.255.255.254/31") catch |_| v4_one
+    require("IPv4 /31 boundary", pair.contains_v4(Ipv4Addr.new(255, 255, 255, 254)) &&
+        pair.contains_v4(Ipv4Addr.new(255, 255, 255, 255)) &&
+        !pair.contains_v4(Ipv4Addr.new(255, 255, 255, 253)) &&
+        pair.mask().to_string() == "255.255.255.254",
+    )
+
+    let v6_one = IpPrefix.parse("8000::/1") catch |_| v4_one
+    require("IPv6 /1 containment",
+        v6_one.contains_v6(Ipv6Addr.parse("8000::") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        v6_one.contains_v6(Ipv6Addr.parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        !v6_one.contains_v6(Ipv6Addr.parse("7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        v6_one.mask().to_string() == "8000::",
+    )
+
+    let v6_pair = IpPrefix.parse("::/127") catch |_| v4_one
+    require("IPv6 /127 boundary", v6_pair.contains_v6(Ipv6Addr.new([0 as u16; 8])) &&
+        v6_pair.contains_v6(Ipv6Addr.parse("::1") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        !v6_pair.contains_v6(Ipv6Addr.parse("::2") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        v6_pair.mask().to_string() == "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+    )
+
+    let host6 = IpPrefix.parse("2001:db8::1/128") catch |_| v4_one
+    require("IPv6 host prefix", host6.is_host() && host6.host_bits() == 0 &&
+        host6.contains_v6(Ipv6Addr.parse("2001:db8::1") catch |_| Ipv6Addr.new([0 as u16; 8])) &&
+        !host6.contains_v6(Ipv6Addr.parse("2001:db8::2") catch |_| Ipv6Addr.new([0 as u16; 8])),
+    )
+
+    let v4_addr = IpAddr.V4(Ipv4Addr.new(10, 0, 0, 0))
+    let v6_addr = IpAddr.parse("2001:db8::") catch |_| v4_addr
+    require("IpPrefix constructor bounds", match IpPrefix.new(v4_addr, -1) {
+        Err(AddrErr.InvalidPrefix) => true,
+        _ => false,
+    } && match IpPrefix.new(v4_addr, 33) {
+        Err(AddrErr.InvalidPrefix) => true,
+        _ => false,
+    } && match IpPrefix.new(v6_addr, 129) {
+        Err(AddrErr.InvalidPrefix) => true,
+        _ => false,
+    },
+    )
+
+    let invalid: [10]String = [
+        "10.0.0.0/ 0008",
+        "10.0.0.0/+0",
+        "10.0.0.0/00",
+        "10.0.0.0/0 ",
+        "0.0.0.0//0",
+        "/",
+        ":/0",
+        "2001:db8::1/#32",
+        "1.2.3.4/032",
+        "1.2.3.4/33",
+    ]
+    index = 0
+    while index < 10 {
+        require("reject IpPrefix boundary " ++ invalid[index], match IpPrefix.parse(invalid[index]) {
+            Err(_) => true,
+            Ok(_) => false,
+        },
+        )
+        index += 1
+    }
+}
+
 fn main() -> i64 {
     test_ipv4()
     test_ipv4_boundaries()
@@ -670,7 +860,9 @@ fn main() -> i64 {
     test_rfc5952_corpus()
     test_ip_addr()
     test_addr_port()
+    test_addr_port_boundaries()
     test_ip_prefix()
+    test_ip_prefix_boundaries()
     println("DWU 009 IP address corpus PASS")
     return 0
 }
