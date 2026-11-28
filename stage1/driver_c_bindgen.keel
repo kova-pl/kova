@@ -206,20 +206,37 @@ fn cb_base(parser: CBindingParser) -> CBindingType {
 fn cb_positive(parser: CBindingParser) -> u64 {
     let pos = cb_advance(parser)
     let text = svec_get(parser.tokens, pos)
+    let hex = str_starts_with(text, "0x") || str_starts_with(text, "0X")
+    let radix: u64 = if hex { 16 } else if str_at(text, 0) == 48 { 8 } else { 10 }
+    let maximum = (-1) as u64
     let mut value: u64 = 0
-    let mut i = 0
+    let mut i = if hex { 2 } else { 0 }
     while i < str_len(text) {
         let byte = str_at(text, i)
-        if !driver_digit(byte) || value > (1844674407370955161 as u64) ||
-            (value == (1844674407370955161 as u64) && byte > 53) {
-            cb_error(parser, pos, "expected a positive decimal integer")
+        let digit = if driver_digit(byte) { byte - 48 }
+            else if byte >= 65 && byte <= 70 { byte - 55 }
+            else if byte >= 97 && byte <= 102 { byte - 87 }
+            else { 16 }
+        if (digit as u64) >= radix || value > (maximum - (digit as u64)) / radix {
+            cb_error(parser, pos, "expected a positive C integer literal in range")
             return 0
         }
-        value = value * 10 + ((byte - 48) as u64)
+        value = value * radix + (digit as u64)
         i += 1
     }
-    if value == 0 { cb_error(parser, pos, "expected a positive decimal integer") }
+    if value == 0 { cb_error(parser, pos, "expected a positive C integer literal in range") }
     return value
+}
+
+fn cb_decimal(value: u64) -> String {
+    let mut digits = value
+    let mut text = ""
+    while digits > 0 {
+        let digit = (digits % 10) as i64
+        text = str_slice("0123456789", digit, digit + 1) ++ text
+        digits /= 10
+    }
+    return text
 }
 
 fn cb_declarator(parser: CBindingParser, optional: bool, depth: i64) -> CBindingDecl {
@@ -241,13 +258,10 @@ fn cb_declarator(parser: CBindingParser, optional: bool, depth: i64) -> CBinding
         name = cb_name(parser)
     }
     while cb_take(parser, "[") {
-        let text = cb_peek(parser, 0)
         let value = cb_positive(parser)
         cb_expect(parser, "]")
-        let mut start = 0
-        while str_at(text, start) == 48 { start += 1 }
         if value > 0 {
-            let _array = svec_push(layers, str_slice(text, start, str_len(text)))
+            let _array = svec_push(layers, cb_decimal(value))
         }
     }
     let mut i = ivec_len(pointers) - 1
