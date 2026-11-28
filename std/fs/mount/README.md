@@ -82,8 +82,9 @@ write operations. Per-path admission is still enforced during delegation.
 ## Directory Snapshots
 
 `read_dir` returns the owning backend's bounded snapshot plus synthetic
-`Directory` entries for mounts whose parent is the opened directory. Backend
-entries retain their order; mount entries are appended in registration order.
+`Directory` entries for mounts whose parent is the opened directory. A successful
+rename updates the saved paths of open directory handles in the moved subtree.
+Backend entries retain their order; mount entries are appended in registration order.
 If an underlying entry already has the same name, it is retained in place and
 reported as a directory. The merged result is bounded by `max_entries`;
 overflow returns `FsError.LimitExceeded` rather than truncating.

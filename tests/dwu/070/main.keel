@@ -899,6 +899,10 @@ fn kind_label(kind: FileKind) -> String {
 fn entry_summary(fs: dyn Fs, path: String, max_entries: i64) -> Result[String, FsError] {
     let dir = try fs.open_dir(PathView.posix(path))
     defer fs.close_dir(dir) catch |_| {}
+    return dir_entry_summary(fs, dir, max_entries)
+}
+
+fn dir_entry_summary(fs: dyn Fs, dir: Dir, max_entries: i64) -> Result[String, FsError] {
     let mut entries = try fs.read_dir(dir, max_entries)
     defer entries.destroy()
     let mut result = ""
@@ -918,7 +922,11 @@ fn entry_summary(fs: dyn Fs, path: String, max_entries: i64) -> Result[String, F
 }
 
 fn expect_entry_summary(fs: dyn Fs, path: String, max_entries: i64, expected: String) -> void {
-    let actual = match entry_summary(fs, path, max_entries) {
+    expect_summary(entry_summary(fs, path, max_entries), expected)
+}
+
+fn expect_summary(result: Result[String, FsError], expected: String) -> void {
+    let actual = match result {
         Ok(value) => value,
         Err(_) => {
             assert_msg(false, "expected directory summary")
@@ -1104,6 +1112,39 @@ fn check_rename_routing(mut last_issuer: i64) -> void {
     left.destroy()
     right.destroy()
     read_only.destroy()
+}
+
+fn check_renamed_dir_handles(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    backend.add_dir("old")
+    backend.add_dir("old/sub")
+    backend.add_dir("older")
+    let overlay = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    let router = expect_mount(MountFs.create(723))
+    expect_void(router.mount(PathView.posix("m"), backend))
+
+    let parent = expect_dir(router.open_dir(PathView.posix("m/old")))
+    let descendant = expect_dir(router.open_dir(PathView.posix("m/old/sub")))
+    let sibling = expect_dir(router.open_dir(PathView.posix("m/older")))
+    expect_void(router.rename(PathView.posix("m/./old"), PathView.posix("m/new")))
+    expect_error(
+        router.rename(PathView.posix("m/new"), PathView.posix("m/older")),
+        FsError.AlreadyExists,
+    )
+    expect_void(router.mount(PathView.posix("m/new/parent-mount"), overlay))
+    expect_void(router.mount(PathView.posix("m/new/sub/sub-mount"), overlay))
+    expect_void(router.mount(PathView.posix("m/older/sibling-mount"), overlay))
+
+    expect_summary(dir_entry_summary(router, parent, 2), "sub:d|parent-mount:d")
+    expect_summary(dir_entry_summary(router, descendant, 1), "sub-mount:d")
+    expect_summary(dir_entry_summary(router, sibling, 1), "sibling-mount:d")
+    expect_void(router.close_dir(parent))
+    expect_void(router.close_dir(descendant))
+    expect_void(router.close_dir(sibling))
+
+    router.destroy()
+    overlay.destroy()
+    backend.destroy()
 }
 
 fn check_handle_lifecycle(mut last_issuer: i64) -> void {
@@ -1370,6 +1411,7 @@ fn main() -> i64 {
     check_normalization_and_unmounted(mut last_issuer)
     check_read_only_mounts(mut last_issuer)
     check_rename_routing(mut last_issuer)
+    check_renamed_dir_handles(mut last_issuer)
     check_handle_lifecycle(mut last_issuer)
     check_mount_ancestor_mutations(mut last_issuer)
     check_handle_issuers(mut last_issuer)
