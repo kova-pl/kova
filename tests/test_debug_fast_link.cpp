@@ -334,7 +334,8 @@ std::vector<fs::path> merged_libraries(const fs::path& cache) {
     return result;
 }
 
-void test_project(const fs::path& work, const std::string& keelc, const fs::path& tools) {
+void test_project(const fs::path& work, const std::string& keelc, const fs::path& tools,
+                  const std::string& compiler, bool msvc, const fs::path& include) {
     const auto app = work / "app";
     const auto cache = work / "cache";
     const auto first = work / "first";
@@ -343,6 +344,10 @@ void test_project(const fs::path& work, const std::string& keelc, const fs::path
     set_environment("KEEL_CGU_COUNT", "4");
     set_environment("KEEL_CGU_CACHE", "1");
     set_environment("KEEL_FRONTEND_CACHE", "1");
+
+    const auto vendor = work / "vendor.o";
+    write(work / "vendor.c", "int keel_vendor_value(void) { return 73; }\n");
+    compile_c(work, compiler, msvc, include, work / "vendor.c", vendor);
 
     write(app / "keel.mod", R"KEEL(.{name: "app", deps: .{first: .{path = "../first"}, second: .{path = "../second"}}})KEEL");
     write(first / "keel.mod", R"KEEL(.{name: "first"})KEEL");
@@ -361,6 +366,9 @@ pub fn reader() -> dyn Reader { return Value { number: private_value() } }
 
 pub const REQUEST: Key[i64] = Key[i64] {}
 pub fn from_context() -> i64 { return context.get(REQUEST) orelse -1 }
+
+extern "c" fn keel_vendor_value() -> i32
+pub fn vendor_answer() -> i32 { return unsafe { keel_vendor_value() } }
 
 pub fn launch(tasks: TaskMgr) {
     match tasks.spawn(move || { println("task") }) {
@@ -391,6 +399,7 @@ fn zero() -> i64 { return 0 }
 fn expected() -> i64 { return 42 }
 
 fn main() -> i64 {
+    assert_eq(vendor_answer() as i64, 73)
     let obj = reader()
     assert_eq(plus(obj.value()), expected())
     let val = with (REQUEST: 42) { from_context() }
@@ -418,7 +427,8 @@ fn main() -> i64 {
     fs::create_directory(output);
     const auto debug = executable_path(output / "debug");
     const auto build = [&](const fs::path& binary, std::initializer_list<std::string> flags) {
-        std::vector<std::string> command{keelc, "build", app.string(), "--timings", "--json", "-o", binary.string()};
+        std::vector<std::string> command{keelc, "build", app.string(), "--timings", "--json",
+                                         "--link-lib=" + vendor.string(), "-o", binary.string()};
         command.insert(command.end(), flags);
         return run(work, command);
     };
@@ -443,6 +453,7 @@ fn main() -> i64 {
     const auto public_symbols = run(work, {find_program("nm"), "-D", "--defined-only", image.string()});
 #endif
     require(!public_symbols.contains("private_value"), "dependency internals stay hidden");
+    require(!public_symbols.contains("vendor_answer"), "the native-backed caller stays in the executable");
     require(public_symbols.contains("keel_fn_reader") && public_symbols.contains("keel_fn_answer"),
             "merged image exports Keel calls from both packages");
 
@@ -478,7 +489,8 @@ fn main() -> i64 {
 
     for (const auto& flags : {std::vector<std::string>{"--release"}, {"--linkage=static"}, {"--release", "-O0"}}) {
         const auto binary = executable_path(work / "static");
-        std::vector<std::string> command{keelc, "build", app.string(), "-o", binary.string()};
+        std::vector<std::string> command{keelc, "build", app.string(), "--link-lib=" + vendor.string(),
+                                         "-o", binary.string()};
         command.insert(command.end(), flags.begin(), flags.end());
         run(work, command);
         require(run(work, {binary.string()}) == expected, "static and dynamic output agree");
@@ -525,7 +537,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_runtime_boundary(scratch.path, argv[2], std::string_view(argv[3]) == "msvc", argv[4], argv[5], argv[6]);
-        test_project(scratch.path, argv[1], argv[6]);
+        test_project(scratch.path, argv[1], argv[6], argv[2], std::string_view(argv[3]) == "msvc", argv[4]);
         std::cout << "Debug fast-link checks passed\n";
         return 0;
     } catch (const std::exception& error) {

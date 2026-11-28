@@ -37,9 +37,9 @@
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
-#if defined(_WIN32)
 #include <llvm/Object/COFF.h>
-#endif
+#include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/MachO.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -9288,14 +9288,57 @@ struct NativeDependencyPartition {
     std::vector<std::string> owners;
 };
 
+llvm::Expected<std::unordered_set<std::string>> native_runtime_exports(llvm::StringRef path) {
+    auto binary = llvm::object::ObjectFile::createObjectFile(path);
+    if (!binary) return binary.takeError();
+
+    // The native link also supplies the separate crypto archive.
+    std::unordered_set<std::string> symbols{
+        "keel_ed25519_public_key_from_seed", "keel_ed25519_sign",
+        "keel_ed25519_verify", "keel_ed25519_verify_parts"};
+    const auto* image = binary->getBinary();
+    if (const auto* macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(image)) {
+        llvm::Error error = llvm::Error::success();
+        for (const auto& symbol : macho->exports(error)) {
+            auto name = symbol.name();
+            if (name.consume_front("_")) symbols.insert(name.str());
+        }
+        if (error) return error;
+    } else if (const auto* elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(image)) {
+        using llvm::object::SymbolRef;
+        for (const auto& symbol : elf->getDynamicSymbolIterators()) {
+            auto flags = symbol.getFlags();
+            if (!flags) return flags.takeError();
+            if (!(*flags & SymbolRef::SF_Exported) || (*flags & SymbolRef::SF_Undefined)) continue;
+            auto name = symbol.getName();
+            if (!name) return name.takeError();
+            symbols.insert(name->str());
+        }
+    } else if (const auto* coff = llvm::dyn_cast<llvm::object::COFFObjectFile>(image)) {
+        for (const auto& symbol : coff->export_directories()) {
+            llvm::StringRef name;
+            if (auto error = symbol.getSymbolName(name)) return error;
+            if (!name.empty()) symbols.insert(name.str());
+        }
+    }
+    return symbols;
+}
+
 NativeDependencyPartition partition_native_dependencies(const ir::IrModule& module, const KirModuleSource& source,
                                                          const NativeDependencyLink& inputs,
-                                                         bool has_native_inputs) {
+                                                         bool has_native_inputs, llvm::StringRef shared_runtime) {
     NativeDependencyPartition partition;
     const auto count = module.functions.size();
     partition.owners.resize(count);
     std::unordered_map<std::string, size_t> definitions;
     std::unordered_set<std::string> foreign_symbols;
+    std::unordered_set<std::string> runtime_symbols;
+    if (has_native_inputs) {
+        auto exports = native_runtime_exports(shared_runtime);
+        if (exports) runtime_symbols = std::move(*exports);
+        // Keep foreign calls in the executable when the ABI cannot be read.
+        else llvm::consumeError(exports.takeError());
+    }
     std::unordered_map<std::string, const ir::IrVtable*> vtables;
     for (const auto& vt : module.vtables) vtables.emplace(vt.trait_name + "::" + vt.concrete_struct, &vt);
 
@@ -9303,7 +9346,8 @@ NativeDependencyPartition partition_native_dependencies(const ir::IrModule& modu
     for (size_t i = 0; i < count; ++i) {
         const auto& fn = module.functions[i];
         if (fn.is_extern) {
-            if (!fn.from_metadata && !fn.name.starts_with("keel_")) foreign_symbols.insert(fn.name);
+            if (has_native_inputs && !fn.from_metadata && !runtime_symbols.contains(fn.name))
+                foreign_symbols.insert(fn.name);
             continue;
         }
         definitions.emplace(fn.name, i);
@@ -9339,7 +9383,7 @@ NativeDependencyPartition partition_native_dependencies(const ir::IrModule& modu
             if (target == definitions.end()) {
                 // These declarations may resolve to workspace-owned C/C++
                 // objects or libraries. Keep that binding in the executable.
-                if (has_native_inputs && foreign_symbols.contains(name)) requires_native_input[i] = true;
+                if (foreign_symbols.contains(name)) requires_native_input[i] = true;
                 continue;
             }
             callees[i].push_back(target->second);
@@ -9412,7 +9456,8 @@ bool prepare_native_dependencies(ir::IrModule& module, const KirModuleSource& so
                                  std::vector<std::string>& libraries, std::string& error) {
     namespace fs = std::filesystem;
     const auto& inputs = *opts.native_dependencies;
-    partition = partition_native_dependencies(module, source, inputs, !libraries.empty());
+    const auto shared_runtime = LlvmBackend::shared_runtime_library();
+    partition = partition_native_dependencies(module, source, inputs, !libraries.empty(), shared_runtime);
     if (partition.packages.empty()) return true;
 
     auto package_opts = opts;
@@ -9421,7 +9466,7 @@ bool prepare_native_dependencies(ir::IrModule& module, const KirModuleSource& so
     // Archive keys include the exported ABI and declarations used to lower
     // cross-package calls. Full aggregate layouts are conservative inputs.
     const auto abi = kir_codegen_fingerprint(package_opts) + "\n" + normalize_kir_key_text(source.global_text);
-    auto merge_key = "keel-native-deps-v1\n" + cache_file_digest(LlvmBackend::shared_runtime_library()) + "\n";
+    auto merge_key = "keel-native-deps-v1\n" + cache_file_digest(shared_runtime) + "\n";
     std::vector<std::string> signatures;
     for (const auto& fn : module.functions) {
         if (fn.name != "main") signatures.push_back(function_abi_signature(fn, *module.types));
