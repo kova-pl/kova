@@ -5,8 +5,6 @@
 //! cleanup is opt-in and unlinks only when the pathname still has the
 //! device/inode identity recorded before publication. A directory under exclusive
 //! control is required when removal must be race-free.
-//! Linux pathname binds require a trusted procfs mount at `/proc` and access to
-//! `/proc/thread-self/fd`.
 
 package std.net.unix
 
@@ -131,6 +129,8 @@ extern "c" fn syscall(number: i64, directory: i64, path: String, mode: i64, flag
 extern "c" fn fchmod(fd: i32, mode: u32) -> i32
 @cfg(target_os: "linux")
 extern "c" fn fstatfs(fd: i32, status: i64) -> i32
+@cfg(target_os: "linux")
+extern "c" fn keel_unix_bind_at(fd: i32, directory: i32, address: i64, length: u32) -> i32
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -794,12 +794,21 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 }
 
 @cfg(target_os: "linux")
-fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
+fn unix_proc_bind_failed(errno: i64) -> Result[bool, UnixError] {
+    // EPERM, ENOENT, EACCES, ENOTDIR, or ELOOP can indicate unavailable procfs.
+    if errno == 1 || errno == 2 || errno == 13 || errno == 20 || errno == 40 {
+        return Ok(false)
+    }
+    return Err(unix_os_error(errno))
+}
+
+@cfg(target_os: "linux")
+fn unix_bind_staged_procfs(fd: i32, directory: i32) -> Result[bool, UnixError] {
     let proc_fds = unsafe {
         openat(AT_FDCWD, PROC_FD_DIRECTORY, DIRECTORY_OPEN_FLAGS | O_NOFOLLOW_FLAG)
     }
     if proc_fds < 0 {
-        return Err(unix_last_error())
+        return unix_proc_bind_failed(unix_os_errno())
     }
     defer { unix_close_fd(proc_fds) }
     let status = unsafe { malloc(512) }
@@ -808,16 +817,35 @@ fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     }
     defer { unsafe { free(status) } }
     if unsafe { fstatfs(proc_fds, status) } != 0 {
-        return Err(unix_last_error())
+        return unix_proc_bind_failed(unix_os_errno())
     }
     // f_type is the first word of struct statfs on the supported Linux ABIs.
     if unsafe { ptr_load[i64](status, 0) } != PROC_SUPER_MAGIC {
-        return Err(UnixError.Unsupported)
+        return Ok(false)
     }
     // Resolve the staging fd through the verified open procfs directory.
     let path = PROC_FD_DIRECTORY ++ "/" ++ fmt_u64(proc_fds as u64) ++ "/" ++
     fmt_u64(directory as u64) ++ "/" ++ STAGED_SOCKET
-    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
+    let address = try unix_sockaddr_text(path, 2)
+    defer { unsafe { free(address.address) } }
+    if unix_os_bind(fd, address.address, address.length) != 0 {
+        return unix_proc_bind_failed(unix_os_errno())
+    }
+    return Ok(true)
+}
+
+@cfg(target_os: "linux")
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
+    if try unix_bind_staged_procfs(fd, directory) {
+        return Ok(void)
+    }
+    let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
+    defer { unsafe { free(address.address) } }
+    let errno = unsafe { keel_unix_bind_at(fd, directory, address.address, address.length as u32) }
+    if errno != 0 {
+        return Err(unix_os_error(errno as i64))
+    }
+    return Ok(void)
 }
 
 @cfg(target_os: "macos")

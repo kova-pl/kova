@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +154,23 @@ INTERPOSE(int, pipe, (int descriptors[2]))
 #else
 static int verified_proc_fds = -1;
 
+INTERPOSE(int, openat, (int directory, const char *path, int flags, ...))
+{
+    const char *mode = getenv("DWU041_PROCFS_MODE");
+    if (mode && strcmp(mode, "missing") == 0 && strcmp(path, "/proc/thread-self/fd") == 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode_t permissions = va_arg(args, mode_t);
+        va_end(args);
+        return CALL_REAL(openat, directory, path, flags, permissions);
+    }
+    return CALL_REAL(openat, directory, path, flags);
+}
+
 INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
 {
     int result = CALL_REAL(fstatfs, fd, status);
@@ -198,7 +216,13 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
             fputs("expected the verified procfs fd to stay open through bind\n", stderr);
             abort();
         }
+        const char *mode = getenv("DWU041_PROCFS_MODE");
+        if (mode && strcmp(mode, "denied") == 0) {
+            errno = EACCES;
+            return -1;
+        }
     }
+    staged = staged || (length == path_offset + sizeof("s") && memcmp(path, "s", sizeof("s")) == 0);
 #endif
     if (address->sa_family == AF_UNIX && staged && getenv("DWU041_STAGE_EACCES")) {
         errno = EACCES;

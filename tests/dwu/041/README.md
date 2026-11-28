@@ -15,7 +15,8 @@ This gate covers the Unix-domain socket capability under `std/net/unix/`:
   parent renames before and after native bind, and inode exhaustion with an
   occupied pathname.
 - Linux staged binds with fork forbidden and `waitpid` denied, including
-  procfs validation and descriptor lifetime, under default, ignored, and
+  procfs validation, descriptor lifetime, and fallback when the fd directory
+  is missing or pathname lookup is denied, under default, ignored, and
   `SA_NOCLDWAIT` SIGCHLD dispositions.
 - macOS rollback after a denied `waitpid` and helper exit while an unrelated
   child is alive, under the same SIGCHLD dispositions.

@@ -60,11 +60,13 @@ for name in addr_test socket_test error_test; do
             "${CC:-cc}" -dynamiclib tests/dwu/041/staging_faults.c -o "$work/faults.dylib"
             preload="DYLD_INSERT_LIBRARIES=$work/faults.dylib"
             helper_faults=1
+            procfs_modes=available
             ;;
         Linux)
             "${CC:-cc}" -shared -fPIC tests/dwu/041/staging_faults.c -ldl -o "$work/faults.so"
             preload="LD_PRELOAD=$work/faults.so"
             helper_faults=0
+            procfs_modes='available missing denied'
             ;;
         *)
             DWU041_TMPDIR="$socket_work" "$work/$name"
@@ -72,9 +74,16 @@ for name in addr_test socket_test error_test; do
             ;;
     esac
     for sigchld in default ignore no-cld-wait; do
-        printf 'DWU 041 Unix errors (SIGCHLD %s)\n' "$sigchld"
-        env "$preload" DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
-            DWU041_HELPER_FAULTS="$helper_faults" DWU041_SIGCHLD="$sigchld" "$work/$name"
+        for procfs in $procfs_modes; do
+            if [ "$procfs" = available ]; then
+                printf 'DWU 041 Unix errors (SIGCHLD %s)\n' "$sigchld"
+            else
+                printf 'DWU 041 Unix errors (SIGCHLD %s, procfs %s)\n' "$sigchld" "$procfs"
+            fi
+            env "$preload" DWU041_TMPDIR="$socket_work" DWU041_FAULTS=1 \
+                DWU041_HELPER_FAULTS="$helper_faults" DWU041_SIGCHLD="$sigchld" \
+                DWU041_PROCFS_MODE="$procfs" "$work/$name"
+        done
     done
 done
 

@@ -232,6 +232,7 @@ fn test_staged_bind() -> Result[void, UnixError] {
         unsafe { rmdir(parent) } == 0,
     ) }
     let addr = try UnixAddr.from_path(parent ++ "/s")
+    let original_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
     require(
         "simulate staged bind failure",
         unsafe { setenv("DWU041_STAGE_EACCES", "1", 1) } == 0,
@@ -247,8 +248,9 @@ fn test_staged_bind() -> Result[void, UnixError] {
         },
     },
     )
+    let cwd_after_failure = cwd() catch |_| { return Err(UnixError.IoFailed) }
+    require("failed staged bind preserves cwd", cwd_after_failure == original_cwd)
 
-    let original_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
     let listener = try UnixListener.bind_cleanup(addr)
     defer listener.close()
     let current_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
@@ -311,16 +313,14 @@ fn test_bad_procfs() -> Result[void, UnixError] {
     require("simulate non-procfs fd directory", unsafe { setenv("DWU041_BAD_PROCFS", "1", 1) } == 0)
     let bound = UnixListener.bind_cleanup(addr)
     let _cleared = unsafe { unsetenv("DWU041_BAD_PROCFS") }
-    require("staged bind rejects a non-procfs fd directory", match bound {
-        Err(UnixError.Unsupported) => true,
-        Err(_) => false,
-        Ok(move listener) => {
-            listener.close()
-            false
-        },
-    },
-    )
-    require("procfs validation failure leaves no staging artifacts", unsafe { rmdir(parent) } == 0)
+    let listener = try bound
+    let client = UnixStream.connect(addr) catch |error| {
+        listener.close()
+        return Err(error)
+    }
+    client.close()
+    listener.close()
+    require("non-procfs fallback leaves no staging artifacts", unsafe { rmdir(parent) } == 0)
     return Ok(void)
 }
 
@@ -378,8 +378,11 @@ fn main() {
         if (env_get("DWU041_HELPER_FAULTS") orelse "0") == "1" {
             test_wait_denied() catch |_| { assert(false) }
             test_helper_exit() catch |_| { assert(false) }
-        } else {
-            test_bad_procfs() catch |_| { assert(false) }
+        } else if (env_get("DWU041_PROCFS_MODE") orelse "available") == "available" {
+            test_bad_procfs() catch |error| {
+                reject("non-procfs fallback", error)
+                assert(false)
+            }
         }
         test_staged_bind() catch |error| {
             reject("staged bind", error)

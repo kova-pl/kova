@@ -1,3 +1,7 @@
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
+
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -25,9 +29,13 @@
 #endif
 #if defined(__linux__)
 #include <linux/io_uring.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #elif !defined(_WIN32)
@@ -40,6 +48,60 @@
 #if defined(__APPLE__)
 int32_t keel_unix_set_cloexec(int32_t fd) {
     return ioctl(fd, FIOCLEX, (void*)0);
+}
+#endif
+
+#if defined(__linux__)
+struct unix_bind_at_args {
+    int fd;
+    int directory;
+    const struct sockaddr* address;
+    socklen_t length;
+    _Atomic int error;
+};
+
+static int unix_bind_at_worker(void* context) {
+    struct unix_bind_at_args* args = context;
+    int error = 0;
+    if (fchdir(args->directory) != 0 || bind(args->fd, args->address, args->length) != 0)
+        error = errno;
+    atomic_store_explicit(&args->error, error, memory_order_release);
+    return 0;
+}
+
+int32_t keel_unix_bind_at(int32_t fd, int32_t directory, const void* address, uint32_t length) {
+    const size_t stack_size = 64 * 1024;
+    char* stack = malloc(stack_size);
+    if (!stack)
+        return ENOMEM;
+
+    // The worker borrows the caller's TLS while clone suspends the caller.
+    // Block signals, including libc's internal signals, across that window.
+    uint64_t blocked = UINT64_MAX;
+    uint64_t previous;
+    if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &blocked, &previous, sizeof(previous)) < 0) {
+        int error = errno;
+        free(stack);
+        return error;
+    }
+
+    struct unix_bind_at_args args = {
+        .fd = fd,
+        .directory = directory,
+        .address = address,
+        .length = length,
+        .error = EIO,
+    };
+    // Omitting CLONE_FS isolates cwd. Sharing the fd table avoids inherited
+    // copies. CLONE_THREAD needs no reap, and CLONE_VFORK suspends the caller
+    // until the worker exits the shared address space.
+    int flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES | CLONE_VFORK;
+    int worker = clone(unix_bind_at_worker, stack + stack_size, flags, &args);
+    int error = worker < 0 ? errno : atomic_load_explicit(&args.error, memory_order_acquire);
+    if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &previous, &blocked, sizeof(previous)) < 0)
+        error = errno;
+    free(stack);
+    return error;
 }
 #endif
 

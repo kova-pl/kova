@@ -153,6 +153,9 @@ keel_reactor_t* keel_default_reactor(void);
 
 #if defined(__APPLE__)
 int32_t keel_unix_set_cloexec(int32_t fd);
+#elif defined(__linux__)
+/* Bind a relative Unix socket address in directory and return zero or errno. */
+int32_t keel_unix_bind_at(int32_t fd, int32_t directory, const void* address, uint32_t length);
 #endif
 
 int64_t keel_tcp_listen_loopback(int64_t port_hint);
