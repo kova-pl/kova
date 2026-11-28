@@ -99,6 +99,74 @@ KNOWN_FIXTURE_CANDIDATE_COVERAGE = {
     "infeasible": 0,
     "unsupported": 2,
     "missing": 0,
+    "sites": {
+        "rfc12.contracts.OwnedTicket.close:1.1:ownership.close": "proved",
+        "rfc12.contracts.OwnedTicket.close:2:ownership.exit_cleanup": "proved",
+        "rfc12.contracts.Ticket.close:2:contract.return.ensures.0": "proved",
+        "rfc12.contracts.Ticket.close:2:ownership.exit_cleanup": "proved",
+        "rfc12.contracts.add_guarded:1.1.3.1.1:arithmetic.checked_add:aed95ae81b128d20": "proved",
+        "rfc12.contracts.add_weak:1.1.3.1.1:arithmetic.checked_add:774cf461bbc1b3da": "refuted",
+        "rfc12.contracts.alias_unmodeled:1:ownership.alias": "unsupported",
+        "rfc12.contracts.call_guarded:2.1:contract.call.requires.0:ec079c7b8ec03b86": "proved",
+        "rfc12.contracts.call_weak:1.1:contract.call.requires.0": "refuted",
+        "rfc12.contracts.cleanup_early:3.1:ownership.cleanup.close:18f58a48b7405b88": "proved",
+        "rfc12.contracts.cleanup_early:3.1:ownership.cleanup.close:e703eb36bdfcbd68": "proved",
+        "rfc12.contracts.cleanup_early:6:ownership.exit_cleanup:18f58a48b7405b88": "proved",
+        "rfc12.contracts.cleanup_early:8:ownership.exit_cleanup:e703eb36bdfcbd68": "proved",
+        "rfc12.contracts.cleanup_error:3.1:ownership.cleanup.close:034215afc3fc3f2d": "proved",
+        "rfc12.contracts.cleanup_error:3.1:ownership.cleanup.close:da3803a2af4e0536": "proved",
+        "rfc12.contracts.cleanup_error:5.3:contract.return.ensures.0:da3803a2af4e0536": "proved",
+        "rfc12.contracts.cleanup_error:5.3:ownership.exit_cleanup:da3803a2af4e0536": "proved",
+        "rfc12.contracts.cleanup_error:5.3:variant.propagation:da3803a2af4e0536": "proved",
+        "rfc12.contracts.cleanup_error:5.3:variant.try_payload:034215afc3fc3f2d": "proved",
+        "rfc12.contracts.cleanup_error:6:contract.return.ensures.0:034215afc3fc3f2d": "proved",
+        "rfc12.contracts.cleanup_error:6:ownership.exit_cleanup:034215afc3fc3f2d": "proved",
+        "rfc12.contracts.cleanup_weak:3:ownership.exit_cleanup:2cafda215dea00d1": "refuted",
+        "rfc12.contracts.cleanup_weak:5.1:contract.call.requires.0:2cbd7ba93c56ffc4": "proved",
+        "rfc12.contracts.cleanup_weak:5.1:ownership.close:2cbd7ba93c56ffc4": "proved",
+        "rfc12.contracts.cleanup_weak:6:ownership.exit_cleanup:2cbd7ba93c56ffc4": "proved",
+        "rfc12.contracts.close_twice:2.1:contract.call.requires.0": "proved",
+        "rfc12.contracts.close_twice:2.1:ownership.close": "proved",
+        "rfc12.contracts.close_twice:3.1:contract.call.requires.0": "refuted",
+        "rfc12.contracts.close_twice:3.1:ownership.close": "refuted",
+        "rfc12.contracts.close_twice:4:ownership.exit_cleanup": "proved",
+        "rfc12.contracts.index_grouped:1.1.3.1.1:index.bounds:af431284ddbc57ca": "proved",
+        "rfc12.contracts.index_grouped:2.1:index.bounds:c9dadbcd6bf18a4a": "refuted",
+        "rfc12.contracts.index_guarded:1.1.3.1.1:index.bounds:d4d99f6c46b1d306": "proved",
+        "rfc12.contracts.index_signed:1.1.3.1.1:index.bounds:f6ef4bb5c14dbe27": "refuted",
+        "rfc12.contracts.index_weak:1.1.3.1.1:index.bounds:0e111159980198ad": "refuted",
+        "rfc12.contracts.loop_guarded:1:contract.loop.initiation.0": "proved",
+        "rfc12.contracts.loop_guarded:1:contract.loop.preservation.0:248caffa518f14f0": "proved",
+        "rfc12.contracts.loop_unsupported:3:contract.loop.initiation.0": "proved",
+        "rfc12.contracts.loop_unsupported:4:function.control_flow": "unsupported",
+        "rfc12.contracts.loop_weak:2:contract.loop.initiation.0": "proved",
+        "rfc12.contracts.loop_weak:2:contract.loop.preservation.0:27fafd920b645cb4": "refuted",
+        "rfc12.contracts.move_close:2.3:ownership.move": "proved",
+        "rfc12.contracts.move_close:3.1:ownership.close": "proved",
+        "rfc12.contracts.move_close:4:ownership.exit_cleanup": "proved",
+        "rfc12.contracts.nonnull_guarded:1.1.3.1.1:null.dereference:7eca93cb9b49fd48": "proved",
+        "rfc12.contracts.nonnull_weak:1.1:null.dereference": "refuted",
+        "rfc12.contracts.option_guarded:3.3:variant.payload:dac657105f21d95e": "proved",
+        "rfc12.contracts.option_zero:4.3:variant.payload:dd6046e43c595bd8": "proved",
+        "rfc12.contracts.postcondition:1:contract.return.ensures.0": "proved",
+        "rfc12.contracts.postcondition_weak:1:contract.return.ensures.0": "refuted",
+        "rfc12.contracts.propagate:1.3:variant.propagation:40b7c4be7657e13f": "proved",
+        "rfc12.contracts.propagate:1.3:variant.try_payload:4badd891a6896800": "proved",
+        "rfc12.contracts.propagate_union:1.3:variant.propagation:f645b9dd29878899": "proved",
+        "rfc12.contracts.propagate_union:1.3:variant.try_payload:ff654de35ae56eff": "proved",
+        "rfc12.contracts.result_guarded:3.3:variant.payload:8d3588faeaecd0a4": "proved",
+        "rfc12.contracts.returns_two:1.1.3.1:contract.return.ensures.0:539395f0f307d82f": "proved",
+        "rfc12.contracts.returns_two:2:contract.return.ensures.0:0e2bf604d1e75a84": "proved",
+        "rfc12.contracts.slice_guarded:1.1.3.1.1.1:slice.bounds:faa8f7a9d1e72405": "proved",
+        "rfc12.contracts.slice_return:1.1.1:slice.bounds": "refuted",
+        "rfc12.contracts.slice_return:1:contract.return.ensures.0:9369f59d2dee9d21": "proved",
+        "rfc12.contracts.slice_weak:1.1.3.1.1.1:slice.bounds:3efa7043ebf19a16": "refuted",
+        "rfc12.contracts.sub_guarded:1.1.3.1.1:arithmetic.checked_sub:19065c62cd2a883a": "proved",
+        "rfc12.contracts.sub_weak:1.1.3.1.1:arithmetic.checked_sub:69a7f2d40ca5a177": "refuted",
+        "rfc12.contracts.unpack_union:1.1.4.2.1.3.3.1.3:variant.payload:962ff3b0bee4c072": "proved",
+        "rfc12.contracts.wrap_add:1.1:arithmetic.wrapping_add": "proved",
+        "rfc12.contracts.wrap_sub:1.1:arithmetic.wrapping_sub": "proved",
+    },
 }
 _SMT_ERROR_RE = re.compile(r"\(error(?:\s|\)|\")")
 _SAT_TOKEN_RE = re.compile(r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$")
@@ -220,9 +288,16 @@ class IntegrationCheck:
     invoked: bool
     ok: bool
     detail: str
+    confirmed_statuses: Mapping[str, str] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        result.pop("confirmed_statuses", None)
+        return result
 
 
 class IntegrationChecks(list[IntegrationCheck]):
@@ -1661,6 +1736,7 @@ def _check_vc_backends(
                 True,
                 False,
                 f"{type(exc).__name__}: {exc}",
+                confirmed_statuses=dict(statuses),
             ),
             {},
         )
@@ -1678,6 +1754,7 @@ def _check_vc_backends(
             True,
             f"Z3/Why3 backend reproduced {len(work)} expected verdict(s)"
             f"{compiler_detail}",
+            confirmed_statuses=dict(statuses),
         ),
         statuses,
     )
@@ -1939,6 +2016,11 @@ def run_integration_checks(
         out_dir / "vc_backends",
         compiler_vcs,
     )
+    coverage_statuses = (
+        backend_check.confirmed_statuses
+        if backend_check.confirmed_statuses is not None
+        else compiler_statuses
+    )
     candidate_coverage = None
     compiler_diagnostics = getattr(compiler_vcs, "diagnostics", None)
     if compiler_diagnostics is not None:
@@ -1946,7 +2028,7 @@ def run_integration_checks(
             candidate_coverage = build_candidate_coverage(
                 compiler_vcs,
                 compiler_diagnostics,
-                compiler_statuses,
+                coverage_statuses,
             )
             if backend_check.present and backend_check.ok:
                 assert_candidate_coverage(
