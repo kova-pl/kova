@@ -822,6 +822,10 @@ add_test(NAME keelc_stage1_catch_match
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_stage1_parity.sh"
             "${CMAKE_CURRENT_BINARY_DIR}" --gate=s1-catch-match)
 set_tests_properties(keelc_stage1_catch_match PROPERTIES TIMEOUT 120)
+add_test(NAME kovar_bridge_driver_build
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bridge_driver.py"
+            "${_kovar_public_exe}")
+set_tests_properties(kovar_bridge_driver_build PROPERTIES TIMEOUT 120)
 add_test(NAME keelc_stage1_mut_writeback COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/v1_p0_s0_mvs.keel" --sanitize=mem)
 

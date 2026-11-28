@@ -970,3 +970,51 @@ pub fn build_execute_project(plan: BuildProjectPlan, zones: BuildCacheZones, too
     build_close_workspace(workspace)
     return result
 }
+
+// The Bridge compiler can consume standalone source files directly. Package
+// dependencies still need the driver's legacy manifest projection.
+fn build_bridge_project(root: String, compiler: String, options: BuildOptions, host: String, os: String,
+    temporary: String) -> BuildRun {
+    let manifest = build_read_manifest(root, "mod")
+    if !str_eq(manifest.error, "") { return BuildRun { hits: 0, misses: 0, error: manifest.error } }
+    let d = manifest.data
+    let groups = build_strings("deps|build_deps|dev_deps", 124)
+    let mut i = 0
+    while i < svec_len(groups) {
+        let section = build_field(d, manifest.root, svec_get(groups, i))
+        if ivec_len(build_children(d, section)) != 0 {
+            return BuildRun { hits: 0, misses: 0, error: "Stage-1 project builds require a dependency-free manifest" }
+        }
+        i += 1
+    }
+    let plan = build_plan_project(root, compiler, options, host, "build")
+    if !str_eq(plan.error, "") { return BuildRun { hits: 0, misses: 0, error: plan.error } }
+    let opt = if options.opt == 4 { "s" } else if options.opt == 5 { "z" } else { i64_text(options.opt) }
+    let suffix = unsafe { keel_host_executable_suffix() }
+    i = 0
+    while i < svec_len(plan.graph.names) {
+        let step = build_dag_step(plan.graph, i)
+        i += 1
+        if str_eq(step.kind, "aggregate") { continue }
+        if !str_eq(step.kind, "exe") {
+            return BuildRun { hits: 0, misses: 0, error: "Stage-1 project builds require executable artifacts" }
+        }
+        let output_arg = build_string_index(step.args, "-o")
+        let output = "kovar-out/bin/" ++ step.name ++ suffix
+        svec_set(step.outputs, 0, output)
+        svec_set(step.args, output_arg + 1, output)
+        let _opt = svec_push(step.args, "--opt=" ++ opt)
+        let _linkage = svec_push(step.args, "--linkage=static")
+        if options.release { let _release = svec_push(step.args, "--release") }
+    }
+    // Keep the persistent workspace index outside the per-build scratch tree.
+    let cache = build_path(root, ".kovar-cache")
+    let zones = build_cache_zones(root, ".", temporary, os, "", "", "", "")
+    let workspace = BuildCacheZones { ..zones,
+        local_cache: if str_eq(build_env("KOVAR_LOCAL_CACHE_DIR"), "") { cache } else { zones.local_cache } }
+    let bytes = build_read_file(compiler, BUILD_CACHE_MAX_FILE)
+    if bytes == 0 { return BuildRun { hits: 0, misses: 0, error: "cannot fingerprint Bridge compiler " ++ compiler } }
+    let toolchain = build_blake3(bytes)
+    build_bytes_drop(bytes)
+    return build_execute_project(plan, workspace, toolchain, options)
+}

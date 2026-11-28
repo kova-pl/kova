@@ -1,11 +1,10 @@
 package keelc_stage1
 
 import driver_gov
+import build_step_dag
 import std.mem.{ArenaMgr}
 import std.json.{JsonCursor}
 
-extern "c" fn keel_host_unlink(path: String) -> i64
-extern "c" fn keel_host_rmdir(path: String) -> i64
 extern "c" fn keel_host_copy_build_inputs(from: String, to: String, scratch: String) -> i64
 extern "c" fn kovar_argc() -> i64
 extern "c" fn kovar_argv(index: i64) -> String
@@ -15,6 +14,7 @@ const KOVAR_VERSION: String = "0.3.0"
 fn driver_usage() {
     println("Usage: kovar <command> [options]")
     println("  build [file|project] [-o <out>] [--target=<target>] [--release] [--emit-analysis=<path>]")
+    println("  build <project> --stage1-build [--release] [--opt=<level>] [--jobs=<count>]")
     println("  run [file|project] [-- <args...>]")
     println("  test [file|project] [--json] [--doc]")
     println("  check [file|project] [--syntax-only] [--json] [--emit-analysis=<path>] [--ci-governance]")
@@ -117,7 +117,7 @@ fn cli_replace_input(args: i64, index: i64, input: String) -> i64 {
 }
 
 fn cli_bridge_environment() {
-    let keys = driver_tokens("LOCAL_CACHE_DIR GLOBAL_CACHE_DIR CACHE_DIR GLOBAL_CACHE SCRATCH_DIR BACKEND_RSP IO_PROFILE FRONTEND_CACHE CORO_MODE PREVIEWS SANITIZE_MEM SANITIZE_QUARANTINE SIM_ENABLED SIM_SEED SIM_SHRINK TRACK_ALLOC TEST_JSON TEST_EVIDENCE_OUT TEST_CAPTURE_IDS DEBUG_FRONTEND KIR_LOCS BOOTSTRAP_FROM_SEED")
+    let keys = driver_tokens("LOCAL_CACHE_DIR GLOBAL_CACHE_DIR CACHE_DIR GLOBAL_CACHE SCRATCH_DIR HOT_CACHE_DIR SHARED_ARCHIVE_DIR BASE_CACHE_DIRS OVERLAY_UPPERDIR BACKEND_RSP IO_PROFILE FRONTEND_CACHE CGU_COUNT TEST_FORCE_ENOLCK CORO_MODE PREVIEWS SANITIZE_MEM SANITIZE_QUARANTINE SIM_ENABLED SIM_SEED SIM_SHRINK TRACK_ALLOC TEST_JSON TEST_EVIDENCE_OUT TEST_CAPTURE_IDS DEBUG_FRONTEND KIR_LOCS BOOTSTRAP_FROM_SEED")
     let mut i = 0
     while i + 1 < svec_len(keys.words) {
         let key = driver_token(keys, i)
@@ -1068,6 +1068,36 @@ fn cli_dispatch_workspace(command: String, args: i64, path: String, root: String
     return status
 }
 
+fn cli_stage1_build(root: String, compiler: String, args: i64, position: i64) -> i64 {
+    let flags = svec_new()
+    let _linkage = svec_push(flags, "--linkage=static")
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        if i != position && !str_eq(arg, "--stage1-build") {
+            if !str_eq(arg, "--release") && !str_starts_with(arg, "--opt=") && !str_starts_with(arg, "--jobs=") {
+                return driver_cli_error("unsupported Stage-1 build option " ++ arg, 2)
+            }
+            let _flag = svec_push(flags, arg)
+        }
+        i += 1
+    }
+    let os = unsafe { keel_host_os() }
+    let host = build_host_target(unsafe { keel_host_arch() }, os)
+    let options = build_resolve_options("build", flags, host, false)
+    if !str_eq(options.error, "") { return driver_cli_error(options.error, 2) }
+    if !str_eq(options.target.triple, host) || options.portable_seed || options.release_symbols != "none" {
+        return driver_cli_error("Stage-1 project builds require the host target and a regular executable", 2)
+    }
+    let temporary = unsafe { keel_make_temp_dir("kovar-build-") }
+    if str_eq(temporary, "") { return driver_cli_error("cannot create build scratch directory", 1) }
+    defer cli_remove_tree(temporary)
+    let result = build_bridge_project(root, compiler, options, host, os, temporary)
+    if !str_eq(result.error, "") { return driver_cli_error(result.error, 1) }
+    println("Stage-1 build cache " ++ i64_text(result.hits) ++ " hit(s), " ++ i64_text(result.misses) ++ " miss(es)")
+    return 0
+}
+
 fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
     if str_eq(command, "check") && cli_has(args, "--ci-governance") { return driver_gov(args) }
     let build_driver = driver_env("KOVAR_BUILD_DRIVER")
@@ -1090,6 +1120,12 @@ fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
     let position = cli_position(args)
     let input = if position < 0 { "." } else { svec_get(args, position) }
     let path = unsafe { keel_path_realpath(input) }
+    if str_eq(command, "build") && cli_has(args, "--stage1-build") {
+        if driver_file_kind(path) != 2 || str_eq(resolved, "") {
+            return driver_cli_error("Stage-1 build requires a project directory and a Bridge compiler", 2)
+        }
+        return cli_stage1_build(path, program, args, position)
+    }
     if !str_eq(path, "") {
         let root = cli_manifest_directory(path)
         if !driver_source(path) {
