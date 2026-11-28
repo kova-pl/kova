@@ -118,7 +118,14 @@ struct BridgeKirFunction {
     end: i64,
 }
 
-fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64) -> Option[BridgeKirFunction] {
+fn bridge_kir_export_type(types: KirTypeTable, id: TypeId, result: bool) -> bool {
+    let ty = kir_get_type(types, id)
+    return (result && ty.kind == KIR_T_VOID) || (ty.kind == KIR_T_INT && ty.bits <= 64) ||
+        ty.kind == KIR_T_BOOL || ty.kind == KIR_T_STRING || ty.kind == KIR_T_PTR
+}
+
+fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64,
+                     exports: HashMap[String, String]) -> Option[BridgeKirFunction] {
     let header = snapshot_form(line)
     let name = body_token(header, 1)
     let result = bridge_kir_type(module, body_token(header, 2))
@@ -126,6 +133,11 @@ fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64) -> 
     let mut decl = kir_decl(bridge_kir_symbol(module, name), "keel_fn_" ++ name, KIR_DECL_FUNCTION)
     decl.signature.result = result
     decl.linkage = KIR_LINK_PUBLIC
+    if let Some(symbol) = exports.get(name) {
+        if name == "main" || !bridge_kir_export_type(module.types, result, true) { return None }
+        decl.signature.abi.convention = KIR_ABI_C
+        decl.signature.abi.export_name = symbol
+    }
     let parameters = svec_new()
     let mut i = 3
     while i < svec_len(header.tokens) {
@@ -134,6 +146,9 @@ fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64) -> 
         let ty = bridge_kir_type(module, str_slice(param, colon + 1, str_len(param)))
         let local = str_slice(param, 0, colon)
         if ty.key == "" || local == "" { return None }
+        if decl.signature.abi.convention == KIR_ABI_C && !bridge_kir_export_type(module.types, ty, false) {
+            return None
+        }
         let _param = svec_push(parameters, local)
         decl.signature.params.push(ty)
         i += 1
@@ -801,6 +816,7 @@ fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
     let function_headers = ivec_new()
     let function_ends = ivec_new()
     let externs = svec_new()
+    let exports = HashMap[String, String].new()
     let mut i = 1
     while i < svec_len(lines) {
         let line = svec_get(lines, i)
@@ -818,6 +834,16 @@ fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
             if !attr.valid || svec_len(attr.tokens) != 5 || body_token(attr, 3) != "package_fingerprint" {
                 return None
             }
+            continue
+        }
+        if str_starts_with(line, "ATTR fn ") {
+            let attr = snapshot_form(line)
+            let name = body_token(attr, 2)
+            if !attr.valid || svec_len(attr.tokens) != 5 || body_token(attr, 3) != "export" ||
+                name == "" || exports.contains(name) { return None }
+            let symbol = bridge_kir_string(body_token(attr, 4)) orelse { return None }
+            if !valid_export_symbol(symbol) || symbol == "main" || str_starts_with(symbol, "keel_fn_") { return None }
+            let _exported = exports.insert(name, symbol)
             continue
         }
         if str_starts_with(line, "EXT ") {
@@ -841,14 +867,17 @@ fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
         if !bridge_kir_extern(module, svec_get(externs, i)) { return None }
         i += 1
     }
+    let mut exported = 0
     i = 0
     while i < ivec_len(function_headers) {
         let header = ivec_get(function_headers, i)
-        let function = bridge_kir_declare(module, svec_get(lines, header), header + 1, ivec_get(function_ends, i))
+        let function = bridge_kir_declare(module, svec_get(lines, header), header + 1, ivec_get(function_ends, i), exports)
             orelse { return None }
+        if function.decl.signature.abi.export_name != "" { exported += 1 }
         functions.push(function)
         i += 1
     }
+    if exported != exports.len() { return None }
     let main = bridge_kir_lookup(module, "main") orelse { return None }
     if main.signature.params.len() != 0 || kir_decl_slot(module, bridge_kir_symbol(module, "keel_vthread_entry")) >= 0 { return None }
     let result = kir_type_kind(module.types, main.signature.result)

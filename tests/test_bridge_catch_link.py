@@ -101,3 +101,20 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         assert 'source_filename = "module.kova"' in ir
         assert 'insertvalue' in ir and 'load i64, ptr' in ir and '@"keel_str_value_concat"' in ir
         assert run(output, cwd=work, status=5) == "right first\nleft second\nverified LLVM\n"
+
+    exported = work / "exported.kova"
+    exported.write_text(
+        '@export(symbol: "bridge_answer")\n'
+        'fn answer(text: String, n: i64) -> String {\n'
+        '    if n == 42 { return text ++ " world" }; return "wrong"\n'
+        '}\n'
+        'fn main() { println(answer("hello", 42)) }\n',
+        encoding="utf-8",
+    )
+    output = work / ("exported" + suffix)
+    for flags in (("--linker=stage1", "--opt=0"), ("--release",)):
+        ir = run(compiler, "build", exported, *flags, "--emit-llvm", "-o", output, cwd=work)
+        assert 'source_filename = "module.kova"' in ir
+        assert 'ptr @"bridge_answer"(ptr %arg.0, i64 %arg.1)' in ir
+        assert '@"keel_str_value_borrow_cstr"' in ir and '@"keel_str_value_address"' in ir
+        assert run(output, cwd=work) == "hello world\n"
