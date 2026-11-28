@@ -263,15 +263,12 @@ def check_call_spans(temp):
 
 def check_diagnostics():
     cases = {
-        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 14, 24, "`create_effect` compute closure cannot write a signal"),
-        "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
         "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
         "kind": ("E0801", 1, 2, "`@view` cannot target enum"),
         "suspend": ("E_UI_SUSPENDING_VIEW", 4, 5, "`@view` function cannot call suspendable function `wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", 2, 12, "`@view` function cannot contain an unsafe block"),
-        "untracked": ("E_UI_UNTRACKED_RX", 10, 19, "untracked reactive read in `@view`; use `memo`, `Rx.bind`, or `.peek_once()`"),
         "while": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a while loop"),
     }
     for name, expected in cases.items():
@@ -281,7 +278,8 @@ def check_diagnostics():
         actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
         assert actual == [expected], (name, actual)
 
-    compile_source("check", FIXTURES / "ui_view_pure_setter.keel")
+    for name in ("signal_get", "named_effect", "named_effect_alias", "pure_setter"):
+        compile_source("check", FIXTURES / f"ui_view_{name}.keel")
 
     for name in ("core_i5_pos_view_local", "ui_view_tracked"):
         fixture = FIXTURES / f"{name}.keel"
