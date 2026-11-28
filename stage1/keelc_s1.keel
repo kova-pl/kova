@@ -865,10 +865,13 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         if rc != 0 || (!opts.shared && !str_eq(opts.header_path, "")) { return rc }
     }
     if str_eq(command, "check") { return 0 }
+    let library_output: i64 = unsafe { keel_host_project_library_output(project) }
+    let archive: bool = library_output == 1 && !opts.shared
+    let shared: bool = opts.shared || library_output == 2
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
         let status: i64 = unsafe { keel_host_prepare_native_link(project, input, opts.target,
-            flag(testing), libraries, opts.global_cache_dir) }
+            flag(testing), libraries, opts.global_cache_dir, flag(archive)) }
         if status != 0 { return status }
         libraries = unsafe { keel_host_native_link_args(project) }
     }
@@ -884,7 +887,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
             if !opts.shared { output = unsafe { keel_host_project_output(project) } }
             if str_eq(output, "") {
                 output = shared_library_filename(input)
-                if !opts.shared {
+                if !shared {
                     output = "a.out"
                     if !str_eq(unsafe { keel_host_executable_suffix() }, "") { output = "a.exe" }
                     if wasm_target(opts.target) { output = "a.wasm" }
@@ -901,7 +904,9 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
             retain = 1
         }
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let rc: i64 = if opts.wasm_trace {
+        let rc: i64 = if archive {
+            unsafe { keel_backend_archive_kir(kir, output, object_path, opts.opt_level, libraries, flag(opts.verify_llvm)) }
+        } else if opts.wasm_trace {
             unsafe { keel_host_wasm_trace(project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir) }
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
@@ -913,7 +918,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         } else {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
-                libraries, flag(opts.verify_llvm), retain, opts.shared, str_eq(opts.release_symbols, "line-tables"))
+                libraries, flag(opts.verify_llvm), retain, shared, str_eq(opts.release_symbols, "line-tables"))
         }
         if timings != 0 { backend_timing_span(timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {

@@ -44,6 +44,7 @@ struct Options {
     std::string target_triple;
     bool system_libs = false;
     bool shared_library = false;
+    bool static_library = false;
     bool build_help = false;
     uint64_t bench_iterations = 10;
     uint64_t bench_warmup = 1;

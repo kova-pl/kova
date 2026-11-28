@@ -474,7 +474,8 @@ public:
             const auto exe = compile(manifest_.name, source, StepKind::CompileExe, domain_.target_triple, {});
             install(exe, "keel-out/bin/" + manifest_.name);
         }
-        if (result_.default_target == kInvalidStep) {
+        const bool explicit_default = result_.default_target != kInvalidStep;
+        if (!explicit_default) {
             if (const auto target = result_.targets.find("install"); target != result_.targets.end()) {
                 result_.default_target = target->second;
             }
@@ -485,7 +486,22 @@ public:
         if (result_.default_target == kInvalidStep && result_.entry_step != kInvalidStep) {
             result_.default_target = result_.entry_step;
         }
-        return dag_.validate(err_);
+        if (!dag_.validate(err_)) return false;
+        if (explicit_default) {
+            const auto reachable = dag_.prune_and_schedule(result_.default_target);
+            if (std::ranges::find(reachable, result_.entry_step) == reachable.end()) {
+                result_.entry_step = kInvalidStep;
+                result_.entry_source.clear();
+                for (const auto id : reachable) {
+                    const auto& node = dag_.steps()[id];
+                    if (!is_compile(node.kind)) continue;
+                    result_.entry_step = id;
+                    result_.entry_source = node.inputs.front().rel_path;
+                    break;
+                }
+            }
+        }
+        return true;
     }
 
     StepDag dag_;
@@ -764,7 +780,7 @@ private:
     }
 
     StepId compile(const std::string& name, const LazyPath& root, StepKind kind,
-                   const std::string& target, std::string optimize) {
+                   const std::string& target, std::string optimize, bool shared = false) {
         const std::string prefix = kind == StepKind::CompileTest ? "test" :
             kind == StepKind::CompileBench ? "bench" : kind == StepKind::CompileLib ? "lib" : "exe";
         BuildStep node;
@@ -772,8 +788,12 @@ private:
         node.kind = kind;
         node.target = target;
         node.optimize = std::move(optimize);
+        node.shared_library = shared;
+        const std::string suffix = !shared ? ".a" :
+            target.find("-macos-") != std::string::npos ? ".dylib" :
+            target.find("-windows-") != std::string::npos ? ".dll" : ".so";
         node.output_path = ".keel-cache/" + prefix + "/" + name +
-                           (kind == StepKind::CompileLib ? ".a" : "");
+                           (kind == StepKind::CompileLib ? suffix : "");
         if (first_compile_ == kInvalidStep && (kind == StepKind::CompileExe || kind == StepKind::CompileLib)) {
             first_compile_ = static_cast<StepId>(dag_.steps().size());
             result_.entry_step = first_compile_;
@@ -832,10 +852,21 @@ private:
             name == "add_doc") {
             const size_t offset = text ? 1 : 0;
             const auto* root = arg<LazyPath>(args, offset);
-            const auto* target = arg<TargetTriple>(args, offset + 1);
-            const auto* optimize = arg<EnumOptionValue>(args, offset + 2);
-            if (!root || args.size() > offset + 3 || (args.size() > offset + 1 && !target) ||
-                (args.size() > offset + 2 && !optimize)) return reject(span, "invalid compile step arguments");
+            if (!root) return reject(span, "expected a compile root");
+            const TargetTriple* target = nullptr;
+            const EnumOptionValue* optimize = nullptr;
+            const EnumOptionValue* linkage = nullptr;
+            for (size_t i = offset + 1; i < args.size(); ++i) {
+                if (const auto* triple = arg<TargetTriple>(args, i); triple && !target) {
+                    target = triple;
+                } else if (const auto* tag = arg<EnumOptionValue>(args, i)) {
+                    if (name == "add_lib" && (tag->tag == "static" || tag->tag == "dynamic") && !linkage)
+                        linkage = tag;
+                    else if (!optimize && tag->tag != "static" && tag->tag != "dynamic" && tag->tag != "keel_mod")
+                        optimize = tag;
+                    else return reject(span, "invalid compile step option");
+                } else return reject(span, "invalid compile step argument");
+            }
             auto label = text ? build_path(*text) : build_path(root->rel_path);
             if (!label || label->starts_with('.') || (text && label->find('/') != std::string::npos)) {
                 // Generated roots live below .keel-cache; keep their basename as the synthetic label.
@@ -851,7 +882,7 @@ private:
                 name == "add_test" ? StepKind::CompileTest :
                 name == "add_bench" ? StepKind::CompileBench : StepKind::CompileExe;
             return compile(*label, *root, kind, target ? target->str() : target_.str(),
-                           optimize ? optimize->tag : "debug");
+                           optimize ? optimize->tag : "debug", linkage && linkage->tag == "dynamic");
         }
         if (name == "add_run_artifact" && args.size() == 1 && id &&
             is_compile(dag_.steps()[*id].kind) && dag_.steps()[*id].kind != StepKind::CompileLib) {
@@ -1687,6 +1718,21 @@ std::string compose_action_key(const BuildStep& step, const ActionSpec& spec,
     for (const auto& input : step.inputs) {
         pack(key, path_key(input.rel_path));
         pack(key, input.is_generated ? "generated" : "source");
+    }
+    if (!step.native_sources.empty() || !step.include_paths.empty() ||
+        !step.system_libraries.empty() || step.shared_library) {
+        pack(key, "native");
+        pack(key, step.shared_library ? "shared" : "default");
+        pack(key, std::to_string(step.native_sources.size()));
+        for (const auto& source : step.native_sources) {
+            pack(key, path_key(source.path.rel_path));
+            pack(key, std::to_string(source.flags.size()));
+            for (const auto& flag : source.flags) pack(key, flag);
+        }
+        pack(key, std::to_string(step.include_paths.size()));
+        for (const auto& path : step.include_paths) pack(key, path_key(path.rel_path));
+        pack(key, std::to_string(step.system_libraries.size()));
+        for (const auto& library : step.system_libraries) pack(key, library);
     }
     pack(key, std::to_string(step.generated_files.size()));
     for (const auto& [name, bytes] : step.generated_files) {

@@ -210,11 +210,11 @@ void add_native_library(NativeLinkInputs& inputs, std::string_view name) {
 #endif
 }
 
-void build_artifact(const fs::path& root, const build::StepDag& dag, build::StepId id,
+void build_artifact(const fs::path& root, const build::StepDag& dag, build::StepId id, build::StepId requested,
                     const fs::path& cache, NativeLinkInputs& inputs) {
     const auto& artifact = dag.steps().at(id);
     for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
-    const auto order = dag.prune_and_schedule(id);
+    const auto order = dag.prune_and_schedule(requested);
     if (artifact.native_sources.empty() && std::ranges::none_of(order, [&](auto dep) {
             return dag.steps()[dep].kind == build::StepKind::SystemCommand;
         })) return;
@@ -229,7 +229,7 @@ void build_artifact(const fs::path& root, const build::StepDag& dag, build::Step
     std::set<build::StepId> completed;
     std::map<std::string, std::string> versions;
     auto headers = runtime_includes();
-    generate_inputs(root, scratch.path, dag, id, completed);
+    generate_inputs(root, scratch.path, dag, requested, completed);
     for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, scratch.path, path));
     for (const auto& source : artifact.native_sources) {
         const auto path = input_path(root, scratch.path, source.path);
@@ -280,6 +280,7 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
                    bool testing, NativeLinkInputs& inputs) {
     build::StepDag dag;
     auto id = build::kInvalidStep;
+    auto requested = build::kInvalidStep;
     if (fs::is_regular_file(root / "build.keel")) {
         build::BuildOptions options;
         build::BuildEvalResult evaluation;
@@ -287,6 +288,10 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
         if (!domain.evaluate(read_file(root / "build.keel"), manifest, dag, options, evaluation, error))
             throw std::runtime_error((root / "build.keel").string() + ": " + error);
         id = select_artifact(dag, evaluation, root, sources, dependency, testing);
+        if (!dependency && !testing && id == evaluation.entry_step && evaluation.default_target != build::kInvalidStep) {
+            const auto reachable = dag.prune_and_schedule(evaluation.default_target);
+            if (std::ranges::find(reachable, id) != reachable.end()) requested = evaluation.default_target;
+        }
     }
     if (id == build::kInvalidStep || dag.steps()[id].native_sources.empty()) {
         std::vector<fs::path> paths;
@@ -307,7 +312,8 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
                 dag.add_native_source(id, {build::kInvalidStep, path.generic_string(), false}, {});
         }
     }
-    if (id != build::kInvalidStep) build_artifact(root, dag, id, cache, inputs);
+    if (id != build::kInvalidStep)
+        build_artifact(root, dag, id, requested == build::kInvalidStep ? id : requested, cache, inputs);
     if (!manifest.links_native.empty()) add_native_library(inputs, manifest.links_native);
 }
 

@@ -32,6 +32,7 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
+#include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -5262,6 +5263,30 @@ bool write_release_sidecar(const std::string& executable, std::string& error) {
 #endif
 }  // namespace
 
+bool LlvmBackend::archive_objects(const std::vector<std::string>& objects,
+                                  const std::string& output, std::string& error) {
+    if (objects.empty()) {
+        error = "a static library requires at least one object";
+        return false;
+    }
+    std::vector<llvm::NewArchiveMember> members;
+    for (const auto& object : objects) {
+        auto member = llvm::NewArchiveMember::getFile(object, true);
+        if (!member) {
+            error = llvm::toString(member.takeError());
+            return false;
+        }
+        members.push_back(std::move(*member));
+    }
+    const auto kind = members.front().detectKindFromObject();
+    if (auto failure = llvm::writeArchive(output, members, llvm::SymtabWritingMode::NormalSymtab,
+                                           kind, true, false)) {
+        error = llvm::toString(std::move(failure));
+        return false;
+    }
+    return true;
+}
+
 bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
                                   std::string& error_out,
@@ -8947,7 +8972,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              int64_t verify_llvm, int64_t retain_debug_obj,
                              bool shared_library, std::string_view target_triple = {},
                              bool wasm_debug = false,
-                             CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None) {
+                             CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
+                             bool archive = false) {
     g_last_kir_link_timings = {};
     const bool require_materialization = std::exchange(g_require_kir_materialization, false);
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
@@ -8979,7 +9005,10 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
     const auto link = [&](const std::vector<std::string>& objects) {
         const int64_t start = monotonic_now_ns();
-        const bool ok = wasm ? LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs)
+        auto members = archive ? objects : std::vector<std::string>{};
+        if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
+        const bool ok = archive ? LlvmBackend::archive_objects(members, out_exe_path, err)
+            : wasm ? LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs)
             : shared_library
             ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
             : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs, opts);
@@ -9135,6 +9164,12 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         return 4;
     }
     return 0;
+}
+
+extern "C" int64_t keel_backend_archive_kir(const char* kir_text, const char* output, const char* keep_object,
+                                            int64_t opt_level, const char* native_objects, int64_t verify_llvm) {
+    return link_kir_impl(kir_text, output, keep_object, opt_level, 0, native_objects, verify_llvm, 0, false, {},
+                         false, CodegenOptions::ReleaseSymbols::None, true);
 }
 
 extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,

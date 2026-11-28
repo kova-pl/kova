@@ -674,28 +674,49 @@ void init_project(const Options& options) {
     }
 }
 
-std::string resolve_project_entry(const Options& options, const fs::path& root,
-                                  const build::Manifest& mod, const build::DefaultStepDag& layout) {
-    std::string error;
-    if (!build::validate_links_native_unique({mod}, error)) throw std::runtime_error(error);
-    build::TargetTriple triple;
-    const auto target = options.target_triple.empty() ? native_host_target() : options.target_triple;
-    if (!build::TargetTriple::parse(target, triple))
-        throw std::runtime_error("invalid target triple `" + options.target_triple + "`");
-    triple.system_libs = options.system_libs;
+struct ProjectEntry {
+    std::string source;
+    std::string library_file;
+    bool shared = false;
+};
 
-    std::string entry;
+void evaluate_project_build(const Options& options, const fs::path& root, const build::Manifest& mod,
+                            build::StepDag& dag, build::BuildOptions& build_options,
+                            build::BuildEvalResult& evaluation) {
+    std::string error;
+    const auto target = options.target_triple.empty() ? native_host_target() : options.target_triple;
+    const build::BuildEvalDomain domain{target, native_host_target(),
+        {options.define_opts.begin(), options.define_opts.end()}};
+    std::ifstream input(root / "build.keel");
+    std::ostringstream source;
+    source << input.rdbuf();
+    if (!input || !domain.evaluate(source.str(), mod, dag, build_options, evaluation, error))
+        throw std::runtime_error(error.empty() ? "cannot read build.keel" : error);
+}
+
+std::vector<std::string> script_test_inputs(const Options& options, const fs::path& root,
+                                            const build::Manifest& mod) {
+    if (!fs::is_regular_file(root / "build.keel")) return {};
+    build::StepDag dag;
+    build::BuildOptions build_options;
+    build::BuildEvalResult evaluation;
+    evaluate_project_build(options, root, mod, dag, build_options, evaluation);
+    std::vector<std::string> tests;
+    for (const auto& step : dag.steps()) {
+        if (step.kind == build::StepKind::CompileTest)
+            tests.push_back((root / step.inputs.front().rel_path).generic_string());
+    }
+    return tests;
+}
+
+ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
+                                   const build::Manifest& mod, const build::DefaultStepDag& layout) {
+    ProjectEntry entry;
     if (fs::exists(root / "build.keel") && !options.eject_build) {
-        std::ifstream input(root / "build.keel");
-        std::ostringstream source;
-        source << input.rdbuf();
         build::StepDag dag;
         build::BuildOptions build_options;
         build::BuildEvalResult evaluation;
-        const build::BuildEvalDomain domain{triple.str(), native_host_target(),
-            {options.define_opts.begin(), options.define_opts.end()}};
-        if (!domain.evaluate(source.str(), mod, dag, build_options, evaluation, error))
-            throw std::runtime_error(error);
+        evaluate_project_build(options, root, mod, dag, build_options, evaluation);
         if (options.build_help) {
             std::cout << build_options.render_help();
             return {};
@@ -704,9 +725,15 @@ std::string resolve_project_entry(const Options& options, const fs::path& root,
         write_interop_output((root / ".keel-cache/build_cfg.keel").string(), Formatter::insert_return_arrows(
             SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
         write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
-        if (!evaluation.entry_source.empty()) entry = (root / evaluation.entry_source).string();
-        else if (options.command == Options::Command::Build && evaluation.default_target != build::kInvalidStep) {
-            run_build_commands(root, dag, evaluation.default_target);
+        if (evaluation.entry_step != build::kInvalidStep) {
+            const auto& artifact = dag.steps()[evaluation.entry_step];
+            entry.source = (root / evaluation.entry_source).string();
+            if (artifact.kind == build::StepKind::CompileLib && !options.target_triple.starts_with("wasm")) {
+                entry.library_file = "lib" + fs::path(artifact.output_path).filename().string();
+                entry.shared = artifact.shared_library;
+            }
+        } else if (evaluation.default_target != build::kInvalidStep) {
+            if (options.command == Options::Command::Build) run_build_commands(root, dag, evaluation.default_target);
             return {};
         }
     } else {
@@ -715,9 +742,9 @@ std::string resolve_project_entry(const Options& options, const fs::path& root,
                 SourceFile("build.keel", build::eject_build_keel(mod, layout))));
             return {};
         }
-        entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+        entry.source = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
     }
-    if (entry.empty()) throw std::runtime_error("project has no entry source");
+    if (entry.source.empty()) throw std::runtime_error("project has no entry source");
     return entry;
 }
 
@@ -740,17 +767,29 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     fs::current_path(root);
     const auto layout = build::synthesize_default_dag(".", mod);
     if (options.command == Options::Command::Test) {
-        if (layout.test_files.empty()) throw std::runtime_error("no tests/*_test.keel files found");
+        auto tests = script_test_inputs(options, ".", mod);
+        if (tests.empty()) tests = layout.test_files;
+        if (tests.empty()) throw std::runtime_error("no tests/*_test.keel files found");
         int result = 0;
-        for (const auto& test : layout.test_files) {
+        for (const auto& test : tests) {
             options.input_path = test;
             if (const auto status = execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native);
                 status != 0) result = status;
         }
         return result;
     }
-    options.input_path = resolve_project_entry(options, ".", mod, layout);
+    const auto entry = resolve_project_entry(options, ".", mod, layout);
+    options.input_path = entry.source;
     if (options.input_path.empty()) return 0;
+    if (options.command == Options::Command::Build && !options.shared_library && !entry.library_file.empty()) {
+        options.shared_library = entry.shared;
+        options.static_library = !entry.shared;
+        if (!options.output_specified && options.output_path == "a.out") {
+            fs::create_directories("keel-out/lib");
+            options.output_path = "keel-out/lib/" + entry.library_file;
+            options.output_specified = true;
+        }
+    }
     if (wasm_chunks == build::WasmChunkMode::Single &&
         options.command == Options::Command::Build && options.output_path == "a.out" &&
         !options.output_specified && !options.shared_library) {
@@ -2861,13 +2900,17 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     }
     const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
     std::string err;
+    std::vector<std::string> archive_members;
     if (!is_wasm) {
         try {
             const auto inputs = resolve_native_inputs(project.root, native ? *native : NativeProject{},
                 prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
                 build::resolve_global_cache_root());
-            eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());
-            eff.extra_libs.insert(eff.extra_libs.end(), inputs.libraries.begin(), inputs.libraries.end());
+            if (eff.static_library) archive_members = inputs.objects;
+            else {
+                eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());
+                eff.extra_libs.insert(eff.extra_libs.end(), inputs.libraries.begin(), inputs.libraries.end());
+            }
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -2898,7 +2941,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
             if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
         }
     }
-    const bool linked = is_wasm
+    if (eff.static_library) archive_members.insert(archive_members.begin(), obj_path.string());
+    const bool linked = eff.static_library ? codegen::LlvmBackend::archive_objects(archive_members, bin_path, err)
+        : is_wasm
         ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
         : eff.shared_library
         ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
@@ -2945,6 +2990,7 @@ struct HostProject {
     NativeProject native;
     std::vector<std::string> loaded_paths;
     std::string native_link_args;
+    int64_t library_output = 0;
     std::optional<WasmSplitBuild> wasm_split;
     bool x_dependency = false;
 };
@@ -5243,18 +5289,27 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
         } else {
             project->cwd = project->root;
             const auto layout = build::synthesize_default_dag(root.string(), manifest);
+            ProjectEntry selected;
             if (action == "test") {
-                const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
-                if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
-                for (const auto& test : layout.test_files) project->inputs.push_back(fs::path(test).generic_string());
+                project->inputs = script_test_inputs(options, root, manifest);
+                if (project->inputs.empty()) {
+                    const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+                    if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
+                    for (const auto& test : layout.test_files) project->inputs.push_back(fs::path(test).generic_string());
+                }
                 if (project->inputs.empty()) throw std::runtime_error("no project test sources found");
             } else {
-                const auto entry = resolve_project_entry(options, root, manifest, layout);
-                if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
+                selected = resolve_project_entry(options, root, manifest, layout);
+                if (!selected.source.empty()) project->inputs.push_back(fs::path(selected.source).generic_string());
             }
             if (action == "build" && !project->inputs.empty()) {
-                const auto suffix = std::string_view(target).starts_with("wasm") ? ".wasm" : keel_host_executable_suffix();
-                project->output = (root / "keel-out/bin" / (manifest.name + suffix)).generic_string();
+                if (selected.library_file.empty()) {
+                    const auto suffix = std::string_view(target).starts_with("wasm") ? ".wasm" : keel_host_executable_suffix();
+                    project->output = (root / "keel-out/bin" / (manifest.name + suffix)).generic_string();
+                } else {
+                    project->library_output = selected.shared ? 2 : 1;
+                    project->output = (root / "keel-out/lib" / selected.library_file).generic_string();
+                }
             }
         }
         return static_cast<int64_t>(reinterpret_cast<uintptr_t>(project.release()));
@@ -5511,6 +5566,7 @@ extern "C" const char* keel_host_project_input(int64_t handle, int64_t index) {
 extern "C" const char* keel_host_project_output(int64_t handle) { return host_project(handle).output.c_str(); }
 extern "C" const char* keel_host_project_root(int64_t handle) { return host_project(handle).root.c_str(); }
 extern "C" const char* keel_host_project_cwd(int64_t handle) { return host_project(handle).cwd.c_str(); }
+extern "C" int64_t keel_host_project_library_output(int64_t handle) { return host_project(handle).library_output; }
 extern "C" int64_t keel_host_project_x_dependency(int64_t handle) { return handle && host_project(handle).x_dependency; }
 
 extern "C" void keel_host_reset_loaded_sources(int64_t handle) {
@@ -5522,7 +5578,8 @@ extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path)
 }
 
 extern "C" int64_t keel_host_prepare_native_link(int64_t handle, const char* entry, const char* target,
-                                                  int64_t testing, const char* libraries, const char* cache) {
+                                                  int64_t testing, const char* libraries, const char* cache,
+                                                  int64_t archive) {
     try {
         auto& project = host_project(handle);
         const auto inputs = resolve_native_inputs(project.root, project.native, project.loaded_paths, entry,
@@ -5535,6 +5592,7 @@ extern "C" int64_t keel_host_prepare_native_link(int64_t handle, const char* ent
             args += '\n';
         };
         for (const auto& object : inputs.objects) push(object);
+        if (archive) return 0;
         if (*libraries) {
             args += libraries;
             if (!args.ends_with('\n')) args += '\n';

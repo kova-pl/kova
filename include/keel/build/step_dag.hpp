@@ -65,6 +65,7 @@ struct BuildStep {
     std::vector<NativeSource> native_sources{};
     std::vector<LazyPath> include_paths{};
     std::vector<std::string> system_libraries{};
+    bool shared_library = false;
 };
 
 // Sealed Step DAG engine (`std.build` / `BuildEvalDomain`) with cycle detection,

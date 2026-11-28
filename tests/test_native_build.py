@@ -143,8 +143,46 @@ fn main() -> i64 { return value() as i64 }
     run(command, work, env)
 
 
+def test_library_and_test_artifacts(work, env):
+    root = work / "artifacts"
+    root.mkdir()
+    run([compiler, "init", root, "--lib"], work, env)
+    build = root / "build.keel"
+    write(build, """
+pub fn build(mut b: Build) -> void {
+    let shared = b.option[bool]("shared", "Build a dynamic library", false)
+    let library = if shared {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .dynamic)
+    } else {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .static)
+    }
+    library.add_c_source_files([b.path("glue/library.c")], [])
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("glue/test.c")], [])
+}
+""")
+    write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
+    write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
+    write(root / "checks/custom.keel", """
+extern "c" fn native_test_value() -> i32
+test "native source on test artifact" {
+    assert_eq(unsafe { native_test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    out = root / "keel-out/lib"
+    symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
+    assert "packaged_value" in symbols and "native_test_value" not in symbols, symbols
+    run([compiler, "build", root, "-Dshared=true"], work, env)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    symbols = run(["nm", "-g", out / f"libnativepack.{ext}"], work, env).stdout
+    assert "packaged_value" in symbols, symbols
+    run([compiler, "test", root], work, env)
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
     test_native_project(work, env)
     test_imported_native_package(work, env)
+    test_library_and_test_artifacts(work, env)
