@@ -10,7 +10,7 @@
 
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/stage1_bridge.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <cctype>

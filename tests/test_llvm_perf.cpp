@@ -4,10 +4,12 @@
 #include "keel/common/target.hpp"
 
 #include <llvm/Support/Program.h>
+#if KEEL_TEST_LEGACY_STAGE0
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/checker.hpp"
+#endif
 
 #include <cstdlib>
 #include <filesystem>
@@ -69,6 +71,7 @@ std::string_view function_body(std::string_view ir, std::string_view name) {
     return ir.substr(start, end - start);
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 struct SourceResult {
     bool ok = false;
     std::string ir;
@@ -119,6 +122,7 @@ SourceResult build_source(const std::filesystem::path& source, const std::filesy
     result.ok = true;
     return result;
 }
+#endif
 
 constexpr std::string_view kArrayKir = R"KIR(KIR 2
 STRUCT $array.i64.4
@@ -476,6 +480,7 @@ ENDFN
     }
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 void test_wasm_layout_and_execution(const std::filesystem::path& work) {
     const auto source = work / "portable.keel";
     {
@@ -573,6 +578,7 @@ const fs = require("node:fs");
                                                  std::nullopt, {}, 30, 0, &error);
     check(status == 0, "Node executes the standalone exports and validates the layered chunk " + error);
 }
+#endif
 
 void test_release_size_and_strip(const std::filesystem::path& work) {
     constexpr std::string_view hello = R"KIR(KIR 2
@@ -636,6 +642,7 @@ ENDFN
 #endif
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 void test_inline_select(const std::filesystem::path& work) {
     const auto source = work / "select.keel";
     {
@@ -855,6 +862,7 @@ fn main() -> i64 {
                   (output == "bump\nbump\n" ? std::string() : ": " + output));
     }
 }
+#endif
 
 }  // namespace
 
@@ -870,12 +878,14 @@ int main() {
     test_array_bounds_and_constant_fold(work);
     test_packed_struct_array_alignment(work);
     test_release_size_and_strip(work);
-    test_wasm_layout_and_execution(work);
     test_wasm_libc_declarations();
     test_cross_module_stackless(work);
+#if KEEL_TEST_LEGACY_STAGE0
+    test_wasm_layout_and_execution(work);
     test_inline_select(work);
     test_invariant_and_context_hoisting(work);
     test_logical_short_circuit(work);
+#endif
 
     fs::remove_all(work, error);
     if (failures != 0) {

@@ -157,17 +157,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path, nargs="?", default=Path("build"))
     parser.add_argument("cxx", nargs="?", default=os.environ.get("CXX", "c++"))
-    parser.add_argument("--target", help="CMake executable target (default: keelc-seed-boot, then keelc-bootstrap)")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
-    targets = [args.target] if args.target else ["keelc-seed-boot", "keelc-bootstrap"]
+    target = "keelc-seed-boot"
     try:
-        for target in targets:
-            raw = target_link_inputs(build_dir, target)
-            if raw is not None:
-                break
-        else:
-            raise ValueError(f"cannot find a native link line for {', '.join(targets)} in {build_dir}")
+        raw = target_link_inputs(build_dir, target)
+        if raw is None:
+            raise ValueError(f"cannot find a native link line for {target} in {build_dir}")
         entries = list(linker_arguments(raw, build_dir))
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")

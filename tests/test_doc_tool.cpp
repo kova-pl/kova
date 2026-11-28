@@ -32,47 +32,13 @@ void require(bool condition, const std::string& message) {
 #define KEELC_FIXTURE_DIR "tests/fixtures"
 #endif
 
-struct Captured {
-    int status = 0;
-    std::string out;
-    std::string err;
-};
-
-template <typename Fn>
-Captured capture(Fn&& fn) {
-    std::ostringstream out;
-    std::ostringstream err;
-    auto* old_out = std::cout.rdbuf(out.rdbuf());
-    auto* old_err = std::cerr.rdbuf(err.rdbuf());
-    struct Restore {
-        std::streambuf* out;
-        std::streambuf* err;
-        ~Restore() {
-            std::cout.rdbuf(out);
-            std::cerr.rdbuf(err);
-        }
-    } restore{old_out, old_err};
-    const int status = fn();
-    return {status, out.str(), err.str()};
+auto run_doc(const fs::path& compiler, std::vector<std::string> arguments) {
+    arguments.insert(arguments.begin(), "doc");
+    return keel::driver::doc_detail::run_process(compiler.string(), arguments);
 }
 
-Captured run_doc(const std::vector<std::string>& arguments) {
-    std::vector<std::string> storage{"keelc", "doc"};
-    storage.insert(storage.end(), arguments.begin(), arguments.end());
-    std::vector<char*> argv;
-    argv.reserve(storage.size());
-    for (auto& argument : storage) argv.push_back(argument.data());
-    return capture([&] { return keel::driver::run_doc_cli(static_cast<int>(argv.size()), argv.data()); });
-}
-
-Captured run_doctest(const fs::path& input, const fs::path& compiler) {
-    std::vector<std::string> storage{"keelc", "test", "--doc", input.string()};
-    std::vector<char*> argv;
-    argv.reserve(storage.size());
-    for (auto& argument : storage) argv.push_back(argument.data());
-    return capture([&] {
-        return keel::driver::run_doctest_cli(static_cast<int>(argv.size()), argv.data(), compiler.string());
-    });
+auto run_doctest(const fs::path& input, const fs::path& compiler) {
+    return keel::driver::doc_detail::run_process(compiler.string(), {"test", "--doc", input.string()});
 }
 
 std::string read(const fs::path& path) {
@@ -124,14 +90,6 @@ public:
     fs::path path;
 };
 
-void set_compiler_environment(const fs::path& compiler) {
-#if defined(_WIN32)
-    _putenv_s("KEELC", compiler.string().c_str());
-#else
-    setenv("KEELC", compiler.string().c_str(), 1);
-#endif
-}
-
 const keel::sema::Json* find_symbol(const keel::sema::Json& root, std::string_view name,
                                     std::string_view kind = {}) {
     if (root.at("name").text() == name && (kind.empty() || root.at("kind").text() == kind)) return &root;
@@ -148,8 +106,8 @@ const keel::sema::Json* find_top_symbol(const keel::sema::Json& payload, std::st
     return nullptr;
 }
 
-void test_markdown(const fs::path& package_dir, const fs::path& library) {
-    const auto single = run_doc({library.string()});
+void test_markdown(const fs::path& compiler, const fs::path& package_dir, const fs::path& library) {
+    const auto single = run_doc(compiler, {library.string()});
     require(single.status == 0, "single-file Markdown failed: " + single.err);
     for (const auto* marker : {"# doc_demo_pkg", "## Point", "### origin", "### mirrored",
                                "struct Point", "Horizontal coordinate.", "fn apply_twice",
@@ -161,7 +119,7 @@ void test_markdown(const fs::path& package_dir, const fs::path& library) {
     }
     require(!contains(single.out, "private_helper"), "Markdown leaked a private helper");
 
-    const auto directory = run_doc({package_dir.string()});
+    const auto directory = run_doc(compiler, {package_dir.string()});
     require(directory.status == 0, "directory Markdown failed: " + directory.err);
     for (const auto* marker : {"## Module lib", "## Module utils", "Utility helpers",
                                "fn clamp", "fn shout", "struct Label", "make_label"}) {
@@ -170,7 +128,7 @@ void test_markdown(const fs::path& package_dir, const fs::path& library) {
 
     TempDirectory temp;
     const auto output = temp.path / "markdown";
-    const auto written = run_doc({package_dir.string(), "-o", output.string()});
+    const auto written = run_doc(compiler, {package_dir.string(), "-o", output.string()});
     require(written.status == 0, "Markdown directory output failed: " + written.err);
     for (const auto* name : {"INDEX.md", "lib.md", "utils.md"}) {
         require(fs::is_regular_file(output / name), std::string("missing Markdown file ") + name);
@@ -182,13 +140,13 @@ void test_markdown(const fs::path& package_dir, const fs::path& library) {
     require(contains(read(output / "utils.md"), "# doc_demo_pkg / utils"), "utils Markdown title is wrong");
 
     const auto file_output = temp.path / "single.md";
-    require(run_doc({library.string(), "-o", file_output.string()}).status == 0,
+    require(run_doc(compiler, {library.string(), "-o", file_output.string()}).status == 0,
             "single-file Markdown output failed");
     require(contains(read(file_output), "## Point"), "single-file Markdown output is incomplete");
 }
 
-void test_json(const fs::path& package_dir, const fs::path& library, const TempDirectory& temp) {
-    const auto json = run_doc({package_dir.string(), "--json"});
+void test_json(const fs::path& compiler, const fs::path& package_dir, const fs::path& library, const TempDirectory& temp) {
+    const auto json = run_doc(compiler, {package_dir.string(), "--json"});
     require(json.status == 0, "JSON documentation failed: " + json.err);
     const auto root = keel::sema::JsonReader(json.out).read();
     require(root.at("schema_major").number<int>() == 1, "bdoc schema_major must be 1");
@@ -220,16 +178,16 @@ void test_json(const fs::path& package_dir, const fs::path& library, const TempD
             "deprecation metadata is missing from bdoc");
 
     const auto output = temp.path / "doc.bdoc";
-    const auto written = run_doc({library.string(), "--json", "-o", output.string()});
+    const auto written = run_doc(compiler, {library.string(), "--json", "-o", output.string()});
     require(written.status == 0, "JSON file output failed: " + written.err);
-    const auto single = run_doc({library.string(), "--format=json"});
+    const auto single = run_doc(compiler, {library.string(), "--format=json"});
     require(single.status == 0 && read(output) == single.out,
             "JSON file output must match stdout for the same input");
 }
 
-void test_html(const fs::path& package_dir, const TempDirectory& temp) {
+void test_html(const fs::path& compiler, const fs::path& package_dir, const TempDirectory& temp) {
     const auto site = temp.path / "site";
-    const auto result = run_doc({package_dir.string(), "--html", "-o", site.string()});
+    const auto result = run_doc(compiler, {package_dir.string(), "--html", "-o", site.string()});
     require(result.status == 0, "HTML documentation failed: " + result.err);
     for (const auto* name : {"index.html", "lib.html", "utils.html", "search-index.json", "style.css", "search.js"}) {
         require(fs::is_regular_file(site / name), std::string("missing HTML artifact ") + name);
@@ -377,7 +335,7 @@ void test_doctest_positional_names(const fs::path& compiler, const TempDirectory
     const auto tests = run_doctest(fs::path("doc"), compiler);
     require(tests.status == 0 && contains(tests.out, "1 passed; 0 failed"),
             "a positional path named `doc` must not be skipped");
-    const auto docs = run_doc({"doc"});
+    const auto docs = run_doc(compiler, {"doc"});
     require(docs.status == 0, "a positional path named `doc` must still generate docs: " + docs.err);
 }
 
@@ -391,7 +349,6 @@ int main(int argc, char** argv) {
     try {
         const auto compiler = fs::absolute(argv[1]);
         require(fs::is_regular_file(compiler), "keelc executable does not exist: " + compiler.string());
-        set_compiler_environment(compiler);
 
         fs::path fixtures = argc > 2 ? fs::path(argv[2]) : fs::path(KEELC_FIXTURE_DIR);
         const auto package_dir = fixtures / "doc_demo_pkg";
@@ -399,9 +356,9 @@ int main(int argc, char** argv) {
         require(fs::is_regular_file(library), "fixture package is missing: " + library.string());
 
         TempDirectory temp;
-        test_markdown(package_dir, library);
-        test_json(package_dir, library, temp);
-        test_html(package_dir, temp);
+        test_markdown(compiler, package_dir, library);
+        test_json(compiler, package_dir, library, temp);
+        test_html(compiler, package_dir, temp);
         test_doctests(package_dir, compiler, temp);
         test_doctest_parsing();
         test_doctest_package_import(compiler, temp);

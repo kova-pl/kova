@@ -2,7 +2,7 @@
 
 #include "keel/build/global_cache.hpp"
 #include "keel/common/sha256.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <cmath>

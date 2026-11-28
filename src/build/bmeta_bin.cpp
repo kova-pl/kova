@@ -1,7 +1,7 @@
 #include "keel/build/bmeta_bin.hpp"
 
 #include "keel/build/registry.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <array>

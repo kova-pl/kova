@@ -44,7 +44,7 @@
 #include "keel/sema/checker.hpp"
 #endif
 
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_test.h"
 

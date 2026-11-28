@@ -1,7 +1,7 @@
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/detail/build_lex.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <cstdlib>
 #include <filesystem>

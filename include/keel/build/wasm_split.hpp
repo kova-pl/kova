@@ -3,7 +3,7 @@
 #include "keel/build/global_cache.hpp"
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/detail/source_imports.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <charconv>
 #include <cmath>

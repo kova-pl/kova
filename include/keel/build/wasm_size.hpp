@@ -3,7 +3,7 @@
 #include "keel/build/tidy.hpp"
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <array>

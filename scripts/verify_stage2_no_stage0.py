@@ -14,11 +14,11 @@ import unittest
 
 
 STAGE0_LIBRARIES = {
-    "keel_frontend", "keel_sema", "keel_comptime", "keel_ir", "keel_ir_lower",
+    "keel_frontend", "keel_sema", "keel_comptime", "keel_ir", "keel_ir_lower", "keel_driver",
 }
 PRODUCTION_LIBRARIES = {
     "keel_common", "keel_ir_analysis", "keel_build", "keel_codegen", "keel_host_driver",
-    "keel_driver", "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt",
+    "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt",
     "keel_rt_obs_stub", "keel_dev",
 }
 STAGE0_OBJECT = re.compile(

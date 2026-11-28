@@ -4,9 +4,11 @@
 #include "keel/codegen/target_abi.hpp"
 #include "keel/ir/analysis.hpp"
 #include "keel/common/target.hpp"
+#if KEEL_TEST_LEGACY_STAGE0
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/ir/lower.hpp"
+#endif
 
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
@@ -62,6 +64,7 @@ std::string read_text(const std::filesystem::path& path) {
     return contents.str();
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 void test_modal_reference_llvm() {
     const keel::SourceFile source("modal_codegen.keel", R"(
 enum Choice { Value(i64), Empty }
@@ -138,6 +141,7 @@ fn normal() { errdefer print_i64(9) }
     check(llvm.find("landingpad") == std::string::npos && llvm.find("@malloc(") == std::string::npos &&
           llvm.find("nounwind") != std::string::npos, "cleanup thunks use stack storage and nounwind");
 }
+#endif
 
 void test_cleanup_kir_compatibility() {
     const std::string word = "EXT keel_cleanup_push void i64 i32 i64 i64\n";
@@ -590,8 +594,11 @@ void test_cgu_locations_key(const std::filesystem::path& work) {
 }  // namespace
 
 int main() {
+#if KEEL_TEST_LEGACY_STAGE0
     test_modal_reference_llvm();
     test_cleanup_llvm();
+#endif
+
     test_cleanup_kir_compatibility();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /

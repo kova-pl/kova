@@ -5,7 +5,7 @@
 #include "keel/driver/query_session.hpp"
 #endif
 #include "keel/driver/stage1_bridge.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <atomic>

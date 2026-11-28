@@ -10,7 +10,7 @@
 #include "keel/common/sha256.hpp"
 #include "keel/common/target.hpp"
 #include "keel/runtime/rt_test.h"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <charconv>
