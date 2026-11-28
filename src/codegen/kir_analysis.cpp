@@ -1,4 +1,4 @@
-#include "keel/kir/analysis.hpp"
+#include "keel/codegen/kir_analysis.hpp"
 
 #include <algorithm>
 #include <cctype>

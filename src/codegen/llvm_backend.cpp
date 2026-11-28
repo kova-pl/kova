@@ -18,7 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-#include "keel/kir/analysis.hpp"
+#include "keel/codegen/kir_analysis.hpp"
 #include "keel/kir/template_ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"

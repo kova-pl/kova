@@ -17,7 +17,7 @@ STAGE0_LIBRARIES = {
     "keel_frontend", "keel_sema", "keel_comptime", "keel_ir", "keel_ir_lower", "keel_driver",
 }
 PRODUCTION_LIBRARIES = {
-    "keel_common", "keel_ir_analysis", "keel_build", "keel_codegen", "keel_host_driver",
+    "keel_common", "keel_kir_analysis", "keel_build", "keel_codegen", "keel_host_driver",
     "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 STAGE0_OBJECT = re.compile(
@@ -226,7 +226,7 @@ class SelfTests(unittest.TestCase):
         directory = self.build_dir / "nested path"
         directory.mkdir()
         (directory / "more.rsp").write_text(
-            '"libkeel_ir_analysis.a" -l keel_common /DEFAULTLIB:keel_rt.lib libkeel_crypto_rt.a', encoding="utf-8",
+            '"libkeel_kir_analysis.a" -l keel_common /DEFAULTLIB:keel_rt.lib libkeel_crypto_rt.a', encoding="utf-8",
         )
         self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkeel_codegen -lc++')
         audit_symbols(

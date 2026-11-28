@@ -2,7 +2,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/target_abi.hpp"
-#include "keel/kir/analysis.hpp"
+#include "keel/codegen/kir_analysis.hpp"
 #include "keel/common/target.hpp"
 #if KEEL_TEST_LEGACY_STAGE0
 #include "keel/frontend/lexer.hpp"

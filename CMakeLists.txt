@@ -370,14 +370,14 @@ if(KEEL_LEGACY_STAGE0)
     keel_enable_warnings(keel_sema)
 
     add_library(keel_ir STATIC src/ir/lower.cpp)
-    target_link_libraries(keel_ir PUBLIC keel_ir_analysis keel_sema)
+    target_link_libraries(keel_ir PUBLIC keel_kir_analysis keel_sema)
     keel_enable_warnings(keel_ir)
 endif()
 
-# 4. Shared KIR analysis for codegen and the legacy lowerer
-add_library(keel_ir_analysis STATIC src/kir/analysis.cpp)
-target_link_libraries(keel_ir_analysis PUBLIC keel_common)
-keel_enable_warnings(keel_ir_analysis)
+# 4. Backend-owned KIR analysis for codegen and the legacy lowerer
+add_library(keel_kir_analysis STATIC src/codegen/kir_analysis.cpp)
+target_link_libraries(keel_kir_analysis PUBLIC keel_common)
+keel_enable_warnings(keel_kir_analysis)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
 add_library(keel_codegen STATIC
@@ -386,7 +386,7 @@ add_library(keel_codegen STATIC
     src/codegen/debug_decode.cpp
     src/driver/host_codegen.cpp
 )
-target_link_libraries(keel_codegen PUBLIC keel_ir_analysis)
+target_link_libraries(keel_codegen PUBLIC keel_kir_analysis)
 target_link_libraries(keel_codegen PRIVATE keel_rt keel_build)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
