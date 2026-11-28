@@ -568,11 +568,18 @@ static int unlink_non_directory(int parent, const char *name) {
     // Same-device bind mounts have the same st_dev as ordinary children.
     // O_PATH | O_NOFOLLOW lets the confined lookup inspect a symlink itself.
     int entry = resolve_linux_entry(parent, name, O_PATH | O_NOFOLLOW);
-    if (entry < 0) return errno == ENOENT ? 0 : errno;
-    close(entry);
+    if (entry >= 0) {
+        close(entry);
+    } else if (errno != EMFILE && errno != ENFILE) {
+        return errno == ENOENT ? 0 : errno;
+    }
 #endif
-    if (unlinkat(parent, name, 0) < 0 && errno != ENOENT) return errno;
-    return 0;
+    if (unlinkat(parent, name, 0) == 0 || errno == ENOENT) return 0;
+#if defined(__linux__)
+    // When the scan holds the last fd, unlinkat still refuses mount points.
+    if (entry < 0 && errno == EBUSY) return EXDEV;
+#endif
+    return errno;
 }
 
 static int remove_directory_contents(int fd, int depth, dev_t root_dev) {

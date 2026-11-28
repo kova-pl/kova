@@ -139,39 +139,76 @@ static void test_created_directory_stat_failure(const char *path, int temp_dir,
     keel_atomic_temp_root_close(root);
 }
 
-static void test_descriptor_exhaustion(const char *path, int temp_dir, size_t available) {
-    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
-    assert(root > 0);
-
+struct descriptor_limit {
     int held[32];
+    size_t count;
     struct rlimit original;
-    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
-    struct rlimit limit = original;
-    if (limit.rlim_cur > sizeof(held) / sizeof(held[0]))
-        limit.rlim_cur = sizeof(held) / sizeof(held[0]);
+};
+
+static void limit_descriptors(struct descriptor_limit *state, size_t available) {
+    assert(getrlimit(RLIMIT_NOFILE, &state->original) == 0);
+    struct rlimit limit = state->original;
+    size_t capacity = sizeof(state->held) / sizeof(state->held[0]);
+    if (limit.rlim_cur > capacity) limit.rlim_cur = capacity;
     assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
 
-    size_t count = 0;
+    state->count = 0;
     for (;;) {
         int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             assert(errno == EMFILE);
             break;
         }
-        assert(count < sizeof(held) / sizeof(held[0]));
-        held[count++] = fd;
+        assert(state->count < capacity);
+        state->held[state->count++] = fd;
     }
-    assert(count >= available);
+    assert(state->count >= available);
     for (size_t slot = 0; slot < available; ++slot)
-        assert(close(held[--count]) == 0);
+        assert(close(state->held[--state->count]) == 0);
+}
+
+static void restore_descriptors(struct descriptor_limit *state) {
+    while (state->count > 0) assert(close(state->held[--state->count]) == 0);
+    assert(setrlimit(RLIMIT_NOFILE, &state->original) == 0);
+}
+
+static void test_descriptor_exhaustion(const char *path, int temp_dir, size_t available) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    struct descriptor_limit descriptors;
+    limit_descriptors(&descriptors, available);
 
     int64_t result = temp_dir
         ? keel_atomic_temp_dir_create(root, "exhausted", 9)
         : keel_atomic_temp_file_create(root, "destination", 11);
+    restore_descriptors(&descriptors);
     assert(result == -EMFILE);
 
-    while (count > 0) assert(close(held[--count]) == 0);
-    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
+    assert(dwu071_root_entry_count(path) == 0);
+    assert(keel_atomic_temp_live_handles() == 0);
+    keel_atomic_temp_root_close(root);
+}
+
+static void test_cleanup_with_one_free_descriptor(const char *path) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    int64_t directory = keel_atomic_temp_dir_create(root, "cleanup", 7);
+    assert(directory > 0);
+    uint8_t name[256] = {0};
+    assert(keel_atomic_temp_dir_read_name(directory, name, sizeof(name) - 1) > 0);
+    int dir_fd = openat((int)root, (const char *)name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    assert(dir_fd >= 0);
+    int file = openat(dir_fd, "file", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(file >= 0);
+    assert(close(file) == 0);
+    assert(symlinkat("file", dir_fd, "link") == 0);
+    assert(close(dir_fd) == 0);
+
+    struct descriptor_limit descriptors;
+    limit_descriptors(&descriptors, 1);
+    int32_t status = keel_atomic_temp_dir_close(directory);
+    restore_descriptors(&descriptors);
+    assert(status == 0);
     assert(dwu071_root_entry_count(path) == 0);
     assert(keel_atomic_temp_live_handles() == 0);
     keel_atomic_temp_root_close(root);
@@ -213,7 +250,8 @@ static void test_exit_cleanup(const char *path) {
 }
 
 #if defined(__linux__)
-static void test_bind_mount(const char *path, const char *outside, int regular_file) {
+static void test_bind_mount(const char *path, const char *outside, int regular_file,
+                            int one_free_descriptor) {
     int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
     assert(root > 0);
     int64_t directory = keel_atomic_temp_dir_create(root, "bind", 4);
@@ -249,7 +287,10 @@ static void test_bind_mount(const char *path, const char *outside, int regular_f
     assert(stat(source, &source_info) == 0);
     assert(fstat((int)root, &target_info) == 0);
     assert(source_info.st_dev == target_info.st_dev);
+    struct descriptor_limit descriptors;
+    if (one_free_descriptor) limit_descriptors(&descriptors, 1);
     int32_t status = keel_atomic_temp_dir_close(directory);
+    if (one_free_descriptor) restore_descriptors(&descriptors);
     assert(umount(target) == 0);
     if (status != -EXDEV)
         fprintf(stderr, "closing a temp dir with a %s bind mount returned %d\n",
@@ -267,8 +308,9 @@ static void test_bind_mount(const char *path, const char *outside, int regular_f
 int main(int argc, char **argv) {
 #if defined(__linux__)
     if (argc == 4 && strcmp(argv[1], "--bind-mount") == 0) {
-        test_bind_mount(argv[2], argv[3], 0);
-        test_bind_mount(argv[2], argv[3], 1);
+        test_bind_mount(argv[2], argv[3], 0, 0);
+        test_bind_mount(argv[2], argv[3], 1, 0);
+        test_bind_mount(argv[2], argv[3], 1, 1);
         return 0;
     }
 #endif
@@ -287,6 +329,7 @@ int main(int argc, char **argv) {
     test_descriptor_exhaustion(argv[1], 0, 2);
     test_descriptor_exhaustion(argv[1], 1, 1);
     test_descriptor_exhaustion(argv[1], 1, 2);
+    test_cleanup_with_one_free_descriptor(argv[1]);
     test_exit_cleanup(argv[1]);
     return 0;
 }
