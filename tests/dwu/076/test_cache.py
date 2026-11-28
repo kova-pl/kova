@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import support
+import support  # noqa: F401
 from tools.registry.lock_trust import (
     ArtifactDigestMismatchError,
     CacheCorruptError,
@@ -61,6 +61,17 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(self.cache.has(expected))
         self.assertEqual(self.cache.staging_files(), ())
         self.assertEqual(self.cache.verify_all(), ())
+
+    def test_interrupted_fetch_preserves_an_existing_committed_object(self) -> None:
+        data = b"committed bytes"
+        digest = sha256_bytes(data)
+        self.cache.store_bytes(data)
+        with self.assertRaises(RuntimeError):
+            with self.cache.atomic_writer(digest) as writer:
+                writer.write(data[:5])
+                raise RuntimeError("connection interrupted")
+        self.assertEqual(self.cache.read(digest), data)
+        self.assertEqual(self.cache.staging_files(), ())
 
     def test_staging_left_by_a_crash_is_not_a_committed_entry(self) -> None:
         self.cache.ensure()

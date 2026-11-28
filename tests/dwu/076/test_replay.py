@@ -29,6 +29,7 @@ from tools.registry.lock_trust import (
     sha256_bytes,
     validate_lockfile,
     verify_lock_against_snapshot,
+    verify_lockfile,
 )
 
 
@@ -161,6 +162,42 @@ class LockConstructionTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "signer_mismatch")
 
+    def test_lock_can_use_per_package_signers(self) -> None:
+        snapshot = support.snapshot(
+            support.package("a", "1.0.0", key_id=support.KEY_ID),
+            support.package("b", "1.0.0", key_id=support.OTHER_KEY_ID),
+        )
+        signatures = {}
+        for record, signer in (
+            (snapshot.packages[0], support.SIGNER),
+            (snapshot.packages[1], support.OTHER_SIGNER),
+        ):
+            package = LockedPackage(
+                name=record.name,
+                version=record.version,
+                source=record.source,
+            )
+            signatures[record.name] = signer.sign(package.payload_bytes())
+        lockfile = lockfile_from_resolution(
+            snapshot,
+            {"a": "1.0.0", "b": "1.0.0"},
+            signatures=signatures,
+        )
+        report = verify_lockfile(
+            lockfile,
+            TrustStore(
+                (
+                    support.SIGNER.trusted_key(),
+                    support.OTHER_SIGNER.trusted_key(),
+                )
+            ),
+            now=support.NOW,
+        )
+        self.assertEqual(
+            report.key_ids,
+            (support.OTHER_KEY_ID, support.KEY_ID),
+        )
+
 
 class SnapshotCrossCheckTests(unittest.TestCase):
     def test_source_substitution_is_rejected(self) -> None:
@@ -283,6 +320,11 @@ class OfflineReplayTests(unittest.TestCase):
                 for package in self.lockfile.packages
             },
         )
+        self.assertEqual(result.packages, ("http_client", "json_core"))
+        self.assertEqual(
+            result.digests["http_client"],
+            self.lockfile.package("http_client").artifact_digest,
+        )
 
     def test_replay_materializes_only_after_all_artifacts_verify(self) -> None:
         output = self.root / "vendor"
@@ -356,6 +398,23 @@ class OfflineReplayTests(unittest.TestCase):
             now=support.NOW,
         )
         self.assertEqual(result.lock_digest, self.lockfile.digest)
+
+    def test_replay_can_be_explicitly_unsigned(self) -> None:
+        unsigned = Lockfile(
+            packages=tuple(
+                replace(package, signature=None)
+                for package in self.lockfile.packages
+            ),
+            index_digest=self.lockfile.index_digest,
+        )
+        result = replay_lockfile(
+            unsigned,
+            None,
+            self.cache,
+            verify_signatures=False,
+        )
+        self.assertIsNone(result.verification)
+        self.assertEqual(result.artifacts[0].name, "http_client")
 
     def test_replay_detects_artifact_digest_mismatch(self) -> None:
         expected = sha256_bytes(b"expected")
