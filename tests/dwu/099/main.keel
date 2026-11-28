@@ -1219,8 +1219,9 @@ fn expect_buffer_limit(server: FileServer, req: HttpRequest) -> void {
     }
 }
 
-fn check_buffer_limit(fs: OsFs, root: String) -> void {
-    assert_eq(unsafe { truncate(root ++ "/oversized.bin", 1048577) }, 0)
+fn check_buffer_limit(fs: OsFs, root: String) -> String {
+    let oversized_len = 1048577
+    assert_eq(unsafe { truncate(root ++ "/oversized.bin", oversized_len) }, 0)
     let reads = Vec[i64].create()
     defer reads.destroy()
     reads.push(0)
@@ -1236,10 +1237,6 @@ fn check_buffer_limit(fs: OsFs, root: String) -> void {
     expect_buffer_limit(server, request("GET", "/oversized.bin"))
     expect_buffer_limit(server, request("HEAD", "/oversized.bin"))
     expect_buffer_limit(server, request_headers("GET", "/oversized.bin", "Range: bytes=0-"))
-    expect_buffer_limit(
-        server,
-        request_headers("GET", "/oversized.bin", "If-None-Match: \"other\""),
-    )
     expect_status(
         server.handle(request_headers("GET", "/oversized.bin", "If-None-Match: *")),
         304,
@@ -1256,7 +1253,43 @@ fn check_buffer_limit(fs: OsFs, root: String) -> void {
     assert_eq(byte_len(exact.response.body), 1048576)
     assert_eq(header(exact, "Content-Range"), "bytes 0-1048575/1048577")
     assert_eq(reads.get(0) orelse - 1, 2 * 1048576)
+
+    let etag = match server.prepare(request("GET", "/oversized.bin"), NeverCancel {}) {
+        Ok(Prepared.Body(body)) => {
+            let tag = body.etag()
+            body.close()
+            tag
+        },
+        _ => {
+            assert_msg(false, "prepare oversized file for its ETag")
+            return ""
+        },
+    }
+    assert_msg(etag != "", "oversized file ETag")
+    let bytes_before_conditions = reads.get(0) orelse - 1
+    let cached = expect_status(
+        server.handle(request_headers("GET", "/oversized.bin", "If-None-Match: " ++ etag)),
+        304,
+        "oversized explicit match has no body",
+    )
+    expect_body(cached, "", "oversized explicit match body")
+    assert_eq(header(cached, "ETag"), etag)
+    let cached_range = expect_status(
+        server.handle(request_headers(
+            "HEAD", "/oversized.bin", "If-None-Match: W/" ++ etag ++ "\r\nRange: bytes=0-",
+        )),
+        304,
+        "oversized weak match precedes the HEAD range",
+    )
+    expect_body(cached_range, "", "oversized weak match body")
+    assert_eq(header(cached_range, "ETag"), etag)
+    expect_buffer_limit(
+        server,
+        request_headers("GET", "/oversized.bin", "If-None-Match: \"other\""),
+    )
+    assert_eq(reads.get(0) orelse - 1, bytes_before_conditions + 3 * oversized_len)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    return etag
 }
 
 fn check_replaced_file(fs: OsFs, root: String) -> void {
@@ -1535,7 +1568,7 @@ fn check_binary_loopback(port: i64, method: String, body_length: i64) -> Result[
     return Ok(void)
 }
 
-fn check_loopback(server: FileServer, etag: String) -> void {
+fn check_loopback(server: FileServer, oversized_etag: String) -> void {
     let mut http = match HttpServer.bind_loopback() {
         Ok(value) => value,
         Err(_) => {
@@ -1625,8 +1658,8 @@ fn check_loopback(server: FileServer, etag: String) -> void {
     assert_eq(partial.body, "2345")
     let cached = match client.request_with_headers(
         "GET",
-        "/hello.txt",
-        "If-None-Match: " ++ etag ++ "\r\n",
+        "/oversized.bin",
+        "If-None-Match: " ++ oversized_etag ++ "\r\n",
         "",
         "",
     ) {
@@ -1639,6 +1672,12 @@ fn check_loopback(server: FileServer, etag: String) -> void {
     }
     assert_eq(cached.status, 304)
     assert_eq(cached.body, "")
+    let after_cached = client.get("/hello.txt") catch |_| {
+        assert_msg(false, "keep-alive after oversized conditional response")
+        return
+    }
+    assert_eq(after_cached.status, 200)
+    assert_eq(after_cached.body, "0123456789")
     client.close()
     check_binary_loopback(http.port(), "GET", 3) catch |_| {
         assert_msg(false, "binary GET loopback")
@@ -1671,7 +1710,7 @@ fn main() {
     }
     defer os_fs.destroy()
     run_suite(os_fs, "os")
-    check_buffer_limit(os_fs, root)
+    let oversized_etag = check_buffer_limit(os_fs, root)
     check_replaced_file(os_fs, root)
     check_changed_file(os_fs, root)
     check_os_symlinks(root)
@@ -1688,13 +1727,7 @@ fn main() {
     run_suite(embed_fs, "embed")
     check_root_listing()
 
-    let loopback_server = FileServer.new(embed_fs)
-    let probe = expect_status(
-        loopback_server.handle(request("GET", "/hello.txt")),
-        200,
-        "loopback etag",
-    )
-    check_loopback(loopback_server, header(probe, "ETag"))
+    check_loopback(FileServer.new(os_fs), oversized_etag)
 
     println("skipped=0")
 }

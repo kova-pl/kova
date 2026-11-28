@@ -105,9 +105,10 @@ the body themselves.
 
 `respond()` and `serve_conn()` bridge the service to
 `std.http.HttpKeepAliveConn`. They share the 1 MiB body limit used by
-`handle()`. An oversized file response returns `HttpErr.MessageTooLarge`
-before the server reads file data. A selected range within the limit can
-still be served from a larger file.
+`handle()`. A matching `If-None-Match` returns `304` before the limit applies.
+Explicit tags require a full-file digest. An oversized unconditional response
+returns `HttpErr.MessageTooLarge` before reading file data. A selected range
+within the limit can still be served from a larger file.
 
 ## Tests
 
