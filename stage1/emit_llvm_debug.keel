@@ -1,0 +1,298 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import emit_llvm_types
+import emit_llvm_ops
+
+const LLVM_DEBUG_NONE: i64 = 0
+const LLVM_DEBUG_LINES: i64 = 1
+const LLVM_DEBUG_FULL: i64 = 2
+
+struct LlvmDebugSource {
+    path: String,
+    text: String,
+}
+
+struct LlvmDebugFile {
+    source: LlvmDebugSource,
+    line_starts: i64,
+    node: String,
+}
+
+struct LlvmDebug {
+    out: LlvmOutput,
+    mode: i64,
+    files: Vec[LlvmDebugFile],
+    interned: Vec[String],
+    counter: i64,
+    compile_unit: String,
+    fallback: String,
+    optimized: bool,
+}
+
+fn llvm_debug_slashes(path: String) -> String {
+    let result = buf_new()
+    let mut i = 0
+    while i < str_len(path) {
+        let byte = str_at(path, i)
+        buf_push_byte(result, if byte == 92 { 47 } else { byte })
+        i += 1
+    }
+    return buf_as_str(result)
+}
+
+fn llvm_debug_absolute(path: String) -> bool {
+    return str_starts_with(path, "/") || (str_len(path) > 1 && str_at(path, 1) == 58)
+}
+
+fn llvm_debug_clean_relative(path: String) -> String {
+    let parts = svec_new()
+    let mut used = 0
+    let mut start = 0
+    let mut i = 0
+    while i <= str_len(path) {
+        if i == str_len(path) || str_at(path, i) == 47 {
+            let piece = str_slice(path, start, i)
+            if piece == ".." {
+                if used == 0 { return "" }
+                used -= 1
+            } else if piece != "" && piece != "." {
+                if used < svec_len(parts) {
+                    svec_set(parts, used, piece)
+                } else {
+                    let _part = svec_push(parts, piece)
+                }
+                used += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let out = buf_new()
+    i = 0
+    while i < used {
+        if i != 0 { buf_push_byte(out, 47) }
+        buf_push_str(out, svec_get(parts, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+// Resolve against an explicit checkout root. Stable virtual package paths are
+// already relative to the build inputs and can be passed as relative paths.
+fn llvm_debug_path(root: String, path: String) -> String {
+    let mut relative = llvm_debug_slashes(path)
+    if llvm_debug_absolute(relative) {
+        let normalized_root = llvm_debug_slashes(root)
+        if normalized_root == "" { return "" }
+        let prefix = if str_at(normalized_root, str_len(normalized_root) - 1) == 47 { normalized_root }
+            else { normalized_root ++ "/" }
+        if !str_starts_with(relative, prefix) { return "" }
+        relative = str_slice(relative, str_len(prefix), str_len(relative))
+    }
+    return llvm_debug_clean_relative(relative)
+}
+
+fn llvm_debug_id(debug: LlvmDebug) -> String {
+    let index = ivec_get(debug.counter, 0)
+    ivec_set(debug.counter, 0, index + 1)
+    return "!" ++ i64_text(index)
+}
+
+fn llvm_debug_distinct(debug: LlvmDebug, text: String) -> String {
+    let id = llvm_debug_id(debug)
+    llvm_line(debug.out.metadata, id ++ " = distinct " ++ text)
+    return id
+}
+
+fn llvm_debug_node(debug: LlvmDebug, text: String) -> String {
+    // The vector pair stores the descriptor and the metadata reference.
+    let mut i = 0
+    while i < debug.interned.len() {
+        if debug.interned.index_get(i) == text { return debug.interned.index_get(i + 1) }
+        i += 2
+    }
+    let id = llvm_debug_id(debug)
+    debug.interned.push(text)
+    debug.interned.push(id)
+    llvm_line(debug.out.metadata, id ++ " = " ++ text)
+    return id
+}
+
+fn llvm_debug_di_file(debug: LlvmDebug, path: String) -> String {
+    let mut split = str_len(path)
+    while split > 0 && str_at(path, split - 1) != 47 { split -= 1 }
+    let filename = str_slice(path, split, str_len(path))
+    let directory = if split == 0 { "." } else { str_slice(path, 0, split - 1) }
+    return llvm_debug_node(debug, "!DIFile(filename: " ++ llvm_quote(filename) ++ ", directory: " ++ llvm_quote(directory) ++ ")")
+}
+
+fn llvm_debug_lines(text: String) -> i64 {
+    let lines = ivec_new()
+    let _start = ivec_push(lines, 0)
+    let mut i = 0
+    while i < str_len(text) {
+        if str_at(text, i) == 10 {
+            let _line = ivec_push(lines, i + 1)
+        }
+        i += 1
+    }
+    return lines
+}
+
+fn llvm_debug_add_file(debug: LlvmDebug, root: String, source: LlvmDebugSource) {
+    let path = llvm_debug_path(root, source.path)
+    if path == "" {
+        llvm_error(debug.out, "debug source needs a stable workspace-relative path")
+        return
+    }
+    let id = llvm_debug_di_file(debug, path)
+    debug.files.push(LlvmDebugFile { source: source, line_starts: llvm_debug_lines(source.text), node: id })
+}
+
+fn llvm_debug_start(out: LlvmOutput, mode: i64, root: String, primary: String, sources: Vec[LlvmDebugSource],
+    optimized: bool, split: String) -> LlvmDebug {
+    let counter = ivec_new()
+    let _start = ivec_push(counter, 0)
+    let seed = LlvmDebug {
+        out: out, mode: mode, files: Vec[LlvmDebugFile].new(), interned: Vec[String].new(), counter: counter,
+        compile_unit: "", fallback: "", optimized: optimized,
+    }
+    if mode == LLVM_DEBUG_NONE { return seed }
+    let split_name = llvm_debug_path("", split)
+    if split != "" && (split_name == "" || split_name != split) {
+        llvm_error(out, "split DWARF file needs a normalized relative path")
+    }
+    let path = llvm_debug_path(root, primary)
+    let fallback = llvm_debug_di_file(seed, if path == "" { "module.kova" } else { path })
+    let kind = if mode == LLVM_DEBUG_LINES { "LineTablesOnly" } else { "FullDebug" }
+    let unit = llvm_debug_distinct(seed, "!DICompileUnit(language: DW_LANG_C11, file: " ++ fallback ++
+        ", producer: \"Kovar 0.3.0\", isOptimized: " ++ (if optimized { "true" } else { "false" }) ++
+        ", runtimeVersion: 0, emissionKind: " ++ kind ++
+        (if split_name == "" { "" } else { ", splitDebugFilename: " ++ llvm_quote(split_name) }) ++ ")")
+    let dwarf = llvm_debug_node(seed, "!{i32 2, !\"Dwarf Version\", i32 5}")
+    let debug_info = llvm_debug_node(seed, "!{i32 2, !\"Debug Info Version\", i32 3}")
+    let mut flags = dwarf ++ ", " ++ debug_info
+    if split_name != "" { flags = flags ++ ", " ++ llvm_debug_node(seed, "!{i32 1, !\"Split DWARF\", i32 1}") }
+    llvm_line(out.metadata, "!llvm.dbg.cu = !{" ++ unit ++ "}")
+    llvm_line(out.metadata, "!llvm.module.flags = !{" ++ flags ++ "}")
+    let mut i = 0
+    while i < sources.len() {
+        llvm_debug_add_file(seed, root, sources.index_get(i))
+        i += 1
+    }
+    return LlvmDebug { out: out, mode: mode, files: seed.files, interned: seed.interned,
+        counter: counter, compile_unit: unit, fallback: fallback, optimized: optimized }
+}
+
+fn llvm_debug_file_index(debug: LlvmDebug, path: String) -> i64 {
+    let mut i = 0
+    while i < debug.files.len() {
+        if debug.files.index_get(i).source.path == path { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn llvm_debug_location_pair(debug: LlvmDebug, file: i64, offset: i64) -> String {
+    if file < 0 { return "line: 1, column: 1" }
+    let info = debug.files.index_get(file)
+    let position = llvm_max(0, llvm_min(offset, str_len(info.source.text)))
+    let mut lo = 0
+    let mut hi = ivec_len(info.line_starts)
+    while lo + 1 < hi {
+        let middle = (lo + hi) / 2
+        if ivec_get(info.line_starts, middle) <= position { lo = middle } else { hi = middle }
+    }
+    let column = llvm_min(65535, position - ivec_get(info.line_starts, lo) + 1)
+    return "line: " ++ i64_text(lo + 1) ++ ", column: " ++ i64_text(column)
+}
+
+fn llvm_debug_line(debug: LlvmDebug, file: i64, offset: i64) -> i64 {
+    if file < 0 { return 1 }
+    let info = debug.files.index_get(file)
+    let position = llvm_max(0, llvm_min(offset, str_len(info.source.text)))
+    let mut lo = 0
+    let mut hi = ivec_len(info.line_starts)
+    while lo + 1 < hi {
+        let middle = (lo + hi) / 2
+        if ivec_get(info.line_starts, middle) <= position { lo = middle } else { hi = middle }
+    }
+    return lo + 1
+}
+
+fn llvm_debug_type(debug: LlvmDebug, name: String, ty: LlvmType) -> String {
+    if debug.mode != LLVM_DEBUG_FULL || ty.kind == LLVM_TY_VOID || ty.size == 0 { return "null" }
+    if ty.kind == LLVM_TY_PTR {
+        return llvm_debug_node(debug, "!DIDerivedType(tag: DW_TAG_pointer_type, name: " ++ llvm_quote(name) ++
+            ", baseType: null, size: " ++ i64_text(ty.bits) ++ ")")
+    }
+    if ty.kind == LLVM_TY_INT || ty.kind == LLVM_TY_FLOAT {
+        let encoding = if ty.kind == LLVM_TY_FLOAT { "DW_ATE_float" } else if ty.bits == 1 { "DW_ATE_boolean" }
+            else if ty.signed_int { "DW_ATE_signed" } else { "DW_ATE_unsigned" }
+        return llvm_debug_node(debug, "!DIBasicType(name: " ++ llvm_quote(name) ++ ", size: " ++ i64_text(ty.bits) ++
+            ", encoding: " ++ encoding ++ ")")
+    }
+    return llvm_debug_node(debug, "!DICompositeType(tag: DW_TAG_structure_type, name: " ++ llvm_quote(name) ++
+        ", file: " ++ debug.fallback ++ ", size: " ++ i64_text(ty.size * 8) ++ ", flags: DIFlagFwdDecl)")
+}
+
+fn llvm_debug_record(debug: LlvmDebug, name: String, shape: LlvmRecord, field_names: Vec[String]) -> String {
+    if debug.mode != LLVM_DEBUG_FULL { return "null" }
+    let members = svec_new()
+    let mut i = 0
+    while i < shape.fields.len() {
+        let field = shape.fields.index_get(i).ty
+        if field.kind != LLVM_TY_VOID && field.size != 0 {
+            let member = llvm_debug_node(debug, "!DIDerivedType(tag: DW_TAG_member, name: " ++
+                llvm_quote(field_names.index_get(i)) ++ ", file: " ++ debug.fallback ++
+                ", baseType: " ++ llvm_debug_type(debug, field.ir, field) ++ ", size: " ++ i64_text(field.size * 8) ++
+                ", align: " ++ i64_text(ivec_get(shape.alignments, i) * 8) ++
+                ", offset: " ++ i64_text(ivec_get(shape.offsets, i) * 8) ++ ")")
+            let _field = svec_push(members, member)
+        }
+        i += 1
+    }
+    let elements = llvm_debug_node(debug, "!{" ++ llvm_join(members, ", ") ++ "}")
+    return llvm_debug_node(debug, "!DICompositeType(tag: DW_TAG_structure_type, name: " ++ llvm_quote(name) ++
+        ", file: " ++ debug.fallback ++ ", size: " ++ i64_text(shape.ty.size * 8) ++
+        ", align: " ++ i64_text(shape.ty.align * 8) ++ ", elements: " ++ elements ++ ")")
+}
+
+struct LlvmDebugFunction {
+    node: String,
+    file: i64,
+}
+
+fn llvm_debug_function(debug: LlvmDebug, name: String, symbol: String, path: String,
+    offset: i64, types: i64) -> LlvmDebugFunction {
+    let file = llvm_debug_file_index(debug, path)
+    if debug.mode == LLVM_DEBUG_NONE { return LlvmDebugFunction { node: "", file: file } }
+    let file_node = if file < 0 { debug.fallback } else { debug.files.index_get(file).node }
+    let line = i64_text(llvm_debug_line(debug, file, offset))
+    let tuple = llvm_debug_node(debug, "!{" ++ (if debug.mode == LLVM_DEBUG_LINES { "" } else { llvm_join(types, ", ") }) ++ "}")
+    let sig = llvm_debug_node(debug, "!DISubroutineType(types: " ++ tuple ++ ")")
+    let flags = if debug.optimized { "DISPFlagDefinition | DISPFlagOptimized" } else { "DISPFlagDefinition" }
+    let node = llvm_debug_distinct(debug, "!DISubprogram(name: " ++ llvm_quote(name) ++
+        ", linkageName: " ++ llvm_quote(symbol) ++ ", scope: " ++ file_node ++ ", file: " ++ file_node ++
+        ", line: " ++ line ++ ", type: " ++ sig ++ ", scopeLine: " ++ line ++ ", spFlags: " ++ flags ++
+        ", unit: " ++ debug.compile_unit ++ ")")
+    return LlvmDebugFunction { node: node, file: file }
+}
+
+fn llvm_debug_function_attachment(debug: LlvmDebugFunction) -> String {
+    return if debug.node == "" { "" } else { " !dbg " ++ debug.node }
+}
+
+fn llvm_debug_at(debug: LlvmDebug, body: LlvmBody, function: LlvmDebugFunction, path: String, offset: i64) {
+    if function.node == "" { return }
+    let file = llvm_debug_file_index(debug, path)
+    let mut scope = function.node
+    if file >= 0 && file != function.file {
+        scope = llvm_debug_node(debug, "!DILexicalBlockFile(scope: " ++ scope ++
+            ", file: " ++ debug.files.index_get(file).node ++ ", discriminator: 0)")
+    }
+    let location = llvm_debug_node(debug, "!DILocation(" ++ llvm_debug_location_pair(debug, file, offset) ++ ", scope: " ++ scope ++ ")")
+    svec_set(body.location, 0, ", !dbg " ++ location)
+}
