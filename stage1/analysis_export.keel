@@ -18,6 +18,8 @@ const ANALYSIS_UNSAFE: i64 = 3
 const ANALYSIS_INDIRECT: i64 = 4
 const ANALYSIS_CLOSURE: i64 = 5
 const ANALYSIS_DYN: i64 = 6
+const ANALYSIS_FIELD: i64 = 7
+const ANALYSIS_FN_REF: i64 = 8
 
 struct AnalysisIndex {
     files: i64,
@@ -32,10 +34,11 @@ struct AnalysisIndex {
     symbol_index: i64,
     aliases: i64,
     alias_index: i64,
+    aggregate_origins: i64,
 }
 
-fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, callee: i64,
-                        call_effects: i64, term: String) {
+fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, target: i64,
+                        detail: i64, term: String) {
     let scope = current_suspend_scope(st)
     if scope == -1 || last < first { return }
     let index = read_state_cell(st.analysis_site_index)
@@ -47,7 +50,7 @@ fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, cal
     }
     let _entry = ivec_push(sites, st.analysis_sites.len())
     st.analysis_sites.push(AnalysisSite {
-        kind: kind, first: first, last: last, callee: callee, call_effects: call_effects, term: term,
+        kind: kind, first: first, last: last, target: target, detail: detail, term: term,
     })
 }
 
@@ -67,7 +70,7 @@ fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
         declarations: sym_index_new(), bodies: sym_index_new(),
         symbols: svec_new(), symbol_index: sym_index_new(),
-        aliases: ivec_new(), alias_index: sym_index_new(),
+        aliases: ivec_new(), alias_index: sym_index_new(), aggregate_origins: sym_index_new(),
     }
     let mut i = 0
     while i < svec_len(st.snapshot_files) {
@@ -399,6 +402,7 @@ fn analysis_effects(flags: i64, suspends: bool, loops: i64, blocks: i64, ffi: i6
 
 struct AnalysisCallTarget {
     identity: String,
+    decl_id: String,
     link: String,
     resolved_pkg: String,
     suspends: bool,
@@ -406,25 +410,27 @@ struct AnalysisCallTarget {
 }
 
 fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisSite, form: SnapshotForm) -> AnalysisCallTarget {
-    let id = site.callee
-    if site.kind == ANALYSIS_CALL {
+    let id = site.target
+    if site.kind == ANALYSIS_CALL || site.kind == ANALYSIS_FN_REF {
         let pos = ivec_get(st.fn_positions, id)
         let source_link = kir_function_name(st, svec_get(st.fn_names, id))
         let decl = sym_index_find(index.declarations, source_link)
         let identity = if pos < 0 { source_link } else { analysis_fn_identity(st, id, ivec_get(decl, 1), ivec_get(decl, 3)) }
-        let link = if form.valid { body_token(form, 2) } else { source_link }
+        let pkg = if pos < 0 { "" } else { package_name(st, pos) }
+        let link = if site.kind == ANALYSIS_CALL && form.valid { body_token(form, 2) } else { source_link }
         analysis_use_symbol(index, source_link)
         return AnalysisCallTarget {
-            identity: identity, link: link, resolved_pkg: if pos < 0 { "" } else { package_name(st, pos) },
+            identity: identity, decl_id: analysis_fn_decl_id(pkg, source_link, identity), link: link, resolved_pkg: pkg,
             suspends: analysis_may_suspend(st, id), external: is_extern_c(ivec_get(st.fn_flags, id)),
         }
     }
-    let suspends = !has_decl_flag(site.call_effects, 1)
+    let suspends = !has_decl_flag(site.detail, 1)
     if site.kind == ANALYSIS_DYN {
         let trait_ty = type_component(st, id, 0)
         let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
         return AnalysisCallTarget {
             identity: qualified_name(bmeta_qualified_type(st, trait_ty), token_text(st, site.first)),
+            decl_id: "",
             link: "dyn " ++ body_token(form, 2) ++ "#" ++ body_token(form, 3),
             resolved_pkg: package_name(st, pos), suspends: suspends, external: false,
         }
@@ -433,13 +439,20 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
         let link = closure_function_name(id)
         analysis_use_symbol(index, link)
         return AnalysisCallTarget {
-            identity: link, link: link, resolved_pkg: package_name(st, site.first),
+            identity: link, decl_id: analysis_fn_decl_id("", link, link), link: link, resolved_pkg: package_name(st, site.first),
             suspends: suspends, external: false,
         }
     }
     return AnalysisCallTarget {
-        identity: "", link: "", resolved_pkg: "", suspends: suspends, external: has_decl_flag(site.call_effects, 8),
+        identity: "", decl_id: "", link: "", resolved_pkg: "", suspends: suspends, external: has_decl_flag(site.detail, 8),
     }
+}
+
+fn analysis_site_term(st: CompilerState, index: AnalysisIndex, form: SnapshotForm) -> String {
+    if !form.valid { return "null" }
+    let term = buf_new()
+    analysis_term(st, index, term, form, 1, svec_len(form.tokens) - 1)
+    return buf_as_str(term)
 }
 
 fn analysis_calls(st: CompilerState, index: AnalysisIndex, scope: i64, loops: i64, blocks: i64, ffi: i64) -> String {
@@ -448,6 +461,8 @@ fn analysis_calls(st: CompilerState, index: AnalysisIndex, scope: i64, loops: i6
     let mut i = 0
     while i < ivec_len(sites) {
         let site = st.analysis_sites.index_get(ivec_get(sites, i))
+        i += 1
+        if site.kind == ANALYSIS_FIELD || site.kind == ANALYSIS_FN_REF { continue }
         let span = analysis_span(st, index, site.first, site.last)
         if site.kind == ANALYSIS_WHILE {
             let _span = svec_push(loops, span)
@@ -457,20 +472,50 @@ fn analysis_calls(st: CompilerState, index: AnalysisIndex, scope: i64, loops: i6
             let form = snapshot_form(site.term)
             let target = analysis_call_target(st, index, site, form)
             if target.external { let _span = svec_push(ffi, span) }
-            let term = buf_new()
-            if form.valid { analysis_term(st, index, term, form, 1, svec_len(form.tokens) - 1) }
-            else { buf_push_str(term, "null") }
             let dispatch = if site.kind == ANALYSIS_INDIRECT { "indirect" } else if site.kind == ANALYSIS_DYN { "dynamic" } else { "direct" }
             let callee = if str_eq(target.identity, "") { "null" } else { bmeta_quote(target.identity) }
+            let decl_id = if str_eq(target.decl_id, "") { "null" } else { bmeta_quote(target.decl_id) }
             let _call = svec_push(calls, "{\"callee\":" ++ callee ++
+                ",\"target_decl_id\":" ++ decl_id ++
                 ",\"link_name\":" ++ bmeta_quote(target.link) ++ ",\"dispatch\":" ++ bmeta_quote(dispatch) ++
                 ",\"resolved_pkg\":" ++ bmeta_quote(target.resolved_pkg) ++
                 ",\"span\":" ++ span ++ ",\"may_suspend\":" ++ bmeta_bool(target.suspends) ++
-                ",\"term\":" ++ buf_as_str(term) ++ "}")
+                ",\"term\":" ++ analysis_site_term(st, index, form) ++ "}")
         }
-        i += 1
     }
     return "[" ++ bmeta_join(calls, ",") ++ "]"
+}
+
+fn analysis_references(st: CompilerState, index: AnalysisIndex, scope: i64) -> String {
+    let refs = svec_new()
+    let sites = analysis_sites(st, scope)
+    let mut i = 0
+    while i < ivec_len(sites) {
+        let site = st.analysis_sites.index_get(ivec_get(sites, i))
+        i += 1
+        if site.kind != ANALYSIS_FIELD && site.kind != ANALYSIS_FN_REF { continue }
+        if analysis_mark_source(st, index, site.first) < 0 { continue }
+        let form = snapshot_form(site.term)
+        let mut target = ""
+        if site.kind == ANALYSIS_FIELD {
+            let ty = site.target
+            let entry = aggregate_entry(st, ty)
+            let name = svec_get(member_names(st, ty), site.detail)
+            let decl_id = analysis_aggregate_id(st, ty, entry)
+            let origin = analysis_aggregate_id(st, -1, entry)
+            collect_layout_types(st, index.type_index, index.types, ty)
+            target = "{\"kind\":\"field\",\"target_decl_id\":" ++ bmeta_quote(decl_id) ++
+                ",\"target_field_id\":" ++ bmeta_quote(analysis_field_id(decl_id, name)) ++
+                ",\"origin_decl_id\":" ++ bmeta_quote(origin) ++
+                ",\"origin_field_id\":" ++ bmeta_quote(analysis_field_id(origin, name))
+        } else {
+            let function = analysis_call_target(st, index, site, form)
+            target = "{\"kind\":\"function\",\"target_decl_id\":" ++ bmeta_quote(function.decl_id)
+        }
+        let _ref = svec_push(refs, target ++ ",\"span\":" ++ analysis_span(st, index, site.first, site.last) ++
+            ",\"term\":" ++ analysis_site_term(st, index, form) ++ "}")
+    }
+    return "[" ++ bmeta_join(refs, ",") ++ "]"
 }
 
 fn analysis_params(st: CompilerState, index: AnalysisIndex, sig: i64) -> String {
@@ -570,7 +615,19 @@ fn analysis_aliases(st: CompilerState, index: AnalysisIndex, filter: String) -> 
             let ty = ivec_get(index.types, ty_index)
             let kind = aggregate_kind(st, ty)
             if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-                analysis_aggregate_alias_refs(st, index, aggregate_entry(st, ty))
+                let entry = aggregate_entry(st, ty)
+                analysis_aggregate_alias_refs(st, index, entry)
+                if ivec_len(aggregate_arguments(st, ty)) > 0 {
+                    let pos = ivec_get(entry, 0)
+                    let key = i64_text(pos)
+                    if sym_index_find(index.aggregate_origins, key) < 0 {
+                        let template = lookup_aggregate_template(st, token_text(st, pos))
+                        if template != 0 {
+                            sym_index_insert(index.aggregate_origins, key, 1)
+                            analysis_aggregate_alias_refs(st, index, ivec_get(template, 5))
+                        }
+                    }
+                }
             }
             ty_index += 1
         }
@@ -616,6 +673,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let ffi = svec_new()
     if is_extern_c(flags) { let _span = svec_push(ffi, span) }
     let calls = if body { analysis_calls(st, index, id, loops, blocks, ffi) } else { "[]" }
+    let refs = if body { analysis_references(st, index, id) } else { "[]" }
     if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
@@ -630,6 +688,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
         ",\"return_type\":" ++ bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) ++
         ",\"return_type_alias_refs\":" ++ analysis_alias_refs(st, index, ivec_get(sig, 5), ivec_get(sig, 9)) ++
         ",\"return_type_ref\":" ++ analysis_type_ref(st, ret) ++ ",\"calls\":" ++ calls ++
+        ",\"references\":" ++ refs ++
         ",\"kir_body\":" ++ (if body { analysis_body(st, index, kir, name) } else { "null" }) ++ "}"
 }
 
@@ -985,6 +1044,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
     }
     let body = analysis_body(st, index, kir, name)
     let mut calls = "[]"
+    let mut refs = "[]"
     let mut effects = "null"
     if str_starts_with(name, "$closure.") {
         let mut id = 0
@@ -998,13 +1058,14 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
             let blocks = svec_new()
             let ffi = svec_new()
             calls = analysis_calls(st, index, -2 - id, loops, blocks, ffi)
+            refs = analysis_references(st, index, -2 - id)
             effects = analysis_effects(0, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
         }
     }
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
         ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id("", name, name)) ++
         ",\"package\":\"\",\"synthetic\":true,\"kir_body\":" ++ body ++ ",\"calls\":" ++ calls ++
-        ",\"effects\":" ++ effects ++ "}"
+        ",\"references\":" ++ refs ++ ",\"effects\":" ++ effects ++ "}"
 }
 
 fn analysis_sources(st: CompilerState, index: AnalysisIndex, filter: String) -> String {
@@ -1174,7 +1235,7 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, v
     while i < ivec_len(st.aggregate_templates) {
         let template = ivec_get(st.aggregate_templates, i)
         let pos = ivec_get(template, 0)
-        if analysis_selected(st, filter, pos, pos - 1) {
+        if sym_index_find(index.aggregate_origins, i64_text(pos)) >= 0 || analysis_selected(st, filter, pos, pos - 1) {
             let entry = ivec_get(template, 5)
             let kind = ivec_get(template, 1)
             if kind == AGG_ENUM {

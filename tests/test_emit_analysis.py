@@ -152,6 +152,85 @@ fn read_token(user: AccountAlias) -> SecretToken { return user.token }
     payload_refs, = variant["payload_type_alias_refs"]
     assert_alias(payload_refs, secret, source, b"SecretToken", raw.index(b"Stored(") + len(b"Stored("))
 
+    projection, = read_token["references"]
+    assert projection["kind"] == "field"
+    assert projection["target_decl_id"] == projection["origin_decl_id"] == credentials["decl_id"]
+    assert projection["target_field_id"] == projection["origin_field_id"] == token["field_id"]
+    assert projection["term"] == ["field", ["var", "user"], "token", "0"]
+    assert_source_span(report, source, projection["span"], b"token", raw.index(b"user.token") + len(b"user."))
+
+
+def check_helper_references(temp):
+    helpers = temp / "helper_defs.keel"
+    helpers.write_text("""package samples.helper_defs
+@annotation(targets: [.field])
+struct sensitive {}
+
+pub struct User[T] {
+    @sensitive pub api_key: T,
+}
+
+@pure pub fn read_token(user: User[String]) -> String {
+    let label = "雪"; let first = user.api_key
+    return user.api_key
+}
+
+fn unrelated() {}
+""", encoding="utf-8")
+    source = temp / "helper_entry.keel"
+    source.write_text("""package samples.helper_entry
+import helper_defs
+
+fn forward(user: User[String]) -> String { return read_token(user) }
+fn select() -> @pure fn(User[String]) -> String { return read_token }
+""")
+    out = temp / "helper-refs.json"
+    report = export(source, out, "--analysis-filter=samples.helper_entry")
+    first_export = out.read_bytes()
+    export(source, out, "--analysis-filter=samples.helper_entry")
+    assert out.read_bytes() == first_export
+    functions = by_name(report["functions"])
+    assert set(functions) == {"samples.helper_entry.forward", "samples.helper_entry.select"}
+    helper, = report["symbols"]
+    assert helper["qualified_name"] == "samples.helper_defs.read_token"
+    records = by_name(report["structs"])
+    origin = records["samples.helper_defs.User"]
+    concrete = records["samples.helper_defs.User[String]"]
+    source_field, = origin["fields"]
+    field, = concrete["fields"]
+    assert concrete["origin_decl_id"] == origin["decl_id"] != concrete["decl_id"]
+    assert field["origin_field_id"] == source_field["field_id"] != field["field_id"]
+    assert [item["name"] for item in source_field["annotations"]] == ["sensitive"]
+
+    forward = functions["samples.helper_entry.forward"]
+    call, = forward["calls"]
+    assert call["target_decl_id"] == helper["decl_id"]
+    assert call["term"] in list(terms(forward["kir_body"]))
+    raw = source.read_bytes()
+    spelling = b"read_token(user)"
+    assert_source_span(report, source, call["span"], spelling, raw.index(spelling))
+    assert not forward["references"]
+
+    select = functions["samples.helper_entry.select"]
+    address, = select["references"]
+    assert address["kind"] == "function" and address["target_decl_id"] == helper["decl_id"]
+    assert address["term"] in list(terms(select["kir_body"]))
+    assert_source_span(report, source, address["span"], b"read_token", raw.rindex(b"read_token"))
+
+    raw = helpers.read_bytes()
+    first, second = helper["references"]
+    first_offset = raw.index(b"user.api_key") + len(b"user.")
+    second_offset = raw.rindex(b"user.api_key") + len(b"user.")
+    assert first["term"] == second["term"] == ["field", ["var", "user"], "api_key", "0"]
+    assert list(terms(helper["kir_body"])).count(first["term"]) == 2
+    for projection, offset in ((first, first_offset), (second, second_offset)):
+        assert projection["kind"] == "field"
+        assert projection["target_decl_id"] == concrete["decl_id"]
+        assert projection["target_field_id"] == field["field_id"]
+        assert projection["origin_decl_id"] == origin["decl_id"]
+        assert projection["origin_field_id"] == source_field["field_id"]
+        assert_source_span(report, helpers, projection["span"], b"api_key", offset)
+
 
 def check_schema(temp):
     source = temp / "sample.keel"
@@ -395,6 +474,7 @@ fn open[T](item: T) {
     assert first["term"] == second["term"] and first["span"]["offset"] < second["span"]["offset"]
     dynamic, = functions["demo.effects.invoke"]["calls"]
     assert dynamic["dispatch"] == "indirect" and dynamic["callee"] is None and dynamic["may_suspend"]
+    assert dynamic["target_decl_id"] is None
     generic = functions["demo.effects.open"]
     assert generic["is_generic"] and generic["kir_body"] is None
     loop, = generic["effects"]["while_spans"]
@@ -427,6 +507,7 @@ fn main() -> i64 {
     assert symbol["kir_body"][0][:2] == ["FN", lowered["link_name"]]
     for call, spelling in ((ordinary, b"advance(value)"), (lowered, b"advance(mut value)")):
         assert (call["callee"], call["resolved_pkg"]) == ("demo.mutable.advance", "demo.mutable")
+        assert call["target_decl_id"] == functions["demo.mutable.advance"]["decl_id"]
         assert call["term"][:2] == ["call", call["link_name"]]
         assert call["term"] in list(terms(caller["kir_body"]))
         span = call["span"]
@@ -759,6 +840,7 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_target(temp)
     check_same_name_origins(temp)
     check_alias_origins(temp)
+    check_helper_references(temp)
     check_effects(temp)
     check_mutable_call(temp)
     check_state_layout(temp)
