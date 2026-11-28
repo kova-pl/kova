@@ -300,18 +300,30 @@ async function start(context) {
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
     const cwd = folder?.scheme === 'file' ? folder.fsPath : undefined;
     const configured = vscode.workspace.getConfiguration('keel', folder).get('keelcPath', 'keelc');
-    const executable = configured.includes('/') || configured.includes('\\')
-        ? path.resolve(cwd ?? process.cwd(), configured) : configured;
+    if (typeof configured !== 'string' || configured.trim().length === 0) {
+        void vscode.window.showErrorMessage('Keel: keel.keelcPath must name a keelc executable.');
+        return;
+    }
+    const setting = configured.trim();
+    const executable = setting.includes('/') || setting.includes('\\')
+        ? path.resolve(cwd ?? process.cwd(), setting) : setting;
     const output = vscode.window.createOutputChannel('Keel');
     const diagnostics = vscode.languages.createDiagnosticCollection('keel');
     context.subscriptions.push(output, diagnostics);
 
     const connection = new LspClient(executable, { cwd });
     client = connection;
+    let ready = false;
     connection.on('stderr', (message) => output.append(message));
     connection.on('failure', (error) => {
         diagnostics.clear();
-        output.appendLine(error.message);
+        output.appendLine(`Keel language server stopped: ${error.message}`);
+        if (client === connection) client = undefined;
+        if (ready && !connection.stopping) {
+            void vscode.window.showWarningMessage(
+                'Keel language server stopped unexpectedly.', 'Show Output'
+            ).then((choice) => { if (choice) output.show(); });
+        }
     });
     connection.on('notification', (method, params) => {
         if (method === 'textDocument/publishDiagnostics') showDiagnostics(diagnostics, params);
@@ -328,7 +340,7 @@ async function start(context) {
                 general: { positionEncodings: ['utf-16'] },
                 workspace: { symbol: {} },
                 textDocument: {
-                    synchronization: { didSave: false },
+                    synchronization: { didSave: true },
                     hover: { contentFormat: ['markdown', 'plaintext'] },
                     definition: { linkSupport: true },
                     references: {},
@@ -361,6 +373,7 @@ async function start(context) {
             }
         });
     } catch (error) {
+        if (client === connection) client = undefined;
         output.appendLine(`Could not initialize ${executable}: ${error.message}`);
         void connection.stop();
         void vscode.window.showWarningMessage('Keel could not start its language server.', 'Show Output')
@@ -368,6 +381,7 @@ async function start(context) {
         return;
     }
 
+    ready = true;
     const capabilities = result.capabilities ?? {};
     registerProviders(context, connection, capabilities, output);
     const sync = capabilities.textDocumentSync;
@@ -399,6 +413,10 @@ async function start(context) {
                 textDocument: { ...documentId(document), version: document.version },
                 contentChanges: changes
             });
+        }),
+        vscode.workspace.onDidSaveTextDocument((document) => {
+            if (!openClose || !vscode.languages.match(selector, document)) return;
+            connection.notify('textDocument/didSave', { textDocument: documentId(document) });
         }),
         vscode.workspace.onDidCloseTextDocument((document) => {
             if (!vscode.languages.match(selector, document)) return;
