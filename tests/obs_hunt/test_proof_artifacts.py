@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+"""Tests for RFC-0012 contract validation, proof cache, and verdicts."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.obs_hunt import proof_artifacts as artifacts
+
+
+SOLVER = {
+    "binary": "/opt/homebrew/bin/z3",
+    "version": "Z3 version 5.4.1 - 64 bit",
+    "options": ["-smt2", "-in"],
+}
+
+
+def program_vc() -> dict:
+    return {
+        "version": 1,
+        "id": "vc:slice:guarded",
+        "scope": "program",
+        "profile": {
+            "name": "keel-qf-lia-slice",
+            "endpoint": "half-open",
+            "width": 64,
+            "signed": True,
+        },
+        "origin": {
+            "build_id": "build:alpha",
+            "input_digest": "sha256:input-alpha",
+            "operation_ids": ["op:index"],
+            "source": {
+                "file": "src/slice.keel",
+                "span": {"start": 10, "end": 18},
+            },
+        },
+        "symbols": {
+            "i": "Int",
+            "len": "Int",
+        },
+        "premises": [
+            {
+                "id": "p:path",
+                "basis": "path",
+                "ref": "op:index",
+                "expr": ["lt", ["v", "i"], ["v", "len"]],
+            },
+            {
+                "id": "p:nonneg",
+                "basis": "semantics",
+                "ref": "op:index",
+                "expr": ["le", ["int", "0"], ["v", "i"]],
+            },
+        ],
+        "goal": ["in_bounds", ["v", "i"], ["v", "len"]],
+        "bound": None,
+    }
+
+
+def trace_vc() -> dict:
+    return {
+        "version": 1,
+        "id": "vc:trace:lock-order",
+        "scope": "trace",
+        "profile": "keel-qf-lia-trace-v1",
+        "origin": {
+            "build_id": "capture:abc",
+            "input_digest": "sha256:capture-abc",
+            "event_ids": ["e1", "e2"],
+            "complete": True,
+            "source": {"producer": "keel-obsd", "event": "e2"},
+        },
+        "symbols": {
+            "blocked": "Bool",
+            "depth": "Int",
+        },
+        "premises": [
+            {
+                "id": "p:observed",
+                "basis": "observation",
+                "ref": "event:e2",
+                "expr": ["le", ["v", "depth"], ["int", "4"]],
+            }
+        ],
+        "goal": ["v", "blocked"],
+        "bound": {
+            "kind": "interleavings",
+            "max_steps": 64,
+            "max_schedules": 16,
+        },
+    }
+
+
+def result_for(
+    vc: dict,
+    status: str | None = None,
+    *,
+    evidence: dict | None = None,
+) -> dict:
+    if status is None:
+        status = "proved" if vc["scope"] == "program" else "no_witness_within_bound"
+    return {
+        "version": 1,
+        "vc_id": vc["id"],
+        "scope": vc["scope"],
+        "status": status,
+        "reason": "solver-checked",
+        "evidence": {} if evidence is None else copy.deepcopy(evidence),
+    }
+
+
+def identity_kwargs(**overrides):
+    values = {
+        "dependencies": ["contract:slice:v1"],
+        "prelude_digest": "sha256:prelude-v1",
+        "emitter_digest": "sha256:emitter-v1",
+        "solver": copy.deepcopy(SOLVER),
+        "why3_driver": {"name": "z3", "version": "4.8.12"},
+    }
+    values.update(overrides)
+    return values
+
+
+class ContractSchemaTests(unittest.TestCase):
+    def test_schema_is_draft_2020_12_and_has_required_definitions(self):
+        schema = artifacts.load_contract_schema()
+        self.assertEqual(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema",
+        )
+        self.assertTrue(
+            {"TraceV1", "VCV1", "Expression", "ResultV1", "ProofArtifactV1"}
+            <= set(schema["$defs"])
+        )
+        operators = set(schema["$defs"]["BinaryExpr"]["prefixItems"][0]["enum"])
+        operators.add(schema["$defs"]["VarExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["IntExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["BoolExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["NotExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["IteExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["MulConstExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["InBoundsExpr"]["prefixItems"][0]["const"])
+        operators.add(schema["$defs"]["InSliceExpr"]["prefixItems"][0]["const"])
+        self.assertEqual(
+            operators,
+            {
+                "v",
+                "int",
+                "bool",
+                "and",
+                "or",
+                "implies",
+                "eq",
+                "lt",
+                "le",
+                "add",
+                "sub",
+                "not",
+                "ite",
+                "mul_const",
+                "in_bounds",
+                "in_slice",
+            },
+        )
+
+    def test_valid_trace_vc_result_and_artifact(self):
+        trace = {
+            "version": 1,
+            "producer": "keel-obsd",
+            "producer_version": "1.2.3",
+            "build_id": "build:alpha",
+            "complete": True,
+            "events": [
+                {
+                    "id": "e1",
+                    "task": "task-1",
+                    "seq": 0,
+                    "kind": "lock_acquire",
+                    "object": "lock:42@generation:1",
+                    "peer": None,
+                    "source": {"file": "src/a.keel", "line": 7},
+                },
+                {
+                    "id": "e2",
+                    "task": "task-2",
+                    "seq": 0,
+                    "kind": "lock_acquire",
+                    "object": "lock:7@generation:1",
+                    "peer": "e1",
+                    "source": None,
+                },
+            ],
+        }
+        artifacts.validate_trace_v1(trace)
+        artifacts.validate_vc_v1(program_vc())
+        artifacts.validate_vc_v1(trace_vc())
+        result = result_for(program_vc())
+        artifacts.validate_result_v1(result)
+        artifact = artifacts.build_proof_artifact(
+            program_vc(),
+            result,
+            **identity_kwargs(),
+        )
+        artifacts.validate_proof_artifact(artifact)
+        artifacts.validate_record(artifact)
+        self.assertTrue(artifacts.is_valid_record(trace, kind="trace"))
+
+    def test_trace_rejects_duplicate_ids_bad_sequences_and_structured_ids(self):
+        trace = {
+            "version": 1,
+            "producer": "keel-obsd",
+            "producer_version": "1",
+            "build_id": "b",
+            "complete": True,
+            "events": [
+                {
+                    "id": "e1",
+                    "task": "t",
+                    "seq": 0,
+                    "kind": "read",
+                    "object": None,
+                    "peer": None,
+                    "source": None,
+                }
+            ],
+        }
+        duplicate = copy.deepcopy(trace)
+        duplicate["events"].append(copy.deepcopy(duplicate["events"][0]))
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_trace_v1(duplicate)
+
+        negative_seq = copy.deepcopy(trace)
+        negative_seq["events"][0]["seq"] = -1
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_trace_v1(negative_seq)
+
+        structured_id = copy.deepcopy(trace)
+        structured_id["events"][0]["object"] = {"slot": 1}
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_trace_v1(structured_id)
+
+    def test_vc_type_checking_rejects_ill_typed_expressions(self):
+        invalid_vcs = []
+
+        unresolved = program_vc()
+        unresolved["goal"] = ["v", "missing"]
+        invalid_vcs.append(unresolved)
+
+        wrong_and = program_vc()
+        wrong_and["goal"] = ["and", ["v", "i"], ["v", "len"]]
+        invalid_vcs.append(wrong_and)
+
+        wrong_eq = program_vc()
+        wrong_eq["goal"] = ["eq", ["v", "i"], ["bool", True]]
+        invalid_vcs.append(wrong_eq)
+
+        wrong_ite = program_vc()
+        wrong_ite["goal"] = [
+            "ite",
+            ["v", "i"],
+            ["bool", True],
+            ["bool", False],
+        ]
+        invalid_vcs.append(wrong_ite)
+
+        unknown_operator = program_vc()
+        unknown_operator["goal"] = ["xor", ["bool", True], ["bool", False]]
+        invalid_vcs.append(unknown_operator)
+
+        for vc in invalid_vcs:
+            with self.subTest(vc=vc["goal"]):
+                with self.assertRaises(artifacts.ContractValidationError):
+                    artifacts.validate_vc_v1(vc)
+
+    def test_vc_rejects_duplicate_premises_and_scope_misuse(self):
+        duplicate = program_vc()
+        duplicate["premises"].append(copy.deepcopy(duplicate["premises"][0]))
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_vc_v1(duplicate)
+
+        observation = program_vc()
+        observation["premises"][0]["basis"] = "observation"
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_vc_v1(observation)
+
+        trace_without_bound = trace_vc()
+        trace_without_bound["bound"] = None
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_vc_v1(trace_without_bound)
+
+        trace_without_complete = trace_vc()
+        trace_without_complete["origin"].pop("complete")
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_vc_v1(trace_without_complete)
+
+        program_with_bound = program_vc()
+        program_with_bound["bound"] = {"max_steps": 1}
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_vc_v1(program_with_bound)
+
+    def test_result_rejects_proved_outside_program_scope_and_unknown_status(self):
+        invalid = result_for(trace_vc(), "proved")
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_result_v1(invalid)
+
+        unknown = result_for(program_vc())
+        unknown["status"] = "maybe"
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_result_v1(unknown)
+
+    def test_expression_helpers_cover_literals_and_bounds(self):
+        symbols = {"i": "Int", "len": "Int", "flag": "Bool"}
+        cases = [
+            (["bool", True], "Bool"),
+            (["int", "-7"], "Int"),
+            (["add", ["v", "i"], ["int", "1"]], "Int"),
+            (["mul_const", ["v", "i"], "2"], "Int"),
+            (["in_bounds", ["v", "i"], ["v", "len"]], "Bool"),
+            (
+                [
+                    "in_slice",
+                    ["int", "0"],
+                    ["v", "i"],
+                    ["v", "len"],
+                ],
+                "Bool",
+            ),
+        ]
+        for expression, expected in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(
+                    artifacts.typecheck_expression(expression, symbols),
+                    expected,
+                )
+
+
+class CacheIdentityTests(unittest.TestCase):
+    def test_source_locations_and_premise_refs_do_not_change_identity(self):
+        vc = program_vc()
+        original = artifacts.compute_cache_key(vc, **identity_kwargs())
+
+        moved = copy.deepcopy(vc)
+        moved["id"] = "vc:slice:guarded:moved"
+        moved["origin"]["build_id"] = "build:moved"
+        moved["origin"]["input_digest"] = "sha256:input-moved"
+        moved["origin"]["source"] = {
+            "file": "src/moved.keel",
+            "span": {"start": 300, "end": 308},
+        }
+        moved["premises"][0]["ref"] = "op:index:moved"
+        self.assertEqual(
+            original,
+            artifacts.compute_cache_key(moved, **identity_kwargs()),
+        )
+
+    def test_semantic_profile_and_dependency_changes_invalidate(self):
+        vc = program_vc()
+        original = artifacts.compute_cache_key(vc, **identity_kwargs())
+
+        semantic = copy.deepcopy(vc)
+        semantic["goal"] = ["le", ["v", "i"], ["v", "len"]]
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(semantic, **identity_kwargs()),
+        )
+
+        profile = copy.deepcopy(vc)
+        profile["profile"]["width"] = 32
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(profile, **identity_kwargs()),
+        )
+
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(
+                vc,
+                **identity_kwargs(dependencies=["contract:slice:v2"]),
+            ),
+        )
+
+    def test_prelude_emitter_solver_and_driver_identity_invalidate(self):
+        vc = program_vc()
+        original = artifacts.compute_cache_key(vc, **identity_kwargs())
+
+        for field, value in [
+            ("prelude_digest", "sha256:prelude-v2"),
+            ("emitter_digest", "sha256:emitter-v2"),
+        ]:
+            with self.subTest(field=field):
+                self.assertNotEqual(
+                    original,
+                    artifacts.compute_cache_key(
+                        vc,
+                        **identity_kwargs(**{field: value}),
+                    ),
+                )
+
+        for solver in [
+            {**SOLVER, "binary": "/usr/local/bin/z3"},
+            {**SOLVER, "version": "Z3 version 4.13.0"},
+            {**SOLVER, "options": ["-smt2", "-in", "-t:5000"]},
+        ]:
+            with self.subTest(solver=solver):
+                self.assertNotEqual(
+                    original,
+                    artifacts.compute_cache_key(
+                        vc,
+                        **identity_kwargs(solver=solver),
+                    ),
+                )
+
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(
+                vc,
+                **identity_kwargs(why3_driver={"name": "z3", "version": "5.0"}),
+            ),
+        )
+
+    def test_trace_identity_binds_build_and_completeness(self):
+        vc = trace_vc()
+        original = artifacts.compute_cache_key(vc, **identity_kwargs())
+
+        changed_build = copy.deepcopy(vc)
+        changed_build["origin"]["build_id"] = "capture:other"
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(changed_build, **identity_kwargs()),
+        )
+
+        incomplete = copy.deepcopy(vc)
+        incomplete["origin"]["complete"] = False
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(incomplete, **identity_kwargs()),
+        )
+
+        changed_bound = copy.deepcopy(vc)
+        changed_bound["bound"]["max_steps"] = 65
+        self.assertNotEqual(
+            original,
+            artifacts.compute_cache_key(changed_bound, **identity_kwargs()),
+        )
+
+    def test_program_origin_build_does_not_invalidate(self):
+        vc = program_vc()
+        other = copy.deepcopy(vc)
+        other["origin"]["build_id"] = "build:beta"
+        other["origin"]["input_digest"] = "sha256:input-beta"
+        self.assertEqual(
+            artifacts.compute_cache_key(vc, **identity_kwargs()),
+            artifacts.compute_cache_key(other, **identity_kwargs()),
+        )
+
+
+class ProofCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.cache = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(),
+        )
+
+    def test_cache_hit_remaps_current_source_and_vc_id(self):
+        vc = program_vc()
+        result = result_for(vc, evidence={"unsat_core": ["p:path"]})
+        published = self.cache.put(vc, result)
+        self.assertIsNotNone(published)
+
+        target = self.cache.path_for(vc)
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.name, f"{published['cache_key']}.json")
+
+        moved = copy.deepcopy(vc)
+        moved["id"] = "vc:slice:guarded:moved"
+        moved["origin"]["source"] = {
+            "file": "src/moved.keel",
+            "span": {"start": 500, "end": 508},
+        }
+        moved["premises"][0]["ref"] = "op:index:moved"
+        hit = self.cache.get(moved)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["result"]["vc_id"], moved["id"])
+        self.assertEqual(hit["vc"]["id"], moved["id"])
+        self.assertEqual(hit["source_map"][0]["source"]["file"], "src/moved.keel")
+        self.assertEqual(
+            hit["source_map"][1]["ref"],
+            "op:index:moved",
+        )
+
+    def test_semantic_profile_prelude_and_solver_changes_miss(self):
+        vc = program_vc()
+        self.assertIsNotNone(self.cache.put(vc, result_for(vc)))
+
+        semantic = copy.deepcopy(vc)
+        semantic["goal"] = ["le", ["v", "i"], ["v", "len"]]
+        self.assertIsNone(self.cache.get(semantic))
+
+        profile = copy.deepcopy(vc)
+        profile["profile"]["width"] = 32
+        self.assertIsNone(self.cache.get(profile))
+
+        other_prelude = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(prelude_digest="sha256:prelude-v2"),
+        )
+        self.assertIsNone(other_prelude.get(vc))
+
+        other_solver = artifacts.ProofCache(
+            self.tempdir.name,
+            **identity_kwargs(solver={**SOLVER, "version": "Z3 version 5.5.0"}),
+        )
+        self.assertIsNone(other_solver.get(vc))
+
+    def test_never_caches_unknown_unsupported_error_timeout_or_smt_error(self):
+        vc = program_vc()
+        cases = [
+            result_for(vc, "unknown"),
+            result_for(vc, "unsupported"),
+            result_for(vc, "error", evidence={"error": "tool failed"}),
+            result_for(
+                vc,
+                "unknown",
+                evidence={"timeout": True, "reason": "solver timeout"},
+            ),
+            result_for(vc, "proved", evidence={"smt_error": True}),
+            result_for(
+                vc,
+                "proved",
+                evidence={"solver_transcript": "(error \"bad assertion\")"},
+            ),
+        ]
+        for result in cases:
+            with self.subTest(status=result["status"], evidence=result["evidence"]):
+                self.assertFalse(artifacts.is_cacheable_result(result))
+                self.assertIsNone(self.cache.put(vc, result))
+                self.assertFalse(self.cache.path_for(vc).exists())
+                self.assertIsNone(self.cache.get(vc))
+
+    def test_interrupted_replace_preserves_existing_valid_entry(self):
+        vc = program_vc()
+        result = result_for(vc)
+        self.assertIsNotNone(self.cache.put(vc, result))
+        target = self.cache.path_for(vc)
+        original_bytes = target.read_bytes()
+
+        with mock.patch.object(
+            artifacts.os,
+            "replace",
+            side_effect=OSError("simulated interruption"),
+        ):
+            with self.assertRaises(OSError):
+                self.cache.put(vc, result)
+
+        self.assertEqual(target.read_bytes(), original_bytes)
+        self.assertIsNotNone(self.cache.get(vc))
+        leftovers = list(target.parent.glob("*.tmp"))
+        self.assertEqual(leftovers, [])
+
+    def test_stray_partial_temp_files_do_not_affect_lookup(self):
+        vc = program_vc()
+        self.assertIsNotNone(self.cache.put(vc, result_for(vc)))
+        target = self.cache.path_for(vc)
+        partial = target.parent / f".{target.name}.interrupted.tmp"
+        partial.write_text('{"version": 1, "truncated":', encoding="utf-8")
+
+        hit = self.cache.get(vc)
+        self.assertIsNotNone(hit)
+        self.assertTrue(partial.exists())
+
+    def test_corrupt_published_artifact_is_a_miss(self):
+        vc = program_vc()
+        self.assertIsNotNone(self.cache.put(vc, result_for(vc)))
+        self.cache.path_for(vc).write_text('{"cache_key":', encoding="utf-8")
+        self.assertIsNone(self.cache.get(vc))
+
+    def test_tampered_cache_key_is_rejected(self):
+        vc = program_vc()
+        artifact = artifacts.build_proof_artifact(
+            vc,
+            result_for(vc),
+            **identity_kwargs(),
+        )
+        artifact["cache_key"] = "0" * 64
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_proof_artifact(artifact)
+
+    def test_trace_completeness_change_misses(self):
+        vc = trace_vc()
+        result = result_for(vc, "no_witness_within_bound")
+        self.assertIsNotNone(self.cache.put(vc, result))
+
+        incomplete = copy.deepcopy(vc)
+        incomplete["origin"]["complete"] = False
+        self.assertIsNone(self.cache.get(incomplete))
+
+        moved = copy.deepcopy(vc)
+        moved["origin"]["source"] = {"producer": "flight-recorder", "event": "e2"}
+        self.assertIsNotNone(self.cache.get(moved))
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_minimization_and_replay_provenance_round_trip(self):
+        vc = program_vc()
+        result = result_for(vc, evidence={"unsat_core": ["p:path"]})
+        provenance = artifacts.make_minimization_provenance(
+            unsat_core_mode="deletion_check",
+            assertion_ids=("p:path", "p:nonneg"),
+            minimal=True,
+            deletion_checks=2,
+            deleted_assertion_ids=("p:nonneg",),
+            replay_status="budget_exhausted",
+            shrink_budget=8,
+            replay_attempts=8,
+            causal_event_ids=("e1", "e2"),
+            shrunk_event_ids=("e2",),
+        )
+        artifact = artifacts.build_proof_artifact(
+            vc,
+            result,
+            minimization=provenance,
+            **identity_kwargs(),
+        )
+        self.assertEqual(artifact["minimization"], provenance)
+
+    def test_sufficient_subset_cannot_claim_minimality(self):
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.make_minimization_provenance(
+                unsat_core_mode="sufficient_subset",
+                assertion_ids=("p:path",),
+                minimal=True,
+            )
+
+    def test_proved_premise_requires_validated_transitive_dependency(self):
+        vc = program_vc()
+        vc["premises"].append(
+            {
+                "id": "p:proved",
+                "basis": "proved",
+                "ref": "proof:slice-guard",
+                "expr": ["le", ["int", "0"], ["v", "i"]],
+            }
+        )
+        result = result_for(vc)
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.build_proof_artifact(vc, result, **identity_kwargs())
+
+        artifact = artifacts.build_proof_artifact(
+            vc,
+            result,
+            **identity_kwargs(
+                dependencies=[
+                    {
+                        "id": "proof:slice-guard",
+                        "digest": "sha256:proof",
+                        "validated": True,
+                    }
+                ]
+            ),
+        )
+        artifacts.validate_proof_artifact(artifact)
+
+
+class BatchVerdictTests(unittest.TestCase):
+    def test_exit_code_mapping(self):
+        matrix = {
+            "proved": 0,
+            "no_witness_within_bound": 0,
+            "countermodel": 1,
+            "witness": 1,
+            "infeasible": 2,
+            "unknown": 2,
+            "unsupported": 2,
+            "error": 3,
+        }
+        for status, expected in matrix.items():
+            with self.subTest(status=status):
+                self.assertEqual(artifacts.VERDICT_EXIT_CODES[status], expected)
+
+    def test_batch_precedence_is_three_then_one_then_two_then_zero(self):
+        program = program_vc()
+        trace = trace_vc()
+        cases = [
+            (["proved"], 0),
+            (["proved", "infeasible"], 2),
+            (["proved", "witness"], 1),
+            (["witness", "infeasible"], 1),
+            (["proved", "unknown"], 2),
+            (["witness", "error"], 3),
+        ]
+        for statuses, expected in cases:
+            results = []
+            for index, status in enumerate(statuses):
+                vc = copy.deepcopy(trace if status in {"witness"} else program)
+                vc["id"] = f"vc:{index}"
+                result = result_for(vc, status)
+                results.append(result)
+            with self.subTest(statuses=statuses):
+                batch = artifacts.aggregate_verdicts(results)
+                self.assertEqual(batch.exit_code, expected)
+
+    def test_empty_batch_fails_closed(self):
+        batch = artifacts.aggregate_verdicts([])
+        self.assertEqual(batch.exit_code, 3)
+        self.assertFalse(batch.ok)
+        self.assertIn("empty", batch.failures[0])
+
+    def test_unknown_and_unsupported_are_non_conclusive(self):
+        vc = program_vc()
+        batch = artifacts.aggregate_verdicts([result_for(vc, "unknown")])
+        self.assertEqual(batch.exit_code, 2)
+        self.assertFalse(batch.ok)
+        self.assertFalse(batch.expected_ok)
+
+        mismatch = artifacts.aggregate_verdicts(
+            [result_for(vc, "unknown")],
+            expected={vc["id"]: "proved"},
+        )
+        self.assertEqual(mismatch.exit_code, 3)
+        self.assertFalse(mismatch.ok)
+
+    def test_smt_error_escalates_even_with_proved_status(self):
+        vc = program_vc()
+        result = result_for(
+            vc,
+            "proved",
+            evidence={"solver_transcript": "(error \"sort mismatch\")"},
+        )
+        batch = artifacts.aggregate_verdicts([result])
+        self.assertEqual(batch.exit_code, 3)
+        self.assertFalse(batch.ok)
+        self.assertTrue(any("SMT" in failure for failure in batch.failures))
+
+    def test_expected_negative_verdict_is_a_successful_assertion(self):
+        vc = program_vc()
+        batch = artifacts.assert_expected_verdicts(
+            [result_for(vc, "countermodel")],
+            {vc["id"]: "countermodel"},
+        )
+        self.assertEqual(batch.exit_code, 1)
+        self.assertTrue(batch.ok)
+
+    def test_missing_or_extra_expected_vc_fails(self):
+        vc = program_vc()
+        batch = artifacts.aggregate_verdicts(
+            [result_for(vc)],
+            expected={vc["id"]: "proved", "vc:missing": "proved"},
+            expected_vc_ids={vc["id"], "vc:extra"},
+        )
+        self.assertEqual(batch.exit_code, 3)
+        self.assertFalse(batch.ok)
+        self.assertTrue(batch.failures)
+
+    def test_duplicate_and_invalid_results_fail(self):
+        vc = program_vc()
+        result = result_for(vc)
+        duplicate = artifacts.aggregate_verdicts([result, copy.deepcopy(result)])
+        self.assertEqual(duplicate.exit_code, 3)
+        self.assertFalse(duplicate.ok)
+
+        invalid = copy.deepcopy(result)
+        invalid["status"] = "not-a-status"
+        malformed = artifacts.aggregate_verdicts([invalid])
+        self.assertEqual(malformed.exit_code, 3)
+        self.assertFalse(malformed.ok)
+
+    def test_expected_sequence_support(self):
+        vc1 = program_vc()
+        vc2 = copy.deepcopy(vc1)
+        vc2["id"] = "vc:second"
+        batch = artifacts.aggregate_verdicts(
+            [result_for(vc1), result_for(vc2)],
+            expected=["proved", "proved"],
+        )
+        self.assertEqual(batch.exit_code, 0)
+        self.assertTrue(batch.ok)
+
+
+if __name__ == "__main__":
+    unittest.main()
