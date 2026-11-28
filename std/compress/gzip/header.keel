@@ -211,6 +211,30 @@ fn read_optional(
     return Err(GzipError.TruncatedHeader)
 }
 
+fn extra_range_valid(input: ByteString, start: i64, end: i64) -> bool {
+    if start < 0 || end < start || end > input.len() {
+        return false
+    }
+    let mut offset = start
+    while offset < end {
+        if end - offset < 4 {
+            return false
+        }
+        let field_len = (input_byte(input, offset + 2) as i64) |
+        ((input_byte(input, offset + 3) as i64) << 8)
+        offset += 4
+        if field_len > end - offset {
+            return false
+        }
+        offset += field_len
+    }
+    return offset == end
+}
+
+fn extra_valid(input: ByteString) -> bool {
+    return extra_range_valid(input, 0, input.len())
+}
+
 fn validate_header(header: GzipHeader, limits: GzipLimits) -> Result[i64, GzipError] {
     if (header.flags & RESERVED_FLAGS) != 0 {
         return Err(GzipError.ReservedFlags)
@@ -228,6 +252,9 @@ fn validate_header(header: GzipHeader, limits: GzipLimits) -> Result[i64, GzipEr
     header.name.len() > limits.max_name_bytes ||
     header.comment.len() > limits.max_comment_bytes {
         return Err(GzipError.HeaderLimitExceeded)
+    }
+    if (header.flags & FEXTRA) != 0 && !extra_valid(header.extra) {
+        return Err(GzipError.InvalidHeader)
     }
 
     let mut offset = 0
@@ -383,6 +410,9 @@ fn scan_header(
         try require_bytes(input, cursor, extra_len)
         if cursor + extra_len - start > limits.max_header_bytes {
             return Err(GzipError.HeaderLimitExceeded)
+        }
+        if !extra_range_valid(input, cursor, cursor + extra_len) {
+            return Err(GzipError.InvalidHeader)
         }
         extra_start = cursor
         extra_end = cursor + extra_len
