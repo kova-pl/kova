@@ -10,9 +10,9 @@ import build_virtual_workspace
 import build_manifest
 import build_bmeta
 
-extern "c" fn keel_host_pipe(input: *mut u8, output: *mut u8) -> i64
+extern "c" fn keel_host_pipe(input: *mut i64, output: *mut i64) -> i64
 extern "c" fn keel_host_spawn(options: *u8) -> i64
-extern "c" fn keel_host_wait(process: i64, status: *mut u8) -> i64
+extern "c" fn keel_host_wait(process: i64, status: *mut i64) -> i64
 
 struct BuildArgv {
     pointers: i64,
@@ -66,6 +66,8 @@ fn build_spawn(args: i64, env: i64, cwd: String, input: i64, output: i64, errors
     let config = unsafe { keel_bytes_create_owned(48) }
     let mut child = -1
     if argv.pointers != 0 && envp.pointers != 0 && directory != 0 && config != 0 {
+        // keel_host_spawn_opts_t contains three pointers followed by three
+        // signed 64-bit handles on the supported native compiler hosts.
         let address = build_bytes_address(config)
         let variables = if svec_len(env) > 0 { build_bytes_address(envp.pointers) } else { 0 }
         let working = if !str_eq(cwd, "") { build_bytes_address(directory) } else { 0 }
@@ -91,7 +93,7 @@ fn build_wait(process: i64) -> i64 {
     let status = unsafe { keel_bytes_create_owned(8) }
     if status == 0 { return -1 }
     let mut code = -1
-    if unsafe { keel_host_wait(process, keel_bytes_data(status)) } == 0 {
+    if unsafe { keel_host_wait(process, keel_bytes_data(status) as *mut i64) } == 0 {
         code = unsafe { ptr_load[i64](build_bytes_address(status), 0) }
     }
     build_bytes_drop(status)
@@ -108,7 +110,7 @@ fn build_tool_output(args: i64, env: i64, cwd: String, limit: i64) -> i64 {
     let read_end = unsafe { keel_bytes_create_owned(8) }
     let write_end = unsafe { keel_bytes_create_owned(8) }
     let opened = read_end != 0 && write_end != 0 &&
-        unsafe { keel_host_pipe(keel_bytes_data(read_end), keel_bytes_data(write_end)) } == 0
+        unsafe { keel_host_pipe(keel_bytes_data(read_end) as *mut i64, keel_bytes_data(write_end) as *mut i64) } == 0
     let input = if opened { unsafe { ptr_load[i64](build_bytes_address(read_end), 0) } } else { -1 }
     let output = if opened { unsafe { ptr_load[i64](build_bytes_address(write_end), 0) } } else { -1 }
     build_bytes_drop(read_end)
@@ -504,7 +506,7 @@ fn build_step_start(step: BuildStep) -> i64 {
     return build_spawn(step.args, step.env, step.cwd, -1, -1, -1)
 }
 
-struct BuildRun { hits: i64, misses: i64, error: String }
+pub struct BuildRun { hits: i64, misses: i64, error: String }
 
 fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceIndex, toolchain: String, options: BuildOptions) -> BuildRun {
     let plan = build_step_plan(graph, target)
@@ -600,7 +602,7 @@ fn build_default_step(graph: BuildDag, compiler: String, root: String, source: S
     return build_steps_add(graph, step)
 }
 
-struct BuildProjectPlan {
+pub struct BuildProjectPlan {
     graph: BuildDag,
     target: i64,
     error: String,
@@ -865,4 +867,20 @@ fn build_plan_script(root: String, compiler: String, options: BuildOptions, host
     if str_eq(error, "") && svec_len(graph.errors) > 0 { error = svec_get(graph.errors, 0) }
     if str_eq(error, "") && target < 0 { error = "build script declares no target" }
     return BuildProjectPlan { graph: graph, target: target, error: error }
+}
+
+pub fn build_plan_project(root: String, compiler: String, options: BuildOptions, host: String, command: String) -> BuildProjectPlan {
+    if build_file_stat(build_project_file(root, "script")).kind != 0 {
+        return build_plan_script(root, compiler, options, host)
+    }
+    return build_plan_default(root, compiler, options, command)
+}
+
+pub fn build_execute_project(plan: BuildProjectPlan, zones: BuildCacheZones, toolchain: String, options: BuildOptions) -> BuildRun {
+    if !str_eq(plan.error, "") { return BuildRun { hits: 0, misses: 0, error: plan.error } }
+    if !str_eq(zones.error, "") { return BuildRun { hits: 0, misses: 0, error: zones.error } }
+    let workspace = build_virtual_workspace(zones)
+    let result = build_execute_dag(plan.graph, plan.target, workspace, toolchain, options)
+    build_close_workspace(workspace)
+    return result
 }

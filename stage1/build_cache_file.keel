@@ -15,7 +15,7 @@ extern "c" fn keel_host_rename(from: String, to: String) -> i64
 extern "c" fn keel_host_unlink(path: String) -> i64
 extern "c" fn keel_host_rmdir(path: String) -> i64
 extern "c" fn keel_host_opendir(path: String) -> i64
-extern "c" fn keel_host_readdir_next(dir: i64, data: *mut u8, capacity: u64, length: *mut u8) -> i64
+extern "c" fn keel_host_readdir_next(dir: i64, data: *mut u8, capacity: u64, length: *mut u64) -> i64
 extern "c" fn keel_host_closedir(dir: i64) -> i64
 extern "c" fn keel_crypto_random_bytes(data: *mut u8, length: u64) -> i32
 
@@ -121,7 +121,7 @@ fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
 
 fn build_map_file(path: String, limit: i64) -> BuildFileMapping {
     if build_file_stat(path).kind == 1 {
-        let file = unsafe { keel_host_open(path, 1, 0) }
+        let file = unsafe { keel_host_open(path, BUILD_HOST_OPEN_READ, 0) }
         if file >= 0 {
             let mapped = build_map_file_handle(file, limit)
             let _closed = unsafe { keel_host_close(file) }
@@ -157,6 +157,10 @@ fn build_mapped_slice(file: BuildFileMapping, offset: i64, size: i64) -> i64 {
     return data
 }
 
+// keel_host_open uses shim flags on every platform.
+const BUILD_HOST_OPEN_READ: u64 = 1
+const BUILD_HOST_OPEN_EXCLUSIVE_WRITE: u64 = 38 // write | create | exclusive
+
 const BUILD_IO_BLOCK: i64 = 4194304
 
 struct BuildFileStat {
@@ -167,7 +171,7 @@ struct BuildFileStat {
 }
 
 fn build_file_stat(path: String) -> BuildFileStat {
-    let data = unsafe { keel_bytes_create_owned(48) }
+    let data = unsafe { keel_bytes_create_owned(48) } // keel_host_stat_t has six 64-bit fields.
     let mut kind = 0
     let mut size = 0
     let mut mtime = 0
@@ -234,7 +238,7 @@ fn build_read_block(file: i64, block: i64, limit: i64) -> i64 {
 fn build_read_file(path: String, limit: i64) -> i64 {
     let info = build_file_stat(path)
     if info.kind != 1 || info.size < 0 || info.size > limit { return 0 }
-    let file = unsafe { keel_host_open(path, 1, 0) }
+    let file = unsafe { keel_host_open(path, BUILD_HOST_OPEN_READ, 0) }
     if file < 0 { return 0 }
     let data = unsafe { keel_bytes_create_owned(info.size) }
     let chunk = if info.size < BUILD_IO_BLOCK { info.size + 1 } else { BUILD_IO_BLOCK }
@@ -288,7 +292,7 @@ fn build_cache_temp(destination: String, mode: u64) -> BuildCacheTemp {
         let suffix = build_random_suffix()
         if str_eq(suffix, "") { break }
         let candidate = build_path(parent, ".kovar-stage-" ++ suffix ++ ".tmp")
-        let file = unsafe { keel_host_open(candidate, 38, mode) } // write | create | exclusive
+        let file = unsafe { keel_host_open(candidate, BUILD_HOST_OPEN_EXCLUSIVE_WRITE, mode) }
         if file >= 0 { return BuildCacheTemp { file: file, path: candidate, error: "" } }
         if build_file_stat(candidate).kind == 0 { break }
         attempt += 1
@@ -366,7 +370,7 @@ struct BuildDelivery {
 fn build_deliver_file(source: String, destination: String, mode: u64) -> BuildDelivery {
     let info = build_file_stat(source)
     if info.kind != 1 { return BuildDelivery { size: 0, error: "not a regular file: " ++ source } }
-    let input = unsafe { keel_host_open(source, 1, 0) }
+    let input = unsafe { keel_host_open(source, BUILD_HOST_OPEN_READ, 0) }
     if input < 0 { return BuildDelivery { size: 0, error: build_host_error("cannot open " ++ source) } }
     let temp = build_cache_temp(destination, mode)
     let data = unsafe { keel_bytes_create_owned(BUILD_IO_BLOCK) }
@@ -401,7 +405,7 @@ fn build_read_directory(path: String) -> BuildDirectory {
     let mut error = ""
     if name == 0 || length == 0 { error = "cannot allocate directory entry" }
     while str_eq(error, "") {
-        let next = unsafe { keel_host_readdir_next(handle, keel_bytes_data(name), 4096, keel_bytes_data(length)) }
+        let next = unsafe { keel_host_readdir_next(handle, keel_bytes_data(name), 4096, keel_bytes_data(length) as *mut u64) }
         if next == 0 { break }
         if next < 0 {
             error = build_host_error("cannot list " ++ path)
