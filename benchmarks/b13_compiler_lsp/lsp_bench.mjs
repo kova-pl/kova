@@ -66,13 +66,19 @@ function workspacePackageFiles(root) {
             if (entry.isDirectory()) {
                 if (!['.git', 'build', 'keel-out', '.keel-cache', 'node_modules', 'target', '.venv', 'dist']
                     .includes(entry.name)) pending.push(path.join(directory, entry.name));
-            } else if (entry.isFile() && /^pkg\d+\.keel$/.test(entry.name)) {
-                files.push(path.join(directory, entry.name));
+            } else if (entry.isFile()) {
+                const match = /^pkg(\d+)\.keel$/.exec(entry.name);
+                if (match) {
+                    files.push({
+                        file: path.join(directory, entry.name),
+                        index: Number(match[1]),
+                    });
+                }
             }
         }
     }
-    files.sort();
-    return files;
+    files.sort((left, right) => left.index - right.index);
+    return files.map(({file}) => file);
 }
 
 function workspaceCoverageProbes(root) {
