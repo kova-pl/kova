@@ -45,6 +45,8 @@ typedef struct {
  * On success, release the captured output with keel_process_output_destroy. */
 int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t timeout_ns,
                          keel_cancel_state_t* cancel, keel_process_output_t* output);
+int32_t keel_process_run_at(const char* const argv[], const char* directory, size_t max_bytes,
+                            uint64_t timeout_ns, keel_cancel_state_t* cancel, keel_process_output_t* output);
 void keel_process_output_destroy(keel_process_output_t* output);
 
 /* Keel FFI builder. String slots are copied and reject embedded NUL bytes. */
