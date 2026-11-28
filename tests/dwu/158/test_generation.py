@@ -19,6 +19,7 @@ from wit_bindgen.generator import (
     generate_world_files,
 )
 from wit_bindgen.lowering import WorldPlan
+from wit_bindgen.model import InterfaceId
 from wit_bindgen.registry import Registry
 
 
@@ -218,6 +219,109 @@ class BindingContentTests(support.ToolTestCase):
         self.assertEqual(
             [item["ownership"] for item in handler["params"]],
             ["own", "own"],
+        )
+
+    def test_http_error_codes_keep_wasi_0_2_0_tags_and_payloads(self) -> None:
+        interface = InterfaceId.parse("wasi:http/types@0.2.0")
+        error_code = self.registry.lookup_type(interface, "error-code").definition
+        cases = [
+            case.name if case.payload is None else f"{case.name}({case.payload.render()})"
+            for case in error_code.cases
+        ]
+        self.assertEqual(cases, """
+            DNS-timeout
+            DNS-error(DNS-error-payload)
+            destination-not-found
+            destination-unavailable
+            destination-IP-prohibited
+            destination-IP-unroutable
+            connection-refused
+            connection-terminated
+            connection-timeout
+            connection-read-timeout
+            connection-write-timeout
+            connection-limit-reached
+            TLS-protocol-error
+            TLS-certificate-error
+            TLS-alert-received(TLS-alert-received-payload)
+            HTTP-request-denied
+            HTTP-request-length-required
+            HTTP-request-body-size(option<u64>)
+            HTTP-request-method-invalid
+            HTTP-request-URI-invalid
+            HTTP-request-URI-too-long
+            HTTP-request-header-section-size(option<u32>)
+            HTTP-request-header-size(option<field-size-payload>)
+            HTTP-request-trailer-section-size(option<u32>)
+            HTTP-request-trailer-size(field-size-payload)
+            HTTP-response-incomplete
+            HTTP-response-header-section-size(option<u32>)
+            HTTP-response-header-size(field-size-payload)
+            HTTP-response-body-size(option<u64>)
+            HTTP-response-trailer-section-size(option<u32>)
+            HTTP-response-trailer-size(field-size-payload)
+            HTTP-response-transfer-coding(option<string>)
+            HTTP-response-content-coding(option<string>)
+            HTTP-response-timeout
+            HTTP-upgrade-failed
+            HTTP-protocol-error
+            loop-detected
+            configuration-error
+            internal-error(option<string>)
+        """.split())
+        payloads = {
+            "DNS-error-payload": [("rcode", "option<string>"), ("info-code", "option<u16>")],
+            "TLS-alert-received-payload": [
+                ("alert-id", "option<u8>"), ("alert-message", "option<string>"),
+            ],
+            "field-size-payload": [
+                ("field-name", "option<string>"), ("field-size", "option<u32>"),
+            ],
+        }
+        for name, fields in payloads.items():
+            record = self.registry.lookup_type(interface, name).definition
+            self.assertEqual([(field.name, field.type.render()) for field in record.fields], fields)
+
+        header = self.files["wasi-http-proxy-0.2.0/bindings.h"].decode("utf-8")
+        tags = re.findall(
+            r"#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_(\w+) \(\(uint8_t\)(\d+)\)",
+            header,
+        )
+        self.assertEqual(tags, [
+            (case.name.replace("-", "_").upper(), str(index))
+            for index, case in enumerate(error_code.cases)
+        ])
+
+    def test_http_outgoing_body_finish_accepts_trailers_and_can_fail(self) -> None:
+        slug = "wasi-http-proxy-0.2.0"
+        function = next(
+            item for item in self.handles(slug)["functions"]
+            if item["id"] == "wasi:http@0.2.0/types#[static]outgoing-body.finish"
+        )
+        self.assertEqual(
+            [(param["name"], param["wit"], param["ownership"]) for param in function["params"]],
+            [("this", "outgoing-body", "own"), ("trailers", "option<trailers>", None)],
+        )
+        self.assertEqual(function["wit_result"], "result<_, error-code>")
+        self.assertEqual([output["role"] for output in function["outputs"]], ["out_err"])
+
+        types = "keel_wit_wasi_http_types_0_2_0"
+        trailers_option = function["params"][1]["c_type"]
+        header = self.files[f"{slug}/bindings.h"].decode("utf-8")
+        self.assertIn(
+            f"struct {trailers_option} {{\n"
+            f"    uint8_t is_some;\n    {types}_trailers_own value;\n}};",
+            header,
+        )
+        self.assertIn(
+            f'keel_wit_status {function["c_symbol"]}({types}_outgoing_body_own p0_this, '
+            f"const {trailers_option} *p1_trailers, {types}_error_code *out_err);",
+            header,
+        )
+        imports = self.files[f"{slug}/imports.keel"].decode("utf-8")
+        self.assertIn(
+            f'{function["c_symbol"]}(p0_this: u32, p1_trailers: *mut u8, out_err: *mut u8) -> i32',
+            imports,
         )
 
     def test_stream_error_lowering_uses_status_and_out_parameters(self) -> None:

@@ -30,6 +30,15 @@ typedef struct keel_wit_list_keel_wit_wasi_http_types_0_2_0_field_value_35abbad8
 typedef struct keel_wit_tuple_keel_wit_wasi_http_types_0_2_0_field_key_k_1aae65a41c keel_wit_tuple_keel_wit_wasi_http_types_0_2_0_field_key_k_1aae65a41c;
 typedef struct keel_wit_list_keel_wit_tuple_keel_wit_wasi_http_types_0__8d7d840c29 keel_wit_list_keel_wit_tuple_keel_wit_wasi_http_types_0__8d7d840c29;
 typedef struct keel_wit_wasi_clocks_wall_clock_0_2_0_datetime keel_wit_wasi_clocks_wall_clock_0_2_0_datetime;
+typedef struct keel_wit_option_keel_wit_string_5066c13b32 keel_wit_option_keel_wit_string_5066c13b32;
+typedef struct keel_wit_option_uint16_t_75fb72f58c keel_wit_option_uint16_t_75fb72f58c;
+typedef struct keel_wit_wasi_http_types_0_2_0_dns_error_payload keel_wit_wasi_http_types_0_2_0_dns_error_payload;
+typedef struct keel_wit_option_uint8_t_ec60198118 keel_wit_option_uint8_t_ec60198118;
+typedef struct keel_wit_wasi_http_types_0_2_0_tls_alert_received_payload keel_wit_wasi_http_types_0_2_0_tls_alert_received_payload;
+typedef struct keel_wit_option_uint64_t_ee5b3da22f keel_wit_option_uint64_t_ee5b3da22f;
+typedef struct keel_wit_option_uint32_t_59aff3517d keel_wit_option_uint32_t_59aff3517d;
+typedef struct keel_wit_wasi_http_types_0_2_0_field_size_payload keel_wit_wasi_http_types_0_2_0_field_size_payload;
+typedef struct keel_wit_option_keel_wit_wasi_http_types_0_2_0_field_size__a06fbef234 keel_wit_option_keel_wit_wasi_http_types_0_2_0_field_size__a06fbef234;
 typedef struct keel_wit_wasi_http_types_0_2_0_error_code keel_wit_wasi_http_types_0_2_0_error_code;
 typedef struct keel_wit_wasi_http_types_0_2_0_method keel_wit_wasi_http_types_0_2_0_method;
 typedef struct keel_wit_wasi_http_types_0_2_0_scheme keel_wit_wasi_http_types_0_2_0_scheme;
@@ -45,7 +54,6 @@ typedef struct keel_wit_option_keel_wit_result_keel_wit_result_keel_wit_w_3afefc
 typedef struct keel_wit_result_keel_wit_option_keel_wit_wasi_http_types_0_bb9ad8eb0f keel_wit_result_keel_wit_option_keel_wit_wasi_http_types_0_bb9ad8eb0f;
 typedef struct keel_wit_result_keel_wit_result_keel_wit_option_keel_wit_w_88018800da keel_wit_result_keel_wit_result_keel_wit_option_keel_wit_w_88018800da;
 typedef struct keel_wit_option_keel_wit_result_keel_wit_result_keel_wit_o_f2f3dbeec5 keel_wit_option_keel_wit_result_keel_wit_result_keel_wit_o_f2f3dbeec5;
-typedef struct keel_wit_option_keel_wit_string_5066c13b32 keel_wit_option_keel_wit_string_5066c13b32;
 typedef struct keel_wit_result_keel_wit_wasi_http_types_0_2_0_outgoing_re_92d0647963 keel_wit_result_keel_wit_wasi_http_types_0_2_0_outgoing_re_92d0647963;
 typedef uint32_t keel_wit_wasi_http_types_0_2_0_fields_borrow;
 
@@ -148,16 +156,110 @@ struct keel_wit_wasi_clocks_wall_clock_0_2_0_datetime {
     uint32_t nanoseconds;
 };
 
+struct keel_wit_option_keel_wit_string_5066c13b32 {
+    uint8_t is_some;
+    keel_wit_string value;
+};
+
+struct keel_wit_option_uint16_t_75fb72f58c {
+    uint8_t is_some;
+    uint16_t value;
+};
+
+struct keel_wit_wasi_http_types_0_2_0_dns_error_payload {
+    keel_wit_option_keel_wit_string_5066c13b32 rcode;
+    keel_wit_option_uint16_t_75fb72f58c info_code;
+};
+
+struct keel_wit_option_uint8_t_ec60198118 {
+    uint8_t is_some;
+    uint8_t value;
+};
+
+struct keel_wit_wasi_http_types_0_2_0_tls_alert_received_payload {
+    keel_wit_option_uint8_t_ec60198118 alert_id;
+    keel_wit_option_keel_wit_string_5066c13b32 alert_message;
+};
+
+struct keel_wit_option_uint64_t_ee5b3da22f {
+    uint8_t is_some;
+    uint64_t value;
+};
+
+struct keel_wit_option_uint32_t_59aff3517d {
+    uint8_t is_some;
+    uint32_t value;
+};
+
+struct keel_wit_wasi_http_types_0_2_0_field_size_payload {
+    keel_wit_option_keel_wit_string_5066c13b32 field_name;
+    keel_wit_option_uint32_t_59aff3517d field_size;
+};
+
+struct keel_wit_option_keel_wit_wasi_http_types_0_2_0_field_size__a06fbef234 {
+    uint8_t is_some;
+    keel_wit_wasi_http_types_0_2_0_field_size_payload value;
+};
+
 struct keel_wit_wasi_http_types_0_2_0_error_code {
     uint8_t tag;
     union {
-        uint8_t _none;
+        keel_wit_wasi_http_types_0_2_0_dns_error_payload dns_error;
+        keel_wit_wasi_http_types_0_2_0_tls_alert_received_payload tls_alert_received;
+        keel_wit_option_uint64_t_ee5b3da22f http_request_body_size;
+        keel_wit_option_uint32_t_59aff3517d http_request_header_section_size;
+        keel_wit_option_keel_wit_wasi_http_types_0_2_0_field_size__a06fbef234 http_request_header_size;
+        keel_wit_option_uint32_t_59aff3517d http_request_trailer_section_size;
+        keel_wit_wasi_http_types_0_2_0_field_size_payload http_request_trailer_size;
+        keel_wit_option_uint32_t_59aff3517d http_response_header_section_size;
+        keel_wit_wasi_http_types_0_2_0_field_size_payload http_response_header_size;
+        keel_wit_option_uint64_t_ee5b3da22f http_response_body_size;
+        keel_wit_option_uint32_t_59aff3517d http_response_trailer_section_size;
+        keel_wit_wasi_http_types_0_2_0_field_size_payload http_response_trailer_size;
+        keel_wit_option_keel_wit_string_5066c13b32 http_response_transfer_coding;
+        keel_wit_option_keel_wit_string_5066c13b32 http_response_content_coding;
+        keel_wit_option_keel_wit_string_5066c13b32 internal_error;
     } payload;
 };
-#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_INVALID_SYNTAX ((uint8_t)0)
-#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DESTINATION_UNAVAILABLE ((uint8_t)1)
-#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_INTERNAL_ERROR ((uint8_t)2)
-#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_TIMEOUT ((uint8_t)3)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DNS_TIMEOUT ((uint8_t)0)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DNS_ERROR ((uint8_t)1)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DESTINATION_NOT_FOUND ((uint8_t)2)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DESTINATION_UNAVAILABLE ((uint8_t)3)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DESTINATION_IP_PROHIBITED ((uint8_t)4)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_DESTINATION_IP_UNROUTABLE ((uint8_t)5)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_REFUSED ((uint8_t)6)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_TERMINATED ((uint8_t)7)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_TIMEOUT ((uint8_t)8)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_READ_TIMEOUT ((uint8_t)9)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_WRITE_TIMEOUT ((uint8_t)10)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONNECTION_LIMIT_REACHED ((uint8_t)11)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_TLS_PROTOCOL_ERROR ((uint8_t)12)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_TLS_CERTIFICATE_ERROR ((uint8_t)13)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_TLS_ALERT_RECEIVED ((uint8_t)14)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_DENIED ((uint8_t)15)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_LENGTH_REQUIRED ((uint8_t)16)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_BODY_SIZE ((uint8_t)17)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_METHOD_INVALID ((uint8_t)18)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_URI_INVALID ((uint8_t)19)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_URI_TOO_LONG ((uint8_t)20)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_HEADER_SECTION_SIZE ((uint8_t)21)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_HEADER_SIZE ((uint8_t)22)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_TRAILER_SECTION_SIZE ((uint8_t)23)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_REQUEST_TRAILER_SIZE ((uint8_t)24)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_INCOMPLETE ((uint8_t)25)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_HEADER_SECTION_SIZE ((uint8_t)26)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_HEADER_SIZE ((uint8_t)27)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_BODY_SIZE ((uint8_t)28)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_TRAILER_SECTION_SIZE ((uint8_t)29)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_TRAILER_SIZE ((uint8_t)30)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_TRANSFER_CODING ((uint8_t)31)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_CONTENT_CODING ((uint8_t)32)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_RESPONSE_TIMEOUT ((uint8_t)33)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_UPGRADE_FAILED ((uint8_t)34)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_HTTP_PROTOCOL_ERROR ((uint8_t)35)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_LOOP_DETECTED ((uint8_t)36)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_CONFIGURATION_ERROR ((uint8_t)37)
+#define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_ERROR_CODE_INTERNAL_ERROR ((uint8_t)38)
 
 typedef uint8_t keel_wit_wasi_http_types_0_2_0_header_error;
 #define KEEL_WIT_WASI_HTTP_TYPES_0_2_0_HEADER_ERROR_INVALID_SYNTAX ((keel_wit_wasi_http_types_0_2_0_header_error)0)
@@ -261,11 +363,6 @@ struct keel_wit_option_keel_wit_result_keel_wit_result_keel_wit_o_f2f3dbeec5 {
     keel_wit_result_keel_wit_result_keel_wit_option_keel_wit_w_88018800da value;
 };
 
-struct keel_wit_option_keel_wit_string_5066c13b32 {
-    uint8_t is_some;
-    keel_wit_string value;
-};
-
 struct keel_wit_result_keel_wit_wasi_http_types_0_2_0_outgoing_re_92d0647963 {
     uint8_t is_err;
     keel_wit_wasi_http_types_0_2_0_outgoing_response_own ok;
@@ -348,7 +445,7 @@ keel_wit_status keel_wit_import_wasi_http_types_0_2_0_method_request_options_set
 keel_wit_status keel_wit_import_wasi_http_types_0_2_0_method_request_options_set_connect_timeout(keel_wit_wasi_http_types_0_2_0_request_options_borrow p0_self, const keel_wit_option_keel_wit_wasi_clocks_monotonic_clock_0_2_0_475c2294f8 *p1_duration);
 keel_wit_status keel_wit_import_wasi_http_types_0_2_0_method_request_options_set_first_byte_timeout(keel_wit_wasi_http_types_0_2_0_request_options_borrow p0_self, const keel_wit_option_keel_wit_wasi_clocks_monotonic_clock_0_2_0_475c2294f8 *p1_duration);
 keel_wit_status keel_wit_import_wasi_http_types_0_2_0_static_incoming_body_finish(keel_wit_wasi_http_types_0_2_0_incoming_body_own p0_this, keel_wit_wasi_http_types_0_2_0_future_trailers_own *out_value);
-keel_wit_status keel_wit_import_wasi_http_types_0_2_0_static_outgoing_body_finish(keel_wit_wasi_http_types_0_2_0_outgoing_body_own p0_this, keel_wit_wasi_http_types_0_2_0_future_trailers_own *out_value);
+keel_wit_status keel_wit_import_wasi_http_types_0_2_0_static_outgoing_body_finish(keel_wit_wasi_http_types_0_2_0_outgoing_body_own p0_this, const keel_wit_option_keel_wit_wasi_http_types_0_2_0_trailers_ow_a65847a268 *p1_trailers, keel_wit_wasi_http_types_0_2_0_error_code *out_err);
 keel_wit_status keel_wit_import_wasi_http_types_0_2_0_static_response_outparam_set(keel_wit_wasi_http_types_0_2_0_response_outparam_own p0_this, const keel_wit_result_keel_wit_wasi_http_types_0_2_0_outgoing_re_92d0647963 *p1_response);
 keel_wit_status keel_wit_import_wasi_http_types_0_2_0_http_error_code(keel_wit_wasi_io_error_0_2_0_error_borrow p0_err, keel_wit_option_keel_wit_wasi_http_types_0_2_0_error_code_5550631a5b *out_value);
 keel_wit_status keel_wit_import_wasi_io_error_0_2_0_method_error_to_debug_string(keel_wit_wasi_io_error_0_2_0_error_borrow p0_self, keel_wit_string *out_value);
