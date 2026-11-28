@@ -13,6 +13,7 @@ import std.http.h2_connection.{
     H2_FLAG_ACK,
     H2_FLAG_END_HEADERS,
     H2_FLAG_END_STREAM,
+    H2_FLAG_PADDED,
     H2_FLOW_CONTROL_ERROR,
     H2_FRAME_CONTINUATION,
     H2_FRAME_DATA,
@@ -43,6 +44,7 @@ import std.http.h2_connection.{
     encode_frame_bytes,
     encode_settings,
     h2_compression_error,
+    h2_out_of_memory,
     parse_frame_header,
 }
 import std.http.hpack.{HeaderField, HpackEncoder}
@@ -1630,6 +1632,11 @@ fn test_receive_flow_control() -> void {
         (server.stream_state(stream_id) orelse H2StreamState.Idle) == H2StreamState.Closed,
     )
     require("stream receive overflow keeps connection", !server.failed())
+    require_eq(
+        "discarded flow-control violation restores connection credit",
+        server.connection_recv_window(),
+        65535,
+    )
     let rst_output = server.take_output() catch |_| {
         require("receive overflow RST", false)
         return
@@ -1775,6 +1782,71 @@ fn test_receive_flow_control() -> void {
     data_five.destroy()
     payload.destroy()
     require("connection receive overflow rejected", false)
+}
+
+fn test_padded_data_credit() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let id = try client.open_stream(request_headers("/padding"))
+    let headers = try client.take_output()
+    defer headers.destroy()
+    destroy_events(try server.feed(headers))
+
+    let payload = Bytes.create() catch |_| { return Err(h2_out_of_memory()) }
+    defer payload.destroy()
+    payload.push_byte(2) catch |_| { return Err(h2_out_of_memory()) }
+    payload.append_str("abc..") catch |_| { return Err(h2_out_of_memory()) }
+    let wire = frame_bytes(H2_FRAME_DATA, H2_FLAG_PADDED, id, payload)
+    defer wire.destroy()
+    let events = try server.feed(wire)
+    defer destroy_events(events)
+    if let H2Event.Data(data) = events.get(0) orelse H2Event.SettingsAck {
+        require_eq("only unpadded bytes are delivered", data.data.len(), 3)
+    } else {
+        require("padded DATA delivered", false)
+    }
+    require_eq("padding is credited on connection", server.connection_recv_window(), 65532)
+    require_eq("padding is credited on stream", server.stream_recv_window(id) orelse - 1, 65532)
+    let credit = try server.take_output()
+    defer credit.destroy()
+    let mut reader = Wire { bytes: credit, offset: 0 }
+    for stream_id in [id, 0] {
+        let update = reader.next_frame() orelse { require(
+            "padding WINDOW_UPDATE",
+            false,
+        ); return Ok(void) }
+        defer update.destroy()
+        require_eq("padding credit frame kind", update.kind, H2_FRAME_WINDOW_UPDATE)
+        require_eq("padding credit frame stream", update.stream_id, stream_id)
+        require_eq("padding credit frame amount", u32_at(update.payload, 0), 3)
+    }
+    match server.acknowledge_data(id, 6) {
+        Err(error) => require_eq(
+            "padded bytes cannot be acknowledged",
+            error.code,
+            H2_FLOW_CONTROL_ERROR,
+        ),
+        Ok(_) => require("padded bytes acknowledged twice", false),
+    }
+    try server.acknowledge_data(id, 1)
+    try server.acknowledge_data(id, 2)
+    require_eq("acknowledgment restores connection credit", server.connection_recv_window(), 65535)
+    require_eq(
+        "acknowledgment restores stream credit",
+        server.stream_recv_window(id) orelse - 1,
+        65535,
+    )
+    match server.acknowledge_data(id, 1) {
+        Err(error) => require_eq(
+            "duplicate acknowledgment rejected",
+            error.code,
+            H2_FLOW_CONTROL_ERROR,
+        ),
+        Ok(_) => require("DATA bytes acknowledged twice", false),
+    }
+    return Ok(void)
 }
 
 fn test_rapid_reset_defense() -> void {
@@ -2029,6 +2101,7 @@ fn main() -> void {
     test_frame_and_stream_id_errors()
     test_idle_data_and_priority_size()
     test_receive_flow_control()
+    test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     test_rapid_reset_defense()
     test_goaway_drain_and_shutdown()
     test_preface_failure()

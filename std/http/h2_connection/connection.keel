@@ -3,7 +3,7 @@
 package std.http.h2_connection
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.encoding.{ByteString}
 import std.http.hpack.{
     DecodedHeader,
@@ -114,6 +114,8 @@ pub struct H2Connection {
     streams: Vec[H2Stream],
     conn_send_window: H2Window,
     conn_recv_window: H2Window,
+    // Each entry represents at least one byte of debited connection credit.
+    unacknowledged_data: HashMap[i64, i64],
     next_local_stream_id: i64,
     last_peer_stream_id: i64,
     last_processed_peer_stream_id: i64,
@@ -258,6 +260,7 @@ impl H2Connection {
             streams: Vec[H2Stream].with_capacity(16),
             conn_send_window: H2Window.create(H2_DEFAULT_WINDOW),
             conn_recv_window: H2Window.create(H2_DEFAULT_WINDOW),
+            unacknowledged_data: HashMap[i64, i64].create(),
             next_local_stream_id: if config.role == H2Role.Client { 1 } else { 2 },
             last_peer_stream_id: 0,
             last_processed_peer_stream_id: 0,
@@ -916,11 +919,11 @@ impl H2Connection {
         }
         if stream.remote_closed() {
             try self.fail_stream(index, H2_STREAM_CLOSED)
-            return Ok(void)
+            return self.return_receive_credit(0, header.length)
         }
         stream.recv_window.receive(header.length) catch |_| {
             try self.fail_stream(index, H2_FLOW_CONTROL_ERROR)
-            return Ok(void)
+            return self.return_receive_credit(0, header.length)
         }
         let complete = payload.to_bytes() catch |_| { return Err(h2_out_of_memory()) }
         let data = complete.slice(start, end) catch |_| {
@@ -929,6 +932,23 @@ impl H2Connection {
         }
         complete.destroy()
         let end_stream = (header.flags & H2_FLAG_END_STREAM) != 0
+        let delivered = data.len()
+        let padding = header.length - delivered
+        if padding > 0 {
+            stream.recv_window.increase(padding) catch |error| {
+                data.destroy()
+                return Err(error)
+            }
+            let credit_stream = if end_stream { 0 } else { stream.id }
+            self.return_receive_credit(credit_stream, padding) catch |error| {
+                data.destroy()
+                return Err(error)
+            }
+        }
+        if delivered > 0 {
+            let outstanding = self.unacknowledged_data.get(stream.id) orelse 0
+            let _ = self.unacknowledged_data.insert(stream.id, outstanding + delivered)
+        }
         if end_stream {
             stream.mark_remote_end()
         }
@@ -1447,31 +1467,56 @@ impl H2Connection {
         return self.queue_frame(H2_FRAME_RST_STREAM, 0, stream_id, payload)
     }
 
-    pub fn acknowledge_data(mut self, stream_id: i64, amount: i64) -> Result[void, H2Error] {
-        if amount <= 0 {
+    fn return_receive_credit(mut self, stream_id: i64, amount: i64) -> Result[void, H2Error] {
+        if amount == 0 {
             return Ok(void)
         }
-        let index = self.find_stream(stream_id) orelse {
-            return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
+        if self.conn_recv_window.would_overflow(amount) {
+            return Err(h2_flow_control_error(0))
         }
-        let mut stream = self.streams.get(index) orelse {
-            return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, stream_id))
+        let size = if stream_id == 0 { 13 } else { 26 }
+        self.outbound.reserve(size) catch |_| { return Err(h2_out_of_memory()) }
+        if stream_id != 0 {
+            try append_frame_header(self.outbound, 4, H2_FRAME_WINDOW_UPDATE, 0, stream_id)
+            try connection_push_u32(self.outbound, amount)
         }
-        if stream.recv_window.would_overflow(amount) ||
-        self.conn_recv_window.would_overflow(amount) {
+        try append_frame_header(self.outbound, 4, H2_FRAME_WINDOW_UPDATE, 0, 0)
+        try connection_push_u32(self.outbound, amount)
+        return self.conn_recv_window.increase(amount)
+    }
+
+    // Return up to the number of unacknowledged bytes delivered as DATA on
+    // this stream. Padding and discarded bytes are credited internally.
+    pub fn acknowledge_data(mut self, stream_id: i64, amount: i64) -> Result[void, H2Error] {
+        if amount == 0 {
+            return Ok(void)
+        }
+        let outstanding = self.unacknowledged_data.get(stream_id) orelse 0
+        if amount < 0 || amount > outstanding {
             return Err(h2_flow_control_error(stream_id))
         }
-        stream.recv_window.increase(amount) catch |error| {
-            return Err(error)
+        let index = self.find_stream(stream_id) orelse - 1
+        let mut credit_stream = 0
+        if let Some(stream) = self.streams.get(index) {
+            if !stream.remote_closed() {
+                credit_stream = stream_id
+                if stream.recv_window.would_overflow(amount) {
+                    return Err(h2_flow_control_error(stream_id))
+                }
+            }
         }
-        self.conn_recv_window.increase(amount) catch |error| {
-            return Err(error)
+        try self.return_receive_credit(credit_stream, amount)
+        if credit_stream != 0 {
+            let mut stream = self.streams.get(index) orelse { return Err(h2_protocol_error(stream_id)) }
+            try stream.recv_window.increase(amount)
+            let _ = self.streams.set(index, stream)
         }
-        let _ = self.streams.set(index, stream)
-        let stream_payload = try connection_u32_value(amount)
-        try self.queue_frame(H2_FRAME_WINDOW_UPDATE, 0, stream_id, stream_payload)
-        let connection_payload = try connection_u32_value(amount)
-        return self.queue_frame(H2_FRAME_WINDOW_UPDATE, 0, 0, connection_payload)
+        if amount == outstanding {
+            let _ = self.unacknowledged_data.remove(stream_id)
+        } else {
+            let _ = self.unacknowledged_data.insert(stream_id, outstanding - amount)
+        }
+        return Ok(void)
     }
 
     pub fn send_window_update(
@@ -1523,12 +1568,15 @@ impl H2Connection {
         let mut codec = self.codec
         let reset_guard = self.reset_guard
         let mut streams = self.streams
+        let pending_local_settings = self.pending_local_settings
+        let unacknowledged_data = self.unacknowledged_data
         inbound.destroy()
         outbound.destroy()
         continuation.destroy()
         codec.destroy()
         reset_guard.destroy()
-        self.pending_local_settings.destroy()
+        pending_local_settings.destroy()
+        unacknowledged_data.destroy()
         while !streams.is_empty() {
             let mut stream = streams.pop() orelse { break }
             stream.destroy()

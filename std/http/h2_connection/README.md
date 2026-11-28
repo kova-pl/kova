@@ -33,7 +33,11 @@ per-block allocation limit for the lifetime of the connection.
   blocks.
 - `queue_data()` / `queue_text()` enqueue DATA and `pump()` emits fair,
   flow-controlled DATA frames.
-- `acknowledge_data()` returns stream and connection receive credit.
+- `acknowledge_data(stream_id, amount)` returns credit for bytes delivered by
+  DATA events on that stream. Acknowledge each byte once, in whole events or
+  in batches. The engine credits padding and discarded DATA automatically.
+  Credit for delivered bytes still outstanding after the receive side closes
+  updates the connection window.
 - `begin_goaway()` / `finish_goaway()` implement graceful draining.
 - `request_shutdown()` / `poll_shutdown()` provide the runtime-independent
   shutdown hook.
