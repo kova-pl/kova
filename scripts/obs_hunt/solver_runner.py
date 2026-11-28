@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 try:
     from .vc_backends import (
         INPUT_ERROR_KINDS,
+        PersistentZ3Worker,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -36,6 +37,7 @@ try:
 except ImportError:  # pragma: no cover - direct script execution
     from vc_backends import (  # type: ignore
         INPUT_ERROR_KINDS,
+        PersistentZ3Worker,
         VCValidationError,
         aggregate_exit_code,
         check_vc,
@@ -539,6 +541,7 @@ def _result_for_input(
     tools: Mapping[str, Mapping[str, Any]],
     timeout: float,
     requested_differential: bool,
+    z3_worker: PersistentZ3Worker | None,
 ) -> dict[str, Any]:
     if item.error is not None:
         result = validation_error_result(
@@ -554,6 +557,7 @@ def _result_for_input(
             tools=tools,
             fallback_vc_id=item.fallback_id,
             publish_result=False,
+            z3_worker=z3_worker,
         )
     evidence = result.setdefault("evidence", {})
     evidence["source"] = item.source
@@ -748,6 +752,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     requested_differential = args.differential
     if requested_differential is None:
         requested_differential = bool(tools["cvc5"].get("available"))
+    z3_worker = (
+        PersistentZ3Worker(str(tools["z3"]["path"]))
+        if tools["z3"].get("available")
+        else None
+    )
     try:
         if len(items) > 1:
             (out_root / "result.json").unlink(missing_ok=True)
@@ -759,12 +768,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     tools=tools,
                     timeout=args.timeout,
                     requested_differential=requested_differential,
+                    z3_worker=z3_worker,
                 )
             )
         exit_code = _write_outputs(out_root, items, results, tools)
     except OSError as exc:
         print(f"solver_runner: tool/output failure: {exc}", file=sys.stderr)
         return 3
+    finally:
+        if z3_worker is not None:
+            z3_worker.close()
 
     payload: Any = results[0] if len(results) == 1 else results
     json.dump(payload, sys.stdout, indent=2, sort_keys=True, ensure_ascii=False)
