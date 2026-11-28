@@ -105,12 +105,15 @@ void run_passes(llvm::Module& module, llvm::TargetMachine& machine, int32_t opt_
 
 }  // namespace
 
+extern "C" const char* keel_llvm_executable_path(void) {
+    static const auto executable = llvm::sys::fs::getMainExecutable(
+        "keelc", reinterpret_cast<void*>(&keel_llvm_executable_path));
+    return executable.c_str();
+}
+
 extern "C" const char* keel_llvm_executable_dir(void) {
-    static const auto directory = [] {
-        const auto executable = llvm::sys::fs::getMainExecutable(
-            "keelc", reinterpret_cast<void*>(&keel_llvm_executable_dir));
-        return llvm::sys::path::convert_to_slash(llvm::sys::path::parent_path(executable));
-    }();
+    static const auto directory = llvm::sys::path::convert_to_slash(
+        llvm::sys::path::parent_path(keel_llvm_executable_path()));
     return directory.c_str();
 }
 

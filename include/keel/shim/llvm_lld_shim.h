@@ -49,6 +49,7 @@ int64_t keel_llvm_is_host_target(const char* triple);
 
 // Borrowed strings with process lifetime. Installation layout is resolved by
 // the driver using the executable directory and the configured build paths.
+const char* keel_llvm_executable_path(void);
 const char* keel_llvm_executable_dir(void);
 const char* keel_llvm_configured_source_root(void);
 const char* keel_llvm_configured_runtime_dir(void);

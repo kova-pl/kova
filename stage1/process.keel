@@ -4,6 +4,7 @@ import runtime_abi
 import build_step_dag
 
 extern "c" fn kovar_process_run(arguments: *u8, environment: *u8, cwd: String) -> i64
+extern "c" fn keel_llvm_executable_path() -> String
 
 fn cli_error(message: String) {
     unsafe { keel_eprintln("keelc error: " ++ message) }
@@ -14,6 +15,59 @@ extern "c" fn keel_host_cache_scratch() -> String
 fn scratch_directory() -> String {
     let dir: String = unsafe { keel_host_cache_scratch() }
     return str_slice(dir, 0, str_len(dir))
+}
+
+fn sanitizer_argument(arg: String, testing: bool) -> bool {
+    return arg == "--sanitize=mem" || (testing && arg == "--sanitize=mem,quarantine")
+}
+
+fn restart_sanitized_compiler(argc: i64, command: String, embedded: bool) -> i64 {
+    let testing = command == "test"
+    if !testing && command != "run" { return -1 }
+    let mut end = 2
+    let mut sanitize = false
+    let mut quarantine = false
+    while end < argc {
+        let arg = unsafe { keel_argv(end) }
+        if arg == "--" { break }
+        if sanitizer_argument(arg, testing) {
+            sanitize = true
+            if arg == "--sanitize=mem,quarantine" { quarantine = true }
+        }
+        end += 1
+    }
+    if !sanitize { return -1 }
+
+    // The runtime reads sanitizer settings during initialization.
+    let executable = unsafe { keel_llvm_executable_path() }
+    let args = svec_new()
+    let _program = svec_push(args, executable)
+    if embedded { let _worker = svec_push(args, KOVAR_COMPILER_WORKER) }
+    let _command = svec_push(args, command)
+    let mut i = 2
+    while i < argc {
+        let arg = unsafe { keel_argv(i) }
+        if i >= end || !sanitizer_argument(arg, testing) { let _arg = svec_push(args, arg) }
+        i += 1
+    }
+    let env = svec_new()
+    let _enabled = svec_push(env, "KEEL_SANITIZE_MEM=1")
+    if quarantine { let _quarantine = svec_push(env, "KEEL_SANITIZE_QUARANTINE=1") }
+    let argv = build_argv(args)
+    let envp = build_argv(env)
+    defer build_close_argv(argv)
+    defer build_close_argv(envp)
+    if executable == "" || argv.pointers == 0 || envp.pointers == 0 {
+        cli_error("cannot prepare the compiler with memory sanitizer enabled")
+        return 2
+    }
+    let status = unsafe { kovar_process_run(keel_bytes_data(argv.pointers) as *u8,
+        keel_bytes_data(envp.pointers) as *u8, "") }
+    if status < 0 {
+        cli_error(build_host_error("cannot restart compiler with memory sanitizer enabled"))
+        return 2
+    }
+    return status
 }
 
 fn run_native_program(executable: String, args_start: i64, cwd: String, env: i64) -> i64 {
