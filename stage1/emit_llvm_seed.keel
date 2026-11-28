@@ -1,0 +1,675 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import kir_cgu
+import emit_llvm_types
+import emit_llvm_ops
+import emit_llvm_agg
+import emit_llvm_cfg
+import emit_llvm_coro
+import emit_llvm_stackless
+import emit_llvm_debug
+import emit_llvm_wasm
+
+struct LlvmEmitOptions {
+    portable_seed: bool = false,
+    debug_mode: i64 = LLVM_DEBUG_NONE,
+    optimized: bool = false,
+    compact_wasm: bool = false,
+    source_root: String = "",
+    source_file: String = "",
+    split_dwarf: String = "",
+    sources: Vec[LlvmDebugSource],
+}
+
+fn llvm_emit_options() -> LlvmEmitOptions {
+    return LlvmEmitOptions { sources: Vec[LlvmDebugSource].new() }
+}
+
+struct LlvmEmitResult {
+    ir: String,
+    diagnostics: i64,
+}
+
+struct LlvmEmissionPlan {
+    definitions: HashMap[String, i64],
+    references: KirReferences,
+}
+
+struct LlvmModuleLowering {
+    program: KirProgram,
+    types: LlvmTypes,
+    debug: LlvmDebug,
+}
+
+fn llvm_kir_signature(types: LlvmTypes, decl: KirDecl) -> LlvmSignature {
+    let params = Vec[LlvmType].new()
+    let mut i = 0
+    while i < decl.signature.params.len() {
+        let ty = if i == 0 && decl.signature.abi.borrowed_receiver { llvm_scalar(types.out.target, "ptr") }
+            else { llvm_lower_type(types, decl.signature.params.index_get(i)) }
+        params.push(ty)
+        i += 1
+    }
+    return LlvmSignature { result: llvm_lower_type(types, decl.signature.result), parameters: params }
+}
+
+fn llvm_kir_symbol(decl: KirDecl) -> String {
+    if decl.signature.abi.convention == KIR_ABI_RUNTIME { return llvm_runtime_symbol(decl.bridge_name) }
+    if decl.kind == KIR_DECL_FUNCTION && (decl.signature.abi.convention == KIR_ABI_C ||
+        decl.signature.abi.convention == KIR_ABI_WASM) {
+        return ".kovar.impl." ++ decl.bridge_name
+    }
+    return decl.bridge_name
+}
+
+fn llvm_kir_ramp(decl: KirDecl) -> String { return ".kovar.coro." ++ llvm_kir_symbol(decl) }
+
+fn llvm_kir_lookup(module: LlvmModuleLowering, symbol: SymbolId) -> KirDecl {
+    return module.program.module.declarations.index_get(kir_decl_slot(module.program.module, symbol))
+}
+
+fn llvm_kir_linkage(decl: KirDecl) -> String {
+    if decl.linkage == KIR_LINK_WEAK { return "weak " }
+    if decl.linkage == KIR_LINK_LOCAL { return "internal " }
+    if llvm_kir_symbol(decl) != decl.bridge_name { return "hidden " }
+    return ""
+}
+
+fn llvm_kir_extern(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSignature) {
+    let out = module.types.out
+    let abi = decl.signature.abi
+    let name = llvm_kir_symbol(decl)
+    if abi.variadic {
+        llvm_error(out, "variadic C calls need an explicit fixed-signature adapter for " ++ name)
+        return
+    }
+    if out.target.abi == LLVM_ABI_SEED {
+        // Legacy bootstrap String externs use the C string bridge, whose
+        // physical boundary is a pointer even in a target-independent seed.
+        llvm_seed_signature(out, name, signature, abi.convention == KIR_ABI_C)
+        if abi.convention == KIR_ABI_WASM || abi.import_module != "" {
+            llvm_error(out, "portable seed cannot import WebAssembly symbol " ++ name)
+        }
+    }
+    if abi.convention == KIR_ABI_C {
+        let classified = llvm_foreign_signature(module.types, signature)
+        llvm_declare(out, name, llvm_foreign_result(classified), llvm_foreign_parameters(classified, false),
+            if abi.import_module == "" { "" } else { llvm_wasm_import_attributes(abi.import_module, decl.bridge_name) })
+    } else if abi.convention == KIR_ABI_WASM && llvm_is_wasip2(out.target) {
+        llvm_wasip2_import(out, name, if abi.import_module == "" { "env" } else { abi.import_module }, decl.bridge_name, signature)
+    } else if abi.import_module != "" {
+        llvm_wasm_import(out, name, signature, abi.import_module, decl.bridge_name)
+    } else {
+        llvm_declare(out, name, signature.result.ir, llvm_function_parameters(signature, false), "")
+    }
+}
+
+fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl, define: bool) {
+    let out = module.types.out
+    let ty = llvm_lower_type(module.types, decl.ty)
+    let name = llvm_kir_symbol(decl)
+    let storage = if decl.writable { "global " } else { "constant " }
+    if !llvm_reserve_symbol(out, name, "global " ++ ty.ir) {
+        llvm_error(out, "duplicate LLVM global " ++ name)
+        return
+    }
+    if !define {
+        if decl.linkage == KIR_LINK_EXTERNAL && out.target.abi == LLVM_ABI_SEED && !llvm_seed_boundary_type(ty.ir) {
+            llvm_error(out, "portable seed cannot import C aggregate global " ++ name)
+        }
+        llvm_line(out.globals, llvm_global(name) ++ " = external " ++ storage ++ ty.ir)
+        return
+    }
+    let literal = llvm_constant(out, ty, decl.initializer)
+    llvm_line(out.globals, llvm_global(name) ++ " = " ++ llvm_kir_linkage(decl) ++ storage ++ ty.ir ++
+        " " ++ literal ++ ", align " ++ i64_text(ty.align))
+}
+
+struct LlvmKirFunction {
+    module: LlvmModuleLowering,
+    decl: KirDecl,
+    cfg: KirCfg,
+    blocks: KirBlockOrder,
+    numbers: Vec[i64],
+    frame: Option[LlvmStackless],
+    debug: LlvmDebugFunction,
+}
+
+fn llvm_ssa(function: LlvmKirFunction, id: KirValueId) -> String {
+    return "%value." ++ i64_text(function.numbers.index_get(id.slot))
+}
+
+fn llvm_kir_operand(function: LlvmKirFunction, operand: KirOperand) -> LlvmValue {
+    let types = function.module.types
+    let ty = llvm_lower_type(types, operand.ty)
+    let value = if operand.kind == KIR_OPERAND_CONST { llvm_constant(types.out, ty, operand.constant) }
+        else { llvm_ssa(function, operand.value) }
+    return LlvmValue { ty: ty, value: value }
+}
+
+fn llvm_kir_operands(function: LlvmKirFunction, operands: Vec[KirOperand]) -> Vec[LlvmValue] {
+    let args = Vec[LlvmValue].new()
+    let mut i = 0
+    while i < operands.len() {
+        args.push(llvm_kir_operand(function, operands.index_get(i)))
+        i += 1
+    }
+    return args
+}
+
+fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, operands: Vec[LlvmValue]) -> String {
+    let types = function.module.types
+    let sig = llvm_kir_signature(types, decl)
+    let args = Vec[LlvmValue].new()
+    let mut i = 0
+    while i < operands.len() {
+        let value = operands.index_get(i)
+        if i == 0 && decl.signature.abi.borrowed_receiver {
+            args.push(LlvmValue { ty: sig.parameters.index_get(0), value: llvm_spill(body, value) })
+        } else {
+            args.push(value)
+        }
+        i += 1
+    }
+    let name = llvm_kir_symbol(decl)
+    if decl.kind == KIR_DECL_EXTERN && decl.signature.abi.convention == KIR_ABI_C {
+        let foreign = llvm_foreign_signature(types, sig)
+        return llvm_foreign_call(body, name, foreign, args)
+    }
+    if decl.kind == KIR_DECL_EXTERN && decl.signature.abi.convention == KIR_ABI_WASM &&
+        llvm_is_wasip2(body.out.target) {
+        return llvm_wasip2_call(body, name, sig, args)
+    }
+    if decl.signature.coroutine == KIR_CORO_STACKLESS && decl.kind == KIR_DECL_FUNCTION {
+        if let Some(frame) = function.frame {
+            return llvm_stackless_await(body, frame, llvm_global(llvm_kir_ramp(decl)), args, sig.result, llvm_cancel_target(body, frame.cleanup))
+        }
+    }
+    return llvm_call(body, llvm_global(name), sig, args)
+}
+
+fn llvm_kir_function_address(function: LlvmKirFunction, operand: KirOperand) -> Option[KirDecl] {
+    if operand.kind != KIR_OPERAND_VALUE { return None }
+    let cfg = function.cfg
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        let mut j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            if inst.opcode == KIR_OP_FN_ADDR && inst.result.slot == operand.value.slot {
+                return Some(llvm_kir_lookup(function.module, inst.symbol))
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return None
+}
+
+fn llvm_kir_runtime(function: LlvmKirFunction, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue]) -> String {
+    let decl = llvm_kir_lookup(function.module, inst.symbol)
+    let name = llvm_kir_symbol(decl)
+    if inst.opcode == KIR_OP_FIBER_SPAWN && name == "kovar_vthread_spawn_native" && args.len() == 3 {
+        if let Some(callback) = llvm_kir_function_address(function, inst.operands.index_get(1)) {
+            if callback.kind == KIR_DECL_FUNCTION && callback.signature.coroutine == KIR_CORO_STACKLESS {
+                let sig = llvm_kir_signature(function.module.types, callback)
+                if sig.parameters.len() == 1 && sig.result.kind == LLVM_TY_VOID {
+                    let entry = llvm_stackless_spawn_entry(body.out, llvm_kir_ramp(callback), sig)
+                    return llvm_spawn_call(body, args.index_get(0), entry, args.index_get(2).value, false, true)
+                }
+            }
+        }
+    }
+    if let Some(frame) = function.frame {
+        if name == "kovar_coro_yield" || name == "kovar_fiber_yield" {
+            llvm_stackless_yield(body, frame, llvm_cancel_target(body, frame.cleanup))
+            return ""
+        }
+        if name == "kovar_io_reactor_sleep_ns" { return llvm_stackless_sleep(body, frame, args.index_get(1), llvm_cancel_target(body, frame.cleanup)) }
+        if name == "kovar_sync_chan_recv" || name == "kovar_sync_chan_send" {
+            return llvm_stackless_channel(body, frame, args, name == "kovar_sync_chan_recv", llvm_cancel_target(body, frame.cleanup))
+        }
+        if name == "kovar_wasm_require_chunk" {
+            llvm_stackless_chunk(body, frame, args.index_get(0), llvm_cancel_target(body, frame.cleanup))
+            return ""
+        }
+    }
+    return llvm_kir_direct(function, body, decl, args)
+}
+
+fn llvm_kir_scalar(body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue], result: LlvmType,
+    result_kind: i64) -> String {
+    let left = args.index_get(0)
+    let op = inst.opcode
+    if op == KIR_OP_COPY { return left.value }
+    if op == KIR_OP_CAST {
+        return if result_kind == KIR_T_CHAR { llvm_char_cast(body, left) } else { llvm_cast(body, left, result) }
+    }
+    if op == KIR_OP_UNARY {
+        return llvm_unary(body, if inst.operator == "-" { "neg" } else { "not" }, left.ty, left.value)
+    }
+    let right = args.index_get(1)
+    if op == KIR_OP_INT {
+        let length = str_len(inst.operator)
+        return llvm_integer_math(body, str_slice(inst.operator, length - 3, length),
+            str_slice(inst.operator, 0, length - 4), left.ty, left.value, right.value)
+    }
+    let code = llvm_binary_opcode(inst.operator)
+    if left.ty.ir == "%kovar.text" {
+        return llvm_text_operation(body, if inst.operator == "++" { "concat" } else { code }, left.value, right.value)
+    }
+    return llvm_binary(body, code, left.ty, left.value, right.value)
+}
+
+fn llvm_kir_instruction(function: LlvmKirFunction, body: LlvmBody, inst: KirInstruction, result: LlvmType) -> String {
+    let types = function.module.types
+    let op = inst.opcode
+    let args = llvm_kir_operands(function, inst.operands)
+    if op >= KIR_OP_COPY && op <= KIR_OP_INT {
+        return llvm_kir_scalar(body, inst, args, result, kir_type_kind(types.kir, inst.ty))
+    }
+    if (op >= KIR_OP_RECORD && op <= KIR_OP_SLICE_RANGE) || op == KIR_OP_ERROR_WIDEN {
+        return llvm_kir_aggregate(types, body, inst, args, result)
+    }
+    if op >= KIR_OP_WRAP && op <= KIR_OP_PAYLOAD { return llvm_kir_error_value(types, body, inst, args, result) }
+    if op >= KIR_OP_SIZEOF && op <= KIR_OP_STORE { return llvm_kir_memory(types, body, inst, args, result) }
+    if op == KIR_OP_GLOBAL_ADDR {
+        let global = llvm_kir_lookup(function.module, inst.symbol)
+        if global.bridge_address.namespace != 0 {
+            return llvm_kir_direct(function, body, llvm_kir_lookup(function.module, global.bridge_address), args)
+        }
+        return llvm_global(llvm_kir_symbol(global))
+    }
+    if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE {
+        let callee = llvm_kir_lookup(function.module, inst.symbol)
+        let name = llvm_kir_symbol(callee)
+        if op == KIR_OP_FN_ADDR { return llvm_global(name) }
+        let signature = llvm_kir_signature(types, callee)
+        // Closures use the Keel calling convention, including those wrapping C externs.
+        let symbol = if callee.kind == KIR_DECL_EXTERN && callee.signature.abi.convention == KIR_ABI_C {
+            llvm_foreign_entry(body.out, name, llvm_foreign_signature(types, signature))
+        } else { name }
+        let entry = if args.len() == 0 { llvm_closure_entry(body.out, symbol, signature) }
+            else { llvm_global(symbol) }
+        return llvm_closure(body, entry, if args.len() == 0 { "null" } else { args.index_get(0).value })
+    }
+    if op == KIR_OP_INVOKE {
+        let callee = args.index_get(0)
+        let passed = Vec[LlvmValue].new()
+        let params = Vec[LlvmType].new()
+        let mut i = 1
+        while i < args.len() {
+            let argument = args.index_get(i)
+            passed.push(argument)
+            params.push(argument.ty)
+            i += 1
+        }
+        if kir_type_kind(types.kir, kir_op_type(inst, 0)) == KIR_T_CLOSURE {
+            return llvm_closure_call(body, callee.value, result.ir, passed)
+        }
+        // Thin KIR function pointers carry the C ABI even after flowing through SSA.
+        let signature = LlvmSignature { result: result, parameters: params }
+        if body.out.target.abi == LLVM_ABI_SEED {
+            llvm_seed_signature(body.out, "indirect C call", signature, true)
+        }
+        return llvm_foreign_invoke(body, callee.value, llvm_foreign_signature(types, signature), passed)
+    }
+    if op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE && inst.symbol.namespace == 0 {
+        let element = if op == KIR_OP_ATOMIC_FENCE { result }
+            else { llvm_lower_type(types, kir_get_type(types.kir, kir_op_type(inst, 0)).args.index_get(0)) }
+        let value = llvm_atomic_value(body, inst, args, element)
+        if op != KIR_OP_ATOMIC_CMPXCHG { return value }
+        let pair = "{ " ++ element.ir ++ ", i1 }"
+        let parts = Vec[LlvmValue].new()
+        parts.push(LlvmValue { ty: element, value: llvm_extract(body, pair, value, "0") })
+        parts.push(LlvmValue { ty: llvm_scalar(body.out.target, "bool"), value: llvm_extract(body, pair, value, "1") })
+        return llvm_construct(body, llvm_kir_record(types, inst.ty), parts)
+    }
+    if op == KIR_OP_EVACUATE && !inst.copies_buffers { return args.index_get(0).value }
+    return llvm_kir_runtime(function, body, inst, args)
+}
+
+fn llvm_kir_edge(function: LlvmKirFunction, body: LlvmBody, edges: Vec[LlvmEdge], edge: KirEdge) -> String {
+    return llvm_edge_label(body, edges, function.blocks.ordinal.index_get(edge.target.slot),
+        llvm_kir_operands(function, edge.arguments))
+}
+
+fn llvm_kir_trap(body: LlvmBody, message: LlvmValue, cancel: bool) {
+    if body.out.target.abi == LLVM_ABI_SEED {
+        let args = svec_new()
+        llvm_declare(body.out, "llvm.trap", "void", args, " cold noreturn")
+        let _trap = llvm_call_text(body, "void", llvm_global("llvm.trap"), args)
+    } else {
+        let ptr_ty = llvm_scalar(body.out.target, "ptr")
+        let args = Vec[LlvmValue].new()
+        let mut text = llvm_cstr_global(body.out, if cancel { "task canceled" } else { "trap" })
+        if message.ty.kind != LLVM_TY_VOID {
+            let scratch = llvm_alloca(body, llvm_array_type(llvm_scalar(body.out.target, "u8"), LLVM_TEXT_SIZE))
+            args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, message) })
+            args.push(LlvmValue { ty: ptr_ty, value: scratch })
+            text = llvm_external_call(body, "str_value_cstr", "ptr", args, true)
+        }
+        let trap = Vec[LlvmValue].new()
+        trap.push(LlvmValue { ty: ptr_ty, value: text })
+        let _trap = llvm_external_call(body, "trap", "void", trap, true)
+    }
+    llvm_inst(body, "unreachable")
+}
+
+fn llvm_kir_terminate(function: LlvmKirFunction, body: LlvmBody, term: KirTerminator, edges: Vec[LlvmEdge]) {
+    let kind = term.kind
+    let val = if term.value.kind == 0 { LlvmValue { ty: llvm_scalar(body.out.target, "void"), value: "" } }
+        else { llvm_kir_operand(function, term.value) }
+    if kind == KIR_TERM_JUMP {
+        llvm_br(body, llvm_kir_edge(function, body, edges, term.first.index_get(0)))
+    } else if kind == KIR_TERM_BRANCH {
+        let yes = llvm_kir_edge(function, body, edges, term.first.index_get(0))
+        let no = llvm_kir_edge(function, body, edges, term.first.index_get(1))
+        llvm_cond_br(body, val.value, yes, no)
+    } else if kind == KIR_TERM_SWITCH {
+        let fallback = llvm_kir_edge(function, body, edges, term.first.index_get(0))
+        let cases = svec_new()
+        let mut i = 0
+        while i < term.cases.len() {
+            let arm = term.cases.index_get(i)
+            let key = llvm_constant(body.out, val.ty, arm.key)
+            let dest = llvm_kir_edge(function, body, edges, arm.edge)
+            let _case = svec_push(cases, val.ty.ir ++ " " ++ key ++ ", label %" ++ dest)
+            i += 1
+        }
+        llvm_inst(body, "switch " ++ llvm_typed(val) ++ ", label %" ++ fallback ++ " [ " ++ llvm_join(cases, " ") ++ " ]")
+    } else if kind == KIR_TERM_RETURN {
+        if let Some(frame) = function.frame { llvm_stackless_complete(body, frame, val) }
+        else { llvm_return(body, val) }
+    } else if kind == KIR_TERM_CANCEL || kind == KIR_TERM_TRAP {
+        llvm_kir_trap(body, val, kind == KIR_TERM_CANCEL)
+    } else {
+        llvm_inst(body, "unreachable")
+    }
+}
+
+fn llvm_kir_run_cleanup(function: LlvmKirFunction, body: LlvmBody, cleanup: KirCleanup) {
+    llvm_debug_at(function.module.debug, body, function.debug, cleanup.span.file, cleanup.span.start)
+    let decl = llvm_kir_lookup(function.module, cleanup.callee)
+    let _run = llvm_kir_direct(function, body, decl, llvm_kir_operands(function, cleanup.captures))
+}
+
+fn llvm_kir_faults(function: LlvmKirFunction, body: LlvmBody) {
+    ivec_set(body.pending_cleanup, 0, -1)
+    let mut i = 0
+    while i < body.faults.len() {
+        let fault = body.faults.index_get(i)
+        let reason = if fault.kind < 0 { KIR_EXIT_CANCEL } else { KIR_EXIT_TRAP }
+        llvm_label(body, fault.label)
+        let mut pending = KirCleanupId { slot: fault.pending }
+        while pending.slot >= 0 {
+            let action = function.cfg.cleanups.index_get(pending.slot)
+            if kir_cleanup_applies(action, reason) { llvm_kir_run_cleanup(function, body, action) }
+            pending = action.parent
+        }
+        svec_set(body.location, 0, "")
+        if fault.kind < 0 {
+            if let Some(frame) = function.frame { llvm_br(body, frame.cleanup) }
+            else { llvm_inst(body, "unreachable") }
+        } else {
+            llvm_fault_trap(body, fault.kind, fault.message)
+        }
+        i += 1
+    }
+}
+
+fn llvm_kir_block(function: LlvmKirFunction, body: LlvmBody, slot: i64, ordinal: i64, edges: Vec[LlvmEdge]) -> LlvmBlock {
+    let block = function.cfg.blocks.index_get(slot)
+    let out = llvm_block_body(body, ordinal)
+    let params = Vec[LlvmPhi].new()
+    let types = function.module.types
+    let dbg = function.module.debug
+    let mut i = 0
+    while i < block.parameters.len() {
+        let id = block.parameters.index_get(i)
+        let ty = llvm_lower_type(types, function.cfg.values.index_get(id.slot).ty)
+        params.push(LlvmPhi { name: llvm_ssa(function, id), ty: ty })
+        i += 1
+    }
+    if block.run_cleanup {
+        llvm_kir_run_cleanup(function, out, function.cfg.cleanups.index_get(block.entry_stack.slot))
+    }
+    let mut pending = block.entry_stack.slot
+    let mut registration = 0
+    i = 0
+    while i < block.instructions.len() {
+        while registration < block.registrations.len() &&
+            block.registrations.index_get(registration).position == i {
+            pending = block.registrations.index_get(registration).cleanup.slot
+            registration += 1
+        }
+        ivec_set(out.pending_cleanup, 0, pending)
+        let inst = block.instructions.index_get(i)
+        llvm_debug_at(dbg, out, function.debug, inst.span.file, inst.span.start)
+        let result = if kir_op_has_result(inst) { llvm_lower_type(types, inst.ty) } else { llvm_scalar(body.out.target, "void") }
+        let value = llvm_kir_instruction(function, out, inst, result)
+        if kir_op_has_result(inst) && value != "" {
+            llvm_inst(out, llvm_ssa(function, inst.result) ++ " = select i1 true, " ++ result.ir ++ " " ++ value ++
+                ", " ++ result.ir ++ " poison")
+        }
+        i += 1
+    }
+    llvm_debug_at(dbg, out, function.debug, block.term.span.file, block.term.span.start)
+    llvm_kir_terminate(function, out, block.term, edges)
+    llvm_kir_faults(function, out)
+    return llvm_buffer_block(out, ordinal, params)
+}
+
+fn llvm_kir_function_body(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig: LlvmSignature, coro: bool) {
+    let out = module.types.out
+    let name = llvm_kir_symbol(decl)
+    let block_order = kir_block_order(cfg)
+    let numbers = kir_value_numbers(cfg, block_order)
+    let body = llvm_body(out)
+    let ramp = llvm_kir_ramp(decl)
+    let frame: Option[LlvmStackless] = if coro {
+        Some(llvm_stackless_begin(body, name, "%arg.0", "%arg.1", llvm_stackless_output(sig)))
+    } else { None }
+    let debug_types = svec_new()
+    let _result = svec_push(debug_types, llvm_debug_type(module.debug, sig.result.ir, sig.result))
+    let args = Vec[LlvmValue].new()
+    let shift = if coro { 2 } else { 0 }
+    let mut i = 0
+    while i < sig.parameters.len() {
+        let param = sig.parameters.index_get(i)
+        let _type = svec_push(debug_types, llvm_debug_type(module.debug, param.ir, param))
+        let ty = llvm_lower_type(module.types, decl.signature.params.index_get(i))
+        let argument = "%arg." ++ i64_text(i + shift)
+        let value = if i == 0 && decl.signature.abi.borrowed_receiver { llvm_load(body, ty, argument, 1) } else { argument }
+        args.push(LlvmValue { ty: ty, value: value })
+        i += 1
+    }
+    let debug = if coro { LlvmDebugFunction { node: "", file: -1 } }
+        else { llvm_debug_function(module.debug, decl.symbol.path, name, decl.span.file, decl.span.start, debug_types) }
+    let fn_state = LlvmKirFunction { module: module, decl: decl, cfg: cfg, blocks: block_order,
+        numbers: numbers, frame: frame, debug: debug }
+    let buffers = Vec[LlvmBlock].new()
+    let edges = Vec[LlvmEdge].new()
+    let entry = llvm_edge_label(body, edges, 0, args)
+    i = 0
+    while i < block_order.order.len() {
+        buffers.push(llvm_kir_block(fn_state, body, block_order.order.index_get(i).slot, i, edges))
+        i += 1
+    }
+    llvm_finish_cfg(body, entry, buffers, edges)
+    if let Some(frame) = frame {
+        llvm_stackless_finish(body, frame)
+        llvm_define_function(out, body, ramp, llvm_stackless_signature(out.target, sig),
+            if decl.linkage == KIR_LINK_LOCAL { "internal " } else { "hidden " }, " presplitcoroutine")
+    } else {
+        llvm_define_function(out, body, name, sig, llvm_kir_linkage(decl), llvm_debug_function_attachment(debug))
+    }
+}
+
+fn llvm_kir_function(module: LlvmModuleLowering, decl: KirDecl, cfg: KirCfg, sig: LlvmSignature) {
+    llvm_kir_function_body(module, decl, cfg, sig, false)
+    if decl.signature.coroutine != KIR_CORO_STACKLESS { return }
+    llvm_kir_function_body(module, decl, cfg, sig, true)
+    let out = module.types.out
+    let export_name = decl.signature.abi.export_name
+    if out.target.abi == LLVM_ABI_WASM && export_name != "" {
+        let poll = "kovar_sl_fn_" ++ export_name
+        llvm_stackless_poll(out, poll, llvm_kir_ramp(decl), sig, llvm_wasm_export_attributes(poll))
+        if export_name == "main" && sig.parameters.len() == 0 { llvm_wasm_poll_exports(out, poll, sig.result) }
+    }
+}
+
+fn llvm_kir_export(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSignature) {
+    let out = module.types.out
+    let abi = decl.signature.abi
+    let name = llvm_kir_symbol(decl)
+    let exported = if abi.export_name == "" { decl.bridge_name } else { abi.export_name }
+    if abi.convention == KIR_ABI_WASM {
+        if llvm_is_wasip2(out.target) {
+            llvm_wasip2_export(out, exported, name, signature)
+        } else if out.target.abi == LLVM_ABI_WASM {
+            let classified = llvm_foreign_signature(module.types, signature)
+            llvm_foreign_export(out, exported, name, classified, llvm_wasm_export_attributes(exported))
+        } else { llvm_error(out, "WebAssembly export requires a WebAssembly target") }
+    } else if abi.convention == KIR_ABI_C {
+        if out.target.abi == LLVM_ABI_SEED { llvm_seed_signature(out, exported, signature, false) }
+        let classified = llvm_foreign_signature(module.types, signature)
+        llvm_foreign_export(out, exported, name, classified, "")
+    }
+}
+
+fn llvm_kir_import_definition(module: LlvmModuleLowering, decl: KirDecl, sig: LlvmSignature) {
+    let out = module.types.out
+    let name = llvm_kir_symbol(decl)
+    llvm_declare(out, name, sig.result.ir, llvm_function_parameters(sig, false), "")
+    if decl.signature.coroutine == KIR_CORO_STACKLESS {
+        let ramp = llvm_stackless_signature(out.target, sig)
+        llvm_declare(out, llvm_kir_ramp(decl), ramp.result.ir, llvm_function_parameters(ramp, false), "")
+    }
+}
+
+fn llvm_emission_plan(program: KirProgram, unit: Option[KirCgu], out: LlvmOutput) -> LlvmEmissionPlan {
+    let plan = LlvmEmissionPlan { definitions: HashMap[String, i64].new(), references: kir_references() }
+    let mod = program.module
+    if let Some(shard) = unit {
+        let mut i = 0
+        while i < shard.definitions.len() {
+            let symbol = shard.definitions.index_get(i)
+            let slot = kir_decl_slot(mod, symbol)
+            let key = kir_symbol_key(symbol)
+            if slot < 0 || !kir_is_definition(mod.declarations.index_get(slot)) || plan.definitions.contains(key) {
+                llvm_error(out, "invalid or duplicate LLVM CGU definition " ++ key)
+            } else {
+                let _owned = plan.definitions.insert(key, 1)
+                let decl = mod.declarations.index_get(slot)
+                kir_ref_symbol(plan.references, symbol)
+                kir_ref_definition(program, plan.references, decl)
+            }
+            i += 1
+        }
+        i = 0
+        while i < plan.references.symbols.len() {
+            let symbol = plan.references.symbols.index_get(i)
+            let decl = mod.declarations.index_get(kir_decl_slot(mod, symbol))
+            kir_ref_decl(mod, plan.references, decl)
+            if decl.kind == KIR_DECL_GLOBAL { kir_ref_symbol(plan.references, decl.bridge_address) }
+            if kir_is_definition(decl) && decl.linkage == KIR_LINK_LOCAL &&
+                !plan.definitions.contains(kir_symbol_key(symbol)) {
+                llvm_error(out, "local LLVM symbol crosses CGUs: " ++ decl.bridge_name)
+            }
+            i += 1
+        }
+    } else {
+        let mut i = 0
+        while i < mod.declarations.len() {
+            let decl = mod.declarations.index_get(i)
+            if kir_is_definition(decl) {
+                let _definition = plan.definitions.insert(kir_symbol_key(decl.symbol), 1)
+            }
+            kir_ref_symbol(plan.references, decl.symbol)
+            i += 1
+        }
+        i = 0
+        while i < mod.types.ids.len() {
+            plan.references.types.push(mod.types.ids.index_get(i))
+            i += 1
+        }
+    }
+    return plan
+}
+
+// An empty IR buffer means a target or ABI contract failed. Source paths
+// are supplied by the driver and normalized before emission.
+fn llvm_emit_buffer(verified: KirVerified, options: LlvmEmitOptions, unit: Option[KirCgu]) -> LlvmEmitResult {
+    let program = verified.program
+    let mod = program.module
+    let target = llvm_target_from_kir(mod.target, options.portable_seed)
+    let out = LlvmOutput { ..llvm_output(target), compact_wasm: target.abi == LLVM_ABI_WASM && options.compact_wasm }
+    let little = str_starts_with(mod.target.data_layout, "e")
+    if !little || (options.portable_seed && mod.target.pointer_bits != 64) {
+        llvm_error(out, "LLVM emission requires little-endian layout and a 64-bit portable seed")
+        return LlvmEmitResult { ir: "", diagnostics: out.errors }
+    }
+    if let Some(_shard) = unit {
+        if options.portable_seed {
+            llvm_error(out, "portable emission requires a single seed module")
+            return LlvmEmitResult { ir: "", diagnostics: out.errors }
+        }
+    }
+    let plan = llvm_emission_plan(program, unit, out)
+    let type_table = llvm_type_table(out, mod.types)
+    let type_keys = Vec[String].new()
+    let mut i = 0
+    while i < plan.references.types.len() {
+        type_keys.push(plan.references.types.index_get(i).key)
+        i += 1
+    }
+    let type_order = kir_key_order(type_keys)
+    i = 0
+    while i < type_order.len() {
+        let _type = llvm_lower_type(type_table, plan.references.types.index_get(type_order.index_get(i)))
+        i += 1
+    }
+    let debug = llvm_debug_start(out, options.debug_mode, options.source_root, options.source_file,
+        options.sources, options.optimized, options.split_dwarf)
+    let module = LlvmModuleLowering { program: program, types: type_table, debug: debug }
+    let order = kir_symbol_order(plan.references.symbols)
+    i = 0
+    while i < order.len() {
+        let symbol = plan.references.symbols.index_get(order.index_get(i))
+        let decl = llvm_kir_lookup(module, symbol)
+        let owned = plan.definitions.contains(kir_symbol_key(symbol))
+        if decl.kind == KIR_DECL_EXTERN { llvm_kir_extern(module, decl, llvm_kir_signature(type_table, decl)) }
+        if decl.kind == KIR_DECL_GLOBAL { llvm_kir_global(module, decl, owned) }
+        if decl.kind == KIR_DECL_FUNCTION && !owned {
+            llvm_kir_import_definition(module, decl, llvm_kir_signature(type_table, decl))
+        }
+        i += 1
+    }
+    i = 0
+    while i < order.len() {
+        let symbol = plan.references.symbols.index_get(order.index_get(i))
+        let decl = llvm_kir_lookup(module, symbol)
+        if decl.kind == KIR_DECL_FUNCTION && plan.definitions.contains(kir_symbol_key(symbol)) {
+            let sig = llvm_kir_signature(type_table, decl)
+            let body = program.bodies.index_get(kir_body_slot(program, symbol))
+            llvm_kir_function(module, decl, body.cfg, sig)
+            llvm_kir_export(module, decl, sig)
+        }
+        i += 1
+    }
+    let path = llvm_debug_path(options.source_root, options.source_file)
+    let source = if options.portable_seed { "stage1_seed.kova" } else if path != "" { path } else { "module.kova" }
+    return LlvmEmitResult { ir: llvm_output_text(out, source), diagnostics: out.errors }
+}
+
+fn emit_llvm_module(verified: KirVerified, options: LlvmEmitOptions) -> LlvmEmitResult {
+    return llvm_emit_buffer(verified, options, None)
+}
+
+fn emit_llvm_cgu(verified: KirVerified, unit: KirCgu, options: LlvmEmitOptions) -> LlvmEmitResult {
+    return llvm_emit_buffer(verified, options, Some(unit))
+}

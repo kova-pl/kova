@@ -1,0 +1,759 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import emit_llvm_types
+import emit_llvm_ops
+import kir_ops
+
+fn llvm_record_definition(out: LlvmOutput, shape: LlvmRecord) {
+    llvm_line(out.types, shape.ty.ir ++ " = type " ++ shape.body)
+}
+
+fn llvm_field_path(shape: LlvmRecord, index: i64) -> String {
+    return shape.path_prefix ++ i64_text(ivec_get(shape.indices, index))
+}
+
+fn llvm_field_address(body: LlvmBody, shape: LlvmRecord, address: String, index: i64) -> String {
+    let path = if shape.path_prefix == "" { "" } else { ", i32 0" }
+    return llvm_assign(body, "getelementptr inbounds " ++ shape.ty.ir ++ ", ptr " ++ address ++
+        ", i32 0" ++ path ++ ", i32 " ++ i64_text(ivec_get(shape.indices, index)))
+}
+
+fn llvm_field_value(body: LlvmBody, shape: LlvmRecord, value: String, index: i64) -> String {
+    return llvm_extract(body, shape.ty.ir, value, llvm_field_path(shape, index))
+}
+
+fn llvm_construct(body: LlvmBody, shape: LlvmRecord, values: Vec[LlvmValue]) -> String {
+    let mut result = "zeroinitializer"
+    let mut i = 0
+    while i < values.len() {
+        let field = values.index_get(i)
+        if field.ty.kind != LLVM_TY_VOID {
+            result = llvm_insert(body, shape.ty.ir, result, field, llvm_field_path(shape, i))
+        }
+        i += 1
+    }
+    return result
+}
+
+fn llvm_pair(body: LlvmBody, ty: LlvmType, first: LlvmValue, second: LlvmValue) -> String {
+    let one = llvm_insert(body, ty.ir, "zeroinitializer", first, "0")
+    return llvm_insert(body, ty.ir, one, second, "1")
+}
+
+fn llvm_wrapper_component(ty: LlvmType, target: LlvmTarget) -> LlvmType {
+    return if ty.kind == LLVM_TY_VOID { llvm_scalar(target, "u8") } else { ty }
+}
+
+fn llvm_wrapper_fields(target: LlvmTarget, ok: LlvmType, err: LlvmType, result: bool) -> Vec[LlvmField] {
+    let fields = Vec[LlvmField].new()
+    fields.push(LlvmField { ty: llvm_scalar(target, "bool"), alignment: 0 })
+    fields.push(LlvmField { ty: llvm_wrapper_component(ok, target), alignment: 0 })
+    if result { fields.push(LlvmField { ty: llvm_wrapper_component(err, target), alignment: 0 }) }
+    return fields
+}
+
+fn llvm_wrap(body: LlvmBody, ty: LlvmType, kind: i64, payload: LlvmValue, niche: bool) -> String {
+    if niche { return if kind == 0 { "zeroinitializer" } else { payload.value } }
+    let tag_ty = llvm_scalar(body.out.target, "bool")
+    let tag = if kind == 1 { "true" } else { "false" }
+    let value = llvm_insert(body, ty.ir, "zeroinitializer", LlvmValue { ty: tag_ty, value: tag }, "0")
+    if payload.ty.kind == LLVM_TY_VOID || kind == 0 { return value }
+    return llvm_insert(body, ty.ir, value, payload, i64_text(kind))
+}
+
+fn llvm_present(body: LlvmBody, value: LlvmValue, niche: bool) -> String {
+    if !niche { return llvm_extract(body, value.ty.ir, value.value, "0") }
+    let data = if value.ty.kind == LLVM_TY_PTR { value.value } else { llvm_extract(body, value.ty.ir, value.value, "0") }
+    return llvm_binary_instruction(body, "icmp ne", "ptr", data, "null")
+}
+
+fn llvm_byte_address(body: LlvmBody, address: String, offset: i64) -> String {
+    if offset == 0 { return address }
+    return llvm_assign(body, "getelementptr inbounds i8, ptr " ++ address ++ ", i64 " ++ i64_text(offset))
+}
+
+fn llvm_memory_transfer(body: LlvmBody, destination: String, source: String, length: String,
+    destination_align: i64, source_align: i64, may_overlap: bool) {
+    let target_word = llvm_word(body.out.target)
+    let opcode = if may_overlap { "memmove" } else { "memcpy" }
+    let symbol = "llvm." ++ opcode ++ ".p0.p0." ++ target_word
+    let params = svec_new()
+    let _destination_type = svec_push(params, "ptr")
+    let _source_type = svec_push(params, "ptr")
+    let _length_type = svec_push(params, target_word)
+    let _volatile_type = svec_push(params, "i1")
+    llvm_declare(body.out, symbol, "void", params, "")
+    llvm_inst(body, "call void " ++ llvm_global(symbol) ++
+        "(ptr align " ++ i64_text(destination_align) ++ " " ++ destination ++
+        ", ptr align " ++ i64_text(source_align) ++ " " ++ source ++
+        ", " ++ target_word ++ " " ++ length ++ ", i1 false)")
+}
+
+fn llvm_memory_zero(body: LlvmBody, address: String, bytes: i64, alignment: i64) {
+    if bytes == 0 { return }
+    let word = llvm_word(body.out.target)
+    let symbol = "llvm.memset.p0." ++ word
+    let params = svec_new()
+    let _address_type = svec_push(params, "ptr")
+    let _byte_type = svec_push(params, "i8")
+    let _size_type = svec_push(params, word)
+    let _volatile_type = svec_push(params, "i1")
+    llvm_declare(body.out, symbol, "void", params, "")
+    llvm_inst(body, "call void " ++ llvm_global(symbol) ++ "(ptr align " ++ i64_text(alignment) ++
+        " " ++ address ++ ", i8 0, " ++ word ++ " " ++ i64_text(bytes) ++ ", i1 false)")
+}
+
+fn llvm_copy_storage(body: LlvmBody, ty: LlvmType, destination: String, source: String, may_overlap: bool) {
+    if ty.size > 0 { llvm_memory_transfer(body, destination, source, i64_text(ty.size), 1, 1, may_overlap) }
+}
+
+// Ownership is established by KIR. Move copies the representation, while the
+// source's cleanup flag is cleared on the corresponding explicit cleanup edge.
+fn llvm_drop_storage(body: LlvmBody, destructor: String, argument: LlvmValue) {
+    let args = svec_new()
+    let _drop = svec_push(args, llvm_typed(argument))
+    let _call = llvm_call_text(body, "void", llvm_global(destructor), args)
+}
+
+fn llvm_array_value(body: LlvmBody, ty: LlvmType, values: Vec[LlvmValue]) -> String {
+    let mut result = "zeroinitializer"
+    let mut i = 0
+    while i < values.len() {
+        result = llvm_insert(body, ty.ir, result, values.index_get(i), i64_text(i))
+        i += 1
+    }
+    return result
+}
+
+fn llvm_array_address(body: LlvmBody, ty: LlvmType, count: i64, address: String, index: LlvmValue) -> String {
+    let invalid = llvm_binary_instruction(body, "icmp uge", index.ty.ir, index.value, i64_text(count))
+    llvm_guard(body, invalid, 2, "array index out of bounds")
+    return llvm_assign(body, "getelementptr inbounds " ++ ty.ir ++ ", ptr " ++ address ++ ", i32 0, " ++ llvm_typed(index))
+}
+
+struct LlvmVariant {
+    fields: Vec[LlvmType],
+    offsets: i64,
+    size: i64,
+}
+
+struct LlvmTagged {
+    record: LlvmRecord,
+    variants: Vec[LlvmVariant],
+    payload_size: i64,
+}
+
+fn llvm_variant(fields: Vec[LlvmType], error_union: bool) -> LlvmVariant {
+    let offsets = ivec_new()
+    let mut size = 0
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        let _offset = ivec_push(offsets, size)
+        if field.kind != LLVM_TY_VOID {
+            size += if error_union { field.size } else { llvm_align(llvm_max(field.size, 8), 8) }
+        }
+        i += 1
+    }
+    return LlvmVariant { fields: fields, offsets: offsets, size: size }
+}
+
+fn llvm_tagged(target: LlvmTarget, name: String, tag_bits: i64, variants: Vec[LlvmVariant],
+    explicit_repr: bool, alignment: i64, error_union: bool) -> LlvmTagged {
+    let fields = Vec[LlvmField].new()
+    let tag = llvm_abi_integer_piece(tag_bits)
+    let tag_align = llvm_max(1, tag.size)
+    fields.push(LlvmField { ty: LlvmType { ir: tag.ir, kind: tag.kind, bits: tag.bits,
+        signed_int: false, size: tag.size, align: tag_align }, alignment: 0 })
+    let mut size = if error_union { 40 } else if explicit_repr { 0 } else { 32 }
+    let mut i = 0
+    while i < variants.len() {
+        size = llvm_max(size, variants.index_get(i).size)
+        i += 1
+    }
+    fields.push(LlvmField { ty: llvm_array_type(llvm_scalar(target, "u8"), size), alignment: 0 })
+    return LlvmTagged {
+        record: llvm_record(name, fields, false, alignment, false), variants: variants, payload_size: size,
+    }
+}
+
+fn llvm_tag_construct(body: LlvmBody, shape: LlvmTagged, tag: i64, values: Vec[LlvmValue]) -> String {
+    let record = shape.record
+    let slot = llvm_alloca(body, record.ty)
+    llvm_memory_zero(body, slot, record.ty.size, record.ty.align)
+    let tag_ty = record.fields.index_get(0).ty
+    llvm_store(body, tag_ty, i64_text(tag), llvm_field_address(body, record, slot, 0), tag_ty.align)
+    if values.len() > 0 {
+        let payload = llvm_field_address(body, record, slot, 1)
+        let variant = shape.variants.index_get(tag)
+        let mut i = 0
+        while i < values.len() {
+            let field = values.index_get(i)
+            if field.ty.kind != LLVM_TY_VOID {
+                let address = llvm_byte_address(body, payload, ivec_get(variant.offsets, i))
+                llvm_store(body, field.ty, field.value, address, 1)
+            }
+            i += 1
+        }
+    }
+    return llvm_load(body, record.ty, slot, record.ty.align)
+}
+
+fn llvm_tag_payload(body: LlvmBody, shape: LlvmTagged, value: String, variant: i64, field: i64) -> String {
+    let record = shape.record
+    let payload = shape.variants.index_get(variant)
+    let ty = payload.fields.index_get(field)
+    if ty.kind == LLVM_TY_VOID { return "" }
+    let slot = llvm_alloca(body, record.ty)
+    llvm_store(body, record.ty, value, slot, record.ty.align)
+    let start = llvm_field_address(body, record, slot, 1)
+    return llvm_load(body, ty, llvm_byte_address(body, start, ivec_get(payload.offsets, field)), 1)
+}
+
+// The caller builds the table by member identity. A negative destination tag
+// denotes a handled member and is reachable only through a catch arm.
+fn llvm_error_subtract(body: LlvmBody, source: LlvmTagged, dest: LlvmTagged, value: String, remap: i64) -> String {
+    let source_slot = llvm_alloca(body, source.record.ty)
+    let dest_slot = llvm_alloca(body, dest.record.ty)
+    llvm_store(body, source.record.ty, value, source_slot, source.record.ty.align)
+    llvm_memory_zero(body, dest_slot, dest.record.ty.size, dest.record.ty.align)
+    let tag = llvm_field_value(body, source.record, value, 0)
+    let source_data = llvm_field_address(body, source.record, source_slot, 1)
+    let dest_data = llvm_field_address(body, dest.record, dest_slot, 1)
+    let invalid = llvm_fresh(body, "union.invalid.")
+    let join = llvm_fresh(body, "union.join.")
+    let cases = ivec_new()
+    let targets = svec_new()
+    let mut i = 0
+    while i < ivec_len(remap) {
+        if ivec_get(remap, i) >= 0 {
+            let _case = ivec_push(cases, i)
+            let _target = svec_push(targets, llvm_fresh(body, "union.member."))
+        }
+        i += 1
+    }
+    let tag_ty = source.record.fields.index_get(0).ty
+    llvm_tag_switch(body, LlvmValue { ty: tag_ty, value: tag }, cases, targets, invalid)
+    llvm_label(body, invalid)
+    llvm_inst(body, "unreachable")
+    i = 0
+    while i < ivec_len(cases) {
+        let member = ivec_get(cases, i)
+        let mapped = ivec_get(remap, member)
+        llvm_label(body, svec_get(targets, i))
+        llvm_store(body, dest.record.fields.index_get(0).ty, i64_text(mapped),
+            llvm_field_address(body, dest.record, dest_slot, 0), 4)
+        let size = source.variants.index_get(member).size
+        if size > 0 { llvm_memory_transfer(body, dest_data, source_data, i64_text(size), 1, 1, false) }
+        llvm_br(body, join)
+        i += 1
+    }
+    llvm_label(body, join)
+    return llvm_load(body, dest.record.ty, dest_slot, dest.record.ty.align)
+}
+
+fn llvm_spill(body: LlvmBody, value: LlvmValue) -> String {
+    let slot = llvm_alloca(body, value.ty)
+    llvm_store(body, value.ty, value.value, slot, value.ty.align)
+    return slot
+}
+
+struct LlvmTextView {
+    data: String,
+    length: LlvmValue,
+}
+
+fn llvm_text_view(body: LlvmBody, value: String) -> LlvmTextView {
+    let ty = llvm_text_type()
+    let target = body.out.target
+    let slot = llvm_spill(body, LlvmValue { ty: ty, value: value })
+    let tag_index = if target.pointer_bytes == 4 { "5, 3" } else { "3, 3" }
+    let length_index = if target.pointer_bytes == 4 { "4" } else { "2" }
+    let meta = llvm_extract(body, ty.ir, value, tag_index)
+    let representation = llvm_binary_instruction(body, "and", "i8", meta, "-64")
+    let inline_text = llvm_binary_instruction(body, "icmp eq", "i8", representation, "0")
+    let bytes = llvm_extract(body, ty.ir, value, "0")
+    let data = llvm_select_value(body, inline_text, "ptr", slot, bytes)
+    let tail = llvm_binary_instruction(body, "and", "i8", meta, "63")
+    let count = llvm_cast_instruction(body, "zext", "i8", tail, "i32")
+    let stored_len = llvm_extract(body, ty.ir, value, length_index)
+    let length = llvm_select_value(body, inline_text, "i32", count, stored_len)
+    return LlvmTextView { data: data, length: LlvmValue { ty: llvm_scalar(target, "u32"), value: length } }
+}
+
+fn llvm_text_equal_inline(body: LlvmBody, left: LlvmTextView, right: LlvmTextView) -> String {
+    let mismatch = llvm_fresh(body, "text.different.")
+    let scan = llvm_fresh(body, "text.scan.")
+    let compare = llvm_fresh(body, "text.compare.")
+    let advance = llvm_fresh(body, "text.advance.")
+    let done = llvm_fresh(body, "text.done.")
+    let start = body.label.index_get(0)
+    let same_size = llvm_binary_instruction(body, "icmp eq", "i32", left.length.value, right.length.value)
+    let word = llvm_scalar(body.out.target, "usize")
+    let size = llvm_cast(body, left.length, word)
+    llvm_cond_br(body, same_size, scan, mismatch)
+    llvm_label(body, scan)
+    let next = "%" ++ llvm_fresh(body, "text.next.")
+    let index = llvm_assign(body, "phi " ++ word.ir ++ " [ 0, %" ++ start ++ " ], [ " ++ next ++ ", %" ++ advance ++ " ]")
+    let end = llvm_binary_instruction(body, "icmp eq", word.ir, index, size)
+    llvm_cond_br(body, end, done, compare)
+    llvm_label(body, compare)
+    let byte = llvm_scalar(body.out.target, "u8")
+    let offset = LlvmValue { ty: word, value: index }
+    let l = llvm_load(body, byte, llvm_gep(body, byte, left.data, offset, false), 1)
+    let r = llvm_load(body, byte, llvm_gep(body, byte, right.data, offset, false), 1)
+    let same_byte = llvm_binary_instruction(body, "icmp eq", "i8", l, r)
+    llvm_cond_br(body, same_byte, advance, mismatch)
+    llvm_label(body, advance)
+    llvm_inst(body, next ++ " = add " ++ word.ir ++ " " ++ index ++ ", 1")
+    llvm_br(body, scan)
+    llvm_label(body, mismatch)
+    llvm_br(body, done)
+    llvm_label(body, done)
+    return llvm_assign(body, "phi i1 [ true, %" ++ scan ++ " ], [ false, %" ++ mismatch ++ " ]")
+}
+
+fn llvm_text_operation(body: LlvmBody, op: String, left: String, right: String) -> String {
+    let text = llvm_text_type()
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    let args = Vec[LlvmValue].new()
+    if op == "concat" {
+        let result = llvm_alloca(body, text)
+        args.push(LlvmValue { ty: ptr_ty, value: result })
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: left }) })
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: right }) })
+        let _call = llvm_external_call(body, "str_value_concat", "void", args, true)
+        return llvm_load(body, text, result, text.align)
+    }
+    let equal = if body.out.target.abi == LLVM_ABI_SEED {
+        llvm_text_equal_inline(body, llvm_text_view(body, left), llvm_text_view(body, right))
+    } else {
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: left }) })
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: right }) })
+        llvm_external_call(body, "str_value_eq", "i1", args, true)
+    }
+    return if op == "ne" { llvm_binary_instruction(body, "xor", "i1", equal, "true") } else { equal }
+}
+
+fn llvm_abi_carrier(plan: LlvmAbiValue) -> String {
+    if plan.indirect || plan.pieces.len() == 0 { return "void" }
+    if plan.pieces.len() == 1 { return plan.pieces.index_get(0).ty.ir }
+    let parts = svec_new()
+    let mut i = 0
+    while i < plan.pieces.len() {
+        let _piece = svec_push(parts, plan.pieces.index_get(i).ty.ir)
+        i += 1
+    }
+    return "{ " ++ llvm_join(parts, ", ") ++ " }"
+}
+
+fn llvm_abi_scratch(body: LlvmBody, semantic: LlvmType, plan: LlvmAbiValue) -> String {
+    let mut bytes = semantic.size
+    let mut i = 0
+    while i < plan.pieces.len() {
+        let piece = plan.pieces.index_get(i)
+        bytes = llvm_max(bytes, piece.offset + piece.ty.size)
+        i += 1
+    }
+    let slot = llvm_alloca(body, llvm_storage(llvm_array(bytes, "i8"), bytes, semantic.align))
+    llvm_memory_zero(body, slot, bytes, semantic.align)
+    return slot
+}
+
+fn llvm_abi_pack(body: LlvmBody, source: LlvmValue, plan: LlvmAbiValue) -> Vec[LlvmValue] {
+    let packed = Vec[LlvmValue].new()
+    if plan.pieces.len() == 0 { return packed }
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    if plan.c_string {
+        let scratch = llvm_alloca(body, llvm_array_type(llvm_scalar(body.out.target, "u8"), LLVM_TEXT_SIZE))
+        let args = Vec[LlvmValue].new()
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, source) })
+        args.push(LlvmValue { ty: ptr_ty, value: scratch })
+        let pointer = llvm_external_call(body, "str_value_cstr", "ptr", args, true)
+        packed.push(LlvmValue { ty: ptr_ty, value: pointer })
+    } else if plan.indirect {
+        packed.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, source) })
+    } else if plan.pieces.len() == 1 && plan.pieces.index_get(0).ty.ir == source.ty.ir {
+        packed.push(source)
+    } else {
+        let slot = llvm_abi_scratch(body, source.ty, plan)
+        llvm_store(body, source.ty, source.value, slot, 1)
+        let mut i = 0
+        while i < plan.pieces.len() {
+            let piece = plan.pieces.index_get(i)
+            packed.push(LlvmValue { ty: piece.ty, value: llvm_load(body, piece.ty, llvm_byte_address(body, slot, piece.offset), 1) })
+            i += 1
+        }
+    }
+    return packed
+}
+
+fn llvm_abi_unpack(body: LlvmBody, semantic: LlvmType, plan: LlvmAbiValue, packed: Vec[LlvmValue]) -> String {
+    if plan.pieces.len() == 0 { return "zeroinitializer" }
+    let first = packed.index_get(0)
+    if plan.c_string {
+        let slot = llvm_alloca(body, semantic)
+        llvm_memory_zero(body, slot, semantic.size, semantic.align)
+        let args = Vec[LlvmValue].new()
+        args.push(LlvmValue { ty: first.ty, value: slot })
+        args.push(first)
+        let _call = llvm_external_call(body, "str_value_borrow_cstr", "void", args, true)
+        return llvm_load(body, semantic, slot, semantic.align)
+    }
+    if plan.indirect { return llvm_load(body, semantic, first.value, 1) }
+    if plan.pieces.len() == 1 && first.ty.ir == semantic.ir { return first.value }
+    let slot = llvm_abi_scratch(body, semantic, plan)
+    let mut i = 0
+    while i < plan.pieces.len() {
+        let piece = plan.pieces.index_get(i)
+        llvm_store(body, piece.ty, packed.index_get(i).value, llvm_byte_address(body, slot, piece.offset), 1)
+        i += 1
+    }
+    return llvm_load(body, semantic, slot, semantic.align)
+}
+
+fn llvm_abi_argument_text(value: LlvmValue, semantic: LlvmType, plan: LlvmAbiValue) -> String {
+    if plan.byval {
+        return "ptr byval(" ++ semantic.ir ++ ") align " ++ i64_text(semantic.align) ++ " " ++ value.value
+    }
+    return value.ty.ir ++ " " ++ plan.extension ++ value.value
+}
+
+fn llvm_abi_result_parts(body: LlvmBody, result: String, plan: LlvmAbiValue) -> Vec[LlvmValue] {
+    let parts = Vec[LlvmValue].new()
+    let carrier = llvm_abi_carrier(plan)
+    let mut i = 0
+    while i < plan.pieces.len() {
+        let value = if plan.pieces.len() == 1 { result } else { llvm_extract(body, carrier, result, i64_text(i)) }
+        parts.push(LlvmValue { ty: plan.pieces.index_get(i).ty, value: value })
+        i += 1
+    }
+    return parts
+}
+
+struct LlvmTypes {
+    out: LlvmOutput,
+    kir: KirTypeTable,
+    lowered: Vec[LlvmType],
+    records: Vec[LlvmRecord],
+    arrays: Vec[LlvmArray],
+    tagged: Vec[LlvmTagged],
+    record_slots: i64,
+    tagged_slots: i64,
+}
+
+fn llvm_type_table(out: LlvmOutput, kir: KirTypeTable) -> LlvmTypes {
+    let types = LlvmTypes {
+        out: out, kir: kir, lowered: Vec[LlvmType].new(), records: Vec[LlvmRecord].new(),
+        arrays: Vec[LlvmArray].new(), tagged: Vec[LlvmTagged].new(), record_slots: ivec_new(), tagged_slots: ivec_new(),
+    }
+    let mut i = 0
+    while i < kir.rows.len() {
+        types.lowered.push(llvm_scalar(out.target, ""))
+        let _record = ivec_push(types.record_slots, -1)
+        let _tagged = ivec_push(types.tagged_slots, -1)
+        i += 1
+    }
+    return types
+}
+
+fn llvm_kir_record(types: LlvmTypes, id: TypeId) -> LlvmRecord {
+    let _lowered = llvm_lower_type(types, id)
+    return types.records.index_get(ivec_get(types.record_slots, kir_type_slot(types.kir, id)))
+}
+
+fn llvm_kir_tagged(types: LlvmTypes, id: TypeId) -> LlvmTagged {
+    let _lowered = llvm_lower_type(types, id)
+    return types.tagged.index_get(ivec_get(types.tagged_slots, kir_type_slot(types.kir, id)))
+}
+
+fn llvm_kir_niche(types: LlvmTypes, ty: KirType) -> bool {
+    if ty.kind != KIR_T_OPTION { return false }
+    let inner = kir_type_kind(types.kir, ty.args.index_get(0))
+    return inner == KIR_T_REF || inner == KIR_T_DYN
+}
+
+fn llvm_lower_record(types: LlvmTypes, ty: KirType, name: String) -> LlvmRecord {
+    let fields = Vec[LlvmField].new()
+    let packed = ty.layout.repr == KIR_REPR_PACKED
+    let transparent = ty.layout.repr == KIR_REPR_TRANSPARENT
+    let mut offset = 0
+    let mut i = 0
+    while i < ty.fields.len() {
+        let field = ty.fields.index_get(i)
+        let mut value = llvm_lower_type(types, field.ty)
+        if ty.layout.repr == KIR_REPR_RUNTIME && field.name == "message" &&
+            (ty.symbol.path == "$isolate.native_trap" || (ty.symbol.path == "NativeTrapInfo" && ty.symbol.package_name == "std.err")) {
+            value = llvm_scalar(types.out.target, "ptr")
+        }
+        let baseline = if packed { 1 } else { value.align }
+        let mut natural = baseline
+        let mut position = llvm_align(offset, natural)
+        if ty.layout.size >= 0 {
+            let expected = ty.layout.offsets.index_get(i)
+            while position < expected && natural < ty.layout.align {
+                natural *= 2
+                position = llvm_align(offset, natural)
+            }
+            if position != expected { llvm_error(types.out, "LLVM field offset differs for " ++ name ++ "." ++ field.name) }
+        }
+        fields.push(LlvmField { ty: value, alignment: if natural > baseline { natural } else { 0 } })
+        offset = position + value.size
+        i += 1
+    }
+    return llvm_record(name, fields, packed, ty.layout.align, transparent)
+}
+
+fn llvm_lower_tagged(types: LlvmTypes, ty: KirType, name: String) -> LlvmTagged {
+    let variants = Vec[LlvmVariant].new()
+    let union_type = ty.kind == KIR_T_ERROR_UNION
+    let count = if union_type { ty.args.len() } else { ty.variants.len() }
+    let mut i = 0
+    while i < count {
+        let fields = Vec[LlvmType].new()
+        if union_type {
+            fields.push(llvm_lower_type(types, ty.args.index_get(i)))
+        } else {
+            let variant = ty.variants.index_get(i)
+            let mut j = 0
+            while j < variant.fields.len() {
+                fields.push(llvm_lower_type(types, variant.fields.index_get(j).ty))
+                j += 1
+            }
+        }
+        variants.push(llvm_variant(fields, union_type))
+        i += 1
+    }
+    let explicit_repr = ty.layout.tag_bits != 0 || ty.layout.repr != KIR_REPR_NATIVE
+    let tag_bits = if ty.layout.tag_bits != 0 { ty.layout.tag_bits } else { 32 }
+    let tagged = llvm_tagged(types.out.target, name, tag_bits, variants, explicit_repr, ty.layout.align, union_type)
+    if !union_type && ty.layout.size >= 0 {
+        i = 0
+        while i < count {
+            let actual = variants.index_get(i).offsets
+            let expected = ty.layout.variants.index_get(i)
+            let payload_start = ivec_get(tagged.record.offsets, 1)
+            let mut j = 0
+            while j < expected.len() {
+                if ivec_get(actual, j) + payload_start != expected.index_get(j) {
+                    llvm_error(types.out, "LLVM enum payload offset differs for " ++ name)
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    return tagged
+}
+
+fn llvm_lower_type(types: LlvmTypes, id: TypeId) -> LlvmType {
+    let target = types.out.target
+    let slot = kir_type_slot(types.kir, id)
+    if slot < 0 {
+        llvm_error(types.out, "LLVM lowering requires an interned KIR type")
+        return llvm_scalar(target, "void")
+    }
+    let known = types.lowered.index_get(slot)
+    if known.ir != "" { return known }
+    let ty = types.kir.rows.index_get(slot)
+    let kind = ty.kind
+    let mut lowered = llvm_scalar(target, "void")
+    if kind == KIR_T_BOOL { lowered = llvm_scalar(target, "bool") }
+    if kind == KIR_T_CHAR { lowered = llvm_scalar(target, "char") }
+    if kind == KIR_T_STRING { lowered = llvm_text_type() }
+    if kind == KIR_T_INT {
+        let width = if ty.bits == 0 { target.pointer_bytes * 8 } else { ty.bits }
+        lowered = llvm_scalar(target, (if ty.signed { "i" } else { "u" }) ++ i64_text(width))
+    }
+    if kind == KIR_T_FLOAT { lowered = llvm_scalar(target, "f" ++ i64_text(ty.bits)) }
+    if kind == KIR_T_PTR || kind == KIR_T_REF || kind == KIR_T_FN_PTR || kind == KIR_T_MEM {
+        if ty.address_space != 0 { llvm_error(types.out, "LLVM lowering requires address space zero") }
+        lowered = llvm_scalar(target, "ptr")
+    }
+    if kind == KIR_T_DYN || kind == KIR_T_CLOSURE { lowered = llvm_pair_type(target) }
+    if kind == KIR_T_SLICE { lowered = llvm_slice_type(target) }
+    if kind == KIR_T_ARRAY {
+        let element = llvm_lower_type(types, ty.args.index_get(0))
+        if element.size != 0 && ty.count > 9223372036854775807 / element.size {
+            llvm_error(types.out, "LLVM array allocation size overflows i64")
+        } else {
+            lowered = llvm_array_type(element, ty.count)
+            if target.abi == LLVM_ABI_SYSV {
+                lowered.array_slot = types.arrays.len()
+                types.arrays.push(LlvmArray { element: element, count: ty.count })
+            }
+        }
+    }
+    if kind == KIR_T_OPAQUE { lowered = llvm_lower_type(types, ty.representation) }
+    if kind == KIR_T_OPTION || kind == KIR_T_RESULT {
+        let inner = llvm_lower_type(types, ty.args.index_get(0))
+        if llvm_kir_niche(types, ty) {
+            lowered = inner
+        } else {
+            let has_error = kind == KIR_T_RESULT
+            let err = if has_error { llvm_lower_type(types, ty.args.index_get(1)) } else { llvm_scalar(target, "void") }
+            let wrapper = llvm_record("", llvm_wrapper_fields(target, inner, err, has_error), false, 0, false)
+            lowered = llvm_storage(wrapper.ty.ir, wrapper.ty.size, wrapper.ty.align)
+        }
+    }
+    if kind == KIR_T_RECORD {
+        let record = llvm_lower_record(types, ty, "record." ++ kir_symbol_key(ty.symbol))
+        ivec_set(types.record_slots, slot, types.records.len())
+        types.records.push(record)
+        llvm_record_definition(types.out, record)
+        lowered = record.ty
+    }
+    if kind == KIR_T_ENUM || kind == KIR_T_ERROR_UNION {
+        let name = (if kind == KIR_T_ENUM { "enum." } else { "errunion." }) ++ id.key
+        let tagged = llvm_lower_tagged(types, ty, name)
+        ivec_set(types.tagged_slots, slot, types.tagged.len())
+        types.tagged.push(tagged)
+        llvm_record_definition(types.out, tagged.record)
+        lowered = llvm_storage(tagged.record.ty.ir, tagged.record.ty.size, tagged.record.ty.align)
+    }
+    if ty.layout.size >= 0 && (ty.layout.size != lowered.size || ty.layout.align != lowered.align) {
+        llvm_error(types.out, "LLVM allocation layout differs from verified KIR for " ++ id.key)
+    }
+    let _saved = types.lowered.set(slot, lowered)
+    return lowered
+}
+
+fn llvm_kir_slice_range(body: LlvmBody, args: Vec[LlvmValue], element: LlvmType) -> String {
+    let slice = args.index_get(0)
+    let start = args.index_get(1)
+    let end = args.index_get(2)
+    let target = body.out.target
+    let word = llvm_scalar(target, "usize")
+    let length = llvm_extract(body, slice.ty.ir, slice.value, "1")
+    let limit = llvm_cast(body, LlvmValue { ty: word, value: length }, start.ty)
+    let reversed = llvm_binary_instruction(body, "icmp ugt", start.ty.ir, start.value, end.value)
+    let past = llvm_binary_instruction(body, "icmp ugt", start.ty.ir, end.value, limit)
+    let invalid = llvm_binary_instruction(body, "or", "i1", reversed, past)
+    llvm_guard(body, invalid, 2, "slice range out of bounds")
+    let data = llvm_extract(body, slice.ty.ir, slice.value, "0")
+    let base = llvm_gep(body, element, data, start, false)
+    let size = llvm_binary_instruction(body, "sub", start.ty.ir, end.value, start.value)
+    let count = llvm_cast(body, LlvmValue { ty: start.ty, value: size }, word)
+    return llvm_pair(body, slice.ty, LlvmValue { ty: llvm_scalar(target, "ptr"), value: base },
+        LlvmValue { ty: word, value: count })
+}
+
+fn llvm_kir_aggregate(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue],
+    result: LlvmType) -> String {
+    let op = inst.opcode
+    if op == KIR_OP_RECORD { return llvm_construct(body, llvm_kir_record(types, inst.ty), args) }
+    if op == KIR_OP_ENUM || op == KIR_OP_ERROR_WIDEN {
+        return llvm_tag_construct(body, llvm_kir_tagged(types, inst.ty), inst.index, args)
+    }
+    if op == KIR_OP_ARRAY { return llvm_array_value(body, result, args) }
+    let target = body.out.target
+    if op == KIR_OP_SLICE {
+        let array = llvm_array_type(llvm_lower_type(types, kir_get_type(types.kir, inst.ty).args.index_get(0)), args.len())
+        let pointer = if args.len() == 0 { "null" } else {
+            llvm_spill(body, LlvmValue { ty: array, value: llvm_array_value(body, array, args) })
+        }
+        return llvm_pair(body, result, LlvmValue { ty: llvm_scalar(target, "ptr"), value: pointer },
+            LlvmValue { ty: llvm_scalar(target, "usize"), value: i64_text(args.len()) })
+    }
+    let input_id = kir_op_type(inst, 0)
+    let input = kir_get_type(types.kir, input_id)
+    let base = args.index_get(0)
+    if op == KIR_OP_FIELD {
+        let referent = input.kind == KIR_T_REF
+        let id = if referent { input.args.index_get(0) } else { input_id }
+        let shape = llvm_kir_record(types, id)
+        if referent { return llvm_load(body, result, llvm_field_address(body, shape, base.value, inst.index), 1) }
+        return llvm_field_value(body, shape, base.value, inst.index)
+    }
+    if op == KIR_OP_SLICE_LEN {
+        let word = llvm_scalar(target, "usize")
+        return llvm_cast(body, LlvmValue { ty: word, value: llvm_extract(body, base.ty.ir, base.value, "1") }, result)
+    }
+    if op == KIR_OP_SLICE_RANGE {
+        return llvm_kir_slice_range(body, args, llvm_lower_type(types, input.args.index_get(0)))
+    }
+    let slot = llvm_spill(body, base)
+    let address = llvm_array_address(body, base.ty, input.count, slot, args.index_get(1))
+    if op == KIR_OP_ARRAY_GET { return llvm_load(body, result, address, result.align) }
+    let item = args.index_get(2)
+    llvm_store(body, item.ty, item.value, address, item.ty.align)
+    return llvm_load(body, result, slot, result.align)
+}
+
+fn llvm_kir_error_value(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue],
+    result: LlvmType) -> String {
+    let target = body.out.target
+    if inst.opcode == KIR_OP_WRAP {
+        let ty = kir_get_type(types.kir, inst.ty)
+        let payload = if args.len() == 0 { LlvmValue { ty: llvm_scalar(target, "void"), value: "" } } else { args.index_get(0) }
+        let kind = inst.index + (if ty.kind == KIR_T_RESULT { 1 } else { 0 })
+        return llvm_wrap(body, result, kind, payload, llvm_kir_niche(types, ty))
+    }
+    let base = args.index_get(0)
+    let id = kir_op_type(inst, 0)
+    let ty = kir_get_type(types.kir, id)
+    let niche = llvm_kir_niche(types, ty)
+    if ty.kind == KIR_T_ENUM || ty.kind == KIR_T_ERROR_UNION {
+        let shape = llvm_kir_tagged(types, id)
+        if inst.opcode == KIR_OP_PAYLOAD { return llvm_tag_payload(body, shape, base.value, inst.index, inst.field) }
+        let tag = llvm_field_value(body, shape.record, base.value, 0)
+        return llvm_cast(body, LlvmValue { ty: shape.record.fields.index_get(0).ty, value: tag }, result)
+    }
+    if inst.opcode == KIR_OP_PAYLOAD {
+        if niche { return base.value }
+        let index = inst.index + (if ty.kind == KIR_T_RESULT { 1 } else { 0 })
+        return llvm_extract(body, base.ty.ir, base.value, i64_text(index))
+    }
+    let bit = llvm_scalar(target, "bool")
+    let present = llvm_present(body, base, niche)
+    let tag = if ty.kind == KIR_T_RESULT { llvm_binary_instruction(body, "xor", "i1", present, "true") } else { present }
+    return llvm_cast(body, LlvmValue { ty: bit, value: tag }, result)
+}
+
+fn llvm_kir_memory(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue],
+    result: LlvmType) -> String {
+    let op = inst.opcode
+    if op == KIR_OP_SIZEOF || op == KIR_OP_ALIGNOF {
+        let subject = llvm_lower_type(types, inst.subject)
+        return i64_text(if op == KIR_OP_SIZEOF { subject.size } else { subject.align })
+    }
+    let first = args.index_get(0)
+    if op == KIR_OP_STACK_SLOT { return llvm_spill(body, first) }
+    if op == KIR_OP_LOAD { return llvm_load(body, result, first.value, 1) }
+    if op == KIR_OP_STORE {
+        let item = args.index_get(1)
+        llvm_store(body, item.ty, item.value, first.value, 1)
+        return ""
+    }
+    let ptr = kir_get_type(types.kir, inst.ty)
+    let element = llvm_lower_type(types, ptr.args.index_get(0))
+    let target = body.out.target
+    let unsigned_word = llvm_scalar(target, "u64")
+    let negative = llvm_binary_instruction(body, "icmp slt", first.ty.ir, first.value, "0")
+    llvm_guard(body, negative, 2, "negative allocation count")
+    let count = llvm_cast(body, first, unsigned_word)
+    let bytes = llvm_integer_math(body, "mul", "trap", unsigned_word, count, i64_text(element.size))
+    let empty = llvm_binary_instruction(body, "icmp eq", "i64", bytes, "0")
+    let nonzero = llvm_select_value(body, empty, "i64", "1", bytes)
+    let slop = if element.align > 16 { element.align - 1 } else { 0 }
+    let size = if slop == 0 { nonzero }
+        else { llvm_integer_math(body, "add", "trap", unsigned_word, nonzero, i64_text(slop)) }
+    let limit = if target.pointer_bytes == 4 { "4294967295" } else { "9223372036854775807" }
+    let exceeds = llvm_binary_instruction(body, "icmp ugt", "i64", size, limit)
+    llvm_guard(body, exceeds, 1, "allocation size exceeds the target arena ABI")
+    let manager = llvm_scalar(target, "ptr")
+    let operands = Vec[LlvmValue].new()
+    operands.push(LlvmValue { ty: manager, value: "null" })
+    operands.push(LlvmValue { ty: unsigned_word, value: size })
+    let allocated = llvm_external_call(body, "arena_alloc", "ptr", operands, true)
+    let missing = llvm_binary_instruction(body, "icmp eq", "ptr", allocated, "null")
+    llvm_guard(body, missing, 1, "allocation failed")
+    if slop == 0 { return allocated }
+    let native = llvm_scalar(target, "usize")
+    let address = llvm_cast(body, LlvmValue { ty: manager, value: allocated }, native)
+    let padded = llvm_binary_instruction(body, "add", native.ir, address, i64_text(slop))
+    let rounded = llvm_binary_instruction(body, "and", native.ir, padded, i64_text(0 - element.align))
+    return llvm_cast(body, LlvmValue { ty: native, value: rounded }, manager)
+}

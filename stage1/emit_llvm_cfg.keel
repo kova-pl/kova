@@ -1,0 +1,444 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import emit_llvm_types
+import emit_llvm_ops
+import emit_llvm_agg
+
+struct LlvmSignature {
+    result: LlvmType,
+    parameters: Vec[LlvmType],
+}
+
+fn llvm_function_parameters(signature: LlvmSignature, named: bool) -> i64 {
+    let parts = svec_new()
+    let mut i = 0
+    while i < signature.parameters.len() {
+        let ty = signature.parameters.index_get(i).ir
+        let _arg = svec_push(parts, ty ++ (if named { " %arg." ++ i64_text(i) } else { "" }))
+        i += 1
+    }
+    return parts
+}
+
+fn llvm_define(out: LlvmOutput, body: LlvmBody, name: String, result: String, parameters: i64,
+    signature: i64, linkage: String, attributes: String) {
+    let descriptor = result ++ "(" ++ llvm_join(signature, ", ") ++ ")"
+    if !llvm_reserve_symbol(out, name, descriptor) {
+        llvm_error(out, "duplicate LLVM definition of " ++ name)
+        return
+    }
+    llvm_line(out.definitions, "define " ++ linkage ++ result ++ " " ++ llvm_global(name) ++ "(" ++
+        llvm_join(parameters, ", ") ++ ")" ++ attributes ++ " {")
+    llvm_line(out.definitions, "entry:")
+    buf_push_str(out.definitions, llvm_take_buffer(body.entry))
+    buf_push_str(out.definitions, llvm_take_buffer(body.code))
+    llvm_line(out.definitions, "}")
+    llvm_line(out.definitions, "")
+}
+
+fn llvm_define_function(out: LlvmOutput, body: LlvmBody, name: String, signature: LlvmSignature,
+    linkage: String, attributes: String) {
+    llvm_define(out, body, name, signature.result.ir, llvm_function_parameters(signature, true),
+        llvm_function_parameters(signature, false), linkage, attributes)
+}
+
+fn llvm_return(body: LlvmBody, value: LlvmValue) {
+    let text = if value.ty.kind == LLVM_TY_VOID { "void" } else { llvm_typed(value) }
+    llvm_inst(body, "ret " ++ text)
+}
+
+fn llvm_call(body: LlvmBody, callee: String, signature: LlvmSignature, values: Vec[LlvmValue]) -> String {
+    let args = svec_new()
+    let mut i = 0
+    while i < values.len() {
+        let _argument = svec_push(args, llvm_typed(values.index_get(i)))
+        i += 1
+    }
+    return llvm_call_text(body, signature.result.ir, callee, args)
+}
+
+fn llvm_closure_entry(out: LlvmOutput, name: String, signature: LlvmSignature) -> String {
+    let wrapper = name ++ ".closure"
+    if sym_index_find(out.symbols, wrapper) >= 0 { return llvm_global(wrapper) }
+    let body = llvm_body(out)
+    let params = Vec[LlvmType].new()
+    let arguments = Vec[LlvmValue].new()
+    params.push(llvm_scalar(out.target, "ptr"))
+    let mut i = 0
+    while i < signature.parameters.len() {
+        let ty = signature.parameters.index_get(i)
+        params.push(ty)
+        arguments.push(LlvmValue { ty: ty, value: "%arg." ++ i64_text(i + 1) })
+        i += 1
+    }
+    let value = llvm_call(body, llvm_global(name), signature, arguments)
+    llvm_return(body, LlvmValue { ty: signature.result, value: value })
+    llvm_define_function(out, body, wrapper, LlvmSignature { result: signature.result, parameters: params }, "internal ", "")
+    return llvm_global(wrapper)
+}
+
+fn llvm_block_name(slot: i64) -> String { return "bb." ++ i64_text(slot) }
+
+struct LlvmEdge {
+    name: String,
+    target: i64,
+    values: Vec[LlvmValue],
+}
+
+struct LlvmPhi {
+    name: String,
+    ty: LlvmType,
+}
+
+fn llvm_edge_label(body: LlvmBody, edges: Vec[LlvmEdge], target: i64, values: Vec[LlvmValue]) -> String {
+    let name = llvm_fresh(body, "edge.")
+    edges.push(LlvmEdge { name: name, target: target, values: values })
+    return name
+}
+
+fn llvm_phi_incoming(edges: Vec[LlvmEdge], target: i64, index: i64) -> String {
+    let incoming = svec_new()
+    let mut i = 0
+    while i < edges.len() {
+        let edge = edges.index_get(i)
+        if edge.target == target {
+            let _arm = svec_push(incoming, "[ " ++ edge.values.index_get(index).value ++ ", %" ++ edge.name ++ " ]")
+        }
+        i += 1
+    }
+    return llvm_join(incoming, ", ")
+}
+
+fn llvm_phi_nodes(out: LlvmOutput, code: i64, edges: Vec[LlvmEdge], target: i64, params: Vec[LlvmPhi]) {
+    let mut i = 0
+    while i < params.len() {
+        let param = params.index_get(i)
+        let incoming = llvm_phi_incoming(edges, target, i)
+        if incoming == "" {
+            llvm_error(out, "LLVM block parameter has no incoming value in " ++ llvm_block_name(target))
+        } else {
+            llvm_line(code, "  " ++ param.name ++ " = phi " ++ param.ty.ir ++ " " ++ incoming)
+        }
+        i += 1
+    }
+}
+
+// LLVM phi predecessors are block identities. Distinct KIR edges into a single
+// block can carry different values even when their source block is the same.
+fn llvm_edge_blocks(body: LlvmBody, edges: Vec[LlvmEdge]) {
+    svec_set(body.location, 0, "")
+    let mut i = 0
+    while i < edges.len() {
+        let edge = edges.index_get(i)
+        llvm_label(body, edge.name)
+        llvm_br(body, llvm_block_name(edge.target))
+        i += 1
+    }
+}
+
+struct LlvmBlock {
+    slot: i64,
+    parameters: Vec[LlvmPhi],
+    code: i64,
+}
+
+fn llvm_buffer_block(body: LlvmBody, slot: i64, parameters: Vec[LlvmPhi]) -> LlvmBlock {
+    return LlvmBlock { slot: slot, parameters: parameters, code: body.code }
+}
+
+fn llvm_block_body(body: LlvmBody, slot: i64) -> LlvmBody {
+    let location = svec_new()
+    let _location = svec_push(location, "")
+    let label = Vec[String].new()
+    label.push(llvm_block_name(slot))
+    let cleanup = ivec_new()
+    let _cleanup = ivec_push(cleanup, -1)
+    return LlvmBody { out: body.out, entry: body.entry, code: buf_new(), counter: body.counter,
+        label: label, location: location, faults: Vec[LlvmFault].new(), pending_cleanup: cleanup }
+}
+
+fn llvm_finish_cfg(body: LlvmBody, entry: String, blocks: Vec[LlvmBlock], edges: Vec[LlvmEdge]) {
+    llvm_br(body, entry)
+    let mut i = 0
+    while i < blocks.len() {
+        let block = blocks.index_get(i)
+        llvm_label(body, llvm_block_name(block.slot))
+        llvm_phi_nodes(body.out, body.code, edges, block.slot, block.parameters)
+        buf_push_str(body.code, llvm_take_buffer(block.code))
+        i += 1
+    }
+    llvm_edge_blocks(body, edges)
+}
+
+fn llvm_invoke(body: LlvmBody, callee: String, result: LlvmType, arguments: Vec[LlvmValue],
+    normal: String, unwind: String) -> String {
+    let args = svec_new()
+    let mut i = 0
+    while i < arguments.len() {
+        let _arg = svec_push(args, llvm_typed(arguments.index_get(i)))
+        i += 1
+    }
+    let text = "invoke " ++ result.ir ++ " " ++ callee ++ "(" ++ llvm_join(args, ", ") ++
+        ") to label %" ++ normal ++ " unwind label %" ++ unwind
+    if result.kind == LLVM_TY_VOID {
+        llvm_inst(body, text)
+        return ""
+    }
+    return llvm_assign(body, text)
+}
+
+fn llvm_landingpad(body: LlvmBody, catches: i64) -> String {
+    let caught = llvm_assign(body, "landingpad { ptr, i32 } cleanup")
+    let mut i = 0
+    while i < svec_len(catches) {
+        llvm_line(body.code, "          catch ptr " ++ svec_get(catches, i))
+        i += 1
+    }
+    return caught
+}
+
+fn llvm_resume(body: LlvmBody, landingpad: String) {
+    llvm_inst(body, "resume { ptr, i32 } " ++ landingpad)
+}
+
+fn llvm_cleanup_call(body: LlvmBody, armed: String, destructor: String, values: Vec[LlvmValue]) {
+    let bit = llvm_scalar(body.out.target, "bool")
+    let call = llvm_fresh(body, "cleanup.run.")
+    let next = llvm_fresh(body, "cleanup.done.")
+    let live = llvm_load(body, bit, armed, 1)
+    llvm_cond_br(body, live, call, next)
+    llvm_label(body, call)
+    llvm_store(body, bit, "false", armed, 1)
+    let args = svec_new()
+    let mut i = 0
+    while i < values.len() {
+        let _arg = svec_push(args, llvm_typed(values.index_get(i)))
+        i += 1
+    }
+    let _call = llvm_call_text(body, "void", llvm_global(destructor), args)
+    llvm_br(body, next)
+    llvm_label(body, next)
+}
+
+fn llvm_runtime_cleanup_to(body: LlvmBody, top: LlvmValue, reason: i64) {
+    let args = Vec[LlvmValue].new()
+    args.push(top)
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "i32"), value: i64_text(reason) })
+    let _run = llvm_external_call(body, "cleanup_unwind_to", "void", args, true)
+}
+
+fn llvm_try_branch(body: LlvmBody, result: LlvmValue, success: String, error: String) {
+    let ok = llvm_extract(body, result.ty.ir, result.value, "0")
+    llvm_cond_br(body, ok, success, error)
+}
+
+struct LlvmForeignSignature {
+    semantic: LlvmSignature,
+    result: LlvmAbiValue,
+    arguments: Vec[LlvmAbiValue],
+}
+
+// Use the same classified signature at both the boundary definition and every
+// call site, including sret placement and SysV register exhaustion.
+fn llvm_foreign_signature(types: LlvmTypes, signature: LlvmSignature) -> LlvmForeignSignature {
+    let registers = llvm_abi_registers()
+    let result = llvm_classify(types, signature.result, true, registers)
+    let arguments = Vec[LlvmAbiValue].new()
+    let mut i = 0
+    while i < signature.parameters.len() {
+        arguments.push(llvm_classify(types, signature.parameters.index_get(i), false, registers))
+        i += 1
+    }
+    return LlvmForeignSignature { semantic: signature, result: result, arguments: arguments }
+}
+
+fn llvm_classify(types: LlvmTypes, ty: LlvmType, result: bool, registers: i64) -> LlvmAbiValue {
+    let target = types.out.target
+    if ty.kind == LLVM_TY_RECORD {
+        let mut i = 0
+        while i < types.records.len() {
+            let record = types.records.index_get(i)
+            if record.ty.ir == ty.ir {
+                return llvm_abi_record(target, record, types.records, types.arrays, result, registers)
+            }
+            i += 1
+        }
+    }
+    return llvm_abi_scalar(target, ty, result, ty.ir == "%kovar.text", registers)
+}
+
+fn llvm_foreign_sret(ty: LlvmType) -> String {
+    return "ptr sret(" ++ ty.ir ++ ") align " ++ i64_text(ty.align)
+}
+
+fn llvm_foreign_parameters(signature: LlvmForeignSignature, named: bool) -> i64 {
+    let params = svec_new()
+    let mut native = 0
+    if signature.result.indirect {
+        let _result = svec_push(params, llvm_foreign_sret(signature.semantic.result) ++ (if named { " %arg.0" } else { "" }))
+        native = 1
+    }
+    let mut i = 0
+    while i < signature.arguments.len() {
+        let plan = signature.arguments.index_get(i)
+        let semantic = signature.semantic.parameters.index_get(i)
+        let mut j = 0
+        while j < plan.pieces.len() {
+            let piece = plan.pieces.index_get(j)
+            let param = if plan.byval { "ptr byval(" ++ semantic.ir ++ ") align " ++ i64_text(semantic.align) }
+                else if plan.extension != "" { piece.ty.ir ++ " " ++ str_slice(plan.extension, 0, str_len(plan.extension) - 1) }
+                else { piece.ty.ir }
+            let _arg = svec_push(params, param ++ (if named { " %arg." ++ i64_text(native) } else { "" }))
+            native += 1
+            j += 1
+        }
+        i += 1
+    }
+    return params
+}
+
+fn llvm_foreign_result(signature: LlvmForeignSignature) -> String {
+    return signature.result.extension ++ llvm_abi_carrier(signature.result)
+}
+
+fn llvm_foreign_call(body: LlvmBody, symbol: String, signature: LlvmForeignSignature,
+    arguments: Vec[LlvmValue]) -> String {
+    llvm_declare(body.out, symbol, llvm_foreign_result(signature), llvm_foreign_parameters(signature, false), "")
+    return llvm_foreign_invoke(body, llvm_global(symbol), signature, arguments)
+}
+
+fn llvm_foreign_invoke(body: LlvmBody, callee: String, signature: LlvmForeignSignature,
+    arguments: Vec[LlvmValue]) -> String {
+    let operands = svec_new()
+    let mut result_slot = ""
+    if signature.result.indirect {
+        result_slot = llvm_alloca(body, signature.semantic.result)
+        let _result = svec_push(operands, llvm_foreign_sret(signature.semantic.result) ++ " " ++ result_slot)
+    }
+    let mut i = 0
+    while i < arguments.len() {
+        let argument = arguments.index_get(i)
+        let plan = signature.arguments.index_get(i)
+        let packed = llvm_abi_pack(body, argument, plan)
+        let mut j = 0
+        while j < packed.len() {
+            let _arg = svec_push(operands, llvm_abi_argument_text(packed.index_get(j), argument.ty, plan))
+            j += 1
+        }
+        i += 1
+    }
+    let result = llvm_call_text(body, llvm_foreign_result(signature), callee, operands)
+    if signature.result.indirect { return llvm_load(body, signature.semantic.result, result_slot, signature.semantic.result.align) }
+    if signature.semantic.result.kind == LLVM_TY_VOID { return "" }
+    return llvm_abi_unpack(body, signature.semantic.result, signature.result, llvm_abi_result_parts(body, result, signature.result))
+}
+
+fn llvm_foreign_entry(out: LlvmOutput, symbol: String, signature: LlvmForeignSignature) -> String {
+    let wrapper = ".kovar.cabi." ++ symbol
+    if sym_index_find(out.symbols, wrapper) >= 0 { return wrapper }
+    let body = llvm_body(out)
+    let semantic = signature.semantic
+    let args = Vec[LlvmValue].new()
+    let mut i = 0
+    while i < semantic.parameters.len() {
+        args.push(LlvmValue { ty: semantic.parameters.index_get(i), value: "%arg." ++ i64_text(i) })
+        i += 1
+    }
+    let value = llvm_foreign_call(body, symbol, signature, args)
+    llvm_return(body, LlvmValue { ty: semantic.result, value: value })
+    llvm_define_function(out, body, wrapper, semantic, "internal ", "")
+    return wrapper
+}
+
+fn llvm_foreign_return(body: LlvmBody, signature: LlvmForeignSignature, result: String) {
+    let ty = signature.semantic.result
+    let plan = signature.result
+    if plan.indirect {
+        llvm_store(body, ty, result, "%arg.0", ty.align)
+    }
+    if plan.indirect || plan.pieces.len() == 0 {
+        llvm_inst(body, "ret void")
+        return
+    }
+    if plan.c_string {
+        let ptr_ty = llvm_scalar(body.out.target, "ptr")
+        let values = Vec[LlvmValue].new()
+        values.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: ty, value: result }) })
+        let address = llvm_external_call(body, "str_value_address", "ptr", values, true)
+        llvm_inst(body, "ret ptr " ++ address)
+        return
+    }
+    let parts = llvm_abi_pack(body, LlvmValue { ty: ty, value: result }, plan)
+    let carrier = llvm_abi_carrier(plan)
+    if parts.len() == 1 {
+        llvm_inst(body, "ret " ++ llvm_typed(parts.index_get(0)))
+    } else {
+        let mut i = 0
+        let mut packed = "zeroinitializer"
+        while i < parts.len() {
+            packed = llvm_insert(body, carrier, packed, parts.index_get(i), i64_text(i))
+            i += 1
+        }
+        llvm_inst(body, "ret " ++ carrier ++ " " ++ packed)
+    }
+}
+
+fn llvm_foreign_export(out: LlvmOutput, exported: String, internal_name: String,
+    signature: LlvmForeignSignature, attributes: String) {
+    let body = llvm_body(out)
+    let args = Vec[LlvmValue].new()
+    let mut native = if signature.result.indirect { 1 } else { 0 }
+    let mut i = 0
+    while i < signature.arguments.len() {
+        let plan = signature.arguments.index_get(i)
+        let carrier = Vec[LlvmValue].new()
+        let mut j = 0
+        while j < plan.pieces.len() {
+            carrier.push(LlvmValue { ty: plan.pieces.index_get(j).ty, value: "%arg." ++ i64_text(native) })
+            native += 1
+            j += 1
+        }
+        let semantic = signature.semantic.parameters.index_get(i)
+        args.push(LlvmValue { ty: semantic, value: llvm_abi_unpack(body, semantic, plan, carrier) })
+        i += 1
+    }
+    let result = llvm_call(body, llvm_global(internal_name), signature.semantic, args)
+    llvm_foreign_return(body, signature, result)
+    llvm_define(out, body, exported, llvm_foreign_result(signature), llvm_foreign_parameters(signature, true),
+        llvm_foreign_parameters(signature, false), "", attributes)
+}
+
+fn llvm_output_text(out: LlvmOutput, source: String) -> String {
+    if svec_len(out.errors) != 0 { return "" }
+    let buffer = buf_new()
+    llvm_line(buffer, "source_filename = " ++ llvm_quote(source))
+    if out.target.abi != LLVM_ABI_SEED {
+        llvm_line(buffer, "target triple = " ++ llvm_quote(out.target.triple))
+        if out.target.data_layout != "" {
+            llvm_line(buffer, "target datalayout = " ++ llvm_quote(out.target.data_layout))
+        }
+    }
+    llvm_line(buffer, "")
+    llvm_line(buffer, llvm_text_declaration(out.target))
+    llvm_line(buffer, llvm_take_buffer(out.types))
+    llvm_line(buffer, llvm_take_buffer(out.globals))
+    llvm_line(buffer, llvm_take_buffer(out.declarations))
+    llvm_line(buffer, llvm_take_buffer(out.definitions))
+    buf_push_str(buffer, llvm_take_buffer(out.metadata))
+    return llvm_take_buffer(buffer)
+}
+
+fn llvm_seed_signature(out: LlvmOutput, name: String, signature: LlvmSignature, c_strings: bool) {
+    let result = signature.result.ir
+    let mut valid = llvm_seed_boundary_type(result) || (c_strings && result == "%kovar.text")
+    let mut i = 0
+    while i < signature.parameters.len() {
+        let ty = signature.parameters.index_get(i)
+        valid = valid && ty.kind != LLVM_TY_VOID &&
+            (llvm_seed_boundary_type(ty.ir) || (c_strings && ty.ir == "%kovar.text"))
+        i += 1
+    }
+    if !valid { llvm_error(out, "portable C boundary requires i64, ptr or void for " ++ name) }
+}

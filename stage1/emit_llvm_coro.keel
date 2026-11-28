@@ -1,0 +1,366 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import emit_llvm_types
+import emit_llvm_ops
+import emit_llvm_agg
+import emit_llvm_cfg
+
+const LLVM_WAIT_OK: i64 = 1
+const LLVM_WAIT_CANCELED: i64 = 2
+const LLVM_WAIT_TIMED_OUT: i64 = 3
+const LLVM_WAIT_CLOSED: i64 = 4
+const LLVM_WAIT_INIT_FAILED: i64 = 6
+const LLVM_SPAWN_OVERLOADED: i64 = 1
+
+fn llvm_runtime_words(body: LlvmBody, symbol: String, result: String, values: i64) -> String {
+    let word = llvm_scalar(body.out.target, "i64")
+    let args = Vec[LlvmValue].new()
+    let mut i = 0
+    while i < svec_len(values) {
+        args.push(LlvmValue { ty: word, value: svec_get(values, i) })
+        i += 1
+    }
+    return llvm_external_call(body, symbol, result, args, true)
+}
+
+fn llvm_heap_allocate(body: LlvmBody, bytes: i64) -> String {
+    let args = Vec[LlvmValue].new()
+    let size = llvm_scalar(body.out.target, "usize")
+    args.push(LlvmValue { ty: size, value: i64_text(llvm_max(1, bytes)) })
+    return llvm_external_call(body, "malloc", "ptr", args, false)
+}
+
+fn llvm_heap_free(body: LlvmBody, pointer: String) {
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "ptr"), value: pointer })
+    let _free = llvm_external_call(body, "free", "void", args, false)
+}
+
+fn llvm_fiber_call(body: LlvmBody, symbol: String, result: String, args: Vec[LlvmValue]) -> String {
+    return llvm_external_call(body, symbol, result, args, true)
+}
+
+fn llvm_spawn_call(body: LlvmBody, manager: LlvmValue, callback: String, environment: String,
+    scoped: bool, stackless: bool) -> String {
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    let args = Vec[LlvmValue].new()
+    if scoped {
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_cast(body, manager, ptr_ty) })
+    } else {
+        args.push(manager)
+    }
+    args.push(LlvmValue { ty: ptr_ty, value: callback })
+    args.push(LlvmValue { ty: ptr_ty, value: environment })
+    if scoped {
+        let result = llvm_fiber_call(body, "vscope_spawn", "i32", args)
+        return llvm_cast(body, LlvmValue { ty: llvm_scalar(body.out.target, "u32"), value: result },
+            llvm_scalar(body.out.target, "i64"))
+    }
+    return llvm_fiber_call(body, if stackless { "vthread_spawn_stackless" } else { "vthread_spawn_native" }, "i64", args)
+}
+
+fn llvm_spawn_trampoline(out: LlvmOutput, function: String, signature: LlvmSignature,
+    captures: LlvmRecord, scoped: bool) -> String {
+    let symbol = ".kovar.spawn." ++ function ++ (if scoped { ".scope" } else { "" })
+    if sym_index_find(out.symbols, symbol) >= 0 { return llvm_global(symbol) }
+    let body = llvm_body(out)
+    let ptr_ty = llvm_scalar(out.target, "ptr")
+    let result = llvm_scalar(out.target, if scoped { "i32" } else { "void" })
+    let params = Vec[LlvmType].new()
+    params.push(ptr_ty)
+    if scoped {
+        params.push(ptr_ty)
+        params.push(ptr_ty)
+    }
+    let environment = if scoped { "%arg.1" } else { "%arg.0" }
+    let values = Vec[LlvmValue].new()
+    let mut i = 0
+    while i < captures.fields.len() {
+        let field = captures.fields.index_get(i).ty
+        if field.kind != LLVM_TY_VOID {
+            let address = llvm_field_address(body, captures, environment, i)
+            values.push(LlvmValue { ty: field, value: llvm_load(body, field, address, ivec_get(captures.alignments, i)) })
+        }
+        i += 1
+    }
+    let _run = llvm_call(body, llvm_global(function), signature, values)
+    llvm_heap_free(body, environment)
+    llvm_return(body, LlvmValue { ty: result, value: "0" })
+    llvm_define_function(out, body, symbol, LlvmSignature { result: result, parameters: params }, "internal ", "")
+    return llvm_global(symbol)
+}
+
+fn llvm_spawn_capture(body: LlvmBody, manager: LlvmValue, function: String, signature: LlvmSignature,
+    values: Vec[LlvmValue], scoped: bool) -> String {
+    let fields = Vec[LlvmField].new()
+    let mut i = 0
+    while i < values.len() {
+        fields.push(LlvmField { ty: values.index_get(i).ty, alignment: 0 })
+        i += 1
+    }
+    let captures = llvm_record("", fields, false, 0, false)
+    let callback = llvm_spawn_trampoline(body.out, function, signature, captures, scoped)
+    let environment = llvm_heap_allocate(body, captures.ty.size)
+    let alloc = body.label.index_get(0)
+    let ready = llvm_fresh(body, "spawn.ready.")
+    let failed = llvm_fresh(body, "spawn.failed.")
+    let done = llvm_fresh(body, "spawn.done.")
+    let missing = llvm_binary_instruction(body, "icmp eq", "ptr", environment, "null")
+    llvm_cond_br(body, missing, done, ready)
+    llvm_label(body, ready)
+    i = 0
+    while i < values.len() {
+        let value = values.index_get(i)
+        if value.ty.kind != LLVM_TY_VOID {
+            let field = llvm_field_address(body, captures, environment, i)
+            llvm_store(body, value.ty, value.value, field, ivec_get(captures.alignments, i))
+        }
+        i += 1
+    }
+    let status = llvm_spawn_call(body, manager, callback, environment, scoped, false)
+    let admitted = llvm_binary_instruction(body, "icmp eq", "i64", status, "0")
+    llvm_cond_br(body, admitted, done, failed)
+    llvm_label(body, failed)
+    llvm_heap_free(body, environment)
+    llvm_br(body, done)
+    llvm_label(body, done)
+    return llvm_assign(body, "phi i64 [ " ++ i64_text(LLVM_SPAWN_OVERLOADED) ++ ", %" ++ alloc ++
+        " ], [ " ++ status ++ ", %" ++ ready ++ " ], [ " ++ status ++ ", %" ++ failed ++ " ]")
+}
+
+fn llvm_channel_bits(body: LlvmBody, bits: i64) -> LlvmType {
+    return llvm_scalar(body.out.target, "u" ++ i64_text(bits))
+}
+
+fn llvm_channel_pack(body: LlvmBody, value: LlvmValue) -> String {
+    let target = body.out.target
+    let word = llvm_scalar(target, "u64")
+    let ty = value.ty
+    if ty.size > 8 {
+        let pointer = llvm_heap_allocate(body, ty.size)
+        let invalid = llvm_binary_instruction(body, "icmp eq", "ptr", pointer, "null")
+        llvm_guard(body, invalid, 0, "cannot allocate channel payload")
+        llvm_store(body, ty, value.value, pointer, 1)
+        return llvm_cast(body, LlvmValue { ty: llvm_scalar(target, "ptr"), value: pointer }, word)
+    }
+    if ty.kind == LLVM_TY_PTR || ty.kind == LLVM_TY_INT {
+        let raw = LlvmType { ir: ty.ir, kind: ty.kind, bits: ty.bits, signed_int: false, size: ty.size, align: ty.align }
+        return llvm_cast(body, LlvmValue { ty: raw, value: value.value }, word)
+    }
+    if ty.kind == LLVM_TY_FLOAT {
+        let raw = llvm_channel_bits(body, ty.bits)
+        let bits = llvm_cast_instruction(body, "bitcast", ty.ir, value.value, raw.ir)
+        return llvm_cast(body, LlvmValue { ty: raw, value: bits }, word)
+    }
+    let slot = llvm_alloca(body, word)
+    llvm_store(body, word, "0", slot, word.align)
+    llvm_store(body, ty, value.value, slot, 1)
+    return llvm_load(body, word, slot, word.align)
+}
+
+fn llvm_channel_unpack(body: LlvmBody, slot: String, ty: LlvmType) -> String {
+    let word = LlvmValue { ty: llvm_scalar(body.out.target, "u64"), value: slot }
+    if ty.size > 8 {
+        let address = llvm_cast(body, word, llvm_scalar(body.out.target, "ptr"))
+        let value = llvm_load(body, ty, address, 1)
+        llvm_heap_free(body, address)
+        return value
+    }
+    if ty.kind == LLVM_TY_PTR || ty.kind == LLVM_TY_INT { return llvm_cast(body, word, ty) }
+    if ty.kind == LLVM_TY_FLOAT {
+        let raw = llvm_channel_bits(body, ty.bits)
+        return llvm_cast_instruction(body, "bitcast", raw.ir, llvm_cast(body, word, raw), ty.ir)
+    }
+    let address = llvm_spill(body, word)
+    return llvm_load(body, ty, address, 1)
+}
+
+fn llvm_channel_discard(body: LlvmBody, slot: String) {
+    let value = LlvmValue { ty: llvm_scalar(body.out.target, "u64"), value: slot }
+    llvm_heap_free(body, llvm_cast(body, value, llvm_scalar(body.out.target, "ptr")))
+}
+
+fn llvm_channel_try_send(body: LlvmBody, symbol: String, handle: String, value: LlvmValue) -> String {
+    let packed = llvm_channel_pack(body, value)
+    let args = svec_new()
+    let _channel = svec_push(args, handle)
+    let _value = svec_push(args, packed)
+    let status = llvm_runtime_words(body, symbol, "i64", args)
+    if value.ty.size > 8 {
+        let sent = llvm_binary_instruction(body, "icmp eq", "i64", status, i64_text(LLVM_WAIT_OK))
+        llvm_channel_discard(body, llvm_select_value(body, sent, "i64", "0", packed))
+    }
+    return status
+}
+
+const LLVM_SELECT_RECV: i64 = 0
+const LLVM_SELECT_SEND: i64 = 1
+const LLVM_SELECT_CANCEL: i64 = 3
+const LLVM_SELECT_DEADLINE: i64 = 4
+
+struct LlvmSelectArm {
+    kind: i64,
+    operand: String,
+    payload: LlvmValue,
+}
+
+struct LlvmSelectResult {
+    winner: String,
+    status: String,
+    value: String,
+}
+
+fn llvm_select_delay(body: LlvmBody, milliseconds: LlvmValue) -> String {
+    let wide = llvm_scalar(body.out.target, if milliseconds.ty.signed_int { "i128" } else { "u128" })
+    let delay = llvm_cast(body, milliseconds, wide)
+    let max_delay = "9223372036854"
+    let over = llvm_compare(body, "gt", wide, delay, max_delay)
+    let mut clamped = delay
+    if wide.signed_int {
+        let negative = llvm_compare(body, "lt", wide, delay, "0")
+        clamped = llvm_select_value(body, negative, wide.ir, "0", delay)
+    }
+    clamped = llvm_select_value(body, over, wide.ir, max_delay, clamped)
+    let scaled = llvm_cast(body, LlvmValue { ty: wide, value: clamped }, llvm_scalar(body.out.target, "i64"))
+    return llvm_binary_instruction(body, "mul", "i64", scaled, "1000000")
+}
+
+fn llvm_select_pack(body: LlvmBody, arms: Vec[LlvmSelectArm]) -> i64 {
+    let packed = svec_new()
+    let mut i = 0
+    while i < arms.len() {
+        let arm = arms.index_get(i)
+        let value = if arm.kind == LLVM_SELECT_SEND { llvm_channel_pack(body, arm.payload) } else { "0" }
+        let _value = svec_push(packed, value)
+        i += 1
+    }
+    return packed
+}
+
+fn llvm_select_discard_sends(body: LlvmBody, arms: Vec[LlvmSelectArm], packed: i64, result: LlvmSelectResult) {
+    let ok = llvm_binary_instruction(body, "icmp eq", "i64", result.status, i64_text(LLVM_WAIT_OK))
+    let mut i = 0
+    while i < arms.len() {
+        let arm = arms.index_get(i)
+        if arm.kind == LLVM_SELECT_SEND && arm.payload.ty.size > 8 {
+            let selected = llvm_binary_instruction(body, "icmp eq", "i64", result.winner, i64_text(i))
+            let sent = llvm_binary_instruction(body, "and", "i1", ok, selected)
+            let discard = llvm_select_value(body, sent, "i64", "0", svec_get(packed, i))
+            llvm_channel_discard(body, discard)
+        }
+        i += 1
+    }
+}
+
+fn llvm_select_inline(body: LlvmBody, arms: Vec[LlvmSelectArm], packed: i64) -> LlvmSelectResult {
+    let word = llvm_scalar(body.out.target, "i64")
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    let entry = llvm_storage("{ i64, i64, i64 }", 24, 8)
+    let table_ty = llvm_array_type(entry, arms.len())
+    let table = llvm_alloca(body, table_ty)
+    let status_ptr = llvm_alloca(body, word)
+    let value_ptr = llvm_alloca(body, word)
+    llvm_store(body, word, i64_text(LLVM_WAIT_INIT_FAILED), status_ptr, 8)
+    llvm_store(body, word, "0", value_ptr, 8)
+    let mut i = 0
+    while i < arms.len() {
+        let arm = arms.index_get(i)
+        let operand = if arm.kind == LLVM_SELECT_CANCEL { "0" } else { arm.operand }
+        let mut row = llvm_insert(body, entry.ir, "zeroinitializer", LlvmValue { ty: word, value: i64_text(arm.kind) }, "0")
+        row = llvm_insert(body, entry.ir, row, LlvmValue { ty: word, value: operand }, "1")
+        row = llvm_insert(body, entry.ir, row, LlvmValue { ty: word, value: svec_get(packed, i) }, "2")
+        let address = llvm_assign(body, "getelementptr inbounds " ++ table_ty.ir ++ ", ptr " ++ table ++
+            ", i32 0, i32 " ++ i64_text(i))
+        llvm_store(body, entry, row, address, 8)
+        i += 1
+    }
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: ptr_ty, value: table })
+    args.push(LlvmValue { ty: word, value: i64_text(arms.len()) })
+    args.push(LlvmValue { ty: ptr_ty, value: value_ptr })
+    args.push(LlvmValue { ty: ptr_ty, value: status_ptr })
+    let winner = llvm_fiber_call(body, "abi_select_wait_inline_ex", "i64", args)
+    return LlvmSelectResult { winner: winner, status: llvm_load(body, word, status_ptr, 8),
+        value: llvm_load(body, word, value_ptr, 8) }
+}
+
+fn llvm_select_dynamic(body: LlvmBody, arms: Vec[LlvmSelectArm], packed: i64, handle: String) -> LlvmSelectResult {
+    let mut i = 0
+    while i < arms.len() {
+        let arm = arms.index_get(i)
+        let args = svec_new()
+        let _select = svec_push(args, handle)
+        let _index = svec_push(args, i64_text(i))
+        if arm.kind != LLVM_SELECT_CANCEL {
+            let _operand = svec_push(args, arm.operand)
+        }
+        if arm.kind == LLVM_SELECT_SEND {
+            let _payload = svec_push(args, svec_get(packed, i))
+        }
+        let suffix = if arm.kind == LLVM_SELECT_RECV { "recv" } else if arm.kind == LLVM_SELECT_SEND { "send" }
+            else if arm.kind == LLVM_SELECT_DEADLINE { "tick" } else { "canceled" }
+        let _set = llvm_runtime_words(body, "abi_select_set_" ++ suffix, "void", args)
+        i += 1
+    }
+    let args = svec_new()
+    let _handle = svec_push(args, handle)
+    let winner = llvm_runtime_words(body, "abi_select_wait", "i64", args)
+    let status = llvm_runtime_words(body, "abi_select_status", "i64", args)
+    let value = llvm_runtime_words(body, "abi_select_value", "i64", args)
+    let _destroy = llvm_runtime_words(body, "abi_select_destroy", "void", args)
+    return LlvmSelectResult { winner: winner, status: status, value: value }
+}
+
+fn llvm_select_wait(body: LlvmBody, arms: Vec[LlvmSelectArm]) -> LlvmSelectResult {
+    let inline_arms = arms.len() > 0 && arms.len() <= 16
+    let mut handle = ""
+    if !inline_arms {
+        let args = svec_new()
+        let _count = svec_push(args, i64_text(arms.len()))
+        handle = llvm_runtime_words(body, "abi_select_create", "i64", args)
+        let failed = llvm_binary_instruction(body, "icmp eq", "i64", handle, "0")
+        llvm_guard(body, failed, 0, "cannot allocate select")
+    }
+    let packed = llvm_select_pack(body, arms)
+    let result = if inline_arms { llvm_select_inline(body, arms, packed) }
+        else { llvm_select_dynamic(body, arms, packed, handle) }
+    llvm_select_discard_sends(body, arms, packed, result)
+    return result
+}
+
+fn llvm_select_receive(body: LlvmBody, selected: LlvmSelectResult, result: LlvmType, payload: LlvmType,
+    error: LlvmTagged, canceled: i64, timed_out: i64, closed: i64, other: i64) -> String {
+    let success = llvm_fresh(body, "recv.ok.")
+    let failure = llvm_fresh(body, "recv.err.")
+    let done = llvm_fresh(body, "recv.done.")
+    let ok = llvm_binary_instruction(body, "icmp eq", "i64", selected.status, i64_text(LLVM_WAIT_OK))
+    llvm_cond_br(body, ok, success, failure)
+    llvm_label(body, success)
+    let value = llvm_channel_unpack(body, selected.value, payload)
+    let good = llvm_wrap(body, result, 1, LlvmValue { ty: payload, value: value }, false)
+    llvm_br(body, done)
+    llvm_label(body, failure)
+    let tag_ty = error.record.fields.index_get(0).ty
+    let statuses = ivec_new()
+    let tags = ivec_new()
+    let _cancel = ivec_push(statuses, LLVM_WAIT_CANCELED)
+    let _timeout = ivec_push(statuses, LLVM_WAIT_TIMED_OUT)
+    let _closed = ivec_push(statuses, LLVM_WAIT_CLOSED)
+    let _tag_cancel = ivec_push(tags, canceled)
+    let _tag_timeout = ivec_push(tags, timed_out)
+    let _tag_closed = ivec_push(tags, closed)
+    let mut tag = i64_text(other)
+    let mut i = 0
+    while i < ivec_len(statuses) {
+        let matches = llvm_binary_instruction(body, "icmp eq", "i64", selected.status, i64_text(ivec_get(statuses, i)))
+        tag = llvm_select_value(body, matches, tag_ty.ir, i64_text(ivec_get(tags, i)), tag)
+        i += 1
+    }
+    let error_value = llvm_insert(body, error.record.ty.ir, "zeroinitializer", LlvmValue { ty: tag_ty, value: tag }, "0")
+    let bad = llvm_wrap(body, result, 2, LlvmValue { ty: error.record.ty, value: error_value }, false)
+    llvm_br(body, done)
+    llvm_label(body, done)
+    return llvm_assign(body, "phi " ++ result.ir ++ " [ " ++ good ++ ", %" ++ success ++ " ], [ " ++ bad ++ ", %" ++ failure ++ " ]")
+}
