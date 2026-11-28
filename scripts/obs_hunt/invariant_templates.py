@@ -130,6 +130,17 @@ def _is_live(value):
     return value is True or (isinstance(value, int) and value != 0)
 
 
+def _normalize_candidate_scalars(values):
+    """Normalize observable booleans to the Int encoding used by VCV1 goals."""
+    normalized = {}
+    for name, value in values.items():
+        if type(value) is bool:
+            value = int(value)
+        if type(value) is int:
+            normalized[name] = value
+    return normalized
+
+
 def _select_occupancy(generation_names, occupancy_names):
     for generation in generation_names:
         prefix = generation.lower().split("_", 1)[0]
@@ -709,8 +720,7 @@ class DynamicInvariantMiner:
             {
                 "status": sample.get("status", "Ok"),
                 **{
-                    section: {name: value for name, value in sample.get(section, {}).items()
-                              if type(value) is int}
+                    section: _normalize_candidate_scalars(sample.get(section, {}))
                     for section in ("in", "out")
                 },
             }

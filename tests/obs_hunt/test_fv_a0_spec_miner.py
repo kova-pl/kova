@@ -15,6 +15,18 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PRELUDE = REPO_ROOT / "std" / "verify" / "keel_prelude.mlw"
 
 
+def _int_constants(expr):
+    if not isinstance(expr, list):
+        return []
+    if expr and expr[0] == "int":
+        return [int(expr[1])]
+    return [
+        value
+        for item in expr[1:]
+        for value in _int_constants(item)
+    ]
+
+
 class PreludeSlotMapSpecTests(unittest.TestCase):
     def test_slotmap_retirement_and_frame_spec(self):
         prelude = PRELUDE.read_text(encoding="utf-8")
@@ -136,6 +148,38 @@ class InvariantTemplateRegressionTests(unittest.TestCase):
             {"handle_gen": 1, "slot_gen": 9, "slot_occupied": 1}, {}))
         self.assertTrue(t10.check_fn(
             {"handle_gen": 9, "slot_gen": 9, "slot_occupied": 1}, {}))
+
+    def test_t10_boolean_occupancy_survives_candidate_mining(self):
+        fields = [
+            FieldSpec("handle_gen", SemanticDim.HANDLE_GEN, "in"),
+            FieldSpec("slot_gen", SemanticDim.HANDLE_GEN, "in"),
+            FieldSpec("slot_occupied", SemanticDim.QUOTA_COUNT, "in"),
+        ]
+        samples = [
+            {"in": {"handle_gen": 7, "slot_gen": 7, "slot_occupied": True}, "out": {}},
+            {"in": {"handle_gen": 8, "slot_gen": 8, "slot_occupied": True}, "out": {}},
+            {"in": {"handle_gen": 6, "slot_gen": 9, "slot_occupied": False}, "out": {}},
+            {"in": {"handle_gen": 9, "slot_gen": 6, "slot_occupied": False}, "out": {}},
+        ]
+
+        candidates = DynamicInvariantMiner(min_support=4).mine_candidates(
+            fields,
+            samples,
+            build_id="bool-occupancy",
+            event_ids=["a", "b", "c", "d"],
+        )
+
+        t10 = next(
+            candidate
+            for candidate in candidates
+            if candidate["id"].startswith("candidate:handle_gen_match")
+        )
+        self.assertEqual(
+            t10["goal"][1],
+            ["eq", ["v", "in.slot_occupied"], ["int", "0"]],
+        )
+        occupancy_values = set(_int_constants(t10["premises"][0]["expr"]))
+        self.assertTrue({0, 1}.issubset(occupancy_values))
 
 
 if __name__ == "__main__":
