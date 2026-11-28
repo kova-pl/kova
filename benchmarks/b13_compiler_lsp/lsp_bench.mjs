@@ -381,10 +381,10 @@ async function verifyWorkspaceCoverage(client, workspace, timeoutMs) {
             {query: probe.declaration},
             timeoutMs,
         );
-        assert.equal(matches.length, 1,
+        const declarations = matches.filter((symbol) => symbol.name === probe.declaration);
+        assert.equal(declarations.length, 1,
             `workspace/symbol omitted ${probe.declaration} from ${probe.packageName}: ${JSON.stringify(matches)}`);
-        const symbol = matches[0];
-        assert.equal(symbol.name, probe.declaration);
+        const symbol = declarations[0];
         assert.equal(
             canonicalUriPath(symbol.location?.uri, `${probe.packageName} coverage symbol`),
             fs.realpathSync(probe.file),
