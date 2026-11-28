@@ -12,6 +12,7 @@ import std.compress.gzip.{GzipError, GzipHeader, GzipLimits, decode, encode_stor
     read_header,
 }
 import std.encoding.{ByteString}
+import std.mem.{ArenaMgr}
 
 pub const MAX_WINDOW_BYTES: i64 = 32768
 
@@ -171,11 +172,38 @@ fn bounded_gzip_append_range(
     return Ok(void)
 }
 
-fn bounded_gzip_owned_copy(source: ByteBuffer) -> Result[ByteBuffer, BoundedError] {
-    let copy = source.slice_owned(0, source.len()) catch |_| {
-        return Err(BoundedError.AllocationFailed)
+fn bounded_gzip_copy_output(source: ByteBuffer) -> Result[ByteBuffer, GzipError] {
+    let output = source.slice_owned(0, source.len()) catch |_| {
+        return Err(GzipError.AllocationFailed)
     }
-    return Ok(copy)
+    return Ok(output)
+}
+
+// The codec allocates in the active scope. Give each call a private arena
+// that is destroyed after the copy. The wire size preflight and decoder quota
+// bound output independently of scratch space used by buffer growth.
+fn bounded_gzip_encode_owned(data: ByteString, limits: GzipLimits)
+-> Result[ByteBuffer, GzipError] {
+    let scratch = ArenaMgr.try_create(9223372036854775807) orelse {
+        return Err(GzipError.AllocationFailed)
+    }
+    defer scratch.destroy()
+    with (mem: scratch) {
+        let encoded = try encode_stored(data, GzipHeader.new(), limits)
+        return bounded_gzip_copy_output(encoded)
+    }
+}
+
+fn bounded_gzip_decode_owned(data: ByteString, limits: GzipLimits)
+-> Result[ByteBuffer, GzipError] {
+    let scratch = ArenaMgr.try_create(9223372036854775807) orelse {
+        return Err(GzipError.AllocationFailed)
+    }
+    defer scratch.destroy()
+    with (mem: scratch) {
+        let decoded = try decode(data, limits)
+        return bounded_gzip_copy_output(decoded)
+    }
 }
 
 fn bounded_gzip_stored_wire_size(payload_bytes: i64)
@@ -419,9 +447,8 @@ impl GzipWriter {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
         let input = self.input
-        let encoded = encode_stored(
+        let encoded = bounded_gzip_encode_owned(
             ByteString.from_bytes(input),
-            GzipHeader.new(),
             bounded_gzip_wire_limits(self.limits, self.limits.max_expanded_bytes),
         ) catch |error| {
             return Err(self.fail(bounded_gzip_map_error(error)))
@@ -430,17 +457,12 @@ impl GzipWriter {
             encoded.destroy()
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
-        let owned = bounded_gzip_owned_copy(encoded) catch |error| {
-            encoded.destroy()
-            return Err(self.fail(error))
-        }
-        encoded.destroy()
         input.destroy()
         self.input_released = true
         let previous_output = self.output
         previous_output.destroy()
-        self.output = owned
-        self.compressed = owned.len()
+        self.output = encoded
+        self.compressed = encoded.len()
         self.output_cursor = 0
         self.state = GZIP_STATE_FINISHED
         return Ok(void)
@@ -654,7 +676,7 @@ impl GzipReader {
         let scan = bounded_gzip_scan(source, self.limits, self.policy) catch |error| {
             return Err(self.fail(error))
         }
-        let decoded = decode(
+        let decoded = bounded_gzip_decode_owned(
             source,
             bounded_gzip_wire_limits(self.limits, ceiling),
         ) catch |error| {
@@ -663,19 +685,14 @@ impl GzipReader {
             }
             return Err(self.fail(bounded_gzip_map_error(error)))
         }
-        let owned = bounded_gzip_owned_copy(decoded) catch |error| {
-            decoded.destroy()
-            return Err(self.fail(error))
-        }
-        decoded.destroy()
-        self.expanded = owned.len()
+        self.expanded = decoded.len()
         self.members = scan.members
         let input = self.input
         input.destroy()
         self.input_released = true
         let previous_output = self.output
         previous_output.destroy()
-        self.output = owned
+        self.output = decoded
         self.output_cursor = 0
         self.state = GZIP_STATE_FINISHED
         return Ok(void)
