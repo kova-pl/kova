@@ -1,8 +1,8 @@
 package tests.dwu.d005
 
 import std.bytes.{ByteBuffer}
-import std.compress.deflate.{DeflateErr, decode_hex_bounded, encode_stored,
-    encode_stored_chunked, encode_stored_hex,
+import std.compress.deflate.{DeflateErr, decode_hex_bounded, encode_fixed,
+    encode_fixed_hex, encode_stored, encode_stored_chunked, encode_stored_hex,
 }
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 
@@ -31,6 +31,10 @@ fn decode_error(encoded: String, max_output: i64) -> i64 {
         Err(DeflateErr.InvalidStoredLength) => 2,
         Err(DeflateErr.OutputLimitExceeded) => 3,
         Err(DeflateErr.TrailingData) => 4,
+        Err(DeflateErr.InvalidDistance) => 5,
+        Err(DeflateErr.ReservedBlockType) => 6,
+        Err(DeflateErr.InvalidHuffmanTree) => 7,
+        Err(DeflateErr.InvalidCode) => 8,
         Err(_) => 99,
     }
 }
@@ -67,4 +71,35 @@ test "stored multi-block BFINAL" {
     let hex = bytes_hex(ByteString.from_bytes(encoded))
     assert_eq(decoded_hex(hex), "6162636465666768")
     assert_eq(decode_error(hex ++ "00", 8), 4)
+}
+
+fn encoded_fixed_hex(input: ByteString) -> String {
+    let output = encode_fixed(input) catch |_| { return "" }
+    defer output.destroy()
+    return bytes_hex(ByteString.from_bytes(output))
+}
+
+test "fixed RFC vectors and LZ round trip" {
+    assert_eq(decoded_hex("0300"), "")
+    assert_eq(decoded_hex("cb48cdc9c90700"), "68656c6c6f")
+    assert_eq(decoded_hex("4b4c4a4e444500"), "616263616263616263616263616263616263")
+    let mut run_hex = ""
+    while run_hex.len < 200 {
+        run_hex = run_hex ++ "61"
+    }
+    assert_eq(decoded_hex("4b4ca43d0000"), run_hex)
+    assert_eq(decoded_hex("73494dcb492c495548cbac484d5148cac94fce56284b4d2ec92f0200"),
+        "4465666c61746520666978656420626c6f636b20766563746f72")
+    assert_eq(encoded_fixed_hex(ByteString.from_str("")), "0300")
+    let phrase = ByteString.from_str("abcabcabcabcabcabcabcabc")
+    let encoded = encoded_fixed_hex(phrase)
+    assert_eq(decoded_hex(encoded), "616263616263616263616263616263616263616263616263")
+    let binary = hex_decode("0001020300ff") catch |_| { return }
+    let binary_encoded = encoded_fixed_hex(binary)
+    assert_eq(decoded_hex(binary_encoded), "0001020300ff")
+}
+
+test "fixed malformed and bounded" {
+    assert_eq(decode_error("cb48cdc9c9", 16), 1)
+    assert_eq(decode_error("cb48cdc9c90700", 4), 3)
 }
