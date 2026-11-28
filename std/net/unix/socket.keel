@@ -51,7 +51,8 @@ const PROC_FD_DIRECTORY: String = "/proc/thread-self/fd"
 const PROC_SUPER_MAGIC: i64 = 0x9fa0
 @cfg(target_os: "macos")
 const BIND_RESULT_MAP_FLAGS: i32 = 0x1001 // MAP_ANON | MAP_SHARED
-@cfg(target_os: "macos")
+@cfg(target_os: "linux")
+const BIND_RESULT_MAP_FLAGS: i32 = 0x21 // MAP_ANONYMOUS | MAP_SHARED
 const BIND_RESULT_PROTECTION: i32 = 3 // PROT_READ | PROT_WRITE
 const STAGING_MODE: u32 = 448 // 0700
 const STAGED_SOCKET: String = "s"
@@ -99,10 +100,6 @@ extern "c" fn fork() -> i32
 extern "c" fn fchdir(directory: i32) -> i32
 extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
 extern "c" fn _exit(status: i32) -> void
-extern "c" fn read(fd: i32, buffer: i64, length: usize) -> i64
-extern "c" fn write(fd: i32, buffer: i64, length: usize) -> i64
-
-@cfg(target_os: "macos")
 extern "c" fn mmap(
     address: i64,
     length: usize,
@@ -111,12 +108,10 @@ extern "c" fn mmap(
     fd: i32,
     offset: i64,
 ) -> i64
-@cfg(target_os: "macos")
 extern "c" fn munmap(address: i64, length: usize) -> i32
+
 @cfg(target_os: "macos")
 extern "c" fn __error() -> i64
-@cfg(target_os: "linux")
-extern "c" fn pipe2(descriptors: i64, flags: i32) -> i32
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> i64
 @cfg(target_os: "linux")
@@ -809,118 +804,38 @@ fn unix_has_proc_fd_directory() -> bool {
 @cfg(target_os: "linux")
 fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     if !unix_has_proc_fd_directory() {
-        return unix_bind_staged_relative(fd, directory)
+        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
     }
     let short_path = PROC_FD_DIRECTORY ++ "/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
     unix_bind_address(fd, try unix_sockaddr_text(short_path, 2)) catch |error| {
         if error != UnixError.NotFound && error != UnixError.PermissionDenied {
             return Err(error)
         }
-        return unix_bind_staged_relative(fd, directory)
+        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
     }
     return Ok(void)
 }
 
-@cfg(target_os: "linux")
-fn unix_bind_pipe(descriptors: i64) -> Result[void, UnixError] {
-    if unsafe { pipe2(descriptors, O_CLOEXEC_FLAG) } != 0 {
-        return Err(unix_last_error())
-    }
-    return Ok(void)
-}
-
-fn unix_wait_bind_helper(child: i32) -> Result[void, UnixError] {
-    while unsafe { waitpid(child, 0, 0) } < 0 {
-        let errno = unix_os_errno()
-        if errno == ECHILD {
-            break
-        }
-        if errno != EINTR {
-            return Err(unix_os_error(errno))
-        }
-    }
-    return Ok(void)
-}
-
-@cfg(target_os: "linux")
-fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError] {
+fn unix_bind_staged_relative(fd: i32, directory: i32, map_flags: i32) -> Result[void, UnixError] {
     let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
     defer { unsafe { free(address.address) } }
-    let buffer = unsafe { malloc(8) }
-    if buffer == 0 {
-        return Err(UnixError.OutOfMemory)
-    }
-    defer { unsafe { free(buffer) } }
-    try unix_bind_pipe(buffer)
-    let reader = unsafe { ptr_load[i32](buffer, 0) }
-    let writer = unsafe { ptr_load[i32](buffer, 1) }
-    defer { unix_close_fd(reader) }
-
-    // The child shares the socket with the parent and changes only its own cwd.
-    // Use async-signal-safe calls until _exit and report errno independently of reaping.
-    let child = unsafe { fork() }
-    if child < 0 {
-        let error = unix_last_error()
-        unix_close_fd(writer)
-        return Err(error)
-    }
-    if child == 0 {
-        unsafe {
-            let _closed = close(reader)
-            let mut errno: i32 = 0
-            if fchdir(directory) != 0 || bind(fd, address.address, address.length as u32) != 0 {
-                errno = unix_os_errno() as i32
-            }
-            ptr_store[i32](buffer, 0, errno)
-            // A blocking four-byte pipe write fits within PIPE_BUF.
-            let mut sent = write(writer, buffer, 4 as usize)
-            while sent < 0 && unix_os_errno() == EINTR {
-                sent = write(writer, buffer, 4 as usize)
-            }
-            _exit(if sent == 4 { 0 } else { 1 })
-        }
-    }
-    unix_close_fd(writer)
-    let mut received = unsafe { read(reader, buffer, 4 as usize) }
-    while received < 0 && unix_os_errno() == EINTR {
-        received = unsafe { read(reader, buffer, 4 as usize) }
-    }
-    let read_errno = if received < 0 { unix_os_errno() } else { 0 }
-
-    try unix_wait_bind_helper(child)
-    if received < 0 {
-        return Err(unix_os_error(read_errno))
-    }
-    if received != 4 {
-        return Err(UnixError.IoFailed)
-    }
-    let errno = unsafe { ptr_load[i32](buffer, 0) }
-    if errno != 0 {
-        return Err(unix_os_error(errno as i64))
-    }
-    return Ok(void)
-}
-
-@cfg(target_os: "macos")
-fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
-    let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
-    defer { unsafe { free(address.address) } }
+    let result_size = 4 as usize
     let result = unsafe { mmap(
         0,
-        4 as usize,
+        result_size,
         BIND_RESULT_PROTECTION,
-        BIND_RESULT_MAP_FLAGS,
+        map_flags,
         -1,
         0,
     ) }
     if result == -1 {
         return Err(unix_last_error())
     }
-    defer { let _unmapped = unsafe { munmap(result, 4 as usize) } }
+    defer { let _unmapped = unsafe { munmap(result, result_size) } }
     unsafe { ptr_store[i32](result, 0, -1) }
 
-    // The child changes only its own cwd and reports through shared memory.
-    // The result remains available if the child has already been reaped.
+    // Use async-signal-safe calls until _exit. The child changes only its own cwd.
+    // Shared memory preserves errno even if SIGCHLD auto-reaps the child.
     let child = unsafe { fork() }
     if child < 0 {
         return Err(unix_last_error())
@@ -935,7 +850,15 @@ fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
             _exit(0)
         }
     }
-    try unix_wait_bind_helper(child)
+    while unsafe { waitpid(child, 0, 0) } < 0 {
+        let errno = unix_os_errno()
+        if errno == ECHILD {
+            break
+        }
+        if errno != EINTR {
+            return Err(unix_os_error(errno))
+        }
+    }
     let errno = unsafe { ptr_load[i32](result, 0) }
     if errno < 0 {
         return Err(UnixError.IoFailed)
@@ -944,6 +867,11 @@ fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
         return Err(unix_os_error(errno as i64))
     }
     return Ok(void)
+}
+
+@cfg(target_os: "macos")
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
+    return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
 }
 
 @cfg(target_os: "windows")
