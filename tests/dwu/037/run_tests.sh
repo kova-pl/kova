@@ -36,8 +36,15 @@ trap cleanup EXIT
 cd "$root"
 "$compiler" fmt --check \
     "$root/std/fs/capability/capability.keel" \
-    "$here/main.keel"
+    "$here/main.keel" \
+    "$here/read_dir_copy.keel"
 "$compiler" check "$here/main.keel"
+if "$compiler" check "$here/read_dir_copy.keel" >"$scratch/read-dir-copy.log" 2>&1 ||
+    ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `snapshot`' "$scratch/read-dir-copy.log"; then
+    cat "$scratch/read-dir-copy.log" >&2
+    printf 'expected the compiler to reject copying ReadDir\n' >&2
+    exit 1
+fi
 TMPDIR="$scratch" "$compiler" run "$here/main.keel" >"$scratch/stdout"
 cat "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"

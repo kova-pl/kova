@@ -281,9 +281,43 @@ impl Dir {
     }
 }
 
+// Backends build a snapshot here, then transfer its storage with finish().
+@unique
+pub struct ReadDirBuilder {
+    entries: Vec[DirEntry],
+}
+
+impl ReadDirBuilder {
+    pub fn create() -> Result[ReadDirBuilder, FsError] {
+        let entries = match Vec[DirEntry].try_owned_with_capacity(0) {
+            Some(value) => value,
+            None => { return Err(FsError.LimitExceeded) },
+        }
+        return Ok(ReadDirBuilder { entries: entries })
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn push(mut self, entry: DirEntry) -> void {
+        self.entries.push(entry)
+    }
+
+    pub fn finish(move self) -> ReadDir {
+        let ReadDirBuilder { entries: entries } = move self
+        return ReadDir { entries: entries, cursor: 0, closed: false }
+    }
+
+    pub fn destroy(move self) -> void {
+        self.entries.destroy()
+    }
+}
+
 // A bounded directory snapshot. Backends reject snapshots over `max_entries`
 // with `LimitExceeded`; tests and deterministic backends may return entries in
 // any stable order.
+@unique
 pub struct ReadDir {
     entries: Vec[DirEntry],
     cursor: i64,
@@ -291,10 +325,6 @@ pub struct ReadDir {
 }
 
 impl ReadDir {
-    pub fn create(entries: Vec[DirEntry]) -> ReadDir {
-        return ReadDir { entries: entries, cursor: 0, closed: false }
-    }
-
     pub fn next(mut self) -> Result[Option[DirEntry], FsError] {
         if self.closed {
             return Err(FsError.Closed)
@@ -323,13 +353,16 @@ impl ReadDir {
             return Ok(void)
         }
         self.closed = true
-        self.cursor = self.entries.len()
-        self.entries.destroy()
+        let entries = self.entries
+        entries.destroy()
         return Ok(void)
     }
 
-    pub fn destroy(mut self) -> void {
-        self.close() catch |_| {}
+    pub fn destroy(move self) -> void {
+        let ReadDir { entries: entries, closed: closed,..} = move self
+        if !closed {
+            entries.destroy()
+        }
     }
 }
 
@@ -344,7 +377,7 @@ pub trait Fs {
     fn open_dir(self, path: PathView) -> Result[Dir, FsError]
 
     // `max_entries` bounds the snapshot. The returned iterator owns its
-    // entries and must be closed or destroyed.
+    // entries. Closing releases the snapshot; destroy consumes the iterator.
     fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError]
 
     // Metadata follows symlinks only when requested and only when the backend

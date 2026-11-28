@@ -37,7 +37,9 @@ resolve links or establish confinement.
 
 `ReadDir.next` yields at most the snapshot bound supplied to `read_dir`.
 Backends return `FsError.LimitExceeded` instead of silently truncating an
-oversized directory. `ReadDir.close` is idempotent.
+oversized directory. `ReadDirBuilder.finish` transfers the snapshot to a
+move-only `ReadDir`. `ReadDir.close` releases the entries and is idempotent.
+Call `ReadDir.destroy` to consume the iterator, whether it is open or closed.
 
 Positional I/O never changes a shared file cursor. `read_at` returns a newly
 owned `ByteBuffer` limited by the explicit `max_bytes`; `write_at` writes all
