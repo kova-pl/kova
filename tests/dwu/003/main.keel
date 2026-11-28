@@ -59,6 +59,20 @@ fn assert_buf(actual: PathBuf, expected: String) -> void {
     assert_eq(actual.as_str(), expected)
 }
 
+fn assert_some_buf(actual: Option[PathBuf], expected: String, label: String) -> void {
+    match actual {
+        Some(value) => assert_eq(value.as_str(), expected),
+        None => assert_msg(false, label),
+    }
+}
+
+fn assert_no_buf(actual: Option[PathBuf], label: String) -> void {
+    match actual {
+        Some(_) => assert_msg(false, label),
+        None => {},
+    }
+}
+
 fn main() -> i64 {
     assert_eq(PathView.posix("").as_str(), "")
     assert_eq(component_text(PathView.posix("")), "")
@@ -75,6 +89,28 @@ fn main() -> i64 {
     assert_eq(component_text(verbatim_drive), "Prefix(\\\\?\\C:)|RootDir|Normal(x)")
     assert_eq(component_text(PathView.windows("\\\\.\\COM1")), "Prefix(\\\\.\\COM1)")
     assert_eq(PathView.windows("a\\b").style(), PathStyle.Windows)
+    let lower_drive = PathView.windows("c:/x")
+    assert_eq(component_text(lower_drive), "Prefix(C:)|RootDir|Normal(x)")
+    let slash_unc = PathView.windows("//server/share/x")
+    assert_eq(component_text(slash_unc), "Prefix(\\\\server\\share)|RootDir|Normal(x)")
+    let generic_verbatim = PathView.windows("\\\\?\\cache")
+    assert_eq(component_text(generic_verbatim), "Prefix(\\\\?\\cache)")
+    let malformed_unc = PathView.windows("\\\\server")
+    assert_eq(component_text(malformed_unc), "RootDir|Normal(server)")
+    assert_eq(component_text(PathView.windows("C:\\\\")), "Prefix(C:)|RootDir")
+    assert_eq(component_text(PathView.posix("////")), "RootDir")
+
+    assert_eq(PathView.posix("").has_root(), false)
+    assert_eq(PathView.posix("/").has_root(), true)
+    assert_eq(PathView.posix("/").is_absolute(), true)
+    assert_eq(PathView.posix("a/b").is_absolute(), false)
+    assert_eq(PathView.windows("C:").has_root(), false)
+    assert_eq(PathView.windows("C:").is_absolute(), false)
+    assert_eq(PathView.windows("C:\\\\").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\foo").is_absolute(), false)
+    assert_eq(PathView.windows("\\\\server\\share").is_absolute(), true)
+    assert_eq(PathView.windows("\\\\?\\C:foo").has_root(), false)
+    assert_eq(PathView.windows("\\\\?\\C:\\foo").is_absolute(), true)
 
     assert_no_parent(PathView.posix("").parent(), "empty path has no parent")
     assert_no_parent(PathView.posix("/").parent(), "root has no parent")
@@ -182,6 +218,18 @@ fn main() -> i64 {
     assert_buf(unc_base.join(PathView.windows("dir")), "\\\\server\\share\\dir")
     let unc_file = PathView.windows("\\\\server\\share\\a")
     assert_buf(unc_file.join(PathView.windows("\\b")), "\\\\server\\share\\b")
+    let device = PathView.windows("\\\\.\\COM1")
+    assert_buf(device.join(PathView.windows("trace")), "\\\\.\\COM1\\trace")
+    let verbatim_base = PathView.windows("\\\\?\\cache")
+    assert_buf(verbatim_base.join(PathView.windows("entry")), "\\\\?\\cache\\entry")
+    assert_buf(PathView.windows("\\\\?\\C:").join(PathView.windows("foo")), "\\\\?\\C:foo")
+    assert_buf(PathBuf.windows("C:\\a").join(PathBuf.windows("b")), "C:\\a\\b")
+    assert_buf(PathBuf.windows("C:\\a").push(PathBuf.windows("b")), "C:\\a\\b")
+    assert_buf(PathBuf.windows("C:\\a\\b").pop(), "C:\\a")
+    assert_buf(PathBuf.windows("C:\\a").pop(), "C:\\")
+    assert_buf(PathBuf.windows("C:").pop(), "C:")
+    let unc_owned = PathBuf.windows("\\\\server\\share")
+    assert_buf(unc_owned.pop(), "\\\\server\\share")
 
     assert_buf(PathView.posix("").normalize_lexical(), "")
     assert_buf(PathView.posix(".").normalize_lexical(), ".")
@@ -210,6 +258,11 @@ fn main() -> i64 {
     let unc_escape = PathView.windows("\\\\server\\share\\..\\..\\a")
     assert_buf(unc_escape.normalize_lexical(), "\\\\server\\share\\a")
     assert_buf(PathView.windows("a/../../b").normalize_lexical(), "..\\b")
+    let slash_unc_escape = PathView.windows("//server/share/x/../y")
+    assert_buf(slash_unc_escape.normalize_lexical(), "\\\\server\\share\\y")
+    let stable = PathBuf.windows("C:\\a\\..\\b\\.").normalize_lexical()
+    assert_buf(stable, "C:\\b")
+    assert_buf(stable.normalize_lexical(), "C:\\b")
 
     let owned = PathBuf.windows("\\\\?\\C:\\dir\\file.txt")
     let borrowed = owned.as_view()
@@ -217,6 +270,19 @@ fn main() -> i64 {
     assert_eq(borrowed.style(), PathStyle.Windows)
     assert_buf(PathBuf.from_view(borrowed), "\\\\?\\C:\\dir\\file.txt")
     assert_buf(borrowed.to_path_buf(), "\\\\?\\C:\\dir\\file.txt")
+    let posix_owned = PathBuf.posix("a/./b/")
+    let posix_borrowed = PathBuf.from_view(posix_owned.as_view())
+    assert_buf(posix_borrowed, "a/./b/")
+    assert_eq(posix_borrowed.style(), PathStyle.Posix)
+
+    let windows_owned = PathBuf.windows("C:\\Foo\\Bar")
+    assert_eq(windows_owned.starts_with(PathBuf.windows("c:\\foo")), true)
+    let stripped_buf = windows_owned.strip_prefix(PathBuf.windows("C:\\Foo"))
+    assert_some_buf(stripped_buf, "Bar", "PathBuf strip prefix")
+    let missing_buf = windows_owned.strip_prefix(PathBuf.windows("D:\\Foo"))
+    assert_no_buf(missing_buf, "PathBuf strip mismatch")
+    assert_eq(PathBuf.posix("a") == PathBuf.posix("a"), true)
+    assert_eq(PathBuf.posix("a") == PathBuf.windows("a"), false)
 
     println("dwu-003 path components PASS")
     return 0

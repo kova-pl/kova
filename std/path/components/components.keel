@@ -75,6 +75,16 @@ fn text_slice(text: String, start: i64, end: i64) -> String {
     return unsafe { keel_str_slice_cstr(text, start, end) }
 }
 
+// Copy a buffer's text before releasing its storage. The explicit slice copy
+// avoids retaining a pointer into the freed scratch allocation.
+fn finish_buffer(buffer: i64) -> String {
+    let borrowed = unsafe { keel_buf_as_str(buffer) }
+    let size = text_len(borrowed)
+    let result = unsafe { keel_str_slice_cstr(borrowed, 0, size) }
+    unsafe { keel_buf_free(buffer) }
+    return result
+}
+
 fn is_ascii_alpha(ch: i64) -> bool {
     return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
 }
@@ -360,9 +370,7 @@ impl PathWriter {
     }
 
     fn finish(self) -> String {
-        let result = unsafe { keel_buf_as_str(self.buffer) } ++ ""
-        unsafe { keel_buf_free(self.buffer) }
-        return result
+        return finish_buffer(self.buffer)
     }
 }
 
@@ -397,10 +405,16 @@ fn first_prefix(path: PathView) -> Option[Prefix] {
     return None
 }
 
-fn is_prefix_only(path: PathView) -> bool {
+fn is_drive_prefix_only(path: PathView) -> bool {
     let mut cursor = path.components()
     match cursor.next() {
-        Some(Component.Prefix(_)) => {},
+        Some(Component.Prefix(value)) => {
+            match value {
+                Prefix.Disk(_) => {},
+                Prefix.VerbatimDisk(_) => {},
+                _ => { return false },
+            }
+        },
         _ => { return false },
     }
     match cursor.next() {
@@ -462,9 +476,7 @@ impl Prefix {
                 unsafe { keel_buf_push_str(buffer, name) }
             },
         }
-        let result = unsafe { keel_buf_as_str(buffer) } ++ ""
-        unsafe { keel_buf_free(buffer) }
-        return result
+        return finish_buffer(buffer)
     }
 
     pub fn same(self, other: Prefix) -> bool {
@@ -799,7 +811,7 @@ impl PathView {
         if self.text == "" {
             return PathBuf { text: child.text, style: style }
         }
-        if is_prefix_only(self) {
+        if is_drive_prefix_only(self) {
             return PathBuf { text: self.text ++ child.text, style: style }
         }
         let size = text_len(self.text)
