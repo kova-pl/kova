@@ -2,6 +2,7 @@
 
 package dwu.w3_047
 
+import std.collections.{HashMap}
 import std.err.{isolate}
 import std.sync.once_map.{OnceMap}
 import std.sync.{Completion, Mutex}
@@ -14,6 +15,7 @@ import std.task.{
     with_cancel_shield,
 }
 
+extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
 extern "c" fn keel_coro_yield() -> void
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -487,6 +489,61 @@ fn test_cleanup_after_shield_deadline() -> void {
     require("retry after an expired shield publishes", map.get_or_init(1, || { return 18 }) == 18)
 }
 
+fn key_for_bucket(bucket: i64) -> i64 {
+    let mut key = 0
+    while (unsafe { keel_collection_mix_hash(key) } & 31) != bucket {
+        key += 1
+    }
+    return key
+}
+
+fn test_hash_map_insert_growth_failure() -> void {
+    let map = HashMap[i64, i64].with_capacity(16)
+    defer map.destroy()
+
+    // This entry moves from bucket 0 to bucket 16 when the table doubles.
+    let moved_key = key_for_bucket(16)
+    let _ = map.insert(moved_key, 16)
+    let mut bucket = 1
+    while bucket < 7 {
+        let _ = map.insert(key_for_bucket(bucket), bucket)
+        bucket += 1
+    }
+    while bucket < 11 {
+        let key = key_for_bucket(bucket)
+        let _ = map.insert(key, bucket)
+        require("create a tombstone in an unused bucket", map.remove(key) == Some(bucket))
+        bucket += 1
+    }
+    let _ = map.insert(key_for_bucket(11), 11)
+
+    // Eight dense entries and twelve used buckets force both buffers to grow.
+    let new_key = key_for_bucket(12)
+    let mut allocations = 0
+    while allocations < 2 {
+        let fail_after = allocations
+        let failed = isolate[Option[i64]](|| {
+            unsafe { keel_rt_audit_oom_arm(fail_after) }
+            defer { unsafe { keel_rt_audit_oom_disarm() } }
+            return map.insert(new_key, 12)
+        })
+        require("HashMap growth traps once", match failed {
+            Err(_) => unsafe { keel_rt_audit_oom_hits() } == 1,
+            Ok(_) => false,
+        },
+        )
+        require("failed growth preserves the entry that would move", map.get(moved_key) == Some(16))
+        require(
+            "failed growth leaves the new key absent",
+            map.get(new_key) == None && map.len() == 8,
+        )
+        allocations += 1
+    }
+    require("HashMap growth can be retried", map.insert(new_key, 12) == None && map.len() == 9)
+    require("retried growth preserves the moved entry", map.get(moved_key) == Some(16))
+    require("retried growth inserts the new entry", map.get(new_key) == Some(12))
+}
+
 fn test_entry_growth_failure() -> void {
     let map = OnceMap[i64, i64].create()
     defer map.destroy()
@@ -576,6 +633,7 @@ pub fn main() -> i64 {
     test_canceled_leader()
     test_canceled_follower()
     test_cleanup_after_shield_deadline()
+    test_hash_map_insert_growth_failure()
     test_entry_growth_failure()
     test_repeated_follower_retries()
     require(
