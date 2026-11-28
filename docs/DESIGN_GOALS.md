@@ -34,6 +34,7 @@
   - 支持开发者**逐条审阅并确认**具体告警是否安全（通过带理由的局部 `@allow(rule, reason: "...")` 或可追踪的 `keel.baseline.json` 基线清单），已确认项静默不再干扰，**新增退化项与未确认风险项即时凸显**。
 - **一等 AI Agent 机器契约**：
   - 编译器与工具链基于 **Stage-1 Typed HIR** 单一语义真源，全面提供稳定、结构化、低噪声的 JSON 接口（`--emit-sema-json`、`--emit-bmeta`、`--emit-mgr-graph=json`、`--timings --format=json`、`lint --format=json`、`tidy --json`、`cache info --format=json`），向 AI Agent 直接暴露类型、模态归属、逃逸路径、内存池拓扑、分阶段编译耗时与可安全应用的精确字节偏移自动修复（`--fix`），让 AI Agent 能够**基于真实编译器事实**做精准性能优化、架构拆分与模块重构，而不是靠猜文本。
+  - **面向 Agent 双向闭环的 UI 原语与跨端零爬取语义桥**（详见 **[RFC-0003](rfcs/0003-explicit-ui-model-and-agent-lints.md)**、**[RFC-0004](rfcs/0004-agent-first-ui-architecture.md)**、**[RFC-0008](rfcs/0008-split-view-backend-ssr-and-native-shell.md)** 与 **[RFC-0010](rfcs/0010-agent-ui-behaviors-and-bridge.md)**）：在零新语法显式视图与 `SlotMap` $O(1)$ 键值窄扇出信号之上，提供正交无头行为状态机（`std.ui.behaviors`）供 Agent 零幻觉组装复杂控件，并在编译期向 `ViewHIR` / `.kview` 注入零 DOM 爬取的 `AgentSchema` 与联动 `@sensitive` 的双盲 `AgentPolicy`，以统一的 `snapshot` / `query` / `act` 三工具协议及按源撤销（`undo_source(.Agent)`）贯通 `SimWindow`、原生桌面 MCP 与浏览器 WebMCP。
 
 ### 4. 对库作者提供极大优化空间，对业务开发者压低犯错概率
 

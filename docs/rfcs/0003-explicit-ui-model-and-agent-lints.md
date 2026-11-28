@@ -4,7 +4,7 @@
 - **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
 - **归属模块**：`std/ui`（`Props` 契约与 `Rx[T]` 类型）、`stage1/`（`fmt.keel`, `sema_json.keel`, `lint` 静态门禁）
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（公理 1 局部上下文可判定性）、[`docs/keel_v0.1_grammar.md`](../keel_v0.1_grammar.md)、`include/keel/ir/ir.hpp`
-- **后续依赖提案**：[RFC-0004（无闭包 Solid 2.0 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)
+- **后续依赖提案**：[RFC-0004（无闭包 Solid 2.0 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)、[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)
 
 > **交付说明**：本提案已随 Keel v1.0 完整落地（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁、Stage-1 `@view fn` 派发与 `--emit-sema-json ui_views`），严格保持对 Keel 冻结文法的**零扩容边界**与对非 UI 工程的零编译/零体积开销。
 
