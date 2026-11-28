@@ -560,7 +560,7 @@ fn kir_return_has_errdefer(ctx: KirUses, at: i64) -> bool {
     return false
 }
 
-fn kir_return_tag_valid(ctx: KirUses, operand: KirOperand, index: i64, require_wrap: bool) -> bool {
+fn kir_return_tag_valid(ctx: KirUses, operand: KirOperand, index: i64) -> bool {
     let cfg = ctx.cfg
     let pending = Vec[KirOperand].new()
     defer pending.destroy()
@@ -572,10 +572,7 @@ fn kir_return_tag_valid(ctx: KirUses, operand: KirOperand, index: i64, require_w
         let input = pending.index_get(i)
         i += 1
         let slot = input.value.slot
-        if input.kind != KIR_OPERAND_VALUE || slot < 0 || slot >= cfg.values.len() {
-            if require_wrap { return false }
-            continue
-        }
+        if input.kind != KIR_OPERAND_VALUE || slot < 0 || slot >= cfg.values.len() { return false }
         if visited.index_get(slot) != 0 { continue }
         let _seen = visited.set(slot, 1)
         if let Some(inst) = kir_defining_inst(cfg, ctx.defs, input) {
@@ -583,14 +580,11 @@ fn kir_return_tag_valid(ctx: KirUses, operand: KirOperand, index: i64, require_w
                 if inst.index != index { return false }
             } else if inst.opcode == KIR_OP_COPY {
                 pending.push(inst.operands.index_get(0))
-            } else if require_wrap { return false }
+            } else { return false }
             continue
         }
         let block = ctx.defs.block.index_get(slot)
-        if block == cfg.entry.slot {
-            if require_wrap { return false }
-            continue
-        }
+        if block == cfg.entry.slot { return false }
         let param = kir_parameter_index(cfg.blocks.index_get(block), input.value)
         let incoming = ctx.predecessors.index_get(block)
         let mut j = 0
@@ -612,7 +606,10 @@ fn kir_verify_return(ctx: KirUses, block: KirBlock, at: i64) -> bool {
     if value.stack || value.region.slot != -1 || (facts & KIR_CAP_RO_REF) != 0 { return false }
     if kir_type_kind(ctx.mod.types, value.ty) != KIR_T_RESULT { return true }
     let index = if term.reason == KIR_EXIT_ERROR { 1 } else { 0 }
-    return kir_return_tag_valid(ctx, term.value, index, kir_return_has_errdefer(ctx, at))
+    if let Some(inst) = kir_defining_inst(ctx.cfg, ctx.defs, term.value) {
+        if inst.opcode == KIR_OP_WRAP { return inst.index == index }
+    }
+    return !kir_return_has_errdefer(ctx, at) || kir_return_tag_valid(ctx, term.value, index)
 }
 
 // A call with recoverable effects returns a status; a branch or switch
