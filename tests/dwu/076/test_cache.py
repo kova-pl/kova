@@ -381,6 +381,55 @@ class CacheTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_fork_before_staging_open_rolls_back_child_staging(self) -> None:
+        # Audit hooks are permanent, so install the hook in a fresh interpreter.
+        script = dedent("""\
+            import os
+            import sys
+
+            from tools.registry.lock_trust import ContentAddressedCache
+
+            cache = ContentAddressedCache(sys.argv[1])
+            parent_writer = cache.atomic_writer()
+            child_pid = None
+
+            def fork_before_open(event, args):
+                global child_pid
+                if (
+                    event == "open"
+                    and child_pid is None
+                    and str(args[0]).endswith(".part")
+                    and args[2] & os.O_EXCL
+                ):
+                    child_pid = os.fork()
+                    if child_pid:
+                        # Let the child create and abort before the parent opens this path.
+                        _, status = os.waitpid(child_pid, 0)
+                        assert os.waitstatus_to_exitcode(status) == 0
+
+            sys.addaudithook(fork_before_open)
+            writer = cache.atomic_writer()
+            if child_pid == 0:
+                assert writer.temporary_path.is_file()
+                writer.abort()
+                assert not writer.temporary_path.exists(), "child staging survived abort"
+                parent_writer.abort()
+                assert parent_writer.temporary_path.is_file(), "child abort removed parent staging"
+                os._exit(0)
+
+            assert child_pid is not None and child_pid > 0
+            writer.abort()
+            parent_writer.abort()
+            assert not cache.staging_files()
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root)],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
         data = b"artifact published after fork"
         digest = sha256_bytes(data)
