@@ -244,9 +244,6 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_http_tls.c
     src/runtime/rt_fs.c
     src/runtime/rt_os_crypto.c
-    src/runtime/rt_ed25519.c
-    src/runtime/rt_view_sandbox.c
-    src/runtime/rt_kview_vm.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
     src/runtime/rt_sqlite_dyn.c
@@ -262,10 +259,12 @@ add_library(keel_rt STATIC
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
-foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
+add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
+keel_enable_warnings(keel_crypto_rt)
+foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
@@ -359,6 +358,7 @@ target_compile_definitions(keel_codegen PRIVATE
     KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
     KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
+    KEEL_CRYPTO_RT_LIB_PATH="$<TARGET_FILE:keel_crypto_rt>"
 )
 
 if(APPLE)
@@ -465,7 +465,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
     endif()
 endif()
-add_dependencies(keel_codegen keel_rt keel_rt_compact)
+add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
@@ -577,6 +577,7 @@ add_custom_target(keelc ALL
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
+install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
 install(FILES "$<TARGET_FILE:keel_rt_obs_stub>" DESTINATION lib RENAME libkeel_rt_obs_stub.a)
 if(_keel_wasm_archives)
@@ -592,6 +593,15 @@ option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and 
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
 option(KEEL_ENABLE_GTK4_NATIVE "Link ui.host_gtk4 against the system GTK 4 and Pango" OFF)
 if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
+    add_library(keel_kview_rt STATIC
+        src/runtime/rt_kview_vm.c
+        src/runtime/rt_view_sandbox.c
+    )
+    target_include_directories(keel_kview_rt PUBLIC include)
+    target_link_libraries(keel_kview_rt PRIVATE keel_crypto_rt)
+    set_target_properties(keel_kview_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    keel_enable_warnings(keel_kview_rt)
+
     add_library(keel_view_backend STATIC
         src/view_backend/view_hir.cpp
         src/view_backend/html_emitter.cpp
@@ -647,15 +657,20 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     add_test(NAME keelc_view_ssr_html_tests COMMAND keelc_view_ssr_html_tests)
 
     add_executable(keelc_rt_kview_vm_tests tests/test_rt_kview_vm.cpp)
-    target_link_libraries(keelc_rt_kview_vm_tests PRIVATE keel_rt keel_view_backend)
+    target_link_libraries(keelc_rt_kview_vm_tests PRIVATE keel_kview_rt keel_view_backend)
     keel_enable_warnings(keelc_rt_kview_vm_tests)
     add_test(NAME keelc_rt_kview_vm_tests COMMAND keelc_rt_kview_vm_tests)
+
+    add_executable(keelc_ed25519_sandbox_tests tests/test_ed25519_sandbox.cpp)
+    target_link_libraries(keelc_ed25519_sandbox_tests PRIVATE keel_kview_rt)
+    keel_enable_warnings(keelc_ed25519_sandbox_tests)
+    add_test(NAME keelc_ed25519_sandbox_tests COMMAND keelc_ed25519_sandbox_tests)
 endif()
 
-add_executable(keelc_ed25519_sandbox_tests tests/test_ed25519_sandbox.cpp)
-target_link_libraries(keelc_ed25519_sandbox_tests PRIVATE keel_rt)
-keel_enable_warnings(keelc_ed25519_sandbox_tests)
-add_test(NAME keelc_ed25519_sandbox_tests COMMAND keelc_ed25519_sandbox_tests)
+add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
+target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
+keel_enable_warnings(keelc_ed25519_tests)
+add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
 
 if(KEEL_ENABLE_UI_SIM)
     add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
