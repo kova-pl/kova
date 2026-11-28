@@ -1,5 +1,6 @@
 package keelc_stage1
 
+import std.json.{json_valid}
 import driver_c_bindgen
 
 // Stage1 represents native buffer addresses as i64 on the Bridge hosts.
@@ -403,38 +404,28 @@ fn driver_doc_module(path: String, source: String) -> DriverDocModule {
     return DriverDocModule { path: path, package_name: package_name, description: description, tokens: tokens, symbols: symbols }
 }
 
-fn driver_doc_metadata(path: String) -> i64 {
-    let report = driver_snapshot(path)
-    let symbols = driver_json_array(driver_json_raw(report.out, "symbols"))
-    let local = svec_new()
-    let mut i = 0
-    while i < svec_len(symbols) {
-        let symbol = svec_get(symbols, i)
-        i += 1
-        if str_eq(lint_report_path(path, driver_json_string(symbol, "file")), path) {
-            let _symbol = svec_push(local, symbol)
-        }
-    }
-    return local
+struct DriverDocMetadata {
+    offsets: i64,
+    types: i64,
+    effects: i64,
 }
 
-fn driver_doc_json_item(module: DriverDocModule, item: i64, metadata: i64, out: i64) {
+fn driver_doc_json_item(module: DriverDocModule, item: i64, metadata: DriverDocMetadata, out: i64) {
     let name = ivec_get(item, 0)
     let offset = ivec_get(module.tokens.starts, name)
     let line = driver_line_at(module.tokens.lines, offset)
     let column = offset - ivec_get(module.tokens.lines, line)
-    let mut semantic = ""
+    let mut ty = ""
+    let mut effects = "[]"
     let mut i = 0
-    while i < svec_len(metadata) {
-        let candidate = svec_get(metadata, i)
-        i += 1
-        if driver_json_int(candidate, "offset", -1) == offset &&
-            str_eq(driver_json_string(candidate, "name"), driver_token(module.tokens, name)) {
-            semantic = candidate
+    while i < ivec_len(metadata.offsets) {
+        if ivec_get(metadata.offsets, i) == offset {
+            ty = svec_get(metadata.types, i)
+            effects = svec_get(metadata.effects, i)
             break
         }
+        i += 1
     }
-    let effects = driver_json_raw(semantic, "effects")
     let mut mask = 0
     if driver_find(effects, "\"no_suspend\"", 0) >= 0 { mask += 1 }
     if driver_find(effects, "\"no_alloc\"", 0) >= 0 { mask += 2 }
@@ -442,12 +433,11 @@ fn driver_doc_json_item(module: DriverDocModule, item: i64, metadata: i64, out: 
     let kind = driver_doc_symbol(item, 0)
     buf_push_str(out, "{\"kind\":" ++ driver_quote(if str_eq(kind, "fn") { "function" } else { kind }) ++
         ",\"name\":" ++ driver_quote(driver_token(module.tokens, name)) ++
-        ",\"public\":true,\"type\":" ++ driver_quote(driver_json_string(semantic, "type")) ++
+        ",\"public\":true,\"type\":" ++ driver_quote(ty) ++
         ",\"signature\":" ++ driver_quote(driver_doc_symbol(item, 1)) ++
         ",\"doc\":" ++ driver_quote(driver_doc_symbol(item, 2)) ++ ",\"file\":" ++ driver_quote(module.path) ++
         ",\"line\":" ++ i64_text(line + 1) ++ ",\"col\":" ++ i64_text(column + 1) ++
-        ",\"effect_mask\":" ++ i64_text(mask) ++ ",\"effects\":" ++
-        (if str_eq(effects, "") { "[]" } else { effects }) ++
+        ",\"effect_mask\":" ++ i64_text(mask) ++ ",\"effects\":" ++ effects ++
         ",\"deprecated\":" ++ driver_doc_symbol(item, 3) ++ ",\"members\":[")
     let members = ivec_get(item, 3)
     i = 0
@@ -501,7 +491,7 @@ fn driver_doc_render_items(module: DriverDocModule, items: i64, format: String, 
     }
 }
 
-fn driver_doc_render(files: i64, format: String, title: String) -> String {
+fn driver_doc_render(files: i64, format: String, title: String, read_metadata: fn(String) -> DriverDocMetadata) -> String {
     let out = buf_new()
     let all_symbols = svec_new()
     let modules = svec_new()
@@ -522,7 +512,7 @@ fn driver_doc_render(files: i64, format: String, title: String) -> String {
         if str_eq(package_doc, "") { package_doc = module.description }
         if str_eq(format, "json") {
             let symbols = svec_new()
-            let metadata = driver_doc_metadata(path)
+            let metadata = read_metadata(path)
             let mut j = 0
             while j < ivec_len(module.symbols) {
                 let item = ivec_get(module.symbols, j)
@@ -559,7 +549,7 @@ fn driver_doc_render(files: i64, format: String, title: String) -> String {
     return buf_as_str(out)
 }
 
-fn driver_doc(args: i64) -> i64 {
+fn driver_doc(args: i64, read_metadata: fn(String) -> DriverDocMetadata) -> i64 {
     let mut input = ""
     let mut output = ""
     let mut format = "markdown"
@@ -610,7 +600,7 @@ fn driver_doc(args: i64) -> i64 {
         return 1
     }
     let title = path_stem(root)
-    let documentation = driver_doc_render(files, format, title)
+    let documentation = driver_doc_render(files, format, title, read_metadata)
     if str_eq(output, "") {
         unsafe { keel_print_str(documentation) }
         return 0
