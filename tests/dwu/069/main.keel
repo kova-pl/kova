@@ -1103,9 +1103,9 @@ fn check_directory_handle_identity() -> void {
 
 fn check_create_snapshot_failure() -> void {
     let handles = unsafe { keel_rt_audit_live_handles() }
-    // Allow the root, filesystem vectors, and image vector header to allocate.
+    // Allow the root and the filesystem and image vectors to allocate.
     // Fail the root's byte buffer copy in the initial durable snapshot.
-    unsafe { keel_rt_audit_oom_arm(14) }
+    unsafe { keel_rt_audit_oom_arm(15) }
     expect_error(SimFs.create(8141), FsError.LimitExceeded)
     assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
@@ -1114,8 +1114,113 @@ fn check_create_snapshot_failure() -> void {
     fs.destroy()
 }
 
+fn check_sync_file_snapshot_failure() -> void {
+    let fs = expect_sim(SimFs.create(8142))
+    defer fs.destroy()
+    let file = expect_file(fs.open(PathView.posix("data"), OpenOptions.create_new()))
+    let old = text_bytes("old")
+    defer old.destroy()
+    assert_eq(expect_i64(fs.write_at(file, 0, old)), 3)
+    expect_void(fs.flush())
+    let updated = text_bytes("new")
+    defer updated.destroy()
+    assert_eq(expect_i64(fs.write_at(file, 0, updated)), 3)
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    // Fail the file's snapshot copy after preparing the write and copying the root.
+    unsafe { keel_rt_audit_oom_arm(5) }
+    expect_error(fs.sync_file(file), FsError.LimitExceeded)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(fs.pending_write_count(), 1)
+    assert_eq(fs.pending_sector_count(), 1)
+    assert_eq(file_text(fs, "data", 16), "new")
+
+    // A later metadata commit must still capture the old durable bytes.
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    expect_void(fs.sync_dir(root))
+    expect_void(fs.close_dir(root))
+    let before = expect_sim(fs.crash_and_replay(8142, fs.current_step(), 0))
+    defer before.destroy()
+    assert_eq(file_text(before, "data", 16), "old")
+
+    expect_void(fs.sync_file(file))
+    assert_eq(fs.pending_write_count(), 0)
+    let after = expect_sim(fs.crash_and_replay(8142, fs.current_step(), 0))
+    defer after.destroy()
+    assert_eq(file_text(after, "data", 16), "new")
+}
+
+fn check_sync_dir_snapshot_failure() -> void {
+    let fs = expect_sim(SimFs.create(8143))
+    defer fs.destroy()
+    expect_void(fs.create_dir(PathView.posix("child")))
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    // Fail the child's snapshot copy after allocating the vector and copying the root.
+    unsafe { keel_rt_audit_oom_arm(3) }
+    expect_error(fs.sync_dir(root), FsError.LimitExceeded)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(fs.pending_metadata_count(), 1)
+
+    let before = expect_sim(fs.crash_and_replay(8143, fs.current_step(), 0))
+    defer before.destroy()
+    expect_error(before.open_dir(PathView.posix("child")), FsError.NotFound)
+
+    expect_void(fs.sync_dir(root))
+    assert_eq(fs.pending_metadata_count(), 0)
+    let after = expect_sim(fs.crash_and_replay(8143, fs.current_step(), 0))
+    defer after.destroy()
+    expect_void(after.close_dir(expect_dir(after.open_dir(PathView.posix("child")))))
+}
+
+fn check_flush_snapshot_failure() -> void {
+    let fs = expect_sim(SimFs.create(8144))
+    defer fs.destroy()
+    let existing = expect_file(fs.open(PathView.posix("existing"), OpenOptions.create_new()))
+    let old = text_bytes("old")
+    defer old.destroy()
+    assert_eq(expect_i64(fs.write_at(existing, 0, old)), 3)
+    expect_void(fs.flush())
+    let updated = text_bytes("new")
+    defer updated.destroy()
+    assert_eq(expect_i64(fs.write_at(existing, 0, updated)), 3)
+    let added = expect_file(fs.open(PathView.posix("added"), OpenOptions.create_new()))
+    assert_eq(expect_i64(fs.write_at(added, 0, updated)), 3)
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    // Fail the last snapshot copy after both replacement durable buffers are ready.
+    unsafe { keel_rt_audit_oom_arm(8) }
+    expect_error(fs.flush(), FsError.LimitExceeded)
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(fs.pending_write_count(), 2)
+    assert_eq(fs.pending_metadata_count(), 1)
+
+    let before = expect_sim(fs.crash_and_replay(8144, fs.current_step(), 0))
+    defer before.destroy()
+    assert_eq(file_text(before, "existing", 16), "old")
+    expect_error(
+        before.open(PathView.posix("added"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+
+    expect_void(fs.flush())
+    assert_eq(fs.pending_write_count(), 0)
+    assert_eq(fs.pending_metadata_count(), 0)
+    let after = expect_sim(fs.crash_and_replay(8144, fs.current_step(), 0))
+    defer after.destroy()
+    assert_eq(file_text(after, "existing", 16), "new")
+    assert_eq(file_text(after, "added", 16), "new")
+}
+
 fn main() -> i64 {
     check_create_snapshot_failure()
+    check_sync_file_snapshot_failure()
+    check_sync_dir_snapshot_failure()
+    check_flush_snapshot_failure()
     check_capabilities_and_prng()
     check_crud()
     check_confinement()

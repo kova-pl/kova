@@ -416,42 +416,50 @@ fn sim_durable_image_destroy(image: SimDurableImage) -> void {
     nodes.destroy()
 }
 
-fn sim_copy_durable_node(source: SimNode) -> Result[SimDurableNode, FsError] {
-    let data = try sim_copy_bytes(source.durable_data)
-    return Ok(SimDurableNode {
+fn sim_durable_node(source: SimNode, data: ByteBuffer) -> SimDurableNode {
+    return SimDurableNode {
         id: source.id,
         path: source.durable_path,
         kind: source.durable_kind,
         data: data,
         exists: source.durable_exists,
         data_step: source.durable_data_step,
-    })
+    }
 }
 
-fn sim_capture_durable_image(fs: SimFs, step: i64) -> Result[void, FsError] {
-    let nodes = Vec[SimDurableNode].create()
+fn sim_prepare_durable_image(
+    fs: SimFs,
+    source_nodes: Vec[SimNode],
+    step: i64,
+) -> Result[SimDurableImage, FsError] {
+    let nodes = match Vec[SimDurableNode].try_owned_with_capacity(source_nodes.len()) {
+        Some(value) => value,
+        None => { return Err(FsError.LimitExceeded) },
+    }
+    let image = SimDurableImage { step: step, nodes: nodes }
     let mut index = 0
-    while index < fs.nodes.len() {
-        let source = match fs.nodes.get(index) {
+    while index < source_nodes.len() {
+        let source = match source_nodes.get(index) {
             Some(value) => value,
             None => { break },
         }
-        let saved = sim_copy_durable_node(source) catch |error| {
-            let mut cleanup = 0
-            while cleanup < nodes.len() {
-                match nodes.get(cleanup) {
-                    Some(node) => sim_durable_node_destroy(node),
-                    None => {},
-                }
-                cleanup += 1
-            }
-            nodes.destroy()
+        let data = sim_copy_bytes(source.durable_data) catch |error| {
+            sim_durable_image_destroy(image)
             return Err(error)
         }
-        nodes.push(saved)
+        nodes.push(sim_durable_node(source, data))
         index += 1
     }
-    fs.durable_history.push(SimDurableImage { step: step, nodes: nodes })
+    if !fs.durable_history.try_reserve(fs.durable_history.len() + 1) {
+        sim_durable_image_destroy(image)
+        return Err(FsError.LimitExceeded)
+    }
+    return Ok(image)
+}
+
+fn sim_capture_durable_image(fs: SimFs, step: i64) -> Result[void, FsError] {
+    let image = try sim_prepare_durable_image(fs, fs.nodes, step)
+    fs.durable_history.push(image)
     return Ok(void)
 }
 
@@ -1469,19 +1477,19 @@ fn sim_apply_record(
 }
 
 fn sim_commit_writes_for_node(fs: SimFs, node_index: i64) -> Result[void, FsError] {
-    let mut node = match fs.nodes.get(node_index) {
+    let previous = match fs.nodes.get(node_index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
     let commit_step = sim_clock(fs).step
-    let mut durable = try sim_copy_bytes(node.durable_data)
+    let durable = try sim_copy_bytes(previous.durable_data)
     let mut index = 0
     while index < fs.pending_writes.len() {
         let record = match fs.pending_writes.get(index) {
             Some(value) => value,
             None => { break },
         }
-        if record.node_id == node.id && record.step > node.durable_data_step {
+        if record.node_id == previous.id && record.step > previous.durable_data_step {
             sim_apply_record(durable, record, ALL_4K_SECTORS) catch |error| {
                 durable.destroy()
                 return Err(error)
@@ -1489,11 +1497,16 @@ fn sim_commit_writes_for_node(fs: SimFs, node_index: i64) -> Result[void, FsErro
         }
         index += 1
     }
-    let previous_durable = node.durable_data
+    let mut node = previous
     node.durable_data = durable
     node.durable_data_step = commit_step
     let _ = fs.nodes.set(node_index, node)
-    previous_durable.destroy()
+    sim_capture_durable_image(fs, commit_step) catch |error| {
+        let _ = fs.nodes.set(node_index, previous)
+        durable.destroy()
+        return Err(error)
+    }
+    previous.durable_data.destroy()
     return Ok(void)
 }
 
@@ -1574,6 +1587,8 @@ fn sim_rewrite_durable_paths(
 }
 
 fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsError] {
+    // Prepare the data copies before changing namespace bindings or journal readiness.
+    let image = try sim_prepare_durable_image(fs, fs.nodes, step)
     let mut index = 0
     while index < fs.pending_meta.len() {
         let record = match fs.pending_meta.get(index) {
@@ -1644,11 +1659,45 @@ fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsErro
             index += 1
         }
     }
-    return sim_capture_durable_image(fs, step)
+    index = 0
+    while index < image.nodes.len() {
+        let source = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        let saved = match image.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        let _ = image.nodes.set(index, sim_durable_node(source, saved.data))
+        index += 1
+    }
+    fs.durable_history.push(image)
+    return Ok(void)
+}
+
+fn sim_discard_flush_data(staged: Vec[SimNode]) -> void {
+    let mut index = 0
+    while index < staged.len() {
+        match staged.get(index) {
+            Some(node) => {
+                if node.kind == FileKind.File {
+                    node.durable_data.destroy()
+                }
+            },
+            None => { break },
+        }
+        index += 1
+    }
 }
 
 fn sim_flush_impl(fs: SimFs) -> Result[void, FsError] {
     let commit_step = sim_clock(fs).step
+    let staged = match Vec[SimNode].try_owned_with_capacity(fs.nodes.len()) {
+        Some(value) => value,
+        None => { return Err(FsError.LimitExceeded) },
+    }
+    defer staged.destroy()
     let mut index = 0
     while index < fs.nodes.len() {
         let mut node = match fs.nodes.get(index) {
@@ -1659,17 +1708,38 @@ fn sim_flush_impl(fs: SimFs) -> Result[void, FsError] {
         node.durable_path = node.path
         node.durable_kind = node.kind
         if node.kind == FileKind.File {
-            let durable = try sim_copy_bytes(node.data)
-            let previous_durable = node.durable_data
-            node.durable_data = durable
-            previous_durable.destroy()
+            node.durable_data = sim_copy_bytes(node.data) catch |error| {
+                sim_discard_flush_data(staged)
+                return Err(error)
+            }
             node.durable_data_step = commit_step
         }
+        staged.push(node)
+        index += 1
+    }
+    let image = sim_prepare_durable_image(fs, staged, commit_step) catch |error| {
+        sim_discard_flush_data(staged)
+        return Err(error)
+    }
+    index = 0
+    while index < staged.len() {
+        let node = match staged.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        let previous = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
         let _ = fs.nodes.set(index, node)
+        if node.kind == FileKind.File {
+            previous.durable_data.destroy()
+        }
         index += 1
     }
     fs.pending_meta.clear()
-    return sim_capture_durable_image(fs, commit_step)
+    fs.durable_history.push(image)
+    return Ok(void)
 }
 
 fn sim_open_impl(
@@ -2129,8 +2199,7 @@ fn sim_sync_file_impl(fs: SimFs, file: File) -> Result[void, FsError] {
         return Err(FsError.Unsupported)
     }
     let index = try sim_file_node_index(fs, file, false, false)
-    try sim_commit_writes_for_node(fs, index)
-    return sim_capture_durable_image(fs, sim_clock(fs).step)
+    return sim_commit_writes_for_node(fs, index)
 }
 
 fn sim_sync_dir_impl(fs: SimFs, dir: Dir) -> Result[void, FsError] {
