@@ -1,0 +1,507 @@
+package tests.dwu.d005
+
+import std.bytes.{ByteBuffer}
+import std.compress.deflate.{DeflateErr, decode, decode_hex_bounded, encode, encode_dynamic,
+    encode_dynamic_hex, encode_fixed, encode_fixed_hex, encode_stored, encode_stored_chunked,
+    encode_stored_hex,
+}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+fn bytes_hex(input: ByteString) -> String {
+    return hex_encode_bytes(input)
+}
+
+fn decoded_hex_limit(encoded: String, max_output: i64) -> String {
+    return match decode_hex_bounded(encoded, max_output) {
+        Ok(output) => {
+            let text = bytes_hex(ByteString.from_bytes(output))
+            output.destroy()
+            text
+        },
+        Err(_) => {
+            assert_msg(false, "decode_hex_bounded failed unexpectedly")
+            ""
+        },
+    }
+}
+
+fn decoded_hex(encoded: String) -> String {
+    return decoded_hex_limit(encoded, 65536)
+}
+
+fn decode_error(encoded: String, max_output: i64) -> i64 {
+    return match decode_hex_bounded(encoded, max_output) {
+        Ok(output) => {
+            output.destroy()
+            0
+        },
+        Err(DeflateErr.Truncated) => 1,
+        Err(DeflateErr.InvalidStoredLength) => 2,
+        Err(DeflateErr.OutputLimitExceeded) => 3,
+        Err(DeflateErr.TrailingData) => 4,
+        Err(DeflateErr.InvalidDistance) => 5,
+        Err(DeflateErr.ReservedBlockType) => 6,
+        Err(DeflateErr.InvalidHuffmanTree) => 7,
+        Err(DeflateErr.InvalidCode) => 8,
+        Err(DeflateErr.InvalidSymbol) => 10,
+        Err(_) => {
+            assert_msg(false, "decode_hex_bounded returned an unexpected error")
+            99
+        },
+    }
+}
+
+test "stored RFC vector and round trip" {
+    assert_eq(decoded_hex("010500faff68656c6c6f"), "68656c6c6f")
+    let binary = match hex_decode("00010203feff") {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "stored vector hex decode failed")
+            return
+        },
+    }
+    let encoded = match encode_stored(binary) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "stored encode failed")
+            return
+        },
+    }
+    defer encoded.destroy()
+    let back = match decode_hex_bounded(bytes_hex(ByteString.from_bytes(encoded)), 6) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "stored decode failed")
+            return
+        },
+    }
+    defer back.destroy()
+    assert_eq(bytes_hex(ByteString.from_bytes(back)), "00010203feff")
+    let hello_hex = try_hex(encode_stored_hex("Hello, Deflate!"))
+    assert_eq(hello_hex, "010f00f0ff48656c6c6f2c204465666c61746521")
+}
+
+fn try_hex(value: Result[String, DeflateErr]) -> String {
+    return match value {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            assert_msg(false, "hex encoding failed unexpectedly")
+            ""
+        },
+    }
+}
+
+test "stored malformed and bounded" {
+    assert_eq(decode_error("010500faff68656c6c", 16), 1)
+    assert_eq(decode_error("010500f9ff68656c6c6f", 16), 2)
+    assert_eq(decode_error("010500faff68656c6c6f", 4), 3)
+}
+
+test "stored multi-block BFINAL" {
+    let input = ByteString.from_str("abcdefgh")
+    let encoded = match encode_stored_chunked(input, 3) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "chunked stored encode failed")
+            return
+        },
+    }
+    defer encoded.destroy()
+    let hex = bytes_hex(ByteString.from_bytes(encoded))
+    assert_eq(decoded_hex(hex), "6162636465666768")
+    assert_eq(decode_error(hex ++ "00", 8), 4)
+}
+
+fn encoded_fixed_hex(input: ByteString) -> String {
+    let output = match encode_fixed(input) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "fixed encode failed unexpectedly")
+            return ""
+        },
+    }
+    defer output.destroy()
+    return bytes_hex(ByteString.from_bytes(output))
+}
+
+fn encoded_dynamic_hex(input: ByteString) -> String {
+    let output = match encode_dynamic(input) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dynamic encode failed unexpectedly")
+            return ""
+        },
+    }
+    defer output.destroy()
+    return bytes_hex(ByteString.from_bytes(output))
+}
+
+fn byte_hex(value: i64) -> String {
+    if value < 0 || value > 255 {
+        return "ff"
+    }
+    return hex_nibble(value / 16) ++ hex_nibble(value % 16)
+}
+
+fn hex_nibble(value: i64) -> String {
+    return match value {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+fn stored_hex_bytes(input: ByteString) -> String {
+    let output = match encode_stored(input) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "stored encode failed unexpectedly")
+            return ""
+        },
+    }
+    defer output.destroy()
+    return bytes_hex(ByteString.from_bytes(output))
+}
+
+test "fixed RFC vectors and LZ round trip" {
+    assert_eq(decoded_hex("0300"), "")
+    assert_eq(decoded_hex("cb48cdc9c90700"), "68656c6c6f")
+    assert_eq(decoded_hex("4b4c4a4e444500"), "616263616263616263616263616263616263")
+    let mut run_hex = ""
+    while run_hex.len < 200 {
+        run_hex = run_hex ++ "61"
+    }
+    assert_eq(decoded_hex("4b4ca43d0000"), run_hex)
+    let phrase_encoded = "73494dcb492c495548cbac484d5148cac94fce56284b4d2ec92f0200"
+    let phrase_vector = "4465666c61746520666978656420626c6f636b20766563746f72"
+    assert_eq(decoded_hex(phrase_encoded), phrase_vector)
+    assert_eq(encoded_fixed_hex(ByteString.from_str("")), "0300")
+    let phrase = ByteString.from_str("abcabcabcabcabcabcabcabc")
+    let encoded = encoded_fixed_hex(phrase)
+    assert_eq(decoded_hex(encoded), "616263616263616263616263616263616263616263616263")
+    let binary = match hex_decode("0001020300ff") {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "fixed vector hex decode failed")
+            return
+        },
+    }
+    let binary_encoded = encoded_fixed_hex(binary)
+    assert_eq(decoded_hex(binary_encoded), "0001020300ff")
+}
+
+test "fixed malformed and bounded" {
+    assert_eq(decode_error("cb48cdc9c9", 16), 1)
+    assert_eq(decode_error("cb48cdc9c90700", 4), 3)
+}
+
+test "dynamic RFC vectors and round trip" {
+    let mut phrase = ""
+    let mut index = 0
+    while index < 200 {
+        phrase = phrase ++ "def late dynamic huffman block "
+        index += 1
+    }
+    let phrase_hex = bytes_hex(ByteString.from_str(phrase))
+    let vector = "edc9b11180201000b0557e35e4e1f4046cb4707b07316993adc728778b7c5799478dfde97d9615dbb8ea19a9b5d65a6badb5d65a6badb5d65aebfff407"
+    assert_eq(decoded_hex(vector), phrase_hex)
+    let encoded = encoded_dynamic_hex(ByteString.from_str(phrase))
+    assert_eq(decoded_hex(encoded), phrase_hex)
+
+    let mut mod_hex = ""
+    index = 0
+    while index < 5000 {
+        mod_hex = mod_hex ++ byte_hex(index % 7)
+        index += 1
+    }
+    let mod_vector = "edc5b1010030040030b4fc7fb22b6cc992c87abf2724499224499224ddb5"
+    assert_eq(decoded_hex(mod_vector), mod_hex)
+
+    let mut alphabet = ""
+    index = 0
+    while index < 100 {
+        alphabet = alphabet ++ "Kovar dynamic Huffman code length alphabet "
+        index += 1
+    }
+    let alphabet_hex = bytes_hex(ByteString.from_str(alphabet))
+    let alphabet_vector = "edcacb0980301445c1566e3942aa78262f46c80f8982dd5b869b33eb09e3b14be9edd6cea8edceb959571cc955bd1fabc8ea2cb6fb52a052a9542a954aa552a9542a954afdbb7e"
+    assert_eq(decoded_hex(alphabet_vector), alphabet_hex)
+
+    let empty = match encode_dynamic_hex("") {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "empty dynamic encode failed")
+            return
+        },
+    }
+    assert_eq(decoded_hex(empty), "")
+    let empty_singleton = "05c001040000000010000000000000000000000000000000000000000000000000000000000000008000"
+    let empty_size = match decode_hex_bounded(empty_singleton, 0) {
+        Ok(output) => {
+            let size = output.len()
+            output.destroy()
+            size
+        },
+        Err(_) => {
+            assert_msg(false, "single-symbol dynamic EOB tree was rejected")
+            - 1
+        },
+    }
+    assert_eq(empty_size, 0)
+    let binary = match hex_decode("0001020300ff") {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dynamic vector hex decode failed")
+            return
+        },
+    }
+    let binary_encoded = encoded_dynamic_hex(binary)
+    assert_eq(decoded_hex(binary_encoded), "0001020300ff")
+}
+
+test "automatic dynamic block selection" {
+    let mut input = ""
+    let mut index = 0
+    while index < 1000 {
+        input = input ++ "Kovar"
+        index += 1
+    }
+    let source = ByteString.from_str(input)
+    let encoded = match encode(source) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "automatic encode failed")
+            return
+        },
+    }
+    defer encoded.destroy()
+    let first = encoded.at(0) orelse 0
+    assert_eq(((first as i64) >> 1) & 3, 2)
+    let back = match decode_hex_bounded(bytes_hex(ByteString.from_bytes(encoded)), 5000) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "automatic decode failed")
+            return
+        },
+    }
+    defer back.destroy()
+    assert_eq(bytes_hex(ByteString.from_bytes(back)), bytes_hex(source))
+}
+
+test "encoder scratch allocation failure" {
+    let mut text = ""
+    while text.len < 600 {
+        text = text ++ "abcdefghij"
+    }
+    let input = ByteString.from_str(text)
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let live_handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { keel_rt_audit_oom_arm(2) }
+    let failed = match encode_fixed(input) {
+        Ok(output) => {
+            output.destroy()
+            false
+        },
+        Err(DeflateErr.AllocationFailed) => true,
+        Err(_) => {
+            assert_msg(false, "scratch allocation failure returned an unexpected error")
+            false
+        },
+    }
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(failed, "scratch allocation failure must return AllocationFailed")
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
+}
+
+test "binary results are caller-owned under an arena" {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let source = ByteString.from_str("deflate ownership")
+        let stored = match encode_stored(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "stored encode failed")
+                return
+            },
+        }
+        defer stored.destroy()
+        let fixed = match encode_fixed(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "fixed encode failed")
+                return
+            },
+        }
+        defer fixed.destroy()
+        let dynamic = match encode_dynamic(source) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "dynamic encode failed")
+                return
+            },
+        }
+        defer dynamic.destroy()
+        let decoded = match decode(ByteString.from_bytes(fixed), source.len()) {
+            Ok(value) => value,
+            Err(_) => {
+                assert_msg(false, "decode failed")
+                return
+            },
+        }
+        defer decoded.destroy()
+        assert_msg(!stored.is_arena_backed(), "stored output must be caller-owned")
+        assert_msg(!fixed.is_arena_backed(), "fixed output must be caller-owned")
+        assert_msg(!dynamic.is_arena_backed(), "dynamic output must be caller-owned")
+        assert_msg(!decoded.is_arena_backed(), "decoded output must be caller-owned")
+    }
+}
+
+fn dynamic_incomplete_cl() -> String {
+    return "05000200"
+}
+
+fn dynamic_oversubscribed_literal() -> String {
+    return "05e00190244992244922220000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+}
+
+fn dynamic_incomplete_literal() -> String {
+    return "05e00190244992244912010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+}
+
+test "dynamic trees reject invalid canonical sets" {
+    assert_eq(decode_error(dynamic_incomplete_cl(), 16), 7)
+    assert_eq(decode_error(dynamic_oversubscribed_literal(), 16), 7)
+    assert_eq(decode_error(dynamic_incomplete_literal(), 16), 7)
+    assert_eq(decode_error("ed", 16), 1)
+}
+
+test "dynamic distance tree RFC edge cases" {
+    let empty_distance = "05e00190244992244902000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002008"
+    assert_eq(decoded_hex(empty_distance), "41")
+    let single_distance = "0de001902449922449020000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010620c"
+    assert_eq(decoded_hex(single_distance), "41414141")
+    let distance_31 = "05de01040000000010000000000000000000000000000000000000000000000000000000000000008000000000"
+    let distance_32 = "05df0104000000001000000000000000000000000000000000000000000000000000000000000000800000000000"
+    assert_eq(decode_error(distance_31, 0), 0)
+    assert_eq(decode_error(distance_32, 0), 0)
+    assert_eq(decode_error("051e00", 16), 1)
+}
+
+test "reserved block types and invalid back references" {
+    assert_eq(decode_error("07", 16), 6)
+    assert_eq(decode_error("036200", 16), 5)
+    assert_eq(decode_error("03deff0f00", 16), 5)
+    assert_eq(decode_error("4b043e00", 16), 5)
+    assert_eq(decode_error("1b0300", 16), 10)
+    assert_eq(decode_error("1b0700", 16), 10)
+}
+
+test "mixed BFINAL blocks and trailing bytes" {
+    assert_eq(decoded_hex("000000ffffcb48cdc9c90700"), "68656c6c6f")
+    assert_eq(decode_error("000000ffffcb48cdc9c9070000", 16), 4)
+    let dynamic = match encode_dynamic_hex("abc") {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "dynamic encode for trailing-data case failed")
+            return
+        },
+    }
+    assert_eq(decode_error(dynamic ++ "00", 16), 4)
+}
+
+test "bounded expansion and exact limits" {
+    assert_eq(decoded_hex_limit("4b4ca43d0000", 100).len, 200)
+    assert_eq(decode_error("4b4ca43d0000", 99), 3)
+    assert_eq(decode_error("4b4ca43d0000", 0), 3)
+    let empty = match decode_hex_bounded("0300", 0) {
+        Ok(output) => {
+            let size = output.len()
+            output.destroy()
+            size
+        },
+        Err(_) => {
+            assert_msg(false, "empty fixed stream decode failed")
+            -1
+        },
+    }
+    assert_eq(empty, 0)
+    let mut phrase = ""
+    let mut index = 0
+    while index < 200 {
+        phrase = phrase ++ "def late dynamic huffman block "
+        index += 1
+    }
+    let vector = "edc9b11180201000b0557e35e4e1f4046cb4707b07316993adc728778b7c5799478dfde97d9615dbb8ea19a9b5d65a6badb5d65a6badb5d65aebfff407"
+    assert_eq(decode_error(vector, 6199), 3)
+    assert_eq(decoded_hex_limit(vector, 6200).len, 12400)
+}
+
+test "all octets and multi-window round trips" {
+    let mut all_hex = ""
+    let mut index = 0
+    while index < 256 {
+        all_hex = all_hex ++ byte_hex(index)
+        index += 1
+    }
+    let all = match hex_decode(all_hex) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "all-octet hex decode failed")
+            return
+        },
+    }
+    assert_eq(decoded_hex(stored_hex_bytes(all)), all_hex)
+    assert_eq(decoded_hex(encoded_fixed_hex(all)), all_hex)
+    assert_eq(decoded_hex(encoded_dynamic_hex(all)), all_hex)
+
+    let mut large = ""
+    while large.len < 40000 {
+        large = large ++ "abcde12345"
+    }
+    let source = ByteString.from_str(large)
+    let encoded = match encode(source) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "multi-window encode failed")
+            return
+        },
+    }
+    defer encoded.destroy()
+    let back = match decode(ByteString.from_bytes(encoded), large.len) {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "multi-window decode failed")
+            return
+        },
+    }
+    defer back.destroy()
+    let text = match back.to_str() {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "multi-window output was not text")
+            return
+        },
+    }
+    assert_eq(text, large)
+}

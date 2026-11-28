@@ -1,0 +1,1170 @@
+//! Bounded streaming Deflate adapters.
+//!
+//! Writers accept uncompressed chunks and finalize one RFC 1951 stream.
+//! Readers accept compressed chunks, validate the complete stream and its
+//! configured window, then expose expanded bytes through bounded reads.
+
+package std.compress.bounded_stream.deflate_stream
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.deflate.{DeflateErr, decode}
+import std.encoding.{ByteString}
+
+import deflate_encoder
+
+pub const MAX_WINDOW_BYTES: i64 = 32768
+
+pub enum BoundedError {
+    InvalidLimit,
+    InvalidArgument,
+    CompressedLimitExceeded,
+    ExpandedLimitExceeded,
+    ExpansionRatioExceeded,
+    WindowLimitExceeded,
+    ChunkLimitExceeded,
+    MemberLimitExceeded,
+    HeaderLimitExceeded,
+    Truncated,
+    TrailingData,
+    MultiMemberUnsupported,
+    MalformedDeflate,
+    UnsupportedDeflate,
+    InvalidHeader,
+    Crc32Mismatch,
+    IsizeMismatch,
+    NotFinished,
+    AlreadyFinished,
+    Closed,
+    Cancelled,
+    AllocationFailed,
+}
+
+pub struct BoundedLimits {
+    pub max_compressed_bytes: i64,
+    pub max_expanded_bytes: i64,
+    pub max_window_bytes: i64,
+    pub max_chunk_bytes: i64,
+    pub max_expansion_ratio: i64,
+    pub max_members: i64,
+    pub max_header_bytes: i64,
+}
+
+impl BoundedLimits {
+    pub fn new() -> BoundedLimits {
+        return BoundedLimits {
+            max_compressed_bytes: 16777216,
+            max_expanded_bytes: 16777216,
+            max_window_bytes: MAX_WINDOW_BYTES,
+            max_chunk_bytes: 1048576,
+            max_expansion_ratio: 1024,
+            max_members: 16,
+            max_header_bytes: 65536,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, BoundedError] {
+        if self.max_compressed_bytes < 0 ||
+        self.max_expanded_bytes < 0 ||
+        self.max_window_bytes < 0 ||
+        self.max_window_bytes > MAX_WINDOW_BYTES ||
+        self.max_chunk_bytes < 0 ||
+        self.max_expansion_ratio < 0 ||
+        self.max_members <= 0 ||
+        self.max_header_bytes < 10 {
+            return Err(BoundedError.InvalidLimit)
+        }
+        return Ok(void)
+    }
+
+    pub fn expansion_allowance(self, compressed_bytes: i64) -> i64 {
+        if compressed_bytes < 0 || self.max_expansion_ratio == 0 {
+            return self.max_expanded_bytes
+        }
+        if compressed_bytes > self.max_expanded_bytes / self.max_expansion_ratio {
+            return self.max_expanded_bytes
+        }
+        let ratio_ceiling = compressed_bytes * self.max_expansion_ratio
+        return if ratio_ceiling < self.max_expanded_bytes {
+            ratio_ceiling
+        } else {
+            self.max_expanded_bytes
+        }
+    }
+}
+
+const DEFLATE_STATE_OPEN: i64 = 0
+const DEFLATE_STATE_FINISHED: i64 = 1
+const DEFLATE_STATE_CLOSED: i64 = 2
+const PROBE_MAX_HUFFMAN_BITS: i64 = 15
+const PROBE_MAX_LITERAL_CODES: i64 = 288
+
+struct ProbeResult {
+    consumed: i64,
+    expanded: i64,
+    max_distance: i64,
+}
+
+struct ProbeHuffman {
+    counts: [16]i64,
+    first_code: [16]i64,
+    first_index: [16]i64,
+    symbols: [288]i64,
+    empty: bool,
+}
+
+struct ProbeState {
+    reader: ProbeBitReader,
+    literal: ProbeHuffman,
+    distance: ProbeHuffman,
+}
+
+struct ProbeBitReader {
+    input: ByteString,
+    next_byte: i64,
+    bits: u64,
+    count: i64,
+}
+
+struct ProbeCode {
+    extra_bits: i64,
+    extra_value: i64,
+}
+
+struct ProbeSymbol {
+    reader: ProbeBitReader,
+    symbol: i64,
+}
+
+struct ProbeWalk {
+    reader: ProbeBitReader,
+    expanded: i64,
+    max_distance: i64,
+}
+
+impl ProbeBitReader {
+    fn create(input: ByteString, start: i64) -> ProbeBitReader {
+        return ProbeBitReader {
+            input: input,
+            next_byte: start,
+            bits: 0,
+            count: 0,
+        }
+    }
+
+    fn read_bits(mut self, width: i64) -> Result[u64, BoundedError] {
+        if width < 0 || width > 32 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        while self.count < width {
+            if self.next_byte >= self.input.len() {
+                return Err(BoundedError.Truncated)
+            }
+            let byte = self.input.at(self.next_byte) orelse {
+                return Err(BoundedError.Truncated)
+            }
+            self.bits |= (byte as u64) << (self.count as u64)
+            self.next_byte += 1
+            self.count += 8
+        }
+        if width == 0 {
+            return Ok(0)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        let value = self.bits & mask
+        self.bits >>= width as u64
+        self.count -= width
+        return Ok(value)
+    }
+
+    fn align_byte(mut self) -> void {
+        let discard = self.count % 8
+        if discard != 0 {
+            self.bits >>= discard as u64
+            self.count -= discard
+        }
+    }
+}
+
+fn probe_code_length_order(index: i64) -> i64 {
+    return match index {
+        0 => 16,
+        1 => 17,
+        2 => 18,
+        3 => 0,
+        4 => 8,
+        5 => 7,
+        6 => 9,
+        7 => 6,
+        8 => 10,
+        9 => 5,
+        10 => 11,
+        11 => 4,
+        12 => 12,
+        13 => 3,
+        14 => 13,
+        15 => 2,
+        16 => 14,
+        17 => 1,
+        18 => 15,
+        _ => -1,
+    }
+}
+
+fn build_probe_huffman(
+    lengths: [288]i64,
+    alphabet: i64,
+    allow_empty: bool,
+    allow_single: bool,
+) -> Result[ProbeHuffman, BoundedError] {
+    if alphabet <= 0 || alphabet > PROBE_MAX_LITERAL_CODES {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    let mut counts: [16]i64 = [0; 16]
+    let mut first_code: [16]i64 = [0; 16]
+    let mut first_index: [16]i64 = [0; 16]
+    let mut symbols: [288]i64 = [0; 288]
+    let mut total = 0
+    let mut maximum = 0
+    let mut symbol = 0
+    while symbol < alphabet {
+        let width = lengths[symbol]
+        if width < 0 || width > PROBE_MAX_HUFFMAN_BITS {
+            return Err(BoundedError.MalformedDeflate)
+        }
+        if width > 0 {
+            counts[width] += 1
+            total += 1
+            if width > maximum {
+                maximum = width
+            }
+        }
+        symbol += 1
+    }
+    if total == 0 {
+        if allow_empty {
+            return Ok(ProbeHuffman {
+                counts: counts,
+                first_code: first_code,
+                first_index: first_index,
+                symbols: symbols,
+                empty: true,
+            })
+        }
+        return Err(BoundedError.MalformedDeflate)
+    }
+    let mut remaining = 1
+    let mut width = 1
+    while width <= PROBE_MAX_HUFFMAN_BITS {
+        remaining = remaining * 2 - counts[width]
+        if remaining < 0 {
+            return Err(BoundedError.MalformedDeflate)
+        }
+        width += 1
+    }
+    if remaining > 0 && ! (allow_single && total == 1 && maximum == 1) {
+        return Err(BoundedError.MalformedDeflate)
+    }
+
+    let mut code = 0
+    let mut index = 0
+    width = 1
+    while width <= PROBE_MAX_HUFFMAN_BITS {
+        code = (code + counts[width - 1]) << 1
+        first_code[width] = code
+        first_index[width] = index
+        index += counts[width]
+        width += 1
+    }
+    let mut next: [16]i64 = [0; 16]
+    width = 1
+    while width <= PROBE_MAX_HUFFMAN_BITS {
+        next[width] = first_index[width]
+        width += 1
+    }
+    symbol = 0
+    while symbol < alphabet {
+        width = lengths[symbol]
+        if width > 0 {
+            symbols[next[width]] = symbol
+            next[width] += 1
+        }
+        symbol += 1
+    }
+    return Ok(ProbeHuffman {
+        counts: counts,
+        first_code: first_code,
+        first_index: first_index,
+        symbols: symbols,
+        empty: false,
+    })
+}
+
+fn fixed_probe_literal_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol <= 143 {
+        lengths[symbol] = 8
+        symbol += 1
+    }
+    while symbol <= 255 {
+        lengths[symbol] = 9
+        symbol += 1
+    }
+    while symbol <= 279 {
+        lengths[symbol] = 7
+        symbol += 1
+    }
+    while symbol <= 287 {
+        lengths[symbol] = 8
+        symbol += 1
+    }
+    return lengths
+}
+
+fn fixed_probe_distance_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 32 {
+        lengths[symbol] = 5
+        symbol += 1
+    }
+    return lengths
+}
+
+fn fixed_probe_literal() -> Result[ProbeHuffman, BoundedError] {
+    return build_probe_huffman(fixed_probe_literal_lengths(), 288, false, false)
+}
+
+fn fixed_probe_distance() -> Result[ProbeHuffman, BoundedError] {
+    return build_probe_huffman(fixed_probe_distance_lengths(), 32, false, false)
+}
+
+fn probe_length_details(symbol: i64) -> Result[ProbeCode, BoundedError] {
+    if symbol < 257 || symbol > 285 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    if symbol <= 264 {
+        return Ok(ProbeCode { extra_bits: 0, extra_value: 3 + symbol - 257 })
+    }
+    if symbol <= 268 {
+        return Ok(ProbeCode {
+            extra_bits: 1,
+            extra_value: 11 + (symbol - 265) * 2,
+        })
+    }
+    if symbol <= 272 {
+        return Ok(ProbeCode {
+            extra_bits: 2,
+            extra_value: 19 + (symbol - 269) * 4,
+        })
+    }
+    if symbol <= 276 {
+        return Ok(ProbeCode {
+            extra_bits: 3,
+            extra_value: 35 + (symbol - 273) * 8,
+        })
+    }
+    if symbol <= 280 {
+        return Ok(ProbeCode {
+            extra_bits: 4,
+            extra_value: 67 + (symbol - 277) * 16,
+        })
+    }
+    if symbol <= 284 {
+        return Ok(ProbeCode {
+            extra_bits: 5,
+            extra_value: 131 + (symbol - 281) * 32,
+        })
+    }
+    return Ok(ProbeCode { extra_bits: 0, extra_value: 258 })
+}
+
+fn probe_distance_details(symbol: i64) -> Result[ProbeCode, BoundedError] {
+    if symbol < 0 || symbol > 29 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    if symbol < 4 {
+        return Ok(ProbeCode { extra_bits: 0, extra_value: symbol + 1 })
+    }
+    let mut code = 4
+    let mut base = 5
+    let mut width = 1
+    while code < symbol {
+        base += (1 as i64) << width
+        code += 1
+        if code % 2 == 0 {
+            width += 1
+        }
+    }
+    return Ok(ProbeCode { extra_bits: width, extra_value: base })
+}
+
+fn probe_decode_symbol(
+    mut reader: ProbeBitReader,
+    tree: ProbeHuffman,
+) -> Result[ProbeSymbol, BoundedError] {
+    let mut code = 0
+    let mut width = 1
+    while width <= PROBE_MAX_HUFFMAN_BITS {
+        let bit = try reader.read_bits(1)
+        code = (code << 1) | (bit as i64)
+        let count = tree.counts[width]
+        let first = tree.first_code[width]
+        if code >= first && code < first + count {
+            let offset = tree.first_index[width]+code - first
+            if offset < 0 || offset >= PROBE_MAX_LITERAL_CODES {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            return Ok(ProbeSymbol {
+                reader: reader,
+                symbol: tree.symbols[offset],
+            })
+        }
+        width += 1
+    }
+    return Err(BoundedError.MalformedDeflate)
+}
+
+fn probe_compressed(
+    mut state: ProbeState,
+    produced: i64,
+    max_expanded: i64,
+    max_window: i64,
+) -> Result[ProbeWalk, BoundedError] {
+    let mut total = produced
+    let mut maximum_distance = 0
+    while true {
+        let decoded = try probe_decode_symbol(state.reader, state.literal)
+        state.reader = decoded.reader
+        let symbol = decoded.symbol
+        if symbol < 256 {
+            if total >= max_expanded {
+                return Err(BoundedError.ExpandedLimitExceeded)
+            }
+            total += 1
+        } else if symbol == 256 {
+            return Ok(ProbeWalk {
+                reader: state.reader,
+                expanded: total,
+                max_distance: maximum_distance,
+            })
+        } else {
+            let length_code = try probe_length_details(symbol)
+            let length_extra = try state.reader.read_bits(length_code.extra_bits)
+            let length = length_code.extra_value + length_extra as i64
+            if state.distance.empty {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            let distance_decoded = try probe_decode_symbol(state.reader, state.distance)
+            state.reader = distance_decoded.reader
+            let distance_code = try probe_distance_details(distance_decoded.symbol)
+            let distance_extra = try state.reader.read_bits(distance_code.extra_bits)
+            let back = distance_code.extra_value + distance_extra as i64
+            if back <= 0 || back > total {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            if back > max_window {
+                return Err(BoundedError.WindowLimitExceeded)
+            }
+            if back > maximum_distance {
+                maximum_distance = back
+            }
+            if length > max_expanded - total {
+                return Err(BoundedError.ExpandedLimitExceeded)
+            }
+            total += length
+        }
+    }
+    return Err(BoundedError.Truncated)
+}
+
+fn probe_stored(
+    mut reader: ProbeBitReader,
+    total: i64,
+    max_expanded: i64,
+) -> Result[ProbeWalk, BoundedError] {
+    reader.align_byte()
+    let low = try reader.read_bits(8)
+    let high = try reader.read_bits(8)
+    let count = (low | (high << 8)) as i64
+    let nlow = try reader.read_bits(8)
+    let nhigh = try reader.read_bits(8)
+    let complement = (nlow | (nhigh << 8)) as i64
+    if count + complement != 65535 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    if count > max_expanded - total {
+        return Err(BoundedError.ExpandedLimitExceeded)
+    }
+    let mut copied = 0
+    while copied < count {
+        try reader.read_bits(8)
+        copied += 1
+    }
+    return Ok(ProbeWalk {
+        reader: reader,
+        expanded: total + count,
+        max_distance: 0,
+    })
+}
+
+fn probe_dynamic(reader: ProbeBitReader) -> Result[ProbeState, BoundedError] {
+    let mut input = reader
+    let literal_count_raw = try input.read_bits(5)
+    if literal_count_raw > 29 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    let literal_count = literal_count_raw as i64 + 257
+    let distance_count = (try input.read_bits(5)) as i64 + 1
+    if distance_count > 32 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    let code_length_count = (try input.read_bits(4)) as i64 + 4
+
+    let mut code_lengths: [288]i64 = [0; 288]
+    let mut index = 0
+    while index < code_length_count {
+        let slot = probe_code_length_order(index)
+        if slot < 0 {
+            return Err(BoundedError.MalformedDeflate)
+        }
+        code_lengths[slot] = (try input.read_bits(3)) as i64
+        index += 1
+    }
+    let code_tree = try build_probe_huffman(code_lengths, 19, false, false)
+
+    let total_lengths = literal_count + distance_count
+    let mut lengths: [320]i64 = [0; 320]
+    let mut previous = 0
+    index = 0
+    while index < total_lengths {
+        let decoded = try probe_decode_symbol(input, code_tree)
+        input = decoded.reader
+        let symbol = decoded.symbol
+        if symbol <= 15 {
+            lengths[index] = symbol
+            previous = symbol
+            index += 1
+        } else if symbol == 16 {
+            if index == 0 {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            let repeat = (try input.read_bits(2)) as i64 + 3
+            if repeat > total_lengths - index {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            let mut copied = 0
+            while copied < repeat {
+                lengths[index] = previous
+                index += 1
+                copied += 1
+            }
+        } else if symbol == 17 {
+            let repeat = (try input.read_bits(3)) as i64 + 3
+            if repeat > total_lengths - index {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            previous = 0
+            index += repeat
+        } else if symbol == 18 {
+            let repeat = (try input.read_bits(7)) as i64 + 11
+            if repeat > total_lengths - index {
+                return Err(BoundedError.MalformedDeflate)
+            }
+            previous = 0
+            index += repeat
+        } else {
+            return Err(BoundedError.MalformedDeflate)
+        }
+    }
+
+    let mut literal_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < literal_count {
+        literal_lengths[index] = lengths[index]
+        index += 1
+    }
+    if literal_lengths[256] == 0 {
+        return Err(BoundedError.MalformedDeflate)
+    }
+    let mut distance_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < distance_count {
+        distance_lengths[index] = lengths[literal_count + index]
+        index += 1
+    }
+    let literal = try build_probe_huffman(literal_lengths, literal_count, false, true)
+    let distance = try build_probe_huffman(distance_lengths, distance_count, true, true)
+    return Ok(ProbeState {
+        reader: input,
+        literal: literal,
+        distance: distance,
+    })
+}
+
+fn probe_deflate(
+    input: ByteString,
+    start: i64,
+    max_expanded: i64,
+    max_window: i64,
+) -> Result[ProbeResult, BoundedError] {
+    if start < 0 || start > input.len() || max_expanded < 0 ||
+    max_window < 0 || max_window > MAX_WINDOW_BYTES {
+        return Err(BoundedError.InvalidArgument)
+    }
+    let mut reader = ProbeBitReader.create(input, start)
+    let mut expanded = 0
+    let mut maximum_distance = 0
+    let mut final = false
+    while !final {
+        final = (try reader.read_bits(1)) != 0
+        let block_type = try reader.read_bits(2)
+        if block_type == 0 {
+            let stored = try probe_stored(reader, expanded, max_expanded)
+            reader = stored.reader
+            expanded = stored.expanded
+        } else if block_type == 1 {
+            let state = ProbeState {
+                reader: reader,
+                literal: try fixed_probe_literal(),
+                distance: try fixed_probe_distance(),
+            }
+            let walk = try probe_compressed(state, expanded, max_expanded, max_window)
+            reader = walk.reader
+            expanded = walk.expanded
+            if walk.max_distance > maximum_distance {
+                maximum_distance = walk.max_distance
+            }
+        } else if block_type == 2 {
+            let state = try probe_dynamic(reader)
+            let walk = try probe_compressed(state, expanded, max_expanded, max_window)
+            reader = walk.reader
+            expanded = walk.expanded
+            if walk.max_distance > maximum_distance {
+                maximum_distance = walk.max_distance
+            }
+        } else {
+            return Err(BoundedError.MalformedDeflate)
+        }
+    }
+    return Ok(ProbeResult {
+        consumed: reader.next_byte,
+        expanded: expanded,
+        max_distance: maximum_distance,
+    })
+}
+
+fn bounded_deflate_map_error(error: DeflateErr) -> BoundedError {
+    return match error {
+        DeflateErr.AllocationFailed => BoundedError.AllocationFailed,
+        DeflateErr.OutputLimitExceeded => BoundedError.ExpandedLimitExceeded,
+        DeflateErr.Truncated => BoundedError.Truncated,
+        DeflateErr.TrailingData => BoundedError.TrailingData,
+        DeflateErr.InvalidArgument => BoundedError.InvalidArgument,
+        _ => BoundedError.MalformedDeflate,
+    }
+}
+
+fn bounded_deflate_new_buffer() -> Result[ByteBuffer, BoundedError] {
+    let buffer = Bytes.owned_with_capacity(0) catch |_| {
+        return Err(BoundedError.AllocationFailed)
+    }
+    return Ok(buffer)
+}
+
+fn bounded_deflate_append(dst: ByteBuffer, src: ByteString) -> Result[void, BoundedError] {
+    let mut offset = 0
+    while offset < src.len() {
+        let byte = src.at(offset) orelse { return Err(BoundedError.InvalidArgument) }
+        dst.push_byte(byte) catch |_| { return Err(BoundedError.AllocationFailed) }
+        offset += 1
+    }
+    return Ok(void)
+}
+
+fn bounded_deflate_append_range(
+    dst: ByteBuffer,
+    src: ByteBuffer,
+    start: i64,
+    end: i64,
+) -> Result[void, BoundedError] {
+    if start < 0 || end < start || end > src.len() {
+        return Err(BoundedError.InvalidArgument)
+    }
+    let chunk = src.slice_owned(start, end) catch |_| {
+        return Err(BoundedError.AllocationFailed)
+    }
+    defer chunk.destroy()
+    dst.append_bytes(chunk) catch |_| { return Err(BoundedError.AllocationFailed) }
+    return Ok(void)
+}
+
+fn bounded_deflate_minimum_wire_size(payload_bytes: i64)
+-> Result[i64, BoundedError] {
+    if payload_bytes < 0 {
+        return Err(BoundedError.InvalidArgument)
+    }
+    let full_matches = payload_bytes / 258
+    let remainder = payload_bytes % 258
+    if full_matches > (9223372036854775807 - 10) / 12 {
+        return Ok(9223372036854775807)
+    }
+    let mut bits = 10 + full_matches * 12
+    if remainder != 0 {
+        let remainder_bits = if remainder < 3 {
+            remainder * 8
+        } else {
+            12
+        }
+        if bits > 9223372036854775807 - remainder_bits {
+            return Ok(9223372036854775807)
+        }
+        bits += remainder_bits
+    }
+    let bytes = bits / 8
+    let rounded = if bits % 8 == 0 { bytes } else { bytes + 1 }
+    return Ok(rounded)
+}
+
+@unique
+pub struct DeflateWriter {
+    input: ByteBuffer,
+    output: ByteBuffer,
+    limits: BoundedLimits,
+    received: i64,
+    compressed: i64,
+    output_cursor: i64,
+    state: i64,
+    failed: bool,
+    failure: BoundedError,
+    input_released: bool,
+    output_released: bool,
+}
+
+impl DeflateWriter {
+    pub fn create(limits: BoundedLimits) -> Result[DeflateWriter, BoundedError] {
+        try limits.validate()
+        let input = try bounded_deflate_new_buffer()
+        let output = bounded_deflate_new_buffer() catch |error| {
+            input.destroy()
+            return Err(error)
+        }
+        let headroom = if limits.max_compressed_bytes < 4096 {
+            limits.max_compressed_bytes
+        } else {
+            4096
+        }
+        output.reserve(headroom) catch |_| {
+            input.destroy()
+            output.destroy()
+            return Err(BoundedError.AllocationFailed)
+        }
+        return Ok(DeflateWriter {
+            input: input,
+            output: output,
+            limits: limits,
+            received: 0,
+            compressed: 0,
+            output_cursor: 0,
+            state: DEFLATE_STATE_OPEN,
+            failed: false,
+            failure: BoundedError.MalformedDeflate,
+            input_released: false,
+            output_released: false,
+        })
+    }
+
+    fn usable_failure(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        if self.state == DEFLATE_STATE_CLOSED {
+            return Some(BoundedError.Closed)
+        }
+        return None
+    }
+
+    fn release_storage(mut self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+            self.input_released = true
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+            self.output_released = true
+        }
+    }
+
+    fn fail(mut self, error: BoundedError) -> BoundedError {
+        if !self.failed {
+            self.failed = true
+            self.failure = error
+        }
+        self.release_storage()
+        return self.failure
+    }
+
+    pub fn write(mut self, data: ByteString) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        if data.len() < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.limits.max_chunk_bytes > 0 &&
+        data.len() > self.limits.max_chunk_bytes {
+            return Err(self.fail(BoundedError.ChunkLimitExceeded))
+        }
+        if data.len() > self.limits.max_expanded_bytes - self.received {
+            return Err(self.fail(BoundedError.ExpandedLimitExceeded))
+        }
+        bounded_deflate_append(self.input, data) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.received += data.len()
+        return Ok(void)
+    }
+
+    pub fn write_str(mut self, text: String) -> Result[void, BoundedError] {
+        return self.write(ByteString.from_str(text))
+    }
+
+    pub fn finish(mut self) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        let input = self.input
+        let source = ByteString.from_bytes(input)
+        let minimum = match bounded_deflate_minimum_wire_size(source.len()) {
+            Ok(value) => value,
+            Err(error) => { return Err(self.fail(error)) },
+        }
+        if minimum > self.limits.max_compressed_bytes {
+            return Err(self.fail(BoundedError.CompressedLimitExceeded))
+        }
+        bounded_emit_fixed(
+            source,
+            self.output,
+            self.limits.max_window_bytes,
+            self.limits.max_compressed_bytes,
+        ) catch |error| {
+            return Err(self.fail(error))
+        }
+        input.destroy()
+        self.input_released = true
+        self.compressed = self.output.len()
+        self.output_cursor = 0
+        self.state = DEFLATE_STATE_FINISHED
+        return Ok(void)
+    }
+
+    pub fn read(
+        mut self,
+        dst: ByteBuffer,
+        max_bytes: i64,
+    ) -> Result[i64, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if max_bytes < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.state != DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.NotFinished)
+        }
+        let available = self.output.len() - self.output_cursor
+        let count = if max_bytes < available { max_bytes } else { available }
+        if count == 0 {
+            return Ok(0)
+        }
+        let end = self.output_cursor + count
+        bounded_deflate_append_range(dst, self.output, self.output_cursor, end) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.output_cursor = end
+        return Ok(count)
+    }
+
+    pub fn compressed_bytes(self) -> i64 {
+        return self.compressed
+    }
+
+    pub fn input_bytes(self) -> i64 {
+        return self.received
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.state == DEFLATE_STATE_FINISHED
+    }
+
+    pub fn is_closed(self) -> bool {
+        return self.state == DEFLATE_STATE_CLOSED
+    }
+
+    pub fn error(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        return None
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.state == DEFLATE_STATE_CLOSED {
+            return
+        }
+        if !self.failed {
+            self.failed = true
+            self.failure = BoundedError.Cancelled
+        }
+        self.release_storage()
+    }
+
+    pub fn close(move self) -> void {
+        self.destroy()
+    }
+
+    fn destroy(self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+        }
+    }
+}
+
+@unique
+pub struct DeflateReader {
+    input: ByteBuffer,
+    output: ByteBuffer,
+    limits: BoundedLimits,
+    compressed: i64,
+    expanded: i64,
+    output_cursor: i64,
+    state: i64,
+    failed: bool,
+    failure: BoundedError,
+    input_released: bool,
+    output_released: bool,
+}
+
+impl DeflateReader {
+    pub fn create(limits: BoundedLimits) -> Result[DeflateReader, BoundedError] {
+        try limits.validate()
+        let input = try bounded_deflate_new_buffer()
+        let output = bounded_deflate_new_buffer() catch |error| {
+            input.destroy()
+            return Err(error)
+        }
+        return Ok(DeflateReader {
+            input: input,
+            output: output,
+            limits: limits,
+            compressed: 0,
+            expanded: 0,
+            output_cursor: 0,
+            state: DEFLATE_STATE_OPEN,
+            failed: false,
+            failure: BoundedError.MalformedDeflate,
+            input_released: false,
+            output_released: false,
+        })
+    }
+
+    fn usable_failure(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        if self.state == DEFLATE_STATE_CLOSED {
+            return Some(BoundedError.Closed)
+        }
+        return None
+    }
+
+    fn release_storage(mut self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+            self.input_released = true
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+            self.output_released = true
+        }
+    }
+
+    fn fail(mut self, error: BoundedError) -> BoundedError {
+        if !self.failed {
+            self.failed = true
+            self.failure = error
+        }
+        self.release_storage()
+        return self.failure
+    }
+
+    fn expansion_failure(self) -> BoundedError {
+        let ceiling = self.limits.expansion_allowance(self.compressed)
+        if ceiling < self.limits.max_expanded_bytes {
+            return BoundedError.ExpansionRatioExceeded
+        }
+        return BoundedError.ExpandedLimitExceeded
+    }
+
+    pub fn feed(mut self, chunk: ByteString) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        if chunk.len() < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.limits.max_chunk_bytes > 0 &&
+        chunk.len() > self.limits.max_chunk_bytes {
+            return Err(self.fail(BoundedError.ChunkLimitExceeded))
+        }
+        if chunk.len() > self.limits.max_compressed_bytes - self.input.len() {
+            return Err(self.fail(BoundedError.CompressedLimitExceeded))
+        }
+        bounded_deflate_append(self.input, chunk) catch |error| {
+            return Err(self.fail(error))
+        }
+        return Ok(void)
+    }
+
+    pub fn finish_input(mut self) -> Result[void, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if self.state == DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.AlreadyFinished)
+        }
+        self.compressed = self.input.len()
+        let ceiling = self.limits.expansion_allowance(self.compressed)
+        let source = ByteString.from_bytes(self.input)
+        let probed = probe_deflate(
+            source,
+            0,
+            ceiling,
+            self.limits.max_window_bytes,
+        ) catch |error| {
+            if error == BoundedError.ExpandedLimitExceeded {
+                return Err(self.fail(self.expansion_failure()))
+            }
+            return Err(self.fail(error))
+        }
+        if probed.consumed != self.input.len() {
+            return Err(self.fail(BoundedError.TrailingData))
+        }
+        let expanded = decode(source, ceiling) catch |error| {
+            if error == DeflateErr.OutputLimitExceeded {
+                return Err(self.fail(self.expansion_failure()))
+            }
+            return Err(self.fail(bounded_deflate_map_error(error)))
+        }
+        self.expanded = expanded.len()
+        let input = self.input
+        input.destroy()
+        self.input_released = true
+        let previous_output = self.output
+        previous_output.destroy()
+        self.output = expanded
+        self.output_cursor = 0
+        self.state = DEFLATE_STATE_FINISHED
+        return Ok(void)
+    }
+
+    pub fn read(
+        mut self,
+        dst: ByteBuffer,
+        max_bytes: i64,
+    ) -> Result[i64, BoundedError] {
+        match self.usable_failure() {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        if max_bytes < 0 {
+            return Err(BoundedError.InvalidArgument)
+        }
+        if self.state != DEFLATE_STATE_FINISHED {
+            return Err(BoundedError.NotFinished)
+        }
+        let available = self.output.len() - self.output_cursor
+        let count = if max_bytes < available { max_bytes } else { available }
+        if count == 0 {
+            return Ok(0)
+        }
+        let end = self.output_cursor + count
+        bounded_deflate_append_range(dst, self.output, self.output_cursor, end) catch |error| {
+            return Err(self.fail(error))
+        }
+        self.output_cursor = end
+        return Ok(count)
+    }
+
+    pub fn compressed_bytes(self) -> i64 {
+        return self.compressed
+    }
+
+    pub fn expanded_bytes(self) -> i64 {
+        return self.expanded
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.state == DEFLATE_STATE_FINISHED
+    }
+
+    pub fn is_closed(self) -> bool {
+        return self.state == DEFLATE_STATE_CLOSED
+    }
+
+    pub fn error(self) -> Option[BoundedError] {
+        if self.failed {
+            return Some(self.failure)
+        }
+        return None
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.state == DEFLATE_STATE_CLOSED {
+            return
+        }
+        if !self.failed {
+            self.failed = true
+            self.failure = BoundedError.Cancelled
+        }
+        self.release_storage()
+    }
+
+    pub fn close(move self) -> void {
+        self.destroy()
+    }
+
+    fn destroy(self) -> void {
+        if !self.input_released {
+            let input = self.input
+            input.destroy()
+        }
+        if !self.output_released {
+            let output = self.output
+            output.destroy()
+        }
+    }
+}

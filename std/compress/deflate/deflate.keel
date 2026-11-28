@@ -1,0 +1,1139 @@
+//! Bounded RFC 1951 raw Deflate block codec for Kovar.
+//!
+//! The core API consumes and returns binary `ByteString`/`ByteBuffer` values.
+//! Hex entry points are provided because bootstrap `String` values are
+//! NUL-terminated, while Deflate payloads are arbitrary octets.
+
+package std.compress.deflate
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_decode}
+
+pub const MAX_WINDOW: i64 = 32768
+pub const MAX_MATCH: i64 = 258
+
+const HASH_SIZE: i64 = 4096
+const MAX_HUFFMAN_BITS: i64 = 15
+const MAX_LITERAL_CODES: i64 = 288
+
+pub enum DeflateErr {
+    InvalidArgument,
+    AllocationFailed,
+    Truncated,
+    ReservedBlockType,
+    InvalidStoredLength,
+    InvalidHuffmanTree,
+    InvalidCode,
+    InvalidSymbol,
+    InvalidDistance,
+    OutputLimitExceeded,
+    TrailingData,
+    EmptyTree,
+}
+
+struct HuffmanDecoder {
+    counts: [16]i64,
+    first_code: [16]i64,
+    first_index: [16]i64,
+    symbols: [288]i64,
+    empty: bool,
+}
+
+struct HuffmanEncoder {
+    codes: [288]i64,
+    lengths: [288]i64,
+}
+
+struct DeflateCode {
+    symbol: i64,
+    extra_bits: i64,
+    extra_value: i64,
+}
+
+fn reverse_bits(value: u64, width: i64) -> u64 {
+    let mut source = value
+    let mut output: u64 = 0
+    let mut index = 0
+    while index < width {
+        output = (output << 1) | (source & 1)
+        source >>= 1
+        index += 1
+    }
+    return output
+}
+
+fn build_huffman_decoder(lengths: [288]i64, alphabet: i64, allow_empty: bool,
+    allow_single: bool,
+) -> Result[HuffmanDecoder, DeflateErr] {
+    if alphabet <= 0 || alphabet > MAX_LITERAL_CODES {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let mut counts: [16]i64 = [0; 16]
+    let mut first_code: [16]i64 = [0; 16]
+    let mut first_index: [16]i64 = [0; 16]
+    let mut symbols: [288]i64 = [0; 288]
+    let mut total = 0
+    let mut maximum = 0
+    let mut symbol = 0
+    while symbol < alphabet {
+        let width = lengths[symbol]
+        if width < 0 || width > MAX_HUFFMAN_BITS {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        if width > 0 {
+            counts[width] += 1
+            total += 1
+            if width > maximum {
+                maximum = width
+            }
+        }
+        symbol += 1
+    }
+    if total == 0 {
+        if allow_empty {
+            return Ok(HuffmanDecoder {
+                counts: counts,
+                first_code: first_code,
+                first_index: first_index,
+                symbols: symbols,
+                empty: true,
+            })
+        }
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let mut remaining = 1
+    let mut width = 1
+    while width <= MAX_HUFFMAN_BITS {
+        remaining = remaining * 2 - counts[width]
+        if remaining < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        width += 1
+    }
+    if remaining > 0 && ! (allow_single && total == 1 && maximum == 1) {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+
+    let mut code = 0
+    let mut index = 0
+    width = 1
+    while width <= MAX_HUFFMAN_BITS {
+        code = (code + counts[width - 1]) << 1
+        first_code[width] = code
+        first_index[width] = index
+        index += counts[width]
+        width += 1
+    }
+    let mut next: [16]i64 = [0; 16]
+    width = 1
+    while width <= MAX_HUFFMAN_BITS {
+        next[width] = first_index[width]
+        width += 1
+    }
+    symbol = 0
+    while symbol < alphabet {
+        width = lengths[symbol]
+        if width > 0 {
+            symbols[next[width]] = symbol
+            next[width] += 1
+        }
+        symbol += 1
+    }
+    return Ok(HuffmanDecoder {
+        counts: counts,
+        first_code: first_code,
+        first_index: first_index,
+        symbols: symbols,
+        empty: false,
+    })
+}
+
+fn build_huffman_encoder(lengths: [288]i64, alphabet: i64) -> Result[HuffmanEncoder, DeflateErr] {
+    if alphabet <= 0 || alphabet > MAX_LITERAL_CODES {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let mut counts: [16]i64 = [0; 16]
+    let mut total = 0
+    let mut symbol = 0
+    while symbol < alphabet {
+        let width = lengths[symbol]
+        if width < 0 || width > MAX_HUFFMAN_BITS {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        if width > 0 {
+            counts[width] += 1
+            total += 1
+        }
+        symbol += 1
+    }
+    if total == 0 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let mut remaining = 1
+    let mut width = 1
+    while width <= MAX_HUFFMAN_BITS {
+        remaining = remaining * 2 - counts[width]
+        if remaining < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        width += 1
+    }
+    if remaining != 0 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+
+    let mut codes: [288]i64 = [0; 288]
+    let mut next_code: [16]i64 = [0; 16]
+    let mut code = 0
+    width = 1
+    while width <= MAX_HUFFMAN_BITS {
+        code = (code + counts[width - 1]) << 1
+        next_code[width] = code
+        width += 1
+    }
+    symbol = 0
+    while symbol < alphabet {
+        width = lengths[symbol]
+        if width > 0 {
+            codes[symbol] = next_code[width]
+            next_code[width] += 1
+        }
+        symbol += 1
+    }
+    return Ok(HuffmanEncoder { codes: codes, lengths: lengths })
+}
+
+fn fixed_literal_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol <= 143 {
+        lengths[symbol] = 8
+        symbol += 1
+    }
+    while symbol <= 255 {
+        lengths[symbol] = 9
+        symbol += 1
+    }
+    while symbol <= 279 {
+        lengths[symbol] = 7
+        symbol += 1
+    }
+    while symbol <= 287 {
+        lengths[symbol] = 8
+        symbol += 1
+    }
+    return lengths
+}
+
+fn fixed_distance_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 32 {
+        lengths[symbol] = 5
+        symbol += 1
+    }
+    return lengths
+}
+
+fn fixed_literal_decoder() -> Result[HuffmanDecoder, DeflateErr] {
+    return build_huffman_decoder(fixed_literal_lengths(), 288, false, false)
+}
+
+fn fixed_distance_decoder() -> Result[HuffmanDecoder, DeflateErr] {
+    return build_huffman_decoder(fixed_distance_lengths(), 32, false, false)
+}
+
+fn fixed_literal_encoder() -> Result[HuffmanEncoder, DeflateErr] {
+    return build_huffman_encoder(fixed_literal_lengths(), 288)
+}
+
+fn fixed_distance_encoder() -> Result[HuffmanEncoder, DeflateErr] {
+    return build_huffman_encoder(fixed_distance_lengths(), 32)
+}
+
+fn code_length_order(index: i64) -> i64 {
+    return match index {
+        0 => 16,
+        1 => 17,
+        2 => 18,
+        3 => 0,
+        4 => 8,
+        5 => 7,
+        6 => 9,
+        7 => 6,
+        8 => 10,
+        9 => 5,
+        10 => 11,
+        11 => 4,
+        12 => 12,
+        13 => 3,
+        14 => 13,
+        15 => 2,
+        16 => 14,
+        17 => 1,
+        18 => 15,
+        _ => -1,
+    }
+}
+
+struct BitReader {
+    input: ByteString,
+    next_byte: i64,
+    bits: u64,
+    count: i64,
+}
+
+impl BitReader {
+    fn create(input: ByteString) -> BitReader {
+        return BitReader { input: input, next_byte: 0, bits: 0, count: 0 }
+    }
+
+    // RFC 1951 packs data bits least-significant first within each byte.
+    fn read_bits(mut self, width: i64) -> Result[u64, DeflateErr] {
+        if width < 0 || width > 32 {
+            return Err(DeflateErr.InvalidArgument)
+        }
+        while self.count < width {
+            if self.next_byte >= self.input.len() {
+                return Err(DeflateErr.Truncated)
+            }
+            let byte = self.input.at(self.next_byte) orelse { return Err(DeflateErr.Truncated) }
+            self.bits |= (byte as u64) << (self.count as u64)
+            self.next_byte += 1
+            self.count += 8
+        }
+        if width == 0 {
+            return Ok(0)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        let value = self.bits & mask
+        self.bits >>= width as u64
+        self.count -= width
+        return Ok(value)
+    }
+
+    fn align_byte(mut self) -> void {
+        let discard = self.count % 8
+        if discard != 0 {
+            self.bits >>= discard as u64
+            self.count -= discard
+        }
+    }
+
+}
+
+struct CompressedState {
+    reader: BitReader,
+    literal: HuffmanDecoder,
+    distance: HuffmanDecoder,
+}
+
+struct BitWriter {
+    output: ByteBuffer,
+    bits: u64,
+    count: i64,
+}
+
+impl BitWriter {
+    fn create(output: ByteBuffer) -> BitWriter {
+        return BitWriter { output: output, bits: 0, count: 0 }
+    }
+
+    fn write_bits(mut self, value: u64, width: i64) -> Result[void, DeflateErr] {
+        if width < 0 || width > 32 {
+            return Err(DeflateErr.InvalidArgument)
+        }
+        if width == 0 {
+            return Ok(void)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        self.bits |= (value & mask) << (self.count as u64)
+        self.count += width
+        while self.count >= 8 {
+            let byte = (self.bits & 255) as u8
+            self.output.push_byte(byte) catch |_| { return Err(DeflateErr.AllocationFailed) }
+            self.bits >>= 8
+            self.count -= 8
+        }
+        return Ok(void)
+    }
+
+    fn align_byte(mut self) -> Result[void, DeflateErr] {
+        let padding = (8 - self.count % 8) % 8
+        if padding == 0 {
+            return Ok(void)
+        }
+        return self.write_bits(0, padding)
+    }
+
+    fn finish(mut self) -> Result[void, DeflateErr] {
+        return self.align_byte()
+    }
+
+    fn write_code(mut self, code: i64, width: i64) -> Result[void, DeflateErr] {
+        if width <= 0 || width > MAX_HUFFMAN_BITS {
+            return Err(DeflateErr.InvalidSymbol)
+        }
+        return self.write_bits(reverse_bits(code as u64, width), width)
+    }
+}
+
+fn deflate_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn input_byte(input: ByteString, index: i64) -> i64 {
+    return match input.at(index) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
+
+fn deflate_hex_digit(value: i64) -> u8 {
+    return if value < 10 { (48 + value) as u8 } else { (87 + value) as u8 }
+}
+
+fn hex_encode_fallible(input: ByteString) -> Result[String, DeflateErr] {
+    let size = input.len()
+    if size < 0 || size > 0x7fffffffffffffff / 2 {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let output = Bytes.owned_with_capacity(size * 2) catch |_| {
+        return Err(DeflateErr.AllocationFailed)
+    }
+    defer output.destroy()
+    let mut index = 0
+    while index < size {
+        let byte = input.at(index) orelse { return Err(DeflateErr.Truncated) }
+        let value = byte as i64
+        output.push_byte(deflate_hex_digit(value >> 4)) catch |_| {
+            return Err(DeflateErr.AllocationFailed)
+        }
+        output.push_byte(deflate_hex_digit(value & 15)) catch |_| {
+            return Err(DeflateErr.AllocationFailed)
+        }
+        index += 1
+    }
+    let text = output.to_str() catch |_| { return Err(DeflateErr.AllocationFailed) }
+    return Ok(text)
+}
+
+fn length_details(symbol: i64) -> Result[DeflateCode, DeflateErr] {
+    if symbol < 257 || symbol > 285 {
+        return Err(DeflateErr.InvalidSymbol)
+    }
+    if symbol <= 264 {
+        return Ok(DeflateCode { symbol: symbol, extra_bits: 0, extra_value: 3 + symbol - 257 })
+    }
+    if symbol <= 268 {
+        return Ok(DeflateCode {
+            symbol: symbol,
+            extra_bits: 1,
+            extra_value: 11 + (symbol - 265) * 2,
+        })
+    }
+    if symbol <= 272 {
+        return Ok(DeflateCode {
+            symbol: symbol,
+            extra_bits: 2,
+            extra_value: 19 + (symbol - 269) * 4,
+        })
+    }
+    if symbol <= 276 {
+        return Ok(DeflateCode {
+            symbol: symbol,
+            extra_bits: 3,
+            extra_value: 35 + (symbol - 273) * 8,
+        })
+    }
+    if symbol <= 280 {
+        return Ok(DeflateCode {
+            symbol: symbol,
+            extra_bits: 4,
+            extra_value: 67 + (symbol - 277) * 16,
+        })
+    }
+    if symbol <= 284 {
+        return Ok(DeflateCode {
+            symbol: symbol,
+            extra_bits: 5,
+            extra_value: 131 + (symbol - 281) * 32,
+        })
+    }
+    return Ok(DeflateCode { symbol: 285, extra_bits: 0, extra_value: 258 })
+}
+
+fn encoded_length(length: i64) -> Result[DeflateCode, DeflateErr] {
+    if length < 3 || length > MAX_MATCH {
+        return Err(DeflateErr.InvalidSymbol)
+    }
+    if length <= 10 {
+        return Ok(DeflateCode {
+            symbol: 257 + length - 3,
+            extra_bits: 0,
+            extra_value: 0,
+        })
+    }
+    if length <= 18 {
+        return Ok(DeflateCode {
+            symbol: 265 + (length - 11) / 2,
+            extra_bits: 1,
+            extra_value: (length - 11) % 2,
+        })
+    }
+    if length <= 34 {
+        return Ok(DeflateCode {
+            symbol: 269 + (length - 19) / 4,
+            extra_bits: 2,
+            extra_value: (length - 19) % 4,
+        })
+    }
+    if length <= 66 {
+        return Ok(DeflateCode {
+            symbol: 273 + (length - 35) / 8,
+            extra_bits: 3,
+            extra_value: (length - 35) % 8,
+        })
+    }
+    if length <= 130 {
+        return Ok(DeflateCode {
+            symbol: 277 + (length - 67) / 16,
+            extra_bits: 4,
+            extra_value: (length - 67) % 16,
+        })
+    }
+    if length <= 257 {
+        return Ok(DeflateCode {
+            symbol: 281 + (length - 131) / 32,
+            extra_bits: 5,
+            extra_value: (length - 131) % 32,
+        })
+    }
+    return Ok(DeflateCode { symbol: 285, extra_bits: 0, extra_value: 0 })
+}
+
+fn distance_details(symbol: i64) -> Result[DeflateCode, DeflateErr] {
+    if symbol < 0 || symbol > 29 {
+        return Err(DeflateErr.InvalidDistance)
+    }
+    if symbol < 4 {
+        return Ok(DeflateCode { symbol: symbol, extra_bits: 0, extra_value: symbol + 1 })
+    }
+    let mut code = 4
+    let mut base = 5
+    let mut width = 1
+    while code < symbol {
+        base += (1 as i64) << width
+        code += 1
+        if code % 2 == 0 {
+            width += 1
+        }
+    }
+    return Ok(DeflateCode { symbol: symbol, extra_bits: width, extra_value: base })
+}
+
+fn encoded_distance(distance: i64) -> Result[DeflateCode, DeflateErr] {
+    if distance < 1 || distance > MAX_WINDOW {
+        return Err(DeflateErr.InvalidDistance)
+    }
+    if distance <= 4 {
+        return Ok(DeflateCode {
+            symbol: distance - 1,
+            extra_bits: 0,
+            extra_value: 0,
+        })
+    }
+    let mut code = 4
+    let mut base = 5
+    let mut width = 1
+    while code < 30 {
+        let span = (1 as i64) << width
+        if distance < base + span {
+            return Ok(DeflateCode {
+                symbol: code,
+                extra_bits: width,
+                extra_value: distance - base,
+            })
+        }
+        base += span
+        code += 1
+        if code % 2 == 0 {
+            width += 1
+        }
+    }
+    return Err(DeflateErr.InvalidDistance)
+}
+
+fn hash_three(input: ByteString, index: i64) -> i64 {
+    let first = input_byte(input, index)
+    let second = input_byte(input, index + 1)
+    let third = input_byte(input, index + 2)
+    return (((first * 251 + second) * 251 + third) & (HASH_SIZE - 1))
+}
+
+fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: HuffmanEncoder,
+    move distance: HuffmanEncoder,
+) -> Result[BitWriter, DeflateErr] {
+    let size = input.len()
+    let mut head: [4096]i64 = [0; 4096]
+    let mut previous = match Vec[i64].try_owned_with_capacity(size) {
+        Some(value) => value,
+        None => { return Err(DeflateErr.AllocationFailed) },
+    }
+    defer previous.destroy()
+    let mut position = 0
+    while position < size {
+        let mut best_length = 0
+        let mut best_distance = 0
+        let mut hash = 0
+        if position + 2 < size {
+            hash = hash_three(input, position)
+            let mut entry = head[hash]
+            let mut attempts = 0
+            let limit = deflate_min(MAX_MATCH, size - position)
+            while entry != 0 && attempts < 64 {
+                let candidate = entry - 1
+                let candidate_distance = position - candidate
+                if candidate_distance <= 0 || candidate_distance > MAX_WINDOW {
+                    break
+                }
+                let mut matched = 0
+                while matched < limit &&
+                input_byte(input, position + matched) == input_byte(input, candidate + matched) {
+                    matched += 1
+                }
+                if matched > best_length {
+                    best_length = matched
+                    best_distance = candidate_distance
+                    if matched == limit {
+                        break
+                    }
+                }
+                entry = previous.get(candidate) orelse 0
+                attempts += 1
+            }
+        }
+        let mut advance = 1
+        if best_length >= 3 {
+            let length_code = try encoded_length(best_length)
+            let length_width = literal.lengths[length_code.symbol]
+            if length_width <= 0 {
+                return Err(DeflateErr.InvalidSymbol)
+            }
+            try writer.write_code(literal.codes[length_code.symbol], length_width)
+            if length_code.extra_bits > 0 {
+                try writer.write_bits(length_code.extra_value as u64, length_code.extra_bits)
+            }
+            let distance_code = try encoded_distance(best_distance)
+            let distance_width = distance.lengths[distance_code.symbol]
+            if distance_width <= 0 {
+                return Err(DeflateErr.InvalidSymbol)
+            }
+            try writer.write_code(distance.codes[distance_code.symbol], distance_width)
+            if distance_code.extra_bits > 0 {
+                try writer.write_bits(distance_code.extra_value as u64, distance_code.extra_bits)
+            }
+            advance = best_length
+        } else {
+            let value = input_byte(input, position)
+            if value < 0 {
+                return Err(DeflateErr.Truncated)
+            }
+            let width = literal.lengths[value]
+            if width <= 0 {
+                return Err(DeflateErr.InvalidSymbol)
+            }
+            try writer.write_code(literal.codes[value], width)
+        }
+
+        let end = position + advance
+        while position < end {
+            if position + 2 < size {
+                hash = hash_three(input, position)
+                previous.push(head[hash])
+                head[hash] = position + 1
+            } else {
+                previous.push(0)
+            }
+            position += 1
+        }
+    }
+    let eob_width = literal.lengths[256]
+    if eob_width <= 0 {
+        return Err(DeflateErr.InvalidSymbol)
+    }
+    try writer.write_code(literal.codes[256], eob_width)
+    return Ok(writer)
+}
+
+fn encode_fixed_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+    let literal = try fixed_literal_encoder()
+    let distance = try fixed_distance_encoder()
+    let mut writer = BitWriter.create(output)
+    try writer.write_bits(1, 1)
+    try writer.write_bits(1, 2)
+    writer = try encode_lz_tokens(writer, input, literal, distance)
+    return writer.finish()
+}
+
+pub fn encode_fixed(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    let output = Bytes.owned_with_capacity(0) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match encode_fixed_impl(input, output) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+pub fn encode_fixed_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode_fixed(ByteString.from_str(data))
+    defer output.destroy()
+    return hex_encode_fallible(ByteString.from_bytes(output))
+}
+
+fn dynamic_literal_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol <= 285 {
+        if symbol <= 1 {
+            lengths[symbol] = 7
+        } else if symbol <= 143 {
+            lengths[symbol] = 8
+        } else if symbol <= 255 {
+            lengths[symbol] = 9
+        } else if symbol <= 279 {
+            lengths[symbol] = 7
+        } else {
+            lengths[symbol] = 8
+        }
+        symbol += 1
+    }
+    return lengths
+}
+
+fn dynamic_distance_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 30 {
+        lengths[symbol] = if symbol < 2 { 4 } else { 5 }
+        symbol += 1
+    }
+    return lengths
+}
+
+fn dynamic_code_length_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 16 {
+        lengths[symbol] = 4
+        symbol += 1
+    }
+    return lengths
+}
+
+fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+    let literal_lengths = dynamic_literal_lengths()
+    let distance_lengths = dynamic_distance_lengths()
+    let code_lengths = dynamic_code_length_lengths()
+    let literal = try build_huffman_encoder(literal_lengths, 286)
+    let distance = try build_huffman_encoder(distance_lengths, 30)
+    let code_tree = try build_huffman_encoder(code_lengths, 19)
+    let mut writer = BitWriter.create(output)
+    try writer.write_bits(1, 1)
+    try writer.write_bits(2, 2)
+    try writer.write_bits(29, 5)
+    try writer.write_bits(29, 5)
+    try writer.write_bits(15, 4)
+
+    let mut index = 0
+    while index < 19 {
+        let symbol = code_length_order(index)
+        if symbol < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        try writer.write_bits(code_lengths[symbol] as u64, 3)
+        index += 1
+    }
+    index = 0
+    while index < 286 {
+        try writer.write_code(code_tree.codes[literal_lengths[index]],
+            code_tree.lengths[literal_lengths[index]],
+        )
+        index += 1
+    }
+    index = 0
+    while index < 30 {
+        try writer.write_code(code_tree.codes[distance_lengths[index]],
+            code_tree.lengths[distance_lengths[index]],
+        )
+        index += 1
+    }
+    writer = try encode_lz_tokens(writer, input, literal, distance)
+    return writer.finish()
+}
+
+pub fn encode_dynamic(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    let output = Bytes.owned_with_capacity(0) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match encode_dynamic_impl(input, output) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+pub fn encode_dynamic_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode_dynamic(ByteString.from_str(data))
+    defer output.destroy()
+    return hex_encode_fallible(ByteString.from_bytes(output))
+}
+
+// Choose fixed blocks for small payloads and dynamic blocks otherwise.
+pub fn encode(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    if input.len() < 512 {
+        return encode_fixed(input)
+    }
+    return encode_dynamic(input)
+}
+
+pub fn encode_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode(ByteString.from_str(data))
+    defer output.destroy()
+    return hex_encode_fallible(ByteString.from_bytes(output))
+}
+
+fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, count: i64,
+    final: bool,
+) -> Result[BitWriter, DeflateErr] {
+    try writer.write_bits(if final { 1 } else { 0 }, 1)
+    try writer.write_bits(0, 2)
+    try writer.align_byte()
+    try writer.write_bits(count as u64, 16)
+    try writer.write_bits((65535 - count) as u64, 16)
+    let end = offset + count
+    let mut cursor = offset
+    while cursor < end {
+        let byte = input_byte(input, cursor)
+        if byte < 0 {
+            return Err(DeflateErr.Truncated)
+        }
+        try writer.write_bits(byte as u64, 8)
+        cursor += 1
+    }
+    return Ok(writer)
+}
+
+fn encode_stored_chunked_impl(input: ByteString, output: ByteBuffer, chunk_bytes: i64)
+-> Result[void, DeflateErr] {
+    let mut writer = BitWriter.create(output)
+    let size = input.len()
+    if size == 0 {
+        writer = try write_stored_block(writer, input, 0, 0, true)
+        return writer.finish()
+    }
+    let mut offset = 0
+    while offset < size {
+        let count = deflate_min(chunk_bytes, size - offset)
+        let final = offset + count == size
+        writer = try write_stored_block(writer, input, offset, count, final)
+        offset += count
+    }
+    return writer.finish()
+}
+
+/// Emit one or more stored blocks. The final block carries BFINAL=1.
+pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    return encode_stored_chunked(input, 65535)
+}
+
+/// Split stored blocks at `chunk_bytes` while preserving the input.
+pub fn encode_stored_chunked(
+    input: ByteString,
+    chunk_bytes: i64,
+) -> Result[ByteBuffer, DeflateErr] {
+    if chunk_bytes <= 0 || chunk_bytes > 65535 {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let output = Bytes.owned_with_capacity(0) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match encode_stored_chunked_impl(input, output, chunk_bytes) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+fn inflate_stored(mut reader: BitReader, output: ByteBuffer, max_output: i64)
+-> Result[BitReader, DeflateErr] {
+    reader.align_byte()
+    let low = try reader.read_bits(8)
+    let high = try reader.read_bits(8)
+    let count = (low | (high << 8)) as i64
+    let nlow = try reader.read_bits(8)
+    let nhigh = try reader.read_bits(8)
+    let complement = (nlow | (nhigh << 8)) as i64
+    if count + complement != 65535 {
+        return Err(DeflateErr.InvalidStoredLength)
+    }
+    if count > max_output - output.len() {
+        return Err(DeflateErr.OutputLimitExceeded)
+    }
+    let mut index = 0
+    while index < count {
+        let byte = try reader.read_bits(8)
+        output.push_byte(byte as u8) catch |_| { return Err(DeflateErr.AllocationFailed) }
+        index += 1
+    }
+    return Ok(reader)
+}
+
+fn inflate_dynamic(reader: BitReader) -> Result[CompressedState, DeflateErr] {
+    let mut input = reader
+    let literal_count_raw = try input.read_bits(5)
+    if literal_count_raw > 29 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let literal_count = literal_count_raw as i64 + 257
+    let distance_count = (try input.read_bits(5)) as i64 + 1
+    if distance_count > 32 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let code_length_count = (try input.read_bits(4)) as i64 + 4
+
+    let mut code_lengths: [288]i64 = [0; 288]
+    let mut index = 0
+    while index < code_length_count {
+        let slot = code_length_order(index)
+        if slot < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        code_lengths[slot] = (try input.read_bits(3)) as i64
+        index += 1
+    }
+    let code_tree = try build_huffman_decoder(code_lengths, 19, false, false)
+
+    let total = literal_count + distance_count
+    let mut lengths: [320]i64 = [0; 320]
+    let mut previous = 0
+    index = 0
+    while index < total {
+        let mut symbol = -1
+        let mut code = 0
+        let mut width = 1
+        while width <= MAX_HUFFMAN_BITS {
+            let bit = try input.read_bits(1)
+            code = (code << 1) | (bit as i64)
+            let count = code_tree.counts[width]
+            let first = code_tree.first_code[width]
+            if code >= first && code < first + count {
+                let offset = code_tree.first_index[width]+code - first
+                if offset < 0 || offset >= MAX_LITERAL_CODES {
+                    return Err(DeflateErr.InvalidHuffmanTree)
+                }
+                symbol = code_tree.symbols[offset]
+                break
+            }
+            width += 1
+        }
+        if symbol < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        if symbol <= 15 {
+            lengths[index] = symbol
+            previous = symbol
+            index += 1
+        } else if symbol == 16 {
+            if index == 0 {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            let repeat = (try input.read_bits(2)) as i64 + 3
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            let mut copied = 0
+            while copied < repeat {
+                lengths[index] = previous
+                index += 1
+                copied += 1
+            }
+        } else if symbol == 17 {
+            let repeat = (try input.read_bits(3)) as i64 + 3
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            previous = 0
+            index += repeat
+        } else if symbol == 18 {
+            let repeat = (try input.read_bits(7)) as i64 + 11
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            previous = 0
+            index += repeat
+        } else {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+    }
+
+    let mut literal_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < literal_count {
+        literal_lengths[index] = lengths[index]
+        index += 1
+    }
+    if literal_lengths[256] == 0 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let mut distance_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < distance_count {
+        distance_lengths[index] = lengths[literal_count + index]
+        index += 1
+    }
+    let literal = try build_huffman_decoder(literal_lengths, literal_count, false, true)
+    let distance = try build_huffman_decoder(distance_lengths, distance_count, true, true)
+    return Ok(CompressedState { reader: input, literal: literal, distance: distance })
+}
+
+fn inflate_compressed(mut state: CompressedState, output: ByteBuffer, max_output: i64)
+-> Result[BitReader, DeflateErr] {
+    while true {
+        let mut symbol = -1
+        let mut code = 0
+        let mut width = 1
+        while width <= MAX_HUFFMAN_BITS {
+            let bit = try state.reader.read_bits(1)
+            code = (code << 1) | (bit as i64)
+            let count = state.literal.counts[width]
+            let first = state.literal.first_code[width]
+            if code >= first && code < first + count {
+                let offset = state.literal.first_index[width]+code - first
+                if offset < 0 || offset >= MAX_LITERAL_CODES {
+                    return Err(DeflateErr.InvalidCode)
+                }
+                symbol = state.literal.symbols[offset]
+                break
+            }
+            width += 1
+        }
+        if symbol < 0 {
+            return Err(DeflateErr.InvalidCode)
+        }
+        if symbol < 256 {
+            if output.len() >= max_output {
+                return Err(DeflateErr.OutputLimitExceeded)
+            }
+            output.push_byte(symbol as u8) catch |_| {
+                return Err(DeflateErr.AllocationFailed)
+            }
+        } else if symbol == 256 {
+            return Ok(state.reader)
+        } else {
+            let length_code = try length_details(symbol)
+            let length_extra = try state.reader.read_bits(length_code.extra_bits)
+            let length = length_code.extra_value + length_extra as i64
+            if state.distance.empty {
+                return Err(DeflateErr.InvalidDistance)
+            }
+            let mut distance_symbol = -1
+            code = 0
+            width = 1
+            while width <= MAX_HUFFMAN_BITS {
+                let distance_bit = try state.reader.read_bits(1)
+                code = (code << 1) | (distance_bit as i64)
+                let distance_count = state.distance.counts[width]
+                let distance_first = state.distance.first_code[width]
+                if code >= distance_first && code < distance_first + distance_count {
+                    let distance_offset = state.distance.first_index[width]+code - distance_first
+                    if distance_offset < 0 || distance_offset >= MAX_LITERAL_CODES {
+                        return Err(DeflateErr.InvalidCode)
+                    }
+                    distance_symbol = state.distance.symbols[distance_offset]
+                    break
+                }
+                width += 1
+            }
+            if distance_symbol < 0 {
+                return Err(DeflateErr.InvalidCode)
+            }
+            let distance_code = try distance_details(distance_symbol)
+            let distance_extra = try state.reader.read_bits(distance_code.extra_bits)
+            let back = distance_code.extra_value + distance_extra as i64
+            if back <= 0 || back > output.len() || back > MAX_WINDOW {
+                return Err(DeflateErr.InvalidDistance)
+            }
+            if length > max_output - output.len() {
+                return Err(DeflateErr.OutputLimitExceeded)
+            }
+            let mut copied = 0
+            while copied < length {
+                let source = output.len() - back
+                let byte = output.at(source) orelse { return Err(DeflateErr.InvalidDistance) }
+                output.push_byte(byte) catch |_| { return Err(DeflateErr.AllocationFailed) }
+                copied += 1
+            }
+        }
+    }
+    return Err(DeflateErr.Truncated)
+}
+
+fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
+-> Result[void, DeflateErr] {
+    let mut input = reader
+    let mut final = false
+    while !final {
+        final = (try input.read_bits(1)) != 0
+        let block_type = try input.read_bits(2)
+        if block_type == 0 {
+            input = try inflate_stored(input, output, max_output)
+        } else if block_type == 1 {
+            let literal = try fixed_literal_decoder()
+            let distance = try fixed_distance_decoder()
+            let state = CompressedState { reader: input, literal: literal, distance: distance }
+            input = try inflate_compressed(state, output, max_output)
+        } else if block_type == 2 {
+            let state = try inflate_dynamic(input)
+            input = try inflate_compressed(state, output, max_output)
+        } else if block_type == 3 {
+            return Err(DeflateErr.ReservedBlockType)
+        } else {
+            return Err(DeflateErr.ReservedBlockType)
+        }
+    }
+    if input.next_byte != input.input.len() {
+        return Err(DeflateErr.TrailingData)
+    }
+    return Ok(void)
+}
+
+/// Decode exactly one raw Deflate stream and reject bytes after BFINAL.
+pub fn decode(input: ByteString, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+    if max_output < 0 {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let capacity = deflate_min(max_output, 4096)
+    let output = Bytes.owned_with_capacity(capacity) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match inflate_stream(BitReader.create(input), output, max_output) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+    let input = hex_decode(encoded_hex) catch |_| { return Err(DeflateErr.InvalidArgument) }
+    return decode(input, max_output)
+}
+
+pub fn encode_stored_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode_stored(ByteString.from_str(data))
+    defer output.destroy()
+    return hex_encode_fallible(ByteString.from_bytes(output))
+}
