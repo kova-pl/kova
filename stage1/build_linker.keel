@@ -113,6 +113,10 @@ fn build_link_flavor(target: BuildTarget) -> i64 {
 
 fn build_shared_runtime(config: BuildLinkConfig, flavor: i64) -> String {
     let suffix = if flavor == 2 { ".dylib" } else if flavor == 3 { ".dll" } else { ".so" }
+    if flavor == 3 {
+        let dll = build_runtime_find(config.runtime_dirs, "kovar_rt_shared.dll", "keel_rt_shared.dll")
+        if !str_eq(dll, "") { return dll }
+    }
     return build_runtime_find(config.runtime_dirs, "libkovar_rt_shared" ++ suffix, "libkeel_rt_shared" ++ suffix)
 }
 
@@ -372,6 +376,24 @@ fn build_link_wasm(config: BuildLinkConfig) -> i64 {
     return args
 }
 
+fn build_link_input_error(inputs: i64, dynamic: bool) -> String {
+    let mut i = 0
+    while i < svec_len(inputs) {
+        let path = svec_get(inputs, i)
+        let name = build_link_filename(path)
+        if dynamic && build_one_of(name, "libkovar_rt.a|libkovar_rt_compact.a|kovar_rt.lib|libkeel_rt.a|libkeel_rt_compact.a|keel_rt.lib") {
+            return "dynamic link cannot embed the static Kovar runtime: " ++ path
+        }
+        if !dynamic && (str_starts_with(name, "libkovar_rt_shared.") || str_starts_with(name, "kovar_rt_shared.") ||
+            str_starts_with(name, "libkovar_deps_") || str_starts_with(name, "libkeel_rt_shared.") ||
+            str_starts_with(name, "keel_rt_shared.") || str_starts_with(name, "libkeel_deps_")) {
+            return "static link requires static Kovar libraries: " ++ path
+        }
+        i += 1
+    }
+    return ""
+}
+
 fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
     let flavor = build_link_flavor(config.options.target)
     let empty = svec_new()
@@ -395,7 +417,14 @@ fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
         error = "release line-table sidecars require a Mach-O or ELF executable"
     }
     if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
+    let has_shared = !str_eq(shared, "")
+    error = build_link_input_error(config.objects, has_shared)
+    if str_eq(error, "") { error = build_link_input_error(config.libraries, has_shared) }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
     let runtime = build_link_runtime(config, flavor, shared)
+    if has_shared && flavor == 3 && svec_len(runtime) == 0 {
+        return BuildLinkRecipe { flavor: flavor, args: empty, error: "dynamic Kovar runtime lacks its COFF import library" }
+    }
     let rpaths = build_link_rpaths(config, shared, flavor)
     let mut compact = ""
     if !config.shared && str_eq(shared, "") && config.options.opt > 0 &&

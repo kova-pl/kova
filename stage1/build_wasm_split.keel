@@ -511,3 +511,35 @@ fn build_wasm_package(plan: BuildWasmPlan, configs: Vec[BuildLinkConfig], output
     }
     return build_publish_text(importmap, build_wasm_importmap(plan), false)
 }
+
+fn build_wasm_link_module(config: BuildLinkConfig, component_tool: String, adapter: String) -> String {
+    if !build_wasm_target(config.options.target) || config.shared || str_eq(config.output, "") {
+        return "standalone Wasm link requires an output and a non-shared Wasm target"
+    }
+    let output = config.output
+    let parent = build_parent(output)
+    if !str_eq(parent, "") && unsafe { keel_host_mkdir_p(parent) } != 0 {
+        return build_host_error("cannot create Wasm output directory")
+    }
+    let suffix = build_random_suffix()
+    if str_eq(suffix, "") { return "cannot allocate Wasm staging path" }
+    let temp = output ++ "." ++ suffix ++ ".tmp"
+    let mut compile = config
+    compile.output = temp
+    compile.libraries = svec_new()
+    build_link_add(compile.libraries, config.libraries)
+    let runtime = build_wasm_runtime_args(config, false)
+    build_link_add(compile.libraries, runtime)
+    if svec_len(runtime) > 0 { compile.wasm_exports = true }
+    let mut error = build_link(build_link_recipe(compile))
+    if str_eq(error, "") && !build_wasm_binary(temp, false) { error = "linker returned an invalid core Wasm module" }
+    if str_eq(error, "") {
+        if str_eq(config.options.target.os, "wasip2") {
+            error = build_wasm_component(component_tool, temp, output, adapter)
+        } else if unsafe { keel_host_rename(temp, output) } != 0 {
+            error = build_host_error("cannot publish " ++ output)
+        }
+    }
+    let _removed = unsafe { keel_host_unlink(temp) }
+    return error
+}
