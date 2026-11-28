@@ -10,6 +10,8 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const HEADER_LIMIT = 8192;
 const BODY_LIMIT = 64 * 1024 * 1024;
+const DEFAULT_LOW_HIT_QUERY = 'qzxqzx_b13_no_such_symbol_9377';
+const DEFAULT_LOW_HIT_BUDGET_MS = 5000;
 
 function parseArgs(argv) {
     const options = {};
@@ -36,6 +38,23 @@ function integerOption(options, name, fallback, {minimum = 0} = {}) {
     const value = Number(raw);
     if (!Number.isSafeInteger(value) || value < minimum) throw new Error(`invalid --${name}: ${raw}`);
     return value;
+}
+
+function countWorkspaceFiles(root) {
+    let count = 0;
+    const pending = [root];
+    while (pending.length > 0) {
+        const directory = pending.pop();
+        for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+            if (entry.isDirectory()) {
+                if (!['.git', 'build', 'keel-out', '.keel-cache', 'node_modules', 'target', '.venv', 'dist']
+                    .includes(entry.name)) pending.push(path.join(directory, entry.name));
+            } else if (entry.isFile() && entry.name.endsWith('.keel')) {
+                ++count;
+            }
+        }
+    }
+    return count;
 }
 
 function locate(text, needle, {occurrence = 0, offset = 0, from = 0} = {}) {
@@ -318,7 +337,10 @@ async function measureQuery(client, method, params, iterations, validate) {
     return summarize(samples);
 }
 
-async function runSession({keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs}) {
+async function runSession({
+    keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs,
+    lowHitQuery, lowHitBudgetMs,
+}) {
     const rootUri = pathToFileURL(fs.realpathSync(workspace)).href;
     const fileUri = pathToFileURL(fs.realpathSync(filePath)).href;
     const definitionUri = pathToFileURL(fs.realpathSync(definitionFile)).href;
@@ -340,6 +362,18 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
         assert.equal(initialized.capabilities?.completionProvider?.resolveProvider, false);
         assert.equal(initialized.capabilities?.definitionProvider, true);
         assert.equal(initialized.capabilities?.hoverProvider, true);
+
+        const lowHitStarted = performance.now();
+        const lowHitSymbols = await client.request(
+            'workspace/symbol',
+            {query: lowHitQuery},
+            Math.max(lowHitBudgetMs, 1000),
+        );
+        const lowHitMs = performance.now() - lowHitStarted;
+        assert.deepEqual(lowHitSymbols, [],
+            `low-hit workspace/symbol returned matches for ${JSON.stringify(lowHitQuery)}`);
+        assert.ok(lowHitMs <= lowHitBudgetMs,
+            `low-hit workspace/symbol took ${lowHitMs.toFixed(1)} ms, budget is ${lowHitBudgetMs} ms`);
 
         const workspaceStarted = performance.now();
         const symbols = await client.request('workspace/symbol', {query: 'secret_bias'}, timeoutMs);
@@ -415,12 +449,14 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
 
         diagnostics.push({
             initialize_ms: initializeMs,
+            workspace_symbol_low_hit_ms: lowHitMs,
             workspace_symbol_ms: workspaceSymbolMs,
             startup_ms: startupMs,
             did_open_ms: didOpenMs,
             completion,
             definition,
             hover: hoverResult,
+            workspace_symbol_low_hit_count: lowHitSymbols.length,
             workspace_symbol_count: symbols.length,
         });
     } finally {
@@ -452,21 +488,37 @@ async function main() {
     const warmupSessions = integerOption(options, 'warmup-sessions', 0, {minimum: 0});
     const iterations = integerOption(options, 'iterations', 20, {minimum: 1});
     const timeoutMs = integerOption(options, 'timeout-ms', 300000, {minimum: 1000});
+    const lowHitQuery = options['low-hit-query'] ?? DEFAULT_LOW_HIT_QUERY;
+    const lowHitBudgetMs = integerOption(
+        options,
+        'low-hit-budget-ms',
+        DEFAULT_LOW_HIT_BUDGET_MS,
+        {minimum: 1},
+    );
     assert.ok(fs.statSync(keelc).isFile(), `keelc is not a file: ${keelc}`);
     assert.ok(fs.statSync(workspace).isDirectory(), `workspace is not a directory: ${workspace}`);
     assert.ok(fs.statSync(filePath).isFile(), `benchmark file is not a file: ${filePath}`);
     assert.ok(fs.statSync(definitionFile).isFile(),
         `definition file is not a file: ${definitionFile}`);
+    assert.ok(lowHitQuery.length > 0, '--low-hit-query must not be empty');
+    const workspaceFileCount = countWorkspaceFiles(workspace);
+    if (options['expected-workspace-files'] !== undefined) {
+        const expected = integerOption(options, 'expected-workspace-files', workspaceFileCount, {minimum: 1});
+        assert.equal(workspaceFileCount, expected,
+            'generated workspace contains an unexpected number of Keel files');
+    }
 
     for (let index = 0; index < warmupSessions; ++index) {
         await runSession({
             keelc, workspace, filePath, definitionFile, prefix, iterations: 1, timeoutMs,
+            lowHitQuery, lowHitBudgetMs,
         });
     }
     const measured = [];
     for (let index = 0; index < sessions; ++index) {
         measured.push(await runSession({
             keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs,
+            lowHitQuery, lowHitBudgetMs,
         }));
     }
 
@@ -475,8 +527,11 @@ async function main() {
         warmup_sessions: warmupSessions,
         query_iterations: iterations,
         package_prefix: prefix,
+        low_hit_query: lowHitQuery,
+        low_hit_budget_ms: lowHitBudgetMs,
         metrics: {
             initialize: summarize(collect(measured, 'initialize_ms')),
+            workspace_symbol_low_hit: summarize(collect(measured, 'workspace_symbol_low_hit_ms')),
             workspace_symbol: summarize(collect(measured, 'workspace_symbol_ms')),
             startup: summarize(collect(measured, 'startup_ms')),
             did_open_diagnostics: summarize(collect(measured, 'did_open_ms')),
@@ -486,6 +541,8 @@ async function main() {
         },
         assertions: {
             initialize_capabilities: true,
+            workspace_symbol_low_hit_empty: true,
+            workspace_symbol_low_hit_within_budget: true,
             workspace_symbol_non_empty: true,
             diagnostics_empty: true,
             completion_non_empty_with_members: true,
@@ -493,6 +550,8 @@ async function main() {
             hover_non_empty: true,
             clean_shutdown: true,
         },
+        workspace_file_count: workspaceFileCount,
+        workspace_symbol_low_hit_count: measured[0].workspace_symbol_low_hit_count,
         workspace_symbol_count: measured[0].workspace_symbol_count,
     };
     process.stdout.write(`${JSON.stringify(result)}\n`);
