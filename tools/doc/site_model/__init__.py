@@ -1,5 +1,6 @@
 """Deterministic multi-package documentation model for Kovar."""
 
+from .builder import build_site, build_site_from_mapping
 from .model import (
     Diagnostic,
     Import,
@@ -20,6 +21,11 @@ from .model import (
     Symbol,
     packages_from_mapping,
 )
+from .serialize import (
+    canonical_json,
+    serialize_model,
+    serialize_search_index,
+)
 from .slug import (
     Allocation,
     SlugAllocator,
@@ -39,6 +45,9 @@ from .slug import (
 
 __all__ = [
     "Allocation",
+    "build_site",
+    "build_site_from_mapping",
+    "canonical_json",
     "Diagnostic",
     "Import",
     "InvalidSiteInput",
@@ -65,6 +74,8 @@ __all__ = [
     "relative_href",
     "sanitize_anchor",
     "sanitize_slug",
+    "serialize_model",
+    "serialize_search_index",
     "symbol_canonical_name",
     "symbol_page_id",
     "symbol_url",
