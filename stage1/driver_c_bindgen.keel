@@ -1,0 +1,563 @@
+package keelc_stage1
+
+import runtime_abi
+
+extern "c" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
+extern "c" fn keel_print_str(text: String)
+extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "c" fn keel_fs_os_destroy(fs: i64)
+
+fn driver_byte(text: String, length: i64, offset: i64) -> i64 {
+    return unsafe { keel_str_byte_at_known(text, length, offset) }
+}
+
+fn driver_digit(byte: i64) -> bool {
+    return byte >= 48 && byte <= 57
+}
+
+fn driver_alpha(byte: i64) -> bool {
+    return byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn driver_alnum(byte: i64) -> bool {
+    return driver_alpha(byte) || driver_digit(byte)
+}
+
+fn driver_find(text: String, needle: String, first: i64) -> i64 {
+    let size = str_len(text)
+    let length = str_len(needle)
+    let mut i = first
+    while i + length <= size {
+        let mut matched = 0
+        while matched < length && driver_byte(text, size, i + matched) == driver_byte(needle, length, matched) {
+            matched += 1
+        }
+        if matched == length { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn driver_word_in(list: String, word: String) -> bool {
+    return driver_find(list, " " ++ word ++ " ", 0) >= 0
+}
+
+fn driver_newline(byte: i64) -> bool { return byte == 10 || byte == 13 }
+
+fn driver_write_atomic(path: String, content: String) -> bool {
+    let directory = path_dirname(path)
+    let handle = unsafe { keel_fs_os_open(directory) }
+    if handle == 0 { return false }
+    let status = unsafe { keel_fs_os_write_atomic(handle, path_basename(path), content) }
+    unsafe { keel_fs_os_destroy(handle) }
+    return status == 0
+}
+
+fn driver_suffix(text: String, suffix: String) -> bool {
+    let start = str_len(text) - str_len(suffix)
+    return start >= 0 && str_eq(str_slice(text, start, str_len(text)), suffix)
+}
+
+struct CBindingParser {
+    path: String,
+    source: String,
+    tokens: i64,
+    offsets: i64,
+    cursor: i64,
+    errors: i64,
+    records: i64,
+    functions: i64,
+    tags: i64,
+    aliases: i64,
+}
+
+struct CBindingType {
+    specifier: i64,
+    readonly: bool,
+    tagged: bool,
+}
+
+struct CBindingDecl {
+    name: i64,
+    layers: i64,
+    parenthesized: bool,
+}
+
+fn cb_error(parser: CBindingParser, token: i64, message: String) {
+    if svec_len(parser.errors) != 0 { return }
+    let offset = ivec_get(parser.offsets, token)
+    let mut line = 1
+    let mut column = 1
+    let mut pos = 0
+    while pos < offset {
+        if driver_byte(parser.source, offset, pos) == 10 {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+        pos += 1
+    }
+    let _error = svec_push(parser.errors, parser.path ++ ":" ++ i64_text(line) ++ ":" ++
+        i64_text(column) ++ ": " ++ message)
+}
+
+fn cb_parser(path: String, source: String) -> CBindingParser {
+    let parser = CBindingParser {
+        path: path, source: source, tokens: svec_new(), offsets: ivec_new(), cursor: ivec_new(),
+        errors: svec_new(), records: ivec_new(), functions: ivec_new(), tags: svec_new(), aliases: svec_new(),
+    }
+    let _pos = ivec_push(parser.cursor, 0)
+    let size = str_len(source)
+    let mut pos = 0
+    while pos < size {
+        let start = pos
+        let byte = driver_byte(source, size, pos)
+        let next = driver_byte(source, size, pos + 1)
+        pos += 1
+        if byte == 32 || byte == 9 || driver_newline(byte) { continue }
+        if byte == 35 || (byte == 47 && next == 47) {
+            while pos < size && !driver_newline(driver_byte(source, size, pos)) { pos += 1 }
+            continue
+        }
+        if byte == 47 && next == 42 {
+            pos += 1
+            while pos < size && !(driver_byte(source, size, pos) == 42 && driver_byte(source, size, pos + 1) == 47) {
+                pos += 1
+            }
+            if pos >= size {
+                let at = ivec_push(parser.offsets, start)
+                cb_error(parser, at, "unclosed C comment")
+                break
+            }
+            pos += 2
+            continue
+        }
+        if driver_alnum(byte) {
+            while driver_alnum(driver_byte(source, size, pos)) { pos += 1 }
+        }
+        let _text = svec_push(parser.tokens, str_slice(source, start, pos))
+        let _offset = ivec_push(parser.offsets, start)
+    }
+    let _end = svec_push(parser.tokens, "")
+    let _offset = ivec_push(parser.offsets, size)
+    return parser
+}
+
+fn cb_pos(parser: CBindingParser) -> i64 { return ivec_get(parser.cursor, 0) }
+
+fn cb_peek(parser: CBindingParser, ahead: i64) -> String {
+    let pos = cb_pos(parser) + ahead
+    if pos >= svec_len(parser.tokens) { return "" }
+    return svec_get(parser.tokens, pos)
+}
+
+fn cb_advance(parser: CBindingParser) -> i64 {
+    let pos = cb_pos(parser)
+    if pos + 1 < svec_len(parser.tokens) { ivec_set(parser.cursor, 0, pos + 1) }
+    return pos
+}
+
+fn cb_take(parser: CBindingParser, word: String) -> bool {
+    if !str_eq(cb_peek(parser, 0), word) { return false }
+    let _pos = cb_advance(parser)
+    return true
+}
+
+fn cb_expect(parser: CBindingParser, word: String) {
+    if !cb_take(parser, word) { cb_error(parser, cb_pos(parser), "expected C token '" ++ word ++ "'") }
+}
+
+fn cb_identifier(word: String) -> bool {
+    if !driver_alpha(str_at(word, 0)) { return false }
+    let reserved = " _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert _Thread_local auto bool break case char const continue default do double else enum extern false float for goto if inline int long register restrict return short signed sizeof static struct switch true typedef union unsigned void volatile while "
+    return !driver_word_in(reserved, word)
+}
+
+fn cb_name(parser: CBindingParser) -> i64 {
+    let pos = cb_pos(parser)
+    if !cb_identifier(cb_peek(parser, 0)) {
+        cb_error(parser, pos, "expected a C identifier")
+        return pos
+    }
+    return cb_advance(parser)
+}
+
+fn cb_kovar_name(parser: CBindingParser, pos: i64) -> String {
+    let word = svec_get(parser.tokens, pos)
+    let keywords = " package import pub struct enum trait impl fn type comptime let const ref mut move new return if else match select for in while break continue defer errdefer with try catch orelse context true false void dyn own as test extern unsafe fuzz bench _ "
+    if driver_word_in(keywords, word) {
+        cb_error(parser, pos, "name cannot be represented as a Kovar identifier: " ++ word)
+    }
+    return word
+}
+
+fn cb_base(parser: CBindingParser) -> CBindingType {
+    let prefix = cb_take(parser, "const")
+    let tagged = cb_take(parser, "struct")
+    let pos = cb_pos(parser)
+    if !driver_alpha(str_at(cb_peek(parser, 0), 0)) { cb_error(parser, pos, "expected C type") }
+    let _pos = cb_advance(parser)
+    let suffix = cb_take(parser, "const")
+    return CBindingType { specifier: pos, readonly: prefix || suffix, tagged: tagged }
+}
+
+fn cb_positive(parser: CBindingParser) -> u64 {
+    let pos = cb_advance(parser)
+    let text = svec_get(parser.tokens, pos)
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if !driver_digit(byte) || value > (1844674407370955161 as u64) ||
+            (value == (1844674407370955161 as u64) && byte > 53) {
+            cb_error(parser, pos, "expected a positive decimal integer")
+            return 0
+        }
+        value = value * 10 + ((byte - 48) as u64)
+        i += 1
+    }
+    if value == 0 { cb_error(parser, pos, "expected a positive decimal integer") }
+    return value
+}
+
+fn cb_declarator(parser: CBindingParser, optional: bool, depth: i64) -> CBindingDecl {
+    let pointers = ivec_new()
+    while cb_take(parser, "*") {
+        let _pointer = ivec_push(pointers, if cb_take(parser, "const") { -2 } else { -1 })
+    }
+    let mut name = -1
+    let mut layers = svec_new()
+    let parenthesized = cb_take(parser, "(")
+    if parenthesized && depth < 128 {
+        let inner = cb_declarator(parser, optional, depth + 1)
+        name = inner.name
+        layers = inner.layers
+        cb_expect(parser, ")")
+    } else if parenthesized {
+        cb_error(parser, cb_pos(parser), "C declarator nesting limit exceeded")
+    } else if !optional || cb_identifier(cb_peek(parser, 0)) {
+        name = cb_name(parser)
+    }
+    while cb_take(parser, "[") {
+        let text = cb_peek(parser, 0)
+        let value = cb_positive(parser)
+        cb_expect(parser, "]")
+        let mut start = 0
+        while str_at(text, start) == 48 { start += 1 }
+        if value > 0 {
+            let _array = svec_push(layers, str_slice(text, start, str_len(text)))
+        }
+    }
+    let mut i = ivec_len(pointers) - 1
+    while i >= 0 {
+        let _layer = svec_push(layers, if ivec_get(pointers, i) == -2 { "const" } else { "*" })
+        i -= 1
+    }
+    return CBindingDecl { name: name, layers: layers, parenthesized: parenthesized }
+}
+
+fn cb_typed(base: CBindingType, decl: CBindingDecl, alignment: i64) -> i64 {
+    let item = ivec_new()
+    let _name = ivec_push(item, decl.name)
+    let _layers = ivec_push(item, decl.layers)
+    let _type = ivec_push(item, base.specifier)
+    let _readonly = ivec_push(item, if base.readonly { 1 } else { 0 })
+    let _tagged = ivec_push(item, if base.tagged { 1 } else { 0 })
+    let _align = ivec_push(item, alignment)
+    return item
+}
+
+fn cb_find(items: i64, word: String) -> i64 {
+    let mut i = 0
+    while i < svec_len(items) {
+        if str_eq(svec_get(items, i), word) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn cb_defined(parser: CBindingParser, name: String) -> bool {
+    let mut i = 0
+    while i < ivec_len(parser.records) {
+        let record = ivec_get(parser.records, i)
+        if str_eq(svec_get(parser.tokens, ivec_get(record, 0)), name) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cb_record(parser: CBindingParser, alias: bool) {
+    cb_expect(parser, "struct")
+    let tag = if str_eq(cb_peek(parser, 0), "{") { -1 } else { cb_name(parser) }
+    let fields = ivec_new()
+    let definition = cb_take(parser, "{")
+    if definition {
+        while svec_len(parser.errors) == 0 && !cb_take(parser, "}") {
+            let mut alignment = 0
+            if cb_take(parser, "_Alignas") {
+                cb_expect(parser, "(")
+                let pos = cb_pos(parser)
+                let number = cb_positive(parser)
+                if number > 4096 || (number & (number - 1)) != 0 {
+                    cb_error(parser, pos, "alignment must be a power of two in 1..4096")
+                }
+                alignment = number as i64
+                cb_expect(parser, ")")
+            }
+            let base = cb_base(parser)
+            let mut more = true
+            while more && svec_len(parser.errors) == 0 {
+                let decl = cb_declarator(parser, false, 0)
+                let _field = ivec_push(fields, cb_typed(base, decl, alignment))
+                more = cb_take(parser, ",")
+            }
+            cb_expect(parser, ";")
+        }
+    }
+    if svec_len(parser.errors) != 0 { return }
+    let name = if alias { cb_name(parser) } else { tag }
+    cb_expect(parser, ";")
+    let text = cb_kovar_name(parser, name)
+    if definition {
+        if ivec_len(fields) == 0 { cb_error(parser, name, "C11 structs must have at least one field") }
+        if cb_defined(parser, text) { cb_error(parser, name, "duplicate C struct definition") }
+        let record = ivec_new()
+        let _name = ivec_push(record, name)
+        let _fields = ivec_push(record, fields)
+        let _record = ivec_push(parser.records, record)
+    }
+    if tag >= 0 {
+        let _alias = svec_push(parser.tags, svec_get(parser.tokens, tag))
+        let _name = svec_push(parser.tags, text)
+    }
+    let _alias = svec_push(parser.aliases, text)
+}
+
+fn cb_pointer(layer: String) -> bool {
+    return str_eq(layer, "*") || str_eq(layer, "const")
+}
+
+fn cb_function(parser: CBindingParser) {
+    let _extern = cb_take(parser, "extern")
+    let base = cb_base(parser)
+    let decl = cb_declarator(parser, false, 0)
+    if decl.parenthesized { cb_error(parser, decl.name, "unsupported C function declarator") }
+    cb_expect(parser, "(")
+    let args = ivec_new()
+    if str_eq(cb_peek(parser, 0), "void") && str_eq(cb_peek(parser, 1), ")") {
+        let _void = cb_advance(parser)
+    }
+    if !str_eq(cb_peek(parser, 0), ")") {
+        let mut more = true
+        while more && svec_len(parser.errors) == 0 {
+            let arg_base = cb_base(parser)
+            let arg_decl = cb_declarator(parser, true, 0)
+            if svec_len(arg_decl.layers) > 0 && !cb_pointer(svec_get(arg_decl.layers, 0)) {
+                svec_set(arg_decl.layers, 0, "*")
+            }
+            let _arg = ivec_push(args, cb_typed(arg_base, arg_decl, 0))
+            more = cb_take(parser, ",")
+        }
+    }
+    cb_expect(parser, ")")
+    cb_expect(parser, ";")
+    if svec_len(parser.errors) != 0 { return }
+    if svec_len(decl.layers) > 0 && !cb_pointer(svec_get(decl.layers, 0)) {
+        cb_error(parser, decl.name, "C functions cannot return arrays")
+    }
+    let name = cb_kovar_name(parser, decl.name)
+    let mut i = 0
+    while i < ivec_len(parser.functions) {
+        let old = ivec_get(parser.functions, i)
+        if str_eq(svec_get(parser.tokens, ivec_get(ivec_get(old, 0), 0)), name) {
+            cb_error(parser, decl.name, "duplicate C function prototype")
+        }
+        i += 1
+    }
+    let function = ivec_new()
+    let _result = ivec_push(function, cb_typed(base, decl, 0))
+    let _args = ivec_push(function, args)
+    let _fn = ivec_push(parser.functions, function)
+}
+
+fn cb_scalar(name: String) -> String {
+    if str_eq(name, "int8_t") { return "i8" }
+    if str_eq(name, "int16_t") { return "i16" }
+    if str_eq(name, "int32_t") || str_eq(name, "int") { return "i32" }
+    if str_eq(name, "int64_t") { return "i64" }
+    if str_eq(name, "uint8_t") || str_eq(name, "char") { return "u8" }
+    if str_eq(name, "uint16_t") { return "u16" }
+    if str_eq(name, "uint32_t") { return "u32" }
+    if str_eq(name, "uint64_t") { return "u64" }
+    if str_eq(name, "intptr_t") { return "isize" }
+    if str_eq(name, "size_t") { return "usize" }
+    if str_eq(name, "float") { return "f32" }
+    if str_eq(name, "double") { return "f64" }
+    if str_eq(name, "_Bool") { return "bool" }
+    if str_eq(name, "bool") || str_eq(name, "void") { return name }
+    return ""
+}
+
+fn cb_render_type(parser: CBindingParser, out: i64, item: i64) {
+    let layers = ivec_get(item, 1)
+    let pos = ivec_get(item, 2)
+    let readonly = ivec_get(item, 3) != 0
+    let tagged = ivec_get(item, 4) != 0
+    let name = svec_get(parser.tokens, pos)
+    let count = svec_len(layers)
+    let mut indirect = false
+    let mut i = 0
+    while i < count {
+        let layer = svec_get(layers, i)
+        i += 1
+        if !cb_pointer(layer) {
+            buf_push_str(out, "[" ++ layer ++ "]")
+            indirect = false
+            continue
+        }
+        if i == count && readonly && !tagged && str_eq(name, "char") {
+            buf_push_str(out, "String")
+            return
+        }
+        let mut pointee = i
+        while pointee < count && !cb_pointer(svec_get(layers, pointee)) { pointee += 1 }
+        let const_pointee = if pointee == count { readonly } else { str_eq(svec_get(layers, pointee), "const") }
+        buf_push_str(out, if const_pointee { "*" } else { "*mut " })
+        indirect = true
+    }
+    if !tagged {
+        let scalar = cb_scalar(name)
+        if !str_eq(scalar, "") {
+            if str_eq(scalar, "void") && count > 0 && !indirect { cb_error(parser, pos, "void is not a C array element") }
+            buf_push_str(out, scalar)
+            return
+        }
+        if cb_find(parser.aliases, name) < 0 { cb_error(parser, pos, "unsupported C type: " ++ name) }
+    }
+    let mut resolved = name
+    if tagged {
+        resolved = ""
+        let mut tag = svec_len(parser.tags) - 2
+        while tag >= 0 {
+            if str_eq(svec_get(parser.tags, tag), name) {
+                resolved = svec_get(parser.tags, tag + 1)
+                break
+            }
+            tag -= 2
+        }
+    }
+    if cb_defined(parser, resolved) { buf_push_str(out, resolved) }
+    else if indirect { buf_push_str(out, "void") }
+    else { cb_error(parser, pos, "missing C struct definition") }
+}
+
+fn cb_render(parser: CBindingParser) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < ivec_len(parser.records) && svec_len(parser.errors) == 0 {
+        let record = ivec_get(parser.records, i)
+        let fields = ivec_get(record, 1)
+        buf_push_str(out, "@repr(.c)\npub struct " ++ cb_kovar_name(parser, ivec_get(record, 0)) ++ " {\n")
+        let mut j = 0
+        while j < ivec_len(fields) && svec_len(parser.errors) == 0 {
+            let field = ivec_get(fields, j)
+            let align = ivec_get(field, 5)
+            buf_push_str(out, "    ")
+            if align > 1 { buf_push_str(out, "@align(" ++ i64_text(align) ++ ") ") }
+            buf_push_str(out, "pub " ++ cb_kovar_name(parser, ivec_get(field, 0)) ++ ": ")
+            cb_render_type(parser, out, field)
+            buf_push_byte(out, 10)
+            j += 1
+        }
+        buf_push_str(out, "}\n\n")
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(parser.functions) && svec_len(parser.errors) == 0 {
+        let function = ivec_get(parser.functions, i)
+        let result = ivec_get(function, 0)
+        let args = ivec_get(function, 1)
+        let used = svec_new()
+        let mut j = 0
+        while j < ivec_len(args) {
+            let pos = ivec_get(ivec_get(args, j), 0)
+            if pos >= 0 {
+                let _name = svec_push(used, cb_kovar_name(parser, pos))
+            }
+            j += 1
+        }
+        buf_push_str(out, "pub extern \"c\" fn " ++ cb_kovar_name(parser, ivec_get(result, 0)) ++ "(")
+        j = 0
+        while j < ivec_len(args) {
+            let arg = ivec_get(args, j)
+            let pos = ivec_get(arg, 0)
+            if j > 0 { buf_push_str(out, ", ") }
+            let mut name = "arg" ++ i64_text(j)
+            if pos >= 0 { name = svec_get(parser.tokens, pos) }
+            else {
+                while cb_find(used, name) >= 0 { name = name ++ "_" }
+            }
+            buf_push_str(out, name ++ ": ")
+            cb_render_type(parser, out, arg)
+            j += 1
+        }
+        buf_push_str(out, ") -> ")
+        cb_render_type(parser, out, result)
+        buf_push_byte(out, 10)
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn driver_bindgen(args: i64) -> i64 {
+    let mut input = ""
+    let mut output = ""
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "-h") || str_eq(arg, "--help") {
+            println("Usage: kovar c-bindgen <file.h> [-o <out.kova|out.keel>]")
+            return 0
+        }
+        if str_eq(arg, "-o") || str_eq(arg, "--output") {
+            if i == svec_len(args) || !str_eq(output, "") {
+                unsafe { keel_eprintln("error: expected one output path") }
+                return 2
+            }
+            output = svec_get(args, i)
+            i += 1
+        } else if str_starts_with(arg, "-") || !str_eq(input, "") {
+            unsafe { keel_eprintln("error: unexpected c-bindgen argument '" ++ arg ++ "'") }
+            return 2
+        } else { input = arg }
+    }
+    if str_eq(input, "") {
+        unsafe { keel_eprintln("error: c-bindgen requires a C header path") }
+        return 2
+    }
+    if str_eq(canonical_file(input), "") {
+        unsafe { keel_eprintln("error: cannot open C header `" ++ input ++ "`") }
+        return 1
+    }
+    let parser = cb_parser(input, unsafe { keel_read_file(input) })
+    while svec_len(parser.errors) == 0 && !str_eq(cb_peek(parser, 0), "") {
+        if cb_take(parser, "typedef") { cb_record(parser, true) }
+        else if str_eq(cb_peek(parser, 0), "struct") && str_eq(cb_peek(parser, 2), "{") { cb_record(parser, false) }
+        else { cb_function(parser) }
+    }
+    let bindings = cb_render(parser)
+    if svec_len(parser.errors) > 0 {
+        unsafe { keel_eprintln("error: " ++ svec_get(parser.errors, 0)) }
+        return 1
+    }
+    if str_eq(output, "") {
+        unsafe { keel_print_str(bindings) }
+    } else if !driver_write_atomic(output, bindings) {
+        unsafe { keel_eprintln("error: cannot write " ++ output) }
+        return 1
+    }
+    return 0
+}
