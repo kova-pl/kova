@@ -32,6 +32,10 @@ int64_t keel_llvm_compile_ll_to_obj(const char* ll_ptr, size_t ll_len,
                                   const KeelLlvmCompileConfig* cfg, const char* out_obj_path,
                                   char* err_buf, size_t err_cap);
 
+/* Bridge entry for native position-independent IR using the specified host target. */
+int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
+                                     char* error, size_t capacity);
+
 // Flavors: 0 = host, 1 = ELF, 2 = Mach-O, 3 = COFF, 4 = Wasm.
 // Pass an argv[0] placeholder followed by the selected driver's CLI arguments.
 // The shim supplies the appropriate driver name and accepts driver @response files.

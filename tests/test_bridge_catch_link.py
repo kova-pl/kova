@@ -10,9 +10,9 @@ fixtures = Path(__file__).resolve().parent / "stage1_conformance"
 suffix = ".exe" if os.name == "nt" else ""
 
 
-def run(*args, cwd):
+def run(*args, cwd, status=0):
     result = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
-    if result.returncode:
+    if result.returncode != status:
         raise AssertionError(f"{args}: exit {result.returncode}\n{result.stdout}{result.stderr}")
     return result.stdout
 
@@ -30,3 +30,15 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
                     "--linkage=static", f"--linker={linker}", "--verify-llvm", cwd=work)
                 assert run(output, cwd=work) == expected, (case, opt, linker)
             print(f"PASS {case} {opt} (legacy and Stage-1 link)")
+
+    entry = work / "entry.kova"
+    entry.write_text(
+        'extern "c" fn keel_argc() -> i64\n'
+        'extern "c" fn keel_argv(index: i64) -> String\n'
+        'fn main() -> i64 { println(unsafe { keel_argv(1) }); return unsafe { keel_argc() } }\n',
+        encoding="utf-8",
+    )
+    for linker in ("lld", "stage1"):
+        output = work / (linker + suffix)
+        run(compiler, "build", entry, "-o", output, f"--linker={linker}", "--linkage=static", cwd=work)
+        assert run(output, "Bridge argument", cwd=work, status=2) == "Bridge argument\n"

@@ -130,6 +130,8 @@ struct CodegenOptions {
     bool merge_package_archives = false;
     const NativeDependencyLink* native_dependencies = nullptr;
     const std::unordered_set<std::string>* native_dylib_symbols = nullptr;
+    // Stage-1 supplies the C entry point when linking a Bridge executable.
+    bool bridge_entry = false;
 };
 
 // Native KIR entry point for the self-hosted driver. Older C ABI entry points

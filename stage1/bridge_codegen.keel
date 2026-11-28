@@ -1,0 +1,123 @@
+package keelc_stage1
+
+import emit_llvm_seed
+import build_cache_file
+
+extern "c" fn keel_backend_bridge_data_layout() -> String
+extern "c" fn kovar_llvm_compile_native_ll(ir: String, triple: String, object: String, diagnostic: *mut u8, capacity: u64) -> i64
+
+fn bridge_codegen_target() -> KirTarget {
+    let layout = unsafe { keel_backend_layout_target("") }
+    let end = build_find_byte(layout, 32, 0)
+    return KirTarget {
+        triple: str_slice(layout, 0, end), data_layout: unsafe { keel_backend_bridge_data_layout() },
+        pointer_bits: 8 * build_uint(str_slice(layout, end + 1, build_find_byte(layout, 32, end + 1)), 8),
+        runtime_abi: "bridge",
+    }
+}
+
+fn bridge_compile_verified(verified: KirVerified, object: String) -> String {
+    let emitted = emit_llvm_module(verified, llvm_emit_options())
+    if svec_len(emitted.diagnostics) != 0 { return llvm_join(emitted.diagnostics, "\n") }
+    let diagnostic = unsafe { keel_bytes_create_owned(16384) }
+    if diagnostic == 0 { return "cannot allocate LLVM diagnostic buffer" }
+    defer build_bytes_drop(diagnostic)
+    let status = unsafe {
+        kovar_llvm_compile_native_ll(emitted.ir, verified.program.module.target.triple,
+            object, keel_bytes_data(diagnostic), 16384)
+    }
+    if status == 0 { return "" }
+    unsafe { keel_bytes_commit(diagnostic, 16384) }
+    let mut end = 0
+    while end < 16384 && build_byte(diagnostic, end) != 0 { end += 1 }
+    return "LLVM object emission failed: " ++ build_byte_text(diagnostic, 0, end)
+}
+
+fn bridge_codegen_decl(mod: KirModule, name: String, kind: i64, result: TypeId) -> KirDecl {
+    let symbol = SymbolId { package_name: mod.package_name, path: name, namespace: KIR_SYMBOL_VALUE }
+    let mut decl = kir_decl(symbol, name, kind)
+    decl.signature.result = result
+    decl.signature.abi.convention = KIR_ABI_C
+    decl.linkage = if kind == KIR_DECL_EXTERN { KIR_LINK_EXTERNAL } else { KIR_LINK_PUBLIC }
+    return decl
+}
+
+fn bridge_codegen_call(decl: KirDecl) -> KirInstruction {
+    return KirInstruction { ..kir_instruction(KIR_OP_CALL), symbol: decl.symbol }
+}
+
+fn bridge_install_dispatch(mod: KirModule, cfg: KirCfg, int: TypeId, unit: TypeId) {
+    let dispatch = bridge_codegen_decl(mod, "keel_fn_keel_vthread_entry", KIR_DECL_EXTERN, unit)
+    dispatch.signature.params.push(int)
+    dispatch.signature.params.push(int)
+    let pointer = kir_type(KIR_T_FN_PTR)
+    pointer.args.push(int)
+    pointer.args.push(int)
+    pointer.args.push(unit)
+    let pointer_ty = kir_intern_type(mod.types, pointer)
+    let set_dispatch = bridge_codegen_decl(mod, "keel_vthread_set_dispatch", KIR_DECL_EXTERN, unit)
+    set_dispatch.signature.params.push(pointer_ty)
+    if !kir_add_decl(mod, dispatch) || !kir_add_decl(mod, set_dispatch) { return }
+    let address = KirInstruction { ..kir_instruction(KIR_OP_FN_ADDR), symbol: dispatch.symbol }
+    let call = bridge_codegen_call(set_dispatch)
+    call.operands.push(kir_emit_value(cfg, cfg.entry, address, KirValue { ty: pointer_ty }))
+    kir_emit(cfg, cfg.entry, call)
+}
+
+// Only the C entry point is synthesized here. Its Keel body is an extern
+// supplied by the legacy KIR object during Bridge.
+fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) -> KirProgram {
+    let mod = kir_module("bridge_entry", target)
+    let unit = kir_intern_type(mod.types, kir_type(KIR_T_VOID))
+    let i32_ty = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 32 })
+    let int = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 })
+    let pointer = kir_type(KIR_T_PTR)
+    pointer.args.push(unit)
+    let argv_ty = kir_intern_type(mod.types, pointer)
+
+    let main = bridge_codegen_decl(mod, "main", KIR_DECL_FUNCTION, i32_ty)
+    main.signature.params.push(i32_ty)
+    main.signature.params.push(argv_ty)
+    let program = kir_program(mod)
+    let cfg = kir_cfg()
+    let argc = kir_add_parameter(cfg, cfg.entry, KirValue { ty: i32_ty })
+    let argv = kir_add_parameter(cfg, cfg.entry, KirValue { ty: argv_ty })
+
+    let set_args = bridge_codegen_decl(mod, "kovar_rt_set_args", KIR_DECL_EXTERN, unit)
+    set_args.signature.params.push(i32_ty)
+    set_args.signature.params.push(argv_ty)
+    let boot = bridge_codegen_decl(mod, "kovar_rt_domain_boot", KIR_DECL_EXTERN, unit)
+    let shutdown = bridge_codegen_decl(mod, "kovar_rt_domain_shutdown", KIR_DECL_EXTERN, unit)
+    let entry = bridge_codegen_decl(mod, "keel_fn_main", KIR_DECL_EXTERN, if returns_i64 { int } else { unit })
+    if !kir_add_decl(mod, main) || !kir_add_decl(mod, set_args) || !kir_add_decl(mod, boot) ||
+        !kir_add_decl(mod, shutdown) || !kir_add_decl(mod, entry) { return program }
+
+    let setup = bridge_codegen_call(set_args)
+    setup.operands.push(kir_operand(argc, i32_ty))
+    setup.operands.push(kir_operand(argv, argv_ty))
+    kir_emit(cfg, cfg.entry, setup)
+    kir_emit(cfg, cfg.entry, bridge_codegen_call(boot))
+    if dispatch { bridge_install_dispatch(mod, cfg, int, unit) }
+    let mut status = kir_literal(i32_ty, KirConstant { kind: KIR_CONST_INT, lo: 0 })
+    if returns_i64 {
+        let value = kir_emit_value(cfg, cfg.entry, bridge_codegen_call(entry), KirValue { ty: int })
+        let cast = kir_instruction(KIR_OP_CAST)
+        cast.operands.push(value)
+        status = kir_emit_value(cfg, cfg.entry, cast, KirValue { ty: i32_ty })
+    } else { kir_emit(cfg, cfg.entry, bridge_codegen_call(entry)) }
+    kir_emit(cfg, cfg.entry, bridge_codegen_call(shutdown))
+    let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, status, KirSpan {})
+    if kir_terminate(cfg, cfg.entry, exit) {
+        let _added = kir_add_body(program, KirBody { symbol: main.symbol, cfg: cfg })
+    }
+    return program
+}
+
+fn bridge_compile_entry(target: KirTarget, entry: i64, object: String) -> String {
+    let program = bridge_entry_program(target, (entry & 1) != 0, (entry & 2) != 0)
+    let check = kir_verify_program(program)
+    let verified = check.verified orelse {
+        return "Bridge entry failed KIR verification: " ++ check.diagnostics.index_get(0).code
+    }
+    return bridge_compile_verified(verified, object)
+}

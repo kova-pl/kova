@@ -26,8 +26,11 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
 
 // Bridge object lowering uses legacy KIR while the Stage-1 linker owns the
 // link recipe. The object uses the host target and the static runtime ABI.
+// A negative result indicates failure. On success, bit 0 indicates an i64
+// entry result and bit 1 indicates an application's task dispatcher.
 int64_t keel_backend_bridge_object(const char* kir_text, const char* object, int64_t opt_level,
                                   int64_t verify_llvm, int64_t release, int64_t line_tables);
+const char* keel_backend_bridge_data_layout(void);
 const char* keel_backend_bridge_runtime_dir(void);
 const char* keel_backend_bridge_sdk(void);
 int64_t keel_backend_bridge_debug_crt(void);

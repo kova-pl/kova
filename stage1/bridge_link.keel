@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import build_linker
+import bridge_codegen
 import process
 
 extern "c" fn keel_backend_bridge_object(kir: String, object: String, opt: i64, verify: i64,
@@ -11,23 +12,27 @@ extern "c" fn keel_backend_bridge_debug_crt() -> i64
 
 fn bridge_native_link(kir: String, output: String, object_path: String, libraries: String,
     opt: i64, release: bool, line_tables: bool, verify: bool) -> String {
-    let temporary = if str_eq(object_path, "") { scratch_directory() } else { "" }
-    if str_eq(object_path, "") && str_eq(temporary, "") { return "cannot create linker scratch directory" }
-    defer { if !str_eq(temporary, "") { let _removed = build_remove_tree(temporary) } }
+    let temporary = scratch_directory()
+    if str_eq(temporary, "") { return "cannot create linker scratch directory" }
+    defer { let _removed = build_remove_tree(temporary) }
     let object = if str_eq(object_path, "") { build_path(temporary, "program.o") } else { object_path }
     let status = unsafe {
         keel_backend_bridge_object(kir, object, opt, if verify { 1 } else { 0 },
             if release { 1 } else { 0 }, if line_tables { 1 } else { 0 })
     }
-    if status != 0 { return "Bridge object compilation failed" }
+    if status < 0 { return "Bridge object compilation failed" }
 
-    let layout = unsafe { keel_backend_layout_target("") }
-    let triple = str_slice(layout, 0, build_find_byte(layout, 32, 0))
+    let native = bridge_codegen_target()
+    let entry = build_path(temporary, "entry.o")
+    let error = bridge_compile_entry(native, status, entry)
+    if !str_eq(error, "") { return error }
+    let triple = native.triple
     let target = build_parse_target(triple, false)
     let minimum = if str_starts_with(target.os, "macosx") { build_tail(target.os, 6) } else { "" }
     let runtime = svec_new()
     let _runtime = svec_push(runtime, unsafe { keel_backend_bridge_runtime_dir() })
     let objects = svec_new()
+    let _entry = svec_push(objects, entry)
     let _object = svec_push(objects, object)
     let options = BuildOptions { ..build_resolve_options("build", svec_new(), triple, false),
         target: target, error: "", opt: opt, release: release, linkage: "static", linker: "lld",

@@ -127,6 +127,15 @@ int64_t keel_llvm_compile_ll_to_obj(const char* ll_ptr, size_t ll_len,
     return fail(err_buf, err_cap, "LLVM compile worker exited with status " + std::to_string(rc));
 }
 
+int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
+                                     char* error, size_t capacity) {
+    const KeelLlvmCompileConfig config{
+        .version = KEEL_LLVM_COMPILE_CONFIG_VERSION, .target_triple = triple,
+        .cpu = nullptr, .features = nullptr, .opt_level = 0, .pic = 1, .portable_seed_override = 0,
+    };
+    return keel_llvm_compile_ll_to_obj(ll, ll ? std::strlen(ll) : 0, &config, object, error, capacity);
+}
+
 int64_t keel_lld_link(int32_t flavor, int32_t argc, const char* const* argv,
                       char* err_buf, size_t err_cap) {
     copy_diagnostic(err_buf, err_cap);

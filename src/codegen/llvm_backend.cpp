@@ -284,13 +284,14 @@ public:
                 std::string split_dwarf_file = {},
                 bool line_tables = false,
                 const build::PathVirtualizer* path_virtualizer = nullptr,
-                const std::unordered_set<std::string>* native_dylib_symbols = nullptr)
+                const std::unordered_set<std::string>* native_dylib_symbols = nullptr,
+                bool bridge_entry = false)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
           shard_count_(shard_count), locations_(locations), contracts_(contracts),
           line_tables_(line_tables), path_virtualizer_(path_virtualizer),
-          native_dylib_symbols_(native_dylib_symbols) {
+          native_dylib_symbols_(native_dylib_symbols), bridge_entry_(bridge_entry) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -324,7 +325,7 @@ public:
         for (auto* adapter : task_adapters)
             if (adapter->use_empty()) adapter->eraseFromParent();
 
-        if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
+        if (has_main && !bridge_entry_ && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
             emit_c_main_wrapper(main_ret);
         }
         promote_read_only_arrays();
@@ -399,6 +400,7 @@ private:
     bool line_tables_;
     const build::PathVirtualizer* path_virtualizer_;
     const std::unordered_set<std::string>* native_dylib_symbols_;
+    bool bridge_entry_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -5002,7 +5004,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
                              std::move(split_dwarf_file), line_tables, opts.path_virtualizer,
-                             opts.native_dylib_symbols).build(error_out);
+                             opts.native_dylib_symbols, opts.bridge_entry).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
@@ -9955,6 +9957,12 @@ extern "C" const char* keel_backend_bridge_runtime_dir() {
     return directory.c_str();
 }
 
+extern "C" const char* keel_backend_bridge_data_layout() {
+    const auto* target = layout_target("");
+    static const auto layout = target ? target->createDataLayout().getStringRepresentation() : std::string{};
+    return layout.c_str();
+}
+
 extern "C" const char* keel_backend_bridge_sdk() {
 #ifdef KEEL_MACOS_SDK_PATH
     return KEEL_MACOS_SDK_PATH;
@@ -9978,11 +9986,20 @@ extern "C" int64_t keel_backend_bridge_object(const char* kir_text, const char* 
     ir::IrModule module;
     KirModuleSource source;
     std::string error;
-    if (!kir_text || !object || !build::valid_opt_level(opt_level)) return 2;
+    if (!kir_text || !object || !build::valid_opt_level(opt_level)) return -1;
     if (!deserialize_kir_module_impl(kir_text, types, module, error, nullptr, &source)) {
         std::cerr << "kir deserialize error: " << error << '\n';
-        return 1;
+        return -1;
     }
+    const auto main = std::ranges::find(module.functions, "main", &ir::IrFunction::name);
+    if (main == module.functions.end() || main->is_extern || !main->params.empty() ||
+        (main->ret_type != types.i64_type() && main->ret_type != types.void_type())) {
+        std::cerr << "Bridge executables require a parameterless main returning i64 or void\n";
+        return -1;
+    }
+    const auto dispatch = std::ranges::find(module.functions, "keel_vthread_entry", &ir::IrFunction::name);
+    const int64_t entry = (main->ret_type == types.i64_type() ? 1 : 0) |
+                          (dispatch != module.functions.end() && !dispatch->is_extern ? 2 : 0);
     const CodegenOptions options{
         .release_opt = release != 0,
         .opt_level = static_cast<int>(opt_level),
@@ -9991,10 +10008,11 @@ extern "C" int64_t keel_backend_bridge_object(const char* kir_text, const char* 
         .release_symbols = line_tables ? CodegenOptions::ReleaseSymbols::LineTables
                                       : CodegenOptions::ReleaseSymbols::None,
         .linkage = LinkageMode::Static,
+        .bridge_entry = true,
     };
-    if (LlvmBackend().compile_object(module, object, error, options, &source.locations)) return 0;
+    if (LlvmBackend().compile_object(module, object, error, options, &source.locations)) return entry;
     std::cerr << "error[E0300]: " << error << '\n';
-    return 1;
+    return -1;
 }
 
 extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {
