@@ -2039,6 +2039,12 @@ void build_wasm_chunks(WasmProgramPlan& program_plan, const ir::IrModule& progra
         if (const auto* symbol = sema.symbols.lookup_fn(symbol_name); symbol && symbol->is_pub)
             symbols.published.insert(name);
     }
+    if (opts.command == Options::Command::Check) {
+        codegen::KirModuleContracts effects;
+        prepare_wasm_chunk_abi(plan, program, symbols, effects);
+        std::cout << plan.importmap_json();
+        return;
+    }
     build_wasm_program(plan, program, symbols, destination, root, base, opts);
 }
 #endif
@@ -2221,18 +2227,6 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
 
     if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
 
-    if (layered && eff.command == Options::Command::Check && !opts.emit_bmeta) {
-        try {
-            WasmBaseInputs base(eff.target_triple);
-            const auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
-            std::cout << plan.chunks.importmap_json();
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
-
     if (eff.command == Options::Command::Doc) {
         const SemanticTooling tooling(prog, &sema_res, primary_src);
         try {
@@ -2280,6 +2274,18 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
     for (auto& fn : ir_mod.functions) {
         const auto* symbol = sema_res.symbols.lookup_fn(fn.name);
         if (fn.from_metadata && symbol && symbol->extern_abi == "c") fn.from_metadata = false;
+    }
+
+    if (layered && eff.command == Options::Command::Check && !opts.emit_bmeta) {
+        try {
+            WasmBaseInputs base(eff.target_triple);
+            auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
+            build_wasm_chunks(plan, ir_mod, sema_res, {}, {}, base, opts);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
     }
 
     if (opts.dump_ir) {

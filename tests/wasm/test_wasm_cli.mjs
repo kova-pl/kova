@@ -513,6 +513,7 @@ async function nestedSuspension(compiler, work) {
   assert.equal(provider, routeId)
   assert.equal(bundle.map.entry, before.map.entry)
   assert.notEqual(bundle.map.imports[bundle.map.entry], before.map.imports[before.map.entry])
+  assert.deepEqual(JSON.parse(cli(compiler, ["check", input, "--release", ...flags], work).stdout), bundle.map)
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
     .some(({module, name}) => module === `keel:lazy/${provider}` && name === "keel_sl_fn_mount"))
   assert.ok(WebAssembly.Module.exports(bundle.modules[provider].module)
