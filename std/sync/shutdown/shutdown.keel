@@ -1,0 +1,229 @@
+//! Carrier-aware idempotent shutdown signaling and sticky cancellation.
+//!
+//! The closed flag, generation, reason, and waiter count all live behind one
+//! `CoMutex`. A persistent `Completion` provides the actual wakeup, so a
+//! trigger racing with a waiter can never be missed: the waiter either sees
+//! the closed flag under the gate or observes the already-completed latch.
+
+package std.sync.shutdown
+
+import std.collections.{Vec}
+import std.sync.{CoMutex, Completion, SyncErr}
+import std.task.{monotonic_now_ns}
+
+fn shutdown_closed_word() -> i64 { return 0 }
+fn shutdown_generation_word() -> i64 { return 1 }
+fn shutdown_reason_word() -> i64 { return 2 }
+fn shutdown_waiters_word() -> i64 { return 3 }
+fn shutdown_state_words() -> i64 { return 4 }
+
+fn shutdown_state_create() -> Vec[i64] {
+    let state = Vec[i64].with_capacity(shutdown_state_words())
+    state.push(0)
+    state.push(0)
+    state.push(0)
+    state.push(0)
+    return state
+}
+
+// Copies share the gate, completion, and state storage. The owner must keep
+// this value alive until every copy and every waiter has finished.
+//
+// The controller name avoids colliding with `std.signal.ShutdownSignal`, which
+// lives in the compiler's global type namespace.
+pub struct ShutdownController {
+    gate: CoMutex,
+    ready: Completion,
+    state: Vec[i64],
+}
+
+// `ShutdownToken` is the observer-side name used by cancellation-aware
+// libraries. It has the same sharing and wait semantics as the signal.
+pub type ShutdownToken = ShutdownController
+// Guard/waiter names keep consumer intent explicit at call sites.
+pub type ShutdownGuard = ShutdownController
+pub type ShutdownWaiter = ShutdownController
+
+impl ShutdownController {
+    pub fn create() -> ShutdownController {
+        return ShutdownController {
+            gate: CoMutex.create(),
+            ready: Completion.create(),
+            state: shutdown_state_create(),
+        }
+    }
+
+    pub fn new() -> ShutdownController {
+        return ShutdownController.create()
+    }
+
+    fn state_word(self, word: i64) -> i64 {
+        return self.state.index_get(word)
+    }
+
+    fn set_state_word(self, word: i64, value: i64) -> void {
+        let _ = self.state.set(word, value)
+    }
+
+    // Returns true only for the call that performed the open -> closed
+    // transition. Later concurrent or sequential triggers preserve the first
+    // generation and reason and return false.
+    pub fn trigger_with_reason(self, reason: i64) -> bool {
+        self.gate.lock()
+        if self.state_word(shutdown_closed_word()) != 0 {
+            self.gate.unlock()
+            return false
+        }
+        self.set_state_word(shutdown_closed_word(), 1)
+        self.set_state_word(shutdown_generation_word(), 1)
+        self.set_state_word(shutdown_reason_word(), reason)
+        self.gate.unlock()
+        self.ready.complete()
+        return true
+    }
+
+    pub fn trigger(self) -> bool {
+        return self.trigger_with_reason(0)
+    }
+
+    pub fn shutdown(self) -> bool {
+        return self.trigger()
+    }
+
+    pub fn shutdown_with_reason(self, reason: i64) -> bool {
+        return self.trigger_with_reason(reason)
+    }
+
+    pub fn is_shut_down(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state_word(shutdown_closed_word()) != 0
+    }
+
+    pub fn is_shutdown(self) -> bool {
+        return self.is_shut_down()
+    }
+
+    pub fn generation(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state_word(shutdown_generation_word())
+    }
+
+    pub fn reason(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state_word(shutdown_reason_word())
+    }
+
+    pub fn code(self) -> i64 {
+        return self.reason()
+    }
+
+    // Exposes registered waiters for diagnostics and teardown checks. A
+    // waiter increments this under the gate before parking and decrements it
+    // after waking, timing out, or observing cancellation.
+    pub fn waiter_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state_word(shutdown_waiters_word())
+    }
+
+    fn begin_wait(self) -> bool {
+        self.gate.lock()
+        if self.state_word(shutdown_closed_word()) != 0 {
+            self.gate.unlock()
+            return false
+        }
+        let waiters = self.state_word(shutdown_waiters_word())
+        self.set_state_word(shutdown_waiters_word(), waiters + 1)
+        self.gate.unlock()
+        return true
+    }
+
+    fn end_wait(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let waiters = self.state_word(shutdown_waiters_word())
+        assert_msg(waiters > 0, "shutdown waiter count underflow")
+        self.set_state_word(shutdown_waiters_word(), waiters - 1)
+    }
+
+    // Blocks until the signal is closed. Task cancellation may end the wait
+    // early; use `wait_result` when that distinction matters. The sticky
+    // closed state remains observable after cancellation.
+    pub fn wait(self) -> void {
+        match self.wait_result() {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }
+
+    pub fn wait_result(self) -> Result[void, SyncErr] {
+        if !self.begin_wait() {
+            return Ok(void)
+        }
+        defer self.end_wait()
+        return self.ready.wait()
+    }
+
+    // Returns true when shutdown was observed before the relative timeout
+    // expired. Nonpositive timeouts perform only a nonblocking state check.
+    pub fn wait_timeout(self, timeout_ms: i64) -> bool {
+        if timeout_ms <= 0 {
+            return self.is_shut_down()
+        }
+        if !self.begin_wait() {
+            return true
+        }
+        defer self.end_wait()
+        let now = monotonic_now_ns()
+        let deadline = if timeout_ms > (9223372036854775807 - now) / 1000000 {
+            9223372036854775807
+        } else {
+            now + timeout_ms * 1000000
+        }
+        return match self.ready.wait_until(deadline) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn wait_timeout_ms(self, timeout_ms: i64) -> bool {
+        return self.wait_timeout(timeout_ms)
+    }
+
+    // Borrow the same shared signal under the observer-side name. No handle is
+    // allocated; the original owner still controls destruction.
+    pub fn token(self) -> ShutdownToken {
+        return self
+    }
+
+    pub fn controller(self) -> ShutdownController {
+        return self
+    }
+
+    pub fn guard(self) -> ShutdownGuard {
+        return self
+    }
+
+    pub fn waiter(self) -> ShutdownWaiter {
+        return self
+    }
+
+    // The caller must ensure every waiter and borrowed copy has finished.
+    // Destroying with a registered waiter is rejected instead of freeing a
+    // latch that parked tasks still reference.
+    pub fn destroy(self) -> void {
+        self.gate.lock()
+        let waiters = self.state_word(shutdown_waiters_word())
+        self.gate.unlock()
+        assert_msg(waiters == 0, "shutdown signal destroyed with active waiters")
+        let gate = self.gate
+        let ready = self.ready
+        let state = self.state
+        gate.destroy()
+        ready.destroy()
+        state.destroy()
+    }
+}

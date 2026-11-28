@@ -1,0 +1,370 @@
+//! DWU w3-048 acceptance corpus for carrier-aware shutdown signaling.
+
+package dwu.w3_048
+
+import std.io.{Reactor}
+import std.sync.shutdown.{
+    ShutdownController,
+    ShutdownGuard,
+    ShutdownToken,
+    ShutdownWaiter,
+}
+import std.sync.{Channel, Completion, Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn sleep_ms(reactor: Reactor, milliseconds: i64) -> void {
+    match reactor.sleep_ns(milliseconds * 1000000) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+}
+
+fn wait_for_waiters(
+    signal: ShutdownController,
+    expected: i64,
+    reactor: Reactor,
+) -> bool {
+    let deadline = monotonic_now_ns() + 2000000000
+    while signal.waiter_count() < expected {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(reactor, 1)
+    }
+    return true
+}
+
+fn test_single_transition() -> void {
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+
+    require("new signal starts open", !signal.is_shut_down() && !signal.is_shutdown())
+    require("new signal has generation zero", signal.generation() == 0)
+    require("new signal has no reason", signal.reason() == 0 && signal.code() == 0)
+    require("new signal has no waiters", signal.waiter_count() == 0)
+
+    let token = signal.token()
+    require("token observes the same open state", !token.is_shut_down())
+    require("token wins the open to closed transition", token.shutdown_with_reason(37))
+    require("signal observes token shutdown", signal.is_shut_down() && signal.is_shutdown())
+    require("first transition publishes generation", signal.generation() == 1)
+    require("first transition preserves reason", signal.reason() == 37 && signal.code() == 37)
+    require("second trigger is rejected", !signal.trigger_with_reason(91))
+    require("shutdown alias is idempotent", !signal.shutdown())
+    require("later trigger preserves first reason", signal.reason() == 37)
+
+    signal.wait()
+    require("wait after shutdown is immediate", signal.wait_timeout(0))
+}
+
+fn test_aliases() -> void {
+    let controller = ShutdownController.create()
+    defer controller.destroy()
+    let guard = controller.guard()
+    let waiter = guard.waiter()
+
+    require("controller starts open", !waiter.wait_timeout(0))
+    require("controller closes once", controller.shutdown())
+    require("waiter observes controller close", waiter.wait_timeout(1000))
+    require("controller trigger is idempotent", !controller.trigger())
+
+    let token = ShutdownToken.create()
+    defer token.destroy()
+    let typed_waiter: ShutdownWaiter = token.waiter()
+    let typed_guard: ShutdownGuard = token.guard()
+    require("token starts open", !typed_guard.is_shut_down())
+    require("typed token closes", typed_waiter.shutdown())
+    require("typed guard observes close", typed_guard.wait_timeout(0))
+}
+
+fn test_concurrent_idempotent() -> void {
+    let manager = TaskMgr.isolated(4, 128)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+    let winners = Mutex[i64].create(0)
+    defer winners.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+
+    let workers = 24
+    let mut spawned = 0
+    while spawned < workers {
+        match scope.spawn(move || {
+            match start.wait() {
+                Ok(_) => {},
+                Err(_) => {
+                    let _ = errors.update(|value| { return value + 1 })
+                },
+            }
+            if signal.trigger_with_reason(55) {
+                let _ = winners.update(|value| { return value + 1 })
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                require("spawn concurrent trigger", false)
+            },
+        }
+        spawned += 1
+    }
+
+    start.complete()
+    require("concurrent trigger workers join", scope.join() == 0)
+    require("concurrent trigger workers start", errors.get() == 0)
+    require("exactly one trigger winner", winners.get() == 1)
+    require("concurrent trigger closes signal", signal.is_shut_down())
+    require("concurrent trigger preserves reason", signal.reason() == 55)
+    require("concurrent trigger has one generation", signal.generation() == 1)
+}
+
+fn test_multi_waiter_wakeup() -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(4, 128)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+    let started = Channel.create(12)
+    defer started.destroy()
+    let awakened = Mutex[i64].create(0)
+    defer awakened.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+
+    let waiters = 12
+    let mut spawned = 0
+    while spawned < waiters {
+        let timeout_waiter = (spawned % 2) == 1
+        match scope.spawn(move || {
+            match started.send(1) {
+                Ok(_) => {},
+                Err(_) => {
+                    let _ = errors.update(|value| { return value + 1 })
+                    return
+                },
+            }
+            let mut observed = false
+            if timeout_waiter {
+                observed = signal.wait_timeout(60000)
+            } else {
+                signal.wait()
+                observed = signal.is_shut_down()
+            }
+            if observed {
+                let _ = awakened.update(|value| { return value + 1 })
+            } else {
+                let _ = errors.update(|value| { return value + 1 })
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                require("spawn shutdown waiter", false)
+            },
+        }
+        spawned += 1
+    }
+
+    let mut received = 0
+    while received < waiters {
+        match started.recv() {
+            Ok(_) => {
+                received += 1
+            },
+            Err(_) => {
+                require("waiters announce themselves", false)
+                return
+            },
+        }
+    }
+
+    require("all waiters register before trigger", wait_for_waiters(signal, waiters, reactor))
+    require("registered waiter count", signal.waiter_count() == waiters)
+    sleep_ms(reactor, 20)
+    require("waiters remain parked before trigger", awakened.get() == 0)
+
+    let started_at = monotonic_now_ns()
+    require("one trigger wakes every waiter", signal.shutdown())
+    require("shutdown waiters join", scope.join() == 0)
+    require("no waiter failed", errors.get() == 0)
+    require("every waiter woke", awakened.get() == waiters)
+    require("waiter registrations cleaned up", signal.waiter_count() == 0)
+    require("wakeup completes promptly", monotonic_now_ns() - started_at < 5000000000)
+}
+
+fn test_pre_triggered_and_timeout() -> void {
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+
+    require("zero timeout polls open state", !signal.wait_timeout(0))
+    require("negative timeout polls open state", !signal.wait_timeout(-1))
+    let expired_at = monotonic_now_ns()
+    require("timeout expires while signal is open", !signal.wait_timeout(40))
+    let elapsed = monotonic_now_ns() - expired_at
+    require("timeout blocks until its deadline", elapsed >= 10000000)
+    require("timeout leaves signal open", !signal.is_shut_down())
+    require("timed out waiter is unregistered", signal.waiter_count() == 0)
+
+    require("shutdown with reason", signal.shutdown_with_reason(9))
+    let immediate_at = monotonic_now_ns()
+    signal.wait()
+    require("post-trigger wait is immediate", monotonic_now_ns() - immediate_at < 500000000)
+    require("post-trigger timeout wakeup", signal.wait_timeout(1000))
+    require("post-trigger zero timeout", signal.wait_timeout(0))
+    require("reason remains sticky", signal.reason() == 9)
+
+    let pre_triggered = ShutdownController.create()
+    defer pre_triggered.destroy()
+    require("pre-trigger closes", pre_triggered.trigger())
+    let pre_at = monotonic_now_ns()
+    pre_triggered.wait()
+    require("pre-triggered wait does not block", monotonic_now_ns() - pre_at < 500000000)
+    require("pre-triggered timeout returns true", pre_triggered.wait_timeout(500))
+}
+
+fn test_timeout_early_wakeup() -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(2, 32)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let signal = ShutdownController.create()
+    defer signal.destroy()
+    let entered = Channel.create(1)
+    defer entered.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match entered.send(1) {
+            Ok(_) => {},
+            Err(_) => {
+                outcome.set(-1)
+                return
+            },
+        }
+        outcome.set(if signal.wait_timeout(60000) { 1 } else { -2 })
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn early wakeup waiter", false)
+        },
+    }
+
+    match entered.recv() {
+        Ok(_) => {},
+        Err(_) => {
+            require("early wakeup waiter entered", false)
+            return
+        },
+    }
+    require("early wakeup waiter registers", wait_for_waiters(signal, 1, reactor))
+    sleep_ms(reactor, 20)
+    require("long timeout does not expire early", outcome.get() == 0)
+    require("trigger interrupts long timeout", signal.trigger())
+    require("early wakeup waiter joins", scope.join() == 0)
+    require("long timeout observes early shutdown", outcome.get() == 1)
+    require("early wakeup waiter unregisters", signal.waiter_count() == 0)
+}
+
+fn test_startup_race() -> void {
+    let manager = TaskMgr.isolated(4, 1024)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let rounds = 16
+    let waiters = 4
+    let mut round = 0
+    while round < rounds {
+        let signal = ShutdownController.create()
+        let acks = Channel.create(waiters)
+        let done = WaitGroup.create()
+        done.add(waiters)
+        let mut spawned = 0
+        while spawned < waiters {
+            match scope.spawn(move || {
+                defer done.done()
+                let observed = signal.wait_timeout(5000)
+                match acks.send(if observed { 1 } else { -1 }) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+            }) {
+                Ok(_) => {},
+                Err(_) => {
+                    require("spawn startup race waiter", false)
+                },
+            }
+            spawned += 1
+        }
+
+        require("startup race trigger wins", signal.shutdown())
+        let mut received = 0
+        while received < waiters {
+            match acks.recv() {
+                Ok(value) => {
+                    require("startup race waiter observes shutdown", value == 1)
+                    received += 1
+                },
+                Err(_) => {
+                    require("startup race ack", false)
+                    return
+                },
+            }
+        }
+        match done.wait() {
+            Ok(_) => {},
+            Err(_) => {
+                require("startup race waiters complete", false)
+            },
+        }
+        require("startup race leaves no waiters", signal.waiter_count() == 0)
+        done.destroy()
+        acks.destroy()
+        signal.destroy()
+        round += 1
+    }
+    require("startup race scope joins", scope.join() == 0)
+}
+
+fn test_repeated_lifecycle() -> void {
+    let mut index = 0
+    while index < 512 {
+        let signal = ShutdownController.create()
+        require("lifecycle starts open", !signal.is_shut_down())
+        require("lifecycle trigger", signal.trigger_with_reason(index))
+        signal.wait()
+        require("lifecycle sticky timeout", signal.wait_timeout(0))
+        require("lifecycle reason", signal.reason() == index)
+        require("lifecycle no waiter leak", signal.waiter_count() == 0)
+        signal.destroy()
+        index += 1
+    }
+}
+
+fn main() -> i64 {
+    test_single_transition()
+    test_aliases()
+    test_concurrent_idempotent()
+    test_multi_waiter_wakeup()
+    test_pre_triggered_and_timeout()
+    test_timeout_early_wakeup()
+    test_startup_race()
+    test_repeated_lifecycle()
+    println("DWU 048 shutdown PASS")
+    return 0
+}
