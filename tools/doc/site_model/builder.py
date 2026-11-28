@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 from .model import (
     Diagnostic,
     Import,
-    InvalidSiteInput,
     Link,
     Module,
     Package,
@@ -26,7 +25,19 @@ from .model import (
     packages_from_mapping,
 )
 from .slug import (
+    SlugAllocator,
+    module_canonical_name,
+    module_page_id,
+    package_page_id,
     page_url,
+    relative_href,
+    sanitize_anchor,
+    sanitize_slug,
+    symbol_canonical_name,
+    symbol_page_id,
+    symbol_url,
+    validate_kind,
+    validate_name,
 )
 
 
@@ -37,7 +48,6 @@ _EXTERNAL_SCHEMES = frozenset({"ftp", "http", "https", "mailto", "tel"})
 class _ModuleRecord:
     package: Package
     module: Module
-    slug: str
     page: SitePage
 
 
@@ -45,7 +55,6 @@ class _ModuleRecord:
 class _SymbolRecord:
     symbol: Symbol
     output: SiteSymbol
-    page: SitePage
 
 
 @dataclass(frozen=True)
@@ -59,9 +68,6 @@ class _LinkSource:
 
 @dataclass(frozen=True)
 class _ModuleContext:
-    package: Package
-    module: Module
-    page: SitePage
     imports: tuple[Import, ...]
     local_symbols: Mapping[str, tuple[SiteSymbol, ...]]
 
@@ -191,8 +197,6 @@ def _search_text(*parts: str) -> str:
 
 
 def _validate_packages(packages: Iterable[Package]) -> list[Package]:
-    from .slug import validate_kind, validate_name
-
     validated: list[Package] = []
     for package in packages:
         validate_name(package.name, what="package")
@@ -214,8 +218,6 @@ def _package_allocation(
     packages: Sequence[Package],
     diagnostics: list[Diagnostic],
 ) -> tuple[list[tuple[Package, str]], dict[str, str]]:
-    from .slug import SlugAllocator, package_page_id, sanitize_slug
-
     allocator = SlugAllocator(case_sensitive=False)
     allocated: list[tuple[Package, str]] = []
     slugs: dict[str, str] = {}
@@ -251,15 +253,6 @@ def _module_pages(
     package_slug: str,
     diagnostics: list[Diagnostic],
 ) -> list[_ModuleRecord]:
-    from .slug import (
-        SlugAllocator,
-        module_canonical_name,
-        module_page_id,
-        package_page_id,
-        page_url,
-        sanitize_slug,
-    )
-
     modules = _deduplicate(
         package.modules,
         key=lambda module: module_canonical_name(package.name, module.name),
@@ -324,7 +317,6 @@ def _module_pages(
             _ModuleRecord(
                 package=package,
                 module=module,
-                slug=allocation.value,
                 page=page,
             )
         )
@@ -335,15 +327,6 @@ def _symbol_records(
     module_record: _ModuleRecord,
     diagnostics: list[Diagnostic],
 ) -> list[_SymbolRecord]:
-    from .slug import (
-        SlugAllocator,
-        sanitize_anchor,
-        symbol_canonical_name,
-        symbol_page_id,
-        symbol_url,
-        validate_kind,
-    )
-
     package = module_record.package
     module = module_record.module
     ordered = _deduplicate(
@@ -404,7 +387,6 @@ def _symbol_records(
             _SymbolRecord(
                 symbol=item,
                 output=output,
-                page=module_record.page,
             )
         )
     return records
@@ -539,9 +521,6 @@ def _build_indexes(
             for name in {symbol.name, *symbol.aliases}:
                 local.setdefault(name, []).append(symbol)
         modules_by_page[record.page.id] = _ModuleContext(
-            package=record.package,
-            module=record.module,
-            page=record.page,
             imports=imports,
             local_symbols={
                 name: tuple(sorted(items, key=lambda item: item.id))
@@ -685,8 +664,6 @@ def _resolve_link(
     indexes: _Indexes,
     diagnostics: list[Diagnostic],
 ) -> ResolvedLink:
-    from .slug import relative_href, symbol_url
-
     target = link.target.strip()
     if not target:
         return _broken_link(
@@ -797,7 +774,7 @@ def _resolve_link(
 
 def _link_sources(
     packages: Sequence[Package],
-    package_slugs: Mapping[str, str],
+    package_pages: Mapping[str, SitePage],
     module_records: Sequence[_ModuleRecord],
     symbol_records: Sequence[_SymbolRecord],
 ) -> list[_LinkSource]:
@@ -807,31 +784,8 @@ def _link_sources(
         (record.package.name, record.module.name): record
         for record in module_records
     }
-    package_pages = {
-        package.name: SitePage(
-            id=f"package:{package.name}",
-            kind="package",
-            canonical_name=package.name,
-            package=package.name,
-            module="",
-            title=package.title or package.name,
-            url="",
-            documentation=package.documentation,
-        )
-        for package in packages
-    }
     for package in packages:
         source_page = package_pages[package.name]
-        source_page = SitePage(
-            id=source_page.id,
-            kind=source_page.kind,
-            canonical_name=source_page.canonical_name,
-            package=source_page.package,
-            module=source_page.module,
-            title=source_page.title,
-            url=page_url(package_slugs[package.name]),
-            documentation=source_page.documentation,
-        )
         sources.append(
             _LinkSource(
                 source_id=source_page.id,
@@ -895,19 +849,19 @@ def _sort_diagnostics(diagnostics: Iterable[Diagnostic]) -> tuple[Diagnostic, ..
 def build_site(
     packages: Iterable[Package] | Mapping[str, Any],
     *,
-    site_name: str = "Kovar",
+    site_name: str | None = None,
     strict: bool = False,
 ) -> SiteModel:
     """Build a canonical site model independent of input iteration order."""
 
-    from .slug import package_page_id, page_url
-
     if isinstance(packages, Mapping):
         document = packages
         raw_packages = packages_from_mapping(document)
-        site_name = str(document.get("site_name", site_name))
+        if site_name is None:
+            site_name = str(document.get("site_name", "Kovar"))
     else:
         raw_packages = tuple(packages)
+    resolved_site_name = site_name or "Kovar"
     diagnostics: list[Diagnostic] = []
     validated = _deduplicate(
         _validate_packages(raw_packages),
@@ -920,6 +874,7 @@ def build_site(
 
     site_packages: list[SitePackage] = []
     pages: list[SitePage] = []
+    package_pages: dict[str, SitePage] = {}
     module_records: list[_ModuleRecord] = []
     for package, package_slug in allocated_packages:
         package_page = SitePage(
@@ -933,6 +888,7 @@ def build_site(
             documentation=package.documentation,
         )
         pages.append(package_page)
+        package_pages[package.name] = package_page
         site_packages.append(
             SitePackage(
                 name=package.name,
@@ -986,7 +942,7 @@ def build_site(
     resolved_links: list[ResolvedLink] = []
     for source in _link_sources(
         validated,
-        package_slugs,
+        package_pages,
         module_records,
         symbol_records,
     ):
@@ -1006,7 +962,7 @@ def build_site(
     )
 
     model = SiteModel(
-        site_name=site_name,
+        site_name=resolved_site_name,
         packages=tuple(site_packages),
         pages=tuple(pages),
         symbols=symbols,
