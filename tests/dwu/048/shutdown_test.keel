@@ -324,6 +324,31 @@ fn test_timeout_early_wakeup() -> void {
     require("early wakeup waiter unregisters", signal.waiter_count() == 0)
 }
 
+fn test_timeout_after_registration_race() -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let early = ShutdownController.create()
+    defer early.destroy()
+    let late = ShutdownController.create()
+    defer late.destroy()
+
+    // Pause both waiters between controller registration and the native wait.
+    require("early waiter registers", early.begin_wait())
+    require("late waiter registers", late.begin_wait())
+    require("early trigger wins", early.trigger())
+    require("poll sees shutdown before deadline", early.wait_timeout(0))
+    // Put the deadline after the poll even if the test is preempted.
+    let deadline = monotonic_now_ns() + 1
+    while monotonic_now_ns() < deadline {
+        sleep_ms(reactor, 1)
+    }
+    require("late trigger wins", late.trigger())
+
+    require("expired native wait sees early shutdown", early.wait_registered_until(deadline))
+    require("expired native wait rejects late shutdown", !late.wait_registered_until(deadline))
+    require("timed waiters unregister", early.waiter_count() == 0 && late.waiter_count() == 0)
+}
+
 fn test_canceled_before_wait() -> void {
     let manager = TaskMgr.isolated(1, 16)
     defer manager.destroy()
@@ -476,6 +501,7 @@ fn main() -> i64 {
     test_wait_timeout_with_gate_held(0)
     test_wait_timeout_with_gate_held(20)
     test_timeout_early_wakeup()
+    test_timeout_after_registration_race()
     test_canceled_after_registration()
     test_canceled_before_wait()
     test_startup_race()

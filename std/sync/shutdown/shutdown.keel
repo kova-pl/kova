@@ -1,6 +1,6 @@
 //! Carrier-aware idempotent shutdown signaling and sticky cancellation.
 //!
-//! A `CoMutex` serializes triggers. Waiters read the published closed flag
+//! A `CoMutex` serializes triggers. Waiters read the published close time
 //! and track registration atomically, then wait on a persistent `Completion`.
 //! The latch preserves any trigger that races with waiter registration.
 
@@ -18,7 +18,8 @@ extern "c" fn keel_collection_words_destroy(address: i64) -> void
 @no_suspend extern "c" fn keel_atomic_i64_store(word: usize, value: i64, order: i32) -> void
 @no_suspend extern "c" fn keel_atomic_i64_fetch_add(word: usize, delta: i64, order: i32) -> i64
 
-const SHUTDOWN_CLOSED_WORD: i64 = 0
+// Zero represents an open signal.
+const SHUTDOWN_CLOSED_AT_WORD: i64 = 0
 const SHUTDOWN_REASON_WORD: i64 = 1
 const SHUTDOWN_WAITERS_WORD: i64 = 2
 const SHUTDOWN_STATE_WORDS: i64 = 3
@@ -79,23 +80,6 @@ impl ShutdownController {
         return (self.state + word * sizeof[i64]()) as usize
     }
 
-    fn complete_shutdown(self) -> void {
-        if self.is_shut_down() {
-            return
-        }
-        // Completion can wake a waiter while more waiters are still pending.
-        // An awakened waiter can finish the latch too and publish closed
-        // without waiting for the trigger gate.
-        self.ready.complete()
-        unsafe {
-            keel_atomic_i64_store(
-                self.state_word_address(SHUTDOWN_CLOSED_WORD),
-                1,
-                SHUTDOWN_RELEASE,
-            )
-        }
-    }
-
     // Returns true only for the first trigger. Later concurrent or sequential
     // triggers preserve the first generation and reason and return false.
     pub fn trigger_with_reason(self, reason: i64) -> bool {
@@ -111,7 +95,17 @@ impl ShutdownController {
                 SHUTDOWN_RELAXED,
             )
         }
-        self.complete_shutdown()
+        // Publish the reason and the close time before waking waiters. The
+        // time lets a waiter resolve a deadline even if it resumes later.
+        let now = monotonic_now_ns()
+        unsafe {
+            keel_atomic_i64_store(
+                self.state_word_address(SHUTDOWN_CLOSED_AT_WORD),
+                if now == 0 { 1 } else { now },
+                SHUTDOWN_RELEASE,
+            )
+        }
+        self.ready.complete()
         return true
     }
 
@@ -127,11 +121,15 @@ impl ShutdownController {
         return self.trigger_with_reason(reason)
     }
 
-    @no_suspend pub fn is_shut_down(self) -> bool {
+    @no_suspend fn closed_at_ns(self) -> i64 {
         return unsafe { keel_atomic_i64_load(
-            self.state_word_address(SHUTDOWN_CLOSED_WORD),
+            self.state_word_address(SHUTDOWN_CLOSED_AT_WORD),
             SHUTDOWN_ACQUIRE,
-        ) != 0 }
+        ) }
+    }
+
+    @no_suspend pub fn is_shut_down(self) -> bool {
+        return self.closed_at_ns() != 0
     }
 
     pub fn is_shutdown(self) -> bool {
@@ -204,16 +202,10 @@ impl ShutdownController {
             return Ok(void)
         }
         defer self.end_wait()
-        return match self.ready.wait() {
-            Ok(_) => {
-                self.complete_shutdown()
-                Ok(void)
-            },
-            Err(err) => Err(err),
-        }
+        return self.ready.wait()
     }
 
-    // Returns true when shutdown was observed before the relative timeout
+    // Returns true when shutdown occurred before the relative timeout
     // expired. Nonpositive timeouts perform only a nonblocking state check.
     pub fn wait_timeout(self, timeout_ms: i64) -> bool {
         if timeout_ms <= 0 {
@@ -226,14 +218,22 @@ impl ShutdownController {
             now + timeout_ms * 1000000
         }
         if !self.begin_wait() {
-            return monotonic_now_ns() < deadline
+            return self.closed_before(deadline)
         }
+        return self.wait_registered_until(deadline)
+    }
+
+    @no_suspend fn closed_before(self, deadline: i64) -> bool {
+        let closed_at = self.closed_at_ns()
+        return closed_at != 0 && closed_at < deadline
+    }
+
+    fn wait_registered_until(self, deadline: i64) -> bool {
         defer self.end_wait()
         return match self.ready.wait_until(deadline) {
-            Ok(_) => {
-                self.complete_shutdown()
-                true
-            },
+            Ok(_) => true,
+            // The runtime can report the deadline before checking the latch.
+            Err(SyncErr.TimedOut) => self.closed_before(deadline),
             Err(_) => false,
         }
     }
