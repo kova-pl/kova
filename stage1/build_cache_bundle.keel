@@ -1,0 +1,464 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+import build_virtual_workspace
+
+struct BuildCacheRef {
+    workspace: String,
+    branch: String,
+    client: String,
+}
+
+struct BuildBundleResult {
+    name: String,
+    bytes: i64,
+    error: String,
+}
+
+fn build_bundle_name(name: String) -> bool {
+    return str_len(name) == 101 && str_at(name, 64) == 45 && build_ends(name, ".kbs") &&
+        build_hex_digest(str_slice(name, 0, 64), 64) && build_hex_digest(str_slice(name, 65, 97), 32) &&
+        str_eq(name, build_lower(name))
+}
+
+fn build_bundle_refs(zones: BuildCacheZones, ref: BuildCacheRef) -> String {
+    if str_eq(zones.cold_shared, "") || !build_ref_component(ref.workspace) ||
+        !build_ref_component(ref.branch) || (!str_eq(ref.client, "") && !build_ref_component(ref.client)) { return "" }
+    return build_path(zones.cold_shared, "refs/" ++ ref.workspace ++ "/" ++ ref.branch)
+}
+
+fn build_bundle_ref(path: String) -> String {
+    let text = build_read_text_file(path, 256)
+    if !str_starts_with(text, "{\"bundle\":\"") || !build_ends(text, "\"}\n") { return "" }
+    let name = str_slice(text, 11, str_len(text) - 3)
+    if build_bundle_name(name) { return name }
+    return ""
+}
+
+fn build_bundle_select(refs: String, client: String) -> String {
+    if !str_eq(client, "") { return build_bundle_ref(build_path(refs, client ++ ".json")) }
+    let files = build_read_directory(refs)
+    let mut latest = -9223372036854775807
+    let mut selected = ""
+    let mut i = 0
+    while i < svec_len(files.names) {
+        let name = svec_get(files.names, i)
+        let path = build_path(refs, name)
+        let info = build_file_stat(path)
+        if info.kind == 1 && info.mtime >= latest && build_ends(name, ".json") {
+            let candidate = build_bundle_ref(path)
+            if !str_eq(candidate, "") && (info.mtime > latest || build_order(selected, candidate)) {
+                selected = candidate
+                latest = info.mtime
+            }
+        }
+        i += 1
+    }
+    return selected
+}
+
+fn build_bundle_run(data: i64, start: i64, end: i64) -> i64 {
+    let mut run = 1
+    let first = build_byte(data, start)
+    while run < 128 && start + run < end && build_byte(data, start + run) == first { run += 1 }
+    return run
+}
+
+fn build_bundle_compress(data: i64) -> i64 {
+    let end = build_bytes_len(data)
+    let packed = unsafe { keel_bytes_create_owned(end) }
+    if packed == 0 { return 0 }
+    let mut pos = 0
+    let mut ok = true
+    while pos < end && ok {
+        let run = build_bundle_run(data, pos, end)
+        if run >= 3 {
+            ok = unsafe { keel_bytes_push(packed, 127 + run) } != 0 &&
+                unsafe { keel_bytes_push(packed, build_byte(data, pos)) } != 0
+            pos += run
+        } else {
+            let start = pos
+            pos += 1
+            while pos < end && pos - start < 128 && build_bundle_run(data, pos, end) < 3 { pos += 1 }
+            ok = unsafe { keel_bytes_push(packed, pos - start - 1) } != 0
+            let mut i = start
+            while i < pos && ok {
+                ok = unsafe { keel_bytes_push(packed, build_byte(data, i)) } != 0
+                i += 1
+            }
+        }
+    }
+    if ok { return packed }
+    build_bytes_drop(packed)
+    return 0
+}
+
+fn build_bundle_expand(data: i64, expected: i64) -> i64 {
+    let raw = unsafe { keel_bytes_create_owned(expected) }
+    if raw == 0 { return 0 }
+    let size = build_bytes_len(data)
+    let mut pos = 0
+    let mut ok = true
+    while pos < size && ok {
+        let code = build_byte(data, pos)
+        pos += 1
+        let count = (code & 127) + 1
+        let stored = if code >= 128 { 1 } else { count }
+        if count > expected - build_bytes_len(raw) || stored > size - pos {
+            ok = false
+        } else {
+            let mut i = 0
+            while i < count && ok {
+                let offset = if code >= 128 { pos } else { pos + i }
+                ok = unsafe { keel_bytes_push(raw, build_byte(data, offset)) } != 0
+                i += 1
+            }
+            pos += stored
+        }
+    }
+    if ok && build_bytes_len(raw) == expected { return raw }
+    build_bytes_drop(raw)
+    return 0
+}
+
+fn build_bundle_exact(file: i64, length: i64) -> i64 {
+    let data = unsafe { keel_bytes_create_owned(length) }
+    if data == 0 { return 0 }
+    if length == 0 { return data }
+    let first = build_read_block(file, data, length)
+    if first == length { return data }
+    if first > 0 {
+        let block = unsafe { keel_bytes_create_owned(length - first) }
+        if block != 0 {
+            while build_bytes_len(data) < length {
+                let read = build_read_block(file, block, length - build_bytes_len(data))
+                if read <= 0 || unsafe { keel_bytes_append(data, block) } == 0 { break }
+            }
+            build_bytes_drop(block)
+            if build_bytes_len(data) == length { return data }
+        }
+    }
+    build_bytes_drop(data)
+    return 0
+}
+
+fn build_bundle_text(file: i64, length: i64) -> String {
+    let data = build_bundle_exact(file, length)
+    if data == 0 { return "" }
+    let text = build_byte_text(data, 0, length)
+    build_bytes_drop(data)
+    return text
+}
+
+fn build_bundle_uint(file: i64) -> i64 {
+    let data = build_bundle_exact(file, 8)
+    if data == 0 { return -1 }
+    let value = build_pack_uint(data, 0, 8)
+    build_bytes_drop(data)
+    return value
+}
+
+fn build_bundle_put_uint(file: i64, value: i64) -> bool {
+    let data = unsafe { keel_bytes_create_owned(8) }
+    if data == 0 { return false }
+    let ok = build_append_uint(data, value, 8) && build_write_all(file, data)
+    build_bytes_drop(data)
+    return ok
+}
+
+fn build_bundle_metadata(name: String, size: i64, mode: i64, checksum: String, file: i64) -> String {
+    let meta = unsafe { keel_bytes_create_owned(str_len(name) + 89) }
+    if meta == 0 { return "" }
+    let ok = unsafe { keel_bytes_append_str(meta, "E") } != 0 &&
+        build_append_uint(meta, str_len(name), 8) && unsafe { keel_bytes_append_str(meta, name) } != 0 &&
+        build_append_uint(meta, size, 8) && build_append_uint(meta, mode, 8)
+    let mut next = ""
+    if ok && (file < 0 || build_write_all(file, meta)) {
+        let data = unsafe { keel_bytes_from_str_owned(checksum) }
+        if data != 0 && unsafe { keel_bytes_append(data, meta) } != 0 { next = build_blake3(data) }
+        build_bytes_drop(data)
+    }
+    build_bytes_drop(meta)
+    return next
+}
+
+fn build_bundle_cas(path: String) -> bool {
+    let parent = build_parent(path)
+    return str_starts_with(path, "cas/") && build_hex_digest(build_tail(path, str_len(parent) + 1), 64)
+}
+
+fn build_bundle_write_member(input: i64, output: i64, size: i64, state: i64, initial: String) -> String {
+    let mut checksum = initial
+    let mut remaining = size
+    while remaining > 0 && !str_eq(checksum, "") {
+        let count = if remaining > BUILD_IO_BLOCK { BUILD_IO_BLOCK } else { remaining }
+        let raw = build_bundle_exact(input, count)
+        if raw == 0 { return "" }
+        let packed = build_bundle_compress(raw)
+        let digest = build_blake3(raw)
+        let compressed = packed != 0 && build_bytes_len(packed) < count
+        let payload = if compressed { packed } else { raw }
+        let size = build_bytes_len(payload)
+        let codec = if compressed { "R" } else { "L" }
+        let written = build_bundle_put_uint(output, size) && build_pack_write_text(output, codec ++ digest) &&
+            build_write_all(output, payload)
+        build_bytes_drop(packed)
+        build_bytes_drop(raw)
+        if !written { return "" }
+        checksum = build_blake3_text(checksum ++ digest)
+        ivec_set(state, 0, ivec_get(state, 0) + 73 + size)
+        remaining -= count
+    }
+    return checksum
+}
+
+fn build_bundle_push(zones: BuildCacheZones, ref: BuildCacheRef) -> BuildBundleResult {
+    let refs = build_bundle_refs(zones, ref)
+    if str_eq(refs, "") || str_eq(ref.client, "") {
+        return BuildBundleResult { name: "", bytes: 0, error: "cache push requires a valid shared archive and client ref" }
+    }
+    let files = build_shareable_files(zones.hot_exec)
+    if !str_eq(files.error, "") { return BuildBundleResult { name: "", bytes: 0, error: files.error } }
+    let bundles = build_path(zones.cold_shared, "bundles")
+    let temp = build_cache_temp(build_path(bundles, "bundle"), 292)
+    if !str_eq(temp.error, "") { return BuildBundleResult { name: "", bytes: 0, error: temp.error } }
+    let state = build_int_buffer(1, 5)
+    let mut checksum = ""
+    if build_pack_write_text(temp.file, "KSB1\n") { checksum = build_blake3_text("KSB1\n") }
+    let mut i = 0
+    while !str_eq(checksum, "") && i < svec_len(files.names) {
+        let relative = svec_get(files.names, i)
+        let path = build_path(zones.hot_exec, relative)
+        let before = build_file_stat(path)
+        let input = unsafe { keel_host_open(path, 1, 0) }
+        if input < 0 || before.kind != 1 || before.size < 0 {
+            if input >= 0 { let _closed = unsafe { keel_host_close(input) } }
+            checksum = ""
+        } else {
+            let mode = if build_bundle_cas(relative) { 292 } else { 420 }
+            checksum = build_bundle_metadata(relative, before.size, mode, checksum, temp.file)
+            ivec_set(state, 0, ivec_get(state, 0) + 25 + str_len(relative))
+            checksum = build_bundle_write_member(input, temp.file, before.size, state, checksum)
+            let _closed = unsafe { keel_host_close(input) }
+            if !build_same_stat(before, build_file_stat(path)) { checksum = "" }
+        }
+        i += 1
+    }
+    let suffix = build_random_suffix()
+    if str_eq(checksum, "") || str_eq(suffix, "") || !build_pack_write_text(temp.file, "Z" ++ checksum) {
+        build_cache_temp_discard(temp)
+        return BuildBundleResult { name: "", bytes: 0, error: "cannot write cache bundle" }
+    }
+    let name = checksum ++ "-" ++ suffix ++ ".kbs"
+    let pending = build_path(zones.cold_shared, "pending/" ++ name)
+    let mut error = build_publish_text(pending, "", false)
+    if str_eq(error, "") {
+        error = build_cache_commit(temp, build_path(bundles, name), true)
+        if str_eq(error, "") {
+            error = build_publish_text(build_path(refs, ref.client ++ ".json"), "{\"bundle\":\"" ++ name ++ "\"}\n", false)
+        }
+    } else { build_cache_temp_discard(temp) }
+    let _unpin = unsafe { keel_host_unlink(pending) }
+    return BuildBundleResult { name: name, bytes: ivec_get(state, 0) + 65, error: error }
+}
+
+fn build_bundle_read_member(input: i64, output: i64, size: i64, initial: String) -> String {
+    let mut remaining = size
+    let mut checksum = initial
+    while remaining > 0 && !str_eq(checksum, "") {
+        let count = if remaining > BUILD_IO_BLOCK { BUILD_IO_BLOCK } else { remaining }
+        let stored = build_bundle_uint(input)
+        let codec = build_bundle_text(input, 1)
+        let digest = build_bundle_text(input, 64)
+        if stored < 0 || stored > count || !build_hex_digest(digest, 64) ||
+            !(str_eq(codec, "R") || (str_eq(codec, "L") && stored == count)) { return "" }
+        let payload = build_bundle_exact(input, stored)
+        if payload == 0 { return "" }
+        let raw = if str_eq(codec, "R") { build_bundle_expand(payload, count) } else { payload }
+        let ok = raw != 0 && str_eq(build_blake3(raw), digest) && build_write_all(output, raw)
+        if raw != payload { build_bytes_drop(raw) }
+        build_bytes_drop(payload)
+        if !ok { return "" }
+        checksum = build_blake3_text(checksum ++ digest)
+        remaining -= count
+    }
+    return checksum
+}
+
+fn build_bundle_stage(input: i64, name: String, stage: String, entries: i64) -> String {
+    if !str_eq(build_bundle_text(input, 5), "KSB1\n") { return "invalid cache bundle header" }
+    let mut checksum = build_blake3_text("KSB1\n")
+    while true {
+        let tag = build_bundle_text(input, 1)
+        if str_eq(tag, "Z") { break }
+        if !str_eq(tag, "E") { return "invalid cache bundle entry" }
+        let length = build_bundle_uint(input)
+        if length <= 0 || length > 4096 { return "invalid cache bundle path length" }
+        let relative = build_bundle_text(input, length)
+        let size = build_bundle_uint(input)
+        let mode = build_bundle_uint(input)
+        if !build_shareable_path(relative) || size < 0 || mode < 0 || mode > 511 ||
+            build_string_index(entries, relative) >= 0 { return "unsafe or duplicate cache bundle entry" }
+        checksum = build_bundle_metadata(relative, size, mode, checksum, -1)
+        let path = build_path(stage, relative)
+        let cas = build_bundle_cas(relative)
+        let perms = if cas { 292 } else { mode }
+        let temp = build_cache_temp(path, perms as u64)
+        if !str_eq(temp.error, "") { return temp.error }
+        checksum = build_bundle_read_member(input, temp.file, size, checksum)
+        if str_eq(checksum, "") {
+            build_cache_temp_discard(temp)
+            return "invalid cache bundle frame or checksum"
+        }
+        let error = build_cache_commit(temp, path, false)
+        if !str_eq(error, "") { return error }
+        if cas {
+            let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+            if data == 0 { return "cannot verify bundle CAS entry" }
+            let digest = build_blake3(data)
+            build_bytes_drop(data)
+            if !build_ends(relative, digest) { return "bundle CAS digest mismatch" }
+        }
+        let _entry = svec_push(entries, relative)
+    }
+    if !str_eq(build_bundle_text(input, 64), checksum) || !str_starts_with(name, checksum) {
+        return "invalid cache bundle checksum"
+    }
+    let end = unsafe { keel_bytes_create_owned(1) }
+    if end == 0 { return "cannot check cache bundle boundary" }
+    let n = build_read_block(input, end, 1)
+    build_bytes_drop(end)
+    if n != 0 { return "trailing data in cache bundle" }
+    return ""
+}
+
+fn build_bundle_install(hot: String, stage: String, entries: i64) -> String {
+    let mut i = 0
+    while i < svec_len(entries) {
+        if !build_check_parent(hot, svec_get(entries, i)) { return "cache bundle destination has an unsafe parent" }
+        i += 1
+    }
+    let mut pass = 0
+    while pass < 2 {
+        i = 0
+        while i < svec_len(entries) {
+            let relative = svec_get(entries, i)
+            let record = str_starts_with(relative, "ac/") || str_starts_with(relative, "early/") ||
+                str_starts_with(relative, "frontend-v1/entries/") || build_ends(relative, ".digests") || build_ends(relative, ".cgu")
+            if record == (pass == 1) {
+                let destination = build_path(hot, relative)
+                let source = build_path(stage, relative)
+                if unsafe { keel_host_mkdir_p(build_parent(destination)) } != 0 { return build_host_error("cannot prepare " ++ destination) }
+                if build_bundle_cas(relative) {
+                    let lock = destination ++ ".publish.tmp"
+                    let guard = unsafe { keel_host_open(lock, 38, 384) }
+                    if guard < 0 { return build_host_error("cannot lock " ++ destination) }
+                    let info = build_file_stat(destination)
+                    let ok = info.kind == 1 ||
+                        (info.kind == 0 && unsafe { keel_host_rename(source, destination) } == 0)
+                    let _closed = unsafe { keel_host_close(guard) }
+                    let _removed = unsafe { keel_host_unlink(lock) }
+                    if !ok { return "cannot install immutable cache artifact " ++ destination }
+                } else if unsafe { keel_host_rename(source, destination) } != 0 {
+                    return build_host_error("cannot install " ++ destination)
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    return ""
+}
+
+fn build_bundle_pull(zones: BuildCacheZones, ref: BuildCacheRef) -> BuildBundleResult {
+    let refs = build_bundle_refs(zones, ref)
+    let suffix = build_random_suffix()
+    if str_eq(refs, "") || str_eq(suffix, "") {
+        return BuildBundleResult { name: "", bytes: 0, error: "invalid shared cache ref or scratch path" }
+    }
+    let mut name = ""
+    let mut input = -1
+    let mut size = 0
+    let mut attempt = 0
+    while attempt < 3 && input < 0 {
+        name = build_bundle_select(refs, ref.client)
+        if str_eq(name, "") { break }
+        let path = build_path(zones.cold_shared, "bundles/" ++ name)
+        let info = build_file_stat(path)
+        if info.kind == 1 {
+            input = unsafe { keel_host_open(path, 1, 0) }
+            size = info.size
+        }
+        attempt += 1
+    }
+    if input < 0 { return BuildBundleResult { name: "", bytes: 0, error: "no readable bundle at the requested cache ref" } }
+    let stage = build_path(zones.hot_exec, ".pull-" ++ suffix)
+    let entries = svec_new()
+    let mut error = build_bundle_stage(input, name, stage, entries)
+    let _closed = unsafe { keel_host_close(input) }
+    if str_eq(error, "") { error = build_bundle_install(zones.hot_exec, stage, entries) }
+    let _removed = build_remove_tree(stage)
+    return BuildBundleResult { name: name, bytes: size, error: error }
+}
+
+fn build_bundle_live_refs(path: String, live: i64) -> bool {
+    let info = build_file_stat(path)
+    if info.kind == 0 { return true }
+    if info.kind != 2 { return false }
+    let listing = build_read_directory(path)
+    if !str_eq(listing.error, "") { return false }
+    let mut i = 0
+    while i < svec_len(listing.names) {
+        let name = svec_get(listing.names, i)
+        let file = build_path(path, name)
+        let kind = build_file_stat(file).kind
+        if kind == 2 && !build_bundle_live_refs(file, live) { return false }
+        if kind == 1 && build_ends(name, ".json") {
+            let bundle = build_bundle_ref(file)
+            if str_eq(bundle, "") { return false }
+            let _ref = svec_push(live, bundle)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn build_bundle_gc(archive: String, min_age: i64, now: i64) -> i64 {
+    if str_eq(archive, "") || min_age < 0 { return 0 }
+    let candidates = svec_new()
+    let dir = build_path(archive, "bundles")
+    let files = build_read_directory(dir)
+    if !str_eq(files.error, "") { return 0 }
+    let age = if min_age > 31536000 { 31536000 } else { min_age }
+    let pending = build_path(archive, "pending")
+    let mut i = 0
+    while i < svec_len(files.names) {
+        let name = svec_get(files.names, i)
+        if build_bundle_name(name) {
+            let info = build_file_stat(build_path(dir, name))
+            let pin = build_file_stat(build_path(pending, name))
+            if info.kind == 1 && info.mtime <= now - age * 1000000000 &&
+                (pin.kind == 0 || (pin.kind == 1 && pin.mtime <= now - 604800000000000)) {
+                let _candidate = svec_push(candidates, name)
+            }
+        }
+        i += 1
+    }
+    let live = svec_new()
+    if !build_bundle_live_refs(build_path(archive, "refs"), live) { return 0 }
+    let mut count = 0
+    i = 0
+    while i < svec_len(candidates) {
+        let name = svec_get(candidates, i)
+        if build_string_index(live, name) < 0 && unsafe { keel_host_unlink(build_path(dir, name)) } == 0 {
+            let _removed = unsafe { keel_host_unlink(build_path(pending, name)) }
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
