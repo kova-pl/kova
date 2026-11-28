@@ -725,7 +725,12 @@ static size_t windows_path_root_end(const char* path) {
     size_t length = strlen(path);
     if (length >= 2 && path_separator(path[0]) && path_separator(path[1])) {
         size_t at = windows_unc_prefix_length(path);
-        if (!at) at = 2;
+        if (!at) {
+            /* A device path's first component names its volume. */
+            at = 4;
+            while (at < length && !path_separator(path[at])) ++at;
+            return at > 4 ? at : 0;
+        }
         size_t server_start = at;
         while (at < length && !path_separator(path[at])) ++at;
         if (at == server_start || at == length) return 0;
@@ -971,6 +976,31 @@ static wchar_t* windows_full_path(const wchar_t* path) {
     return full;
 }
 
+static void windows_remove_device_path_dots(char* path, size_t root_length) {
+    /* Win32 skips dot-segment normalization for device paths. */
+    char* root = path + root_length;
+    char* out = root;
+    int trailing_separator = path[strlen(path) - 1] == '\\';
+    for (char* segment = root; *segment;) {
+        while (*segment == '\\') ++segment;
+        char* end = segment;
+        while (*end && *end != '\\') ++end;
+        size_t length = (size_t)(end - segment);
+        if (!length) break;
+        if (length == 2 && segment[0] == '.' && segment[1] == '.') {
+            while (out > root && out[-1] != '\\') --out;
+            if (out > root) --out;
+        } else if (length != 1 || segment[0] != '.') {
+            *out++ = '\\';
+            memmove(out, segment, length);
+            out += length;
+        }
+        segment = end;
+    }
+    if (trailing_separator || out == root) *out++ = '\\';
+    *out = '\0';
+}
+
 static wchar_t* windows_child_application(const char* path, const wchar_t* cwd) {
     char* base = narrow_utf8(cwd, "spawn");
     if (!base) return NULL;
@@ -984,7 +1014,8 @@ static wchar_t* windows_child_application(const char* path, const wchar_t* cwd) 
         }
         ++path;
     } else if (ascii_letter(path[0]) && path[1] == ':') {
-        const char* drive = strncmp(base, "\\\\?\\", 4) == 0 ? base + 4 : base;
+        const char* drive = strncmp(base, "\\\\?\\", 4) == 0 || strncmp(base, "\\\\.\\", 4) == 0
+                                ? base + 4 : base;
         if (drive[0] && drive[1] == ':' && ascii_equal_ignoring_case(path[0], drive[0])) {
             path += 2;
         } else {
@@ -1007,9 +1038,14 @@ static wchar_t* windows_child_application(const char* path, const wchar_t* cwd) 
     for (char* at = joined; *at; ++at) {
         if (*at == '/') *at = '\\';
     }
+    int device = strncmp(joined, "\\\\?\\", 4) == 0 || strncmp(joined, "\\\\.\\", 4) == 0;
+    if (device) {
+        size_t root_length = windows_path_root_end(joined);
+        if (root_length) windows_remove_device_path_dots(joined, root_length);
+    }
     wchar_t* wide = widen_utf8(joined, "spawn");
     free(joined);
-    if (!wide) return NULL;
+    if (!wide || device) return wide;
     wchar_t* full = windows_full_path(wide);
     free(wide);
     return full;
@@ -1303,10 +1339,12 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
     int64_t process = -1;
     if (!command || (opts->envp && !environment) || (opts->cwd && !cwd)) goto done;
     if (cwd && *cwd && windows_explicit_relative_path(opts->argv[0])) {
-        wchar_t* full_cwd = windows_full_path(cwd);
-        if (!full_cwd) goto done;
-        free(cwd);
-        cwd = full_cwd;
+        if (wcsncmp(cwd, L"\\\\?\\", 4) != 0 && wcsncmp(cwd, L"\\\\.\\", 4) != 0) {
+            wchar_t* full_cwd = windows_full_path(cwd);
+            if (!full_cwd) goto done;
+            free(cwd);
+            cwd = full_cwd;
+        }
         application = windows_child_application(opts->argv[0], cwd);
         if (!application) goto done;
     }

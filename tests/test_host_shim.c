@@ -341,17 +341,22 @@ static void check_realpath_reopens(const char* path, int needs_prefix) {
     check(keel_host_unlink(path) == 0, "realpath test removes its file");
 }
 
-static void test_extended_realpath(const char* root) {
-    char extended_root[1100];
-    int unc = strncmp(root, "\\\\", 2) == 0;
-    int length = snprintf(extended_root, sizeof(extended_root), "%s%s",
-                          unc ? "\\\\?\\UNC\\" : "\\\\?\\", unc ? root + 2 : root);
-    check(length > 0 && (size_t)length < sizeof(extended_root),
-          "realpath test constructs the extended path prefix");
-    if (length <= 0 || (size_t)length >= sizeof(extended_root)) return;
-    for (char* at = extended_root; *at; ++at) {
+static int extend_test_path(const char* path, char* result, size_t capacity) {
+    int unc = strncmp(path, "\\\\", 2) == 0;
+    int length = snprintf(result, capacity, "%s%s",
+                          unc ? "\\\\?\\UNC\\" : "\\\\?\\", unc ? path + 2 : path);
+    if (length <= 0 || (size_t)length >= capacity) return 0;
+    for (char* at = result; *at; ++at) {
         if (*at == '/') *at = '\\';
     }
+    return 1;
+}
+
+static void test_extended_realpath(const char* root) {
+    char extended_root[1100];
+    int extended = extend_test_path(root, extended_root, sizeof(extended_root));
+    check(extended, "realpath test constructs the extended path prefix");
+    if (!extended) return;
 
     char exact_file[1120];
     snprintf(exact_file, sizeof(exact_file), "%s\\trailing-dot.", extended_root);
@@ -398,6 +403,17 @@ static void test_relative_application(const char* root) {
     int64_t exit_code = -1;
     check(process >= 0 && keel_host_wait(process, &exit_code) == 0 && exit_code == 0,
           "the relative application runs successfully");
+
+    char extended_cwd[1100];
+    int extended = extend_test_path(root, extended_cwd, sizeof(extended_cwd));
+    check(extended, "relative application test constructs an extended child cwd");
+    if (extended) {
+        args[0] = ".\\sub\\nested\\..\\child program.exe";
+        options.cwd = extended_cwd;
+        process = keel_host_spawn(&options);
+        check(process >= 0 && keel_host_wait(process, &exit_code) == 0 && exit_code == 0,
+              "spawn resolves relative segments from an extended child cwd");
+    }
     check(keel_host_unlink(path) == 0, "relative application test removes its executable copy");
 }
 
@@ -480,8 +496,11 @@ int main(int argc, char** argv) {
           "test resolves its own executable");
 
     char root[1024];
-    snprintf(root, sizeof(root), "%s/keel-host-shim-%ld-%llu", initial_cwd,
-             (long)TEST_GETPID(), (unsigned long long)keel_host_monotonic_ns());
+    int root_length = snprintf(root, sizeof(root), "%s/keel-host-shim-%ld-%llu", initial_cwd,
+                               (long)TEST_GETPID(), (unsigned long long)keel_host_monotonic_ns());
+    int root_fits = root_length > 0 && (size_t)root_length < sizeof(root);
+    check(root_fits, "the test root path fits in its buffer");
+    if (!root_fits) return 1;
     check(keel_host_mkdir_p(root) == 0, "mkdir_p creates a nested root");
     char nested[1200];
     snprintf(nested, sizeof(nested), "%s/sub/nested", root);
