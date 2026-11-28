@@ -805,6 +805,56 @@ fn check_truncate_replay() -> void {
     dropped.destroy()
 }
 
+fn check_truncate_then_extend_replay() -> void {
+    let fs = crash_baseline(8081)
+    defer fs.destroy()
+    let mut truncate_options = OpenOptions.read_write()
+    truncate_options.truncate = true
+    let file = expect_file(fs.open(PathView.posix("crash.bin"), truncate_options))
+    let marker = text_bytes("Z")
+    let marker_count = expect_i64(fs.write_at(file, SECTOR_BYTES as u64, marker))
+    assert_eq(marker_count, 1)
+    marker.destroy()
+    expect_void(fs.sync_file(file))
+    let sync_step = fs.current_step()
+    expect_void(fs.close_file(file))
+
+    let synced = expect_sim(fs.crash_and_replay(8081, sync_step, 0))
+    let synced_bytes = read_whole(synced, "crash.bin", SECTOR_BYTES + 1)
+    assert_eq(synced_bytes.len(), SECTOR_BYTES + 1)
+    verify_fill(synced_bytes, 0, SECTOR_BYTES, 0)
+    expect_byte(synced_bytes, SECTOR_BYTES, 90)
+    synced_bytes.destroy()
+    synced.destroy()
+
+    let baseline = crash_baseline(8091)
+    defer baseline.destroy()
+    let live = expect_file(
+        baseline.open(PathView.posix("crash.bin"), OpenOptions.read_write()),
+    )
+    let truncate_file = expect_file(
+        baseline.open(PathView.posix("crash.bin"), truncate_options),
+    )
+    expect_void(baseline.close_file(truncate_file))
+    let replayed_marker = text_bytes("Q")
+    let marker_count = expect_i64(
+        baseline.write_at(live, SECTOR_BYTES as u64, replayed_marker),
+    )
+    assert_eq(marker_count, 1)
+    replayed_marker.destroy()
+    let crash_step = baseline.current_step()
+    let replayed = expect_sim(
+        baseline.crash_and_replay(8091, crash_step, ALL_4K_SECTORS),
+    )
+    let replayed_bytes = read_whole(replayed, "crash.bin", SECTOR_BYTES + 1)
+    assert_eq(replayed_bytes.len(), SECTOR_BYTES + 1)
+    verify_fill(replayed_bytes, 0, SECTOR_BYTES, 0)
+    expect_byte(replayed_bytes, SECTOR_BYTES, 81)
+    replayed_bytes.destroy()
+    replayed.destroy()
+    expect_void(baseline.close_file(live))
+}
+
 fn check_atomic_rename() -> void {
     let fs = crash_baseline(8101)
     defer fs.destroy()
@@ -885,6 +935,7 @@ fn main() -> i64 {
     check_crash_after_sync()
     check_namespace_durability()
     check_truncate_replay()
+    check_truncate_then_extend_replay()
     check_atomic_rename()
     println("dwu-069 fs sim crash replay PASS")
     return 0
