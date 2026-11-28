@@ -1,0 +1,273 @@
+//! Bounded RFC 1951 raw Deflate block codec for Kovar.
+//!
+//! The core API consumes and returns binary `ByteString`/`ByteBuffer` values.
+//! Hex entry points are provided because bootstrap `String` values are
+//! NUL-terminated, while Deflate payloads are arbitrary octets.
+
+package std.compress.deflate
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, EncodingErr, hex_decode, hex_encode_bytes}
+
+pub const MAX_WINDOW: i64 = 32768
+pub const MAX_MATCH: i64 = 258
+
+const HASH_BITS: i64 = 12
+const HASH_SIZE: i64 = 4096
+const MAX_HUFFMAN_BITS: i64 = 15
+const MAX_LITERAL_CODES: i64 = 288
+
+pub enum DeflateErr {
+    InvalidArgument,
+    AllocationFailed,
+    Truncated,
+    ReservedBlockType,
+    UnsupportedBlockType,
+    InvalidStoredLength,
+    InvalidHuffmanTree,
+    InvalidCode,
+    InvalidSymbol,
+    InvalidDistance,
+    OutputLimitExceeded,
+    TrailingData,
+    EmptyTree,
+}
+
+struct BitReader {
+    input: ByteString,
+    next_byte: i64,
+    bits: u64,
+    count: i64,
+}
+
+impl BitReader {
+    fn create(input: ByteString) -> BitReader {
+        return BitReader { input: input, next_byte: 0, bits: 0, count: 0 }
+    }
+
+    // RFC 1951 packs data bits least-significant first within each byte.
+    fn read_bits(mut self, width: i64) -> Result[u64, DeflateErr] {
+        if width < 0 || width > 32 {
+            return Err(DeflateErr.InvalidArgument)
+        }
+        while self.count < width {
+            if self.next_byte >= self.input.len() {
+                return Err(DeflateErr.Truncated)
+            }
+            let byte = self.input.at(self.next_byte) orelse { return Err(DeflateErr.Truncated) }
+            self.bits |= (byte as u64) << (self.count as u64)
+            self.next_byte += 1
+            self.count += 8
+        }
+        if width == 0 {
+            return Ok(0)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        let value = self.bits & mask
+        self.bits >>= width as u64
+        self.count -= width
+        return Ok(value)
+    }
+
+    fn align_byte(mut self) -> void {
+        let discard = self.count % 8
+        if discard != 0 {
+            self.bits >>= discard as u64
+            self.count -= discard
+        }
+    }
+
+    fn remaining_bytes(self) -> i64 {
+        let buffered = self.count / 8
+        return self.input.len() - self.next_byte + buffered
+    }
+}
+
+struct BitWriter {
+    output: ByteBuffer,
+    bits: u64,
+    count: i64,
+}
+
+impl BitWriter {
+    fn create(output: ByteBuffer) -> BitWriter {
+        return BitWriter { output: output, bits: 0, count: 0 }
+    }
+
+    fn write_bits(mut self, value: u64, width: i64) -> Result[void, DeflateErr] {
+        if width < 0 || width > 32 {
+            return Err(DeflateErr.InvalidArgument)
+        }
+        if width == 0 {
+            return Ok(void)
+        }
+        let mask = ((1 as u64) << (width as u64)) - 1
+        self.bits |= (value & mask) << (self.count as u64)
+        self.count += width
+        while self.count >= 8 {
+            let byte = (self.bits & 255) as u8
+            self.output.push_byte(byte) catch |_| { return Err(DeflateErr.AllocationFailed) }
+            self.bits >>= 8
+            self.count -= 8
+        }
+        return Ok(void)
+    }
+
+    fn align_byte(mut self) -> Result[void, DeflateErr] {
+        let padding = (8 - self.count % 8) % 8
+        if padding == 0 {
+            return Ok(void)
+        }
+        return self.write_bits(0, padding)
+    }
+
+    fn finish(mut self) -> Result[void, DeflateErr] {
+        return self.align_byte()
+    }
+}
+
+fn deflate_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn input_byte(input: ByteString, index: i64) -> i64 {
+    return match input.at(index) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
+
+fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, count: i64,
+    final: bool,
+) -> Result[BitWriter, DeflateErr] {
+    try writer.write_bits(if final { 1 } else { 0 }, 1)
+    try writer.write_bits(0, 2)
+    try writer.align_byte()
+    try writer.write_bits(count as u64, 16)
+    try writer.write_bits((65535 - count) as u64, 16)
+    let end = offset + count
+    let mut cursor = offset
+    while cursor < end {
+        let byte = input_byte(input, cursor)
+        if byte < 0 {
+            return Err(DeflateErr.Truncated)
+        }
+        try writer.write_bits(byte as u64, 8)
+        cursor += 1
+    }
+    return Ok(writer)
+}
+
+fn encode_stored_chunked_impl(input: ByteString, output: ByteBuffer, chunk_bytes: i64)
+-> Result[void, DeflateErr] {
+    let mut writer = BitWriter.create(output)
+    let size = input.len()
+    if size == 0 {
+        writer = try write_stored_block(writer, input, 0, 0, true)
+        return writer.finish()
+    }
+    let mut offset = 0
+    while offset < size {
+        let count = deflate_min(chunk_bytes, size - offset)
+        let final = offset + count == size
+        writer = try write_stored_block(writer, input, offset, count, final)
+        offset += count
+    }
+    return writer.finish()
+}
+
+// Emit one or more stored blocks. The final block carries BFINAL=1.
+pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    return encode_stored_chunked(input, 65535)
+}
+
+// Split stored blocks at `chunk_bytes` while preserving the input.
+pub fn encode_stored_chunked(
+    input: ByteString,
+    chunk_bytes: i64,
+) -> Result[ByteBuffer, DeflateErr] {
+    if chunk_bytes <= 0 || chunk_bytes > 65535 {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let output = Bytes.with_capacity(0) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match encode_stored_chunked_impl(input, output, chunk_bytes) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+fn inflate_stored(mut reader: BitReader, output: ByteBuffer, max_output: i64)
+-> Result[BitReader, DeflateErr] {
+    reader.align_byte()
+    let low = try reader.read_bits(8)
+    let high = try reader.read_bits(8)
+    let count = (low | (high << 8)) as i64
+    let nlow = try reader.read_bits(8)
+    let nhigh = try reader.read_bits(8)
+    let complement = (nlow | (nhigh << 8)) as i64
+    if count + complement != 65535 {
+        return Err(DeflateErr.InvalidStoredLength)
+    }
+    if count > max_output - output.len() {
+        return Err(DeflateErr.OutputLimitExceeded)
+    }
+    let mut index = 0
+    while index < count {
+        let byte = try reader.read_bits(8)
+        output.push_byte(byte as u8) catch |_| { return Err(DeflateErr.AllocationFailed) }
+        index += 1
+    }
+    return Ok(reader)
+}
+
+fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
+-> Result[void, DeflateErr] {
+    let mut input = reader
+    let mut final = false
+    while !final {
+        final = (try input.read_bits(1)) != 0
+        let block_type = try input.read_bits(2)
+        if block_type == 0 {
+            input = try inflate_stored(input, output, max_output)
+        } else if block_type == 3 {
+            return Err(DeflateErr.ReservedBlockType)
+        } else {
+            return Err(DeflateErr.UnsupportedBlockType)
+        }
+    }
+    if input.next_byte != input.input.len() {
+        return Err(DeflateErr.TrailingData)
+    }
+    return Ok(void)
+}
+
+// Decode exactly one raw Deflate stream and reject bytes after BFINAL.
+pub fn decode(input: ByteString, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+    if max_output < 0 {
+        return Err(DeflateErr.InvalidArgument)
+    }
+    let capacity = deflate_min(max_output, 4096)
+    let output = Bytes.with_capacity(capacity) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match inflate_stream(BitReader.create(input), output, max_output) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+    let input = hex_decode(encoded_hex) catch |_| { return Err(DeflateErr.InvalidArgument) }
+    return decode(input, max_output)
+}
+
+pub fn encode_stored_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode_stored(ByteString.from_str(data))
+    defer output.destroy()
+    return Ok(hex_encode_bytes(ByteString.from_bytes(output)))
+}
