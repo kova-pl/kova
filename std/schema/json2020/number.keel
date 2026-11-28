@@ -1,0 +1,229 @@
+//! Exact decimal values for JSON Schema numeric assertions.
+
+package std.schema.json2020
+
+import std.internal.rt
+import std.text.scan.{byte_at, byte_len}
+
+const POWER_BASE: i64 = 1000000000000000000
+
+// Store the final 18 digits inline. A prefix is needed only for exponents
+// larger than the native range. The JSON input cap bounds all power shifts.
+struct DecimalPower {
+    negative: bool,
+    prefix: String,
+    tail: i64,
+}
+
+struct ExactNumber {
+    negative: bool,
+    digits: String,
+    // The value is digits * 10^(order - digits.len), with the given sign.
+    order: DecimalPower,
+}
+
+fn zero_number() -> ExactNumber {
+    return ExactNumber {
+        negative: false,
+        digits: "",
+        order: DecimalPower { negative: false, prefix: "", tail: 0 },
+    }
+}
+
+fn decimal_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn decimal_slice(text: String, start: i64, end: i64) -> String {
+    return unsafe { keel_str_slice_cstr(text, start, end) }
+}
+
+// Adjust a nonzero unsigned decimal prefix by one at an inline tail boundary.
+fn step_power_prefix(prefix: String, increase: bool) -> String {
+    let size = byte_len(prefix)
+    let boundary = if increase { 57 } else { 48 }
+    let fill = if increase { 48 } else { 57 }
+    let mut index = size - 1
+    while index >= 0 && byte_at(prefix, index) == boundary {
+        index -= 1
+    }
+    let output = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(output) } }
+    if index < 0 {
+        unsafe { keel_buf_push_byte(output, 49) }
+    } else {
+        let digit = byte_at(prefix, index) + (if increase { 1 } else { -1 })
+        unsafe { keel_buf_push_str(output, decimal_slice(prefix, 0, index)) }
+        if index > 0 || digit != 48 {
+            unsafe { keel_buf_push_byte(output, digit) }
+        }
+    }
+    index += 1
+    while index < size {
+        unsafe { keel_buf_push_byte(output, fill) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(output) } ++ ""
+}
+
+fn shift_power(power: DecimalPower, offset: i64) -> DecimalPower {
+    let mut negative = power.negative
+    let mut prefix = power.prefix
+    let mut tail = power.tail + (if negative { -offset } else { offset })
+    if tail >= POWER_BASE {
+        tail -= POWER_BASE
+        prefix = step_power_prefix(prefix, true)
+    } else if tail < 0 {
+        if prefix == "" {
+            tail = -tail
+            negative = !negative
+        } else {
+            tail += POWER_BASE
+            prefix = step_power_prefix(prefix, false)
+        }
+    }
+    return DecimalPower {
+        negative: negative && (prefix != "" || tail != 0),
+        prefix: prefix,
+        tail: tail,
+    }
+}
+
+fn parse_power(token: String, mut start: i64, end: i64) -> DecimalPower {
+    let negative = byte_at(token, start) == 45
+    if negative || byte_at(token, start) == 43 {
+        start += 1
+    }
+    while start < end && byte_at(token, start) == 48 {
+        start += 1
+    }
+    let tail_start = if end - start > 18 { end - 18 } else { start }
+    let mut tail = 0
+    let mut pos = tail_start
+    while pos < end {
+        tail = tail * 10 + byte_at(token, pos) - 48
+        pos += 1
+    }
+    return DecimalPower {
+        negative: negative && start < end,
+        prefix: decimal_slice(token, start, tail_start),
+        tail: tail,
+    }
+}
+
+// The cursor has already checked the token's JSON number grammar.
+fn parse_number(token: String) -> ExactNumber {
+    let size = byte_len(token)
+    let negative = byte_at(token, 0) == 45
+    let mut pos = if negative { 1 } else { 0 }
+    let mut decimal = -1
+    let mut digits = 0
+    let mut first = -1
+    let mut last = -1
+    let mut first_digit = 0
+    while pos < size {
+        let ch = byte_at(token, pos)
+        if ch == 69 || ch == 101 {
+            break
+        }
+        if ch == 46 {
+            decimal = digits
+        } else {
+            if ch != 48 {
+                if first < 0 {
+                    first = pos
+                    first_digit = digits
+                }
+                last = pos
+            }
+            digits += 1
+        }
+        pos += 1
+    }
+    if first < 0 {
+        return zero_number()
+    }
+    let integer_digits = if decimal < 0 { digits } else { decimal }
+    let power = parse_power(token, if pos < size { pos + 1 } else { size }, size)
+    let dot = (if negative { 1 } else { 0 }) + integer_digits
+    let coefficient = if dot > first && dot < last {
+        decimal_slice(token, first, dot) ++ decimal_slice(token, dot + 1, last + 1)
+    } else {
+        decimal_slice(token, first, last + 1)
+    }
+    return ExactNumber {
+        negative: negative,
+        digits: coefficient,
+        order: shift_power(power, integer_digits - first_digit),
+    }
+}
+
+fn compare_integer(a: i64, b: i64) -> i64 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn compare_digits(a: String, b: String) -> i64 {
+    let a_size = byte_len(a)
+    let b_size = byte_len(b)
+    let mut index = 0
+    while index < a_size && index < b_size {
+        let ordering = compare_integer(byte_at(a, index), byte_at(b, index))
+        if ordering != 0 {
+            return ordering
+        }
+        index += 1
+    }
+    return compare_integer(a_size, b_size)
+}
+
+fn compare_power(a: DecimalPower, b: DecimalPower) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    let mut ordering = compare_integer(byte_len(a.prefix), byte_len(b.prefix))
+    if ordering == 0 {
+        ordering = compare_digits(a.prefix, b.prefix)
+    }
+    if ordering == 0 {
+        ordering = compare_integer(a.tail, b.tail)
+    }
+    return if a.negative { -ordering } else { ordering }
+}
+
+fn compare_numbers(a: ExactNumber, b: ExactNumber) -> i64 {
+    if a.negative != b.negative {
+        return if a.negative { -1 } else { 1 }
+    }
+    if a.digits == "" || b.digits == "" {
+        return compare_integer(byte_len(a.digits), byte_len(b.digits))
+    }
+    let ordering = compare_power(a.order, b.order)
+    let magnitude = if ordering != 0 { ordering } else { compare_digits(a.digits, b.digits) }
+    return if a.negative { -magnitude } else { magnitude }
+}
+
+fn is_integral_number(value: ExactNumber) -> bool {
+    return !value.order.negative &&
+    (value.order.prefix != "" || value.order.tail >= byte_len(value.digits))
+}
+
+fn number_cardinality(value: ExactNumber) -> Option[i64] {
+    if value.negative || !is_integral_number(value) || value.order.prefix != "" ||
+    value.order.tail > 19 {
+        return None
+    }
+    let mut count = 0
+    let mut index = 0
+    while index < value.order.tail {
+        let digit = if index < byte_len(value.digits) { byte_at(
+            value.digits,
+            index,
+        ) - 48 } else { 0 }
+        if count > (9223372036854775807 - digit) / 10 {
+            return None
+        }
+        count = count * 10 + digit
+        index += 1
+    }
+    return Some(count)
+}
