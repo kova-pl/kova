@@ -1,0 +1,307 @@
+//! A bounded, FIFO connection pool with generation-checked leases.
+
+package x.sql
+
+import pool_state
+import std.collections.{Vec}
+import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate,
+    keel_borrow_write_begin_ref, keel_borrow_write_end}
+import std.task.{is_canceled, monotonic_now_ns}
+
+pub enum RecycleAction { Keep, Discard, }
+
+// Keel expresses connection and error parameters as associated types.
+pub trait ConnManager {
+    type Connection
+    type Error
+
+    fn connect(self) -> Result[Self.Connection, Self.Error]
+    fn is_broken(self, conn: Self.Connection) -> bool
+    fn recycle(self, conn: Self.Connection) -> RecycleAction
+    fn close(self, conn: Self.Connection) -> void
+}
+
+pub enum PoolErr[E] {
+    InvalidConfig,
+    PoolExhausted,
+    AcquireTimeout,
+    Canceled,
+    Closed,
+    Busy,
+    InvalidLease,
+    OutOfMemory,
+    Driver(E),
+}
+
+pub struct PoolConfig {
+    pub max_size: i64,
+    pub min_idle: i64, // Prewarmed at open and maintained by evict_idle.
+    pub acquire_timeout_ms: i64,
+    pub max_lifetime_ms: i64, // Zero disables the lifetime limit.
+    pub max_lifetime_jitter_ms: i64,
+    pub idle_timeout_ms: i64, // Zero disables idle expiry.
+    pub test_on_acquire_idle_ms: i64, // Zero checks every reused connection.
+}
+
+impl PoolConfig {
+    pub fn create(max_size: i64) -> PoolConfig {
+        return PoolConfig {
+            max_size: max_size, min_idle: 0, acquire_timeout_ms: 0,
+            max_lifetime_ms: 0, max_lifetime_jitter_ms: 0, idle_timeout_ms: 0,
+            test_on_acquire_idle_ms: 0,
+        }
+    }
+
+    fn valid(self) -> bool {
+        return self.max_size > 0 && self.min_idle >= 0 && self.min_idle <= self.max_size &&
+            self.acquire_timeout_ms >= 0 && self.max_lifetime_ms >= 0 && self.max_lifetime_jitter_ms >= 0 &&
+            self.idle_timeout_ms >= 0 && self.test_on_acquire_idle_ms >= 0
+    }
+}
+
+pub struct PoolStats {
+    pub active: i64,
+    pub idle: i64,
+    pub max_size: i64,
+    pub waiting: i64,
+}
+
+pub struct Pooled[C, E] {
+    pool_id: ManagedRef,
+    slot_index: i64,
+    generation: u64,
+}
+
+// Stage1 collects type names globally. Qualify the name here so drivers
+// can also import std.net, which exposes its own ConnPool.
+pub struct SqlConnPool[C, E] {
+    identity: ManagedRef,
+    state: i64,
+    max_size: i64,
+}
+
+fn manager_connect[C, E, M: ConnManager](address: i64) -> Result[C, E] {
+    let manager = unsafe { ptr_load[M](address, 0) }
+    return manager.connect()
+}
+
+fn manager_broken[C, M: ConnManager](address: i64, conn: C) -> bool {
+    let manager = unsafe { ptr_load[M](address, 0) }
+    return manager.is_broken(conn)
+}
+
+fn manager_recycle[C, M: ConnManager](address: i64, conn: C) -> RecycleAction {
+    let manager = unsafe { ptr_load[M](address, 0) }
+    return manager.recycle(conn)
+}
+
+fn manager_close[C, M: ConnManager](address: i64, conn: C) -> void {
+    let manager = unsafe { ptr_load[M](address, 0) }
+    manager.close(conn)
+}
+
+impl[C, E] SqlConnPool[C, E] {
+    // The pool owns its copy of the manager. Resources referenced by that
+    // copy must remain valid until the pool is destroyed. Callbacks can run
+    // concurrently on different connections.
+    pub fn open[M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
+        if !config.valid() { return Err(PoolErr[E].InvalidConfig) }
+        let budget = sizeof[M]().checked_add(4096) orelse { return Err(PoolErr[E].OutOfMemory) }
+        let arena = unsafe { keel_chunk_mgr_create(budget) }
+        if arena == 0 { return Err(PoolErr[E].OutOfMemory) }
+        let size = sizeof[M]()
+        let stored = unsafe { keel_chunk_mgr_alloc(arena, (if size == 0 { 1 } else { size }) as usize) }
+        if stored.address == 0 {
+            unsafe { keel_chunk_mgr_dispose(arena) }
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let address = stored.address as i64
+        unsafe { ptr_store[M](address, 0, manager) }
+
+        let ops = ManagerOps[C, E] {
+            context: address,
+            connect: |ctx| manager_connect[C, E, M](ctx),
+            is_broken: |ctx, conn| manager_broken[C, M](ctx, conn),
+            recycle: |ctx, conn| manager_recycle[C, M](ctx, conn),
+            close: |ctx, conn| manager_close[C, M](ctx, conn),
+        }
+        return SqlConnPool[C, E].open_owned(arena, ops, config)
+    }
+
+    fn open_owned(arena: usize, ops: ManagerOps[C, E], config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
+        let identity = unsafe { keel_chunk_mgr_alloc(arena, sizeof[i64]() as usize) }
+        let counters = unsafe { keel_chunk_mgr_alloc(arena, sizeof[PoolCounters]() as usize) }
+        let reference = unsafe { keel_chunk_mgr_alloc(arena, sizeof[SqlPoolState[C, E]]() as usize) }
+        if identity.address == 0 || counters.address == 0 || reference.address == 0 {
+            unsafe { keel_chunk_mgr_dispose(arena) }
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let slots = Vec[PoolSlot[C]].try_owned_with_capacity(config.max_size) orelse {
+            unsafe { keel_chunk_mgr_dispose(arena) }
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let waiters = Vec[PoolWaiter].try_owned_with_capacity(0) orelse {
+            slots.destroy()
+            unsafe { keel_chunk_mgr_dispose(arena) }
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let gate = unsafe { keel_sync_mutex_create() }
+        if gate == 0 {
+            slots.destroy()
+            waiters.destroy()
+            unsafe { keel_chunk_mgr_dispose(arena) }
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        for i in 0..config.max_size {
+            slots.push(PoolSlot[C] {
+                conn: None, phase: SlotPhase.Vacant, generation: 0, created_at_ns: 0,
+                last_used_at_ns: 0, expires_at_ns: 0,
+                next: if i + 1 == config.max_size { NO_SLOT } else { i + 1 }, previous: NO_SLOT,
+            })
+        }
+        let state = SqlPoolState[C, E] {
+            identity: identity, arena: arena, gate: gate, counters_address: counters.address as i64,
+            config: config, manager: ops,
+            slots: slots, waiters: waiters,
+        }
+        state.update(PoolCounters {
+            phase: PoolPhase.Open, active: 0, idle: 0, waiting: 0,
+            free_head: 0, idle_head: NO_SLOT,
+        })
+        let address = reference.address as i64
+        unsafe {
+            ptr_store[i64](identity.address as i64, 0, 0)
+            ptr_store[SqlPoolState[C, E]](address, 0, state)
+        }
+        let pool = SqlConnPool[C, E] { identity: identity, state: address, max_size: config.max_size }
+        for i in 0..config.min_idle {
+            state.prewarm() catch |error| {
+                pool.destroy() catch |_| {}
+                return Err(error)
+            }
+        }
+        return Ok(pool)
+    }
+
+    // Pin the generation while registering a user. The count then prevents
+    // destruction across waits and I/O without holding a runtime borrow.
+    fn enter(self) -> Result[SqlPoolState[C, E], PoolErr[E]] {
+        if !unsafe { keel_borrow_read_begin_ref(self.identity) } {
+            if unsafe { keel_chunk_validate(self.identity) } { return Err(PoolErr[E].Busy) }
+            return Err(PoolErr[E].Closed)
+        }
+        defer { unsafe { keel_borrow_read_end(self.identity.address) } }
+        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address, 1, POOL_ACQ_REL_ORDER) }
+        return Ok(unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) })
+    }
+
+    pub fn acquire(self) -> Result[Pooled[C, E], PoolErr[E]] {
+        let state = try self.enter()
+        defer state.leave()
+        let index = try state.reserve()
+        return state.acquire_slot(index)
+    }
+
+    // Use the connection for the duration of the callback. The lease
+    // cannot be released, discarded, or used concurrently during the call.
+    pub fn with_conn[R](self, lease: Pooled[C, E], use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
+        let state = try self.enter()
+        defer state.leave()
+        let slot = try state.checkout(lease)
+        defer state.checkin(lease.slot_index)
+        let conn = slot.conn orelse { return Err(PoolErr[E].InvalidLease) }
+        return Ok(use_conn(conn))
+    }
+
+    pub fn release(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
+        let state = try self.enter()
+        defer state.leave()
+        let slot = try state.checkout(lease)
+        state.finish(lease.slot_index, slot, false)
+        return Ok(void)
+    }
+
+    pub fn discard(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
+        let state = try self.enter()
+        defer state.leave()
+        let slot = try state.checkout(lease)
+        state.finish(lease.slot_index, slot, true)
+        return Ok(void)
+    }
+
+    pub fn stats(self) -> PoolStats {
+        let state = self.enter() catch |_| {
+            return PoolStats { active: 0, idle: 0, max_size: self.max_size, waiting: 0 }
+        }
+        defer state.leave()
+        state.lock()
+        defer state.unlock()
+        let counters = state.counters()
+        return PoolStats {
+            active: counters.active, idle: counters.idle, max_size: self.max_size, waiting: counters.waiting,
+        }
+    }
+
+    // Evict expired idle connections and refill the configured idle target
+    // when there is room. Call periodically to maintain min_idle.
+    pub fn evict_idle(self) -> Result[i64, PoolErr[E]] {
+        let state = try self.enter()
+        defer state.leave()
+        let mut count = 0
+        let now = monotonic_now_ns()
+        for i in 0..self.max_size {
+            if state.take_idle(i, now) {
+                state.finish(i, state.slot(i), true)
+                count += 1
+            }
+        }
+        let mut warmed = 0
+        while warmed < state.config.min_idle {
+            if !(try state.prewarm()) { break }
+            warmed += 1
+        }
+        return Ok(count)
+    }
+
+    pub fn close(self) -> Result[void, PoolErr[E]] {
+        let state = self.enter() catch |error| {
+            return match error {
+                PoolErr[E].Closed => Ok(void),
+                _ => Err(error),
+            }
+        }
+        defer state.leave()
+        let drain = try state.start_close()
+        if drain {
+            for i in 0..self.max_size {
+                if state.take_idle(i, 0) { state.finish(i, state.slot(i), true) }
+            }
+            state.finish_close()
+        }
+        return Ok(void)
+    }
+
+    // Destruction requires all outstanding pool calls to have returned.
+    // Stale pool and lease copies remain safe to check.
+    pub fn destroy(self) -> Result[void, PoolErr[E]] {
+        try self.close()
+        if !unsafe { keel_borrow_write_begin_ref(self.identity) } {
+            if unsafe { keel_chunk_validate(self.identity) } { return Err(PoolErr[E].Busy) }
+            return Ok(void)
+        }
+        defer { unsafe { keel_borrow_write_end(self.identity.address) } }
+        if unsafe { keel_atomic_i64_load(self.identity.address, POOL_ACQUIRE_ORDER) } != 0 {
+            return Err(PoolErr[E].Busy)
+        }
+        let state = unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) }
+        let slots = state.slots
+        let waiters = state.waiters
+        slots.destroy()
+        waiters.destroy()
+        unsafe {
+            keel_sync_mutex_destroy(state.gate)
+            keel_chunk_mgr_dispose(state.arena)
+        }
+        return Ok(void)
+    }
+}

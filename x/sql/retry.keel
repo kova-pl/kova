@@ -1,0 +1,48 @@
+//! Shared error classification and bounded retry delays.
+
+package x.sql
+
+pub enum SqlErrorClass {
+    RetryableTransient,
+    Deadlock,
+    Serialization,
+    Busy,
+    Constraint,
+    Auth,
+    Syntax,
+    Closed,
+    Oom,
+    Fatal,
+}
+
+pub struct RetryPolicy {
+    pub max_attempts: i64,
+    pub base_delay_ms: i64,
+    pub max_delay_ms: i64,
+    pub jitter: bool,
+}
+
+impl RetryPolicy {
+    // attempt is the one-based count of failed attempts. The initial call
+    // counts toward max_attempts. Jitter samples the upper half of the delay.
+    pub fn next_delay_ms(self, attempt: i64) -> Option[i64] {
+        if attempt <= 0 || attempt >= self.max_attempts { return None }
+        if self.base_delay_ms <= 0 || self.max_delay_ms <= 0 { return Some(0) }
+        let cap = self.max_delay_ms
+        let mut delay = if self.base_delay_ms < cap { self.base_delay_ms } else { cap }
+        let mut remaining = attempt - 1
+        while remaining > 0 && delay < cap {
+            delay = if delay > cap / 2 { cap } else { delay * 2 }
+            remaining -= 1
+        }
+        if self.jitter {
+            let low = delay / 2
+            let mut sample = (attempt as u64) ^ 0x9e3779b97f4a7c15
+            sample = (sample ^ (sample >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+            sample = (sample ^ (sample >> 27)).wrapping_mul(0x94d049bb133111eb)
+            sample = sample ^ (sample >> 31)
+            delay = low + (sample % ((delay - low + 1) as u64)) as i64
+        }
+        return Some(delay)
+    }
+}

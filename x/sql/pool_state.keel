@@ -1,0 +1,314 @@
+//! Internal storage and admission for the connection pool.
+
+package x.sql
+
+import std.collections.{Vec}
+import std.internal.rt.{ManagedRef}
+import std.task.{is_canceled, monotonic_now_ns}
+
+// These are the runtime primitives behind CoMutex and Completion. The
+// checked constructors and the absolute-deadline wait are needed here.
+extern "c" fn keel_sync_mutex_create() -> i64
+extern "c" fn keel_sync_mutex_lock(mutex: i64) -> i64
+extern "c" fn keel_sync_mutex_unlock(mutex: i64) -> void
+extern "c" fn keel_sync_mutex_destroy(mutex: i64) -> void
+extern "c" fn keel_sync_completion_create() -> i64
+extern "c" fn keel_sync_completion_complete(completion: i64) -> void
+extern "c" fn keel_sync_completion_destroy(completion: i64) -> void
+extern "c" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
+extern "c" fn keel_task_ambient_cancel() -> *mut void
+
+extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
+extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
+extern "c" fn keel_borrow_read_begin_ref(reference: ManagedRef) -> bool
+extern "c" fn keel_borrow_read_end(address: usize) -> void
+extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+
+// Memory ordering constants from rt_coro.h.
+const POOL_ACQUIRE_ORDER: i32 = 1
+const POOL_ACQ_REL_ORDER: i32 = 3
+
+const NO_SLOT: i64 = -1
+const WAITING: i64 = -1
+const WAIT_EXPIRED: i64 = -2
+const WAIT_CLOSED: i64 = -3
+
+enum PoolPhase { Open, Closing, Closed, }
+enum SlotPhase { Vacant, Idle, Reserved, Leased, InUse, }
+
+struct PoolSlot[C] {
+    conn: Option[C],
+    phase: SlotPhase,
+    generation: u64,
+    created_at_ns: i64,
+    last_used_at_ns: i64,
+    expires_at_ns: i64,
+    next: i64,
+    previous: i64,
+}
+
+struct PoolCounters {
+    phase: PoolPhase,
+    active: i64,
+    idle: i64,
+    waiting: i64,
+    free_head: i64,
+    idle_head: i64,
+}
+
+struct PoolWaiter {
+    signal: i64,
+    deadline_ns: i64,
+    grant: i64,
+}
+
+struct ManagerOps[C, E] {
+    context: i64,
+    connect: fn(i64) -> Result[C, E],
+    is_broken: fn(i64, C) -> bool,
+    recycle: fn(i64, C) -> RecycleAction,
+    close: fn(i64, C) -> void,
+}
+
+struct SqlPoolState[C, E] {
+    identity: ManagedRef,
+    arena: usize,
+    gate: i64,
+    counters_address: i64,
+    config: PoolConfig,
+    manager: ManagerOps[C, E],
+    slots: Vec[PoolSlot[C]],
+    waiters: Vec[PoolWaiter],
+}
+
+fn pool_ns(ms: i64) -> i64 { return ms.saturating_mul(1000000) }
+
+fn pool_jitter(seed: u64) -> u64 {
+    let mut sample = seed.wrapping_add(0x9e3779b97f4a7c15)
+    sample = (sample ^ (sample >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    sample = (sample ^ (sample >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return sample ^ (sample >> 31)
+}
+
+impl[C, E] SqlPoolState[C, E] {
+    fn lock(self) -> void {
+        assert_eq(unsafe { keel_sync_mutex_lock(self.gate) }, 1)
+    }
+
+    fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.gate) }
+    }
+
+    // After publication, access these counters only while holding the gate.
+    fn counters(self) -> PoolCounters {
+        return unsafe { ptr_load[PoolCounters](self.counters_address, 0) }
+    }
+
+    fn update(self, counters: PoolCounters) -> void {
+        unsafe { ptr_store[PoolCounters](self.counters_address, 0, counters) }
+    }
+
+    fn leave(self) -> void {
+        // The decrement is this caller's final access to the pool.
+        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address, -1, POOL_ACQ_REL_ORDER) }
+    }
+
+    fn slot(self, index: i64) -> PoolSlot[C] {
+        self.lock()
+        defer self.unlock()
+        return self.slots.index_get(index)
+    }
+
+    fn unlink_idle(self, index: i64, slot: PoolSlot[C], mut counters: PoolCounters) -> PoolCounters {
+        if slot.previous == NO_SLOT {
+            counters.idle_head = slot.next
+        } else {
+            let mut previous = self.slots.index_get(slot.previous)
+            previous.next = slot.next
+            let _ = self.slots.set(slot.previous, previous)
+        }
+        if slot.next != NO_SLOT {
+            let mut next = self.slots.index_get(slot.next)
+            next.previous = slot.previous
+            let _ = self.slots.set(slot.next, next)
+        }
+        counters.idle -= 1
+        return counters
+    }
+
+    fn reserve_idle(self, index: i64, mut counters: PoolCounters) -> PoolCounters {
+        let mut slot = self.slots.index_get(index)
+        counters = self.unlink_idle(index, slot, counters)
+        slot.phase = SlotPhase.Reserved
+        let _ = self.slots.set(index, slot)
+        counters.active += 1
+        return counters
+    }
+
+    fn reserve_slot(self, mut counters: PoolCounters) -> (i64, PoolCounters) {
+        if counters.idle_head != NO_SLOT {
+            let index = counters.idle_head
+            return (index, self.reserve_idle(index, counters))
+        }
+        let index = counters.free_head
+        let mut slot = self.slots.index_get(index)
+        counters.free_head = slot.next
+        counters.active += 1
+        slot.phase = SlotPhase.Reserved
+        let _ = self.slots.set(index, slot)
+        return (index, counters)
+    }
+
+    fn has_slot(self, counters: PoolCounters) -> bool {
+        return counters.idle_head != NO_SLOT || counters.free_head != NO_SLOT
+    }
+
+    // Assign slots in queue order before signaling. A newly arriving task
+    // can only reserve remaining capacity.
+    fn handoff(self, mut counters: PoolCounters) -> PoolCounters {
+        if counters.waiting == 0 { return counters }
+        let now = monotonic_now_ns()
+        for i in 0..self.waiters.len() {
+            let mut waiter = self.waiters.index_get(i)
+            if waiter.grant != WAITING { continue }
+            if counters.phase != PoolPhase.Open {
+                waiter.grant = WAIT_CLOSED
+            } else if now >= waiter.deadline_ns {
+                waiter.grant = WAIT_EXPIRED
+            } else {
+                if !self.has_slot(counters) { break }
+                let (index, reserved) = self.reserve_slot(counters)
+                waiter.grant = index
+                counters = reserved
+            }
+            counters.waiting -= 1
+            let _ = self.waiters.set(i, waiter)
+            unsafe { keel_sync_completion_complete(waiter.signal) }
+        }
+        return counters
+    }
+
+    fn recycle_slot(self, index: i64, keep: bool, mut counters: PoolCounters) -> PoolCounters {
+        let mut slot = self.slots.index_get(index)
+        counters.active -= 1
+        if keep {
+            slot.phase = SlotPhase.Idle
+            slot.next = counters.idle_head
+            slot.previous = NO_SLOT
+            if counters.idle_head != NO_SLOT {
+                let mut head = self.slots.index_get(counters.idle_head)
+                head.previous = index
+                let _ = self.slots.set(counters.idle_head, head)
+            }
+            counters.idle_head = index
+            counters.idle += 1
+        } else {
+            slot.conn = None
+            slot.phase = SlotPhase.Vacant
+            slot.next = counters.free_head
+            counters.free_head = index
+        }
+        let _ = self.slots.set(index, slot)
+        return self.handoff(counters)
+    }
+
+    fn return_slot(self, index: i64, keep: bool, returned_at_ns: i64) -> void {
+        self.lock()
+        defer self.unlock()
+        if keep && returned_at_ns != 0 {
+            let mut slot = self.slots.index_get(index)
+            slot.last_used_at_ns = returned_at_ns
+            let _ = self.slots.set(index, slot)
+        }
+        self.update(self.recycle_slot(index, keep, self.counters()))
+    }
+
+    fn reserve(self) -> Result[i64, PoolErr[E]] {
+        self.lock()
+        let mut counters = self.counters()
+        if counters.phase != PoolPhase.Open {
+            self.unlock()
+            return Err(PoolErr[E].Closed)
+        }
+        if is_canceled() {
+            self.unlock()
+            return Err(PoolErr[E].Canceled)
+        }
+        if self.has_slot(counters) {
+            let (index, reserved) = self.reserve_slot(counters)
+            self.update(reserved)
+            self.unlock()
+            return Ok(index)
+        }
+        if self.config.acquire_timeout_ms == 0 {
+            self.unlock()
+            return Err(PoolErr[E].PoolExhausted)
+        }
+
+        let signal = unsafe { keel_sync_completion_create() }
+        if signal == 0 {
+            self.unlock()
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        defer { unsafe { keel_sync_completion_destroy(signal) } }
+        if !self.waiters.try_reserve(self.waiters.len() + 1) {
+            self.unlock()
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let deadline = monotonic_now_ns().saturating_add(pool_ns(self.config.acquire_timeout_ms))
+        self.waiters.push(PoolWaiter { signal: signal, deadline_ns: deadline, grant: WAITING })
+        counters.waiting += 1
+        self.update(counters)
+        self.unlock()
+
+        let status = unsafe { keel_completion_wait(signal, keel_task_ambient_cancel(), deadline) }
+        return self.finish_wait(signal, status)
+    }
+
+    fn finish_wait(self, signal: i64, status: i32) -> Result[i64, PoolErr[E]] {
+        self.lock()
+        defer self.unlock()
+        let mut at = 0
+        while at < self.waiters.len() && self.waiters.index_get(at).signal != signal { at += 1 }
+        let waiter = self.waiters.remove(at) orelse { return Err(PoolErr[E].InvalidLease) }
+        let mut counters = self.counters()
+        if waiter.grant == WAITING { counters.waiting -= 1 }
+
+        let error = if status == 2 || is_canceled() {
+            PoolErr[E].Canceled
+        } else if status == 3 || waiter.grant == WAIT_EXPIRED || monotonic_now_ns() >= waiter.deadline_ns {
+            PoolErr[E].AcquireTimeout
+        } else if waiter.grant == WAIT_CLOSED {
+            PoolErr[E].Closed
+        } else if status != 1 || waiter.grant == WAITING {
+            PoolErr[E].OutOfMemory
+        } else {
+            return Ok(waiter.grant)
+        }
+        if waiter.grant >= 0 {
+            let slot = self.slots.index_get(waiter.grant)
+            let keep = match slot.conn { Some(_) => true, None => false }
+            counters = self.recycle_slot(waiter.grant, keep, counters)
+        } else {
+            counters = self.handoff(counters)
+        }
+        self.update(counters)
+        return Err(error)
+    }
+
+    fn expired(self, slot: PoolSlot[C], now: i64) -> bool {
+        return now >= slot.expires_at_ns ||
+            (self.config.idle_timeout_ms > 0 && now - slot.last_used_at_ns >= pool_ns(self.config.idle_timeout_ms))
+    }
+
+    fn lifetime(self, created: i64, generation: u64, index: i64) -> i64 {
+        let max = self.config.max_lifetime_ms
+        if max == 0 { return 9223372036854775807 }
+        let requested = self.config.max_lifetime_jitter_ms
+        let window = if requested < max { requested } else { max - 1 }
+        let seed = (created as u64) ^ generation ^ (index as u64)
+        let jitter = (pool_jitter(seed) % ((window as u64) + 1)) as i64
+        return created.saturating_add(pool_ns(max - jitter))
+    }
+}

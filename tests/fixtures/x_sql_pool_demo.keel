@@ -1,0 +1,552 @@
+//! Production SQL pool lifecycle, admission, ownership, and allocation checks.
+
+import x.sql
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.io.{Reactor}
+import std.mem.{ArenaMgr}
+import std.sync.{CoMutex, Completion, Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+extern "c" fn opendir(path: String) -> i64
+extern "c" fn readdir(dir: i64) -> i64
+extern "c" fn closedir(dir: i64) -> i32
+
+fn fd_count() -> i64 {
+    let dir = unsafe { opendir("/dev/fd") }
+    assert_msg(dir != 0, "enumerate descriptors")
+    defer { let _status = unsafe { closedir(dir) } }
+    let mut count = 0
+    while unsafe { readdir(dir) } != 0 { count += 1 }
+    return count
+}
+
+pub enum DemoErr { Connect, OutOfMemory, }
+
+pub struct TestConnection {
+    id: i64,
+    owned: ByteBuffer,
+}
+
+struct ManagerState {
+    opened: i64,
+    closed: i64,
+    reject: bool,
+    dirty: i64,
+    broken: i64,
+    checks: i64,
+}
+
+pub struct DemoManager {
+    state: Vec[ManagerState],
+    gate: CoMutex,
+}
+
+impl DemoManager {
+    fn create() -> DemoManager {
+        let state = Vec[ManagerState].with_capacity(1)
+        state.push(ManagerState { opened: 0, closed: 0, reject: false, dirty: -1, broken: -1, checks: 0 })
+        return DemoManager { state: state, gate: CoMutex.create() }
+    }
+
+    fn snapshot(self) -> ManagerState {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.index_get(0)
+    }
+
+    fn reject_next(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.index_get(0)
+        state.reject = true
+        let _ = self.state.set(0, state)
+    }
+
+    fn mark(self, dirty: i64, broken: i64) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.index_get(0)
+        state.dirty = dirty
+        state.broken = broken
+        let _ = self.state.set(0, state)
+    }
+
+    fn destroy(self) -> void {
+        let state = self.snapshot()
+        assert_eq(state.opened, state.closed)
+        let gate = self.gate
+        self.state.destroy()
+        gate.destroy()
+    }
+}
+
+impl ConnManager for DemoManager {
+    type Connection = TestConnection
+    type Error = DemoErr
+
+    pub fn connect(self) -> Result[TestConnection, DemoErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.index_get(0)
+        if state.reject {
+            state.reject = false
+            let _ = self.state.set(0, state)
+            return Err(DemoErr.Connect)
+        }
+        let bytes = Bytes.owned_with_capacity(64) catch |_| { return Err(DemoErr.OutOfMemory) }
+        state.opened += 1
+        let _ = self.state.set(0, state)
+        return Ok(TestConnection { id: state.opened, owned: bytes })
+    }
+
+    pub fn is_broken(self, conn: TestConnection) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.index_get(0)
+        state.checks += 1
+        let _ = self.state.set(0, state)
+        return state.broken == conn.id
+    }
+
+    pub fn recycle(self, conn: TestConnection) -> RecycleAction {
+        return if self.snapshot().dirty == conn.id { RecycleAction.Discard } else { RecycleAction.Keep }
+    }
+
+    pub fn close(self, conn: TestConnection) -> void {
+        conn.owned.destroy()
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.index_get(0)
+        state.closed += 1
+        let _ = self.state.set(0, state)
+    }
+}
+
+type DemoPool = SqlConnPool[TestConnection, DemoErr]
+
+fn connection_id(conn: TestConnection) -> i64 { return conn.id }
+
+fn nap(timer: Reactor, ms: i64) -> void {
+    timer.sleep_ns(ms * 1000000) catch |_| { assert_msg(false, "timer failed") }
+}
+
+fn wait_for_queue(pool: DemoPool, timer: Reactor, count: i64) -> void {
+    let deadline = monotonic_now_ns() + 2000000000
+    while pool.stats().waiting != count {
+        assert_msg(monotonic_now_ns() < deadline, "waiter failed to join queue")
+        nap(timer, 1)
+    }
+}
+
+fn verify_lifecycle(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let mut config = PoolConfig.create(1)
+    config.min_idle = 1
+    config.idle_timeout_ms = 20
+    config.test_on_acquire_idle_ms = 5
+    let pool = try DemoPool.open[DemoManager](manager, config)
+    defer { pool.destroy() catch |_| { assert_msg(false, "idle pool destroy") } }
+    assert_eq(pool.stats().idle, 1)
+    let first = try pool.acquire()
+    assert_eq(try pool.with_conn[i64](first, connection_id), 1)
+    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].PoolExhausted) => true, _ => false }, "zero timeout")
+    assert_msg(match pool.close() { Err(PoolErr[DemoErr].Busy) => true, _ => false }, "close preserves leased slots")
+
+    let other = try DemoPool.open[DemoManager](manager, PoolConfig.create(1))
+    assert_msg(match other.release(first) { Err(PoolErr[DemoErr].InvalidLease) => true, _ => false }, "cross-pool lease")
+    try other.destroy()
+
+    try pool.release(first)
+    assert_msg(match pool.release(first) { Err(PoolErr[DemoErr].InvalidLease) => true, _ => false }, "double release")
+    nap(timer, 35)
+    assert_eq(try pool.evict_idle(), 1)
+    assert_eq(pool.stats().idle, 1)
+    let current = try pool.acquire()
+    assert_eq(try pool.with_conn[i64](current, connection_id), 2)
+    assert_msg(match pool.with_conn[i64](first, connection_id) {
+        Err(PoolErr[DemoErr].InvalidLease) => true, _ => false
+    }, "stale use after slot reuse")
+    try pool.release(current)
+
+    // Idle health checks run after the configured threshold.
+    manager.mark(-1, 2)
+    nap(timer, 10)
+    let tested = try pool.acquire()
+    let dirty_id = try pool.with_conn[i64](tested, connection_id)
+    assert_eq(dirty_id, 3)
+    manager.mark(dirty_id, -1)
+    try pool.release(tested)
+    assert_eq(pool.stats().idle, 0)
+    assert_eq(manager.snapshot().closed, 3)
+
+    manager.reject_next()
+    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].Driver(DemoErr.Connect)) => true, _ => false }, "connect error")
+    assert_eq(pool.stats().active, 0)
+    let recovered = try pool.acquire()
+    try pool.release(recovered)
+    nap(timer, 35)
+    let after_idle = try pool.acquire()
+    assert_eq(try pool.with_conn[i64](after_idle, connection_id), 5)
+    try pool.discard(after_idle)
+    try pool.close()
+    return Ok(void)
+}
+
+fn verify_lifetime(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let mut config = PoolConfig.create(1)
+    config.max_lifetime_ms = 18
+    config.max_lifetime_jitter_ms = 3
+    let pool = try DemoPool.open[DemoManager](manager, config)
+    let alias = pool
+    let first = try pool.acquire()
+    try pool.release(first)
+    nap(timer, 35)
+    let second = try pool.acquire()
+    assert_eq(try pool.with_conn[i64](second, connection_id), 2)
+    nap(timer, 35)
+    try pool.release(second)
+    assert_eq(pool.stats().idle, 0)
+    try pool.destroy()
+    assert_msg(match alias.acquire() { Err(PoolErr[DemoErr].Closed) => true, _ => false }, "destroyed pool copy")
+    assert_msg(match alias.release(second) { Err(PoolErr[DemoErr].Closed) => true, _ => false }, "destroyed lease owner")
+    return Ok(void)
+}
+
+struct SlowDbDriver {
+    next_id: Mutex[i64],
+    arrived: WaitGroup,
+    proceed: Completion,
+    timer: Reactor,
+}
+
+impl DbDriver for SlowDbDriver {
+    fn connect(self) -> Result[i64, DbErr] {
+        return Ok(self.next_id.update(|id| id + 1))
+    }
+
+    fn disconnect(self, connection: i64) -> void {}
+
+    fn begin(self, connection: i64) -> Result[void, DbErr] {
+        let state = Bytes.owned_with_capacity(8) catch |_| { return Err(DbErr.OutOfMemory) }
+        state.destroy()
+        return Ok(void)
+    }
+
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        self.arrived.done()
+        self.proceed.wait() catch |_| { return Err(DbErr.Canceled) }
+        nap(self.timer, 20)
+        return Ok(connection)
+    }
+
+    fn commit(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+    fn rollback(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+}
+
+fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
+    let tasks = TaskMgr.isolated(1, 4)
+    defer tasks.destroy()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    defer scope.destroy()
+    let arrived = WaitGroup.create()
+    defer arrived.destroy()
+    arrived.add(2)
+    let proceed = Completion.create()
+    defer proceed.destroy()
+    let ids = Mutex[i64].create(0)
+    defer ids.destroy()
+    let driver: dyn DbDriver = SlowDbDriver { next_id: ids, arrived: arrived, proceed: proceed, timer: timer }
+    let mut config = DbPoolConfig.create(2)
+    config.acquire_timeout_ms = 25
+    let pool = try DbPool.open(driver, config)
+    defer { pool.destroy() catch |_| { assert_msg(false, "parallel pool destroy") } }
+    for worker in 0..2 {
+        scope.spawn(move || {
+            let lease = pool.acquire() catch |_| { return }
+            let worked = pool.exec(lease, sql"SELECT 1") catch |_| { return }
+            assert_msg(worked > 0, "slow operation completed")
+            pool.release(lease) catch |_| { assert_msg(false, "parallel release") }
+        }) catch |_| { assert_msg(false, "parallel spawn") }
+    }
+
+    arrived.wait() catch |_| { assert_msg(false, "parallel arrival") }
+    assert_eq(pool.active(), 2)
+    assert_msg(match pool.acquire() { Err(DbErr.AcquireTimeout) => true, _ => false }, "DbPool timeout")
+    proceed.complete()
+    assert_eq(scope.join(), 0)
+    assert_eq(pool.idle(), 2)
+
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed = DbTx.begin(pool)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(match failed { Err(DbErr.OutOfMemory) => true, _ => false }, "transaction begin OOM")
+    assert_eq(pool.active(), 0)
+    assert_eq(pool.idle(), 1)
+
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let used = arena.used()
+    with (mem: arena) {
+        for i in 0..2200 {
+            let tx = try DbTx.begin(pool)
+            try tx.commit()
+        }
+    }
+    assert_eq(arena.used(), used)
+    return Ok(void)
+}
+
+fn spawn_waiter(scope: TaskScope, pool: DemoPool, order: Vec[i64], gate: CoMutex, id: i64, fail_connect: bool) {
+    scope.spawn(move || {
+        let result = pool.acquire()
+        if fail_connect {
+            assert_msg(match result { Err(PoolErr[DemoErr].Driver(DemoErr.Connect)) => true, _ => false }, "head connect error")
+            return
+        }
+        let lease = result catch |_| { assert_msg(false, "waiter acquire"); return }
+        gate.lock()
+        order.push(id)
+        gate.unlock()
+        pool.release(lease) catch |_| { assert_msg(false, "waiter release") }
+    }) catch |_| { assert_msg(false, "waiter spawn") }
+}
+
+fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let mut config = PoolConfig.create(1)
+    config.acquire_timeout_ms = 3000
+    let pool = try DemoPool.open[DemoManager](manager, config)
+    defer { pool.destroy() catch |_| { assert_msg(false, "waiter pool destroy") } }
+    let tasks = TaskMgr.isolated(8, 256)
+    defer tasks.destroy()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    defer scope.destroy()
+    let canceled = TaskScope.create(tasks, 0)
+    defer canceled.destroy()
+    let order = Vec[i64].with_capacity(4)
+    defer order.destroy()
+    let gate = CoMutex.create()
+    defer gate.destroy()
+
+    let held = try pool.acquire()
+    canceled.spawn(move || {
+        assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].Canceled) => true, _ => false }, "queued canceled waiter")
+    }) catch |_| { assert_msg(false, "cancel spawn") }
+    wait_for_queue(pool, timer, 1)
+    for i in 1..4 {
+        spawn_waiter(scope, pool, order, gate, i, false)
+        wait_for_queue(pool, timer, i + 1)
+    }
+    canceled.cancel()
+    assert_eq(canceled.join(), -1)
+    wait_for_queue(pool, timer, 3)
+    try pool.release(held)
+    assert_eq(scope.join(), 0)
+    assert_eq(order.len(), 3)
+    for i in 0..3 { assert_eq(order.index_get(i), i + 1) }
+
+    let failure_scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    defer failure_scope.destroy()
+    let held_again = try pool.acquire()
+    spawn_waiter(failure_scope, pool, order, gate, 0, true)
+    wait_for_queue(pool, timer, 1)
+    spawn_waiter(failure_scope, pool, order, gate, 4, false)
+    wait_for_queue(pool, timer, 2)
+    manager.reject_next()
+    try pool.discard(held_again)
+    assert_eq(failure_scope.join(), 0)
+    assert_eq(order.index_get(3), 4)
+
+    // More suspended acquisitions than the runtime's per-address borrow limit.
+    let burst_scope = TaskScope.create(tasks, monotonic_now_ns() + 4000000000)
+    defer burst_scope.destroy()
+    let served = Mutex[i64].create(0)
+    defer served.destroy()
+    let burst_lease = try pool.acquire()
+    for i in 0..160 {
+        burst_scope.spawn(move || {
+            let lease = pool.acquire() catch |_| { assert_msg(false, "burst acquire"); return }
+            let _ = served.update(|total| total + 1)
+            pool.release(lease) catch |_| { assert_msg(false, "burst release") }
+        }) catch |_| { assert_msg(false, "burst spawn") }
+    }
+    wait_for_queue(pool, timer, 160)
+    try pool.release(burst_lease)
+    assert_eq(burst_scope.join(), 0)
+    assert_eq(served.get(), 160)
+    assert_eq(pool.stats().waiting, 0)
+    assert_eq(pool.stats().active, 0)
+    return Ok(void)
+}
+
+fn verify_timeout() -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let mut config = PoolConfig.create(1)
+    config.acquire_timeout_ms = 25
+    let pool = try DemoPool.open[DemoManager](manager, config)
+    let held = try pool.acquire()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let oom = pool.acquire()
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(match oom { Err(PoolErr[DemoErr].OutOfMemory) => true, _ => false }, "OOM while enqueueing")
+    assert_eq(pool.stats().waiting, 0)
+    let start = monotonic_now_ns()
+    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].AcquireTimeout) => true, _ => false }, "queued timeout")
+    assert_msg(monotonic_now_ns() - start >= 25000000, "deadline did not elapse")
+    assert_eq(pool.stats().waiting, 0)
+    try pool.release(held)
+    let reused = try pool.acquire()
+    try pool.release(reused)
+    try pool.destroy()
+    return Ok(void)
+}
+
+fn verify_arena() -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let initial = arena.used()
+    with (mem: arena) {
+        let pool = try DemoPool.open[DemoManager](manager, PoolConfig.create(2))
+        for i in 0..2500 {
+            let lease = try pool.acquire()
+            if i % 10 == 0 { try pool.discard(lease) } else { try pool.release(lease) }
+        }
+        try pool.destroy()
+    }
+    assert_eq(arena.used(), initial)
+    return Ok(void)
+}
+
+fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
+    let manager = DemoManager.create()
+    defer manager.destroy()
+    let mut config = PoolConfig.create(2)
+    config.min_idle = 2
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let mut hits = 0
+    let mut successes = 0
+    for n in 0..20 {
+        unsafe { keel_rt_audit_oom_arm(n) }
+        let result = DemoPool.open[DemoManager](manager, config)
+        hits += unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Ok(pool) => {
+                successes += 1
+                assert_eq(pool.stats().idle, 2)
+                try pool.destroy()
+            },
+            Err(error) => assert_msg(match error {
+                PoolErr[DemoErr].OutOfMemory => true,
+                PoolErr[DemoErr].Driver(DemoErr.OutOfMemory) => true,
+                _ => false,
+            }, "pool open returned allocation failure"),
+        }
+        assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    }
+    assert_msg(hits >= 5 && successes > 0, "OOM sweep covered allocations and success")
+
+    let pool = try DemoPool.open[DemoManager](manager, PoolConfig.create(1))
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let failed = pool.acquire()
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(match failed { Err(PoolErr[DemoErr].Driver(DemoErr.OutOfMemory)) => true, _ => false }, "connect OOM")
+    assert_eq(pool.stats().active, 0)
+    let recovered = try pool.acquire()
+    try pool.release(recovered)
+    try pool.destroy()
+    return Ok(void)
+}
+
+fn verify_dsn() -> Result[void, DsnErr] {
+    let network = try parse_dsn("postgres://client%40site:p%3A%2F@[::1]:5432/my%20db?tag=%E4%B8%AD&tag=two&empty=")
+    defer network.destroy()
+    assert_msg(network.scheme == "postgres" && network.user == "client@site" &&
+        network.password == "p:/" && network.host == "::1" && network.port == Some(5432) &&
+        network.path == "/my db" && network.param("tag") == Some("中") &&
+        network.params.len() == 3 && network.param("empty") == Some(""), "network DSN")
+
+    let file = try parse_dsn("sqlite:///path/to/db.sqlite?mode=ro")
+    defer file.destroy()
+    assert_msg(file.host == "" && file.port == None && file.path == "/path/to/db.sqlite" &&
+        file.param("mode") == Some("ro"), "file DSN")
+    let plain = try parse_dsn("redis://localhost")
+    defer plain.destroy()
+    assert_msg(plain.host == "localhost" && plain.path == "" && plain.params.len() == 0, "plain DSN")
+
+    let mapped = try parse_dsn("pg://[::ffff:192.0.2.1]")
+    defer mapped.destroy()
+    assert_msg(mapped.host == "::ffff:192.0.2.1", "IPv4-mapped IPv6 host")
+    for raw in ["mysql:/host", "2pg://host", "pg://[::1", "pg://::1", "pg://host:65536",
+                "pg://[:::]", "pg://[1::2::3]", "pg://[x::1]", "pg://[::ffff:192.0.2.256]",
+                "pg://host:", "pg://host/%Z1", "pg://host/%", "pg://host/%00", "pg://host/%FF",
+                "pg://host?a=1&", "pg://host?missing", "pg://host/path#anchor"] {
+        match parse_dsn(raw) {
+            Ok(value) => { value.destroy(); assert_msg(false, "invalid DSN accepted") },
+            Err(_) => {},
+        }
+    }
+    let audit = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let mut hits = 0
+    for n in 0..8 {
+        unsafe { keel_rt_audit_oom_arm(n) }
+        let result = parse_dsn("pg://user:password@localhost:1234/database?option=setting")
+        hits += unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Ok(value) => value.destroy(),
+            Err(error) => assert_msg(error == DsnErr.OutOfMemory, "DSN allocation failure"),
+        }
+        assert_eq(unsafe { keel_rt_audit_live_bytes() }, audit)
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    }
+    assert_msg(hits > 0, "DSN OOM injected")
+
+    let mut retry = RetryPolicy { max_attempts: 6, base_delay_ms: 3, max_delay_ms: 10, jitter: false }
+    assert_msg(retry.next_delay_ms(1) == Some(3) && retry.next_delay_ms(2) == Some(6) &&
+        retry.next_delay_ms(3) == Some(10) && retry.next_delay_ms(6) == None, "retry limits")
+    retry.jitter = true
+    let jittered = retry.next_delay_ms(3) orelse 0
+    assert_msg(jittered >= 5 && jittered <= 10 && retry.next_delay_ms(3) == Some(jittered), "deterministic jitter")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    let before_fds = fd_count()
+    let timer = Reactor.create()
+
+    verify_lifecycle(timer) catch |_| { assert_msg(false, "lifecycle") }
+    verify_lifetime(timer) catch |_| { assert_msg(false, "lifetime") }
+    verify_parallel(timer) catch |_| { assert_msg(false, "parallel execution") }
+    verify_waiters(timer) catch |_| { assert_msg(false, "FIFO handoff") }
+    verify_timeout() catch |_| { assert_msg(false, "timeout") }
+    verify_arena() catch |_| { assert_msg(false, "arena capacity") }
+    verify_oom() catch |_| { assert_msg(false, "pool OOM sweep") }
+    verify_dsn() catch |_| { assert_msg(false, "DSN matrix") }
+
+    timer.destroy()
+    assert_eq(fd_count() - before_fds, 0)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() } - before_bytes, 0)
+    assert_eq(unsafe { keel_rt_audit_live_handles() } - before_handles, 0)
+    println("x.sql pool demo PASS")
+    return 0
+}

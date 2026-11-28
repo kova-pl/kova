@@ -1,0 +1,141 @@
+//! Shared SQL infrastructure for external database drivers.
+
+package x.sql
+
+import db_pool
+import dsn
+import pool
+import pool_slots
+import retry
+
+fn query_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn query_ident_char(ch: i64) -> bool {
+    return query_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+pub enum DbErr {
+    InvalidPoolSize,
+    PoolExhausted,
+    AcquireTimeout,
+    Canceled,
+    OutOfMemory,
+    PoolBusy,
+    PoolClosed,
+    InvalidLease,
+    TransactionClosed,
+    InvalidQuery,
+    ParameterMismatch,
+    DriverError,
+    ConnectionLost,
+}
+
+fn query_byte(statement: String, pos: i64) -> i64 {
+    return unsafe { keel_str_byte_at(statement, pos) }
+}
+
+fn query_space(ch: i64) -> bool {
+    return ch == 32 || (ch >= 9 && ch <= 13)
+}
+
+fn query_param_neighbor(ch: i64) -> bool {
+    return query_ident_char(ch) || ch == 36 || ch >= 128
+}
+
+// Match standard SQL doubled quote escapes. Reject backslashes to avoid
+// dialect-dependent interpretation of quote boundaries.
+fn query_quoted_end(statement: String, start: i64, quote: i64) -> Result[i64, DbErr] {
+    let mut pos = start + 1
+    let size = statement.len
+    while pos < size {
+        let ch = query_byte(statement, pos)
+        if ch == 92 { return Err(DbErr.InvalidQuery) }
+        pos += 1
+        if ch == quote {
+            if query_byte(statement, pos) != quote { return Ok(pos) }
+            pos += 1
+        }
+    }
+    return Err(DbErr.InvalidQuery)
+}
+
+fn query_keyword(statement: String, start: i64, keyword: String) -> bool {
+    let mut i = 0
+    while i < keyword.len {
+        let byte = query_byte(statement, start + i)
+        let upper = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
+        if upper != query_byte(keyword, i) { return false }
+        i += 1
+    }
+    return !query_param_neighbor(query_byte(statement, start + i))
+}
+
+fn query_tx_control(statement: String, pos: i64) -> bool {
+    return query_keyword(statement, pos, "BEGIN") || query_keyword(statement, pos, "START") ||
+        query_keyword(statement, pos, "COMMIT") || query_keyword(statement, pos, "END") ||
+        query_keyword(statement, pos, "ROLLBACK") || query_keyword(statement, pos, "ABORT") ||
+        query_keyword(statement, pos, "SAVEPOINT") || query_keyword(statement, pos, "RELEASE") ||
+        query_keyword(statement, pos, "PREPARE")
+}
+
+// Use trusted sql"..." templates for statement text. Untrusted inputs belong
+// in template holes. Drivers receive the unchanged text and typed parameters
+// separately. The portable subset here uses sequential $1, $2, ... markers
+// and one statement with an optional final semicolon. Use DbTx methods for
+// transaction control.
+pub fn sql_validate_query(query: SqlQuery) -> Result[i64, DbErr] {
+    let statement = query.sql
+    let size = statement.len
+    let mut pos = 0
+    let mut count = 0
+    let mut has_code = false
+    while pos < size {
+        let ch = query_byte(statement, pos)
+        let after = query_byte(statement, pos + 1)
+        if query_space(ch) {
+            pos += 1
+            continue
+        }
+        if ch == 59 {
+            pos += 1
+            while query_space(query_byte(statement, pos)) { pos += 1 }
+            if pos != size { return Err(DbErr.InvalidQuery) }
+            break
+        }
+        if ch < 32 || ch == 127 || ch == 35 || ch == 92 || ch == 96 || ch == 63 ||
+            (ch == 45 && after == 45) || (ch == 47 && after == 42) {
+            return Err(DbErr.InvalidQuery)
+        }
+        if !has_code {
+            if query_tx_control(statement, pos) { return Err(DbErr.InvalidQuery) }
+            has_code = true
+        }
+        if ch == 39 || ch == 34 {
+            pos = try query_quoted_end(statement, pos, ch)
+            continue
+        }
+        if ch == 36 {
+            if query_param_neighbor(query_byte(statement, pos - 1)) { return Err(DbErr.InvalidQuery) }
+            if after < 49 || after > 57 { return Err(DbErr.InvalidQuery) }
+            pos += 1
+            let mut index = 0
+            let mut digit = query_byte(statement, pos) - 48
+            while digit >= 0 && digit <= 9 {
+                if index > (9223372036854775807 - digit) / 10 { return Err(DbErr.ParameterMismatch) }
+                index = index * 10 + digit
+                pos += 1
+                digit = query_byte(statement, pos) - 48
+            }
+            if query_param_neighbor(query_byte(statement, pos)) { return Err(DbErr.InvalidQuery) }
+            if count == query.params.len || index != count + 1 { return Err(DbErr.ParameterMismatch) }
+            count += 1
+            continue
+        }
+        pos += 1
+    }
+    if !has_code { return Err(DbErr.InvalidQuery) }
+    if count != query.params.len { return Err(DbErr.ParameterMismatch) }
+    return Ok(count)
+}

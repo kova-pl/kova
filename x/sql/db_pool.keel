@@ -1,0 +1,213 @@
+//! Driver-based SQL connections and transactions built on SqlConnPool.
+
+package x.sql
+
+// Drivers bind query.params through the protocol and discard outstanding
+// work on disconnect. Return ConnectionLost when execution leaves protocol
+// state unknown. Callbacks can run concurrently on different connections.
+pub trait DbDriver {
+    fn connect(self) -> Result[i64, DbErr]
+    fn disconnect(self, connection: i64) -> void
+    fn begin(self, connection: i64) -> Result[void, DbErr]
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr]
+    fn commit(self, connection: i64) -> Result[void, DbErr]
+    fn rollback(self, connection: i64) -> Result[void, DbErr]
+}
+
+pub type DbPoolConfig = PoolConfig
+
+pub struct DbPoolStats {
+    pub active: i64,
+    pub idle: i64,
+    pub max_connections: i64,
+    pub waiting: i64,
+}
+
+// The original driver contract reports broken connections through operation
+// errors. Drivers with explicit health and reset hooks implement ConnManager.
+struct DbDriverManager {
+    driver: dyn DbDriver,
+}
+
+impl ConnManager for DbDriverManager {
+    type Connection = i64
+    type Error = DbErr
+
+    fn connect(self) -> Result[i64, DbErr] { return self.driver.connect() }
+    fn is_broken(self, conn: i64) -> bool { return false }
+    fn recycle(self, conn: i64) -> RecycleAction { return RecycleAction.Keep }
+    fn close(self, conn: i64) -> void { self.driver.disconnect(conn) }
+}
+
+pub struct DbPool {
+    inner: SqlConnPool[i64, DbErr],
+    driver: dyn DbDriver,
+}
+
+pub struct DbConn {
+    lease: Pooled[i64, DbErr],
+}
+
+fn db_pool_error(error: PoolErr[DbErr]) -> DbErr {
+    return match error {
+        PoolErr[DbErr].InvalidConfig => DbErr.InvalidPoolSize,
+        PoolErr[DbErr].PoolExhausted => DbErr.PoolExhausted,
+        PoolErr[DbErr].AcquireTimeout => DbErr.AcquireTimeout,
+        PoolErr[DbErr].Canceled => DbErr.Canceled,
+        PoolErr[DbErr].Closed => DbErr.PoolClosed,
+        PoolErr[DbErr].Busy => DbErr.PoolBusy,
+        PoolErr[DbErr].InvalidLease => DbErr.InvalidLease,
+        PoolErr[DbErr].OutOfMemory => DbErr.OutOfMemory,
+        PoolErr[DbErr].Driver(cause) => cause,
+    }
+}
+
+// Legacy entry point. Connections open lazily and exhaustion is immediate.
+pub fn db_pool_open(driver: dyn DbDriver, max_connections: i64) -> Result[DbPool, DbErr] {
+    return DbPool.open(driver, DbPoolConfig.create(max_connections))
+}
+
+impl DbPool {
+    // The driver and its backing resources must outlive the pool.
+    pub fn open(driver: dyn DbDriver, config: DbPoolConfig) -> Result[DbPool, DbErr] {
+        return DbPool.open_with_manager[DbDriverManager](driver, DbDriverManager { driver: driver }, config)
+    }
+
+    // Supply a manager when the protocol supports explicit health checks
+    // or session reset. It must manage the handles used by driver.
+    pub fn open_with_manager[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPoolConfig) -> Result[DbPool, DbErr] {
+        let inner = SqlConnPool[i64, DbErr].open[M](manager, config) catch |error| {
+            return Err(db_pool_error(error))
+        }
+        return Ok(DbPool { inner: inner, driver: driver })
+    }
+
+    pub fn acquire(self) -> Result[DbConn, DbErr] {
+        let lease = self.inner.acquire() catch |error| { return Err(db_pool_error(error)) }
+        return Ok(DbConn { lease: lease })
+    }
+
+    pub fn release(self, conn: DbConn) -> Result[void, DbErr] {
+        self.inner.release(conn.lease) catch |error| { return Err(db_pool_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn discard(self, conn: DbConn) -> Result[void, DbErr] {
+        self.inner.discard(conn.lease) catch |error| { return Err(db_pool_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn stats(self) -> DbPoolStats {
+        let stats = self.inner.stats()
+        return DbPoolStats { active: stats.active, idle: stats.idle, max_connections: stats.max_size, waiting: stats.waiting }
+    }
+
+    pub fn active(self) -> i64 { return self.stats().active }
+    pub fn idle(self) -> i64 { return self.stats().idle }
+
+    pub fn evict_idle(self) -> Result[i64, DbErr] {
+        let count = self.inner.evict_idle() catch |error| { return Err(db_pool_error(error)) }
+        return Ok(count)
+    }
+
+    pub fn exec(self, conn: DbConn, query: SqlQuery) -> Result[i64, DbErr] {
+        return self.exec_lease(conn.lease, query, false)
+    }
+
+    fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
+        let state = self.inner.enter() catch |error| { return Err(db_lease_error(error, transaction)) }
+        defer state.leave()
+        let slot = state.checkout(lease) catch |error| { return Err(db_lease_error(error, transaction)) }
+        let _count = sql_validate_query(query) catch |error| {
+            state.checkin(lease.slot_index)
+            return Err(error)
+        }
+        let handle = db_slot_handle(slot)
+        let driver = self.driver
+        let affected = driver.exec(handle, query) catch |error| {
+            if error == DbErr.ConnectionLost {
+                state.finish(lease.slot_index, slot, true)
+            } else {
+                state.checkin(lease.slot_index)
+            }
+            return Err(error)
+        }
+        state.checkin(lease.slot_index)
+        return Ok(affected)
+    }
+
+    pub fn close(self) -> Result[void, DbErr] {
+        self.inner.close() catch |error| { return Err(db_pool_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> Result[void, DbErr] {
+        self.inner.destroy() catch |error| { return Err(db_pool_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn teardown(self) -> Result[void, DbErr] { return self.destroy() }
+}
+
+fn db_lease_error(error: PoolErr[DbErr], transaction: bool) -> DbErr {
+    let mapped = db_pool_error(error)
+    if transaction && (mapped == DbErr.InvalidLease || mapped == DbErr.PoolClosed) {
+        return DbErr.TransactionClosed
+    }
+    return mapped
+}
+
+fn db_slot_handle(slot: PoolSlot[i64]) -> i64 {
+    return slot.conn orelse {
+        assert_msg(false, "reserved database connection missing")
+        return 0
+    }
+}
+
+// The transaction exclusively owns its lease until commit, rollback, or close.
+pub struct DbTx {
+    pool: DbPool,
+    lease: Pooled[i64, DbErr],
+}
+
+impl DbTx {
+    pub fn begin(pool: DbPool) -> Result[DbTx, DbErr] {
+        let state = pool.inner.enter() catch |error| { return Err(db_pool_error(error)) }
+        defer state.leave()
+        let index = state.reserve() catch |error| { return Err(db_pool_error(error)) }
+        let lease = state.acquire_slot(index) catch |error| { return Err(db_pool_error(error)) }
+        let slot = state.checkout(lease) catch |error| { return Err(db_pool_error(error)) }
+        let driver = pool.driver
+        driver.begin(db_slot_handle(slot)) catch |error| {
+            state.finish(index, slot, true)
+            return Err(error)
+        }
+        state.checkin(index)
+        return Ok(DbTx { pool: pool, lease: lease })
+    }
+
+    pub fn exec(self, query: SqlQuery) -> Result[i64, DbErr] {
+        return self.pool.exec_lease(self.lease, query, true)
+    }
+
+    pub fn commit(self) -> Result[void, DbErr] { return self.finish(true) }
+    pub fn rollback(self) -> Result[void, DbErr] { return self.finish(false) }
+
+    // Suitable for defer. A failed rollback discards the physical connection.
+    pub fn close(self) -> void { self.rollback() catch |_| {} }
+
+    fn finish(self, commit: bool) -> Result[void, DbErr] {
+        let state = self.pool.inner.enter() catch |error| { return Err(db_lease_error(error, true)) }
+        defer state.leave()
+        let slot = state.checkout(self.lease) catch |error| { return Err(db_lease_error(error, true)) }
+        let handle = db_slot_handle(slot)
+        let driver = self.pool.driver
+        let result = if commit { driver.commit(handle) } else { driver.rollback(handle) }
+        result catch |error| {
+            state.finish(self.lease.slot_index, slot, true)
+            return Err(error)
+        }
+        state.finish(self.lease.slot_index, slot, false)
+        return Ok(void)
+    }
+}

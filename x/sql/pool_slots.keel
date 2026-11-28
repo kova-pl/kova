@@ -1,0 +1,157 @@
+//! Physical connection lifecycle and exclusive access to leases.
+
+package x.sql
+
+import std.internal.rt.{keel_chunk_validate}
+import std.task.{is_canceled, monotonic_now_ns}
+
+impl[C, E] SqlPoolState[C, E] {
+    fn acquire_slot(self, index: i64) -> Result[Pooled[C, E], PoolErr[E]] {
+        let slot = self.slot(index)
+        let now = monotonic_now_ns()
+        if let Some(conn) = slot.conn {
+            let ops = self.manager
+            let test = now - slot.last_used_at_ns >= pool_ns(self.config.test_on_acquire_idle_ms)
+            if !self.expired(slot, now) && !(test && ops.is_broken(ops.context, conn)) &&
+                monotonic_now_ns() < slot.expires_at_ns {
+                if is_canceled() {
+                    self.return_slot(index, true, 0)
+                    return Err(PoolErr[E].Canceled)
+                }
+                return Ok(self.publish(index, slot))
+            }
+            ops.close(ops.context, conn)
+        }
+        let fresh = try self.connect_slot(index, slot)
+        return Ok(self.publish(index, fresh))
+    }
+
+    fn connect_slot(self, index: i64, mut slot: PoolSlot[C]) -> Result[PoolSlot[C], PoolErr[E]] {
+        let ops = self.manager
+        if is_canceled() {
+            self.return_slot(index, false, 0)
+            return Err(PoolErr[E].Canceled)
+        }
+        let conn = ops.connect(ops.context) catch |error| {
+            self.return_slot(index, false, 0)
+            return Err(PoolErr[E].Driver(error))
+        }
+        if is_canceled() {
+            ops.close(ops.context, conn)
+            self.return_slot(index, false, 0)
+            return Err(PoolErr[E].Canceled)
+        }
+        let now = monotonic_now_ns()
+        slot.conn = Some(conn)
+        slot.created_at_ns = now
+        slot.last_used_at_ns = now
+        slot.expires_at_ns = self.lifetime(slot.created_at_ns, slot.generation, index)
+        return Ok(slot)
+    }
+
+    fn publish(self, index: i64, mut slot: PoolSlot[C]) -> Pooled[C, E] {
+        self.lock()
+        defer self.unlock()
+        slot.generation += 1
+        slot.phase = SlotPhase.Leased
+        let _ = self.slots.set(index, slot)
+        return Pooled[C, E] { pool_id: self.identity, slot_index: index, generation: slot.generation }
+    }
+
+    fn checkout(self, lease: Pooled[C, E]) -> Result[PoolSlot[C], PoolErr[E]] {
+        if lease.pool_id.address != self.identity.address || !unsafe { keel_chunk_validate(lease.pool_id) } {
+            return Err(PoolErr[E].InvalidLease)
+        }
+        self.lock()
+        defer self.unlock()
+        if self.counters().phase != PoolPhase.Open { return Err(PoolErr[E].Closed) }
+        let mut slot = self.slots.index_get(lease.slot_index)
+        if slot.phase != SlotPhase.Leased || slot.generation != lease.generation {
+            return Err(PoolErr[E].InvalidLease)
+        }
+        slot.phase = SlotPhase.InUse
+        let _ = self.slots.set(lease.slot_index, slot)
+        return Ok(slot)
+    }
+
+    fn checkin(self, index: i64) -> void {
+        self.lock()
+        defer self.unlock()
+        let mut slot = self.slots.index_get(index)
+        slot.phase = SlotPhase.Leased
+        let _ = self.slots.set(index, slot)
+    }
+
+    fn finish(self, index: i64, slot: PoolSlot[C], discard: bool) -> void {
+        let conn = slot.conn orelse {
+            assert_msg(false, "reserved connection missing")
+            return
+        }
+        let ops = self.manager
+        let keep = !discard && monotonic_now_ns() < slot.expires_at_ns &&
+            !ops.is_broken(ops.context, conn) && ops.recycle(ops.context, conn) == RecycleAction.Keep &&
+            monotonic_now_ns() < slot.expires_at_ns
+        if !keep { ops.close(ops.context, conn) }
+        self.return_slot(index, keep, monotonic_now_ns())
+    }
+
+    fn take_idle(self, index: i64, now: i64) -> bool {
+        self.lock()
+        defer self.unlock()
+        let counters = self.counters()
+        let slot = self.slots.index_get(index)
+        if slot.phase != SlotPhase.Idle { return false }
+        if now != 0 && (counters.phase != PoolPhase.Open || !self.expired(slot, now)) { return false }
+        self.update(self.reserve_idle(index, counters))
+        return true
+    }
+
+    fn reserve_warm(self) -> i64 {
+        self.lock()
+        defer self.unlock()
+        let counters = self.counters()
+        if counters.phase != PoolPhase.Open || counters.idle >= self.config.min_idle ||
+            counters.free_head == NO_SLOT || counters.waiting > 0 {
+            return NO_SLOT
+        }
+        let index = counters.free_head
+        let mut slot = self.slots.index_get(index)
+        let mut next = counters
+        next.free_head = slot.next
+        next.active += 1
+        slot.phase = SlotPhase.Reserved
+        let _ = self.slots.set(index, slot)
+        self.update(next)
+        return index
+    }
+
+    fn prewarm(self) -> Result[bool, PoolErr[E]] {
+        let index = self.reserve_warm()
+        if index == NO_SLOT { return Ok(false) }
+        let slot = try self.connect_slot(index, self.slot(index))
+        self.lock()
+        defer self.unlock()
+        let _ = self.slots.set(index, slot)
+        self.update(self.recycle_slot(index, true, self.counters()))
+        return Ok(true)
+    }
+
+    fn start_close(self) -> Result[bool, PoolErr[E]] {
+        self.lock()
+        defer self.unlock()
+        let mut counters = self.counters()
+        if counters.phase == PoolPhase.Closed { return Ok(false) }
+        if counters.phase == PoolPhase.Closing || counters.active > 0 { return Err(PoolErr[E].Busy) }
+        counters.phase = PoolPhase.Closing
+        self.update(self.handoff(counters))
+        return Ok(true)
+    }
+
+    fn finish_close(self) -> void {
+        self.lock()
+        defer self.unlock()
+        let mut counters = self.counters()
+        counters.phase = PoolPhase.Closed
+        self.update(counters)
+    }
+}
