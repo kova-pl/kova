@@ -119,3 +119,28 @@ test "verified Bridge bodies retain scalar call and overflow semantics" {
         assert_msg(false, "expected the unsupported module to stay on the Bridge")
     }
 }
+
+test "verified Bridge bodies lower sized integer literals and casts" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let body = "KIR 2\nEXT putchar i32 i32\nFN main i64\n" ++
+        "LET floor i8 (scalar i8 -128)\nLET word usize (scalar usize 18446744073709551615)\n" ++
+        "LET wide u128 (scalar u128 340282366920938463463374607431768211455)\n" ++
+        "EXPR (call putchar (cast i32 (var floor)))\nRET (cast i64 (un ~ (var word)))\nENDFN\n"
+    let verified = bridge_verify_kir(body, target) orelse {
+        assert_msg(false, "expected verified sized integer bodies")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "sext i8 -128 to i32"), true)
+    assert_eq(contains(emitted.ir, "call i32 @\"putchar\""), true)
+    assert_eq(contains(emitted.ir, "xor i64 18446744073709551615, -1"), true)
+    for invalid in ["128", "-129"] {
+        let bad = "KIR 2\nFN main i64\nRET (cast i64 (scalar i8 " ++ invalid ++ "))\nENDFN\n"
+        if let Some(_verified) = bridge_verify_kir(bad, target) {
+            assert_msg(false, "expected an out-of-range i8 to fail verification")
+        }
+    }
+}

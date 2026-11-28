@@ -11,8 +11,10 @@ fn bridge_kir_type(types: KirTypeTable, name: String) -> TypeId {
     if name == "void" { return kir_intern_type(types, kir_type(KIR_T_VOID)) }
     if name == "str" { return kir_intern_type(types, kir_type(KIR_T_STRING)) }
     if name == "bool" { return kir_intern_type(types, kir_type(KIR_T_BOOL)) }
-    if name == "i64" {
-        return kir_intern_type(types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 })
+    if build_one_of(name, "i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize") {
+        let bits = if name == "isize" || name == "usize" { 0 }
+            else { build_uint(str_slice(name, 1, str_len(name)), 128) }
+        return kir_intern_type(types, KirType { ..kir_type(KIR_T_INT), signed: str_at(name, 0) == 105, bits: bits })
     }
     return TypeId {}
 }
@@ -97,14 +99,29 @@ struct BridgeKirBody {
     locals: Vec[HashMap[String, KirOperand]],
 }
 
-fn bridge_kir_int(types: KirTypeTable, literal: String) -> Option[KirOperand] {
-    let negative = str_starts_with(literal, "-")
-    let digits = if negative { str_slice(literal, 1, str_len(literal)) } else { literal }
-    let magnitude = build_uint(digits, 9223372036854775807)
-    if magnitude < 0 { return None }
-    let bits = (if negative { -magnitude } else { magnitude }) as u64
-    let hi = if negative && magnitude != 0 { ~(0 as u64) } else { 0 as u64 }
-    return Some(kir_literal(bridge_kir_type(types, "i64"), KirConstant { kind: KIR_CONST_INT, lo: bits, hi: hi }))
+fn bridge_kir_int(literal: String, width: i64, signed: bool) -> Option[u128] {
+    let negative = str_at(literal, 0) == 45
+    let mut i = if negative { 1 } else { 0 }
+    let end = str_len(literal)
+    if i == end || (negative && !signed) { return None }
+    let mut limit = ~(0 as u128)
+    if signed {
+        let sign = (1 as u128) << ((width - 1) as u128)
+        limit = if negative { sign } else { sign - 1 }
+    } else if width < 128 {
+        limit = ((1 as u128) << (width as u128)) - 1
+    }
+    let quotient = limit / 10
+    let remainder = limit % 10
+    let mut magnitude: u128 = 0
+    while i < end {
+        let digit = str_at(literal, i) - 48
+        if digit < 0 || digit > 9 || magnitude > quotient ||
+            (magnitude == quotient && (digit as u128) > remainder) { return None }
+        magnitude = magnitude * 10 + (digit as u128)
+        i += 1
+    }
+    return Some(if negative && magnitude != 0 { ~(magnitude - 1) } else { magnitude })
 }
 
 fn bridge_kir_string(token: String) -> Option[String] {
@@ -148,26 +165,43 @@ fn bridge_kir_expr(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, s
         return Some(kir_literal(bridge_kir_type(types, "bool"),
             KirConstant { kind: KIR_CONST_BOOL, lo: if operand == "1" { 1 } else { 0 } }))
     }
-    if op == "scalar" && operand == "i64" && end == first + 2 {
-        return bridge_kir_int(types, body_token(form, first + 1))
+    if op == "scalar" && end == first + 2 {
+        let ty = bridge_kir_type(types, operand)
+        if ty.key == "" { return None }
+        let scalar = kir_get_type(types, ty)
+        if scalar.kind != KIR_T_INT { return None }
+        let width = if scalar.bits == 0 { body.module.target.pointer_bits } else { scalar.bits }
+        let value = bridge_kir_int(body_token(form, first + 1), width, scalar.signed) orelse { return None }
+        return Some(kir_literal(ty, KirConstant { kind: KIR_CONST_INT,
+            lo: value as u64, hi: (value >> (64 as u128)) as u64 }))
     }
     if op == "str" && end == first + 1 {
         let decoded = bridge_kir_string(operand) orelse { return None }
         let ty = bridge_kir_type(types, "str")
         return Some(kir_literal(ty, KirConstant { kind: KIR_CONST_STRING, bytes: decoded }))
     }
-    let comparison = operand == "==" || operand == "!=" || operand == "<" ||
-        operand == "<=" || operand == ">" || operand == ">="
-    if op == "bin" && (comparison || build_one_of(operand, "+|-|*|&|^")) {
+    if op == "cast" || (op == "un" && build_one_of(operand, "-|~|!")) {
+        if body_next(form, first + 1) != end { return None }
+        let value = bridge_kir_expr(body, block, form, first + 1, depth + 1) orelse { return None }
+        let ty = if op == "cast" { bridge_kir_type(types, operand) } else { value.ty }
+        if ty.key == "" { return None }
+        let inst = if op == "cast" { kir_instruction(KIR_OP_CAST) }
+            else { KirInstruction { ..kir_instruction(KIR_OP_UNARY), operator: operand } }
+        inst.operands.push(value)
+        return Some(kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }))
+    }
+    // Logical operators need short-circuit control flow.
+    if op == "bin" && operand != "&&" && operand != "||" && llvm_binary_opcode(operand) != "" {
         let left = bridge_kir_expr(body, block, form, first + 1, depth + 1) orelse { return None }
         let next = body_next(form, first + 1)
         let right = bridge_kir_expr(body, block, form, next, depth + 1) orelse { return None }
-        let ty = bridge_kir_type(types, "i64")
-        if !kir_type_eq(left.ty, ty) || !kir_type_eq(right.ty, ty) || body_next(form, next) != end { return None }
+        let kind = kir_type_kind(types, left.ty)
+        if (kind != KIR_T_INT && kind != KIR_T_BOOL) || !kir_type_eq(left.ty, right.ty) ||
+            body_next(form, next) != end { return None }
         let inst = KirInstruction { ..kir_instruction(KIR_OP_BINARY), operator: operand }
         inst.operands.push(left)
         inst.operands.push(right)
-        let result = if comparison { bridge_kir_type(types, "bool") } else { ty }
+        let result = if kir_op_compare(operand) { bridge_kir_type(types, "bool") } else { left.ty }
         return Some(kir_emit_value(body.cfg, block, inst, KirValue { ty: result }))
     }
     if op != "call" { return None }
@@ -324,7 +358,7 @@ fn bridge_verify_kir(kir: String, target: KirTarget) -> Option[KirVerified] {
     let main = bridge_kir_lookup(module, "main") orelse { return None }
     if main.signature.params.len() != 0 || kir_decl_slot(module, bridge_kir_symbol(module, "keel_vthread_entry")) >= 0 { return None }
     let result = kir_type_kind(module.types, main.signature.result)
-    if result != KIR_T_VOID && result != KIR_T_INT { return None }
+    if result != KIR_T_VOID && !kir_i64_type(module.types, main.signature.result) { return None }
     let program = kir_program(module)
     i = 0
     while i < functions.len() {
