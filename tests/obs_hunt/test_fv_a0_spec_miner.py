@@ -20,8 +20,24 @@ class PreludeSlotMapSpecTests(unittest.TestCase):
         prelude = PRELUDE.read_text(encoding="utf-8")
         self.assertIn("constant u32_max : int = 4294967295", prelude)
         self.assertIn("val slot_bump", prelude)
+        self.assertIn("(Fmap.find idx m.slots).s_gen <> 0", prelude)
+        self.assertIn(
+            "(Fmap.find idx result.slots).s_gen = next_generation "
+            "(Fmap.find idx m.slots).s_gen",
+            prelude,
+        )
         self.assertIn("(if h.h_gen = 4294967295 then 0 else h.h_gen + 1)", prelude)
+        self.assertIn(
+            "(Fmap.find h.h_idx result.slots).s_gen =\n"
+            "               next_generation (Fmap.find h.h_idx m.slots).s_gen",
+            prelude,
+        )
         self.assertIn("slot_retired result h.h_idx = (h.h_gen = 4294967295)", prelude)
+        self.assertIn(
+            "slot_retired result h.h_idx =\n"
+            "               ((Fmap.find h.h_idx m.slots).s_gen = u32_max)",
+            prelude,
+        )
         self.assertIn("forall i: int. i <> h.h_idx ->", prelude)
         self.assertIn("Fmap.find i result.slots = Fmap.find i m.slots", prelude)
 
