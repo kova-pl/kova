@@ -1,0 +1,448 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import target_layout
+
+const LLVM_ABI_SEED: i64 = 0
+const LLVM_ABI_SYSV: i64 = 1
+const LLVM_ABI_WIN64: i64 = 2
+const LLVM_ABI_AAPCS: i64 = 3
+const LLVM_ABI_DARWIN_ARM: i64 = 4
+const LLVM_ABI_WASM: i64 = 5
+const LLVM_ABI_WIN_ARM: i64 = 6
+
+struct LlvmTarget {
+    triple: String,
+    data_layout: String,
+    abi: i64,
+    pointer_bytes: i64,
+    i128_align: i64,
+}
+
+fn llvm_portable_target() -> LlvmTarget {
+    return LlvmTarget { triple: "", data_layout: "", abi: LLVM_ABI_SEED, pointer_bytes: 8, i128_align: 16 }
+}
+
+fn llvm_target_is_arm(target: LlvmTarget) -> bool {
+    return target.abi == LLVM_ABI_AAPCS || target.abi == LLVM_ABI_DARWIN_ARM || target.abi == LLVM_ABI_WIN_ARM
+}
+
+fn llvm_word(target: LlvmTarget) -> String {
+    return if target.pointer_bytes == 4 { "i32" } else { "i64" }
+}
+
+fn llvm_max(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+fn llvm_min(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}
+
+fn llvm_align(offset: i64, alignment: i64) -> i64 {
+    return (offset + alignment - 1) & (0 - alignment)
+}
+
+fn llvm_hex_digit(n: i64) -> i64 {
+    return if n < 10 { n + 48 } else { n + 55 }
+}
+
+fn llvm_quote(value: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if byte < 32 || byte > 126 || byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+            buf_push_byte(out, llvm_hex_digit(byte / 16))
+            buf_push_byte(out, llvm_hex_digit(byte % 16))
+        } else {
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn llvm_global(name: String) -> String { return "@" ++ llvm_quote(name) }
+fn llvm_named_type(name: String) -> String { return "%" ++ llvm_quote(name) }
+fn llvm_integer(bits: i64) -> String { return "i" ++ i64_text(bits) }
+fn llvm_array(count: i64, element: String) -> String {
+    return "[" ++ i64_text(count) ++ " x " ++ element ++ "]"
+}
+
+fn llvm_join(parts: i64, separator: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(parts) {
+        if i != 0 { buf_push_str(out, separator) }
+        buf_push_str(out, svec_get(parts, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+const LLVM_TY_VOID: i64 = 0
+const LLVM_TY_INT: i64 = 1
+const LLVM_TY_FLOAT: i64 = 2
+const LLVM_TY_PTR: i64 = 3
+const LLVM_TY_RECORD: i64 = 4
+const LLVM_TY_STORAGE: i64 = 5
+
+struct LlvmType {
+    ir: String,
+    kind: i64,
+    bits: i64,
+    signed_int: bool,
+    size: i64,
+    align: i64,
+}
+
+fn llvm_scalar(target: LlvmTarget, spelling: String) -> LlvmType {
+    let mut bits = 0
+    let mut signed_int = str_starts_with(spelling, "i")
+    let mut kind = LLVM_TY_INT
+    let mut ir = spelling
+    if spelling == "bool" || spelling == "i1" {
+        bits = 1
+        signed_int = false
+    } else if spelling == "char" || spelling == "i32" || spelling == "u32" {
+        bits = 32
+    } else if spelling == "i8" || spelling == "u8" {
+        bits = 8
+    } else if spelling == "i16" || spelling == "u16" {
+        bits = 16
+    } else if spelling == "i64" || spelling == "u64" || spelling == "key" {
+        bits = 64
+    } else if spelling == "i128" || spelling == "u128" {
+        bits = 128
+    } else if spelling == "isize" || spelling == "usize" {
+        bits = 8 * target.pointer_bytes
+    } else if spelling == "f32" || spelling == "float" {
+        kind = LLVM_TY_FLOAT
+        bits = 32
+        ir = "float"
+    } else if spelling == "f64" || spelling == "double" {
+        kind = LLVM_TY_FLOAT
+        bits = 64
+        ir = "double"
+    } else if spelling == "ptr" || spelling == "arena" || str_starts_with(spelling, "ref:") ||
+        str_starts_with(spelling, "ptr:") || str_starts_with(spelling, "ptr_mut:") ||
+        str_starts_with(spelling, "OPT_REF:") || str_starts_with(spelling, "fnptr:") {
+        kind = LLVM_TY_PTR
+        bits = 8 * target.pointer_bytes
+        ir = "ptr"
+    } else {
+        kind = LLVM_TY_VOID
+        ir = if spelling == "void" { "void" } else { "" }
+    }
+    if kind == LLVM_TY_INT { ir = llvm_integer(bits) }
+    let bytes = (bits + 7) / 8
+    let alignment = if bits == 128 { target.i128_align } else { llvm_max(1, bytes) }
+    return LlvmType {
+        ir: ir, kind: kind, bits: bits, signed_int: signed_int && kind == LLVM_TY_INT,
+        size: llvm_align(bytes, alignment), align: alignment,
+    }
+}
+
+fn llvm_storage(ir: String, size: i64, alignment: i64) -> LlvmType {
+    return LlvmType { ir: ir, kind: LLVM_TY_STORAGE, bits: 0, signed_int: false, size: size, align: alignment }
+}
+
+fn llvm_array_type(element: LlvmType, count: i64) -> LlvmType {
+    return llvm_storage(llvm_array(count, element.ir), element.size * count, element.align)
+}
+
+// Mirror rt_types.h on both wasm32 and 64-bit native targets. The inline
+// representation occupies the same 24 bytes as the view representation.
+const LLVM_TEXT_SIZE: i64 = 24
+const LLVM_TEXT_ALIGN: i64 = 8
+const LLVM_TEXT_LENGTH_OFFSET: i64 = 16
+const LLVM_TEXT_META_OFFSET: i64 = 23
+const LLVM_TEXT_TAG_STATIC: i64 = 64
+
+fn llvm_text_type() -> LlvmType {
+    return llvm_storage("%kovar.text", LLVM_TEXT_SIZE, LLVM_TEXT_ALIGN)
+}
+
+fn llvm_text_declaration(target: LlvmTarget) -> String {
+    let descriptor = if target.pointer_bytes == 4 { "ptr, i32, ptr, i32" } else { "ptr, ptr" }
+    return "%kovar.text = type { " ++ descriptor ++ ", i32, [4 x i8], [0 x i64] }"
+}
+
+fn llvm_slice_type(target: LlvmTarget) -> LlvmType {
+    return llvm_storage("{ ptr, " ++ llvm_word(target) ++ " }", 2 * target.pointer_bytes, target.pointer_bytes)
+}
+
+fn llvm_pair_type(target: LlvmTarget) -> LlvmType {
+    return llvm_storage("{ ptr, ptr }", 2 * target.pointer_bytes, target.pointer_bytes)
+}
+
+struct LlvmField {
+    ty: LlvmType,
+    alignment: i64,
+}
+
+struct LlvmRecord {
+    ty: LlvmType,
+    fields: Vec[LlvmField],
+    offsets: i64,
+    indices: i64,
+    alignments: i64,
+    path_prefix: String,
+    body: String,
+    transparent: bool,
+}
+
+fn llvm_alignment_field(alignment: i64) -> String {
+    return "[0 x <" ++ i64_text(alignment) ++ " x i8>]"
+}
+
+fn llvm_record(name: String, fields: Vec[LlvmField], packed: bool, alignment: i64, transparent: bool) -> LlvmRecord {
+    let offsets = ivec_new()
+    let indices = ivec_new()
+    let alignments = ivec_new()
+    let physical = svec_new()
+    let mut manual = packed && alignment > 1
+    let mut i = 0
+    while i < fields.len() {
+        manual = manual || fields.index_get(i).alignment > 1
+        i += 1
+    }
+    let mut offset = 0
+    let mut record_align = llvm_max(1, alignment)
+    i = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        let ty = field.ty
+        let natural = if packed { 1 } else { ty.align }
+        let required = llvm_max(natural, field.alignment)
+        let position = llvm_align(offset, required)
+        if manual && position != offset {
+            let _padding = svec_push(physical, llvm_array(position - offset, "i8"))
+        }
+        let _index = ivec_push(indices, svec_len(physical))
+        let _offset = ivec_push(offsets, position)
+        let _align = ivec_push(alignments, required)
+        let _type = svec_push(physical, if ty.kind == LLVM_TY_VOID { "[0 x i8]" } else { ty.ir })
+        offset = position + ty.size
+        record_align = llvm_max(record_align, required)
+        i += 1
+    }
+    if !manual && !packed && alignment > 1 {
+        let _alignment = svec_push(physical, llvm_alignment_field(alignment))
+    }
+    let joined = llvm_join(physical, ", ")
+    let mut body = "{ " ++ joined ++ " }"
+    let mut prefix = ""
+    if manual || packed {
+        body = "<{ " ++ joined ++ " }>"
+        if manual && record_align > 1 {
+            prefix = "0, "
+            body = "{ " ++ body ++ ", " ++ llvm_alignment_field(record_align) ++ " }"
+        }
+    }
+    let shape = llvm_storage(if name == "" { body } else { llvm_named_type(name) },
+        llvm_align(offset, record_align), record_align)
+    return LlvmRecord {
+        ty: LlvmType { ir: shape.ir, kind: LLVM_TY_RECORD, bits: 0, signed_int: false,
+            size: shape.size, align: shape.align },
+        fields: fields, offsets: offsets, indices: indices, alignments: alignments, path_prefix: prefix, body: body,
+        transparent: transparent,
+    }
+}
+
+fn llvm_record_layout_matches(st: CompilerState, handle: i64, sem_type: i64, record: LlvmRecord) -> bool {
+    let metrics = target_layout_get(st, handle, sem_type)
+    if ivec_len(metrics) != 2 + 3 * record.fields.len() ||
+        ivec_get(metrics, 0) != record.ty.size || ivec_get(metrics, 1) != record.ty.align { return false }
+    let mut i = 0
+    while i < record.fields.len() {
+        if ivec_get(metrics, 2 + 3 * i) != ivec_get(record.offsets, i) ||
+            ivec_get(metrics, 3 + 3 * i) != record.fields.index_get(i).ty.size ||
+            ivec_get(metrics, 4 + 3 * i) != ivec_get(record.alignments, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+struct LlvmAbiPiece {
+    ty: LlvmType,
+    offset: i64,
+}
+
+struct LlvmAbiValue {
+    pieces: Vec[LlvmAbiPiece],
+    indirect: bool,
+    byval: bool,
+    c_string: bool,
+    extension: String,
+}
+
+fn llvm_abi_value() -> LlvmAbiValue {
+    return LlvmAbiValue {
+        pieces: Vec[LlvmAbiPiece].new(), indirect: false, byval: false, c_string: false, extension: "",
+    }
+}
+
+fn llvm_abi_one(ty: LlvmType) -> LlvmAbiValue {
+    let plan = llvm_abi_value()
+    plan.pieces.push(LlvmAbiPiece { ty: ty, offset: 0 })
+    return plan
+}
+
+fn llvm_abi_indirect(target: LlvmTarget, result: bool, registers: i64) -> LlvmAbiValue {
+    let plan = llvm_abi_one(llvm_scalar(target, "ptr"))
+    if result && target.abi == LLVM_ABI_SYSV { llvm_abi_consume(registers, 0, 1) }
+    return LlvmAbiValue {
+        pieces: plan.pieces, indirect: true,
+        byval: !result && (target.abi == LLVM_ABI_SYSV || target.abi == LLVM_ABI_WASM),
+        c_string: false, extension: "",
+    }
+}
+
+fn llvm_abi_registers() -> i64 {
+    let regs = ivec_new()
+    let _integer = ivec_push(regs, 6)
+    let _float = ivec_push(regs, 8)
+    return regs
+}
+
+fn llvm_abi_consume(registers: i64, bank: i64, count: i64) {
+    let remaining = ivec_get(registers, bank)
+    if remaining >= count { ivec_set(registers, bank, remaining - count) }
+}
+
+fn llvm_abi_scalar(target: LlvmTarget, ty: LlvmType, result: bool, c_string: bool, registers: i64) -> LlvmAbiValue {
+    if ty.kind == LLVM_TY_VOID { return llvm_abi_value() }
+    let physical = if c_string { llvm_scalar(target, "ptr") } else { ty }
+    let plan = llvm_abi_one(physical)
+    if !result && target.abi == LLVM_ABI_SYSV {
+        let bank = if physical.kind == LLVM_TY_FLOAT { 1 } else { 0 }
+        llvm_abi_consume(registers, bank, if physical.bits == 128 { 2 } else { 1 })
+    }
+    let extend = physical.kind == LLVM_TY_INT && physical.bits < 32 &&
+        (target.abi == LLVM_ABI_SYSV || target.abi == LLVM_ABI_DARWIN_ARM ||
+        ((target.abi == LLVM_ABI_WIN64 || target.abi == LLVM_ABI_WIN_ARM) && physical.bits == 1))
+    return LlvmAbiValue {
+        pieces: plan.pieces, indirect: false, byval: false, c_string: c_string,
+        extension: if !extend { "" } else if physical.signed_int { "signext " } else { "zeroext " },
+    }
+}
+
+fn llvm_abi_leaves(record: LlvmRecord, records: Vec[LlvmRecord], offset: i64, leaves: Vec[LlvmAbiPiece]) {
+    let mut i = 0
+    while i < record.fields.len() {
+        let ty = record.fields.index_get(i).ty
+        let position = offset + ivec_get(record.offsets, i)
+        if ty.kind == LLVM_TY_RECORD {
+            let mut j = 0
+            while j < records.len() {
+                let nested = records.index_get(j)
+                if nested.ty.ir == ty.ir {
+                    llvm_abi_leaves(nested, records, position, leaves)
+                    break
+                }
+                j += 1
+            }
+        } else if ty.kind != LLVM_TY_VOID && ty.size > 0 {
+            leaves.push(LlvmAbiPiece { ty: ty, offset: position })
+        }
+        i += 1
+    }
+}
+
+fn llvm_abi_integer_piece(bits: i64) -> LlvmType {
+    let bytes = (bits + 7) / 8
+    return LlvmType { ir: llvm_integer(bits), kind: LLVM_TY_INT, bits: bits,
+        signed_int: false, size: bytes, align: 1 }
+}
+
+fn llvm_abi_record(target: LlvmTarget, record: LlvmRecord, records: Vec[LlvmRecord],
+    result: bool, registers: i64) -> LlvmAbiValue {
+    let ty = record.ty
+    if ty.size == 0 { return llvm_abi_value() }
+    let leaves = Vec[LlvmAbiPiece].new()
+    llvm_abi_leaves(record, records, 0, leaves)
+    if record.transparent && leaves.len() == 1 {
+        let leaf = leaves.index_get(0).ty
+        return llvm_abi_scalar(target, leaf, result, leaf.ir == "%kovar.text", registers)
+    }
+    if target.abi == LLVM_ABI_WASM {
+        if leaves.len() == 1 {
+            let leaf = leaves.index_get(0)
+            if leaf.offset == 0 && leaf.ty.size == ty.size && leaf.ty.bits != 128 {
+                return llvm_abi_one(leaf.ty)
+            }
+        }
+        return llvm_abi_indirect(target, result, registers)
+    }
+    if llvm_target_is_arm(target) {
+        if leaves.len() > 0 && leaves.len() <= 4 {
+            let element = leaves.index_get(0).ty
+            let mut homogeneous = element.kind == LLVM_TY_FLOAT && ty.size == element.size * leaves.len()
+            let mut i = 0
+            while homogeneous && i < leaves.len() {
+                let leaf = leaves.index_get(i)
+                homogeneous = leaf.ty.ir == element.ir && leaf.offset == i * element.size
+                i += 1
+            }
+            if homogeneous { return llvm_abi_one(if result { ty } else { llvm_array_type(element, leaves.len()) }) }
+        }
+        if ty.size <= 8 { return llvm_abi_one(llvm_abi_integer_piece(if result { ty.size * 8 } else { 64 })) }
+        if ty.size <= 16 {
+            return llvm_abi_one(if ty.align >= 16 { llvm_abi_integer_piece(128) }
+                else { llvm_array_type(llvm_scalar(target, "i64"), 2) })
+        }
+        return llvm_abi_indirect(target, result, registers)
+    }
+    if target.abi == LLVM_ABI_WIN64 {
+        if ty.size <= 8 && (ty.size & (ty.size - 1)) == 0 {
+            return llvm_abi_one(llvm_abi_integer_piece(ty.size * 8))
+        }
+        return llvm_abi_indirect(target, result, registers)
+    }
+    if target.abi != LLVM_ABI_SYSV || ty.size > 16 { return llvm_abi_indirect(target, result, registers) }
+    let plan = llvm_abi_value()
+    let mut byte = 0
+    let mut integers = 0
+    let mut floats = 0
+    while byte < ty.size {
+        let mut i = 0
+        let mut integer = false
+        let mut singles = 0
+        let mut fp = llvm_scalar(target, "void")
+        while i < leaves.len() {
+            let leaf = leaves.index_get(i)
+            if leaf.offset < byte + 8 && leaf.offset + leaf.ty.size > byte {
+                if leaf.offset % leaf.ty.align != 0 { return llvm_abi_indirect(target, result, registers) }
+                integer = integer || leaf.ty.kind != LLVM_TY_FLOAT
+                if leaf.ty.kind == LLVM_TY_FLOAT {
+                    fp = leaf.ty
+                    if leaf.ty.bits == 32 { singles += 1 }
+                }
+            }
+            i += 1
+        }
+        if integer || fp.kind == LLVM_TY_VOID {
+            plan.pieces.push(LlvmAbiPiece { ty: llvm_abi_integer_piece(8 * llvm_min(ty.size - byte, 8)), offset: byte })
+            integers += 1
+        } else {
+            let carrier = if singles == 2 { llvm_storage("<2 x float>", 8, 8) } else { fp }
+            plan.pieces.push(LlvmAbiPiece { ty: carrier, offset: byte })
+            floats += 1
+        }
+        byte += 8
+    }
+    if !result {
+        if integers > ivec_get(registers, 0) || floats > ivec_get(registers, 1) {
+            return llvm_abi_indirect(target, false, registers)
+        }
+        llvm_abi_consume(registers, 0, integers)
+        llvm_abi_consume(registers, 1, floats)
+    }
+    return plan
+}
