@@ -521,7 +521,12 @@ class Index:
                 return self.element_at(syntax, previous) if base else None
             if base:
                 return self.value_type(base)
-            return self.value_at(syntax, syntax.previous(i))
+            value = self.value_at(syntax, syntax.previous(i))
+            if syntax.word(syntax.skip_lines(opening + 1)) == "*":
+                operand_type = self.value_type(value)
+                if operand_type and operand_type.kind == "ref_type":
+                    return operand_type.result_type
+            return value
         return self.name_at(syntax, i)
 
     def name_at(self, syntax, i):
