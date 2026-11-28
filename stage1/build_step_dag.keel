@@ -1,0 +1,972 @@
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+import build_virtual_workspace
+import build_manifest
+import build_bmeta
+
+extern "c" fn keel_host_pipe(input: *mut i64, output: *mut i64) -> i64
+extern "c" fn keel_host_spawn(options: i64) -> i64
+extern "c" fn keel_host_wait(process: i64, status: i64) -> i64
+
+struct BuildArgv {
+    pointers: i64,
+    owners: i64,
+}
+
+fn build_close_argv(argv: BuildArgv) {
+    let mut i = 0
+    while i < ivec_len(argv.owners) {
+        build_bytes_drop(ivec_get(argv.owners, i))
+        i += 1
+    }
+    build_bytes_drop(argv.pointers)
+}
+
+fn build_c_string(text: String) -> i64 {
+    let bytes = unsafe { keel_bytes_from_str_owned(text) }
+    if bytes != 0 && unsafe { keel_bytes_push(bytes, 0) } != 0 { return bytes }
+    build_bytes_drop(bytes)
+    return 0
+}
+
+fn build_argv(args: i64) -> BuildArgv {
+    let count = svec_len(args)
+    let slots = unsafe { keel_bytes_create_owned((count + 1) * 8) }
+    let owners = ivec_new()
+    let argv = BuildArgv { pointers: slots, owners: owners }
+    if slots == 0 { return argv }
+    let address = build_bytes_address(slots)
+    let mut i = 0
+    while i < count {
+        let bytes = build_c_string(svec_get(args, i))
+        if bytes == 0 {
+            build_close_argv(argv)
+            return BuildArgv { pointers: 0, owners: ivec_new() }
+        }
+        let _owner = ivec_push(owners, bytes)
+        let pointer = build_bytes_address(bytes)
+        unsafe { ptr_store[i64](address, i, pointer) }
+        i += 1
+    }
+    unsafe { ptr_store[i64](address, count, 0) }
+    return argv
+}
+
+fn build_spawn(args: i64, env: i64, cwd: String, input: i64, output: i64, errors: i64) -> i64 {
+    if svec_len(args) == 0 { return -1 }
+    let argv = build_argv(args)
+    let envp = build_argv(env)
+    let directory = build_c_string(cwd)
+    let config = unsafe { keel_bytes_create_owned(48) }
+    let mut child = -1
+    if argv.pointers != 0 && envp.pointers != 0 && directory != 0 && config != 0 {
+        // keel_host_spawn_opts_t contains three pointers followed by three
+        // signed 64-bit handles on the supported native compiler hosts.
+        let address = build_bytes_address(config)
+        let variables = if svec_len(env) > 0 { build_bytes_address(envp.pointers) } else { 0 }
+        let working = if !str_eq(cwd, "") { build_bytes_address(directory) } else { 0 }
+        let arguments = build_bytes_address(argv.pointers)
+        unsafe {
+            ptr_store[i64](address, 0, arguments)
+            ptr_store[i64](address, 1, variables)
+            ptr_store[i64](address, 2, working)
+            ptr_store[i64](address, 3, input)
+            ptr_store[i64](address, 4, output)
+            ptr_store[i64](address, 5, errors)
+            child = keel_host_spawn(address)
+        }
+    }
+    build_bytes_drop(config)
+    build_bytes_drop(directory)
+    build_close_argv(envp)
+    build_close_argv(argv)
+    return child
+}
+
+fn build_wait(process: i64) -> i64 {
+    let status = unsafe { keel_bytes_create_owned(8) }
+    if status == 0 { return -1 }
+    let mut code = -1
+    if unsafe { keel_host_wait(process, build_bytes_address(status)) } == 0 {
+        code = unsafe { ptr_load[i64](build_bytes_address(status), 0) }
+    }
+    build_bytes_drop(status)
+    return code
+}
+
+fn build_run_tool(args: i64, cwd: String, output: i64) -> i64 {
+    let process = build_spawn(args, svec_new(), cwd, -1, output, -1)
+    if process < 0 { return -1 }
+    return build_wait(process)
+}
+
+fn build_tool_output(args: i64, env: i64, cwd: String, limit: i64) -> i64 {
+    let read_end = unsafe { keel_bytes_create_owned(8) }
+    let write_end = unsafe { keel_bytes_create_owned(8) }
+    let opened = read_end != 0 && write_end != 0 &&
+        unsafe { keel_host_pipe(keel_bytes_data(read_end) as *mut i64, keel_bytes_data(write_end) as *mut i64) } == 0
+    let input = if opened { unsafe { ptr_load[i64](build_bytes_address(read_end), 0) } } else { -1 }
+    let output = if opened { unsafe { ptr_load[i64](build_bytes_address(write_end), 0) } } else { -1 }
+    build_bytes_drop(read_end)
+    build_bytes_drop(write_end)
+    if !opened { return 0 }
+
+    let process = build_spawn(args, env, cwd, -1, output, -1)
+    let _writer = unsafe { keel_host_close(output) }
+    let data = unsafe { keel_bytes_create_owned(65536) }
+    let block = unsafe { keel_bytes_create_owned(65536) }
+    let mut ok = process >= 0 && data != 0 && block != 0
+    while ok {
+        let n = build_read_block(input, block, 65536)
+        if n == 0 { break }
+        ok = n > 0 && n <= limit - build_bytes_len(data) && unsafe { keel_bytes_append(data, block) } != 0
+    }
+    let _reader = unsafe { keel_host_close(input) }
+    build_bytes_drop(block)
+    if process >= 0 && build_wait(process) != 0 { ok = false }
+    if ok { return data }
+    build_bytes_drop(data)
+    return 0
+}
+
+struct BuildStep {
+    name: String,
+    kind: String,
+    cwd: String,
+    args: i64,
+    env: i64,
+    inputs: i64,
+    compile_source: String,
+    outputs: i64,
+    dependencies: i64,
+    side_effect: bool,
+}
+
+struct BuildDag {
+    steps: Vec[BuildStep],
+    outputs: i64,
+    names: i64,
+    errors: i64,
+}
+
+fn build_dag() -> BuildDag {
+    return BuildDag { steps: Vec[BuildStep].new(), outputs: svec_new(), names: svec_new(), errors: svec_new() }
+}
+
+fn build_dag_step(graph: BuildDag, index: i64) -> BuildStep {
+    return graph.steps.get(index) orelse BuildStep { name: "", kind: "", cwd: "", args: svec_new(), env: svec_new(),
+        inputs: svec_new(), compile_source: "", outputs: svec_new(), dependencies: ivec_new(), side_effect: true }
+}
+
+fn build_step_new(name: String, kind: String, cwd: String, side_effect: bool) -> BuildStep {
+    return BuildStep { name: name, kind: kind, cwd: cwd, args: svec_new(), env: svec_new(),
+        inputs: svec_new(), compile_source: "", outputs: svec_new(), dependencies: ivec_new(), side_effect: side_effect }
+}
+
+fn build_step_depends(step: BuildStep, dependency: i64) {
+    let mut i = 0
+    while i < ivec_len(step.dependencies) {
+        if ivec_get(step.dependencies, i) == dependency { return }
+        i += 1
+    }
+    let _dependency = ivec_push(step.dependencies, dependency)
+}
+
+fn build_output_conflict(paths: i64, path: String) -> bool {
+    let mut i = 0
+    while i < svec_len(paths) {
+        let previous = svec_get(paths, i)
+        if !str_eq(build_relative(previous, path), "") || !str_eq(build_relative(path, previous), "") { return true }
+        i += 1
+    }
+    return false
+}
+
+fn build_steps_add(graph: BuildDag, step: BuildStep) -> i64 {
+    let id = svec_len(graph.names)
+    if str_eq(step.name, "") || build_string_index(graph.names, step.name) >= 0 {
+        let _error = svec_push(graph.errors, "invalid or duplicate build step " ++ step.name)
+        return -1
+    }
+    let paths = svec_new()
+    let mut i = 0
+    while i < svec_len(step.outputs) {
+        let path = svec_get(step.outputs, i)
+        let logical = build_normal_path(build_path(step.cwd, path))
+        if !build_workspace_name(path) || build_output_conflict(graph.outputs, logical) || build_output_conflict(paths, logical) {
+            let _error = svec_push(graph.errors, "invalid or conflicting step output " ++ path)
+            return -1
+        }
+        let _output = svec_push(paths, logical)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(paths) {
+        let _output = svec_push(graph.outputs, svec_get(paths, i))
+        i += 1
+    }
+    graph.steps.push(step)
+    let _name = svec_push(graph.names, step.name)
+    return id
+}
+
+fn build_plan_visit(graph: BuildDag, id: i64, states: i64, levels: i64, install: bool, depth: i64) -> String {
+    if id < 0 || id >= svec_len(graph.names) { return "invalid build dependency" }
+    if depth > 1024 { return "build graph exceeds dependency depth limit" }
+    let step = build_dag_step(graph, id)
+    if install && str_eq(step.kind, "update-source") { return "install cannot update source files" }
+    if ivec_get(states, id) == 2 && !install { return "" }
+    if ivec_get(states, id) == 1 { return "build dependency cycle at " ++ step.name }
+    ivec_set(states, id, 1)
+    let mut level = 0
+    let mut i = 0
+    while i < ivec_len(step.dependencies) {
+        let dep = ivec_get(step.dependencies, i)
+        let error = build_plan_visit(graph, dep, states, levels, install || str_eq(step.kind, "install"), depth + 1)
+        if !str_eq(error, "") { return error }
+        let required = ivec_get(levels, dep) + 1
+        if required > level { level = required }
+        i += 1
+    }
+    ivec_set(levels, id, level)
+    ivec_set(states, id, 2)
+    return ""
+}
+
+struct BuildPlan { order: i64, levels: i64, error: String }
+
+fn build_step_plan(graph: BuildDag, target: i64) -> BuildPlan {
+    let count = svec_len(graph.names)
+    let order = ivec_new()
+    let levels = build_int_buffer(count, -1)
+    if svec_len(graph.errors) > 0 { return BuildPlan { order: order, levels: levels, error: svec_get(graph.errors, 0) } }
+    let all = build_int_buffer(count, 0)
+    let mut i = 0
+    while i < count {
+        let error = build_plan_visit(graph, i, all, levels, false, 0)
+        if !str_eq(error, "") { return BuildPlan { order: order, levels: levels, error: error } }
+        i += 1
+    }
+    let reachable = build_int_buffer(count, 0)
+    let error = build_plan_visit(graph, target, reachable, levels, false, 0)
+    if !str_eq(error, "") { return BuildPlan { order: order, levels: levels, error: error } }
+    let mut layer = 0
+    while layer <= ivec_get(levels, target) {
+        i = 0
+        while i < count {
+            if ivec_get(reachable, i) == 2 && ivec_get(levels, i) == layer { let _id = ivec_push(order, i) }
+            i += 1
+        }
+        layer += 1
+    }
+    return BuildPlan { order: order, levels: levels, error: "" }
+}
+
+fn build_key_vector(out: i64, items: i64) {
+    build_option_frame(out, i64_text(svec_len(items)))
+    let mut i = 0
+    while i < svec_len(items) {
+        build_option_frame(out, svec_get(items, i))
+        i += 1
+    }
+}
+
+fn build_add_compile_input(inputs: i64, path: String) {
+    if build_string_index(inputs, path) < 0 { build_sorted_insert(inputs, path) }
+}
+
+fn build_add_package_inputs(inputs: i64, directories: i64, path: String) -> bool {
+    let mut dir = build_parent(path)
+    while !str_eq(dir, "") && build_string_index(directories, dir) < 0 {
+        let _seen = svec_push(directories, dir)
+        let names = build_strings("kovar.mod keel.mod kovar.lock keel.lock kovar.work keel.work", 32)
+        let mut i = 0
+        while i < svec_len(names) {
+            let candidate = build_path(dir, svec_get(names, i))
+            let kind = build_file_stat(candidate).kind
+            if kind == 1 { build_add_compile_input(inputs, candidate) }
+            else if kind != 0 { return false }
+            i += 1
+        }
+        let parent = build_parent(dir)
+        if str_eq(parent, dir) { break }
+        dir = parent
+    }
+    return true
+}
+
+fn build_compile_check_args(step: BuildStep) -> i64 {
+    let args = svec_new()
+    let _program = svec_push(args, svec_get(step.args, 0))
+    let _check = svec_push(args, "check")
+    let mut i = 2
+    while i < svec_len(step.args) {
+        let arg = svec_get(step.args, i)
+        if str_eq(arg, "-o") { i += 2; continue }
+        let _arg = svec_push(args, arg)
+        i += 1
+    }
+    return args
+}
+
+fn build_analysis_source_key(step: BuildStep, scratch: String, virtual_files: i64) -> String {
+    let temp = build_cache_temp(build_path(scratch, "action-sources"), 384)
+    if !str_eq(temp.error, "") { return "" }
+    let closed = unsafe { keel_host_close(temp.file) } == 0
+    let args = build_compile_check_args(step)
+    let _emit = svec_push(args, "--emit-analysis=" ++ temp.path)
+    let process = if closed { build_spawn(args, step.env, step.cwd, -1, -1, -1) } else { -1 }
+    let source = if process >= 0 && build_wait(process) == 0 { build_read_text_file(temp.path, 134217728) } else { "" }
+    let _removed = unsafe { keel_host_unlink(temp.path) }
+    let doc = build_parse_data(source, "compiler source analysis", true)
+    let d = doc.data
+    let sources = build_field(d, doc.root, "sources")
+    if !str_eq(doc.error, "") || !build_one_of(build_field_text(d, doc.root, "schema"), "keel.analysis.v1|kovar.analysis.v1") ||
+        build_kind(d, sources) != BUILD_DATA_ARRAY { return "" }
+    let rows = build_children(d, sources)
+    if ivec_len(rows) == 0 { return "" }
+    let covered = svec_new()
+    let out = buf_new()
+    let mut i = 0
+    while i < ivec_len(rows) {
+        let row = ivec_get(rows, i)
+        let path = build_field_text(d, row, "path")
+        let digest = build_field_text(d, row, "content_sha256")
+        if str_eq(path, "") || !build_hex_digest(digest, 64) { return "" }
+        let _file = svec_push(covered, path)
+        build_option_frame(out, path)
+        build_option_frame(out, digest)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(virtual_files) {
+        if build_string_index(covered, svec_get(virtual_files, i)) < 0 { return "" }
+        i += 1
+    }
+    return build_blake3_text(buf_as_str(out))
+}
+
+fn build_add_resolved_source(inputs: i64, path: String) -> bool {
+    if build_string_index(inputs, path) >= 0 { return true }
+    build_add_compile_input(inputs, path)
+    if build_ends(path, ".bmeta") {
+        let asset = str_slice(path, 0, str_len(path) - 6) ++ ".comptime"
+        let kind = build_file_stat(asset).kind
+        if kind == 1 { build_add_compile_input(inputs, asset) }
+        else if kind != 0 { return false }
+    }
+    return true
+}
+
+struct BuildCompileInputs { files: i64, resolution_key: String }
+
+// Syntax snapshots identify disk inputs cheaply. If the compiler supplied
+// sources through an overlay, hash the content it actually analyzed.
+fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs {
+    let invalid = BuildCompileInputs { files: 0, resolution_key: "" }
+    let args = build_compile_check_args(step)
+    let _syntax = svec_push(args, "--syntax-only")
+    let _snapshot = svec_push(args, "--emit-sema-json")
+    let data = build_tool_output(args, step.env, step.cwd, 67108864)
+    if data == 0 { return invalid }
+    let source = build_byte_text(data, 0, build_bytes_len(data))
+    build_bytes_drop(data)
+    let snapshot = build_parse_data(source, "compiler source snapshot", true)
+    if !str_eq(snapshot.error, "") { return invalid }
+    let d = snapshot.data
+    let files = build_field(d, snapshot.root, "files")
+    let diagnostics = build_field(d, snapshot.root, "diagnostics")
+    if build_kind(d, files) != BUILD_DATA_ARRAY || build_kind(d, diagnostics) != BUILD_DATA_ARRAY ||
+        ivec_len(build_children(d, diagnostics)) != 0 { return invalid }
+    let entries = build_children(d, files)
+    if ivec_len(entries) == 0 { return invalid }
+
+    let inputs = svec_new()
+    let directories = svec_new()
+    let virtual_files = svec_new()
+    let main = build_normal_path(unsafe { keel_path_realpath(build_path(step.cwd, step.compile_source)) })
+    if str_eq(main, "") || !build_add_package_inputs(inputs, directories, main) { return invalid }
+    let source_dir = build_parent(main)
+    let resolution = buf_new()
+    build_option_frame(resolution, i64_text(ivec_len(entries)))
+    let mut i = 0
+    while i < ivec_len(entries) {
+        let file = ivec_get(entries, i)
+        let display = build_field_text(d, file, "path")
+        if str_eq(display, "") { return invalid }
+        let path = build_normal_path(build_path(source_dir, display))
+        let kind = build_file_stat(path).kind
+        if !build_add_package_inputs(inputs, directories, path) { return invalid }
+        if kind == 0 {
+            let _virtual = svec_push(virtual_files, display)
+        } else if kind != 1 || !build_add_resolved_source(inputs, path) { return invalid }
+        let imports = build_field(d, file, "import_decls")
+        if build_kind(d, imports) != BUILD_DATA_ARRAY { return invalid }
+        let children = build_children(d, imports)
+        build_option_frame(resolution, path_relative(source_dir, path))
+        build_option_frame(resolution, i64_text(ivec_len(children)))
+        let mut j = 0
+        while j < ivec_len(children) {
+            let edge = ivec_get(children, j)
+            let name = build_field_text(d, edge, "path")
+            let resolved = build_field_text(d, edge, "resolved_path")
+            build_option_frame(resolution, name)
+            if str_eq(resolved, "") {
+                if !build_one_of(name, "std.io|std.build|std.meta") { return invalid }
+                build_option_frame(resolution, "")
+            } else {
+                let input = build_normal_path(resolved)
+                if !build_absolute(input) { return invalid }
+                let relative = path_relative(source_dir, input)
+                build_option_frame(resolution, relative)
+                let resolved_kind = build_file_stat(input).kind
+                if resolved_kind == 0 {
+                    let _virtual = svec_push(virtual_files, relative)
+                } else if resolved_kind != 1 || !build_add_package_inputs(inputs, directories, input) ||
+                    !build_add_resolved_source(inputs, input) { return invalid }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if build_string_index(inputs, main) < 0 { return invalid }
+    let virtual_key = if svec_len(virtual_files) > 0 { build_analysis_source_key(step, scratch, virtual_files) } else { "" }
+    if svec_len(virtual_files) > 0 && str_eq(virtual_key, "") { return invalid }
+    build_option_frame(resolution, virtual_key)
+    return BuildCompileInputs { files: inputs, resolution_key: build_blake3_text(buf_as_str(resolution)) }
+}
+
+fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: String, options_key: String, deps: i64, resolved: BuildCompileInputs) -> BuildWorkspaceHash {
+    let out = buf_new()
+    buf_push_str(out, "kovar.action.v2")
+    build_option_frame(out, toolchain)
+    build_option_frame(out, options_key)
+    build_option_frame(out, step.kind)
+    build_option_frame(out, build_relative(workspace.zones.workspace, step.cwd))
+    build_key_vector(out, step.args)
+    build_key_vector(out, step.env)
+    build_key_vector(out, step.outputs)
+    let mut i = 0
+    while i < ivec_len(step.dependencies) {
+        build_option_frame(out, svec_get(deps, ivec_get(step.dependencies, i)))
+        i += 1
+    }
+    let inputs = svec_new()
+    i = 0
+    while i < svec_len(step.inputs) {
+        let path = build_normal_path(build_path(step.cwd, svec_get(step.inputs, i)))
+        build_add_compile_input(inputs, path)
+        i += 1
+    }
+    build_option_frame(out, resolved.resolution_key)
+    i = 0
+    while resolved.files != 0 && i < svec_len(resolved.files) {
+        build_add_compile_input(inputs, svec_get(resolved.files, i))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(inputs) {
+        let path = svec_get(inputs, i)
+        let result = build_workspace_hash(workspace, path)
+        if !str_eq(result.error, "") { return result }
+        let relative = build_relative(workspace.zones.workspace, path)
+        build_option_frame(out, if str_eq(relative, "") { path } else { relative })
+        build_option_frame(out, result.digest)
+        i += 1
+    }
+    return BuildWorkspaceHash { digest: build_blake3_text(buf_as_str(out)), error: "" }
+}
+
+fn build_cas_path(hot: String, digest: String) -> String {
+    return build_path(hot, "cas/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest)
+}
+
+fn build_action_path(hot: String, key: String) -> String {
+    return build_path(hot, "ac/" ++ str_slice(key, 0, 2) ++ "/" ++ key)
+}
+
+fn build_output_mode(step: BuildStep) -> u64 {
+    if str_eq(step.kind, "exe") || str_eq(step.kind, "test") || str_eq(step.kind, "install") { return 493 }
+    return 420
+}
+
+fn build_restore_action(step: BuildStep, workspace: BuildWorkspaceIndex, key: String) -> String {
+    let zones = workspace.zones
+    let path = build_action_path(zones.hot_exec, key)
+    let packs = workspace.packs
+    let mut record = build_read_text_file(path, 1048576)
+    if str_eq(record, "") {
+        let data = build_base_lookup(packs, build_relative(zones.hot_exec, path))
+        if data != 0 {
+            if build_bytes_len(data) <= 1048576 { record = build_byte_text(data, 0, build_bytes_len(data)) }
+            build_bytes_drop(data)
+        }
+    }
+    let rows = build_strings(record, 10)
+    let count = svec_len(step.outputs)
+    if svec_len(rows) != count + 1 || !str_eq(svec_get(rows, 0), "kovar.action.outputs.v1") { return "" }
+    let mut i = 0
+    while i < count {
+        let digest = svec_get(rows, i + 1)
+        if !build_hex_digest(digest, 64) { return "" }
+        let source = build_cas_path(zones.hot_exec, digest)
+        let mut data = build_read_file(source, BUILD_CACHE_MAX_FILE)
+        if data == 0 {
+            data = build_base_lookup(packs, build_relative(zones.hot_exec, source))
+            if data == 0 { return "" }
+            let valid = str_eq(build_blake3(data), digest)
+            let staged = if valid { build_publish_cas(source, data, digest) } else { "digest mismatch" }
+            build_bytes_drop(data)
+            if !str_eq(staged, "") { return "" }
+        } else {
+            let matches = str_eq(build_blake3(data), digest)
+            build_bytes_drop(data)
+            if !matches { return "" }
+        }
+        i += 1
+    }
+    i = 0
+    while i < count {
+        let digest = svec_get(rows, i + 1)
+        let output = build_path(step.cwd, svec_get(step.outputs, i))
+        let data = build_read_file(output, BUILD_CACHE_MAX_FILE)
+        let unchanged = data != 0 && str_eq(build_blake3(data), digest)
+        build_bytes_drop(data)
+        if !unchanged {
+            let copied = build_deliver_file(build_cas_path(zones.hot_exec, digest), output, build_output_mode(step))
+            if !str_eq(copied.error, "") { return "" }
+        }
+        i += 1
+    }
+    return build_blake3_text(record)
+}
+
+fn build_save_action(step: BuildStep, zones: BuildCacheZones, key: String, cacheable: bool) -> BuildWorkspaceHash {
+    let out = buf_new()
+    buf_push_str(out, "kovar.action.outputs.v1\n")
+    let mut published = cacheable
+    let mut i = 0
+    while i < svec_len(step.outputs) {
+        let output = build_path(step.cwd, svec_get(step.outputs, i))
+        let data = build_read_file(output, BUILD_CACHE_MAX_FILE)
+        if data == 0 { return BuildWorkspaceHash { digest: "", error: "missing build artifact " ++ output } }
+        let digest = build_blake3(data)
+        if published {
+            let destination = build_cas_path(zones.hot_exec, digest)
+            published = str_eq(build_publish_cas(destination, data, digest), "")
+        }
+        build_bytes_drop(data)
+        buf_push_str(out, digest ++ "\n")
+        i += 1
+    }
+    let record = buf_as_str(out)
+    if published {
+        let _published = build_publish_text(build_action_path(zones.hot_exec, key), record, false)
+    }
+    return BuildWorkspaceHash { digest: build_blake3_text(record), error: "" }
+}
+
+fn build_step_start(step: BuildStep) -> i64 {
+    let mut i = 0
+    while i < svec_len(step.outputs) {
+        let path = build_path(step.cwd, svec_get(step.outputs, i))
+        let parent = build_parent(path)
+        if !str_eq(parent, "") && unsafe { keel_host_mkdir_p(parent) } != 0 { return -1 }
+        i += 1
+    }
+    return build_spawn(step.args, step.env, step.cwd, -1, -1, -1)
+}
+
+pub struct BuildRun {
+    pub hits: i64,
+    pub misses: i64,
+    pub error: String,
+}
+
+fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceIndex, toolchain: String, options: BuildOptions) -> BuildRun {
+    let plan = build_step_plan(graph, target)
+    if !str_eq(plan.error, "") { return BuildRun { hits: 0, misses: 0, error: plan.error } }
+    if !str_eq(options.error, "") { return BuildRun { hits: 0, misses: 0, error: options.error } }
+    let deps = svec_new()
+    let mut i = 0
+    while i < svec_len(graph.names) { let _dep = svec_push(deps, ""); i += 1 }
+    let option_key = build_option_fingerprint(options)
+    let mut cursor = 0
+    let mut hits = 0
+    let mut misses = 0
+    let mut error = ""
+    while cursor < ivec_len(plan.order) && str_eq(error, "") {
+        let level = ivec_get(plan.levels, ivec_get(plan.order, cursor))
+        let children = ivec_new()
+        let ids = ivec_new()
+        let keys = svec_new()
+        while cursor < ivec_len(plan.order) && ivec_len(children) < options.jobs && str_eq(error, "") {
+            let id = ivec_get(plan.order, cursor)
+            if ivec_get(plan.levels, id) != level { break }
+            cursor += 1
+            let step = build_dag_step(graph, id)
+            let wants_cache = !step.side_effect && svec_len(step.outputs) != 0
+            let needs_resolution = wants_cache && !str_eq(step.compile_source, "")
+            let resolved = if needs_resolution { build_compile_inputs(step, workspace.zones.scratch) }
+                else { BuildCompileInputs { files: 0, resolution_key: "" } }
+            let key = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
+            if !str_eq(key.error, "") && !needs_resolution { error = key.error; break }
+            if str_eq(step.kind, "aggregate") {
+                svec_set(deps, id, key.digest)
+                continue
+            }
+            let cacheable = wants_cache && str_eq(key.error, "") && (!needs_resolution || resolved.files != 0)
+            let restored = if cacheable { build_restore_action(step, workspace, key.digest) } else { "" }
+            if !str_eq(restored, "") {
+                hits += 1
+                svec_set(deps, id, restored)
+                continue
+            }
+            let process = build_step_start(step)
+            if process < 0 {
+                error = build_host_error("cannot start build step " ++ step.name)
+                break
+            }
+            misses += 1
+            let _pid = ivec_push(children, process)
+            let _id = ivec_push(ids, id)
+            let _key = svec_push(keys, if cacheable { key.digest } else { "" })
+        }
+        i = 0
+        while i < ivec_len(children) {
+            let step_id = ivec_get(ids, i)
+            let step = build_dag_step(graph, step_id)
+            let exit_code = build_wait(ivec_get(children, i))
+            if exit_code != 0 {
+                if str_eq(error, "") { error = "build step " ++ step.name ++ " exited with status " ++ i64_text(exit_code) }
+            } else {
+                let key = svec_get(keys, i)
+                let mut cacheable = !str_eq(key, "")
+                if cacheable && !str_eq(step.compile_source, "") {
+                    // A new import candidate can change resolution without modifying any old input.
+                    let resolved = build_compile_inputs(step, workspace.zones.scratch)
+                    cacheable = resolved.files != 0
+                    if cacheable {
+                        let current = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
+                        cacheable = str_eq(current.error, "") && str_eq(current.digest, key)
+                    }
+                }
+                let saved = build_save_action(step, workspace.zones, key, cacheable)
+                if str_eq(error, "") { error = saved.error }
+                svec_set(deps, step_id, saved.digest)
+            }
+            i += 1
+        }
+    }
+    let _saved = build_save_workspace_index(workspace)
+    return BuildRun { hits: hits, misses: misses, error: error }
+}
+
+fn build_default_step(graph: BuildDag, compiler: String, root: String, source: String, name: String, kind: String,
+    target: String) -> i64 {
+    let mut step = build_step_new(name, kind, root, false)
+    step.compile_source = source
+    let _compiler = svec_push(step.args, compiler)
+    let _command = svec_push(step.args, if str_eq(kind, "test") { "test" } else { "build" })
+    let _source = svec_push(step.args, source)
+    let _target = svec_push(step.args, "--target=" ++ target)
+    let _input = svec_push(step.inputs, source)
+    if !str_eq(kind, "test") {
+        let output = "kovar-out/" ++ name
+        let _outarg = svec_push(step.args, "-o")
+        let _path = svec_push(step.args, output)
+        let _output = svec_push(step.outputs, output)
+    }
+    return build_steps_add(graph, step)
+}
+
+pub struct BuildProjectPlan {
+    graph: BuildDag,
+    target: i64,
+    pub error: String,
+}
+
+fn build_plan_default(root: String, compiler: String, options: BuildOptions, command: String) -> BuildProjectPlan {
+    let graph = build_dag()
+    let triple = options.target.triple
+    if str_eq(command, "test") {
+        let all = build_step_new("test", "aggregate", root, true)
+        let files = build_read_directory(build_path(root, "tests"))
+        let mut i = 0
+        while i < svec_len(files.names) {
+            let name = svec_get(files.names, i)
+            if (build_ends(name, "_test.kova") || build_ends(name, "_test.keel")) &&
+                build_file_stat(build_path(root, "tests/" ++ name)).kind == 1 {
+                let id = build_default_step(graph, compiler, root, "tests/" ++ name, name, "test", triple)
+                build_step_depends(all, id)
+            }
+            i += 1
+        }
+        let id = build_steps_add(graph, all)
+        return BuildProjectPlan { graph: graph, target: id, error: "" }
+    }
+    let main = build_source_path(root, "src/main")
+    let lib = build_source_path(root, "src/lib")
+    let mut kind = "exe"
+    let mut source = main
+    if build_file_stat(main).kind != 1 {
+        kind = "lib"
+        source = lib
+    }
+    if build_file_stat(source).kind != 1 {
+        return BuildProjectPlan { graph: graph, target: -1, error: "no src/main.kova or src/lib.kova at " ++ root }
+    }
+    let doc = build_read_manifest(root, "mod")
+    if !str_eq(doc.error, "") { return BuildProjectPlan { graph: graph, target: -1, error: doc.error } }
+    let name = build_field_text(doc.data, doc.root, "name")
+    let target = build_default_step(graph, compiler, root, build_relative(root, source), name, kind, triple)
+    return BuildProjectPlan { graph: graph, target: target, error: "" }
+}
+
+struct BuildScriptArguments {
+    strings: i64,
+    words: i64,
+    next: i64,
+    error: String,
+}
+
+fn build_script_arguments(script: BuildScriptTokens, first: i64) -> BuildScriptArguments {
+    let strings = svec_new()
+    let words = svec_new()
+    let kinds = script.kinds
+    let tokens = script.tokens
+    let mut pos = first
+    let mut depth = 1
+    while pos < svec_len(tokens) && depth > 0 {
+        let kind = ivec_get(kinds, pos)
+        let token = svec_get(tokens, pos)
+        if kind == 34 { let _string = svec_push(strings, token) }
+        else if kind == 0 { let _word = svec_push(words, token) }
+        else if kind == 40 { depth += 1 }
+        else if kind == 41 { depth -= 1 }
+        pos += 1
+    }
+    return BuildScriptArguments { strings: strings, words: words, next: pos,
+        error: if depth == 0 { "" } else { "unterminated build call" } }
+}
+
+fn build_script_binding(script: BuildScriptTokens, receiver: i64) -> String {
+    if receiver < 3 || ivec_get(script.kinds, receiver - 1) != 61 { return "" }
+    let mut name = receiver - 2
+    if receiver >= 5 && ivec_get(script.kinds, receiver - 3) == 58 { name -= 2 }
+    let mut declaration = name - 1
+    if declaration >= 0 && str_eq(svec_get(script.tokens, declaration), "mut") { declaration -= 1 }
+    if declaration >= 0 && str_eq(svec_get(script.tokens, declaration), "let") {
+        return svec_get(script.tokens, name)
+    }
+    return ""
+}
+
+struct BuildScriptValues {
+    builder: String,
+    target: String,
+    host: String,
+    names: i64,
+    kinds: i64,
+    values: i64,
+}
+
+struct BuildScriptValue { kind: String, text: String }
+
+fn build_script_builder(script: BuildScriptTokens) -> String {
+    let tokens = script.tokens
+    let mut i = 0
+    while i + 3 < svec_len(tokens) {
+        if str_eq(svec_get(tokens, i), "fn") && str_eq(svec_get(tokens, i + 1), "build") &&
+            ivec_get(script.kinds, i + 2) == 40 {
+            i += 3
+            while build_one_of(svec_get(tokens, i), "own|mut") { i += 1 }
+            return svec_get(tokens, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_script_value(script: BuildScriptTokens, values: BuildScriptValues, start: i64, end: i64) -> BuildScriptValue {
+    let tokens = script.tokens
+    let kinds = script.kinds
+    let invalid = BuildScriptValue { kind: "", text: "" }
+    if end <= start { return invalid }
+    let text = svec_get(tokens, start)
+    if end == start + 1 {
+        if ivec_get(kinds, start) == 34 { return BuildScriptValue { kind: "string", text: text } }
+        if ivec_get(kinds, start) != 0 { return invalid }
+        let binding = build_string_index(values.names, text)
+        if binding >= 0 {
+            return BuildScriptValue { kind: svec_get(values.kinds, binding), text: svec_get(values.values, binding) }
+        }
+    } else if str_eq(text, values.builder) && ivec_get(kinds, start + 1) == 46 {
+        let member = svec_get(tokens, start + 2)
+        if end == start + 3 && str_eq(member, "host") { return BuildScriptValue { kind: "target", text: values.host } }
+        if end < start + 5 || ivec_get(kinds, start + 3) != 40 || ivec_get(kinds, end - 1) != 41 { return invalid }
+        if end == start + 5 && str_eq(member, "standard_target") {
+            return BuildScriptValue { kind: "target", text: values.target }
+        }
+        if str_eq(member, "path") {
+            let mut arg = start + 4
+            if end == start + 8 && ivec_get(kinds, arg) == 0 && ivec_get(kinds, arg + 1) == 58 { arg += 2 }
+            if arg + 2 == end && ivec_get(kinds, arg) == 34 {
+                let path = svec_get(tokens, arg)
+                if build_manifest_path(path, false, false) {
+                    return BuildScriptValue { kind: "path", text: build_normal_path(path) }
+                }
+            }
+        }
+    }
+    return invalid
+}
+
+struct BuildScriptArtifact { name: String, path: String, target: String, error: String }
+
+fn build_script_artifact(script: BuildScriptTokens, values: BuildScriptValues, start: i64, end: i64) -> BuildScriptArtifact {
+    let mut name = ""
+    let mut path = ""
+    let mut target = ""
+    let mut error = ""
+    let mut cursor = start
+    while cursor < end && str_eq(error, "") {
+        let mut next = cursor
+        let mut depth = 0
+        while next < end {
+            let kind = ivec_get(script.kinds, next)
+            if kind == 44 && depth == 0 { break }
+            if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+            if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+            next += 1
+        }
+        let mut label = ""
+        if cursor + 2 < next && ivec_get(script.kinds, cursor) == 0 && ivec_get(script.kinds, cursor + 1) == 58 {
+            label = svec_get(script.tokens, cursor)
+            cursor += 2
+        }
+        let value = build_script_value(script, values, cursor, next)
+        if str_eq(value.kind, "string") && str_eq(name, "") && build_one_of(label, "|name") {
+            name = value.text
+        } else if build_one_of(value.kind, "string|path") && str_eq(path, "") && build_one_of(label, "|root") {
+            path = value.text
+        } else if str_eq(value.kind, "target") && str_eq(target, "") && build_one_of(label, "|target") {
+            target = value.text
+        } else {
+            error = "BuildEvalDomain: invalid artifact argument"
+        }
+        cursor = next + 1
+    }
+    if str_eq(error, "") && (!build_package_name(name) || !build_workspace_name(path)) {
+        error = "BuildEvalDomain: build artifacts require a name and workspace path"
+    }
+    return BuildScriptArtifact { name: name, path: path, target: if str_eq(target, "") { values.target } else { target }, error: error }
+}
+
+fn build_plan_script(root: String, compiler: String, options: BuildOptions, host: String) -> BuildProjectPlan {
+    let path = build_project_file(root, "script")
+    let graph = build_dag()
+    let script = build_validate_script(build_read_text_file(path, 16777216), path)
+    let mut error = script.error
+    let mut target = -1
+    let bindings = svec_new()
+    let binding_steps = ivec_new()
+    let values = BuildScriptValues { builder: build_script_builder(script), target: options.target.triple, host: host,
+        names: svec_new(), kinds: svec_new(), values: svec_new() }
+    let install = build_step_new("install", "aggregate", root, true)
+    let mut i = 0
+    while i < svec_len(script.tokens) && str_eq(error, "") {
+        let token = svec_get(script.tokens, i)
+        if ivec_get(script.kinds, i) == 0 && build_one_of(token, "if|else|match|for|while") {
+            error = "BuildEvalDomain: unsupported computed build expression " ++ token
+        }
+        if i + 3 < svec_len(script.tokens) && ivec_get(script.kinds, i) == 0 &&
+            ivec_get(script.kinds, i + 1) == 46 && ivec_get(script.kinds, i + 2) == 0 && ivec_get(script.kinds, i + 3) == 40 {
+            let method = svec_get(script.tokens, i + 2)
+            let args = build_script_arguments(script, i + 4)
+            error = args.error
+            let mut id = -1
+            let bound = build_string_index(bindings, token)
+            if str_eq(token, values.builder) && build_one_of(method, "path|standard_target") {
+                let value = build_script_value(script, values, i, args.next)
+                let binding = build_script_binding(script, i)
+                if str_eq(value.kind, "") {
+                    error = "BuildEvalDomain: invalid " ++ method ++ " expression"
+                } else if !str_eq(binding, "") {
+                    if build_string_index(values.names, binding) >= 0 || build_string_index(bindings, binding) >= 0 {
+                        error = "duplicate build binding " ++ binding
+                    } else {
+                        let _name = svec_push(values.names, binding)
+                        let _kind = svec_push(values.kinds, value.kind)
+                        let _value = svec_push(values.values, value.text)
+                    }
+                }
+            } else if build_one_of(method, "add_exe|add_lib|add_test|add_benchmark") {
+                let artifact = build_script_artifact(script, values, i + 4, args.next - 1)
+                error = artifact.error
+                if str_eq(error, "") {
+                    let kind = if str_eq(method, "add_exe") { "exe" } else if str_eq(method, "add_lib") { "lib" }
+                        else if str_eq(method, "add_test") { "test" } else { "bench" }
+                    id = build_default_step(graph, compiler, root, artifact.path, artifact.name, kind, artifact.target)
+                    if target < 0 { target = id }
+                }
+            } else if str_eq(method, "step") && svec_len(args.strings) > 0 {
+                id = build_steps_add(graph, build_step_new(svec_get(args.strings, 0), "aggregate", root, true))
+            } else if str_eq(method, "install_artifact") || (str_eq(method, "depend_on") && bound >= 0) {
+                let dependency = build_string_index(bindings, svec_get(args.words, 0))
+                if dependency < 0 { error = "BuildEvalDomain: unknown artifact dependency" }
+                else {
+                    let consumer = if str_eq(method, "install_artifact") { install }
+                        else { build_dag_step(graph, ivec_get(binding_steps, bound)) }
+                    build_step_depends(consumer, ivec_get(binding_steps, dependency))
+                }
+            } else if str_eq(method, "add_arg") && bound >= 0 && svec_len(args.strings) == 1 {
+                let step = build_dag_step(graph, ivec_get(binding_steps, bound))
+                let _arg = svec_push(step.args, svec_get(args.strings, 0))
+            } else {
+                error = "BuildEvalDomain: unsupported build operation " ++ method
+            }
+            if id >= 0 {
+                let binding = build_script_binding(script, i)
+                if !str_eq(binding, "") {
+                    if build_string_index(bindings, binding) >= 0 || build_string_index(values.names, binding) >= 0 {
+                        error = "duplicate build binding " ++ binding
+                    }
+                    else {
+                        let _binding = svec_push(bindings, binding)
+                        let _id = ivec_push(binding_steps, id)
+                    }
+                }
+            }
+            i = args.next
+        } else { i += 1 }
+    }
+    if str_eq(error, "") && ivec_len(install.dependencies) > 0 { target = build_steps_add(graph, install) }
+    if str_eq(error, "") && svec_len(graph.errors) > 0 { error = svec_get(graph.errors, 0) }
+    if str_eq(error, "") && target < 0 { error = "build script declares no target" }
+    return BuildProjectPlan { graph: graph, target: target, error: error }
+}
+
+pub fn build_plan_project(root: String, compiler: String, options: BuildOptions, host: String, command: String) -> BuildProjectPlan {
+    let canonical = build_normal_path(unsafe { keel_path_realpath(root) })
+    let workspace = if str_eq(canonical, "") { root } else { canonical }
+    if build_file_stat(build_project_file(workspace, "script")).kind != 0 {
+        return build_plan_script(workspace, compiler, options, host)
+    }
+    return build_plan_default(workspace, compiler, options, command)
+}
+
+pub fn build_execute_project(plan: BuildProjectPlan, zones: BuildCacheZones, toolchain: String, options: BuildOptions) -> BuildRun {
+    if !str_eq(plan.error, "") { return BuildRun { hits: 0, misses: 0, error: plan.error } }
+    if !str_eq(zones.error, "") { return BuildRun { hits: 0, misses: 0, error: zones.error } }
+    let workspace = build_virtual_workspace(zones)
+    let result = build_execute_dag(plan.graph, plan.target, workspace, toolchain, options)
+    build_close_workspace(workspace)
+    return result
+}

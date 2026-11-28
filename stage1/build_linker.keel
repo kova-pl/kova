@@ -1,0 +1,693 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_virtual_workspace
+import build_step_dag
+
+// Bridge spelling for the Kovar lld ABI. The flavor and argv layout are
+// shared with kovar_lld_link after the shim's symbol rename.
+extern "c" fn keel_lld_link(flavor: i32, argc: i32, argv: *u8, diagnostic: *mut u8, capacity: u64) -> i64
+
+@cfg(target_os: "linux")
+extern "c" fn mkdir(path: String, mode: u32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn mkdir(path: String, mode: u16) -> i32
+@cfg(target_os: "linux")
+extern "c" fn flock(file: i32, operation: i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn flock(file: i32, operation: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn renameat2(from_dir: i32, from: String, to_dir: i32, to: String, flags: u32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn renamex_np(from: String, to: String, flags: u32) -> i32
+@cfg(target_os: "windows")
+extern "c" fn CreateDirectoryW(path: *u8, attributes: i64) -> i32
+@cfg(target_os: "windows")
+extern "c" fn CreateMutexW(attributes: i64, owner: i32, name: *u8) -> i64
+@cfg(target_os: "windows")
+extern "c" fn WaitForSingleObject(handle: i64, milliseconds: u32) -> u32
+@cfg(target_os: "windows")
+extern "c" fn ReleaseMutex(handle: i64) -> i32
+
+pub struct BuildLinkConfig {
+    pub options: BuildOptions,
+    pub objects: i64,
+    pub libraries: i64,
+    pub runtime_dirs: i64,
+    pub rpaths: i64,
+    pub library_dirs: i64,
+    pub output: String,
+    pub sdk: String,
+    pub minimum_os: String,
+    pub install_name: String,
+    pub shared: bool,
+    pub merge_archives: bool,
+    pub self_link: bool,
+    pub debug_crt: bool,
+    pub libdl: bool,
+    pub wasm_debug: bool,
+    pub wasm_trace: bool,
+    pub wasm_exports: bool,
+    pub bridge_abi: bool,
+}
+
+pub struct BuildLinkRecipe {
+    pub flavor: i64,
+    pub args: i64,
+    pub output: String,
+    pub sidecar: String,
+    pub error: String,
+}
+
+fn build_link_add(args: i64, values: i64) {
+    let mut i = 0
+    while i < svec_len(values) {
+        let _arg = svec_push(args, svec_get(values, i))
+        i += 1
+    }
+}
+
+fn build_link_flags(args: i64, values: String) { build_link_add(args, build_strings(values, 32)) }
+
+fn build_link_pair(args: i64, option: String, value: String) {
+    let _option = svec_push(args, option)
+    let _value = svec_push(args, value)
+}
+
+fn build_link_optional(args: i64, arg: String) {
+    if !str_eq(arg, "") { let _arg = svec_push(args, arg) }
+}
+
+fn build_link_filename(path: String) -> String {
+    let normalized = build_normal_path(path)
+    let parent = build_parent(normalized)
+    if str_eq(parent, "") { return normalized }
+    if build_ends(parent, "/") { return build_tail(normalized, str_len(parent)) }
+    return build_tail(normalized, str_len(parent) + 1)
+}
+
+fn build_link_exists(path: String, directory: bool) -> bool {
+    let info = build_file_stat(path)
+    if info.kind == 3 {
+        let real = unsafe { keel_path_realpath(path) }
+        if str_eq(real, "") { return false }
+        let resolved = build_file_stat(real)
+        return resolved.kind == if directory { 2 } else { 1 }
+    }
+    return info.kind == if directory { 2 } else { 1 }
+}
+
+fn build_link_first(root: String, paths: String, directory: bool) -> String {
+    let entries = build_strings(paths, 124)
+    let mut i = 0
+    while i < svec_len(entries) {
+        let entry = svec_get(entries, i)
+        let relative = if str_starts_with(entry, "/") { build_tail(entry, 1) } else { entry }
+        let path = build_path(root, relative)
+        if build_link_exists(path, directory) { return path }
+        i += 1
+    }
+    return ""
+}
+
+fn build_runtime_find(dirs: i64, filename: String, bridge: String) -> String {
+    let mut pass = 0
+    while pass < 2 {
+        let search = if pass == 0 { filename } else { bridge }
+        if str_eq(search, "") { break }
+        let mut i = 0
+        while i < svec_len(dirs) {
+            let path = build_path(svec_get(dirs, i), search)
+            if build_link_exists(path, false) { return path }
+            i += 1
+        }
+        pass += 1
+    }
+    return ""
+}
+
+fn build_link_flavor(target: BuildTarget) -> i64 {
+    if build_wasm_target(target) { return 4 }
+    if build_one_of(target.os, "windows|win32") { return 3 }
+    if build_one_of(target.os, "darwin|macos") || str_starts_with(target.os, "macosx") ||
+        str_starts_with(target.os, "darwin") { return 2 }
+    if build_one_of(target.os, "linux|freebsd") { return 1 }
+    return -1
+}
+
+fn build_coff_import_library(shared: String) -> String {
+    let dirs = svec_new()
+    let _dir = svec_push(dirs, build_parent(shared))
+    let library = build_runtime_find(dirs, "kovar_rt_shared.lib", "keel_rt_shared.lib")
+    if !str_eq(library, "") { return library }
+    return build_runtime_find(dirs, "libkovar_rt_shared.dll.a", "libkeel_rt_shared.dll.a")
+}
+
+fn build_shared_runtime(config: BuildLinkConfig, flavor: i64) -> String {
+    let suffix = if flavor == 2 { ".dylib" } else if flavor == 3 { ".dll" } else { ".so" }
+    if flavor == 3 {
+        let dll = build_runtime_find(config.runtime_dirs, "kovar_rt_shared.dll", "keel_rt_shared.dll")
+        if !str_eq(dll, "") && !str_eq(build_coff_import_library(dll), "") { return dll }
+    }
+    let shared = build_runtime_find(config.runtime_dirs, "libkovar_rt_shared" ++ suffix, "libkeel_rt_shared" ++ suffix)
+    if flavor == 3 && !str_eq(shared, "") && str_eq(build_coff_import_library(shared), "") { return "" }
+    return shared
+}
+
+fn build_link_runtime(config: BuildLinkConfig, flavor: i64, shared: String) -> i64 {
+    let dirs = config.runtime_dirs
+    let result = svec_new()
+    if !str_eq(shared, "") {
+        let mut path = shared
+        if flavor == 3 { path = build_coff_import_library(shared) }
+        build_link_optional(result, path)
+    } else {
+        build_link_optional(result, build_runtime_find(dirs, "libkovar_rt.a", "libkeel_rt.a"))
+    }
+    build_link_optional(result, build_runtime_find(dirs, "libkovar_rt_crypto.a", "libkeel_crypto_rt.a"))
+    return result
+}
+
+fn build_link_rpaths(config: BuildLinkConfig, shared: String, flavor: i64) -> i64 {
+    let out = svec_new()
+    if !str_eq(shared, "") {
+        if flavor == 1 { let _origin = svec_push(out, "$ORIGIN") }
+        if flavor == 2 { let _origin = svec_push(out, "@loader_path") }
+        let _runtime = svec_push(out, build_parent(shared))
+        let mut i = 0
+        while i < svec_len(config.library_dirs) {
+            let path = svec_get(config.library_dirs, i)
+            if !str_eq(path, "") && build_string_index(out, path) < 0 { let _path = svec_push(out, path) }
+            i += 1
+        }
+        i = 0
+        while i < svec_len(config.libraries) {
+            let library = svec_get(config.libraries, i)
+            let extension = build_link_filename(library)
+            let path = build_parent(library)
+            if !str_eq(path, "") && (build_ends(extension, ".dylib") || build_ends(extension, ".so") ||
+                build_contains(extension, ".so.") || build_ends(extension, ".lib")) &&
+                build_string_index(out, path) < 0 && build_link_exists(library, false) { let _path = svec_push(out, path) }
+            i += 1
+        }
+    }
+    let mut i = 0
+    while i < svec_len(config.rpaths) {
+        let path = svec_get(config.rpaths, i)
+        if !str_eq(path, "") && build_string_index(out, path) < 0 { let _path = svec_push(out, path) }
+        i += 1
+    }
+    return out
+}
+
+fn build_link_objects(args: i64, config: BuildLinkConfig, flavor: i64) {
+    let merge = config.shared && config.merge_archives
+    if merge && flavor == 1 { let _flag = svec_push(args, "--whole-archive") }
+    let mut i = 0
+    while i < svec_len(config.objects) {
+        let object = svec_get(config.objects, i)
+        if merge && flavor == 2 { build_link_pair(args, "-force_load", object) }
+        else if merge && flavor == 3 { let _object = svec_push(args, "/WHOLEARCHIVE:" ++ object) }
+        else { let _object = svec_push(args, object) }
+        i += 1
+    }
+    if merge && flavor == 1 { let _flag = svec_push(args, "--no-whole-archive") }
+}
+
+fn build_link_extra(args: i64, config: BuildLinkConfig, native_lld: bool) {
+    let mut i = 0
+    while i < svec_len(config.libraries) {
+        let library = svec_get(config.libraries, i)
+        if native_lld && str_starts_with(library, "-Wl,-rpath,") { build_link_pair(args, "-rpath", build_tail(library, 11)) }
+        else { let _library = svec_push(args, library) }
+        i += 1
+    }
+}
+
+fn build_link_rpath_flags(args: i64, paths: i64, mold: bool) {
+    let mut i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        if mold { let _path = svec_push(args, "-Wl,-rpath," ++ path) }
+        else { build_link_pair(args, "-rpath", path) }
+        i += 1
+    }
+}
+
+fn build_linux_library(root: String, arch: String, name: String) -> String {
+    let dirs = build_strings("usr/lib/" ++ arch ++ "-linux-gnu|usr/lib64|usr/lib", 124)
+    let mut i = 0
+    while i < svec_len(dirs) {
+        let path = build_path(root, build_path(svec_get(dirs, i), name))
+        if build_link_exists(path, str_eq(name, "")) { return path }
+        i += 1
+    }
+    return ""
+}
+
+fn build_linux_libgcc(root: String, arch: String) -> String {
+    return build_link_first(root, "usr/lib/" ++ arch ++ "-linux-gnu/libgcc_s.so.1|lib/" ++ arch ++
+        "-linux-gnu/libgcc_s.so.1|usr/lib64/libgcc_s.so.1|lib64/libgcc_s.so.1|usr/lib/libgcc_s.so.1", false)
+}
+
+fn build_link_elf(config: BuildLinkConfig, runtime: i64, rpaths: i64, compact: String) -> i64 {
+    let args = svec_new()
+    let root = if str_eq(config.sdk, "") { "/" } else { config.sdk }
+    let target = config.options.target
+    let arch = if str_eq(target.arch, "arm64") { "aarch64" } else { target.arch }
+    let release_symbols = config.options.release && str_eq(config.options.release_symbols, "line-tables")
+    if str_eq(config.options.linker, "mold") {
+        let clang = build_env("KOVAR_CLANG")
+        let _driver = svec_push(args, if str_eq(clang, "") { "clang" } else { clang })
+        build_link_flags(args, "-fuse-ld=mold -pie -Wl,--gc-sections")
+        build_link_optional(args, if str_eq(config.sdk, "") { "" } else { "--sysroot=" ++ config.sdk })
+        if release_symbols { let _id = svec_push(args, "-Wl,--build-id=sha1") }
+        build_link_pair(args, "-o", config.output)
+        build_link_objects(args, config, 0)
+        build_link_optional(args, compact)
+        build_link_extra(args, config, false)
+        build_link_add(args, runtime)
+        build_link_rpath_flags(args, rpaths, true)
+        build_link_flags(args, "-pthread -ldl -lm")
+        return args
+    }
+    let _driver = svec_push(args, "ld.lld")
+    let _kind = svec_push(args, if config.shared { "-shared" } else { "-pie" })
+    build_link_flags(args, "--eh-frame-hdr --gc-sections")
+    if !str_eq(config.sdk, "") { let _root = svec_push(args, "--sysroot=" ++ root) }
+    if config.shared {
+        if !config.merge_archives { let _exclude = svec_push(args, "--exclude-libs=ALL") }
+        build_link_pair(args, "-soname", if str_eq(config.install_name, "") { build_link_filename(config.output) } else { config.install_name })
+    } else {
+        if release_symbols { let _id = svec_push(args, "--build-id=sha1") }
+        let paths = if str_eq(arch, "aarch64") { "lib/ld-linux-aarch64.so.1|lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" }
+            else { "lib64/ld-linux-x86-64.so.2|lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" }
+        let loader = build_link_first(root, paths, false)
+        if !str_eq(loader, "") {
+            let relative = build_relative(root, loader)
+            build_link_pair(args, "-dynamic-linker", "/" ++ relative)
+        }
+    }
+    build_link_pair(args, "-o", config.output)
+    if !config.shared { build_link_optional(args, build_linux_library(root, arch, "Scrt1.o")) }
+    build_link_optional(args, build_linux_library(root, arch, "crti.o"))
+    build_link_objects(args, config, 1)
+    build_link_optional(args, compact)
+    build_link_extra(args, config, true)
+    if config.shared {
+        build_link_rpath_flags(args, rpaths, false)
+        if config.merge_archives { build_link_pair(args, "-z", "defs") }
+    }
+    build_link_add(args, runtime)
+    if !config.shared { build_link_rpath_flags(args, rpaths, false) }
+    let libdir = build_linux_library(root, arch, "")
+    if !str_eq(libdir, "") { let _libdir = svec_push(args, "-L" ++ libdir) }
+    if config.shared { let _pthread = svec_push(args, "-lpthread") }
+    if config.libdl { let _libdl = svec_push(args, "-ldl") }
+    if !config.shared { let _as_needed = svec_push(args, "--as-needed") }
+    build_link_flags(args, "-lm -lc")
+    if !config.shared {
+        let gcc = build_linux_libgcc(root, arch)
+        if !str_eq(gcc, "") { build_link_pair(args, "--as-needed", gcc) }
+    }
+    build_link_optional(args, build_linux_library(root, arch, "crtn.o"))
+    return args
+}
+
+fn build_link_macho(config: BuildLinkConfig, runtime: i64, rpaths: i64, compact: String) -> i64 {
+    let args = build_strings("ld64.lld", 32)
+    if config.shared { let _kind = svec_push(args, "-dylib") }
+    let arch = config.options.target.arch
+    build_link_pair(args, "-arch", if build_one_of(arch, "arm64|aarch64") { "arm64" } else { arch })
+    let minimum = if str_eq(config.minimum_os, "") { "11.0" } else { config.minimum_os }
+    build_link_pair(args, "-platform_version", "macos")
+    let _min = svec_push(args, minimum)
+    let _sdk_version = svec_push(args, minimum)
+    let mut sdk = config.sdk
+    if str_eq(sdk, "") { sdk = build_env("KOVAR_MACOS_SDK_PATH") }
+    if str_eq(sdk, "") {
+        sdk = build_link_first("/", "Library/Developer/CommandLineTools/SDKs/MacOSX.sdk|Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", true)
+    }
+    if !str_eq(sdk, "") { build_link_pair(args, "-syslibroot", sdk) }
+    if config.shared {
+        let name = if str_eq(config.install_name, "") { build_link_filename(config.output) } else { config.install_name }
+        build_link_pair(args, "-install_name", if str_starts_with(name, "@") { name } else { "@rpath/" ++ name })
+    }
+    let _dead_strip = svec_push(args, "-dead_strip")
+    build_link_pair(args, "-o", config.output)
+    build_link_objects(args, config, 2)
+    build_link_optional(args, compact)
+    build_link_extra(args, config, true)
+    build_link_add(args, runtime)
+    build_link_rpath_flags(args, rpaths, false)
+    let _system = svec_push(args, "-lSystem")
+    return args
+}
+
+fn build_link_coff(config: BuildLinkConfig, runtime: i64, compact: String) -> i64 {
+    let args = build_strings("lld-link /nologo", 32)
+    let arch = config.options.target.arch
+    let machine = if build_one_of(arch, "aarch64|arm64") { "arm64" } else if str_eq(arch, "i686") { "x86" } else { "x64" }
+    let _machine = svec_push(args, "/machine:" ++ machine)
+    let _kind = svec_push(args, if config.shared { "/DLL" } else { "/subsystem:console" })
+    let _gc = svec_push(args, "/OPT:REF")
+    let _out = svec_push(args, "/out:" ++ config.output)
+    let dirs = build_strings(build_env("LIB"), 59)
+    build_link_add(dirs, config.library_dirs)
+    let mut i = 0
+    while i < svec_len(dirs) {
+        let directory = svec_get(dirs, i)
+        if !str_eq(directory, "") { let _search = svec_push(args, "/libpath:" ++ directory) }
+        i += 1
+    }
+    build_link_objects(args, config, 3)
+    build_link_optional(args, compact)
+    build_link_extra(args, config, false)
+    build_link_add(args, runtime)
+    if config.debug_crt { build_link_flags(args, "msvcrtd.lib vcruntimed.lib ucrtd.lib") }
+    else { build_link_flags(args, "msvcrt.lib vcruntime.lib ucrt.lib") }
+    build_link_flags(args, "legacy_stdio_definitions.lib kernel32.lib ws2_32.lib")
+    return args
+}
+
+fn build_wasm_keep(args: i64, name: String) {
+    let _undefined = svec_push(args, "--undefined=" ++ name)
+    let _export = svec_push(args, "--export=" ++ name)
+}
+
+fn build_link_wasm(config: BuildLinkConfig) -> i64 {
+    let target = config.options.target
+    let args = build_strings("wasm-ld -m " ++ target.arch, 32)
+    let abi = if config.bridge_abi { "keel" } else { "kovar" }
+    if config.shared { build_link_flags(args, "--experimental-pic -shared --allow-undefined --gc-sections") }
+    else {
+        build_link_flags(args, "--no-entry --gc-sections")
+        let _main = svec_push(args, "--export-if-defined=" ++ abi ++ "_fn_main")
+        if config.wasm_trace {
+            build_wasm_keep(args, abi ++ "_wasm_trace_reset")
+            build_wasm_keep(args, abi ++ "_wasm_trace_overflowed")
+        }
+        if config.wasm_exports {
+            build_wasm_keep(args, abi ++ "_wasm_wake")
+            build_wasm_keep(args, abi ++ "_wasm_step")
+            build_wasm_keep(args, abi ++ "_wasm_alloc_bytes")
+            build_wasm_keep(args, abi ++ "_wasm_free_bytes")
+            let _kind = svec_push(args, "--export-if-defined=" ++ abi ++ "_wasm_last_trap_kind")
+            let _message = svec_push(args, "--export-if-defined=" ++ abi ++ "_wasm_last_trap_message")
+        }
+    }
+    if !config.wasm_debug && (config.shared || config.options.opt > 0) {
+        let _strip = svec_push(args, "--strip-all")
+        if config.wasm_trace { let _names = svec_push(args, "--keep-section=name") }
+    }
+    build_link_pair(args, "-o", config.output)
+    build_link_add(args, config.objects)
+    build_link_add(args, config.libraries)
+    return args
+}
+
+fn build_link_input_error(inputs: i64, dynamic: bool) -> String {
+    let mut i = 0
+    while i < svec_len(inputs) {
+        let path = svec_get(inputs, i)
+        let name = build_link_filename(path)
+        if dynamic && build_one_of(name, "libkovar_rt.a|libkovar_rt_compact.a|kovar_rt.lib|libkeel_rt.a|libkeel_rt_compact.a|keel_rt.lib") {
+            return "dynamic link cannot embed the static Kovar runtime: " ++ path
+        }
+        if !dynamic && (str_starts_with(name, "libkovar_rt_shared.") || str_starts_with(name, "kovar_rt_shared.") ||
+            str_starts_with(name, "libkovar_deps_") || str_starts_with(name, "libkeel_rt_shared.") ||
+            str_starts_with(name, "keel_rt_shared.") || str_starts_with(name, "libkeel_deps_")) {
+            return "static link requires static Kovar libraries: " ++ path
+        }
+        i += 1
+    }
+    return ""
+}
+
+pub fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
+    let flavor = build_link_flavor(config.options.target)
+    let empty = svec_new()
+    let mut error = config.options.error
+    if str_eq(config.output, "") || (svec_len(config.objects) == 0 && (flavor != 4 || svec_len(config.libraries) == 0)) {
+        error = "link requires an output and at least one input"
+    }
+    if flavor < 0 { error = "unsupported linker target " ++ config.options.target.triple }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
+    if flavor == 4 { return BuildLinkRecipe { flavor: flavor, args: build_link_wasm(config), output: config.output, sidecar: "", error: "" } }
+    let mold = str_eq(config.options.linker, "mold")
+    let dynamic = config.shared || build_dynamic_runtime(config.options, config.self_link)
+    let shared = if dynamic { build_shared_runtime(config, flavor) } else { "" }
+    if config.shared && (str_eq(config.options.linkage, "static") || mold) {
+        error = "shared library outputs require dynamic linkage with lld"
+    } else if str_eq(shared, "") && (config.shared || str_eq(config.options.linkage, "dynamic")) {
+        error = "dynamic link requires libkovar_rt_shared"
+    } else if mold && (flavor != 1 || !str_eq(shared, "")) {
+        error = "--linker=mold requires a Linux static executable link"
+    } else if flavor == 3 && config.options.release && str_eq(config.options.release_symbols, "line-tables") {
+        error = "release line-table sidecars require a Mach-O or ELF executable"
+    }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
+    let has_shared = !str_eq(shared, "")
+    error = build_link_input_error(config.objects, has_shared)
+    if str_eq(error, "") { error = build_link_input_error(config.libraries, has_shared) }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
+    let runtime = build_link_runtime(config, flavor, shared)
+    let rpaths = build_link_rpaths(config, shared, flavor)
+    let mut compact = ""
+    if !config.shared && str_eq(shared, "") && config.options.opt > 0 &&
+        !(config.options.release && str_eq(config.options.release_symbols, "line-tables")) &&
+        str_eq(build_env("KOVAR_CRASH_OUT"), "") && !str_eq(build_env("KOVAR_BENCH_BUILD"), "1") {
+        compact = build_runtime_find(config.runtime_dirs, "libkovar_rt_compact.a", "libkeel_rt_compact.a")
+    }
+    let args = if flavor == 1 { build_link_elf(config, runtime, rpaths, compact) }
+        else if flavor == 2 { build_link_macho(config, runtime, rpaths, compact) }
+        else { build_link_coff(config, runtime, compact) }
+    let release_symbols = config.options.release && str_eq(config.options.release_symbols, "line-tables")
+    let sidecar = if release_symbols && flavor == 1 { "elf" } else if release_symbols && flavor == 2 { "macho" } else { "" }
+    return BuildLinkRecipe { flavor: if mold { 0 } else { flavor }, args: args, output: config.output, sidecar: sidecar, error: "" }
+}
+
+fn build_symbol_tool(name: String, fallback: String, args: i64) -> String {
+    let argv = svec_new()
+    let tools = build_env("KOVAR_LLVM_TOOLS_DIR")
+    let _name = svec_push(argv, if str_eq(tools, "") { name } else { build_path(tools, name) })
+    build_link_add(argv, args)
+    let env = svec_new()
+    let mut process = build_spawn(argv, env, "", -1, -1, -1)
+    if process < 0 && !str_eq(tools, "") {
+        svec_set(argv, 0, name)
+        process = build_spawn(argv, env, "", -1, -1, -1)
+    }
+    if process < 0 && !str_eq(fallback, "") {
+        svec_set(argv, 0, fallback)
+        process = build_spawn(argv, env, "", -1, -1, -1)
+    }
+    if process < 0 { return build_host_error("release symbols require " ++ name) }
+    let status = build_wait(process)
+    if status != 0 {
+        return "release symbol tool " ++ svec_get(argv, 0) ++ " failed (exit " ++ i64_text(status) ++ ")"
+    }
+    return ""
+}
+
+fn build_link_sidecar(output: String, sidecar: String, macho: bool) -> String {
+    let extract = svec_new()
+    if macho {
+        let _input = svec_push(extract, output)
+        build_link_pair(extract, "-o", sidecar)
+        let error = build_symbol_tool("dsymutil", "", extract)
+        if !str_eq(error, "") { return error }
+        if build_file_stat(sidecar).kind != 2 { return "missing release sidecar " ++ sidecar }
+        let strip = svec_new()
+        build_link_pair(strip, "-S", output)
+        return build_symbol_tool("llvm-strip", "strip", strip)
+    }
+
+    build_link_pair(extract, "--only-keep-debug", output)
+    let _out = svec_push(extract, sidecar)
+    let error = build_symbol_tool("llvm-objcopy", "objcopy", extract)
+    if !str_eq(error, "") { return error }
+    if build_file_stat(sidecar).kind != 1 { return "missing release sidecar " ++ sidecar }
+    let strip = svec_new()
+    build_link_pair(strip, "--strip-debug", "--add-gnu-debuglink=" ++ sidecar)
+    let _input = svec_push(strip, output)
+    return build_symbol_tool("llvm-objcopy", "objcopy", strip)
+}
+
+fn build_run_linker(flavor: i64, args: i64) -> String {
+    if flavor == 0 {
+        let status = build_run_tool(args, "", -1)
+        if status != 0 { return "native linker exited with status " ++ i64_text(status) }
+        return ""
+    }
+    let argv = build_argv(args)
+    let diagnostic = unsafe { keel_bytes_create_owned(16384) }
+    if argv.pointers == 0 || diagnostic == 0 {
+        build_close_argv(argv)
+        build_bytes_drop(diagnostic)
+        return "cannot allocate linker arguments"
+    }
+    let status = unsafe { keel_lld_link(flavor as i32, svec_len(args) as i32,
+        keel_bytes_data(argv.pointers) as *u8, keel_bytes_data(diagnostic), 16384) }
+    build_close_argv(argv)
+    unsafe { keel_bytes_commit(diagnostic, 16384) }
+    let mut end = 0
+    while end < 16384 && build_byte(diagnostic, end) != 0 { end += 1 }
+    let message = build_byte_text(diagnostic, 0, end)
+    build_bytes_drop(diagnostic)
+    if status == 0 { return "" }
+    return "embedded lld exited with status " ++ i64_text(status) ++ ": " ++ message
+}
+
+@cfg(target_os: "linux")
+fn build_create_link_stage(path: String) -> bool { return unsafe { mkdir(path, 448) } == 0 }
+
+@cfg(target_os: "macos")
+fn build_create_link_stage(path: String) -> bool { return unsafe { mkdir(path, 448) } == 0 }
+
+@cfg(target_os: "windows")
+fn build_create_link_stage(path: String) -> bool {
+    let wide = build_wide_path(path)
+    let created = wide != 0 && unsafe { CreateDirectoryW(keel_bytes_data(wide) as *u8, 0) } != 0
+    build_bytes_drop(wide)
+    return created
+}
+
+@cfg(target_os: "macos")
+fn build_swap_sidecar(from: String, to: String) -> bool {
+    return unsafe { renamex_np(from, to, 2) } == 0 // RENAME_SWAP
+}
+
+@cfg(target_os: "linux")
+fn build_swap_sidecar(from: String, to: String) -> bool {
+    return unsafe { renameat2(-100, from, -100, to, 2) } == 0 // AT_FDCWD, RENAME_EXCHANGE
+}
+
+@cfg(target_os: "windows")
+fn build_swap_sidecar(_from: String, _to: String) -> bool { return false }
+
+@cfg(target_os: "linux")
+fn build_link_lock(parent: String) -> i64 {
+    let file = unsafe { keel_host_open(parent, BUILD_HOST_OPEN_READ, 0) }
+    if file < 0 { return -1 }
+    if unsafe { flock(file as i32, 2) } == 0 { return file } // LOCK_EX
+    let _closed = unsafe { keel_host_close(file) }
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn build_link_lock(parent: String) -> i64 {
+    let file = unsafe { keel_host_open(parent, BUILD_HOST_OPEN_READ, 0) }
+    if file < 0 { return -1 }
+    if unsafe { flock(file as i32, 2) } == 0 { return file } // LOCK_EX
+    let _closed = unsafe { keel_host_close(file) }
+    return -1
+}
+
+@cfg(target_os: "windows")
+fn build_link_lock(parent: String) -> i64 {
+    let path = unsafe { keel_path_realpath(parent) }
+    if str_eq(path, "") { return -1 }
+    let name = build_wide_path("kovar-link-" ++ build_blake3_text(build_lower(build_normal_path(path))))
+    let lock = if name == 0 { 0 } else { unsafe { CreateMutexW(0, 0, keel_bytes_data(name) as *u8) } }
+    build_bytes_drop(name)
+    if lock == 0 { return -1 }
+    let status = unsafe { WaitForSingleObject(lock, 4294967295) } // INFINITE
+    if status == 0 || status == 128 { return lock } // WAIT_OBJECT_0 or WAIT_ABANDONED
+    let _closed = unsafe { keel_host_close(lock) }
+    return -1
+}
+
+@cfg(target_os: "linux")
+fn build_link_unlock(lock: i64) { let _closed = unsafe { keel_host_close(lock) } }
+
+@cfg(target_os: "macos")
+fn build_link_unlock(lock: i64) { let _closed = unsafe { keel_host_close(lock) } }
+
+@cfg(target_os: "windows")
+fn build_link_unlock(lock: i64) {
+    let _released = unsafe { ReleaseMutex(lock) }
+    let _closed = unsafe { keel_host_close(lock) }
+}
+
+fn build_clean_link_stage(stage: String, error: String) -> String {
+    if build_remove_tree(stage) { return error }
+    let cleanup = "cannot clean link staging directory " ++ stage
+    return if str_eq(error, "") { cleanup } else { error ++ "\n" ++ cleanup }
+}
+
+// Serialize publication and keep the old sidecar available for rollback until
+// the executable rename succeeds. Each rename stays on the output filesystem.
+fn build_publish_link(stage: String, staged: String, output: String, suffix: String, kind: i64) -> String {
+    let from = staged ++ suffix
+    let to = output ++ suffix
+    if build_file_stat(staged).kind != 1 || build_file_stat(from).kind != kind {
+        return build_clean_link_stage(stage, "missing staged link artifacts for " ++ output)
+    }
+    let previous = build_file_stat(to).kind
+    if previous != 0 && previous != kind && previous != 3 {
+        return build_clean_link_stage(stage, "cannot replace release sidecar " ++ to)
+    }
+    let backup = build_path(stage, "previous")
+    let swapped = previous != 0 && build_swap_sidecar(from, to)
+    let moved = !swapped && previous == 2
+    if !swapped && previous != 0 {
+        let saved = if moved { unsafe { keel_host_rename(to, backup) } == 0 } else { build_link_file(to, backup) }
+        if !saved { return build_clean_link_stage(stage, "cannot stage previous release sidecar " ++ to) }
+    }
+    let published = swapped || unsafe { keel_host_rename(from, to) } == 0
+    if published && unsafe { keel_host_rename(staged, output) } == 0 { return build_clean_link_stage(stage, "") }
+    let error = build_host_error("cannot publish " ++ (if published { output } else { to }))
+    let mut restored = true
+    if swapped {
+        restored = build_swap_sidecar(from, to)
+    } else if moved || (published && previous == 0) {
+        restored = !published || unsafe { keel_host_rename(to, from) } == 0
+        if restored && moved { restored = unsafe { keel_host_rename(backup, to) } == 0 }
+    } else if published {
+        restored = unsafe { keel_host_rename(backup, to) } == 0
+    }
+    if !restored { return error ++ "\ncannot roll back " ++ to ++ ", retained link staging directory " ++ stage }
+    return build_clean_link_stage(stage, error)
+}
+
+pub fn build_link(recipe: BuildLinkRecipe) -> String {
+    if !str_eq(recipe.error, "") { return recipe.error }
+    if str_eq(recipe.sidecar, "") { return build_run_linker(recipe.flavor, recipe.args) }
+
+    let output_arg = build_string_index(recipe.args, "-o")
+    if output_arg < 0 || output_arg + 1 >= svec_len(recipe.args) || !str_eq(svec_get(recipe.args, output_arg + 1), recipe.output) {
+        return "release symbol link recipe has no matching output argument"
+    }
+    let parent = build_path(".", build_parent(recipe.output))
+    let random = build_random_suffix()
+    if str_eq(random, "") { return "cannot allocate linker staging path" }
+    let stage = build_path(parent, ".kovar-link-" ++ random)
+    if !build_create_link_stage(stage) { return "cannot create link staging directory " ++ stage }
+    let directory = build_path(stage, "new")
+    if !build_create_link_stage(directory) { return build_clean_link_stage(stage, "cannot create " ++ directory) }
+    // Symbol tools derive the ELF debug link and the Mach-O DWARF name from the basename.
+    let staged = build_path(directory, build_link_filename(recipe.output))
+    let args = svec_new()
+    let mut i = 0
+    while i < svec_len(recipe.args) {
+        if i == output_arg { i += 2; continue }
+        let _arg = svec_push(args, svec_get(recipe.args, i))
+        i += 1
+    }
+    build_link_pair(args, "-o", staged)
+    let macho = str_eq(recipe.sidecar, "macho")
+    let suffix = if macho { ".dSYM" } else { ".debug" }
+    let mut error = build_run_linker(recipe.flavor, args)
+    if str_eq(error, "") { error = build_link_sidecar(staged, staged ++ suffix, macho) }
+    if !str_eq(error, "") { return build_clean_link_stage(stage, error) }
+
+    let lock = build_link_lock(parent)
+    if lock < 0 { return build_clean_link_stage(stage, "cannot lock link output directory " ++ parent) }
+    error = build_publish_link(stage, staged, recipe.output, suffix, if macho { 2 } else { 1 })
+    build_link_unlock(lock)
+    return error
+}

@@ -1,0 +1,823 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+import build_virtual_workspace
+import build_manifest
+import build_bmeta
+import build_step_dag
+
+pub struct BuildFetchPolicy {
+    pub offline: bool,
+    pub cold_start: bool,
+    pub update: bool,
+}
+
+struct BuildFetchState {
+    root: String,
+    cache: String,
+    global: bool,
+    policy: BuildFetchPolicy,
+    tidy: bool,
+    prior: BuildDocument,
+    active: i64,
+    native_names: i64,
+    native_owners: i64,
+    identities: i64,
+    versions: i64,
+    roots: i64,
+    records: i64,
+}
+
+struct BuildFetchEntry {
+    name: String,
+    version: String,
+    url: String,
+    revision: String,
+    hash: String,
+    root: String,
+    error: String,
+}
+
+fn build_fetch_error(message: String) -> BuildFetchEntry {
+    return BuildFetchEntry { name: "", version: "", url: "", revision: "", hash: "", root: "", error: message }
+}
+
+fn build_fetch_enabled(policy: BuildFetchPolicy) -> bool {
+    return !policy.cold_start && !policy.offline
+}
+
+fn build_package_files(root: String, relative: String, files: i64, source_only: bool) -> bool {
+    let list = build_read_directory(build_path(root, relative))
+    if !str_eq(list.error, "") { return false }
+    let mut i = 0
+    while i < svec_len(list.names) {
+        let base = svec_get(list.names, i)
+        let name = build_path(relative, base)
+        if !source_only || !build_one_of(base, ".git|.kovar-cache|.keel-cache|kovar-out|keel-out") {
+            if !build_workspace_name(name) { return false }
+            let kind = build_file_stat(build_path(root, name)).kind
+            if kind == 2 {
+                if !build_package_files(root, name, files, source_only) { return false }
+            } else if kind != 1 { return false }
+            else if !source_only || build_one_of(base, "kovar.mod|keel.mod") || build_ends(base, ".kova") || build_ends(base, ".keel") {
+                build_sorted_insert(files, name)
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn build_package_hash(root: String, source_only: bool) -> String {
+    if build_file_stat(root).kind != 2 { return "" }
+    let files = svec_new()
+    if !build_package_files(root, "", files, source_only) { return "" }
+    // These domains are part of the v1 lock checksum ABI.
+    let prefix = if source_only { "keel.fetch.path.v1" } else { "keel.package.tree.v1" }
+    let bytes = unsafe { keel_bytes_from_str_owned(prefix) }
+    if bytes == 0 { return "" }
+    let mut ok = true
+    let mut i = 0
+    while ok && i < svec_len(files) {
+        let file = svec_get(files, i)
+        let path = build_path(root, file)
+        let before = build_file_stat(path)
+        let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+        if data == 0 { ok = false }
+        else {
+            let size = build_bytes_len(data)
+            ok = size == before.size && build_same_stat(before, build_file_stat(path)) &&
+                unsafe { keel_bytes_append_str(bytes, i64_text(str_len(file)) ++ ":" ++ file ++ i64_text(size) ++ ":") } != 0 &&
+                unsafe { keel_bytes_append(bytes, data) } != 0
+            build_bytes_drop(data)
+        }
+        i += 1
+    }
+    let hash = if ok { "blake3-" ++ build_blake3(bytes) } else { "" }
+    build_bytes_drop(bytes)
+    return hash
+}
+
+fn build_package_real(path: String) -> bool {
+    return build_file_stat(path).kind == 2 && str_eq(unsafe { keel_path_realpath(path) }, path) &&
+        build_file_stat(build_project_file(path, "mod")).kind == 1
+}
+
+fn build_version_at_least(version: String, minimum: String) -> bool {
+    if str_eq(minimum, "") { return true }
+    if !build_version(version) || !build_version(minimum) || !str_eq(build_compat_family(version), build_compat_family(minimum)) {
+        return false
+    }
+    let a = build_strings(version, 46)
+    let b = build_strings(minimum, 46)
+    let mut i = 0
+    while i < 3 {
+        let left = build_uint(svec_get(a, i), 4294967295)
+        let right = build_uint(svec_get(b, i), 4294967295)
+        if left != right { return left > right }
+        i += 1
+    }
+    return true
+}
+
+fn build_fetch_version(doc: BuildData, entry: i64) -> String {
+    let version = build_field_text(doc, entry, "version")
+    if !str_eq(version, "") { return version }
+    return build_field_text(doc, entry, "vers")
+}
+
+fn build_fetch_pin(state: BuildFetchState, name: String, url: String, minimum: String) -> i64 {
+    let doc = state.prior
+    let field = build_field(doc.data, doc.root, "packages")
+    if field == 0 { return 0 }
+    let packages = build_children(doc.data, field)
+    let mut pin = 0
+    let mut i = 0
+    while i < ivec_len(packages) {
+        let item = ivec_get(packages, i)
+        if str_eq(build_field_text(doc.data, item, "name"), name) && (str_eq(url, "") || str_eq(build_field_text(doc.data, item, "url"), url)) &&
+            build_version_at_least(build_fetch_version(doc.data, item), minimum) {
+            if pin > 0 { return -1 }
+            pin = item
+        }
+        i += 1
+    }
+    return pin
+}
+
+fn build_fetch_cache_path(state: BuildFetchState, name: String, revision: String, hash: String) -> String {
+    if state.global {
+        let digest = build_tail(hash, 7)
+        return build_path(state.cache, "p/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest)
+    }
+    return build_path(state.cache, name ++ "-" ++ str_slice(revision, 0, 12))
+}
+
+fn build_git_args(tail: i64) -> i64 {
+    let args = build_strings("git -c protocol.ext.allow=never -c protocol.ssh.allow=never -c http.followRedirects=false", 32)
+    let mut i = 0
+    while i < svec_len(tail) {
+        let _arg = svec_push(args, svec_get(tail, i))
+        i += 1
+    }
+    return args
+}
+
+fn build_git_fetch(state: BuildFetchState, remote: String, ref: String, checkout: String, retry: bool) -> String {
+    if !build_fetch_enabled(state.policy) { return "offline fetch cannot start Git" }
+    let clone = build_strings("clone --quiet --no-checkout --no-local --template= --", 32)
+    let _remote = svec_push(clone, remote)
+    let _path = svec_push(clone, checkout)
+    if build_run_tool(build_git_args(clone), state.root, -1) != 0 { return "Git clone failed for " ++ remote }
+    let take = build_strings("checkout --quiet --detach", 32)
+    let _ref = svec_push(take, ref)
+    let _end = svec_push(take, "--")
+    if build_run_tool(build_git_args(take), checkout, -1) == 0 { return "" }
+    if retry {
+        let fetch = build_strings("fetch --quiet --no-tags origin", 32)
+        let _ref = svec_push(fetch, ref)
+        if build_run_tool(build_git_args(fetch), checkout, -1) == 0 {
+            svec_set(take, 3, "FETCH_HEAD")
+            if build_run_tool(build_git_args(take), checkout, -1) == 0 { return "" }
+        }
+    }
+    return "Git checkout failed for " ++ ref
+}
+
+fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: String,
+    d: BuildData, dep: i64, name: String, minimum: String) -> BuildFetchEntry {
+    let git = build_field_text(d, dep, "git")
+    let mut remote = git
+    let network = build_http_url(git, true) && !build_contains(git, "?")
+    if !network {
+        if !str_eq(git_root, "") { return build_fetch_error("Git package cannot declare a local Git source") }
+        if str_starts_with(git, "file://") {
+            remote = build_tail(git, 7)
+            if str_len(remote) >= 3 && str_at(remote, 0) == 47 && str_at(remote, 2) == 58 { remote = build_tail(remote, 1) }
+            if !build_absolute(remote) { return build_fetch_error("file:// Git source requires an absolute path") }
+        } else if build_contains(git, "://") { return build_fetch_error("Git source requires HTTPS or a local path") }
+        remote = build_normal_path(build_path(declaring, remote))
+    }
+    let url = if network { "git+" ++ remote } else { "git+file://" ++ remote }
+    let pin = if state.policy.update { 0 } else { build_fetch_pin(state, name, url, minimum) }
+    if pin < 0 { return build_fetch_error("ambiguous lockfile pin for " ++ name) }
+    let requested = build_field_text(d, dep, "rev")
+    let tag = build_field_text(d, dep, "tag")
+    let branch = build_field_text(d, dep, "branch")
+    let prior = state.prior.data
+    let mut revision = build_field_text(prior, pin, "rev")
+    let pinned = build_integrity_hash(build_field_text(prior, pin, "hash"))
+    if pin > 0 {
+        if !build_commit_id(revision) || str_eq(pinned, "") { return build_fetch_error("invalid Git pin for " ++ name) }
+        if !str_eq(requested, "") && !str_starts_with(revision, requested) {
+            return build_fetch_error("Git rev differs from the lockfile pin for " ++ name ++ "; use --update")
+        }
+        let path = build_fetch_cache_path(state, name, revision, pinned)
+        if state.tidy && build_file_stat(path).kind == 0 {
+            return BuildFetchEntry { name: name, version: build_fetch_version(prior, pin), url: url, revision: revision,
+                hash: pinned, root: "", error: "" }
+        }
+        if build_file_stat(path).kind != 0 {
+            if !build_package_real(path) || !str_eq(build_package_hash(path, false), pinned) {
+                return build_fetch_error("cached Git digest mismatch for " ++ name)
+            }
+            return BuildFetchEntry { name: name, version: "", url: url, revision: revision, hash: pinned, root: path, error: "" }
+        }
+    }
+    if !build_fetch_enabled(state.policy) { return build_fetch_error("offline Git dependency is missing from cache: " ++ name) }
+    if !str_eq(requested, "") && (str_len(requested) < 7 || str_len(requested) > 64 ||
+        !build_hex_digest(requested, str_len(requested)) || !str_eq(requested, build_lower(requested))) {
+        return build_fetch_error("Git rev must be a hexadecimal commit ID")
+    }
+    let mut ref = "HEAD"
+    if !str_eq(tag, "") { ref = "refs/tags/" ++ tag }
+    if !str_eq(branch, "") { ref = "refs/remotes/origin/" ++ branch }
+    if !str_eq(requested, "") { ref = requested }
+    if pin > 0 { ref = revision }
+    if pin == 0 && (!str_eq(tag, "") || !str_eq(branch, "")) {
+        let check = build_strings("check-ref-format", 32)
+        let _ref = svec_push(check, ref)
+        if build_run_tool(build_git_args(check), state.root, -1) != 0 { return build_fetch_error("invalid Git ref " ++ ref) }
+    }
+    let unique = build_random_suffix()
+    if str_eq(unique, "") || unsafe { keel_host_mkdir_p(state.cache) } != 0 || build_file_stat(state.cache).kind != 2 {
+        return build_fetch_error("cannot create Git cache staging area")
+    }
+    let stage = build_path(state.cache, ".kovar-fetch-" ++ unique)
+    let checkout = build_path(stage, "checkout")
+    let mut error = ""
+    if unsafe { keel_host_mkdir_p(stage) } != 0 { return build_fetch_error("cannot create Git staging directory") }
+    error = build_git_fetch(state, remote, ref, checkout, pin > 0 || !str_eq(requested, ""))
+    let head = build_trim(build_read_text_file(build_path(checkout, ".git/HEAD"), 4096))
+    if str_eq(error, "") && (!build_commit_id(head) || (pin > 0 && !str_eq(head, revision)) ||
+        (!str_eq(requested, "") && !str_starts_with(head, requested))) { error = "Git did not resolve the expected commit" }
+    revision = head
+    let mut hash = ""
+    let mut target = ""
+    if str_eq(error, "") {
+        if build_remove_tree(build_path(checkout, ".git")) && build_package_real(checkout) {
+            hash = build_package_hash(checkout, false)
+        }
+        if str_eq(hash, "") || (pin > 0 && !str_eq(hash, pinned)) { error = "Git tree digest mismatch for " ++ name }
+        let expected = build_integrity_hash(build_field_text(d, dep, "hash"))
+        if !str_eq(expected, "") && !str_eq(hash, expected) { error = "manifest digest mismatch for " ++ name }
+    }
+    if str_eq(error, "") {
+        target = build_fetch_cache_path(state, name, revision, hash)
+        if unsafe { keel_host_mkdir_p(build_parent(target)) } != 0 { error = "cannot prepare Git cache" }
+        else if unsafe { keel_host_rename(checkout, target) } != 0 &&
+            (!build_package_real(target) || !str_eq(build_package_hash(target, false), hash)) { error = "Git cache collision for " ++ name }
+    }
+    let _removed = build_remove_tree(stage)
+    return BuildFetchEntry { name: name, version: "", url: url, revision: revision, hash: hash, root: target, error: error }
+}
+
+fn build_local_checkout(state: BuildFetchState, declaring: String, git_root: String,
+    name: String, minimum: String, relative: String) -> BuildFetchEntry {
+    let normalized = build_normal_path(relative)
+    let root = build_normal_path(build_path(declaring, normalized))
+    if !str_eq(git_root, "") && str_eq(build_relative(git_root, root), "") {
+        return build_fetch_error("path dependency escapes its Git checkout: " ++ relative)
+    }
+    if !build_package_real(root) { return build_fetch_error("expected package directory with a regular manifest: " ++ root) }
+    let url = "path:" ++ normalized
+    let pin = build_fetch_pin(state, name, url, minimum)
+    let hash = build_package_hash(root, true)
+    if pin < 0 || str_eq(hash, "") { return build_fetch_error("ambiguous pin or invalid package tree for " ++ name) }
+    if !state.tidy && (state.policy.offline || state.policy.cold_start) && (pin == 0 ||
+        !str_eq(hash, build_integrity_hash(build_field_text(state.prior.data, pin, "hash")))) {
+        return build_fetch_error("offline path dependency does not match kovar.lock: " ++ name)
+    }
+    return BuildFetchEntry { name: name, version: "", url: url, revision: "", hash: hash, root: root, error: "" }
+}
+
+fn build_fetch_values(d: BuildData, node: i64) -> String {
+    let kind = build_kind(d, node)
+    if kind == BUILD_DATA_TAG { return "{\"enum\":" ++ build_bmeta_quote(build_value(d, node)) ++ "}" }
+    if kind != BUILD_DATA_OBJECT { return build_canonical_json(d, node) }
+    let fields = build_children(d, node)
+    let keys = svec_new()
+    let mut i = 0
+    while i < ivec_len(fields) {
+        build_sorted_insert(keys, build_label(d, ivec_get(fields, i)))
+        i += 1
+    }
+    let out = buf_new()
+    buf_push_byte(out, 123)
+    i = 0
+    while i < svec_len(keys) {
+        if i != 0 { buf_push_byte(out, 44) }
+        let field = svec_get(keys, i)
+        buf_push_str(out, build_bmeta_quote(field) ++ ":" ++ build_fetch_values(d, build_field(d, node, field)))
+        i += 1
+    }
+    buf_push_byte(out, 125)
+    return buf_as_str(out)
+}
+
+fn build_fetch_record(entry: BuildFetchEntry, package_doc: BuildDocument, d: BuildData, dep: i64, deps: String) -> String {
+    let p = package_doc.data
+    let n = package_doc.root
+    let out = buf_new()
+    buf_push_str(out, "{\"name\":" ++ build_bmeta_quote(entry.name) ++ ",\"vers\":" ++ build_bmeta_quote(entry.version) ++
+        ",\"hash\":" ++ build_bmeta_quote(entry.hash) ++ ",\"url\":" ++ build_bmeta_quote(entry.url) ++
+        ",\"lazy\":" ++ build_bmeta_flag(str_eq(build_field_text(d, dep, "lazy"), "true")))
+    if !str_eq(entry.revision, "") { buf_push_str(out, ",\"rev\":" ++ build_bmeta_quote(entry.revision)) }
+    let fingerprint = build_field_text(p, n, "fingerprint")
+    if !str_eq(fingerprint, "") { buf_push_str(out, ",\"fingerprint\":" ++ build_bmeta_quote(fingerprint)) }
+    let caps = build_children(p, build_field(p, n, "capabilities"))
+    let names = svec_new()
+    let mut i = 0
+    while caps != 0 && i < ivec_len(caps) {
+        build_sorted_insert(names, build_value(p, ivec_get(caps, i)))
+        i += 1
+    }
+    buf_push_str(out, ",\"capabilities\":[")
+    i = 0
+    while i < svec_len(names) {
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, build_bmeta_quote(svec_get(names, i)))
+        i += 1
+    }
+    buf_push_byte(out, 93)
+    let native = build_field_text(p, n, "links_native")
+    if !str_eq(native, "") { buf_push_str(out, ",\"links_native\":" ++ build_bmeta_quote(native)) }
+    let options = build_field(d, dep, "options")
+    buf_push_str(out, ",\"options\":" ++ (if options != 0 { build_fetch_values(d, options) } else { "{}" }))
+    buf_push_str(out, ",\"deps\":{" ++ deps ++ "}}")
+    return buf_as_str(out)
+}
+
+fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc: BuildDocument, deps: i64, depth: i64) -> String {
+    if depth > 128 || build_string_index(state.active, root) >= 0 { return "cyclic or too deep package graph at " ++ root }
+    let stack = svec_push(state.active, root)
+    let native = build_field_text(doc.data, doc.root, "links_native")
+    if !str_eq(native, "") {
+        let previous = build_string_index(state.native_names, native)
+        if previous < 0 {
+            let _native = svec_push(state.native_names, native)
+            let _owner = svec_push(state.native_owners, root)
+        } else if !str_eq(svec_get(state.native_owners, previous), root) { return "duplicate links_native " ++ native }
+    }
+    let groups = build_strings("deps build_deps dev_deps", 32)
+    let aliases = svec_new()
+    let versions = svec_new()
+    let mut i = 0
+    while i < svec_len(groups) {
+        let d = doc.data
+        let children = build_children(d, build_field(d, doc.root, svec_get(groups, i)))
+        let mut j = 0
+        while children != 0 && j < ivec_len(children) {
+            let dep = ivec_get(children, j)
+            let alias = build_label(d, dep)
+            let package_name = build_field_text(d, dep, "package")
+            let name = if str_eq(package_name, "") { alias } else { package_name }
+            let min_version = build_field_text(d, dep, "version")
+            let relative = build_field_text(d, dep, "path")
+            let git = build_field_text(d, dep, "git")
+            let mut entry = build_fetch_error("fetch supports path and Git dependencies: " ++ alias)
+            if !str_eq(relative, "") { entry = build_local_checkout(state, root, git_root, name, min_version, relative) }
+            if !str_eq(git, "") { entry = build_git_checkout(state, root, git_root, d, dep, name, min_version) }
+            if state.tidy && str_eq(relative, "") && str_eq(git, "") {
+                let pin = build_fetch_pin(state, name, build_field_text(d, dep, "url"), min_version)
+                if pin > 0 {
+                    let prior = state.prior.data
+                    entry = BuildFetchEntry { name: name, version: build_fetch_version(prior, pin),
+                        url: build_field_text(prior, pin, "url"), revision: build_field_text(prior, pin, "rev"),
+                        hash: build_field_text(prior, pin, "hash"), root: "", error: "" }
+                }
+            }
+            if !str_eq(entry.error, "") { return entry.error }
+            let hash = build_integrity_hash(build_field_text(d, dep, "hash"))
+            if !str_eq(hash, "") && !str_eq(entry.hash, hash) { return "manifest digest mismatch for " ++ alias }
+            if state.tidy && str_eq(entry.root, "") {
+                let pin = build_fetch_pin(state, name, entry.url, min_version)
+                let pin_error = build_tidy_keep_pin(state, pin, depth + 1)
+                if !str_eq(pin_error, "") { return pin_error }
+                build_sorted_insert(deps, build_bmeta_quote(alias) ++ ":" ++ build_bmeta_quote(entry.version))
+                j += 1
+                continue
+            }
+            let nested = build_read_manifest(entry.root, "mod")
+            if !str_eq(nested.error, "") { return nested.error }
+            let p = nested.data
+            let raw_version = build_field_text(p, nested.root, "version")
+            let version = if str_eq(raw_version, "") { "0.1.0" } else { raw_version }
+            let fingerprint = build_field_text(d, dep, "fingerprint")
+            if !str_eq(build_field_text(p, nested.root, "name"), name) || !build_version_at_least(version, min_version) ||
+                (!str_eq(fingerprint, "") && !str_eq(fingerprint, build_field_text(p, nested.root, "fingerprint"))) {
+                return "package identity or version mismatch for " ++ alias
+            }
+            let key = name ++ "@" ++ build_compat_family(version)
+            let found = build_string_index(state.identities, key)
+            if build_string_index(state.active, entry.root) >= 0 { return "cyclic dependency at " ++ entry.root }
+            if found >= 0 {
+                if !str_eq(svec_get(state.roots, found), entry.root) || !str_eq(svec_get(state.versions, found), version) {
+                    return "conflicting dependency selections for " ++ name
+                }
+            } else {
+                let _key = svec_push(state.identities, key)
+                let _version = svec_push(state.versions, version)
+                let _root = svec_push(state.roots, entry.root)
+                let child_deps = svec_new()
+                let next_git_root = if str_eq(git, "") { git_root } else { entry.root }
+                let error = build_fetch_visit(state, entry.root, next_git_root, nested, child_deps, depth + 1)
+                if !str_eq(error, "") { return error }
+                let record = BuildFetchEntry { name: name, version: version, url: entry.url, revision: entry.revision,
+                    hash: entry.hash, root: entry.root, error: "" }
+                build_sorted_insert(state.records, build_fetch_record(record, nested, d, dep, build_fetch_join(child_deps, ",")))
+            }
+            let previous = build_string_index(aliases, alias)
+            if previous >= 0 {
+                if !str_eq(svec_get(versions, previous), version) { return "conflicting dependency alias " ++ alias }
+            } else {
+                let _alias = svec_push(aliases, alias)
+                let _version = svec_push(versions, version)
+                build_sorted_insert(deps, build_bmeta_quote(alias) ++ ":" ++ build_bmeta_quote(version))
+            }
+            j += 1
+        }
+        i += 1
+    }
+    svec_set(state.active, stack, "")
+    return ""
+}
+
+fn build_fetch_join(items: i64, sep: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(items) {
+        if i != 0 { buf_push_str(out, sep) }
+        buf_push_str(out, svec_get(items, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_render_lock(records: i64) -> String {
+    let rows = build_fetch_join(records, ",\n    ")
+    let body = if str_eq(rows, "") { "" } else { "\n    " ++ rows }
+    return "{\n  \"lock_version\": 1,\n  \"packages\": [" ++ body ++ "\n  ]\n}\n"
+}
+
+pub fn build_fetch(root: String, zones: BuildCacheZones, policy: BuildFetchPolicy) -> String {
+    if policy.update && !build_fetch_enabled(policy) { return "--update and --offline cannot be combined" }
+    let canonical = unsafe { keel_path_realpath(root) }
+    if !build_package_real(canonical) { return "expected a Kovar package directory: " ++ root }
+    let mut prior = build_parse_data("{\"lock_version\":1,\"packages\":[]}", "kovar.lock", true)
+    let lock = build_project_file(canonical, "lock")
+    let kind = build_file_stat(lock).kind
+    if kind == 1 {
+        prior = build_read_manifest(canonical, "lock")
+        if !str_eq(prior.error, "") { return prior.error }
+    } else if kind != 0 { return "kovar.lock must be a regular file" }
+    let manifest = build_read_manifest(canonical, "mod")
+    if !str_eq(manifest.error, "") { return manifest.error }
+    let override = build_env("KOVAR_CACHE_DIR")
+    let global = !str_eq(build_env("KOVAR_GLOBAL_CACHE_DIR"), "") ||
+        (str_eq(override, "") && build_env_enabled(build_env("KOVAR_GLOBAL_CACHE")))
+    let cache = if global { zones.hot_exec }
+        else { build_normal_path(build_path(canonical, if str_eq(override, "") { ".kovar-cache" } else { override })) }
+    let state = BuildFetchState { root: canonical, cache: cache, global: global, policy: policy, tidy: false, prior: prior,
+        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), versions: svec_new(), roots: svec_new(), records: svec_new() }
+    let error = build_fetch_visit(state, canonical, "", manifest, svec_new(), 0)
+    if !str_eq(error, "") || !build_fetch_enabled(policy) { return error }
+    let next = build_render_lock(state.records)
+    let check = build_lock_validate(build_parse_data(next, "kovar.lock", true), true)
+    if !str_eq(check, "") { return check }
+    let destination = build_path(canonical, "kovar.lock")
+    if str_eq(next, build_read_text_file(destination, 16777216)) { return "" }
+    return build_publish_text(destination, next, false)
+}
+
+pub struct BuildTidyResult {
+    pub added: i64,
+    pub removed: i64,
+    pub unresolved: i64,
+    pub changed: bool,
+    pub pruned: i64,
+    pub error: String,
+}
+
+fn build_tidy_imports(root: String, file: String, imports: i64, locals: i64) {
+    let source = build_read_text_file(build_path(root, file), 16777216)
+    let scanner = build_data(source, file, false)
+    build_skip(scanner)
+    while build_peek(scanner) >= 0 && str_eq(build_data_problem(scanner), "") {
+        let byte = build_peek(scanner)
+        if byte == 34 {
+            let _literal = build_read_string(scanner)
+        } else if build_word_byte(byte) {
+            let token = build_read_word(scanner)
+            if build_one_of(token, "import|package") {
+                let name = build_read_word(scanner)
+                let list = if str_eq(token, "import") { imports } else { locals }
+                if build_package_name(name) && build_string_index(list, name) < 0 { build_sorted_insert(list, name) }
+            }
+        } else { build_seek(scanner, build_pos(scanner) + 1) }
+        build_skip(scanner)
+    }
+}
+
+fn build_tidy_literal(d: BuildData, node: i64, skip: i64, removed: i64, additions: i64, root: bool) -> String {
+    let kind = build_kind(d, node)
+    let value = build_value(d, node)
+    if kind == BUILD_DATA_TAG { return "." ++ value }
+    if kind == BUILD_DATA_OPTION {
+        if str_eq(value, "") { return "None" }
+        return "Some(" ++ build_quote(value) ++ ")"
+    }
+    if kind == BUILD_DATA_STRING { return build_quote(value) }
+    if kind != BUILD_DATA_ARRAY && kind != BUILD_DATA_OBJECT { return value }
+    let items = svec_new()
+    let children = build_children(d, node)
+    let mut i = 0
+    while i < ivec_len(children) {
+        let field = ivec_get(children, i)
+        let label = build_label(d, field)
+        let group = build_label(d, node)
+        let dependency = build_one_of(group, "deps|dev_deps|build_deps") && build_string_index(removed, label) >= 0
+        let legacy = str_eq(group, "dependencies") && build_string_index(removed, build_value(d, field)) >= 0
+        if !dependency && !legacy {
+            let child = build_tidy_literal(d, field, skip, removed, additions, false)
+            let text = if kind == BUILD_DATA_OBJECT { label ++ ": " ++ child } else { child }
+            let _item = svec_push(items, text)
+        }
+        i += 1
+    }
+    if node == skip {
+        i = 0
+        while i < svec_len(additions) { let _dep = svec_push(items, svec_get(additions, i)); i += 1 }
+    }
+    if root && skip == 0 && svec_len(additions) > 0 {
+        let _deps = svec_push(items, "deps: .{" ++ build_fetch_join(additions, ", ") ++ "}")
+    }
+    if kind == BUILD_DATA_ARRAY { return "[" ++ build_fetch_join(items, ", ") ++ "]" }
+    return ".{" ++ build_fetch_join(items, if root { ",\n  " } else { ", " }) ++ "}"
+}
+
+pub fn build_tidy(directory: String, check_only: bool) -> BuildTidyResult {
+    let added = svec_new()
+    let removed = svec_new()
+    let unresolved = svec_new()
+    let root = unsafe { keel_path_realpath(directory) }
+    if !build_package_real(root) {
+        return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false,
+            pruned: svec_new(), error: "expected a Kovar package directory: " ++ directory }
+    }
+    let doc = build_read_manifest(root, "mod")
+    if !str_eq(doc.error, "") { return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false, pruned: svec_new(), error: doc.error } }
+    let imports = svec_new()
+    let locals = svec_new()
+    let files = svec_new()
+    if !build_package_files(root, "", files, true) {
+        return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false, pruned: svec_new(), error: "cannot scan package sources" }
+    }
+    let mut i = 0
+    while i < svec_len(files) {
+        let file = svec_get(files, i)
+        if build_ends(file, ".kova") || build_ends(file, ".keel") { build_tidy_imports(root, file, imports, locals) }
+        i += 1
+    }
+    let deps = build_field(doc.data, doc.root, "deps")
+    let additions = svec_new()
+    let declared = svec_new()
+    let groups = build_strings("deps build_deps dev_deps dependencies", 32)
+    i = 0
+    while i < svec_len(groups) {
+        let children = build_children(doc.data, build_field(doc.data, doc.root, svec_get(groups, i)))
+        let mut j = 0
+        while children != 0 && j < ivec_len(children) {
+            let node = ivec_get(children, j)
+            let alias = if i == 3 { build_value(doc.data, node) } else { build_label(doc.data, node) }
+            let pkg = build_field_text(doc.data, node, "package")
+            if build_string_index(imports, alias) < 0 && build_string_index(imports, pkg) < 0 {
+                if build_string_index(removed, alias) < 0 { build_sorted_insert(removed, alias) }
+            } else {
+                let _alias = svec_push(declared, alias)
+                let _package = svec_push(declared, pkg)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(imports) {
+        let name = svec_get(imports, i)
+        if !build_one_of(name, "std|x") && build_string_index(locals, name) < 0 && build_string_index(declared, name) < 0 {
+            let relative = "../" ++ name
+            let sibling = build_read_manifest(build_normal_path(build_path(root, relative)), "mod")
+            if str_eq(sibling.error, "") && str_eq(build_field_text(sibling.data, sibling.root, "name"), name) {
+                let _name = svec_push(added, name)
+                let _dep = svec_push(additions, name ++ ": .{path: " ++ build_quote(relative) ++ "}")
+            } else { let _name = svec_push(unresolved, name) }
+        }
+        i += 1
+    }
+    let original = build_read_text_file(build_project_file(root, "mod"), 16777216)
+    let next = if svec_len(added) == 0 && svec_len(removed) == 0 { original }
+        else { build_tidy_literal(doc.data, doc.root, deps, removed, additions, true) ++ "\n" }
+    let candidate = build_parse_data(next, "kovar.mod", false)
+    let validation = build_manifest_validate(candidate)
+    if !str_eq(validation, "") {
+        return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false, pruned: svec_new(), error: validation }
+    }
+    return build_tidy_commit(root, candidate, original, next, added, removed, unresolved, check_only)
+}
+
+fn build_tidy_pin_root(state: BuildFetchState, pin: i64) -> String {
+    let d = state.prior.data
+    let name = build_field_text(d, pin, "name")
+    let version = build_fetch_version(d, pin)
+    let revision = build_field_text(d, pin, "rev")
+    let hash = build_integrity_hash(build_field_text(d, pin, "hash"))
+    let url = build_field_text(d, pin, "url")
+    let candidates = svec_new()
+    if str_starts_with(url, "path:") {
+        let _path = svec_push(candidates, build_normal_path(build_path(state.root, build_tail(url, 5))))
+    }
+    let override = build_env("KOVAR_CACHE_DIR")
+    let roots = svec_new()
+    let _local = svec_push(roots, state.cache)
+    let _bridge = svec_push(roots, build_path(state.root, ".keel-cache"))
+    if !str_eq(override, "") { let _override = svec_push(roots, build_path(state.root, override)) }
+    let global = build_global_cache(build_native_os(), build_env("TMPDIR"))
+    if !str_eq(hash, "") && !str_eq(global, "") {
+        let digest = build_tail(hash, 7)
+        let _global = svec_push(candidates, build_path(global, "p/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest))
+    }
+    let mut i = 0
+    while i < svec_len(roots) {
+        let root = svec_get(roots, i)
+        if build_commit_id(revision) {
+            let _git = svec_push(candidates, build_path(root, name ++ "-" ++ str_slice(revision, 0, 12)))
+        }
+        let _version = svec_push(candidates, build_path(root, name ++ "-" ++ version))
+        let _name = svec_push(candidates, build_path(root, name))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(candidates) {
+        let candidate = svec_get(candidates, i)
+        if build_package_real(candidate) {
+            let manifest = build_read_manifest(candidate, "mod")
+            let actual = build_field_text(manifest.data, manifest.root, "version")
+            if str_eq(manifest.error, "") && str_eq(build_field_text(manifest.data, manifest.root, "name"), name) &&
+                str_eq(if str_eq(actual, "") { "0.1.0" } else { actual }, version) {
+                return candidate
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_tidy_edge_package(manifest: BuildDocument, alias: String) -> String {
+    let data = manifest.data
+    let groups = build_strings("deps build_deps dev_deps", 32)
+    let mut name = ""
+    let mut i = 0
+    while i < svec_len(groups) {
+        let group = build_field(data, manifest.root, svec_get(groups, i))
+        let dep = build_field(data, group, alias)
+        if dep != 0 {
+            let package_name = build_field_text(data, dep, "package")
+            let canonical = if str_eq(package_name, "") { alias } else { package_name }
+            if !str_eq(name, "") && !str_eq(name, canonical) { return "" }
+            name = canonical
+        }
+        i += 1
+    }
+    if str_eq(name, "") {
+        let legacy = build_children(data, build_field(data, manifest.root, "dependencies"))
+        i = 0
+        while legacy != 0 && i < ivec_len(legacy) {
+            if str_eq(build_value(data, ivec_get(legacy, i)), alias) { return alias }
+            i += 1
+        }
+    }
+    return name
+}
+
+fn build_tidy_keep_pin(state: BuildFetchState, pin: i64, depth: i64) -> String {
+    if pin <= 0 { return "tidy cannot resolve an unpinned dependency" }
+    if depth > 128 { return "tidy dependency graph exceeds depth limit" }
+    let d = state.prior.data
+    let name = build_field_text(d, pin, "name")
+    let version = build_fetch_version(d, pin)
+    let key = name ++ "@" ++ build_compat_family(version)
+    let existing = build_string_index(state.identities, key)
+    if existing >= 0 {
+        if !str_eq(svec_get(state.versions, existing), version) { return "conflicting dependency selections for " ++ name }
+        return ""
+    }
+    let _key = svec_push(state.identities, key)
+    let _version = svec_push(state.versions, version)
+    let _root = svec_push(state.roots, "")
+    build_sorted_insert(state.records, build_canonical_json(d, pin))
+    let children = build_children(d, build_field(d, pin, "deps"))
+    if children == 0 || ivec_len(children) == 0 { return "" }
+
+    let checkout = build_tidy_pin_root(state, pin)
+    if str_eq(checkout, "") { return "tidy cannot resolve dependencies of " ++ name ++ "@" ++ version ++ " without its package manifest" }
+    let manifest = build_read_manifest(checkout, "mod")
+    if !str_eq(manifest.error, "") { return manifest.error }
+    let all = build_children(d, build_field(d, state.prior.root, "packages"))
+    let mut i = 0
+    while i < ivec_len(children) {
+        let edge = ivec_get(children, i)
+        let alias = build_label(d, edge)
+        let canonical = build_tidy_edge_package(manifest, alias)
+        let selected = build_value(d, edge)
+        let mut dep = 0
+        let mut j = 0
+        while j < ivec_len(all) {
+            let candidate = ivec_get(all, j)
+            if str_eq(build_field_text(d, candidate, "name"), canonical) &&
+                str_eq(build_fetch_version(d, candidate), selected) { dep = candidate; break }
+            j += 1
+        }
+        if dep == 0 { return "tidy cannot resolve " ++ name ++ " dependency " ++ alias ++ "@" ++ selected }
+        let error = build_tidy_keep_pin(state, dep, depth + 1)
+        if !str_eq(error, "") { return error }
+        i += 1
+    }
+    return ""
+}
+
+fn build_tidy_orphans(cache: String, records: i64) -> i64 {
+    let result = svec_new()
+    if build_file_stat(cache).kind != 2 { return result }
+    let active = svec_new()
+    let mut i = 0
+    while i < svec_len(records) {
+        let doc = build_parse_data(svec_get(records, i), "kovar.lock", true)
+        let name = build_field_text(doc.data, doc.root, "name")
+        let rev = build_field_text(doc.data, doc.root, "rev")
+        let _name = svec_push(active, name)
+        if build_commit_id(rev) { let _checkout = svec_push(active, name ++ "-" ++ str_slice(rev, 0, 12)) }
+        i += 1
+    }
+    let list = build_read_directory(cache)
+    if !str_eq(list.error, "") { return result }
+    i = 0
+    while i < svec_len(list.names) {
+        let name = svec_get(list.names, i)
+        let directory = build_path(cache, name)
+        if !str_starts_with(name, ".") && build_string_index(active, name) < 0 && build_file_stat(directory).kind == 2 {
+            let doc = build_read_manifest(directory, "mod")
+            if str_eq(doc.error, "") && build_string_index(active, build_field_text(doc.data, doc.root, "name")) < 0 {
+                let _orphan = svec_push(result, directory)
+            }
+        }
+        i += 1
+    }
+    return result
+}
+
+fn build_tidy_commit(root: String, candidate: BuildDocument, original: String, next: String,
+    added: i64, removed: i64, unresolved: i64, check_only: bool) -> BuildTidyResult {
+    let existing_lock = build_project_file(root, "lock")
+    let lock_kind = build_file_stat(existing_lock).kind
+    let mut prior = build_parse_data("{\"lock_version\":1,\"packages\":[]}", "kovar.lock", true)
+    let mut error = ""
+    if lock_kind == 1 {
+        prior = build_read_manifest(root, "lock")
+        error = prior.error
+    } else if lock_kind != 0 { error = "kovar.lock must be a regular file" }
+    let cache = build_path(root, ".kovar-cache")
+    let state = BuildFetchState { root: root, cache: cache, global: false,
+        policy: BuildFetchPolicy { offline: true, cold_start: false, update: false }, tidy: true, prior: prior,
+        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), versions: svec_new(), roots: svec_new(), records: svec_new() }
+    if str_eq(error, "") { error = build_fetch_visit(state, root, "", candidate, svec_new(), 0) }
+    let lock_text = build_render_lock(state.records)
+    if str_eq(error, "") { error = build_lock_validate(build_parse_data(lock_text, "kovar.lock", true), true) }
+    let pruned = if str_eq(error, "") { build_tidy_orphans(cache, state.records) } else { svec_new() }
+    let manifest_changed = !str_eq(next, original)
+    let lock_changed = if lock_kind == 0 { svec_len(state.records) != 0 }
+        else { !str_eq(lock_text, build_read_text_file(existing_lock, 16777216)) }
+    if str_eq(error, "") && !check_only {
+        let manifest = build_path(root, "kovar.mod")
+        let kind = build_file_stat(manifest).kind
+        if manifest_changed { error = build_publish_text(manifest, next, false) }
+        if str_eq(error, "") && lock_changed {
+            error = build_publish_text(build_path(root, "kovar.lock"), lock_text, false)
+            if !str_eq(error, "") && manifest_changed && str_eq(build_read_text_file(manifest, 16777216), next) {
+                if kind == 0 { let _deleted = unsafe { keel_host_unlink(manifest) } }
+                else { let _restored = build_publish_text(manifest, original, false) }
+            }
+        }
+        let mut i = 0
+        while str_eq(error, "") && i < svec_len(pruned) {
+            let dir = svec_get(pruned, i)
+            if !build_remove_tree(dir) { error = "cannot prune " ++ dir }
+            i += 1
+        }
+    }
+    return BuildTidyResult { added: added, removed: removed, unresolved: unresolved,
+        changed: manifest_changed || lock_changed || svec_len(pruned) != 0, pruned: pruned, error: error }
+}

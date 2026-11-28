@@ -1,0 +1,798 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_virtual_workspace
+
+const BUILD_DATA_OBJECT: i64 = 1
+const BUILD_DATA_ARRAY: i64 = 2
+const BUILD_DATA_STRING: i64 = 3
+const BUILD_DATA_WORD: i64 = 4
+const BUILD_DATA_NUMBER: i64 = 5
+const BUILD_DATA_TAG: i64 = 6
+const BUILD_DATA_OPTION: i64 = 7
+
+struct BuildData {
+    source: String,
+    name: String,
+    json: bool,
+    cursor: i64,
+    kinds: i64,
+    values: i64,
+    labels: i64,
+    children: i64,
+    spans: i64,
+    diagnostics: i64,
+}
+
+fn build_data(source: String, name: String, json: bool) -> BuildData {
+    return BuildData { source: source, name: name, json: json, cursor: build_int_buffer(1, 0),
+        kinds: build_int_buffer(1, 0), values: svec_new(), labels: svec_new(), children: build_int_buffer(1, 0),
+        spans: build_int_buffer(2, 0), diagnostics: svec_new() }
+}
+
+fn build_pos(data: BuildData) -> i64 { return ivec_get(data.cursor, 0) }
+
+fn build_seek(data: BuildData, pos: i64) { ivec_set(data.cursor, 0, pos) }
+
+fn build_peek(data: BuildData) -> i64 {
+    if build_pos(data) >= str_len(data.source) { return -1 }
+    return str_at(data.source, build_pos(data))
+}
+
+fn build_data_error(data: BuildData, message: String) -> i64 {
+    if svec_len(data.diagnostics) == 0 {
+        let mut line = 1
+        let mut column = 1
+        let mut i = 0
+        while i < build_pos(data) {
+            if str_at(data.source, i) == 10 {
+                line += 1
+                column = 1
+            } else { column += 1 }
+            i += 1
+        }
+        let _error = svec_push(data.diagnostics, data.name ++ ":" ++ i64_text(line) ++ ":" ++ i64_text(column) ++ ": " ++ message)
+    }
+    return 0
+}
+
+fn build_data_problem(data: BuildData) -> String {
+    if svec_len(data.diagnostics) == 0 { return "" }
+    return svec_get(data.diagnostics, 0)
+}
+
+fn build_skip(data: BuildData) {
+    let mut i = build_pos(data)
+    while i < str_len(data.source) {
+        let byte = str_at(data.source, i)
+        if byte == 32 || byte == 9 || byte == 13 || byte == 10 {
+            i += 1
+        } else if !data.json && byte == 47 && i + 1 < str_len(data.source) && str_at(data.source, i + 1) == 47 {
+            i = build_find_byte(data.source, 10, i + 2)
+        } else if !data.json && byte == 47 && i + 1 < str_len(data.source) && str_at(data.source, i + 1) == 42 {
+            let mut depth = 1
+            i += 2
+            while i + 1 < str_len(data.source) && depth != 0 {
+                let pair = str_slice(data.source, i, i + 2)
+                if str_eq(pair, "/*") {
+                    depth += 1
+                    i += 2
+                } else if str_eq(pair, "*/") {
+                    depth -= 1
+                    i += 2
+                } else { i += 1 }
+            }
+            if depth != 0 {
+                build_seek(data, str_len(data.source))
+                let _error = build_data_error(data, "unterminated comment")
+                return
+            }
+        } else { break }
+    }
+    build_seek(data, i)
+}
+
+fn build_take(data: BuildData, byte: i64) -> bool {
+    build_skip(data)
+    if build_peek(data) != byte { return false }
+    build_seek(data, build_pos(data) + 1)
+    return true
+}
+
+fn build_utf8(out: i64, code: i64) {
+    if code < 128 { buf_push_byte(out, code) }
+    else if code < 2048 {
+        buf_push_byte(out, 192 | (code >> 6))
+        buf_push_byte(out, 128 | (code & 63))
+    } else if code < 65536 {
+        buf_push_byte(out, 224 | (code >> 12))
+        buf_push_byte(out, 128 | ((code >> 6) & 63))
+        buf_push_byte(out, 128 | (code & 63))
+    } else {
+        buf_push_byte(out, 240 | (code >> 18))
+        buf_push_byte(out, 128 | ((code >> 12) & 63))
+        buf_push_byte(out, 128 | ((code >> 6) & 63))
+        buf_push_byte(out, 128 | (code & 63))
+    }
+}
+
+fn build_read_hex(data: BuildData, count: i64) -> i64 {
+    let mut value = 0
+    let mut i = 0
+    while i < count {
+        let digit = build_hex_value(build_peek(data))
+        if digit < 0 { return -1 }
+        value = value * 16 + digit
+        build_seek(data, build_pos(data) + 1)
+        i += 1
+    }
+    return value
+}
+
+fn build_read_string(data: BuildData) -> String {
+    if !build_take(data, 34) {
+        let _error = build_data_error(data, "expected string literal")
+        return ""
+    }
+    let out = buf_new()
+    while build_pos(data) < str_len(data.source) {
+        let mut byte = build_peek(data)
+        build_seek(data, build_pos(data) + 1)
+        if byte == 34 { return buf_as_str(out) }
+        if byte < 32 { break }
+        if byte == 92 {
+            byte = build_peek(data)
+            if byte < 0 { break }
+            build_seek(data, build_pos(data) + 1)
+            if byte == 110 { byte = 10 }
+            else if byte == 114 { byte = 13 }
+            else if byte == 116 { byte = 9 }
+            else if byte == 98 { byte = 8 }
+            else if byte == 102 { byte = 12 }
+            else if byte == 117 {
+                byte = build_read_hex(data, 4)
+                if byte >= 55296 && byte <= 56319 {
+                    let pos = build_pos(data)
+                    if pos + 2 > str_len(data.source) || !str_eq(str_slice(data.source, pos, pos + 2), "\\u") { break }
+                    build_seek(data, pos + 2)
+                    let low = build_read_hex(data, 4)
+                    if low < 56320 || low > 57343 { break }
+                    byte = 65536 + (byte - 55296) * 1024 + low - 56320
+                }
+                if byte <= 0 || (byte >= 56320 && byte <= 57343) { break }
+                build_utf8(out, byte)
+                continue
+            } else if byte != 34 && byte != 92 && byte != 47 { break }
+        }
+        buf_push_byte(out, byte)
+    }
+    let _error = build_data_error(data, "invalid or unterminated string")
+    return ""
+}
+
+fn build_read_word(data: BuildData) -> String {
+    build_skip(data)
+    let start = build_pos(data)
+    let mut end = start
+    while end < str_len(data.source) && build_word_byte(str_at(data.source, end)) { end += 1 }
+    build_seek(data, end)
+    return str_slice(data.source, start, end)
+}
+
+fn build_new_node(data: BuildData, kind: i64, label: String, value: String, children: i64) -> i64 {
+    let node = ivec_push(data.kinds, kind)
+    let _label = svec_push(data.labels, label)
+    let _value = svec_push(data.values, value)
+    let _children = ivec_push(data.children, children)
+    let _start = ivec_push(data.spans, 0)
+    let _end = ivec_push(data.spans, 0)
+    return node
+}
+
+fn build_kind(data: BuildData, node: i64) -> i64 { return ivec_get(data.kinds, node) }
+
+fn build_value(data: BuildData, node: i64) -> String {
+    if node <= 0 { return "" }
+    return svec_get(data.values, node - 1)
+}
+
+fn build_label(data: BuildData, node: i64) -> String { return svec_get(data.labels, node - 1) }
+
+fn build_children(data: BuildData, node: i64) -> i64 { return ivec_get(data.children, node) }
+
+fn build_field(data: BuildData, parent: i64, label: String) -> i64 {
+    if parent == 0 { return 0 }
+    let children = build_children(data, parent)
+    if children == 0 { return 0 }
+    let mut i = 0
+    while i < ivec_len(children) {
+        let node = ivec_get(children, i)
+        if str_eq(build_label(data, node), label) { return node }
+        i += 1
+    }
+    return 0
+}
+
+fn build_fields_allowed(data: BuildData, node: i64, fields: String) -> bool {
+    if build_kind(data, node) != BUILD_DATA_OBJECT { return false }
+    let children = build_children(data, node)
+    let mut i = 0
+    while i < ivec_len(children) {
+        let label = build_label(data, ivec_get(children, i))
+        if !build_one_of(label, fields) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_read_collection(data: BuildData, label: String, depth: i64, object: bool) -> i64 {
+    let children = ivec_new()
+    let keys = svec_new()
+    let end = if object { 125 } else { 93 }
+    if !build_take(data, end) {
+        while true {
+            let mut field = ""
+            if object {
+                field = if data.json { build_read_string(data) } else { build_read_word(data) }
+                if (!data.json && !build_identifier(field)) || !str_eq(build_data_problem(data), "") {
+                    return build_data_error(data, "expected field name")
+                }
+                if build_string_index(keys, field) >= 0 { return build_data_error(data, "duplicate field " ++ field) }
+                let _key = svec_push(keys, field)
+                if !build_take(data, 58) && (data.json || !build_take(data, 61)) {
+                    return build_data_error(data, "expected ':'")
+                }
+            }
+            let node = build_read_value(data, field, depth + 1)
+            if node == 0 { return 0 }
+            let _child = ivec_push(children, node)
+            if build_take(data, end) { break }
+            if !build_take(data, 44) { return build_data_error(data, "expected ','") }
+            if !data.json && build_take(data, end) { break }
+        }
+    }
+    return build_new_node(data, if object { BUILD_DATA_OBJECT } else { BUILD_DATA_ARRAY }, label, "", children)
+}
+
+fn build_read_value(data: BuildData, label: String, depth: i64) -> i64 {
+    build_skip(data)
+    let start = build_pos(data)
+    let node = build_read_value_at(data, label, depth)
+    if node != 0 {
+        ivec_set(data.spans, node * 2, start)
+        ivec_set(data.spans, node * 2 + 1, build_pos(data))
+    }
+    return node
+}
+
+fn build_read_value_at(data: BuildData, label: String, depth: i64) -> i64 {
+    if depth >= 64 { return build_data_error(data, "data nesting exceeds 64 levels") }
+    if build_take(data, 123) { return build_read_collection(data, label, depth, true) }
+    if build_take(data, 91) { return build_read_collection(data, label, depth, false) }
+    if build_peek(data) == 34 {
+        let value = build_read_string(data)
+        if !str_eq(build_data_problem(data), "") { return 0 }
+        return build_new_node(data, BUILD_DATA_STRING, label, value, 0)
+    }
+    if !data.json && build_take(data, 46) {
+        if build_take(data, 123) { return build_read_collection(data, label, depth, true) }
+        let tag = build_read_word(data)
+        if !build_identifier(tag) { return build_data_error(data, "expected enum tag") }
+        return build_new_node(data, BUILD_DATA_TAG, label, tag, 0)
+    }
+    let byte = build_peek(data)
+    if data.json && (byte == 45 || (byte >= 48 && byte <= 57)) { return build_json_number(data, label) }
+    let negative = build_take(data, 45)
+    let word = build_read_word(data)
+    if str_eq(word, "") { return build_data_error(data, "expected data literal") }
+    let first = str_at(word, 0)
+    if first >= 48 && first <= 57 {
+        let number = if negative { "-" ++ word } else { word }
+        return build_new_node(data, BUILD_DATA_NUMBER, label, number, 0)
+    }
+    if !negative && build_one_of(word, "true|false|null") {
+        return build_new_node(data, BUILD_DATA_WORD, label, word, 0)
+    }
+    if !data.json && !negative && build_one_of(word, "None|Some") {
+        let mut value = ""
+        if str_eq(word, "Some") {
+            if !build_take(data, 40) { return build_data_error(data, "expected '('") }
+            value = build_read_string(data)
+            if !build_take(data, 41) { return build_data_error(data, "expected ')'") }
+        }
+        return build_new_node(data, BUILD_DATA_OPTION, label, value, 0)
+    }
+    return build_data_error(data, "unexpected token " ++ word)
+}
+
+fn build_number_digits(data: BuildData) -> bool {
+    let start = build_pos(data)
+    while build_peek(data) >= 48 && build_peek(data) <= 57 { build_seek(data, build_pos(data) + 1) }
+    return build_pos(data) > start
+}
+
+fn build_json_number(data: BuildData, label: String) -> i64 {
+    let start = build_pos(data)
+    if build_peek(data) == 45 { build_seek(data, start + 1) }
+    if build_peek(data) == 48 { build_seek(data, build_pos(data) + 1) }
+    else if !build_number_digits(data) { return build_data_error(data, "invalid JSON number") }
+    if build_peek(data) == 46 {
+        build_seek(data, build_pos(data) + 1)
+        if !build_number_digits(data) { return build_data_error(data, "expected fraction digits") }
+    }
+    if build_peek(data) == 69 || build_peek(data) == 101 {
+        build_seek(data, build_pos(data) + 1)
+        if build_peek(data) == 43 || build_peek(data) == 45 { build_seek(data, build_pos(data) + 1) }
+        if !build_number_digits(data) { return build_data_error(data, "expected exponent digits") }
+    }
+    return build_new_node(data, BUILD_DATA_NUMBER, label, str_slice(data.source, start, build_pos(data)), 0)
+}
+
+struct BuildDocument { data: BuildData, root: i64, error: String }
+
+fn build_parse_data(source: String, name: String, json: bool) -> BuildDocument {
+    let data = build_data(source, name, json)
+    let root = build_read_value(data, "", 0)
+    build_skip(data)
+    if root != 0 && build_peek(data) >= 0 { let _error = build_data_error(data, "unexpected trailing data") }
+    return BuildDocument { data: data, root: root, error: build_data_problem(data) }
+}
+
+fn build_field_text(data: BuildData, node: i64, key: String) -> String { return build_value(data, build_field(data, node, key)) }
+
+fn build_manifest_path(path: String, parents: bool, glob: bool) -> bool {
+    if str_eq(path, "") || build_absolute(path) || build_ends(path, "/") { return false }
+    let parts = build_strings(path, 47)
+    let mut i = 0
+    while i < svec_len(parts) {
+        let part = svec_get(parts, i)
+        if (!parents && str_eq(part, "..")) || (build_contains(part, "*") && !(glob && str_eq(part, "*"))) { return false }
+        let mut j = 0
+        while j < str_len(part) {
+            let byte = str_at(part, j)
+            if byte < 32 || byte == 127 || byte == 92 || byte == 58 { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn build_manifest_list(data: BuildData, node: i64, mode: i64) -> bool {
+    if node == 0 { return true }
+    if build_kind(data, node) != BUILD_DATA_ARRAY { return false }
+    let children = build_children(data, node)
+    let keys = svec_new()
+    let mut i = 0
+    while i < ivec_len(children) {
+        let child = ivec_get(children, i)
+        let value = build_value(data, child)
+        let kind = build_kind(data, child)
+        let mut key = value
+        if mode == 3 {
+            if (kind != BUILD_DATA_TAG && !(data.json && kind == BUILD_DATA_STRING)) ||
+                !build_one_of(value, "net|fs|env|proc|ffi|unsafe") { return false }
+        } else {
+            if kind != BUILD_DATA_STRING || str_eq(value, "") { return false }
+            if mode != 0 {
+                if !build_manifest_path(value, false, mode == 2) { return false }
+                key = build_normal_path(value)
+            }
+        }
+        if build_string_index(keys, key) >= 0 { return false }
+        let _key = svec_push(keys, key)
+        i += 1
+    }
+    return true
+}
+
+fn build_fnv32(text: String) -> i64 {
+    let mut hash = 2166136261
+    let mut i = 0
+    while i < str_len(text) {
+        hash = ((hash ^ str_at(text, i)) * 16777619) & 4294967295
+        i += 1
+    }
+    return hash
+}
+
+fn build_fingerprint_valid(text: String, name: String) -> bool {
+    let lower = build_lower(text)
+    let mut start = 0
+    let mut radix = 10
+    if str_starts_with(lower, "0x") { start = 2; radix = 16 }
+    else if str_starts_with(lower, "0b") { start = 2; radix = 2 }
+    else if str_starts_with(lower, "0o") { start = 2; radix = 8 }
+    if start == str_len(lower) { return false }
+    let mut value: u64 = 0
+    let limit: u64 = 18446744073709551615
+    let mut i = start
+    while i < str_len(lower) {
+        let byte = str_at(lower, i)
+        if byte != 95 {
+            let digit = build_hex_value(byte)
+            if digit < 0 || digit >= radix || value > (limit - (digit as u64)) / (radix as u64) { return false }
+            value = value * (radix as u64) + (digit as u64)
+        }
+        i += 1
+    }
+    return (value >> 32) != 0 && ((value & 4294967295) as i64) == build_fnv32(name)
+}
+
+fn build_registry_url(url: String) -> bool {
+    return str_starts_with(url, "sparse+") && build_ends(url, "/") &&
+        !build_contains(url, "?") && build_http_url(build_tail(url, 7), true)
+}
+
+fn build_integrity_hash(text: String) -> String {
+    let hash = if str_starts_with(text, "blake3-") { build_tail(text, 7) } else { text }
+    if !build_hex_digest(hash, 64) { return "" }
+    return "blake3-" ++ build_lower(hash)
+}
+
+fn build_commit_id(value: String) -> bool {
+    return (str_len(value) == 40 || str_len(value) == 64) && build_hex_digest(value, str_len(value)) &&
+        str_eq(value, build_lower(value))
+}
+
+fn build_data_string_field(data: BuildData, node: i64, key: String) -> bool {
+    let field = build_field(data, node, key)
+    return field == 0 || build_kind(data, field) == BUILD_DATA_STRING
+}
+
+fn build_dependency_valid(data: BuildData, node: i64) -> bool {
+    if !build_fields_allowed(data, node, "package|version|fingerprint|path|url|git|rev|tag|branch|hash|lazy|options") { return false }
+    let alias = build_label(data, node)
+    let package_field = build_field(data, node, "package")
+    let name = if package_field == 0 { alias } else { build_value(data, package_field) }
+    if !build_package_name(alias) || !build_package_name(name) ||
+        (package_field != 0 && build_kind(data, package_field) != BUILD_DATA_STRING) { return false }
+    let version = build_field_text(data, node, "version")
+    let fingerprint = build_field(data, node, "fingerprint")
+    if (build_field(data, node, "version") != 0 && (!build_data_string_field(data, node, "version") || !build_version(version))) ||
+        (fingerprint != 0 && (build_kind(data, fingerprint) != BUILD_DATA_NUMBER ||
+            !build_fingerprint_valid(build_value(data, fingerprint), name))) { return false }
+    let path = build_field_text(data, node, "path")
+    let url = build_field_text(data, node, "url")
+    let git = build_field_text(data, node, "git")
+    let revision = build_field_text(data, node, "rev")
+    let tag = build_field_text(data, node, "tag")
+    let branch = build_field_text(data, node, "branch")
+    let hash = build_field_text(data, node, "hash")
+    let lazy = build_field(data, node, "lazy")
+    if lazy != 0 && (build_kind(data, lazy) != BUILD_DATA_WORD || !build_one_of(build_value(data, lazy), "true|false")) { return false }
+    let keys = build_strings("path url git rev tag branch hash", 32)
+    let mut i = 0
+    while i < svec_len(keys) {
+        let field = build_field(data, node, svec_get(keys, i))
+        if field != 0 && (build_kind(data, field) != BUILD_DATA_STRING || str_eq(build_value(data, field), "")) { return false }
+        i += 1
+    }
+    let source_count = (if str_eq(path, "") { 0 } else { 1 }) + (if str_eq(url, "") { 0 } else { 1 }) +
+        (if str_eq(git, "") { 0 } else { 1 })
+    if source_count > 1 || (source_count == 0 && str_eq(version, "")) { return false }
+    let selectors = (if str_eq(revision, "") { 0 } else { 1 }) + (if str_eq(tag, "") { 0 } else { 1 }) +
+        (if str_eq(branch, "") { 0 } else { 1 })
+    if selectors > 1 || (selectors != 0 && str_eq(git, "")) { return false }
+    if !str_eq(path, "") && !build_manifest_path(path, true, false) { return false }
+    if !str_eq(url, "") && (!build_http_url(url, false) || str_eq(hash, "")) { return false }
+    if !str_eq(git, "") && !build_http_url(git, true) && !build_manifest_path(git, true, false) &&
+        !str_starts_with(git, "file://") && !str_starts_with(git, "ssh://") { return false }
+    if !str_eq(hash, "") && str_eq(build_integrity_hash(hash), "") { return false }
+    let options = build_field(data, node, "options")
+    return build_manifest_options(data, options)
+}
+
+fn build_manifest_options(data: BuildData, node: i64) -> bool {
+    if node == 0 { return true }
+    if build_kind(data, node) != BUILD_DATA_OBJECT { return false }
+    let children = build_children(data, node)
+    let mut i = 0
+    while i < ivec_len(children) {
+        let option = ivec_get(children, i)
+        let kind = build_kind(data, option)
+        if !build_package_name(build_label(data, option)) { return false }
+        if kind == BUILD_DATA_OBJECT {
+            let tag = build_field(data, option, "enum")
+            if !data.json || !build_fields_allowed(data, option, "enum") || build_kind(data, tag) != BUILD_DATA_STRING ||
+                !build_package_name(build_value(data, tag)) { return false }
+        } else if kind == BUILD_DATA_NUMBER {
+            if str_eq(build_signed_literal(build_value(data, option)), "") { return false }
+        } else if kind != BUILD_DATA_STRING && kind != BUILD_DATA_TAG &&
+            (kind != BUILD_DATA_WORD || !build_one_of(build_value(data, option), "true|false")) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_manifest_validate(doc: BuildDocument) -> String {
+    if !str_eq(doc.error, "") { return doc.error }
+    let d = doc.data
+    let n = doc.root
+    let name = build_field_text(d, n, "name")
+    if !build_fields_allowed(d, n, "name|version|kovar|keel|fingerprint|paths|dependencies|deps|build_deps|dev_deps|capabilities|links_native") ||
+        !build_package_name(name) || build_kind(d, build_field(d, n, "name")) != BUILD_DATA_STRING {
+        return d.name ++ ": invalid package fields or name"
+    }
+    let versions = build_strings("version kovar keel", 32)
+    let mut i = 0
+    while i < svec_len(versions) {
+        let key = svec_get(versions, i)
+        if build_field(d, n, key) != 0 && (!build_data_string_field(d, n, key) || !build_version(build_field_text(d, n, key))) {
+            return d.name ++ ": expected " ++ key ++ " version MAJOR.MINOR.PATCH"
+        }
+        i += 1
+    }
+    let fp = build_field(d, n, "fingerprint")
+    if fp != 0 && (build_kind(d, fp) != BUILD_DATA_NUMBER || !build_fingerprint_valid(build_value(d, fp), name)) {
+        return d.name ++ ": fingerprint checksum mismatch for " ++ name
+    }
+    if !build_manifest_list(d, build_field(d, n, "paths"), 1) ||
+        !build_manifest_list(d, build_field(d, n, "dependencies"), 0) ||
+        !build_manifest_list(d, build_field(d, n, "capabilities"), 3) { return d.name ++ ": invalid package list" }
+    let native = build_field(d, n, "links_native")
+    if native != 0 && build_kind(d, native) != BUILD_DATA_STRING && build_kind(d, native) != BUILD_DATA_OPTION {
+        return d.name ++ ": invalid links_native"
+    }
+    let groups = build_strings("deps build_deps dev_deps", 32)
+    i = 0
+    while i < svec_len(groups) {
+        let group = build_field(d, n, svec_get(groups, i))
+        if group != 0 {
+            if build_kind(d, group) != BUILD_DATA_OBJECT { return d.name ++ ": expected dependencies object" }
+            let children = build_children(d, group)
+            let mut j = 0
+            while j < ivec_len(children) {
+                let dep = ivec_get(children, j)
+                if !build_dependency_valid(d, dep) { return d.name ++ ": invalid dependency " ++ build_label(d, dep) }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_work_validate(doc: BuildDocument) -> String {
+    if !str_eq(doc.error, "") { return doc.error }
+    let d = doc.data
+    let n = doc.root
+    let members = build_field(d, n, "members")
+    if !build_fields_allowed(d, n, "members|kovar|keel|overrides|registries|remote_cache") ||
+        members == 0 || !build_manifest_list(d, members, 2) { return d.name ++ ": invalid or missing members" }
+    let min_version = build_field(d, n, "kovar")
+    let legacy = build_field(d, n, "keel")
+    if (min_version != 0 && (build_kind(d, min_version) != BUILD_DATA_STRING || !build_version(build_value(d, min_version)))) ||
+        (legacy != 0 && (build_kind(d, legacy) != BUILD_DATA_STRING || !build_version(build_value(d, legacy)))) {
+        return d.name ++ ": invalid compiler version"
+    }
+    let maps = build_strings("overrides registries", 32)
+    let mut i = 0
+    while i < svec_len(maps) {
+        let map = build_field(d, n, svec_get(maps, i))
+        if map != 0 {
+            if build_kind(d, map) != BUILD_DATA_OBJECT { return d.name ++ ": expected workspace mapping" }
+            let entries = build_children(d, map)
+            let mut j = 0
+            while j < ivec_len(entries) {
+                let value = ivec_get(entries, j)
+                let text = build_value(d, value)
+                let valid = if i == 0 { build_manifest_path(text, true, false) } else { build_registry_url(text) }
+                if build_kind(d, value) != BUILD_DATA_STRING || !valid { return d.name ++ ": invalid workspace mapping" }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    let remote = build_field(d, n, "remote_cache")
+    if remote != 0 {
+        let url = build_field(d, remote, "url")
+        let mode = build_field(d, remote, "mode")
+        if !build_fields_allowed(d, remote, "url|mode") || build_kind(d, url) != BUILD_DATA_STRING ||
+            !str_starts_with(build_value(d, url), "grpcs://") || str_len(build_value(d, url)) <= 8 ||
+            build_kind(d, mode) != BUILD_DATA_TAG { return d.name ++ ": remote cache requires grpcs:// and a mode" }
+    }
+    return ""
+}
+
+fn build_lock_entry_valid(d: BuildData, node: i64, local_sources: bool) -> bool {
+    let name = build_field_text(d, node, "name")
+    let version = build_field_text(d, node, "version")
+    let version_alias = build_field(d, node, "vers")
+    if version_alias != 0 && build_field(d, node, "version") != 0 { return false }
+    let mut url = build_field_text(d, node, "url")
+    let source = build_field_text(d, node, "source")
+    let git = build_field_text(d, node, "git")
+    let mut rev = build_field_text(d, node, "rev")
+    if !str_eq(source, "") && !str_eq(url, "") { return false }
+    if str_eq(url, "") { url = source }
+    if !str_eq(git, "") {
+        if !str_eq(url, "") { return false }
+        url = "git+" ++ git
+    }
+    if !build_fields_allowed(d, node, "name|version|vers|url|git|source|rev|hash|fingerprint|capabilities|lazy|links_native|options|deps") ||
+        !build_package_name(name) || !build_version(if str_eq(version, "") { build_field_text(d, node, "vers") } else { version }) ||
+        str_eq(build_integrity_hash(build_field_text(d, node, "hash")), "") ||
+        !build_manifest_list(d, build_field(d, node, "capabilities"), 3) ||
+        !build_manifest_options(d, build_field(d, node, "options")) { return false }
+    let fields = build_strings("name version vers url source git rev hash", 32)
+    let mut i = 0
+    while i < svec_len(fields) {
+        if !build_data_string_field(d, node, svec_get(fields, i)) { return false }
+        i += 1
+    }
+    let lazy = build_field(d, node, "lazy")
+    if lazy != 0 && (build_kind(d, lazy) != BUILD_DATA_WORD || !build_one_of(build_value(d, lazy), "true|false")) { return false }
+    let native = build_field(d, node, "links_native")
+    if native != 0 && !build_data_string_field(d, node, "links_native") && build_kind(d, native) != BUILD_DATA_OPTION {
+        return false
+    }
+    let deps = build_field(d, node, "deps")
+    if deps != 0 {
+        if build_kind(d, deps) != BUILD_DATA_OBJECT { return false }
+        let children = build_children(d, deps)
+        i = 0
+        while i < ivec_len(children) {
+            let child = ivec_get(children, i)
+            if !build_package_name(build_label(d, child)) || build_kind(d, child) != BUILD_DATA_STRING ||
+                !build_version(build_value(d, child)) { return false }
+            i += 1
+        }
+    }
+    let fp = build_field(d, node, "fingerprint")
+    if fp != 0 && ((build_kind(d, fp) != BUILD_DATA_STRING && build_kind(d, fp) != BUILD_DATA_NUMBER) ||
+        !build_fingerprint_valid(build_value(d, fp), name)) { return false }
+    if local_sources && str_starts_with(url, "path:") {
+        return str_eq(rev, "") && build_manifest_path(build_tail(url, 5), true, false)
+    }
+    if str_starts_with(url, "git+") || !str_eq(rev, "") {
+        if str_starts_with(url, "git+") { url = build_tail(url, 4) }
+        let hash = build_find_byte(url, 35, 0)
+        if hash < str_len(url) {
+            let pinned = build_tail(url, hash + 1)
+            if !str_eq(rev, "") && !str_eq(rev, pinned) { return false }
+            rev = pinned
+            url = str_slice(url, 0, hash)
+        }
+        return build_commit_id(rev) && ((build_http_url(url, true) && !build_contains(url, "?")) ||
+            (local_sources && str_starts_with(url, "file://") && build_absolute(build_tail(url, 7))))
+    }
+    return build_registry_url(url) || build_http_url(url, false)
+}
+
+fn build_lock_validate(doc: BuildDocument, local_sources: bool) -> String {
+    if !str_eq(doc.error, "") { return doc.error }
+    let d = doc.data
+    let root = doc.root
+    let entries = build_field(d, root, "packages")
+    if !build_fields_allowed(d, root, "lock_version|packages") || build_kind(d, entries) != BUILD_DATA_ARRAY ||
+        build_kind(d, build_field(d, root, "lock_version")) != BUILD_DATA_NUMBER ||
+        !str_eq(build_field_text(d, root, "lock_version"), "1") { return d.name ++ ": invalid lockfile envelope" }
+    let families = svec_new()
+    let children = build_children(d, entries)
+    let mut i = 0
+    while i < ivec_len(children) {
+        let node = ivec_get(children, i)
+        let name = build_field_text(d, node, "name")
+        if !build_lock_entry_valid(d, node, local_sources) { return d.name ++ ": invalid lock entry " ++ name }
+        let version = build_field_text(d, node, "version")
+        let family = name ++ "@" ++ build_compat_family(if str_eq(version, "") { build_field_text(d, node, "vers") } else { version })
+        if build_string_index(families, family) >= 0 { return d.name ++ ": duplicate lock family " ++ family }
+        let _family = svec_push(families, family)
+        i += 1
+    }
+    return ""
+}
+
+fn build_bridge_path(root: String, primary: String, legacy: String) -> String {
+    let path = build_path(root, primary)
+    if build_file_stat(path).kind == 0 {
+        let fallback = build_path(root, legacy)
+        if build_file_stat(fallback).kind == 1 { return fallback }
+    }
+    return path
+}
+
+fn build_project_file(root: String, kind: String) -> String {
+    if str_eq(kind, "script") { return build_bridge_path(root, "build.kova", "build.keel") }
+    return build_bridge_path(root, "kovar." ++ kind, "keel." ++ kind)
+}
+
+fn build_read_manifest(root: String, kind: String) -> BuildDocument {
+    let path = build_project_file(root, kind)
+    let source = build_read_text_file(path, 16777216)
+    let probe = build_data(source, path, false)
+    let json = str_eq(kind, "lock") && build_take(probe, 123) && (build_take(probe, 34) || build_take(probe, 125))
+    let doc = build_parse_data(source, path, json)
+    let error = if str_eq(kind, "mod") { build_manifest_validate(doc) }
+        else if str_eq(kind, "work") { build_work_validate(doc) } else { build_lock_validate(doc, true) }
+    return BuildDocument { data: doc.data, root: doc.root, error: error }
+}
+
+fn build_source_path(root: String, stem: String) -> String {
+    return build_bridge_path(root, stem ++ ".kova", stem ++ ".keel")
+}
+
+struct BuildScriptTokens { tokens: i64, kinds: i64, error: String }
+
+fn build_script_tokens(source: String, name: String) -> BuildScriptTokens {
+    let d = build_data(source, name, false)
+    let values = svec_new()
+    let kinds = ivec_new()
+    let stack = build_int_buffer(128, 0)
+    let mut depth = 0
+    build_skip(d)
+    while build_peek(d) >= 0 && str_eq(build_data_problem(d), "") {
+        let byte = build_peek(d)
+        let mut token = ""
+        let mut kind = byte
+        if byte == 34 {
+            token = build_read_string(d)
+        } else if build_word_byte(byte) {
+            kind = 0
+            token = build_read_word(d)
+            if build_one_of(token, "unsafe|extern|island|spawn") {
+                let _error = build_data_error(d, "BuildEvalDomain: " ++ token ++ " is unavailable")
+            }
+        } else {
+            let start = build_pos(d)
+            build_seek(d, start + 1)
+            token = str_slice(source, start, start + 1)
+            if byte == 40 || byte == 123 || byte == 91 {
+                if depth == 128 { let _error = build_data_error(d, "build script nesting limit"); break }
+                ivec_set(stack, depth, if byte == 40 { 41 } else { byte + 2 })
+                depth += 1
+            } else if byte == 41 || byte == 125 || byte == 93 {
+                if depth == 0 || ivec_get(stack, depth - 1) != byte {
+                    let _error = build_data_error(d, "unbalanced build script delimiter")
+                    break
+                }
+                depth -= 1
+            }
+        }
+        let _token = svec_push(values, token)
+        let _kind = ivec_push(kinds, kind)
+        build_skip(d)
+    }
+    if depth != 0 { let _error = build_data_error(d, "unclosed build script delimiter") }
+    return BuildScriptTokens { tokens: values, kinds: kinds, error: build_data_problem(d) }
+}
+
+fn build_validate_script(source: String, name: String) -> BuildScriptTokens {
+    let script = build_script_tokens(source, name)
+    if !str_eq(script.error, "") { return script }
+    let tokens = script.tokens
+    let mut entry = false
+    let mut i = 0
+    let mut error = ""
+    while i + 1 < svec_len(tokens) && str_eq(error, "") {
+        let token = svec_get(tokens, i)
+        if ivec_get(script.kinds, i) == 0 {
+            let next = svec_get(tokens, i + 1)
+            let previous = if i > 0 { svec_get(tokens, i - 1) } else { "" }
+            if str_eq(token, "fn") && str_eq(next, "build") { entry = true }
+            if str_eq(next, "(") && !build_one_of(previous, ".|fn") &&
+                !build_one_of(token, "if|while|match|return|orelse|Some|Ok|Err") {
+                error = name ++ ": BuildEvalDomain: call is outside the std.build allowlist"
+            }
+            if str_eq(token, "import") && (i + 3 >= svec_len(tokens) || !str_eq(next, "std") ||
+                !str_eq(svec_get(tokens, i + 2), ".") || !str_eq(svec_get(tokens, i + 3), "build")) {
+                error = name ++ ": BuildEvalDomain: only std.build imports are allowed"
+            }
+            if !str_eq(next, "") && (str_eq(next, "(") || str_eq(next, "[")) && i > 0 && str_eq(svec_get(tokens, i - 1), ".") &&
+                !build_one_of(token, "path|option|standard_target|standard_optimize|add_exe|add_lib|add_test|add_benchmark|add_run_artifact|add_options|add_write_files|add|add_arg|add_file_arg|add_output_file|add_generated_module|add_options|add_c_source_files|add_include_path|link_libc|link_library|install_artifact|step|depend_on|dependency|module|get|join") {
+                error = name ++ ": BuildEvalDomain: unsupported build method " ++ token
+            }
+            if str_eq(token, "path") && str_eq(next, "(") && i + 2 < svec_len(tokens) &&
+                ivec_get(script.kinds, i + 2) == 34 && !build_manifest_path(svec_get(tokens, i + 2), false, false) {
+                error = name ++ ": BuildEvalDomain: path is outside the workspace"
+            }
+        }
+        i += 1
+    }
+    if !entry && str_eq(error, "") { error = name ++ ": missing build function" }
+    return BuildScriptTokens { tokens: tokens, kinds: script.kinds, error: error }
+}

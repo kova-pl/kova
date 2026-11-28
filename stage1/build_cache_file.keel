@@ -1,0 +1,453 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+
+// The Bridge represents C buffer addresses as i64 on 64-bit compiler hosts.
+extern "c" fn keel_host_open(path: String, flags: u64, mode: u64) -> i64
+extern "c" fn keel_host_close(file: i64) -> i64
+extern "c" fn keel_host_read(file: i64, data: i64, length: u64) -> i64
+extern "c" fn keel_host_write(file: i64, data: i64, length: u64) -> i64
+extern "c" fn keel_host_stat(path: String, data: i64) -> i64
+extern "c" fn keel_host_last_error(data: *mut u8, capacity: u64)
+extern "c" fn keel_host_mkdir_p(path: String) -> i64
+extern "c" fn keel_host_rename(from: String, to: String) -> i64
+extern "c" fn keel_host_unlink(path: String) -> i64
+extern "c" fn keel_host_rmdir(path: String) -> i64
+extern "c" fn keel_host_opendir(path: String) -> i64
+extern "c" fn keel_host_readdir_next(dir: i64, data: i64, capacity: u64, length: i64) -> i64
+extern "c" fn keel_host_closedir(dir: i64) -> i64
+extern "c" fn keel_crypto_random_bytes(data: *mut u8, length: u64) -> i32
+
+// The shim supports replacing rename but does not expose a sync or a
+// no-replace operation. Its file handle is a POSIX fd or a Windows HANDLE.
+extern "c" fn fsync(file: i32) -> i32
+extern "c" fn link(source: String, destination: String) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn FlushFileBuffers(file: i64) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn CreateHardLinkW(destination: *u8, source: *u8, attributes: i64) -> i32
+
+@cfg(target_os: "linux")
+fn build_sync_file(file: i64) -> bool { return unsafe { fsync(file as i32) } == 0 }
+
+@cfg(target_os: "macos")
+fn build_sync_file(file: i64) -> bool { return unsafe { fsync(file as i32) } == 0 }
+
+@cfg(target_os: "windows")
+fn build_sync_file(file: i64) -> bool { return unsafe { FlushFileBuffers(file) } != 0 }
+
+@cfg(target_os: "linux")
+fn build_link_file(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "macos")
+fn build_link_file(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "windows")
+fn build_link_file(source: String, destination: String) -> bool {
+    let from = build_wide_path(source)
+    let to = build_wide_path(destination)
+    let ok = from != 0 && to != 0 && unsafe {
+        CreateHardLinkW(keel_bytes_data(to) as *u8, keel_bytes_data(from) as *u8, 0)
+    } != 0
+    build_bytes_drop(from)
+    build_bytes_drop(to)
+    return ok
+}
+
+extern "c" fn lseek(file: i32, offset: i64, whence: i32) -> i64
+extern "c" fn mmap(address: i64, length: u64, protect: i32, flags: i32, file: i32, offset: i64) -> i64
+extern "c" fn munmap(address: i64, length: u64) -> i32
+extern "c" fn memmove(destination: i64, source: i64, length: u64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn GetFileSizeEx(file: i64, size: *mut u8) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn CreateFileMappingW(file: i64, attributes: i64, protect: u32, high: u32, low: u32, name: i64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn MapViewOfFile(mapping: i64, access: u32, high: u32, low: u32, length: u64) -> i64
+
+@cfg(target_os: "windows")
+extern "c" fn UnmapViewOfFile(address: i64) -> i32
+
+struct BuildFileMapping { address: i64, size: i64 }
+
+@cfg(target_os: "linux")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let size = unsafe { lseek(file as i32, 0, 2) } // SEEK_END
+    if size > 0 && size <= limit {
+        let address = unsafe { mmap(0, size as u64, 1, 1, file as i32, 0) } // PROT_READ, MAP_SHARED
+        if address != -1 { return BuildFileMapping { address: address, size: size } }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "macos")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let size = unsafe { lseek(file as i32, 0, 2) } // SEEK_END
+    if size > 0 && size <= limit {
+        let address = unsafe { mmap(0, size as u64, 1, 1, file as i32, 0) } // PROT_READ, MAP_SHARED
+        if address != -1 { return BuildFileMapping { address: address, size: size } }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "windows")
+fn build_map_file_handle(file: i64, limit: i64) -> BuildFileMapping {
+    let buffer = unsafe { keel_bytes_create_owned(8) }
+    if buffer == 0 { return BuildFileMapping { address: 0, size: 0 } }
+    let size = if unsafe { GetFileSizeEx(file, keel_bytes_data(buffer)) } != 0 {
+        unsafe { ptr_load[i64](build_bytes_address(buffer), 0) }
+    } else { 0 }
+    build_bytes_drop(buffer)
+    if size > 0 && size <= limit {
+        let mapping = unsafe { CreateFileMappingW(file, 0, 2, 0, 0, 0) } // PAGE_READONLY
+        if mapping != 0 {
+            let address = unsafe { MapViewOfFile(mapping, 4, 0, 0, size as u64) } // FILE_MAP_READ
+            let _closed = unsafe { keel_host_close(mapping) }
+            if address != 0 { return BuildFileMapping { address: address, size: size } }
+        }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+fn build_map_file(path: String, limit: i64) -> BuildFileMapping {
+    if build_file_stat(path).kind == 1 {
+        let file = unsafe { keel_host_open(path, BUILD_HOST_OPEN_READ, 0) }
+        if file >= 0 {
+            let mapped = build_map_file_handle(file, limit)
+            let _closed = unsafe { keel_host_close(file) }
+            return mapped
+        }
+    }
+    return BuildFileMapping { address: 0, size: 0 }
+}
+
+@cfg(target_os: "linux")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { munmap(file.address, file.size as u64) } }
+}
+
+@cfg(target_os: "macos")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { munmap(file.address, file.size as u64) } }
+}
+
+@cfg(target_os: "windows")
+fn build_unmap_file(file: BuildFileMapping) {
+    if file.address != 0 { let _unmapped = unsafe { UnmapViewOfFile(file.address) } }
+}
+
+fn build_mapped_slice(file: BuildFileMapping, offset: i64, size: i64) -> i64 {
+    let data = unsafe { keel_bytes_create_owned(size) }
+    if data != 0 && size > 0 {
+        unsafe {
+            let _copied = memmove(build_bytes_address(data), file.address + offset, size as u64)
+            keel_bytes_commit(data, size)
+        }
+    }
+    return data
+}
+
+// keel_host_open uses shim flags on every platform.
+const BUILD_HOST_OPEN_READ: u64 = 1
+const BUILD_HOST_OPEN_EXCLUSIVE_WRITE: u64 = 38 // write | create | exclusive
+
+const BUILD_IO_BLOCK: i64 = 4194304
+
+struct BuildFileStat {
+    kind: i64,
+    size: i64,
+    mtime: i64,
+    ctime: i64,
+}
+
+fn build_file_stat(path: String) -> BuildFileStat {
+    let data = unsafe { keel_bytes_create_owned(48) } // keel_host_stat_t has six 64-bit fields.
+    let mut kind = 0
+    let mut size = 0
+    let mut mtime = 0
+    let mut ctime = 0
+    if data != 0 && unsafe { keel_host_stat(path, build_bytes_address(data)) } == 0 {
+        let address = build_bytes_address(data)
+        size = unsafe { ptr_load[i64](address, 0) }
+        mtime = unsafe { ptr_load[i64](address, 1) }
+        ctime = unsafe { ptr_load[i64](address, 2) }
+        kind = 4
+        if unsafe { ptr_load[i64](address, 3) } != 0 { kind = 2 }
+        if unsafe { ptr_load[i64](address, 4) } != 0 { kind = 1 }
+        if unsafe { ptr_load[i64](address, 5) } != 0 { kind = 3 }
+    }
+    build_bytes_drop(data)
+    return BuildFileStat { kind: kind, size: size, mtime: mtime, ctime: ctime }
+}
+
+fn build_byte_text(data: i64, start: i64, end: i64) -> String {
+    let out = buf_new()
+    let mut i = start
+    while i < end {
+        let byte = build_byte(data, i)
+        if byte == 0 { return "" }
+        buf_push_byte(out, byte)
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_host_error(operation: String) -> String {
+    let data = unsafe { keel_bytes_create_owned(2048) }
+    if data == 0 { return operation }
+    unsafe {
+        keel_host_last_error(keel_bytes_data(data), 2048)
+        keel_bytes_commit(data, 2048)
+    }
+    let mut end = 0
+    while end < 2048 && build_byte(data, end) != 0 { end += 1 }
+    let detail = build_byte_text(data, 0, end)
+    build_bytes_drop(data)
+    if str_eq(detail, "") { return operation }
+    return operation ++ ": " ++ detail
+}
+
+fn build_random_suffix() -> String {
+    let data = unsafe { keel_bytes_create_owned(16) }
+    if data == 0 { return "" }
+    let mut suffix = ""
+    if unsafe { keel_crypto_random_bytes(keel_bytes_data(data), 16) } == 0 {
+        unsafe { keel_bytes_commit(data, 16) }
+        suffix = build_hex_bytes(data, 0, 16)
+    }
+    build_bytes_drop(data)
+    return suffix
+}
+
+fn build_read_block(file: i64, block: i64, limit: i64) -> i64 {
+    let count = unsafe { keel_host_read(file, build_bytes_address(block), limit as u64) }
+    if count >= 0 { unsafe { keel_bytes_commit(block, count) } }
+    return count
+}
+
+fn build_read_file(path: String, limit: i64) -> i64 {
+    let info = build_file_stat(path)
+    if info.kind != 1 || info.size < 0 || info.size > limit { return 0 }
+    let file = unsafe { keel_host_open(path, BUILD_HOST_OPEN_READ, 0) }
+    if file < 0 { return 0 }
+    let data = unsafe { keel_bytes_create_owned(info.size) }
+    let chunk = if info.size < BUILD_IO_BLOCK { info.size + 1 } else { BUILD_IO_BLOCK }
+    let block = unsafe { keel_bytes_create_owned(chunk) }
+    let mut ok = data != 0 && block != 0
+    while ok {
+        let count = build_read_block(file, block, chunk)
+        if count == 0 { break }
+        ok = count > 0 && count <= limit - build_bytes_len(data) &&
+            unsafe { keel_bytes_append(data, block) } != 0
+    }
+    if unsafe { keel_host_close(file) } != 0 { ok = false }
+    build_bytes_drop(block)
+    if ok { return data }
+    build_bytes_drop(data)
+    return 0
+}
+
+fn build_write_all(file: i64, data: i64) -> bool {
+    let len = build_bytes_len(data)
+    let mut position = 0
+    while position < len {
+        let mut end = position + BUILD_IO_BLOCK
+        if end > len { end = len }
+        let mut block = data
+        if position != 0 || end != len {
+            block = unsafe { keel_bytes_slice_owned(data, position, end) }
+            if block == 0 { return false }
+        }
+        let count = unsafe { keel_host_write(file, build_bytes_address(block), (end - position) as u64) }
+        if block != data { build_bytes_drop(block) }
+        if count <= 0 { return false }
+        position += count
+    }
+    return true
+}
+
+struct BuildCacheTemp {
+    file: i64,
+    path: String,
+    error: String,
+}
+
+fn build_cache_temp(destination: String, mode: u64) -> BuildCacheTemp {
+    let parent = build_parent(destination)
+    if !str_eq(parent, "") && unsafe { keel_host_mkdir_p(parent) } != 0 {
+        return BuildCacheTemp { file: -1, path: "", error: build_host_error("cannot create " ++ parent) }
+    }
+    let mut attempt = 0
+    while attempt < 8 {
+        let suffix = build_random_suffix()
+        if str_eq(suffix, "") { break }
+        let candidate = build_path(parent, ".kovar-stage-" ++ suffix ++ ".tmp")
+        let file = unsafe { keel_host_open(candidate, BUILD_HOST_OPEN_EXCLUSIVE_WRITE, mode) }
+        if file >= 0 { return BuildCacheTemp { file: file, path: candidate, error: "" } }
+        if build_file_stat(candidate).kind == 0 { break }
+        attempt += 1
+    }
+    return BuildCacheTemp { file: -1, path: "", error: build_host_error("cannot stage " ++ destination) }
+}
+
+fn build_cache_temp_discard(temp: BuildCacheTemp) {
+    if temp.file >= 0 { let _close = unsafe { keel_host_close(temp.file) } }
+    if !str_eq(temp.path, "") { let _remove = unsafe { keel_host_unlink(temp.path) } }
+}
+
+fn build_cache_commit(temp: BuildCacheTemp, destination: String, immutable: bool) -> String {
+    if !str_eq(temp.error, "") { return temp.error }
+    let synced = build_sync_file(temp.file)
+    let closed = unsafe { keel_host_close(temp.file) } == 0
+    let mut error = ""
+    if !synced {
+        error = "cannot sync " ++ temp.path
+    } else if !closed {
+        error = build_host_error("cannot close " ++ temp.path)
+    } else if immutable {
+        if !build_link_file(temp.path, destination) {
+            error = "cannot publish immutable cache output " ++ destination
+        }
+    } else if unsafe { keel_host_rename(temp.path, destination) } != 0 {
+        error = build_host_error("cannot publish " ++ destination)
+    }
+    if immutable || !str_eq(error, "") { let _remove = unsafe { keel_host_unlink(temp.path) } }
+    return error
+}
+
+fn build_publish_bytes(destination: String, data: i64, immutable: bool, mode: u64) -> String {
+    let temp = build_cache_temp(destination, mode)
+    if !str_eq(temp.error, "") { return temp.error }
+    if !build_write_all(temp.file, data) {
+        let error = build_host_error("cannot write " ++ destination)
+        build_cache_temp_discard(temp)
+        return error
+    }
+    return build_cache_commit(temp, destination, immutable)
+}
+
+fn build_cas_matches(path: String, digest: String, size: i64) -> bool {
+    let before = build_file_stat(path)
+    if before.kind != 1 || before.size != size { return false }
+    let data = build_read_file(path, size)
+    if data == 0 { return false }
+    let verified = build_bytes_len(data) == size && str_eq(build_blake3(data), digest)
+    build_bytes_drop(data)
+    let after = build_file_stat(path)
+    return verified && before.kind == after.kind && before.size == after.size &&
+        before.mtime == after.mtime && before.ctime == after.ctime
+}
+
+fn build_publish_cas(destination: String, data: i64, digest: String) -> String {
+    let error = build_publish_bytes(destination, data, true, 292)
+    if !str_eq(error, "") && build_cas_matches(destination, digest, build_bytes_len(data)) { return "" }
+    return error
+}
+
+fn build_publish_text(destination: String, content: String, immutable: bool) -> String {
+    let data = unsafe { keel_bytes_from_str_owned(content) }
+    if data == 0 { return "cannot allocate cache output" }
+    let error = build_publish_bytes(destination, data, immutable, 420)
+    build_bytes_drop(data)
+    return error
+}
+
+struct BuildDelivery {
+    size: i64,
+    error: String,
+}
+
+fn build_deliver_file(source: String, destination: String, mode: u64) -> BuildDelivery {
+    let info = build_file_stat(source)
+    if info.kind != 1 { return BuildDelivery { size: 0, error: "not a regular file: " ++ source } }
+    let input = unsafe { keel_host_open(source, BUILD_HOST_OPEN_READ, 0) }
+    if input < 0 { return BuildDelivery { size: 0, error: build_host_error("cannot open " ++ source) } }
+    let temp = build_cache_temp(destination, mode)
+    let data = unsafe { keel_bytes_create_owned(BUILD_IO_BLOCK) }
+    let mut error = temp.error
+    if data == 0 && str_eq(error, "") { error = "cannot allocate copy buffer" }
+    let mut total = 0
+    while str_eq(error, "") {
+        let size = build_read_block(input, data, BUILD_IO_BLOCK)
+        if size == 0 { break }
+        if size < 0 { error = build_host_error("cannot read " ++ source) }
+        else if !build_write_all(temp.file, data) { error = build_host_error("cannot write " ++ destination) }
+        else { total += size }
+    }
+    let _closed = unsafe { keel_host_close(input) }
+    build_bytes_drop(data)
+    if str_eq(error, "") { error = build_cache_commit(temp, destination, false) }
+    else { build_cache_temp_discard(temp) }
+    return BuildDelivery { size: total, error: error }
+}
+
+struct BuildDirectory {
+    names: i64,
+    error: String,
+}
+
+fn build_read_directory(path: String) -> BuildDirectory {
+    let names = svec_new()
+    let handle = unsafe { keel_host_opendir(path) }
+    if handle < 0 { return BuildDirectory { names: names, error: build_host_error("cannot list " ++ path) } }
+    let name = unsafe { keel_bytes_create_owned(4096) }
+    let length = unsafe { keel_bytes_create_owned(8) }
+    let mut error = ""
+    if name == 0 || length == 0 { error = "cannot allocate directory entry" }
+    while str_eq(error, "") {
+        let next = unsafe { keel_host_readdir_next(handle, build_bytes_address(name), 4096, build_bytes_address(length)) }
+        if next == 0 { break }
+        if next < 0 {
+            error = build_host_error("cannot list " ++ path)
+        } else {
+            let size = unsafe { ptr_load[i64](build_bytes_address(length), 0) }
+            unsafe { keel_bytes_commit(name, size) }
+            build_sorted_insert(names, build_byte_text(name, 0, size))
+        }
+    }
+    let _closed = unsafe { keel_host_closedir(handle) }
+    build_bytes_drop(name)
+    build_bytes_drop(length)
+    return BuildDirectory { names: names, error: error }
+}
+
+fn build_remove_tree(path: String) -> bool {
+    let info = build_file_stat(path)
+    if info.kind == 0 { return true }
+    if info.kind != 2 { return unsafe { keel_host_unlink(path) } == 0 }
+    let listing = build_read_directory(path)
+    if !str_eq(listing.error, "") { return false }
+    let mut ok = true
+    let mut i = 0
+    while i < svec_len(listing.names) {
+        if !build_remove_tree(build_path(path, svec_get(listing.names, i))) { ok = false }
+        i += 1
+    }
+    return unsafe { keel_host_rmdir(path) } == 0 && ok
+}
+
+fn build_check_parent(root: String, name: String) -> bool {
+    let root_info = build_file_stat(root)
+    if root_info.kind != 0 && root_info.kind != 2 { return false }
+    let parts = build_strings(build_parent(name), 47)
+    let mut directory = root
+    let mut i = 0
+    while i < svec_len(parts) {
+        directory = build_path(directory, svec_get(parts, i))
+        let info = build_file_stat(directory)
+        if info.kind != 0 && info.kind != 2 { return false }
+        i += 1
+    }
+    return true
+}

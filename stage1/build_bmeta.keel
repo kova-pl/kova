@@ -1,0 +1,479 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+import build_manifest
+
+// The Kovar BMETA ABI keeps the Bridge KBM2 wire header, little-endian
+// fields, and BLAKE3 domains so existing compiled packages remain readable.
+const BUILD_BMETA_HEADER: i64 = 84
+const BUILD_BMETA_CHECKSUM: i64 = 32
+const BUILD_BMETA_SYMBOL: i64 = 39
+
+struct BuildBmeta {
+    package_name: String,
+    semantic: String,
+    link: String,
+    payload: String,
+    names: i64,
+    signatures: i64,
+    digests: i64,
+    types: i64,
+    error: String,
+}
+
+fn build_bmeta_new(name: String, semantic: String, link: String, payload: String, error: String) -> BuildBmeta {
+    return BuildBmeta { package_name: name, semantic: semantic, link: link, payload: payload,
+        names: svec_new(), signatures: svec_new(), digests: svec_new(), types: ivec_new(), error: error }
+}
+
+fn build_bmeta_kind(kind: i64) -> String {
+    if kind < 0 || kind > 7 { return "unknown" }
+    let kinds = build_strings("function type trait alias const key method impl", 32)
+    return svec_get(kinds, kind)
+}
+
+fn build_bmeta_kind_id(kind: String) -> i64 {
+    if str_eq(kind, "fn") { return 0 }
+    if build_one_of(kind, "struct|enum") { return 1 }
+    return build_string_index(build_strings("function type trait alias const key method impl", 32), kind)
+}
+
+fn build_bmeta_digest(text: String) -> bool {
+    return build_hex_digest(text, 64) && str_eq(text, build_lower(text))
+}
+
+fn build_bmeta_append_hex(out: i64, text: String) -> bool {
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = build_hex_value(str_at(text, i)) * 16 + build_hex_value(str_at(text, i + 1))
+        if unsafe { keel_bytes_push(out, byte) } == 0 { return false }
+        i += 2
+    }
+    return true
+}
+
+fn build_bmeta_frame(out: i64, text: String) -> bool {
+    return build_append_uint(out, str_len(text), 4) && unsafe { keel_bytes_append_str(out, text) } != 0
+}
+
+fn build_bmeta_flag(flag: bool) -> String {
+    if flag { return "true" }
+    return "false"
+}
+
+fn build_bmeta_symbol_frame(out: i64, kind: i64, name: String, signature: String, flags: i64) -> bool {
+    return build_bmeta_frame(out, build_bmeta_kind(kind)) && build_bmeta_frame(out, name) &&
+        build_bmeta_frame(out, signature) && build_bmeta_frame(out, if (flags & 1) != 0 { "template" } else { "plain" }) &&
+        build_bmeta_frame(out, if (flags & 2) != 0 { "comptime" } else { "runtime" })
+}
+
+fn build_bmeta_symbol_digest(kind: i64, name: String, signature: String, flags: i64, body: String, layout: String) -> String {
+    let out = unsafe { keel_bytes_from_str_owned("keel.sym.v2") }
+    if out == 0 { return "" }
+    let ok = build_bmeta_symbol_frame(out, kind, name, signature, flags) &&
+        build_bmeta_frame(out, body) && build_bmeta_frame(out, layout)
+    let digest = if ok { build_blake3(out) } else { "" }
+    build_bytes_drop(out)
+    return digest
+}
+
+fn build_bmeta_insert(metadata: BuildBmeta, kind: i64, name: String, signature: String, flags: i64, digest: String) -> bool {
+    if str_eq(name, "") || str_len(name) > 65535 || str_len(signature) > 65535 || kind < 0 || kind > 7 ||
+        flags < 0 || flags > 3 || !build_bmeta_digest(digest) { return false }
+    let mut low = 0
+    let mut high = svec_len(metadata.names)
+    while low < high {
+        let middle = (low + high) / 2
+        if build_order(svec_get(metadata.names, middle), name) { low = middle + 1 }
+        else { high = middle }
+    }
+    if low < svec_len(metadata.names) && str_eq(svec_get(metadata.names, low), name) { return false }
+    let mut i = svec_push(metadata.names, name)
+    let _sig = svec_push(metadata.signatures, signature)
+    let _digest = svec_push(metadata.digests, digest)
+    let _kind = ivec_push(metadata.types, kind * 4 + flags)
+    while i > low {
+        svec_set(metadata.names, i, svec_get(metadata.names, i - 1))
+        svec_set(metadata.signatures, i, svec_get(metadata.signatures, i - 1))
+        svec_set(metadata.digests, i, svec_get(metadata.digests, i - 1))
+        ivec_set(metadata.types, i, ivec_get(metadata.types, i - 1))
+        i -= 1
+    }
+    svec_set(metadata.names, low, name)
+    svec_set(metadata.signatures, low, signature)
+    svec_set(metadata.digests, low, digest)
+    ivec_set(metadata.types, low, kind * 4 + flags)
+    return true
+}
+
+fn build_bmeta_semantic(metadata: BuildBmeta) -> String {
+    let out = unsafe { keel_bytes_from_str_owned("keel.bmeta.semantic.v1") }
+    if out == 0 { return "" }
+    let count = svec_len(metadata.names)
+    let mut ok = build_bmeta_frame(out, metadata.package_name) && build_bmeta_frame(out, i64_text(count))
+    let mut i = 0
+    while ok && i < count {
+        let flags = ivec_get(metadata.types, i)
+        ok = build_bmeta_symbol_frame(out, flags / 4, svec_get(metadata.names, i), svec_get(metadata.signatures, i), flags % 4) &&
+            build_bmeta_frame(out, svec_get(metadata.digests, i))
+        i += 1
+    }
+    let digest = if ok { build_blake3(out) } else { "" }
+    build_bytes_drop(out)
+    return digest
+}
+
+fn build_bmeta_link(semantic: String, artifact: String) -> String {
+    let out = unsafe { keel_bytes_from_str_owned("keel.bmeta.link.v1") }
+    if out == 0 { return "" }
+    let ok = build_bmeta_frame(out, semantic) && build_bmeta_frame(out, artifact)
+    let digest = if ok { build_blake3(out) } else { "" }
+    build_bytes_drop(out)
+    return digest
+}
+
+fn build_bmeta_quote(text: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == 8 { buf_push_str(out, "\\b") }
+        else if byte == 9 { buf_push_str(out, "\\t") }
+        else if byte == 10 { buf_push_str(out, "\\n") }
+        else if byte == 12 { buf_push_str(out, "\\f") }
+        else if byte == 13 { buf_push_str(out, "\\r") }
+        else if byte < 32 {
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, build_hex_digit(byte / 16))
+            buf_push_byte(out, build_hex_digit(byte % 16))
+        } else {
+            if byte == 34 || byte == 92 { buf_push_byte(out, 92) }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn build_canonical_json(data: BuildData, node: i64) -> String {
+    let kind = build_kind(data, node)
+    if kind == BUILD_DATA_STRING { return build_bmeta_quote(build_value(data, node)) }
+    if kind != BUILD_DATA_ARRAY && kind != BUILD_DATA_OBJECT { return build_value(data, node) }
+    let children = build_children(data, node)
+    let out = buf_new()
+    let object = kind == BUILD_DATA_OBJECT
+    buf_push_byte(out, if object { 123 } else { 91 })
+    let order = svec_new()
+    let mut i = 0
+    if object {
+        while i < ivec_len(children) {
+            build_sorted_insert(order, build_label(data, ivec_get(children, i)))
+            i += 1
+        }
+    }
+    i = 0
+    while i < ivec_len(children) {
+        if i != 0 { buf_push_byte(out, 44) }
+        let mut child = ivec_get(children, i)
+        if object {
+            let label = svec_get(order, i)
+            buf_push_str(out, build_bmeta_quote(label) ++ ":")
+            child = build_field(data, node, label)
+        }
+        buf_push_str(out, build_canonical_json(data, child))
+        i += 1
+    }
+    buf_push_byte(out, if object { 125 } else { 93 })
+    return buf_as_str(out)
+}
+
+fn build_bmeta_json(metadata: BuildBmeta, semantic: String, link: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "{\"link_fingerprint\":" ++ build_bmeta_quote(link) ++ ",\"pkg\":" ++ build_bmeta_quote(metadata.package_name) ++
+        ",\"semantic_fingerprint\":" ++ build_bmeta_quote(semantic) ++ ",\"symbols\":[")
+    let mut i = 0
+    while i < svec_len(metadata.names) {
+        if i != 0 { buf_push_byte(out, 44) }
+        let flags = ivec_get(metadata.types, i)
+        buf_push_str(out, "{\"is_comptime\":" ++ build_bmeta_flag((flags & 2) != 0) ++
+            ",\"is_template\":" ++ build_bmeta_flag((flags & 1) != 0) ++
+            ",\"kind\":" ++ build_bmeta_quote(build_bmeta_kind(flags / 4)) ++
+            ",\"name\":" ++ build_bmeta_quote(svec_get(metadata.names, i)) ++
+            ",\"signature\":" ++ build_bmeta_quote(svec_get(metadata.signatures, i)) ++
+            ",\"symbol_digest\":" ++ build_bmeta_quote(svec_get(metadata.digests, i)) ++ "}")
+        i += 1
+    }
+    buf_push_str(out, "],\"version\":2}")
+    return buf_as_str(out)
+}
+
+struct BuildBmetaBytes { data: i64, error: String }
+
+fn build_encode_bmeta(metadata: BuildBmeta, artifact: String) -> BuildBmetaBytes {
+    if !str_eq(metadata.error, "") { return BuildBmetaBytes { data: 0, error: metadata.error } }
+    if str_len(metadata.package_name) > 65535 { return BuildBmetaBytes { data: 0, error: "bmeta package name is too long" } }
+    let semantic = if build_bmeta_digest(metadata.semantic) { metadata.semantic } else { build_bmeta_semantic(metadata) }
+    let link = if build_bmeta_digest(metadata.link) { metadata.link }
+        else { build_bmeta_link(semantic, if build_bmeta_digest(artifact) { artifact } else { semantic }) }
+    if !build_bmeta_digest(semantic) || !build_bmeta_digest(link) {
+        return BuildBmetaBytes { data: 0, error: "cannot compute bmeta fingerprints" }
+    }
+    let mut payload = build_bmeta_json(metadata, semantic, link)
+    if !str_eq(metadata.payload, "") {
+        let doc = build_parse_data(metadata.payload, ".bmeta", true)
+        if !str_eq(doc.error, "") || build_kind(doc.data, doc.root) != BUILD_DATA_OBJECT {
+            return BuildBmetaBytes { data: 0, error: "invalid bmeta JSON payload" }
+        }
+        if build_kind(doc.data, build_field(doc.data, doc.root, "summary")) == BUILD_DATA_OBJECT {
+            payload = build_canonical_json(doc.data, doc.root)
+        }
+    }
+    let out = unsafe { keel_bytes_from_str_owned("KBM2") }
+    if out == 0 { return BuildBmetaBytes { data: 0, error: "cannot allocate bmeta envelope" } }
+    let count = svec_len(metadata.names)
+    let mut ok = build_append_uint(out, 2, 2) && build_append_uint(out, 0, 2) &&
+        build_append_uint(out, count, 4) && build_append_uint(out, str_len(metadata.package_name), 2) &&
+        build_append_uint(out, 0, 2) && build_append_uint(out, str_len(payload), 4) &&
+        build_bmeta_append_hex(out, semantic) && build_bmeta_append_hex(out, link) &&
+        unsafe { keel_bytes_append_str(out, metadata.package_name) } != 0
+    let mut i = 0
+    while ok && i < count {
+        let type = ivec_get(metadata.types, i)
+        let name = svec_get(metadata.names, i)
+        let signature = svec_get(metadata.signatures, i)
+        ok = build_append_uint(out, type / 4, 1) && build_append_uint(out, type % 4, 2) &&
+            build_append_uint(out, str_len(name), 2) && build_append_uint(out, str_len(signature), 2) &&
+            build_bmeta_append_hex(out, svec_get(metadata.digests, i)) &&
+            unsafe { keel_bytes_append_str(out, name) } != 0 && unsafe { keel_bytes_append_str(out, signature) } != 0
+        i += 1
+    }
+    if ok && unsafe { keel_bytes_append_str(out, payload) } != 0 && build_bmeta_append_hex(out, build_blake3(out)) {
+        return BuildBmetaBytes { data: out, error: "" }
+    }
+    build_bytes_drop(out)
+    return BuildBmetaBytes { data: 0, error: "cannot write bmeta envelope" }
+}
+
+fn build_bmeta_invalid(error: String) -> BuildBmeta {
+    return build_bmeta_new("", "", "", "", error)
+}
+
+fn build_decode_bmeta_bin(data: i64) -> BuildBmeta {
+    let limit = build_bytes_len(data) - BUILD_BMETA_CHECKSUM
+    if limit < BUILD_BMETA_HEADER || !str_eq(build_byte_text(data, 0, 4), "KBM2") {
+        return build_bmeta_invalid("invalid or truncated KBM2 header")
+    }
+    if build_pack_uint(data, 4, 2) != 2 || build_pack_uint(data, 6, 2) != 0 || build_pack_uint(data, 14, 2) != 0 {
+        return build_bmeta_invalid("unsupported KBM2 flags or version")
+    }
+    let count = build_pack_uint(data, 8, 4)
+    let name_len = build_pack_uint(data, 12, 2)
+    let payload_len = build_pack_uint(data, 16, 4)
+    let payload_at = limit - payload_len
+    let meta_at = BUILD_BMETA_HEADER + name_len
+    if payload_len < 2 || payload_at < meta_at || count > (payload_at - meta_at) / BUILD_BMETA_SYMBOL {
+        return build_bmeta_invalid("invalid KBM2 section bounds")
+    }
+    let covered = unsafe { keel_bytes_slice_owned(data, 0, limit) }
+    if covered == 0 { return build_bmeta_invalid("cannot allocate KBM2 checksum input") }
+    let valid = str_eq(build_blake3(covered), build_hex_bytes(data, limit, 32))
+    build_bytes_drop(covered)
+    if !valid { return build_bmeta_invalid("KBM2 checksum mismatch") }
+    let payload = build_byte_text(data, payload_at, limit)
+    if !str_starts_with(payload, "{") || !build_ends(payload, "}") { return build_bmeta_invalid("malformed KBM2 JSON payload") }
+    let metadata = build_bmeta_new(build_byte_text(data, 84, meta_at), build_hex_bytes(data, 20, 32),
+        build_hex_bytes(data, 52, 32), payload, "")
+    let mut at = meta_at
+    let mut previous = ""
+    let mut i = 0
+    while i < count {
+        if payload_at - at < BUILD_BMETA_SYMBOL { return build_bmeta_invalid("truncated KBM2 symbol header") }
+        let kind = build_byte(data, at)
+        let flags = build_pack_uint(data, at + 1, 2)
+        let name_length = build_pack_uint(data, at + 3, 2)
+        let sig_length = build_pack_uint(data, at + 5, 2)
+        let digest = build_hex_bytes(data, at + 7, 32)
+        let name_start = at + BUILD_BMETA_SYMBOL
+        let sig_start = name_start + name_length
+        at = sig_start + sig_length
+        if at > payload_at { return build_bmeta_invalid("truncated KBM2 symbol text") }
+        let name = build_byte_text(data, name_start, sig_start)
+        let signature = build_byte_text(data, sig_start, at)
+        if (i != 0 && !build_order(previous, name)) || !build_bmeta_insert(metadata, kind, name, signature, flags, digest) {
+            return build_bmeta_invalid("invalid or unsorted KBM2 symbol")
+        }
+        previous = name
+        i += 1
+    }
+    if at != payload_at { return build_bmeta_invalid("KBM2 symbol table has trailing bytes") }
+    return metadata
+}
+
+fn build_bmeta_join(data: BuildData, node: i64, separator: String) -> String {
+    if build_kind(data, node) != BUILD_DATA_ARRAY { return "" }
+    let children = build_children(data, node)
+    let out = buf_new()
+    let mut i = 0
+    while i < ivec_len(children) {
+        if i != 0 { buf_push_str(out, separator) }
+        buf_push_str(out, build_value(data, ivec_get(children, i)))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_bmeta_legacy_layout(d: BuildData, item: i64, collection: String) -> String {
+    if !build_one_of(collection, "structs|enums") { return "" }
+    let out = buf_new()
+    buf_push_str(out, "layout;collection=" ++ collection ++
+        ";repr_c=" ++ build_bmeta_flag(str_eq(build_field_text(d, item, "repr_c"), "true")) ++
+        ";repr=" ++ build_field_text(d, item, "repr") ++ ";align=" ++ build_field_text(d, item, "align") ++
+        ";layout_fingerprint=" ++ build_field_text(d, item, "layout_fingerprint") ++
+        ";has_private_fields=" ++ build_bmeta_flag(str_eq(build_field_text(d, item, "has_private_fields"), "true")) ++ ";fields=[")
+    let layout = build_field(d, item, "layout")
+    let has_layout = layout != 0 && ivec_len(build_children(d, layout)) > 0
+    let fields = build_children(d, if has_layout { layout } else { build_field(d, item, "pub_fields") })
+    let mut i = 0
+    while fields != 0 && i < ivec_len(fields) {
+        if i != 0 { buf_push_byte(out, 44) }
+        let field = ivec_get(fields, i)
+        let visibility = if has_layout && !str_eq(build_field_text(d, field, "public"), "true") { "priv" } else { "pub" }
+        buf_push_str(out, build_field_text(d, field, "name") ++ ":" ++ build_field_text(d, field, "type") ++ ":" ++
+            visibility ++ ":" ++ build_field_text(d, field, "align"))
+        i += 1
+    }
+    buf_push_str(out, "];variants=[")
+    let variants = build_children(d, build_field(d, item, "variants"))
+    let payloads = build_field(d, item, "variant_payloads")
+    i = 0
+    while variants != 0 && i < ivec_len(variants) {
+        if i != 0 { buf_push_byte(out, 44) }
+        let variant = build_value(d, ivec_get(variants, i))
+        buf_push_str(out, variant ++ ":[" ++ build_bmeta_join(d, build_field(d, payloads, variant), ",") ++ "]")
+        i += 1
+    }
+    buf_push_byte(out, 93)
+    return buf_as_str(out)
+}
+
+fn build_bmeta_source(data: BuildData, node: i64) -> String {
+    return str_slice(data.source, ivec_get(data.spans, node * 2), ivec_get(data.spans, node * 2 + 1))
+}
+
+fn build_bmeta_legacy(metadata: BuildBmeta, d: BuildData, summary: i64) -> bool {
+    let collections = build_strings("fns methods structs enums traits aliases keys consts impls", 32)
+    let keywords = build_strings("fn fn struct enum trait type const const impl", 32)
+    let kinds = "061123447"
+    let mut group = 0
+    while group < svec_len(collections) {
+        let collection = svec_get(collections, group)
+        let records = build_children(d, build_field(d, summary, collection))
+        let kind = str_at(kinds, group) - 48
+        let mut i = 0
+        while records != 0 && i < ivec_len(records) {
+            let item = ivec_get(records, i)
+            let name = build_field_text(d, item, "name")
+            if !str_eq(name, "") {
+                let mut signature = "pub " ++ svec_get(keywords, group) ++ " " ++ name
+                let params = build_bmeta_join(d, build_field(d, item, "type_params"), ",")
+                if !str_eq(params, "") { signature = signature ++ "[" ++ params ++ "]" }
+                if kind == 0 || kind == 6 {
+                    signature = signature ++ "(" ++ build_bmeta_join(d, build_field(d, item, "params"), ", ") ++ ")"
+                    let ret = build_field_text(d, item, "ret")
+                    if !build_one_of(ret, "|void") { signature = signature ++ " -> " ++ ret }
+                } else if kind == 7 {
+                    signature = "impl " ++ build_field_text(d, item, "trait") ++ " for " ++ build_field_text(d, item, "type")
+                }
+                let mut flags = 0
+                if !str_eq(params, "") || (kind == 7 && build_contains(name, "<")) { flags += 1 }
+                if str_eq(build_field_text(d, item, "comptime"), "true") { flags += 2 }
+                let digest = build_bmeta_symbol_digest(kind, name, signature, flags, build_bmeta_source(d, item),
+                    build_bmeta_legacy_layout(d, item, collection))
+                if !build_bmeta_insert(metadata, kind, name, signature, flags, digest) { return false }
+            }
+            i += 1
+        }
+        group += 1
+    }
+    return true
+}
+
+fn build_decode_bmeta_json(text: String) -> BuildBmeta {
+    let doc = build_parse_data(text, ".bmeta", true)
+    let d = doc.data
+    let root = doc.root
+    if !str_eq(doc.error, "") || build_kind(d, root) != BUILD_DATA_OBJECT { return build_bmeta_invalid("invalid bmeta JSON") }
+    let summary = build_field(d, root, "summary")
+    let mut pkg = build_field_text(d, summary, "package")
+    if str_eq(pkg, "") { pkg = build_field_text(d, root, "pkg") }
+    if str_eq(pkg, "") { pkg = build_field_text(d, root, "package") }
+    if str_eq(pkg, "") { pkg = build_field_text(d, root, "name") }
+    let mut semantic = build_field_text(d, root, "semantic_fingerprint")
+    if str_eq(semantic, "") { semantic = build_field_text(d, root, "fingerprint") }
+    if build_hex_digest(semantic, 16) && str_eq(build_field_text(d, root, "version"), "1") &&
+        build_kind(d, summary) == BUILD_DATA_OBJECT { semantic = build_blake3_text(build_bmeta_source(d, summary)) }
+    let mut link = build_field_text(d, root, "link_fingerprint")
+    if (!str_eq(semantic, "") && !build_bmeta_digest(semantic)) || (!str_eq(link, "") && !build_bmeta_digest(link)) {
+        return build_bmeta_invalid("malformed bmeta fingerprint")
+    }
+    let payload = build_canonical_json(d, root)
+    let metadata = build_bmeta_new(pkg, semantic, link, payload, "")
+    let symbols = build_field(d, root, "symbols")
+    if build_kind(d, symbols) == BUILD_DATA_ARRAY {
+        let records = build_children(d, symbols)
+        let mut i = 0
+        while i < ivec_len(records) {
+            let item = ivec_get(records, i)
+            let kind = build_bmeta_kind_id(build_field_text(d, item, "kind"))
+            let name = build_field_text(d, item, "name")
+            let sig = build_field_text(d, item, "signature")
+            let flags = (if str_eq(build_field_text(d, item, "is_template"), "true") { 1 } else { 0 }) +
+                (if str_eq(build_field_text(d, item, "is_comptime"), "true") { 2 } else { 0 })
+            let mut digest = build_field_text(d, item, "symbol_digest")
+            if str_eq(digest, "") { digest = build_bmeta_symbol_digest(kind, name, sig, flags, build_field_text(d, item, "body"), "") }
+            if !build_bmeta_insert(metadata, kind, name, sig, flags, digest) { return build_bmeta_invalid("invalid bmeta symbol " ++ name) }
+            i += 1
+        }
+    } else if str_eq(pkg, "") || build_kind(d, summary) != BUILD_DATA_OBJECT || !build_bmeta_legacy(metadata, d, summary) {
+        return build_bmeta_invalid("legacy bmeta has invalid package summary")
+    }
+    if str_eq(semantic, "") { semantic = build_bmeta_semantic(metadata) }
+    if str_eq(link, "") {
+        let artifact = build_field_text(d, root, "artifact_digest")
+        link = build_bmeta_link(semantic, if build_bmeta_digest(artifact) { artifact } else { semantic })
+    }
+    return BuildBmeta { package_name: pkg, semantic: semantic, link: link, payload: payload,
+        names: metadata.names, signatures: metadata.signatures, digests: metadata.digests, types: metadata.types, error: "" }
+}
+
+fn build_decode_bmeta(data: i64) -> BuildBmeta {
+    if data == 0 { return build_bmeta_invalid("missing bmeta input") }
+    if build_bytes_len(data) >= 4 && str_eq(build_byte_text(data, 0, 4), "KBM2") { return build_decode_bmeta_bin(data) }
+    return build_decode_bmeta_json(build_byte_text(data, 0, build_bytes_len(data)))
+}
+
+fn build_bmeta_cutoff(before: BuildBmeta, after: BuildBmeta, package_name: String,
+    names: i64, digests: i64, negative: i64, recorded: bool) -> i64 {
+    if !str_eq(before.error ++ after.error, "") || str_eq(after.package_name, "") ||
+        !str_eq(before.package_name, after.package_name) { return 0 }
+    if build_bmeta_digest(before.semantic) && str_eq(before.semantic, after.semantic) { return 1 }
+    if !recorded || !str_eq(package_name, after.package_name) || svec_len(names) != svec_len(digests) { return 0 }
+    let mut i = 0
+    while i < svec_len(names) {
+        let index = build_string_index(after.names, svec_get(names, i))
+        if index < 0 || !str_eq(svec_get(digests, i), svec_get(after.digests, index)) { return 0 }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(negative) {
+        if build_string_index(after.names, svec_get(negative, i)) >= 0 { return 0 }
+        i += 1
+    }
+    return 2
+}
