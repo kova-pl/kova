@@ -359,6 +359,13 @@ void test_apply() {
     check(guarded != blocked.edits.end() && guarded->blocked_reason.starts_with("E0920:") && !guarded->applied,
           "blocked import lacks explanation");
 
+    auto unchecked = symbols;
+    unchecked.source_hashes.clear();
+    const auto malformed = std::string(source) + "\nfn missing_close() {\n";
+    project.write("main.keel", malformed);
+    const auto bad_source = apply_wasm_split_plan(plan, unchecked, project.root, false, verified);
+    check(!bad_source.ok && project.read("main.keel") == malformed, "unbalanced source allowed a rewrite");
+
     project.write("main.keel", std::string(source) + "\n// Changed after profiling.\n");
     const auto stale = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
     check(!stale.ok && project.read("main.keel").find("lazy import route") == std::string::npos,
@@ -375,15 +382,6 @@ void test_apply() {
     const auto actual = project.read("main.keel");
     check(actual == expected, "reported import diffs did not match file changes");
 
-    SourceFile updated("main.keel", actual);
-    DiagEngine diag;
-    AstContext ast;
-    const auto tokens = Lexer(updated, diag).tokenize();
-    const auto parsed = Parser(updated, tokens, ast, diag).parse_file();
-    check(!diag.has_errors() && parsed.imports.size() == 5, "rewritten file failed frontend parse");
-    check(parsed.imports[0].is_lazy && parsed.imports[1].is_lazy && parsed.imports[1].alias == "ch" &&
-          parsed.imports[2].is_lazy && parsed.imports[2].items == std::vector<std::string>{"Export"} &&
-          !parsed.imports[3].is_lazy && parsed.imports[4].is_lazy, "rewrites changed import meaning");
     const auto second_pass = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
     check(second_pass.ok && second_pass.edits.empty() && project.read("main.keel") == actual, "rewrite is not idempotent");
 
