@@ -687,9 +687,8 @@ endif()
 # share the public executable's basename. Recreate either public copy on demand.
 if(UNIX)
     add_custom_target(keelc ALL
-        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_keel_public_exe}" "${_keel_stage1_alias}"
-        COMMAND "${CMAKE_COMMAND}" -E create_hardlink "${_keel_stage1_exe}" "${_keel_public_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E create_hardlink "${_keel_stage1_exe}" "${_keel_stage1_alias}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
+                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}"
         BYPRODUCTS "${_keel_stage1_alias}"
         DEPENDS "${_keel_stage1_exe}"
         VERBATIM
