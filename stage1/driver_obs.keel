@@ -1,0 +1,400 @@
+package keelc_stage1
+
+import driver_lsp
+
+extern "c" fn keel_host_monotonic_ns() -> u64
+extern "c" fn keel_rt_set_env(name: String, value: String)
+extern "c" fn fflush(stream: i64) -> i32
+
+fn driver_env(name: String) -> String { return unsafe { keel_env_get(name) } }
+
+fn driver_env_or(name: String, fallback: String) -> String {
+    let value = driver_env(name)
+    return if str_eq(value, "") { fallback } else { value }
+}
+
+fn driver_bridge_env(name: String, legacy: String) {
+    let value = driver_env(name)
+    if !str_eq(value, "") { unsafe { keel_rt_set_env(legacy, value) } }
+}
+
+fn driver_executable_in(directory: String, name: String) -> String {
+    let path = path_join(directory, name)
+    let real = canonical_file(path)
+    if !str_eq(real, "") { return real }
+    if !driver_suffix(name, ".exe") { return canonical_file(path ++ ".exe") }
+    return ""
+}
+
+fn driver_search_executable(list: String, name: String, tool_path: bool, windows: bool) -> String {
+    if str_eq(list, "") { return "" }
+    let size = str_len(list)
+    let mut start = 0
+    let mut i = 0
+    while i <= size {
+        let byte = driver_byte(list, size, i)
+        if i == size || (!windows && byte == 58) || ((windows || tool_path) && byte == 59) {
+            let dir = if i == start { "." } else { str_slice(list, start, i) }
+            let found = driver_executable_in(dir, name)
+            if !str_eq(found, "") { return found }
+            start = i + 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn driver_find_executable(name: String) -> String {
+    let own_path = unsafe { keel_argv(0) }
+    let self = canonical_file(own_path)
+    let directory = path_dirname(if str_eq(self, "") { own_path } else { self })
+    let sibling = driver_executable_in(directory, name)
+    if !str_eq(sibling, "") { return sibling }
+    let windows = str_eq(driver_ascii_lower(driver_env("OS")), "windows_nt")
+    let custom = driver_search_executable(driver_env("KOVAR_TOOL_PATH"), name, true, windows)
+    if !str_eq(custom, "") { return custom }
+    return driver_search_executable(driver_env("PATH"), name, false, windows)
+}
+
+fn driver_execute(program: String, args: i64, cwd: String) -> i64 {
+    let cell = unsafe { malloc(8) }
+    if cell == 0 { return 126 }
+    defer { unsafe { free(cell) } }
+    let _flushed = unsafe { fflush(0) }
+    let process = driver_spawn(program, args, cwd, -1, -1, -1)
+    if process < 0 {
+        unsafe { keel_eprintln("kovar: cannot execute '" ++ program ++ "'") }
+        return 126
+    }
+    return driver_wait(process, cell)
+}
+
+struct DriverTrace {
+    path: String,
+    command: String,
+    id: String,
+    start: u64,
+    enabled: bool,
+}
+
+fn driver_trace_clock() -> u64 { return unsafe { keel_host_monotonic_ns() } }
+
+fn driver_trace_time(value: u64) -> String {
+    if value <= (9223372036854775807 as u64) { return i64_text(value as i64) }
+    let out = buf_new()
+    let digits = "0123456789"
+    let mut divisor: u64 = 10000000000000000000
+    while divisor > value { divisor /= 10 }
+    while divisor > 0 {
+        buf_push_byte(out, str_at(digits, (value / divisor % 10) as i64))
+        divisor /= 10
+    }
+    return buf_as_str(out)
+}
+
+fn driver_trace_event(trace: DriverTrace, phase: String, event: String, start: u64, end: u64, status: i64) -> bool {
+    if !trace.enabled { return true }
+    let duration = if end >= start { end - start } else { 0 }
+    let line = "{\"schema\":\"kovar.trace.v1\",\"event\":" ++ driver_quote(event) ++
+        ",\"trace_id\":" ++ driver_quote(trace.id) ++ ",\"command\":" ++ driver_quote(trace.command) ++
+        ",\"phase\":" ++ driver_quote(phase) ++ ",\"monotonic_ns\":" ++ driver_trace_time(start) ++
+        ",\"duration_ns\":" ++ driver_trace_time(duration) ++ ",\"exit_code\":" ++ i64_text(status) ++ "}\n"
+    let stream = unsafe { keel_host_open(trace.path, 22, 384) }
+    if stream < 0 { return false }
+    let ok = driver_write_all(stream, line)
+    let closed = unsafe { keel_host_close(stream) }
+    return ok && closed == 0
+}
+
+fn driver_trace_begin(command: String) -> DriverTrace {
+    let path = driver_env("KOVAR_TRACE_FILE")
+    let mode = driver_ascii_lower(driver_env("KOVAR_TELEMETRY"))
+    let enabled = !str_eq(path, "") && !driver_word_in(" 0 off false ", mode)
+    let start = driver_trace_clock()
+    let id = driver_env_or("KOVAR_TRACE_ID", driver_trace_time(start))
+    let trace = DriverTrace { path: path, command: command, id: id, start: start, enabled: enabled }
+    if !driver_trace_event(trace, "driver", "begin", start, start, 0) {
+        unsafe { keel_eprintln("kovar: cannot append trace to " ++ path) }
+    }
+    return trace
+}
+
+fn driver_trace_end(trace: DriverTrace, status: i64) -> i64 {
+    if !driver_trace_event(trace, "driver", "end", trace.start, driver_trace_clock(), status) {
+        unsafe { keel_eprintln("kovar: cannot append trace to " ++ trace.path) }
+    }
+    return status
+}
+
+fn driver_trace_process(trace: DriverTrace, phase: String, program: String, args: i64, cwd: String) -> i64 {
+    let start = driver_trace_clock()
+    let status = driver_execute(program, args, cwd)
+    let _emitted = driver_trace_event(trace, phase, "span", start, driver_trace_clock(), status)
+    return status
+}
+
+struct DriverObsOptions {
+    command: String,
+    keys: i64,
+    values: i64,
+    valid: bool,
+    help: bool,
+}
+
+fn obs_value(options: DriverObsOptions, key: String, fallback: String) -> String {
+    let pos = cb_find(options.keys, key)
+    return if pos < 0 { fallback } else { svec_get(options.values, pos) }
+}
+
+fn obs_failure(message: String) -> i64 {
+    unsafe { keel_eprintln("error: " ++ message) }
+    return 2
+}
+
+fn obs_usage() {
+    println("Usage: kovar obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket|https://host[/instance]> [--json]")
+    println("  KOVAR_OBS_TARGET, KOVAR_OBS_TOKEN and KOVAR_OBS_BUILD_ID can provide instance credentials.")
+    println("  HTTPS requires --cert <pem> --key <pem> --ca <pem>.")
+    println("  probe open --plan <json> --idempotency-key <key> [--ttl 15s] [--audit <file>]")
+    println("  drill-down --lease <id> --entity <id:generation> [--max-tokens <n>]")
+    println("  causal-slice --lease <id> --request-tag <id> [--max-tokens <n>]")
+    println("  probe close --lease <id>")
+}
+
+fn obs_parse(args: i64) -> DriverObsOptions {
+    let keys = svec_new()
+    let values = svec_new()
+    let mut command = svec_get(args, 0)
+    let mut i = 1
+    if str_eq(command, "probe") {
+        command = svec_get(args, i)
+        i += 1
+    }
+    let mut valid = driver_word_in(" overview open drill-down causal-slice close ", command)
+    let mut help = str_eq(command, "--help") || str_eq(command, "-h")
+    if !valid && !help && !str_eq(command, "") {
+        let _error = obs_failure("unknown observability command '" ++ command ++ "'")
+    }
+    while valid && i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") { help = true; break }
+        if str_eq(arg, "--json") { continue }
+        let equal = driver_find(arg, "=", 0)
+        let key = if equal < 0 { arg } else { str_slice(arg, 0, equal) }
+        let allowed = " --target --token --build-id --audit --lease --max-tokens --entity --request-tag --plan --ttl --idempotency-key --cert --key --ca "
+        if !driver_word_in(allowed, key) || cb_find(keys, key) >= 0 {
+            let _error = obs_failure("invalid observability option " ++ key)
+            valid = false
+            break
+        }
+        let mut value = ""
+        if equal >= 0 { value = str_slice(arg, equal + 1, str_len(arg)) }
+        else if i < svec_len(args) && !str_starts_with(svec_get(args, i), "--") {
+            value = svec_get(args, i)
+            i += 1
+        }
+        if str_eq(value, "") {
+            let _error = obs_failure("missing value for " ++ key)
+            valid = false
+        } else {
+            let _key = svec_push(keys, key)
+            let _value = svec_push(values, value)
+        }
+    }
+    return DriverObsOptions { command: command, keys: keys, values: values, valid: valid, help: help }
+}
+
+fn obs_hex_id(value: String, length: i64, pad: bool) -> bool {
+    let size = str_len(value)
+    if size == 0 || size % 2 != 0 || size > length || (!pad && size != length) { return false }
+    let mut i = 0
+    while i < size {
+        if lsp_hex(driver_byte(value, size, i)) < 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn obs_u64_valid(text: String) -> bool {
+    let size = str_len(text)
+    if size == 0 { return false }
+    let mut result: u64 = 0
+    let max: u64 = (-1) as u64
+    let mut i = 0
+    while i < size {
+        let byte = driver_byte(text, size, i)
+        if !driver_digit(byte) { return false }
+        let part = (byte - 48) as u64
+        if result > (max - part) / 10 { return false }
+        result = result * 10 + part
+        i += 1
+    }
+    return true
+}
+
+fn obs_ttl(text: String) -> i64 {
+    let size = str_len(text)
+    if driver_suffix(text, "ms") { return driver_decimal(str_slice(text, 0, size - 2), 4294967295) }
+    if driver_suffix(text, "s") {
+        let seconds = driver_decimal(str_slice(text, 0, size - 1), 4294967)
+        if seconds >= 0 { return seconds * 1000 }
+    }
+    return -1
+}
+
+struct DriverObsTarget {
+    address: String,
+    instance: String,
+    secure: bool,
+    valid: bool,
+}
+
+fn obs_target(raw: String) -> DriverObsTarget {
+    if !str_starts_with(raw, "https://") {
+        let path = if str_starts_with(raw, "unix://") { str_slice(raw, 7, str_len(raw)) } else { raw }
+        return DriverObsTarget { address: path, instance: "", secure: false,
+            valid: !str_eq(path, "") && driver_find(path, "://", 0) < 0 }
+    }
+    let value = str_slice(raw, 8, str_len(raw))
+    let slash = driver_find(value, "/", 0)
+    let authority = if slash < 0 { value } else { str_slice(value, 0, slash) }
+    let instance = if slash < 0 { "" } else { str_slice(value, slash + 1, str_len(value)) }
+    let mut valid = !str_eq(authority, "") && !str_eq(instance, ".") && !str_eq(instance, "..") &&
+        str_len(instance) <= 255 && driver_find(instance, "/", 0) < 0
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if driver_whitespace(byte) || byte < 32 || byte == 64 || byte == 63 || byte == 35 || byte == 92 { valid = false }
+        i += 1
+    }
+    let mut host = authority
+    let mut separator = driver_find(authority, ":", 0)
+    if str_starts_with(authority, "[") {
+        let bracket = driver_find(authority, "]", 0)
+        if bracket < 2 { valid = false }
+        else {
+            host = str_slice(authority, 1, bracket)
+            separator = if bracket + 1 == str_len(authority) { -1 } else { bracket + 1 }
+        }
+    } else if separator >= 0 { host = str_slice(authority, 0, separator) }
+    if str_eq(host, "") || driver_find(host, "[", 0) >= 0 || driver_find(host, "]", 0) >= 0 { valid = false }
+    if separator >= 0 && (str_at(authority, separator) != 58 ||
+        driver_decimal(str_slice(authority, separator + 1, str_len(authority)), 65535) <= 0) { valid = false }
+    return DriverObsTarget { address: raw, instance: instance, secure: true, valid: valid }
+}
+
+fn obs_plan(path: String) -> String {
+    if driver_file_kind(path) != 1 { return "cannot read observability lease plan" }
+    let text = unsafe { keel_read_file(path) }
+    if !json_valid(text) { return "observability lease plan must be valid JSON" }
+    let site = driver_json_int(text, "site_id", 0)
+    let instructions = driver_json_array(driver_json_raw(text, "instructions"))
+    if site <= 0 || site > 4294967295 || svec_len(instructions) < 1 || svec_len(instructions) > 32 {
+        return "lease plan requires site_id and 1..32 instructions"
+    }
+    let mut i = 0
+    while i < svec_len(instructions) {
+        let row = svec_get(instructions, i)
+        i += 1
+        if !str_starts_with(row, "{") { return "lease instructions must be objects" }
+        let fields = svec_new()
+        let _op = svec_push(fields, "op")
+        let _dst = svec_push(fields, "dst")
+        let _src0 = svec_push(fields, "src0")
+        let _src1 = svec_push(fields, "src1")
+        let _field = svec_push(fields, "field_idx")
+        let mut j = 0
+        while j < svec_len(fields) {
+            let field = svec_get(fields, j)
+            let raw = driver_json_raw(row, field)
+            let max = if j == 4 { 4294967295 } else { 255 }
+            if !str_eq(raw, "") && driver_decimal(raw, max) < 0 { return "invalid lease instruction field " ++ field }
+            j += 1
+        }
+        if !str_eq(driver_json_raw(row, "imm"), "") && driver_json_int(row, "imm", 1) == 1 &&
+            !str_eq(driver_json_raw(row, "imm"), "1") { return "invalid lease instruction immediate" }
+    }
+    return ""
+}
+
+fn obs_validate(options: DriverObsOptions, target: DriverObsTarget, token: String, build_id: String) -> String {
+    if !target.valid { return "observability requires a Unix socket or https://host[:port][/instance]" }
+    let certificate = obs_value(options, "--cert", "")
+    let key = obs_value(options, "--key", "")
+    let ca = obs_value(options, "--ca", "")
+    if target.secure {
+        if str_eq(certificate, "") || str_eq(key, "") || str_eq(ca, "") { return "HTTPS requires --cert, --key and --ca" }
+        if str_eq(target.instance, "") && !str_eq(options.command, "overview") { return "HTTPS probe commands require an instance" }
+    } else if !str_eq(certificate, "") || !str_eq(key, "") || !str_eq(ca, "") {
+        return "--cert, --key and --ca require an HTTPS target"
+    }
+    if (!target.secure || !str_eq(target.instance, "")) && !obs_hex_id(token, 64, false) {
+        return "set KOVAR_OBS_TOKEN to a 32-byte hexadecimal instance token"
+    }
+    if !str_eq(build_id, "") && !obs_hex_id(build_id, 64, true) { return "invalid observability build ID" }
+    if !obs_u64_valid(obs_value(options, "--max-tokens", "1200")) { return "invalid --max-tokens" }
+    let action = options.command
+    if str_eq(action, "open") {
+        if str_eq(obs_value(options, "--idempotency-key", ""), "") { return "missing --idempotency-key" }
+        if obs_ttl(obs_value(options, "--ttl", "15s")) <= 0 { return "TTL requires a positive duration in s or ms" }
+        return obs_plan(obs_value(options, "--plan", ""))
+    }
+    if !str_eq(action, "overview") && !obs_u64_valid(obs_value(options, "--lease", "")) { return "invalid or missing --lease" }
+    if str_eq(action, "drill-down") {
+        let entity = obs_value(options, "--entity", "")
+        let colon = driver_find(entity, ":", 0)
+        if colon < 0 || !obs_u64_valid(str_slice(entity, 0, colon)) ||
+            driver_decimal(str_slice(entity, colon + 1, str_len(entity)), 4294967295) < 0 { return "entity requires id:generation" }
+    }
+    if str_eq(action, "causal-slice") && !obs_u64_valid(obs_value(options, "--request-tag", "")) {
+        return "invalid or missing --request-tag"
+    }
+    return ""
+}
+
+fn driver_obs(args: i64, trace: DriverTrace) -> i64 {
+    let options = obs_parse(args)
+    if options.help || svec_len(args) == 0 {
+        obs_usage()
+        return if options.help { 0 } else { 2 }
+    }
+    if !options.valid { return 2 }
+    let target = obs_target(obs_value(options, "--target", driver_env_or("KOVAR_OBS_TARGET", driver_env("KEEL_OBS_TARGET"))))
+    let token = obs_value(options, "--token", driver_env_or("KOVAR_OBS_TOKEN", driver_env("KEEL_OBS_TOKEN")))
+    let build_id = obs_value(options, "--build-id", driver_env_or("KOVAR_OBS_BUILD_ID", driver_env("KEEL_OBS_BUILD_ID")))
+    let error = obs_validate(options, target, token, build_id)
+    if !str_eq(error, "") { return obs_failure(error) }
+
+    // The Bridge transport carries the daemon's framed mTLS and Unix protocol.
+    // Credentials sourced from the environment stay out of the child argv.
+    driver_bridge_env("KOVAR_OBS_TOKEN", "KEEL_OBS_TOKEN")
+    driver_bridge_env("KOVAR_OBS_BUILD_ID", "KEEL_OBS_BUILD_ID")
+    let forwarded = svec_new()
+    let _obs = svec_push(forwarded, "obs")
+    if str_eq(options.command, "open") || str_eq(options.command, "close") {
+        let _probe = svec_push(forwarded, "probe")
+    }
+    let _action = svec_push(forwarded, options.command)
+    let _target = svec_push(forwarded, "--target=" ++ target.address)
+    let mut i = 0
+    while i < svec_len(options.keys) {
+        let key = svec_get(options.keys, i)
+        if !str_eq(key, "--target") {
+            let _option = svec_push(forwarded, key ++ "=" ++ svec_get(options.values, i))
+        }
+        i += 1
+    }
+    return driver_trace_process(trace, "obs.exchange", driver_legacy_compiler(), forwarded, "")
+}
+
+fn driver_obs_daemon(args: i64, trace: DriverTrace) -> i64 {
+    let mut program = driver_env("KOVAR_OBSD")
+    if str_eq(program, "") { program = driver_find_executable("kovar-obsd") }
+    if str_eq(program, "") { program = driver_find_executable("keel-obsd") }
+    if str_eq(program, "") {
+        unsafe { keel_eprintln("kovar: could not find kovar-obsd") }
+        return 127
+    }
+    return driver_trace_process(trace, "obs.daemon", program, args, "")
+}

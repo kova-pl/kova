@@ -1,0 +1,622 @@
+package keelc_stage1
+
+import std.json.{json_valid}
+import driver_c_bindgen
+
+// Stage1 represents native buffer addresses as i64 on the Bridge hosts.
+// keel_host_stat_t has six fixed-width fields in the shim's C ABI.
+extern "c" fn malloc(size: i64) -> i64
+extern "c" fn free(address: i64)
+extern "c" fn keel_host_stat(path: String, result: i64) -> i64
+extern "c" fn keel_host_opendir(path: String) -> i64
+extern "c" fn keel_host_readdir_next(directory: i64, name: i64, capacity: u64, length: i64) -> i64
+extern "c" fn keel_host_closedir(directory: i64) -> i64
+extern "c" fn keel_host_mkdir_p(path: String) -> i64
+
+fn driver_file_kind(path: String) -> i64 {
+    let stat = unsafe { malloc(48) }
+    if stat == 0 { return 0 }
+    let mut kind = 0
+    if unsafe { keel_host_stat(path, stat) } == 0 {
+        if unsafe { ptr_load[i64](stat, 3) } != 0 { kind = 2 }
+        if unsafe { ptr_load[i64](stat, 4) } != 0 { kind = 1 }
+    }
+    unsafe { free(stat) }
+    return kind
+}
+
+fn driver_buffer_text(data: i64, length: i64) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < length {
+        buf_push_byte(out, unsafe { ptr_load[u8](data, i) } as i64)
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn driver_text_before(left: String, right: String) -> bool {
+    let a = str_len(left)
+    let b = str_len(right)
+    let mut i = 0
+    while i < a && i < b {
+        let first = driver_byte(left, a, i)
+        let second = driver_byte(right, b, i)
+        if first != second { return first < second }
+        i += 1
+    }
+    return a < b
+}
+
+fn driver_read_dir(path: String, names: i64) -> bool {
+    let directory = unsafe { keel_host_opendir(path) }
+    if directory < 0 { return false }
+    let work = unsafe { malloc(65544) }
+    if work == 0 {
+        let _closed = unsafe { keel_host_closedir(directory) }
+        return false
+    }
+    let length = work
+    let name = work + 8
+    let mut status = unsafe { keel_host_readdir_next(directory, name, 65536, length) }
+    while status == 1 {
+        let size = unsafe { ptr_load[u64](length, 0) }
+        let text = driver_buffer_text(name, size as i64)
+        let mut i = svec_push(names, text)
+        while i > 0 && driver_text_before(text, svec_get(names, i - 1)) {
+            svec_set(names, i, svec_get(names, i - 1))
+            i -= 1
+        }
+        svec_set(names, i, text)
+        status = unsafe { keel_host_readdir_next(directory, name, 65536, length) }
+    }
+    unsafe { free(work) }
+    let closed = unsafe { keel_host_closedir(directory) }
+    return status == 0 && closed == 0
+}
+
+fn driver_source(path: String) -> bool {
+    return driver_suffix(path, ".kova") || driver_suffix(path, ".keel")
+}
+
+fn driver_collect_sources(path: String, files: i64) -> bool {
+    let kind = driver_file_kind(path)
+    if kind == 1 {
+        if driver_source(path) && cb_find(files, path) < 0 { let _file = svec_push(files, path) }
+        return true
+    }
+    if kind != 2 { return false }
+    let children = svec_new()
+    if !driver_read_dir(path, children) { return false }
+    let mut i = 0
+    while i < svec_len(children) {
+        let name = svec_get(children, i)
+        i += 1
+        if str_starts_with(name, ".") || driver_word_in(" build target vendor node_modules keel-out kovar-out ", name) { continue }
+        let child = path_join(path, name)
+        let child_kind = driver_file_kind(child)
+        if child_kind == 2 && !driver_collect_sources(child, files) { return false }
+        if child_kind == 1 && driver_source(child) && cb_find(files, child) < 0 {
+            let _file = svec_push(files, child)
+        }
+    }
+    return true
+}
+
+fn driver_whitespace(byte: i64) -> bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+fn driver_trim(text: String) -> String {
+    let mut first = 0
+    let mut end = str_len(text)
+    while first < end && driver_whitespace(driver_byte(text, end, first)) { first += 1 }
+    while end > first && driver_whitespace(driver_byte(text, end, end - 1)) { end -= 1 }
+    return str_slice(text, first, end)
+}
+
+fn driver_quote(text: String) -> String {
+    let out = buf_new()
+    let size = str_len(text)
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < size {
+        let byte = driver_byte(text, size, i)
+        if byte < 32 {
+            let hex = "0123456789abcdef"
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, driver_byte(hex, 16, byte / 16))
+            buf_push_byte(out, driver_byte(hex, 16, byte % 16))
+        } else {
+            if byte == 34 || byte == 92 { buf_push_byte(out, 92) }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn driver_join(parts: i64, delimiter: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(parts) {
+        if i != 0 { buf_push_str(out, delimiter) }
+        buf_push_str(out, svec_get(parts, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+struct DriverSourceTokens {
+    source: String,
+    words: i64,
+    starts: i64,
+    ends: i64,
+    lines: i64,
+}
+
+fn driver_tokens(source: String) -> DriverSourceTokens {
+    let result = DriverSourceTokens { source: source, words: svec_new(), starts: ivec_new(), ends: ivec_new(), lines: ivec_new() }
+    let size = str_len(source)
+    let _line = ivec_push(result.lines, 0)
+    let mut pos = 0
+    while pos < size {
+        let first = pos
+        let byte = driver_byte(source, size, pos)
+        let next = driver_byte(source, size, pos + 1)
+        pos += 1
+        if driver_newline(byte) {
+            if byte == 13 && next == 10 { pos += 1 }
+            let _line = ivec_push(result.lines, pos)
+        } else if driver_whitespace(byte) {
+            continue
+        } else if byte == 47 && next == 47 {
+            while pos < size && !driver_newline(driver_byte(source, size, pos)) { pos += 1 }
+            let marker = driver_byte(source, size, first + 2)
+            if marker != 47 && marker != 33 { continue }
+        } else if byte == 47 && next == 42 {
+            pos += 1
+            let mut depth = 1
+            while pos < size && depth > 0 {
+                let current = driver_byte(source, size, pos)
+                let ahead = driver_byte(source, size, pos + 1)
+                pos += 1
+                if current == 42 && ahead == 47 { depth -= 1; pos += 1 }
+                else if current == 47 && ahead == 42 { depth += 1; pos += 1 }
+                else if driver_newline(current) {
+                    if current == 13 && ahead == 10 { pos += 1 }
+                    let _line = ivec_push(result.lines, pos)
+                }
+            }
+            continue
+        } else if byte == 34 || byte == 39 {
+            while pos < size {
+                let current = driver_byte(source, size, pos)
+                if driver_newline(current) { break }
+                pos += 1
+                if current == byte { break }
+                if current == 92 && pos < size && !driver_newline(driver_byte(source, size, pos)) { pos += 1 }
+            }
+        } else if driver_alnum(byte) {
+            while driver_alnum(driver_byte(source, size, pos)) { pos += 1 }
+        }
+        let _word = svec_push(result.words, if driver_newline(byte) { "\n" } else { str_slice(source, first, pos) })
+        let _start = ivec_push(result.starts, first)
+        let _end = ivec_push(result.ends, pos)
+    }
+    let _end = svec_push(result.words, "")
+    let _start = ivec_push(result.starts, size)
+    let _offset = ivec_push(result.ends, size)
+    return result
+}
+
+fn driver_token(tokens: DriverSourceTokens, index: i64) -> String {
+    if index < 0 || index >= svec_len(tokens.words) { return "" }
+    return svec_get(tokens.words, index)
+}
+
+fn driver_line_at(lines: i64, offset: i64) -> i64 {
+    let mut left = 0
+    let mut right = ivec_len(lines)
+    while right - left > 1 {
+        let middle = (left + right) / 2
+        if ivec_get(lines, middle) <= offset { left = middle }
+        else { right = middle }
+    }
+    return left
+}
+
+fn driver_line_end(lines: i64, line: i64, source: String) -> i64 {
+    let mut end = str_len(source)
+    if line + 1 < ivec_len(lines) { end = ivec_get(lines, line + 1) }
+    if end > 0 && str_at(source, end - 1) == 10 { end -= 1 }
+    if end > 0 && str_at(source, end - 1) == 13 { end -= 1 }
+    return end
+}
+
+struct DriverDocModule {
+    path: String,
+    package_name: String,
+    description: String,
+    tokens: DriverSourceTokens,
+    symbols: i64,
+}
+
+fn driver_doc_item(name: i64, signature: String, kind: String, description: String,
+                   deprecated: String, visible: bool, members: i64) -> i64 {
+    let strings = svec_new()
+    let _kind = svec_push(strings, kind)
+    let _signature = svec_push(strings, signature)
+    let _doc = svec_push(strings, description)
+    let _deprecated = svec_push(strings, deprecated)
+    let item = ivec_new()
+    let _position = ivec_push(item, name)
+    let _visible = ivec_push(item, if visible { 1 } else { 0 })
+    let _text = ivec_push(item, strings)
+    let _members = ivec_push(item, members)
+    return item
+}
+
+fn driver_doc_symbol(item: i64, field: i64) -> String { return svec_get(ivec_get(item, 2), field) }
+
+fn driver_doc_signature(tokens: DriverSourceTokens, first: i64, end: i64) -> String {
+    return driver_trim(str_slice(tokens.source, ivec_get(tokens.starts, first), ivec_get(tokens.starts, end)))
+}
+
+fn driver_doc_end(tokens: DriverSourceTokens, start: i64) -> i64 {
+    let mut i = start
+    let mut depth = 0
+    let mut previous = start
+    while !str_eq(driver_token(tokens, i), "") {
+        let word = driver_token(tokens, i)
+        if str_eq(word, "(") || str_eq(word, "[") { depth += 1 }
+        else if str_eq(word, ")") || str_eq(word, "]") { depth -= 1 }
+        else if depth == 0 {
+            if str_eq(word, "{") || str_eq(word, ";") || str_eq(word, "}") || str_eq(word, ",") { break }
+            if i > start && str_eq(driver_token(tokens, i - 1), "\n") && !str_eq(word, "{") {
+                let before = driver_token(tokens, previous)
+                if !str_eq(before, "=") && !str_eq(before, "-") && !str_eq(before, ">") && !str_eq(before, ":") { break }
+            }
+        }
+        if !str_eq(word, "\n") { previous = i }
+        i += 1
+    }
+    return i
+}
+
+fn driver_doc_extract(tokens: DriverSourceTokens, start: i64, output: i64, container: String) -> i64 {
+    let mut i = start
+    let mut description = ""
+    let mut deprecated = "null"
+    let mut visible = false
+    let mut first = start
+    while !str_eq(driver_token(tokens, i), "") {
+        let word = driver_token(tokens, i)
+        if str_eq(word, "}") { return i + 1 }
+        if str_eq(word, "\n") || str_eq(word, ";") || str_eq(word, ",") { i += 1; continue }
+        if str_starts_with(word, "///") {
+            if !str_eq(description, "") { description = description ++ "\n" }
+            description = description ++ driver_trim(str_slice(word, 3, str_len(word)))
+            i += 1
+            continue
+        }
+        if str_eq(word, "pub") || str_eq(word, "extern") || str_eq(word, "comptime") {
+            if !visible { first = i }
+            if str_eq(word, "pub") { visible = true }
+            i += 1
+            if str_eq(word, "extern") && str_starts_with(driver_token(tokens, i), "\"") { i += 1 }
+            continue
+        }
+        if str_eq(word, "@") {
+            let deprecation = str_eq(driver_token(tokens, i + 1), "deprecated")
+            let fields = svec_new()
+            i += 2
+            if str_eq(driver_token(tokens, i), "(") {
+                let mut depth = 1
+                i += 1
+                while depth > 0 && !str_eq(driver_token(tokens, i), "") {
+                    let annotation = driver_token(tokens, i)
+                    if deprecation && depth == 1 &&
+                        driver_word_in(" since note replace_with ", annotation) &&
+                        str_eq(driver_token(tokens, i + 1), ":") {
+                        let value = driver_token(tokens, i + 2)
+                        if str_starts_with(value, "\"") && json_valid(value) {
+                            let _field = svec_push(fields, driver_quote(annotation) ++ ":" ++ value)
+                        }
+                    }
+                    if str_eq(annotation, "(") { depth += 1 }
+                    if str_eq(annotation, ")") { depth -= 1 }
+                    i += 1
+                }
+            }
+            if deprecation {
+                deprecated = if svec_len(fields) == 0 { "{\"note\":\"deprecated\"}" }
+                    else { "{" ++ driver_join(fields, ",") ++ "}" }
+            }
+            continue
+        }
+        let declaration = driver_word_in(" fn struct enum trait type const context ", word)
+        let field = str_eq(container, "struct") && str_eq(driver_token(tokens, i + 1), ":")
+        let variant = str_eq(container, "enum") && driver_alpha(str_at(word, 0))
+        let local = str_eq(container, "body") && str_eq(word, "let")
+        if declaration || field || variant || local {
+            let mut name = if field || variant { i } else { i + 1 }
+            if local && str_eq(driver_token(tokens, name), "mut") { name += 1 }
+            let kind = if field { "field" } else if variant { "variant" } else if local { "variable" } else { word }
+            if !visible { first = i }
+            let end = driver_doc_end(tokens, name)
+            let children = ivec_new()
+            if driver_alpha(str_at(driver_token(tokens, name), 0)) {
+                let _item = ivec_push(output, driver_doc_item(name, driver_doc_signature(tokens, first, end),
+                    kind, description, deprecated, visible || variant || str_eq(container, "trait"), children))
+            }
+            i = end
+            if str_eq(driver_token(tokens, i), "{") {
+                let scope = if str_eq(kind, "fn") { "body" } else { kind }
+                // Nested signatures are useful to the editor as well as documentation.
+                if !str_eq(container, "body") { i = driver_doc_extract(tokens, i + 1, children, scope) }
+            }
+            if i == end && end == name && !str_eq(driver_token(tokens, i), "{") &&
+                !str_eq(driver_token(tokens, i), "}") { i += 1 }
+        } else {
+            i += 1
+        }
+        if str_eq(driver_token(tokens, i), "{") || str_eq(word, "{") {
+            if !str_eq(word, "{") { i += 1 }
+            let mut depth = 1
+            while depth > 0 && !str_eq(driver_token(tokens, i), "") {
+                let inner = driver_token(tokens, i)
+                if str_eq(inner, "{") { depth += 1 }
+                if str_eq(inner, "}") { depth -= 1 }
+                i += 1
+            }
+        }
+        visible = false
+        description = ""
+        deprecated = "null"
+    }
+    return i
+}
+
+fn driver_doc_module(path: String, source: String) -> DriverDocModule {
+    let tokens = driver_tokens(source)
+    let symbols = ivec_new()
+    let mut description = ""
+    let mut i = 0
+    while str_eq(driver_token(tokens, i), "\n") || str_starts_with(driver_token(tokens, i), "//!") {
+        let word = driver_token(tokens, i)
+        if str_starts_with(word, "//!") {
+            if !str_eq(description, "") { description = description ++ "\n" }
+            description = description ++ driver_trim(str_slice(word, 3, str_len(word)))
+        }
+        i += 1
+    }
+    let mut package_name = ""
+    if str_eq(driver_token(tokens, i), "package") {
+        i += 1
+        while driver_alpha(str_at(driver_token(tokens, i), 0)) || str_eq(driver_token(tokens, i), ".") {
+            package_name = package_name ++ driver_token(tokens, i)
+            i += 1
+        }
+    }
+    let _end = driver_doc_extract(tokens, i, symbols, "")
+    return DriverDocModule { path: path, package_name: package_name, description: description, tokens: tokens, symbols: symbols }
+}
+
+struct DriverDocMetadata {
+    offsets: i64,
+    types: i64,
+    effects: i64,
+}
+
+fn driver_doc_json_item(module: DriverDocModule, item: i64, metadata: DriverDocMetadata, out: i64) {
+    let name = ivec_get(item, 0)
+    let offset = ivec_get(module.tokens.starts, name)
+    let line = driver_line_at(module.tokens.lines, offset)
+    let column = offset - ivec_get(module.tokens.lines, line)
+    let mut ty = ""
+    let mut effects = "[]"
+    let mut i = 0
+    while i < ivec_len(metadata.offsets) {
+        if ivec_get(metadata.offsets, i) == offset {
+            ty = svec_get(metadata.types, i)
+            effects = svec_get(metadata.effects, i)
+            break
+        }
+        i += 1
+    }
+    let mut mask = 0
+    if driver_find(effects, "\"no_suspend\"", 0) >= 0 { mask += 1 }
+    if driver_find(effects, "\"no_alloc\"", 0) >= 0 { mask += 2 }
+    if driver_find(effects, "\"pure\"", 0) >= 0 { mask += 4 }
+    let kind = driver_doc_symbol(item, 0)
+    buf_push_str(out, "{\"kind\":" ++ driver_quote(if str_eq(kind, "fn") { "function" } else { kind }) ++
+        ",\"name\":" ++ driver_quote(driver_token(module.tokens, name)) ++
+        ",\"public\":true,\"type\":" ++ driver_quote(ty) ++
+        ",\"signature\":" ++ driver_quote(driver_doc_symbol(item, 1)) ++
+        ",\"doc\":" ++ driver_quote(driver_doc_symbol(item, 2)) ++ ",\"file\":" ++ driver_quote(module.path) ++
+        ",\"line\":" ++ i64_text(line + 1) ++ ",\"col\":" ++ i64_text(column + 1) ++
+        ",\"effect_mask\":" ++ i64_text(mask) ++ ",\"effects\":" ++ effects ++
+        ",\"deprecated\":" ++ driver_doc_symbol(item, 3) ++ ",\"members\":[")
+    let members = ivec_get(item, 3)
+    i = 0
+    let mut separate = false
+    while i < ivec_len(members) {
+        let child = ivec_get(members, i)
+        if ivec_get(child, 1) != 0 {
+            if separate { buf_push_byte(out, 44) }
+            driver_doc_json_item(module, child, metadata, out)
+            separate = true
+        }
+        i += 1
+    }
+    buf_push_str(out, "]}")
+}
+
+fn driver_html(text: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    let size = str_len(text)
+    while i < size {
+        let byte = driver_byte(text, size, i)
+        if byte == 38 { buf_push_str(out, "&amp;") }
+        else if byte == 60 { buf_push_str(out, "&lt;") }
+        else if byte == 62 { buf_push_str(out, "&gt;") }
+        else if byte == 34 { buf_push_str(out, "&quot;") }
+        else { buf_push_byte(out, byte) }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn driver_doc_render_items(module: DriverDocModule, items: i64, format: String, out: i64) {
+    let mut i = 0
+    while i < ivec_len(items) {
+        let item = ivec_get(items, i)
+        i += 1
+        if ivec_get(item, 1) == 0 { continue }
+        let name = driver_token(module.tokens, ivec_get(item, 0))
+        let signature = driver_doc_symbol(item, 1)
+        let prose = driver_doc_symbol(item, 2)
+        if str_eq(format, "html") {
+            buf_push_str(out, "<section><h3>" ++ driver_html(name) ++ "</h3><pre><code>" ++
+                driver_html(signature) ++ "</code></pre><p>" ++ driver_html(prose) ++ "</p>\n")
+        } else {
+            buf_push_str(out, "### `" ++ name ++ "`\n\n```kova\n" ++ signature ++ "\n```\n\n")
+            if !str_eq(prose, "") { buf_push_str(out, prose ++ "\n\n") }
+        }
+        driver_doc_render_items(module, ivec_get(item, 3), format, out)
+        if str_eq(format, "html") { buf_push_str(out, "</section>\n") }
+    }
+}
+
+fn driver_doc_render(files: i64, format: String, title: String, read_metadata: fn(String) -> DriverDocMetadata) -> String {
+    let out = buf_new()
+    let all_symbols = svec_new()
+    let modules = svec_new()
+    let mut package_name = ""
+    let mut package_doc = ""
+    if str_eq(format, "html") {
+        buf_push_str(out, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>" ++
+            driver_html(title) ++ "</title><body><h1>" ++ driver_html(title) ++ "</h1>\n")
+    } else if str_eq(format, "markdown") {
+        buf_push_str(out, "# " ++ title ++ "\n\n")
+    }
+    let mut i = 0
+    while i < svec_len(files) {
+        let path = svec_get(files, i)
+        let module = driver_doc_module(path, unsafe { keel_read_file(path) })
+        let name = path_stem(path)
+        if str_eq(package_name, "") { package_name = module.package_name }
+        if str_eq(package_doc, "") { package_doc = module.description }
+        if str_eq(format, "json") {
+            let symbols = svec_new()
+            let metadata = read_metadata(path)
+            let mut j = 0
+            while j < ivec_len(module.symbols) {
+                let item = ivec_get(module.symbols, j)
+                if ivec_get(item, 1) != 0 {
+                    let json = buf_new()
+                    driver_doc_json_item(module, item, metadata, json)
+                    let _symbol = svec_push(symbols, buf_as_str(json))
+                    let _symbol = svec_push(all_symbols, buf_as_str(json))
+                }
+                j += 1
+            }
+            let _module = svec_push(modules, "{\"name\":" ++ driver_quote(name) ++
+                ",\"slug\":" ++ driver_quote(name) ++ ",\"path\":" ++ driver_quote(path) ++
+                ",\"package\":" ++ driver_quote(module.package_name) ++ ",\"doc\":" ++ driver_quote(module.description) ++
+                ",\"symbols\":[" ++ driver_join(symbols, ",") ++ "]}")
+        } else {
+            if str_eq(format, "html") {
+                buf_push_str(out, "<h2>" ++ driver_html(name) ++ "</h2><p>" ++ driver_html(module.description) ++ "</p>\n")
+            } else {
+                buf_push_str(out, "## " ++ name ++ "\n\n")
+                if !str_eq(module.description, "") { buf_push_str(out, module.description ++ "\n\n") }
+            }
+            driver_doc_render_items(module, module.symbols, format, out)
+        }
+        i += 1
+    }
+    if str_eq(format, "html") { buf_push_str(out, "</body></html>\n") }
+    if str_eq(format, "json") {
+        if str_eq(package_name, "") { package_name = title }
+        buf_push_str(out, "{\"schema_major\":1,\"schema_minor\":0,\"kind\":\"bdoc\",\"payload\":{\"package\":" ++
+            driver_quote(package_name) ++ ",\"package_doc\":" ++ driver_quote(package_doc) ++
+            ",\"symbols\":[" ++ driver_join(all_symbols, ",") ++ "],\"modules\":[" ++ driver_join(modules, ",") ++ "]}}\n")
+    }
+    return buf_as_str(out)
+}
+
+fn driver_doc(args: i64, read_metadata: fn(String) -> DriverDocMetadata) -> i64 {
+    let mut input = ""
+    let mut output = ""
+    let mut format = "markdown"
+    let mut html = false
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            println("Usage: kovar doc [file|dir] [--html] [-o <path|dir>] [--json|--format=json]")
+            return 0
+        }
+        if str_eq(arg, "--html") { html = true; continue }
+        if str_eq(arg, "--json") { format = "json"; continue }
+        if str_eq(arg, "-o") || str_eq(arg, "--output") || str_eq(arg, "--format") {
+            if i == svec_len(args) {
+                unsafe { keel_eprintln("error: " ++ arg ++ " requires a value") }
+                return 2
+            }
+            let value = svec_get(args, i)
+            i += 1
+            if str_eq(arg, "--format") { format = value }
+            else { output = value }
+        } else if str_starts_with(arg, "--format=") {
+            format = str_slice(arg, 9, str_len(arg))
+        } else if str_starts_with(arg, "-") || !str_eq(input, "") {
+            unsafe { keel_eprintln("error: unexpected doc argument '" ++ arg ++ "'") }
+            return 2
+        } else { input = arg }
+    }
+    if str_eq(format, "md") { format = "markdown" }
+    if !str_eq(format, "markdown") && !str_eq(format, "json") {
+        unsafe { keel_eprintln("error: unsupported documentation format '" ++ format ++ "'") }
+        return 2
+    }
+    if html {
+        if str_eq(format, "json") || str_eq(output, "") {
+            unsafe { keel_eprintln("error: --html requires -o <dir> and cannot be combined with --json") }
+            return 2
+        }
+        format = "html"
+    }
+    if str_eq(input, "") { input = "." }
+    let files = svec_new()
+    let root = unsafe { keel_path_realpath(input) }
+    if str_eq(root, "") || !driver_collect_sources(root, files) || svec_len(files) == 0 {
+        unsafe { keel_eprintln("error: no Kovar sources found in '" ++ input ++ "'") }
+        return 1
+    }
+    let title = path_stem(root)
+    let documentation = driver_doc_render(files, format, title, read_metadata)
+    if str_eq(output, "") {
+        unsafe { keel_print_str(documentation) }
+        return 0
+    }
+    if html || driver_file_kind(output) == 2 || driver_find(path_basename(output), ".", 1) < 0 {
+        if unsafe { keel_host_mkdir_p(output) } != 0 {
+            unsafe { keel_eprintln("error: cannot create " ++ output) }
+            return 1
+        }
+        if html { output = path_join(output, "index.html") }
+        else if str_eq(format, "json") { output = path_join(output, "doc.json") }
+        else { output = path_join(output, "INDEX.md") }
+    }
+    if !driver_write_atomic(output, documentation) {
+        unsafe { keel_eprintln("error: cannot write " ++ output) }
+        return 1
+    }
+    return 0
+}

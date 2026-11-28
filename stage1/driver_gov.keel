@@ -1,0 +1,866 @@
+package keelc_stage1
+
+import driver_obs
+import std.crypto.{sha256_hex}
+
+extern "c" fn keel_wall_now_ns() -> i64
+
+fn gov_finding(findings: i64, code: String, scope: String, message: String) {
+    let _finding = svec_push(findings, "{\"code\":" ++ driver_quote(code) ++ ",\"scope\":" ++
+        driver_quote(scope) ++ ",\"message\":" ++ driver_quote(message) ++ "}")
+}
+
+fn gov_report(findings: i64, json: bool) -> i64 {
+    if json {
+        println("{\"ok\":" ++ driver_bool(svec_len(findings) == 0) ++ ",\"findings\":[" ++ driver_join(findings, ",") ++ "]}")
+    } else {
+        let mut i = 0
+        while i < svec_len(findings) {
+            let finding = svec_get(findings, i)
+            unsafe { keel_eprintln(driver_json_string(finding, "code") ++ " " ++ driver_json_string(finding, "scope") ++
+                ": " ++ driver_json_string(finding, "message")) }
+            i += 1
+        }
+    }
+    return if svec_len(findings) == 0 { 0 } else { 1 }
+}
+
+fn gov_package_name(name: String) -> bool {
+    let size = str_len(name)
+    if size > 128 || !driver_alpha(driver_byte(name, size, 0)) || str_eq(name, "_") { return false }
+    let mut i = 1
+    while i < size {
+        if !driver_alnum(driver_byte(name, size, i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn gov_version(version: String) -> bool {
+    let first = driver_find(version, ".", 0)
+    if first < 1 { return false }
+    let second = driver_find(version, ".", first + 1)
+    if second < first + 2 { return false }
+    let mut end = second + 1
+    let size = str_len(version)
+    while driver_digit(driver_byte(version, size, end)) { end += 1 }
+    if end == second + 1 { return false }
+    if driver_decimal(str_slice(version, 0, first), 4294967295) < 0 ||
+        driver_decimal(str_slice(version, first + 1, second), 4294967295) < 0 { return false }
+    if end == size { return true }
+    return (driver_byte(version, size, end) == 45 || driver_byte(version, size, end) == 43) && end + 1 < size
+}
+
+fn gov_relative(path: String, parents: bool) -> bool {
+    let size = str_len(path)
+    if size == 0 || str_at(path, 0) == 47 || str_at(path, 0) == 92 ||
+        driver_find(path, ":", 0) >= 0 || driver_find(path, "\\", 0) >= 0 { return false }
+    let mut pos = 0
+    while pos < size {
+        let separator = driver_find(path, "/", pos)
+        let end = if separator < 0 { size } else { separator }
+        let component = str_slice(path, pos, end)
+        if str_eq(component, "") || (!parents && str_eq(component, "..")) { return false }
+        pos = end + 1
+    }
+    return true
+}
+
+fn gov_hex_number(text: String) -> bool {
+    let size = str_len(text)
+    if size < 3 || size > 18 || !str_starts_with(text, "0x") { return false }
+    let mut i = 2
+    while i < size {
+        if lsp_hex(driver_byte(text, size, i)) < 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn gov_fnv32(name: String) -> u32 {
+    let mut checksum: u32 = 2166136261
+    let size = str_len(name)
+    let mut i = 0
+    while i < size {
+        checksum = (checksum ^ (driver_byte(name, size, i) as u32)).wrapping_mul(16777619)
+        i += 1
+    }
+    return checksum
+}
+
+fn gov_fingerprint(value: String, name: String) -> bool {
+    let size = str_len(value)
+    let hex = gov_hex_number(value)
+    if !hex && !obs_u64_valid(value) { return false }
+    let mut i = if hex { 2 } else { 0 }
+    let radix: u64 = if hex { 16 } else { 10 }
+    let mut fingerprint: u64 = 0
+    while i < size {
+        fingerprint = fingerprint * radix + (lsp_hex(driver_byte(value, size, i)) as u64)
+        i += 1
+    }
+    return (fingerprint >> (32 as u64)) != 0 && (fingerprint as u32) == gov_fnv32(name)
+}
+
+struct GovDataCursor {
+    tokens: DriverSourceTokens,
+    index: i64,
+}
+
+fn gov_data_peek(cursor: GovDataCursor) -> String {
+    let mut i = ivec_get(cursor.index, 0)
+    let mut word = driver_token(cursor.tokens, i)
+    while str_eq(word, "\n") || str_starts_with(word, "//") {
+        i += 1
+        word = driver_token(cursor.tokens, i)
+    }
+    ivec_set(cursor.index, 0, i)
+    return word
+}
+
+fn gov_data_take(cursor: GovDataCursor, expected: String) -> bool {
+    if !str_eq(gov_data_peek(cursor), expected) { return false }
+    ivec_set(cursor.index, 0, ivec_get(cursor.index, 0) + 1)
+    return true
+}
+
+fn gov_data_string(word: String) -> bool {
+    return str_starts_with(word, "\"") && str_len(word) >= 2 && json_valid(word)
+}
+
+fn gov_data_value(cursor: GovDataCursor, depth: i64) -> String {
+    if depth > 64 { return "" }
+    let mut word = gov_data_peek(cursor)
+    if str_eq(word, ".") {
+        let _dot = gov_data_take(cursor, ".")
+        word = gov_data_peek(cursor)
+        if !str_eq(word, "{") {
+            if !gov_package_name(word) { return "" }
+            let _tag = gov_data_take(cursor, word)
+            return driver_quote(word)
+        }
+    }
+    let object = str_eq(word, "{")
+    if object || str_eq(word, "[") {
+        let _open = gov_data_take(cursor, word)
+        let ending = if object { "}" } else { "]" }
+        let rows = svec_new()
+        let keys = svec_new()
+        while !gov_data_take(cursor, ending) {
+            let mut key = ""
+            if object {
+                let field = gov_data_peek(cursor)
+                if gov_data_string(field) { key = driver_json_string("[" ++ field ++ "]", "0") }
+                else {
+                    if !driver_alpha(str_at(field, 0)) { return "" }
+                    key = field
+                }
+                if str_eq(key, "") || cb_find(keys, key) >= 0 { return "" }
+                let _key = svec_push(keys, key)
+                let _field = gov_data_take(cursor, field)
+                if !gov_data_take(cursor, ":") { return "" }
+            }
+            let value = gov_data_value(cursor, depth + 1)
+            if str_eq(value, "") { return "" }
+            let _row = svec_push(rows, if object { driver_quote(key) ++ ":" ++ value } else { value })
+            if gov_data_take(cursor, ending) { break }
+            if !gov_data_take(cursor, ",") { return "" }
+        }
+        return word ++ driver_join(rows, ",") ++ ending
+    }
+    if str_eq(word, "") { return "" }
+    let _word = gov_data_take(cursor, word)
+    if gov_data_string(word) || str_eq(word, "true") || str_eq(word, "false") { return word }
+    if str_eq(word, "None") { return "null" }
+    if str_eq(word, "Some") {
+        if !gov_data_take(cursor, "(") { return "" }
+        let value = gov_data_peek(cursor)
+        if !gov_data_string(value) { return "" }
+        let _value = gov_data_take(cursor, value)
+        return if gov_data_take(cursor, ")") { value } else { "" }
+    }
+    if str_eq(word, "-") {
+        let magnitude = gov_data_peek(cursor)
+        if !obs_u64_valid(magnitude) || !json_valid("-" ++ magnitude) { return "" }
+        let _magnitude = gov_data_take(cursor, magnitude)
+        return "-" ++ magnitude
+    }
+    if gov_hex_number(word) { return driver_quote(word) }
+    return if obs_u64_valid(word) && json_valid(word) { word } else { "" }
+}
+
+fn gov_data(source: String) -> String {
+    let index = ivec_new()
+    let _start = ivec_push(index, 0)
+    let cursor = GovDataCursor { tokens: driver_tokens(source), index: index }
+    let json = gov_data_value(cursor, 0)
+    if !str_eq(gov_data_peek(cursor), "") || !str_starts_with(json, "{") { return "" }
+    return json
+}
+
+fn gov_array_strings(document: String, field: String, findings: i64, scope: String) -> i64 {
+    let values = svec_new()
+    let raw = driver_json_raw(document, field)
+    if str_eq(raw, "") { return values }
+    if !str_starts_with(raw, "[") {
+        gov_finding(findings, "E1905", scope, field ++ " must be an array")
+        return values
+    }
+    let rows = driver_json_array(raw)
+    let mut i = 0
+    while i < svec_len(rows) {
+        let value = driver_json_string("[" ++ svec_get(rows, i) ++ "]", "0")
+        i += 1
+        if str_eq(value, "") || cb_find(values, value) >= 0 {
+            gov_finding(findings, "E1905", scope, field ++ " contains an invalid or duplicate entry")
+        } else { let _value = svec_push(values, value) }
+    }
+    return values
+}
+
+fn gov_capabilities(document: String, scope: String, findings: i64) -> i64 {
+    let values = gov_array_strings(document, "capabilities", findings, scope)
+    let mut i = 0
+    while i < svec_len(values) {
+        let value = svec_get(values, i)
+        if !driver_word_in(" net fs env proc ffi unsafe ", value) {
+            gov_finding(findings, "E1905", scope, "unknown capability ." ++ value)
+        }
+        i += 1
+    }
+    return values
+}
+
+fn gov_module(doc: String, path: String, findings: i64) {
+    let name = driver_json_string(doc, "name")
+    if !gov_package_name(name) { gov_finding(findings, "E1905", path, "missing or invalid package name") }
+    let fingerprint = gov_evidence_item(doc, "fingerprint")
+    if !str_eq(fingerprint, "") && !gov_fingerprint(fingerprint, name) {
+        gov_finding(findings, "E1905", path, "package fingerprint checksum mismatch")
+    }
+    let version = driver_json_string(doc, "version")
+    if !str_eq(driver_json_raw(doc, "version"), "") && !gov_version(version) {
+        gov_finding(findings, "E1905", path, "invalid package version")
+    }
+    let minimum = driver_json_string(doc, "kovar")
+    if !str_eq(driver_json_raw(doc, "kovar"), "") && !gov_version(minimum) {
+        gov_finding(findings, "E1905", path, "invalid minimum Kovar version")
+    }
+    let paths = gov_array_strings(doc, "paths", findings, path)
+    let mut i = 0
+    while i < svec_len(paths) {
+        let entry = svec_get(paths, i)
+        if !gov_relative(entry, false) { gov_finding(findings, "E1905", path, "invalid package path " ++ entry) }
+        i += 1
+    }
+    let _caps = gov_capabilities(doc, path, findings)
+}
+
+fn gov_workspace(doc: String, path: String, findings: i64) {
+    let members = gov_array_strings(doc, "members", findings, path)
+    if str_eq(driver_json_raw(doc, "members"), "") { gov_finding(findings, "E1905", path, "workspace requires members") }
+    let mut i = 0
+    while i < svec_len(members) {
+        let member = svec_get(members, i)
+        if !gov_relative(member, false) { gov_finding(findings, "E1905", path, "invalid workspace member " ++ member) }
+        i += 1
+    }
+    let remote = driver_json_raw(doc, "remote_cache")
+    if !str_eq(remote, "") {
+        let url = driver_json_string(remote, "url")
+        if !str_starts_with(url, "grpcs://") || str_len(url) <= 8 || str_eq(driver_json_string(remote, "mode"), "") {
+            gov_finding(findings, "E1905", path, "workspace remote cache requires a grpcs:// URL and a mode")
+        }
+    }
+}
+
+fn gov_project_manifest(root: String) -> String {
+    let canonical = path_join(root, "kovar.mod")
+    if driver_file_kind(canonical) == 1 { return canonical }
+    let legacy = path_join(root, "keel.mod")
+    return if driver_file_kind(legacy) == 1 { legacy } else { "" }
+}
+
+fn gov_workspace_root(path: String) -> String {
+    let mut root = if driver_file_kind(path) == 2 { path } else { path_dirname(path) }
+    while !str_eq(root, "") {
+        if driver_file_kind(path_join(root, "kovar.work")) == 1 { return root }
+        let parent = path_dirname(root)
+        if str_eq(parent, root) { break }
+        root = parent
+    }
+    return ""
+}
+
+fn gov_expand_member(root: String, pattern: String, members: i64, wildcard: bool) -> bool {
+    if str_eq(pattern, "") {
+        if str_eq(gov_project_manifest(root), "") { return wildcard }
+        if cb_find(members, root) < 0 { let _member = svec_push(members, root) }
+        return true
+    }
+    let slash = driver_find(pattern, "/", 0)
+    let component = if slash < 0 { pattern } else { str_slice(pattern, 0, slash) }
+    let rest = if slash < 0 { "" } else { str_slice(pattern, slash + 1, str_len(pattern)) }
+    if str_eq(component, ".") { return gov_expand_member(root, rest, members, wildcard) }
+    if !str_eq(component, "*") {
+        if driver_find(component, "*", 0) >= 0 { return false }
+        let dir = path_join(root, component)
+        if driver_file_kind(dir) != 2 { return wildcard }
+        return gov_expand_member(dir, rest, members, wildcard)
+    }
+    let children = svec_new()
+    if !driver_read_dir(root, children) { return false }
+    let mut i = 0
+    while i < svec_len(children) {
+        let child = path_join(root, svec_get(children, i))
+        i += 1
+        if driver_file_kind(child) == 2 && !gov_expand_member(child, rest, members, true) { return false }
+    }
+    return true
+}
+
+fn gov_workspace_members(root: String, findings: i64) -> i64 {
+    let path = path_join(root, "kovar.work")
+    let members = svec_new()
+    let document = gov_data(unsafe { keel_read_file(path) })
+    if str_eq(document, "") { gov_finding(findings, "E1905", path, "invalid workspace manifest"); return members }
+    gov_workspace(document, path, findings)
+    let patterns = driver_json_array(driver_json_raw(document, "members"))
+    let mut i = 0
+    while i < svec_len(patterns) {
+        let pattern = driver_json_string("[" ++ svec_get(patterns, i) ++ "]", "0")
+        i += 1
+        if gov_relative(pattern, false) && !gov_expand_member(root, pattern, members, false) {
+            gov_finding(findings, "E1905", path, "cannot resolve workspace member " ++ pattern)
+        }
+    }
+    if svec_len(members) == 0 { gov_finding(findings, "E1905", path, "workspace has no package members") }
+    return members
+}
+
+fn gov_lock_package_id(entry: String) -> String {
+    let version = driver_json_string(entry, "vers")
+    return driver_json_string(entry, "name") ++ "@" ++
+        (if str_eq(version, "") { driver_json_string(entry, "version") } else { version })
+}
+
+fn gov_lock_check(doc: String, path: String, findings: i64) {
+    let rows = driver_json_raw(doc, "packages")
+    if driver_json_int(doc, "lock_version", 0) != 1 || !str_starts_with(rows, "[") {
+        gov_finding(findings, "E1905", path, "lockfile requires lock_version 1 and a packages array")
+        return
+    }
+    let packages = driver_json_array(rows)
+    let seen = svec_new()
+    let mut i = 0
+    while i < svec_len(packages) {
+        let item = svec_get(packages, i)
+        i += 1
+        let name = driver_json_string(item, "name")
+        let id = gov_lock_package_id(item)
+        let version = str_slice(id, str_len(name) + 1, str_len(id))
+        let mut hash = driver_json_string(item, "hash")
+        if str_starts_with(hash, "blake3:") { hash = str_slice(hash, 7, str_len(hash)) }
+        let scope = path ++ ":" ++ id
+        let fingerprint = gov_evidence_item(item, "fingerprint")
+        if !str_eq(fingerprint, "") && !gov_fingerprint(fingerprint, name) {
+            gov_finding(findings, "E1905", scope, "locked package fingerprint checksum mismatch")
+        }
+        if !gov_package_name(name) || !gov_version(version) || !obs_hex_id(hash, 64, false) {
+            gov_finding(findings, "E1905", scope, "locked package requires a valid name, version and BLAKE3 hash")
+        }
+        let major_end = driver_find(version, ".", 0)
+        let minor_end = driver_find(version, ".", major_end + 1)
+        let family_end = if str_starts_with(version, "0.") { minor_end } else { major_end }
+        if family_end > 0 {
+            let family = name ++ "@" ++ str_slice(version, 0, family_end)
+            if cb_find(seen, family) >= 0 { gov_finding(findings, "E1905", scope, "duplicate compatibility family") }
+            let _family = svec_push(seen, family)
+        }
+        let _caps = gov_capabilities(item, scope, findings)
+    }
+}
+
+fn gov_read_policy(path: String, findings: i64) {
+    if driver_file_kind(path) != 1 { return }
+    let input = unsafe { keel_read_file(path) }
+    let name = path_basename(path)
+    let doc = if str_eq(name, "kovar.lock") && json_valid(input) { input } else { gov_data(input) }
+    if str_eq(doc, "") {
+        gov_finding(findings, "E1905", path, "invalid policy document")
+        return
+    }
+    if str_eq(name, "kovar.mod") { gov_module(doc, path, findings) }
+    else if str_eq(name, "kovar.work") { gov_workspace(doc, path, findings) }
+    else { gov_lock_check(doc, path, findings) }
+}
+
+fn gov_approved(trusted: i64, scope: String, hash: String, now: i64) -> bool {
+    if str_eq(hash, "") { return false }
+    let mut i = 0
+    while i < svec_len(trusted) {
+        let record = svec_get(trusted, i)
+        i += 1
+        if str_eq(driver_json_string(record, "scope"), scope) &&
+            str_eq(driver_json_string(record, "diff_sha256"), hash) &&
+            driver_json_int(record, "expires_epoch", 0) > now &&
+            !driver_json_bool(record, "ack_all") &&
+            !str_eq(driver_trim(driver_json_string(record, "ack_id")), "") &&
+            !str_eq(driver_trim(driver_json_string(record, "author")), "") &&
+            !str_eq(driver_trim(driver_json_string(record, "reason")), "") { return true }
+    }
+    return false
+}
+
+struct GovReview {
+    findings: i64,
+    trusted: i64,
+    digest: String,
+    epoch: i64,
+}
+
+fn gov_review_issue(review: GovReview, code: String, scope: String, message: String) {
+    if !gov_approved(review.trusted, scope, review.digest, review.epoch) {
+        gov_finding(review.findings, code, scope, message)
+    }
+}
+
+fn gov_compare_caps(review: GovReview, scope: String, before: String, after: String) {
+    let prior = if str_eq(before, "") { svec_new() } else { gov_capabilities(before, scope, review.findings) }
+    let declared = gov_capabilities(after, scope, review.findings)
+    let mut i = 0
+    while i < svec_len(declared) {
+        let cap = svec_get(declared, i)
+        if cb_find(prior, cap) < 0 {
+            gov_review_issue(review, "E1905", scope, "new capability ." ++ cap ++ " requires a bound human acknowledgement")
+        }
+        i += 1
+    }
+}
+
+fn gov_compare_lock(review: GovReview, scope: String, before: String, after: String) {
+    let old_packages = driver_json_array(driver_json_raw(before, "packages"))
+    let packages = driver_json_array(driver_json_raw(after, "packages"))
+    let mut i = 0
+    while i < svec_len(packages) {
+        let current = svec_get(packages, i)
+        i += 1
+        let name = driver_json_string(current, "name")
+        let old_caps = svec_new()
+        let mut j = 0
+        while j < svec_len(old_packages) {
+            let candidate = svec_get(old_packages, j)
+            j += 1
+            if !str_eq(driver_json_string(candidate, "name"), name) { continue }
+            let caps = gov_capabilities(candidate, scope, review.findings)
+            let mut k = 0
+            while k < svec_len(caps) {
+                let cap = svec_get(caps, k)
+                if cb_find(old_caps, cap) < 0 { let _cap = svec_push(old_caps, cap) }
+                k += 1
+            }
+        }
+        let declared = gov_capabilities(current, scope, review.findings)
+        let mut k = 0
+        while k < svec_len(declared) {
+            let cap = svec_get(declared, k)
+            if cb_find(old_caps, cap) < 0 {
+                gov_review_issue(review, "E1905", scope,
+                    "locked package " ++ gov_lock_package_id(current) ++ " adds capability ." ++ cap)
+            }
+            k += 1
+        }
+    }
+}
+
+fn gov_compare_bmeta(review: GovReview, scope: String, before: String, after: String) {
+    if str_eq(before, "") { return }
+    if driver_json_int(before, "version", 0) != 1 || (!str_eq(after, "") && driver_json_int(after, "version", 0) != 1) {
+        gov_finding(review.findings, "E1904", scope, "invalid public effect metadata")
+        return
+    }
+    let package_name = driver_json_string(before, "summary.package")
+    let families = svec_new()
+    let _fns = svec_push(families, "summary.fns")
+    let _methods = svec_push(families, "summary.methods")
+    let mut group = 0
+    while group < svec_len(families) {
+        let family = svec_get(families, group)
+        group += 1
+        let old_rows = driver_json_array(driver_json_raw(before, family))
+        let new_rows = driver_json_array(driver_json_raw(after, family))
+        let mut i = 0
+        while i < svec_len(old_rows) {
+            let item = svec_get(old_rows, i)
+            i += 1
+            let name = driver_json_string(item, "name")
+            let mut next_mask = 0
+            let mut j = 0
+            while j < svec_len(new_rows) {
+                let next = svec_get(new_rows, j)
+                j += 1
+                if !str_eq(driver_json_string(next, "name"), name) { continue }
+                next_mask = driver_json_int(next, "effect_mask", 0)
+                break
+            }
+            let removed = driver_json_int(item, "effect_mask", 0) & ~next_mask & 7
+            if removed == 0 { continue }
+            let mut message = "public contract lost"
+            if removed & 2 != 0 { message = message ++ " @no_alloc" }
+            if removed & 1 != 0 { message = message ++ " @no_suspend" }
+            if removed & 4 != 0 { message = message ++ " @pure" }
+            gov_review_issue(review, "E1904", scope ++ ":" ++ package_name ++ "::" ++ name, message)
+        }
+    }
+}
+
+fn gov_compare(review: GovReview, path: String, before: String, after: String) {
+    if str_eq(before, after) { return }
+    let name = path_basename(path)
+    if str_eq(name, "kovar.mod") && !str_eq(after, "") {
+        let prior = if str_eq(before, "") { "" } else { gov_data(before) }
+        let next = gov_data(after)
+        if str_eq(next, "") { gov_finding(review.findings, "E1905", path, "invalid policy document") }
+        else { gov_compare_caps(review, path, prior, next) }
+    } else if str_eq(name, "kovar.lock") && !str_eq(after, "") {
+        if !json_valid(after) { gov_finding(review.findings, "E1905", path, "invalid lockfile") }
+        else { gov_compare_lock(review, path, before, after) }
+    } else if str_eq(name, "kovar.baseline.json") || str_eq(name, "keel.baseline.json") {
+        if str_eq(after, "") { return }
+        if !json_valid(after) || driver_json_int(after, "schema_version", 0) != 1 {
+            gov_finding(review.findings, "E1901", path, "invalid lint baseline")
+            return
+        }
+        let prior = driver_json_array(driver_json_raw(before, "entries"))
+        let entries = driver_json_array(driver_json_raw(after, "entries"))
+        let mut i = 0
+        while i < svec_len(entries) {
+            let id = driver_json_string(svec_get(entries, i), "id")
+            i += 1
+            if str_eq(id, "") || str_eq(lint_baseline_entry(prior, id), "") {
+                gov_review_issue(review, "E1901", path, "baseline relaxation requires a bound human acknowledgement")
+                break
+            }
+        }
+    } else if driver_word_in(" kovar.bench.baseline.json kovar.perf-lock.json keel.bench.baseline.json keel.perf-lock.json ", name) {
+        if !str_eq(before, "") {
+            gov_review_issue(review, "E1901", path, "protected performance artifact changed")
+        }
+    } else if driver_suffix(name, ".bmeta.json") || driver_suffix(name, ".bmeta") {
+        gov_compare_bmeta(review, path, before, after)
+    }
+}
+
+fn gov_git(root: String, first: String, second: String, third: String, fourth: String, fifth: String) -> DriverProcessResult {
+    let args = svec_new()
+    let _first = svec_push(args, first)
+    if !str_eq(second, "") { let _second = svec_push(args, second) }
+    if !str_eq(third, "") { let _third = svec_push(args, third) }
+    if !str_eq(fourth, "") { let _fourth = svec_push(args, fourth) }
+    if !str_eq(fifth, "") { let _fifth = svec_push(args, fifth) }
+    return driver_capture("git", args, root, "")
+}
+
+fn gov_compare_git(review: GovReview, root: String, commit: String, names: String) {
+    let mut i = 0
+    while i < str_len(names) {
+        let newline = driver_find(names, "\n", i)
+        let end = if newline < 0 { str_len(names) } else { newline }
+        let path = str_slice(names, i, end)
+        i = end + 1
+        if str_eq(path, "") { continue }
+        if str_starts_with(path, "\"") || !gov_relative(path, false) {
+            gov_finding(review.findings, "E1901", path, "cannot audit escaped Git path")
+            continue
+        }
+        let name = path_basename(path)
+        if !driver_word_in(" kovar.mod kovar.lock kovar.baseline.json kovar.bench.baseline.json kovar.perf-lock.json keel.baseline.json keel.bench.baseline.json keel.perf-lock.json ", name) &&
+            !driver_suffix(name, ".bmeta") && !driver_suffix(name, ".bmeta.json") { continue }
+        let old = gov_git(root, "show", commit ++ ":" ++ path, "", "", "")
+        let current = path_join(root, path)
+        let after = if driver_file_kind(current) == 1 { unsafe { keel_read_file(current) } } else { "" }
+        gov_compare(review, path, old.out, after)
+    }
+}
+
+fn gov_evidence_item(item: String, key: String) -> String {
+    let raw = driver_json_raw(item, key)
+    if str_eq(raw, "null") { return "" }
+    if str_starts_with(raw, "\"") { return driver_json_string(item, key) }
+    return raw
+}
+
+fn gov_evidence(review: GovReview, evidence: String) {
+    let artifacts = driver_json_array(driver_json_raw(evidence, "artifacts"))
+    let mut i = 0
+    while i < svec_len(artifacts) {
+        let change = svec_get(artifacts, i)
+        i += 1
+        gov_compare(review, driver_json_string(change, "path"), gov_evidence_item(change, "before"),
+            gov_evidence_item(change, "after"))
+    }
+    let handlers = driver_json_array(driver_json_raw(evidence, "trap_paths"))
+    i = 0
+    while i < svec_len(handlers) {
+        let handler = svec_get(handlers, i)
+        i += 1
+        let name = driver_json_string(handler, "symbol")
+        if str_eq(driver_json_string(handler, "decision"), "IsolateTask") &&
+            !str_eq(driver_json_raw(handler, "holding_shared_lock"), "false") {
+            gov_finding(review.findings, "E1902", name, "recovery can run while holding a shared lock")
+        }
+        let preserved = driver_json_array(driver_json_raw(handler, "preserved_trap_fields"))
+        let fields = driver_tokens("kind message pcs pc_count holding_shared_lock")
+        let mut j = 0
+        while j + 1 < svec_len(fields.words) {
+            let field = driver_token(fields, j)
+            if cb_find(preserved, driver_quote(field)) < 0 { gov_finding(review.findings, "E1902", name, "TrapInfo drops " ++ field) }
+            j += 1
+        }
+    }
+    let fixtures = driver_json_array(driver_json_raw(evidence, "fixtures"))
+    i = 0
+    while i < svec_len(fixtures) {
+        let fixture = svec_get(fixtures, i)
+        i += 1
+        let protected = gov_evidence_item(fixture, "protected_manifest")
+        let observed = gov_evidence_item(fixture, "observed_manifest")
+        let hash = driver_json_string(protected, "semantic_output_sha256")
+        if !obs_hex_id(hash, 64, false) || !str_eq(hash, driver_json_string(observed, "semantic_output_sha256")) ||
+            !driver_json_bool(observed, "test_domain_audit_clean") || !driver_json_bool(observed, "cancel_delivery_verified") ||
+            !str_eq(driver_json_raw(protected, "expected_error_buckets"), driver_json_raw(observed, "expected_error_buckets")) {
+            gov_finding(review.findings, "E1903", driver_json_string(fixture, "fixture"),
+                "fixture output, error buckets, cancellation, or domain audit changed")
+        }
+    }
+}
+
+fn gov_error(message: String) -> i64 {
+    unsafe { keel_eprintln("error: " ++ message) }
+    return 2
+}
+
+fn gov_semantic_location(entry: String, issue: String) -> String {
+    if driver_file_kind(entry) != 2 { return lint_location(issue, entry, "") }
+    let reported = driver_json_string(issue, "file")
+    let mut path = entry
+    if !str_eq(reported, "") {
+        if str_starts_with(reported, "/") || has_drive_root(reported) { path = reported }
+        else {
+            let direct = lint_report_path(path_join(entry, "_entry"), reported)
+            let source = lint_report_path(path_join(entry, "src/_entry"), reported)
+            path = if driver_file_kind(source) == 1 { source } else { direct }
+        }
+    }
+    return path ++ ":" ++ i64_text(driver_json_int(issue, "line", 1)) ++ ":" ++
+        i64_text(driver_json_int(issue, "col", 1))
+}
+
+fn gov_semantic_check(entry: String, findings: i64) {
+    let report = driver_snapshot(entry)
+    let before = svec_len(findings)
+    let size = str_len(report.out)
+    let mut first = 0
+    while first < size {
+        let newline = driver_find(report.out, "\n", first)
+        let end = if newline < 0 { size } else { newline }
+        let rows = driver_json_array(driver_json_raw(str_slice(report.out, first, end), "diagnostics"))
+        first = end + 1
+        let mut i = 0
+        while i < svec_len(rows) {
+            let issue = svec_get(rows, i)
+            i += 1
+            if str_eq(driver_json_string(issue, "severity"), "error") {
+                gov_finding(findings, driver_json_string(issue, "code"), gov_semantic_location(entry, issue),
+                    driver_json_string(issue, "message"))
+            }
+        }
+    }
+    if report.status != 0 && svec_len(findings) == before {
+        let error = driver_trim(report.err)
+        let detail = if str_eq(error, "") { "compiler exited with status " ++ i64_text(report.status) } else { error }
+        gov_finding(findings, "E0151", entry, "semantic governance check failed: " ++ detail)
+    }
+}
+
+fn driver_gov(args: i64) -> i64 {
+    let mut base = driver_env_or("KOVAR_CI_GOVERNANCE_BASE", driver_env("GITHUB_BASE_SHA"))
+    if str_eq(base, "") {
+        let ref = driver_env("GITHUB_BASE_REF")
+        if !str_eq(ref, "") { base = "origin/" ++ ref }
+    }
+    let mut evidence_path = driver_env("KOVAR_CI_GOVERNANCE_EVIDENCE")
+    let mut input = ""
+    let mut json = false
+    let mut ack_all = false
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--ci-governance") { continue }
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            println("Usage: kovar check [file|project] --ci-governance [--governance-base=<ref>] [--governance-evidence=<path>] [--json]")
+            return 0
+        }
+        if str_eq(arg, "--json") || str_eq(arg, "--format=json") { json = true }
+        else if str_eq(arg, "--ack-all") { ack_all = true }
+        else if str_starts_with(arg, "--governance-base=") { base = str_slice(arg, 18, str_len(arg)) }
+        else if str_starts_with(arg, "--governance-evidence=") { evidence_path = str_slice(arg, 22, str_len(arg)) }
+        else if !str_starts_with(arg, "-") && str_eq(input, "") { input = arg }
+        else { return gov_error("invalid governance option " ++ arg) }
+    }
+    let evidence = if str_eq(evidence_path, "") { "{}" } else { unsafe { keel_read_file(evidence_path) } }
+    if !json_valid(evidence) || !str_starts_with(driver_trim(evidence), "{") {
+        return gov_error("unreadable or invalid governance evidence " ++ evidence_path)
+    }
+    let explicit = !str_eq(input, "")
+    let entry = unsafe { keel_path_realpath(if explicit { input } else { "." }) }
+    if str_eq(entry, "") { return gov_error("cannot open project or source " ++ input) }
+    let directory = if driver_file_kind(entry) == 2 { entry } else { path_dirname(entry) }
+    let origin = gov_git(directory, "rev-parse", "--show-toplevel", "", "", "")
+    let root = driver_trim(origin.out)
+    let mut commit = "HEAD"
+    if !str_eq(base, "") {
+        if origin.status != 0 { return gov_error("governance base requires a Git worktree") }
+        let object = gov_git(root, "rev-parse", "--verify", "--end-of-options", base ++ "^{commit}", "")
+        if object.status != 0 { return gov_error("cannot resolve governance base " ++ base) }
+        let merge = gov_git(root, "merge-base", driver_trim(object.out), "HEAD", "", "")
+        if merge.status != 0 { return gov_error("cannot compute merge-base for governance base " ++ base) }
+        commit = driver_trim(merge.out)
+    }
+    let mut diff = ""
+    let mut names = ""
+    if origin.status == 0 {
+        let tree = gov_git(root, "diff", "--no-ext-diff", "--binary", commit, "--")
+        let changed = gov_git(root, "diff", "--name-only", "--no-renames", commit, "--")
+        if tree.status != 0 || changed.status != 0 { return gov_error("cannot read the reviewed Git diff") }
+        diff = tree.out
+        names = changed.out
+    }
+    if str_eq(diff, "") && str_eq(base, "") { diff = driver_json_string(evidence, "diff") }
+    let findings = svec_new()
+    let acks = driver_env("KOVAR_CI_GOVERNANCE_ACKS")
+    let trusted_text = if str_eq(acks, "") { "[]" } else { unsafe { keel_read_file(acks) } }
+    if !json_valid(trusted_text) || !str_starts_with(driver_trim(trusted_text), "[") {
+        return gov_error("unreadable or invalid trusted governance acknowledgements " ++ acks)
+    }
+    let trusted = driver_json_array(driver_trim(trusted_text))
+    i = 0
+    while i < svec_len(trusted) {
+        if driver_json_bool(svec_get(trusted, i), "ack_all") { ack_all = true }
+        i += 1
+    }
+    if ack_all { gov_finding(findings, "E1901", "--ack-all", "blanket acknowledgement is prohibited in CI") }
+    let digest = if ack_all || str_eq(diff, "") { "" } else { sha256_hex(diff) }
+    let review = GovReview { findings: findings, trusted: trusted, digest: digest, epoch: unsafe { keel_wall_now_ns() } / 1000000000 }
+    gov_compare_git(review, root, commit, names)
+    gov_evidence(review, evidence)
+    let package_root = lint_root(path_join(directory, "_entry"))
+    gov_read_policy(path_join(package_root, "kovar.mod"), findings)
+    gov_read_policy(path_join(package_root, "kovar.lock"), findings)
+    let work = gov_workspace_root(entry)
+    if !str_eq(work, "") { gov_read_policy(path_join(work, "kovar.work"), findings) }
+    if driver_source(entry) {
+        gov_semantic_check(entry, findings)
+    } else if !str_eq(work, "") && str_len(work) >= str_len(package_root) {
+        let members = gov_workspace_members(work, findings)
+        i = 0
+        while i < svec_len(members) {
+            let member = svec_get(members, i)
+            i += 1
+            if str_eq(member, directory) || str_starts_with(member, path_join(directory, "")) {
+                gov_semantic_check(member, findings)
+            }
+        }
+    } else if explicit || !str_eq(gov_project_manifest(package_root), "") {
+        gov_semantic_check(if driver_file_kind(entry) == 2 { package_root } else { entry }, findings)
+    }
+    if str_eq(diff, "") && str_eq(base, "") && svec_len(findings) == 0 {
+        return gov_error("governance base is required on a clean checkout; pass --governance-base=<ref> or set KOVAR_CI_GOVERNANCE_BASE")
+    }
+    return gov_report(findings, json)
+}
+
+fn gov_apple_source(path: String) -> bool {
+    return driver_source(path) || driver_suffix(path, ".m") || driver_suffix(path, ".mm") ||
+        driver_suffix(path, ".swift") || driver_suffix(path, ".c") || driver_suffix(path, ".cc") ||
+        driver_suffix(path, ".cpp") || driver_suffix(path, ".h") || driver_suffix(path, ".hpp")
+}
+
+fn gov_inspect_file(path: String, findings: i64) {
+    let source = unsafe { keel_read_file(path) }
+    let tokens = driver_tokens(source)
+    let mut i = 0
+    while i < svec_len(tokens.words) {
+        let word = driver_token(tokens, i)
+        let offset = ivec_get(tokens.starts, i)
+        let line = driver_line_at(tokens.lines, offset) + 1
+        i += 1
+        let mut reason = ""
+        if str_starts_with(word, "\"") && driver_find(word, "PrivateFrameworks/", 0) >= 0 {
+            reason = "private framework path"
+        } else if driver_word_in(" NSClassFromString NSSelectorFromString sel_registerName valueForKey setValue performSelector dlsym ", word) {
+            let mut j = i
+            while j < i + 8 {
+                let argument = driver_token(tokens, j)
+                if str_eq(argument, "") || str_eq(argument, "\n") || str_eq(argument, ";") || str_eq(argument, "]") { break }
+                if str_starts_with(argument, "\"_") || str_starts_with(argument, "\"NSKVONotifying_") ||
+                    str_starts_with(argument, "\"UIStatusBarServer") {
+                    reason = "private SDK identifier in " ++ word
+                    break
+                }
+                j += 1
+            }
+        } else if str_eq(word, "PrivateFrameworks") {
+            reason = "private framework reference"
+        }
+        if !str_eq(reason, "") { gov_finding(findings, "E1906", path ++ ":" ++ i64_text(line), reason) }
+    }
+}
+
+fn gov_inspect_path(path: String, findings: i64) -> bool {
+    let kind = driver_file_kind(path)
+    if kind == 1 {
+        if gov_apple_source(path) { gov_inspect_file(path, findings) }
+        return true
+    }
+    if kind != 2 { return false }
+    let names = svec_new()
+    if !driver_read_dir(path, names) { return false }
+    let mut i = 0
+    while i < svec_len(names) {
+        let name = svec_get(names, i)
+        i += 1
+        if str_starts_with(name, ".") || driver_word_in(" build target vendor node_modules ", name) { continue }
+        let child = path_join(path, name)
+        if driver_file_kind(child) > 0 && !gov_inspect_path(child, findings) { return false }
+    }
+    return true
+}
+
+fn driver_inspect_public_api(args: i64) -> i64 {
+    let findings = svec_new()
+    let paths = svec_new()
+    let mut json = false
+    let mut i = 0
+    while i < svec_len(args) {
+        let arg = svec_get(args, i)
+        i += 1
+        if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            println("Usage: kovar inspect-public-api [path...] [--json]")
+            return 0
+        }
+        if str_eq(arg, "--json") || str_eq(arg, "--format=json") { json = true }
+        else if str_starts_with(arg, "-") { return gov_error("unknown inspect-public-api option " ++ arg) }
+        else { let _path = svec_push(paths, arg) }
+    }
+    if svec_len(paths) == 0 { let _cwd = svec_push(paths, ".") }
+    i = 0
+    while i < svec_len(paths) {
+        let input = svec_get(paths, i)
+        let path = unsafe { keel_path_realpath(input) }
+        if str_eq(path, "") || !gov_inspect_path(path, findings) { return gov_error("cannot inspect " ++ input) }
+        i += 1
+    }
+    return gov_report(findings, json)
+}
