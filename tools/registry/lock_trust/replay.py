@@ -394,7 +394,11 @@ def verify_lock_against_snapshot(
     require_signatures: bool = True,
     dependency_groups: Iterable[str] | str = ("normal",),
 ) -> tuple[LockedPackage, ...]:
-    """Require every locked identity and edge to exist in the source index."""
+    """Check identities, edges, and any recorded digest for snapshot consistency.
+
+    Callers verifying the exact source snapshot must authenticate the lock's
+    index digest independently of package signature verification.
+    """
 
     canonical_lock = validate_lockfile(
         lockfile,

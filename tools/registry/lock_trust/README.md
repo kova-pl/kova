@@ -45,11 +45,11 @@ point and one trailing newline:
 }
 ```
 
-`index_digest` is optional. When present, replay can require the lock to match
-the exact source index snapshot. Packages sort by name and SemVer precedence;
-edges sort by package name. Package names are unique. Edges must name a package
-present in the lock, cannot be self-referential, cannot be duplicated, and must
-form an acyclic graph.
+`index_digest` is optional. Replay uses it, when present, to check that a
+supplied snapshot is consistent with the lock. Packages sort by name and SemVer
+precedence, and edges sort by package name. Package names are unique. Edges must
+name a package present in the lock, cannot be self-referential, cannot be
+duplicated, and must form an acyclic graph.
 
 The lock digest is:
 
@@ -218,7 +218,8 @@ python3 -B -m tools.registry.lock_trust lock index.json \
   -o kovar.lock
 
 python3 -B -m tools.registry.lock_trust verify kovar.lock \
-  --trust trust.json --index index.json --cache .cache
+  --trust trust.json --index index.json \
+  --expected-lock-digest "$TRUSTED_LOCK_DIGEST" --cache .cache
 
 python3 -B -m tools.registry.lock_trust replay kovar.lock \
   --trust trust.json --cache .cache --output-dir vendor
@@ -230,6 +231,12 @@ python3 -B -m tools.registry.lock_trust trust trust.json \
 `lock` writes the canonical lockfile itself. `verify`, `replay`, and `trust`
 emit canonical JSON by default; `--format text` provides a compact human view.
 `-` reads stdin for input paths and writes stdout for output.
+
+`verify --index` requires a lock with a recorded `index_digest` and a matching
+`--expected-lock-digest` from an independently trusted source. The package
+signatures cover package identity and resolved edges. The trusted lock digest
+also covers the recorded index digest, which `verify` compares with the supplied
+snapshot before reporting `index_verified`.
 
 Exit status is deterministic:
 
