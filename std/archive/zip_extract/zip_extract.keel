@@ -150,17 +150,20 @@ const ZIP_UNIX_REGULAR: i64 = 0x8000
 const ZIP_UNIX_DIRECTORY: i64 = 0x4000
 const ZIP_DOS_DIRECTORY: i64 = 0x10
 const ZIP_DOS_DEVICE: i64 = 0x40
+const ZIP_DOS_VOLUME: i64 = 0x08
 const ZIP_DOS_REPARSE: i64 = 0x400
 const ZIP_DOS_ENCRYPTED: i64 = 0x4000
 
 struct ZipPath {
     path: String,
+    raw_name: String,
     depth: i64,
     is_dir: bool,
 }
 
 struct ZipEntry {
     name: String,
+    raw_name: String,
     flags: i64,
     method: i64,
     crc: i64,
@@ -336,9 +339,11 @@ fn zip_validate_path(
         index += 1
     }
 
-    let path = try zip_path_slice(input, start, effective_end)
+    let raw_name = try zip_path_slice(input, start, end)
+    let path = byte_slice_raw(raw_name, 0, effective_end - start)
     return Ok(ZipPath {
         path: path,
+        raw_name: raw_name,
         depth: depth,
         is_dir: is_dir,
     })
@@ -523,7 +528,8 @@ fn zip_entry_is_directory(
     let mode = (external_attributes >> 16) & 0xffff
     let unix_type = mode & ZIP_UNIX_TYPE_MASK
     let dos_attributes = external_attributes & 0xffff
-    if (dos_attributes & ZIP_DOS_DEVICE) != 0 ||
+    if (dos_attributes & ZIP_DOS_VOLUME) != 0 ||
+    (dos_attributes & ZIP_DOS_DEVICE) != 0 ||
     (dos_attributes & ZIP_DOS_REPARSE) != 0 ||
     (dos_attributes & ZIP_DOS_ENCRYPTED) != 0 {
         return Err(ExtractError.UnsafeEntryType)
@@ -643,6 +649,7 @@ fn zip_parse_central(
         }
         entries.push(ZipEntry {
             name: path.path,
+            raw_name: path.raw_name,
             flags: flags,
             method: method,
             crc: crc,
@@ -692,13 +699,13 @@ fn zip_validate_local(
         return Err(ExtractError.HeaderMismatch)
     }
     let name_start = local_offset + ZIP_LOCAL_BYTES
-    let expected_length = zip_text_len(entry.name)
+    let expected_length = zip_text_len(entry.raw_name)
     if name_length != expected_length {
         return Err(ExtractError.HeaderMismatch)
     }
     let mut name_index = 0
     while name_index < name_length {
-        if zip_byte(input, name_start + name_index) != zip_text_byte(entry.name, name_index) {
+        if zip_byte(input, name_start + name_index) != zip_text_byte(entry.raw_name, name_index) {
             return Err(ExtractError.HeaderMismatch)
         }
         name_index += 1
@@ -1219,6 +1226,7 @@ pub fn extract(
         total_bytes += decoded.data.len()
         let updated = ZipEntry {
             name: entry.name,
+            raw_name: entry.raw_name,
             flags: entry.flags,
             method: entry.method,
             crc: entry.crc,
