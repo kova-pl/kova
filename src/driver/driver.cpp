@@ -3959,11 +3959,12 @@ struct AnalysisWorkerSources {
         std::erase_if(disk, [&](const auto& file) { return !loaded.contains(file.first); });
     }
 
+    // The old seed loader treats an empty string as a request to read disk.
+    bool legacy_empty_overlay = false;
+
     const char* read(const std::string& path, const SourceOverlay& project_overlay) {
-        // The loader falls back to disk on "". A space keeps an empty
-        // overlay token-free, and the worker restores its exact source text.
         if (const auto file = overlays.find(path); file != overlays.end())
-            return file->second.empty() ? " " : file->second.c_str();
+            return file->second.empty() && legacy_empty_overlay ? " " : file->second.c_str();
         if (const auto file = project_overlay.find(path); file != project_overlay.end())
             return file->second.c_str();
         const auto stamp = analysis_file_stamp(path);
@@ -4114,6 +4115,7 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
     return result.c_str();
 }
 
+// The KIR seed repairs its snapshot after reading an empty overlay as a space.
 extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t source) {
     const auto& project = host_project(handle);
     const auto path = fs::path(project.loaded_paths.at(static_cast<size_t>(source))).make_preferred().string();
@@ -4311,9 +4313,16 @@ private:
 
         // The KIR seed still exports the callback-based worker entry point.
         struct LegacyOutput {
-            explicit LegacyOutput(std::string& buffer) { analysis_worker_document = &buffer; }
-            ~LegacyOutput() { analysis_worker_document = nullptr; }
-        } legacy_output(document);
+            AnalysisWorkerSources& sources;
+            LegacyOutput(std::string& buffer, AnalysisWorkerSources& worker_sources) : sources(worker_sources) {
+                analysis_worker_document = &buffer;
+                sources.legacy_empty_overlay = true;
+            }
+            ~LegacyOutput() {
+                sources.legacy_empty_overlay = false;
+                analysis_worker_document = nullptr;
+            }
+        } legacy_output(document, *host_project(project).analysis_sources);
         const auto* diagnostics = keel_stage1_check_analysis(entry.c_str(), project, target.c_str(),
                                                               filter.c_str(), path);
         if (!diagnostics) throw std::runtime_error("analysis worker requires the Stage-1 compiler");
