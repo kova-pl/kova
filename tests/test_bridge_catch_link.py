@@ -70,3 +70,34 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         assert 'define i32 @"main"(' in ir and '@"keel_fn_double"' in ir
         assert 'icmp slt i64' in ir and 'icmp eq i64' in ir and 'br i1' in ir
         assert run(output, cwd=work, status=7) == "typed\n42\n7\n0\n"
+
+    control_flow = work / "control-flow.kova"
+    control_flow.write_text(
+        'struct Pair { left: i64, right: i64 }\n'
+        'fn first() -> i64 { println("right first"); return 3 }\n'
+        'fn second() -> i64 { println("left second"); return 4 }\n'
+        'fn wrap(pair: Pair) -> Option[Pair] { return Some(pair) }\n'
+        'fn main() -> i64 {\n'
+        '    let pair = Pair { right: first(), left: second() }\n'
+        '    let updated = Pair { ..pair, right: 9 }\n'
+        '    let _wrapped = wrap(updated)\n'
+        '    let mut total = pair.left\n'
+        '    let mut i = 0\n'
+        '    while i < updated.right {\n'
+        '        i += 1\n'
+        '        if i == 2 { continue }\n'
+        '        if i == pair.right { break }\n'
+        '        total += i\n'
+        '    }\n'
+        '    let text = "verified " ++ "LLVM"\n'
+        '    if text == "verified LLVM" { println(text) }\n'
+        '    return total\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    output = work / ("control-flow" + suffix)
+    for flags in (("--linker=stage1", "--opt=0"), ("--release",)):
+        ir = run(compiler, "build", control_flow, *flags, "--emit-llvm", "-o", output, cwd=work)
+        assert 'source_filename = "module.kova"' in ir
+        assert 'insertvalue' in ir and 'load i64, ptr' in ir and '@"keel_str_value_concat"' in ir
+        assert run(output, cwd=work, status=5) == "right first\nleft second\nverified LLVM\n"
