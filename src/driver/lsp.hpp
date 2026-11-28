@@ -21,6 +21,7 @@
 #include <ios>
 #include <istream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -91,6 +92,15 @@ private:
         std::shared_ptr<Stage1Snapshot> snapshot;
     };
 
+    struct Text;
+
+    struct WorkspaceFileState {
+        std::uintmax_t size = 0;
+        fs::file_time_type modified{};
+
+        bool operator==(const WorkspaceFileState&) const = default;
+    };
+
     struct WorkspaceSymbolEntry {
         std::string name;
         std::string qualified_name;
@@ -105,6 +115,8 @@ private:
     struct WorkspaceIndex {
         std::uint64_t revision = 0;
         std::vector<WorkspaceSymbolEntry> symbols;
+        std::map<std::string, std::shared_ptr<Text>> sources;
+        std::map<std::string, WorkspaceFileState> disk_files;
     };
 
     struct IndexToken {
@@ -368,17 +380,31 @@ private:
         return !relative.empty() && *relative.begin() != "..";
     }
 
-    static std::optional<std::string> text_file(const std::string& path) {
+    static std::optional<std::string> text_file(
+        const std::string& path,
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        if (error || size > max_bytes || size > std::numeric_limits<std::size_t>::max()) return std::nullopt;
         std::ifstream input(path, std::ios::binary);
         if (!input) return std::nullopt;
-        std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        if (input.bad()) return std::nullopt;
+        std::string text(static_cast<std::size_t>(size), '\0');
+        if (!text.empty()) {
+            input.read(text.data(), static_cast<std::streamsize>(text.size()));
+            if (input.gcount() != static_cast<std::streamsize>(text.size()) || input.bad())
+                return std::nullopt;
+        }
         return text;
     }
 
-    std::optional<std::string> text_for(const std::string& path) const {
-        if (const auto it = overlay_.find(path); it != overlay_.end()) return it->second;
-        return text_file(path);
+    std::optional<std::string> text_for(
+        const std::string& path,
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const {
+        if (const auto it = overlay_.find(path); it != overlay_.end()) {
+            if (it->second.size() > max_bytes) return std::nullopt;
+            return it->second;
+        }
+        return text_file(path, max_bytes);
     }
 
     // ── Stage-1 analysis cache ───────────────────────────────────────────────
@@ -1439,13 +1465,15 @@ private:
     static constexpr std::size_t max_workspace_files = 20000;
     static constexpr std::size_t max_workspace_source_bytes = 256ULL * 1024 * 1024;
     static constexpr std::size_t max_workspace_symbols = 250000;
+    static constexpr std::size_t max_workspace_tokens = 1000000;
+    static constexpr std::size_t max_workspace_tokens_per_file = 250000;
 
-    static std::vector<IndexToken> index_tokens(std::string_view source) {
+    static std::vector<IndexToken> index_tokens(std::string_view source, std::size_t token_limit) {
         std::vector<IndexToken> tokens;
-        tokens.reserve(std::min<std::size_t>(source.size() / 5, 65536));
+        tokens.reserve(std::min({source.size() / 5, std::size_t{65536}, token_limit}));
         std::size_t line = 0;
         std::size_t i = 0;
-        while (i < source.size()) {
+        while (i < source.size() && tokens.size() < token_limit) {
             const auto ch = static_cast<unsigned char>(source[i]);
             if (ch == '\n') {
                 ++line;
@@ -1513,9 +1541,12 @@ private:
         return container ? brace_depth == container->second : brace_depth == 0;
     }
 
-    static void index_source_symbols(std::string_view source, const std::string& path,
-                                     std::vector<WorkspaceSymbolEntry>& output) {
-        const auto tokens = index_tokens(source);
+    static std::size_t index_source_symbols(
+        std::string_view source,
+        const std::string& path,
+        std::vector<WorkspaceSymbolEntry>& output,
+        std::size_t token_limit) {
+        const auto tokens = index_tokens(source, token_limit);
         struct Container {
             std::string kind;
             std::string name;
@@ -1677,6 +1708,7 @@ private:
                 continue;
             }
         }
+        return tokens.size();
     }
 
     std::vector<std::string> workspace_files() const {
@@ -1707,19 +1739,50 @@ private:
         return result;
     }
 
+    static std::optional<WorkspaceFileState> workspace_file_state(const std::string& path) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        if (error) return std::nullopt;
+        const auto modified = fs::last_write_time(path, error);
+        if (error) return std::nullopt;
+        return WorkspaceFileState{size, modified};
+    }
+
+    static bool workspace_index_current(const WorkspaceIndex& index) {
+        for (const auto& [path, expected] : index.disk_files) {
+            const auto current = workspace_file_state(path);
+            if (!current || *current != expected) return false;
+        }
+        return true;
+    }
+
     const WorkspaceIndex& workspace_symbol_index() {
-        if (workspace_index_ && workspace_index_->revision == revision_) return *workspace_index_;
+        if (workspace_index_ && workspace_index_->revision == revision_ &&
+            workspace_index_current(*workspace_index_))
+            return *workspace_index_;
         WorkspaceIndex index;
         index.revision = revision_;
         std::size_t source_bytes = 0;
+        std::size_t token_count = 0;
         for (const auto& path : workspace_files()) {
             if (index.symbols.size() >= max_workspace_symbols ||
-                source_bytes >= max_workspace_source_bytes)
+                source_bytes >= max_workspace_source_bytes ||
+                token_count >= max_workspace_tokens)
                 break;
-            const auto text = text_for(path);
+            const auto file_state = overlay_.contains(path)
+                ? std::optional<WorkspaceFileState>{}
+                : workspace_file_state(path);
+            if (!overlay_.contains(path) && !file_state) continue;
+            const auto remaining_source_bytes = max_workspace_source_bytes - source_bytes;
+            const auto remaining_tokens = max_workspace_tokens - token_count;
+            const auto text = text_for(path, remaining_source_bytes);
             if (!text || text->size() > max_workspace_source_bytes - source_bytes) continue;
             source_bytes += text->size();
-            index_source_symbols(*text, path, index.symbols);
+            const auto token_limit = std::min(remaining_tokens, max_workspace_tokens_per_file);
+            token_count += index_source_symbols(*text, path, index.symbols, token_limit);
+            auto source = std::make_shared<Text>(std::move(*text));
+            if (file_state) index.disk_files.emplace(path, *file_state);
+            index.sources.emplace(path, std::move(source));
         }
         workspace_index_ = std::move(index);
         return *workspace_index_;
@@ -1736,9 +1799,9 @@ private:
             const auto key = symbol.qualified_name + "\n" + symbol.file + "\n" +
                 std::to_string(symbol.offset);
             if (!seen.insert(key).second) continue;
-            const auto symbol_text = text_for(symbol.file);
-            if (!symbol_text) continue;
-            const Text source(*symbol_text);
+            const auto source_entry = index.sources.find(symbol.file);
+            if (source_entry == index.sources.end() || !source_entry->second) continue;
+            const auto& source = *source_entry->second;
             if (!first) output += ',';
             first = false;
             output += "{\"name\":" + json_string(symbol.name) + ",\"kind\":" +

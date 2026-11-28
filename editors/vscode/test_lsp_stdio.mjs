@@ -93,6 +93,16 @@ const helperText = `package helper
 /// Returns the answer.
 pub fn answer() -> i64 { 42 }
 `;
+const shiftedHelperText = `package helper
+
+
+/// Returns the shifted answer.
+pub fn answer() -> i64 { 42 }
+`;
+const replacedHelperText = `package helper
+
+pub fn externally_replaced_helper() -> i64 { 7 }
+`;
 
 const lintedText = `package linted
 
@@ -235,6 +245,30 @@ try {
     assert.deepEqual(coldLowHit, []);
     assert.ok(coldLowHitMs <= 5000,
         `cold zero-hit workspace/symbol took ${coldLowHitMs.toFixed(1)} ms`);
+
+    fs.writeFileSync(helperPath, shiftedHelperText);
+    const shiftedHelper = await client.request('workspace/symbol', { query: 'answer' }, 5000);
+    assert.equal(shiftedHelper.length, 1, JSON.stringify(shiftedHelper));
+    assert.equal(shiftedHelper[0].location.uri, helperUri);
+    assert.deepEqual(shiftedHelper[0].location.range.start,
+        locate(shiftedHelperText, 'pub fn answer', { offset: 7 }).position,
+        'workspace/symbol reused offsets from a stale disk snapshot');
+
+    fs.writeFileSync(helperPath, replacedHelperText);
+    assert.deepEqual(await client.request('workspace/symbol', { query: 'answer' }, 5000), [],
+        'workspace/symbol retained a declaration from a replaced disk file');
+    const replacedHelper = await client.request('workspace/symbol', {
+        query: 'externally_replaced_helper'
+    }, 5000);
+    assert.equal(replacedHelper.length, 1, JSON.stringify(replacedHelper));
+    assert.equal(replacedHelper[0].location.uri, helperUri);
+
+    fs.rmSync(helperPath);
+    assert.deepEqual(await client.request('workspace/symbol', {
+        query: 'externally_replaced_helper'
+    }, 5000), [], 'workspace/symbol retained a declaration from a deleted disk file');
+    fs.writeFileSync(helperPath, helperText);
+    assert.equal((await client.request('workspace/symbol', { query: 'answer' }, 5000)).length, 1);
 
     const bulkHit = await client.request('workspace/symbol', { query: bulkSymbol }, 5000);
     assert.equal(bulkHit.length, 1, JSON.stringify(bulkHit));
