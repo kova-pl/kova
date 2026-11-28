@@ -1530,12 +1530,13 @@ done:
 #endif
 }
 
-int64_t keel_host_wait(int64_t process, int64_t* exit_code) {
+static int64_t wait_process(int64_t process, int64_t* exit_code, int shell_status) {
     if (process <= 0 || !exit_code) {
         set_error_detail("wait", "invalid process or output");
         return -1;
     }
 #if defined(_WIN32)
+    (void)shell_status;
     HANDLE handle = (HANDLE)(intptr_t)process;
     if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0) {
         set_windows_error("wait");
@@ -1567,12 +1568,115 @@ int64_t keel_host_wait(int64_t process, int64_t* exit_code) {
         return 0;
     }
     if (WIFSIGNALED(status)) {
+        if (!shell_status) {
+            set_error_detail("wait", "child terminated by signal");
+            return -1;
+        }
         *exit_code = 128 + WTERMSIG(status);
         return 0;
     }
     set_error_detail("wait", "child did not terminate normally");
     return -1;
 #endif
+}
+
+int64_t keel_host_wait(int64_t process, int64_t* exit_code) {
+    return wait_process(process, exit_code, 1);
+}
+
+static const char* environment_key_end(const char* entry) {
+    // Windows drive current-directory entries start with an equals sign.
+    return strchr(entry + (*entry == '='), '=');
+}
+
+static int environment_overridden(const char* entry, const char* const* overrides) {
+    const char* end = environment_key_end(entry);
+    if (!end) return 0;
+    size_t length = (size_t)(end - entry);
+    for (size_t i = 0; overrides[i]; ++i) {
+        const char* replacement = overrides[i];
+        const char* replacement_end = environment_key_end(replacement);
+        if (!replacement_end || (size_t)(replacement_end - replacement) != length) continue;
+#if defined(_WIN32)
+        if (_strnicmp(entry, replacement, length) == 0) return 1;
+#else
+        if (memcmp(entry, replacement, length) == 0) return 1;
+#endif
+    }
+    return 0;
+}
+
+static int64_t spawn_inherited(const keel_host_spawn_opts_t* opts, const char* const* overrides) {
+    if (!overrides || !*overrides) return keel_host_spawn(opts);
+    size_t count = 0;
+    for (; overrides[count]; ++count) {
+        if (!*overrides[count] || *overrides[count] == '=' || !environment_key_end(overrides[count])) {
+            set_error_detail("spawn", "invalid environment override");
+            return -1;
+        }
+    }
+    size_t inherited_count = 0;
+#if defined(_WIN32)
+    wchar_t* inherited = GetEnvironmentStringsW();
+    if (!inherited) {
+        set_windows_error("spawn environment");
+        return -1;
+    }
+    for (const wchar_t* p = inherited; *p; p += wcslen(p) + 1) ++inherited_count;
+#else
+    extern char** environ;
+    while (environ && environ[inherited_count]) ++inherited_count;
+#endif
+    const char** merged = calloc(count + inherited_count + 1, sizeof(*merged));
+    int64_t process = -1;
+    if (merged) {
+        memcpy(merged, overrides, count * sizeof(*merged));
+        size_t used = count;
+        int ok = 1;
+#if defined(_WIN32)
+        for (const wchar_t* p = inherited; *p; p += wcslen(p) + 1) {
+            char* entry = narrow_utf8(p, "spawn environment");
+            if (!entry) {
+                ok = 0;
+                break;
+            }
+            if (environment_overridden(entry, overrides)) free(entry);
+            else merged[used++] = entry;
+        }
+#else
+        for (size_t i = 0; i < inherited_count; ++i)
+            if (!environment_overridden(environ[i], overrides)) merged[used++] = environ[i];
+#endif
+        if (ok) {
+            keel_host_spawn_opts_t child = *opts;
+            child.envp = merged;
+            process = keel_host_spawn(&child);
+        }
+#if defined(_WIN32)
+        for (size_t i = count; i < used; ++i) free((void*)merged[i]);
+#endif
+        free(merged);
+    } else {
+        set_error_detail("spawn environment", "out of memory");
+    }
+#if defined(_WIN32)
+    FreeEnvironmentStringsW(inherited);
+#endif
+    return process;
+}
+
+int64_t kovar_process_run(const char* const* argv, const char* const* overrides, const char* cwd) {
+    const keel_host_spawn_opts_t opts = {
+        .argv = argv,
+        .cwd = cwd && *cwd ? cwd : NULL,
+        .stdin_fd = KEEL_HOST_INHERIT_FD,
+        .stdout_fd = KEEL_HOST_INHERIT_FD,
+        .stderr_fd = KEEL_HOST_INHERIT_FD,
+    };
+    int64_t child = spawn_inherited(&opts, overrides);
+    int64_t status = 0;
+    if (child < 0 || wait_process(child, &status, 0) != 0) return -1;
+    return status;
 }
 
 int64_t keel_host_getenv(const char* name, char* buf, uint64_t cap, uint64_t* out_len) {

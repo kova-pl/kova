@@ -69,6 +69,10 @@ int64_t keel_host_pipe(int64_t* read_fd, int64_t* write_fd);
 int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts);
 /* Waits for and consumes the process handle. */
 int64_t keel_host_wait(int64_t process, int64_t* exit_code);
+/* Run with inherited stdio and environment. overrides is a NULL-terminated
+ * list of KEY=value strings, or NULL. Returns a nonnegative exit status, or
+ * -1 on a spawn or wait failure (including termination by signal). */
+int64_t kovar_process_run(const char* const* argv, const char* const* overrides, const char* cwd);
 
 /* Returns 1 when found, 0 when unset, and -1 on an error. A found value is
  * copied with its length excluding the terminator. */

@@ -1,6 +1,9 @@
 package keelc_stage1
 
 import runtime_abi
+import build_step_dag
+
+extern "c" fn kovar_process_run(arguments: *u8, environment: *u8, cwd: String) -> i64
 
 fn cli_error(message: String) {
     unsafe { keel_eprintln("keelc error: " ++ message) }
@@ -11,6 +14,84 @@ extern "c" fn keel_host_cache_scratch() -> String
 fn scratch_directory() -> String {
     let dir: String = unsafe { keel_host_cache_scratch() }
     return str_slice(dir, 0, str_len(dir))
+}
+
+fn run_native_program(executable: String, args_start: i64, cwd: String, env: i64) -> i64 {
+    let absolute = if build_absolute(executable) { executable } else { unsafe { keel_path_realpath(executable) } }
+    if str_eq(absolute, "") {
+        cli_error("cannot resolve executable " ++ executable)
+        return 1
+    }
+    if str_eq(unsafe { keel_host_os() }, "windows") {
+        let directories = unsafe { keel_read_file(absolute ++ ".keel-dll-paths") }
+        if !str_eq(directories, "") {
+            let paths = build_strings(directories, 10)
+            let search = buf_new()
+            buf_push_str(search, "PATH=")
+            let mut i = 0
+            while i < svec_len(paths) {
+                let path = svec_get(paths, i)
+                let size = str_len(path)
+                buf_push_str(search, if str_at(path, size - 1) == 13 { str_slice(path, 0, size - 1) } else { path })
+                buf_push_byte(search, 59)
+                i += 1
+            }
+            buf_push_str(search, build_env("PATH"))
+            let _path = svec_push(env, buf_as_str(search))
+        }
+    }
+    let args = svec_new()
+    let _program = svec_push(args, absolute)
+    let count = unsafe { keel_argc() }
+    let mut i = args_start
+    while i < count {
+        let _arg = svec_push(args, unsafe { keel_argv(i) })
+        i += 1
+    }
+    let argv = build_argv(args)
+    let envp = build_argv(env)
+    defer build_close_argv(argv)
+    defer build_close_argv(envp)
+    if argv.pointers == 0 || envp.pointers == 0 {
+        cli_error("cannot allocate program arguments")
+        return 1
+    }
+    let status = unsafe {
+        kovar_process_run(keel_bytes_data(argv.pointers) as *u8, keel_bytes_data(envp.pointers) as *u8, cwd)
+    }
+    if status < 0 {
+        cli_error(build_host_error("cannot run " ++ executable))
+        return 1
+    }
+    return if status > 2147483647 { 1 } else { status }
+}
+
+fn run_native_test(executable: String, cwd: String, sim: bool, seed: String, shrink: bool,
+                   track_alloc: String, quarantine: bool) -> i64 {
+    let env = svec_new()
+    if sim { let _flag = svec_push(env, "KEEL_SIM_ENABLED=1") }
+    if !str_eq(seed, "") { let _seed = svec_push(env, "KEEL_SIM_SEED=" ++ seed) }
+    if shrink { let _flag = svec_push(env, "KEEL_SIM_SHRINK=1") }
+    if !str_eq(track_alloc, "") { let _track = svec_push(env, "KEEL_TRACK_ALLOC=" ++ track_alloc) }
+    if quarantine { let _flag = svec_push(env, "KEEL_SANITIZE_QUARANTINE=1") }
+    let capture = build_env("KEEL_TEST_CAPTURE_IDS")
+    if !str_eq(capture, "") {
+        let image = build_read_file(executable, 9223372036854775807)
+        if image != 0 {
+            let digest = build_blake3(image)
+            build_bytes_drop(image)
+            let file = unsafe { keel_host_open(capture, 22, 438) } // write | create | append, 0666
+            if file >= 0 {
+                let line = unsafe { keel_bytes_from_str_owned("blake3:" ++ digest ++ "\n") }
+                if line != 0 {
+                    let _written = build_write_all(file, line)
+                    build_bytes_drop(line)
+                }
+                let _closed = unsafe { keel_host_close(file) }
+            }
+        }
+    }
+    return run_native_program(executable, unsafe { keel_argc() }, cwd, env)
 }
 
 fn build_program(kir: String, output: String, keep_obj: String, opt_level: i64, self_link: i64, libraries: String) -> i64 {
@@ -29,7 +110,7 @@ fn run_program(kir: String, args_start: i64, opt_level: i64, libraries: String, 
     let executable: String = dir ++ "/program" ++ unsafe { keel_host_executable_suffix() }
     let mut rc: i64 = build_program(kir, executable, "", opt_level, 0, libraries)
     if rc == 0 {
-        rc = unsafe { keel_host_run(executable, args_start, cwd) }
+        rc = run_native_program(executable, args_start, cwd, svec_new())
     }
     let _binary: i64 = unsafe { keel_remove_file(executable) }
     let _directory: i64 = unsafe { keel_remove_dir(dir) }

@@ -478,6 +478,18 @@ static void test_absent_inherited_stdin(const char* executable) {
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 4 && strcmp(argv[1], "--host-shim-env-child") == 0) {
+        const char* overridden = getenv("KEEL_HOST_SHIM_OVERRIDE");
+        const char* inherited = getenv("KEEL_HOST_SHIM_INHERIT");
+        char cwd[1024];
+        uint64_t length;
+        if (!overridden || strcmp(overridden, "child") != 0 || !inherited ||
+            strcmp(inherited, "parent") != 0 || strcmp(argv[3], "spaced argument") != 0 ||
+            keel_host_realpath(".", cwd, sizeof(cwd), &length) != 0 || strcmp(cwd, argv[2]) != 0) {
+            return 1;
+        }
+        return 37;
+    }
     if (argc >= 2 && (strcmp(argv[1], "--host-shim-child") == 0 ||
                       strcmp(argv[1], "--host-shim-redirect-child") == 0)) {
         return child_mode(argc, argv);
@@ -516,6 +528,22 @@ int main(int argc, char** argv) {
     char nested[1200];
     snprintf(nested, sizeof(nested), "%s/sub/nested", root);
     check(keel_host_mkdir_p(nested) == 0, "mkdir_p creates nested directories");
+
+    check(set_test_env("KEEL_HOST_SHIM_OVERRIDE", "parent") == 0 &&
+          set_test_env("KEEL_HOST_SHIM_INHERIT", "parent") == 0, "set up inherited environment");
+    char canonical_root[1024];
+    uint64_t canonical_length;
+    if (keel_host_realpath(root, canonical_root, sizeof(canonical_root), &canonical_length) == 0) {
+        const char* const child_argv[] = {test_executable, "--host-shim-env-child", canonical_root,
+                                          "spaced argument", NULL};
+        const char* const overrides[] = {"KEEL_HOST_SHIM_OVERRIDE=child", NULL};
+        check(kovar_process_run(child_argv, overrides, canonical_root) == 37,
+              "run passes arguments, working directory and merged environment");
+        const char* parent = getenv("KEEL_HOST_SHIM_OVERRIDE");
+        check(parent && strcmp(parent, "parent") == 0, "environment overrides are local to the child");
+    } else {
+        check(0, "resolve process test root");
+    }
 
     char file[1200];
     char renamed[1200];
