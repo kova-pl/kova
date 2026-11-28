@@ -451,7 +451,7 @@ def _resource_covers(parent: Resource, child: Resource) -> bool:
             and address.version == network.version
             and address in network
         )
-    if parent.kind == "host" and parent.value == "*" and child.kind == "host":
+    if parent.kind == "host" and parent.value == "*" and child.kind == "network":
         return parent.port == child.port
     return False
 

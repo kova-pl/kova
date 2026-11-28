@@ -437,6 +437,63 @@ class CompileTests(unittest.TestCase):
                     )
                     self.assertEqual(delegated.reason.code, "explicit_denial")
 
+    def test_all_hosts_cover_cidrs_at_the_same_port(self):
+        scope = {
+            "net": [
+                {
+                    "actions": ["connect"],
+                    "cidrs": ["203.0.113.0/24", "2001:db8::/32"],
+                    "ports": [443],
+                }
+            ]
+        }
+        manifest = authority.Manifest.from_dict(
+            {
+                "schema": authority.MANIFEST_SCHEMA,
+                "name": "cidr_client",
+                "version": "1.0.0",
+                "capabilities": [".net"],
+                "requires": scope,
+            }
+        )
+        graph = authority.PackageGraph(manifest.name, {manifest.name: manifest})
+        requested_data = {
+            "schema": authority.GRANT_SCHEMA,
+            "id": "cidr-child",
+            "boundaries": ["mcp_test"],
+            "allow": scope,
+        }
+        requested = grant_from(requested_data)
+        for host, port, covered in (
+            ("*", 443, True),
+            ("*", 8443, False),
+            ("*.example.com", 443, False),
+        ):
+            with self.subTest(host=host, port=port):
+                parent = grant_from(
+                    {
+                        **requested_data,
+                        "id": "host-parent",
+                        "allow": {
+                            "net": [
+                                {"actions": ["connect"], "hosts": [host], "ports": [port]}
+                            ]
+                        },
+                    }
+                )
+                compiled = authority.compile_check(graph, parent, "mcp_test")
+                delegated = authority.delegate_grant(parent, requested, "mcp_test")
+                self.assertEqual(compiled.ok, covered)
+                self.assertEqual(delegated.allowed, covered)
+                if covered:
+                    self.assertEqual(delegated.effective.allow, requested.allow)
+                else:
+                    self.assertEqual(
+                        [issue.code for issue in compiled.issues],
+                        ["scope_not_granted", "scope_not_granted"],
+                    )
+                    self.assertEqual(delegated.reason.code, "delegation_escalation")
+
 
 class RequestMatrixTests(unittest.TestCase):
     def evaluate_case(self, case, auditor=None):

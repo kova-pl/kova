@@ -48,7 +48,8 @@ and fail-closed:
 - A DNS host pattern is exact, `*`, or a single-label `*.example.com` wildcard.
   A wildcard does not cover the apex domain or deeper wildcard patterns.
 - CIDRs use the Python `ipaddress` canonical form. A host IP literal is covered
-  by a CIDR only when the address is in that network.
+  by a CIDR only when the address is in that network. The `*` host selector
+  covers both IPv4 and IPv6 CIDRs at the same port.
 - `proc` never performs PATH resolution during authorization. A grant for
   `/usr/bin/**` does not cover `/bin/sh`; a bare grant such as `git` covers only
   the same bare name.
