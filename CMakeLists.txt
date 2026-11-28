@@ -536,6 +536,35 @@ add_dependencies(keel_codegen keel_rt keel_rt_shared keel_rt_compact keel_crypto
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
+if(_keel_lld_is_shared)
+    set(_keel_shim_llvm_libs ${_keel_llvm_link_libs})
+elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
+    set(_keel_shim_llvm_libs ${keel_llvm_libs})
+else()
+    llvm_map_components_to_libnames(_keel_shim_llvm_libs
+        asmparser passes ${LLVM_TARGETS_TO_BUILD})
+endif()
+
+add_executable(keel-llvm-compile-worker src/shim/llvm_compile_worker.cpp)
+target_include_directories(keel-llvm-compile-worker PRIVATE include)
+target_include_directories(keel-llvm-compile-worker SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(keel-llvm-compile-worker PRIVATE ${LLVM_DEFINITIONS_LIST})
+target_link_libraries(keel-llvm-compile-worker PRIVATE ${_keel_shim_llvm_libs})
+keel_enable_warnings(keel-llvm-compile-worker)
+
+add_library(keel_llvm_lld_shim STATIC src/shim/llvm_lld_shim.cpp)
+target_include_directories(keel_llvm_lld_shim PUBLIC include)
+target_include_directories(keel_llvm_lld_shim SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_lld_shim PRIVATE ${LLVM_DEFINITIONS_LIST}
+    KEEL_LLVM_COMPILE_WORKER="$<TARGET_FILE:keel-llvm-compile-worker>")
+add_dependencies(keel_llvm_lld_shim keel-llvm-compile-worker)
+target_link_libraries(keel_llvm_lld_shim PRIVATE
+    lldELF lldMachO lldCOFF lldWasm lldCommon ${_keel_shim_llvm_libs})
+if(UNIX)
+    target_link_libraries(keel_llvm_lld_shim PRIVATE Threads::Threads)
+endif()
+keel_enable_warnings(keel_llvm_lld_shim)
+
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
     src/build/bmeta_bin.cpp src/build/cache_file.cpp src/build/cache_zones.cpp
@@ -661,6 +690,13 @@ target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
 keel_enable_warnings(keelc-seed-boot)
 keel_apply_rpath(keelc-seed-boot)
 
+add_executable(keelc-ll-seed-boot bootstrap/boot_from_ll.c)
+set_target_properties(keelc-ll-seed-boot PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(keelc-ll-seed-boot PRIVATE keel_llvm_lld_shim)
+keel_enable_warnings(keelc-ll-seed-boot)
+keel_apply_rpath(keelc-ll-seed-boot)
+keel_apply_rpath(keel-llvm-compile-worker)
+
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
@@ -756,6 +792,16 @@ endif()
 
 # Tests
 enable_testing()
+
+add_executable(keelc_llvm_lld_shim_tests tests/test_llvm_lld_shim.cpp)
+target_include_directories(keelc_llvm_lld_shim_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(keelc_llvm_lld_shim_tests PRIVATE keel_llvm_lld_shim)
+add_dependencies(keelc_llvm_lld_shim_tests keelc-ll-seed-boot)
+keel_enable_warnings(keelc_llvm_lld_shim_tests)
+keel_apply_rpath(keelc_llvm_lld_shim_tests)
+add_test(NAME keelc_llvm_lld_shim_tests
+    COMMAND keelc_llvm_lld_shim_tests "$<TARGET_FILE:keelc-ll-seed-boot>" "${_keel_macos_sdk}")
+
 set(_keel_audit_nm_arg "")
 if(WIN32)
     find_program(KEEL_AUDIT_NM NAMES llvm-nm
