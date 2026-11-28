@@ -4040,13 +4040,6 @@ extern "C" const char* keel_host_source_path(int64_t handle, const char* candida
     return path.c_str();
 }
 
-extern "C" int64_t keel_host_set_io_profile(const char* value) {
-    const auto profile = build::parse_io_profile(value ? value : "");
-    if (!profile) return 1;
-    build::set_cli_io_profile(*profile);
-    return 0;
-}
-
 namespace {
 thread_local bool source_read_failed;
 

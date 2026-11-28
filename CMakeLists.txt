@@ -564,7 +564,7 @@ if(WIN32)
     target_link_libraries(keel_build PRIVATE bcrypt)
 endif()
 target_include_directories(keel_build PUBLIC include)
-target_link_libraries(keel_build PUBLIC keel_common)
+target_link_libraries(keel_build PUBLIC keel_common PRIVATE keel_host_shim)
 keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)

@@ -64,6 +64,19 @@ static void test_overlay(void) {
           "overlay accepts an absent view or path");
 }
 
+static void test_cli_io_profile(void) {
+    uint64_t initial = 0, selected = 0, current = 0;
+    check(*keel_host_cli_io_profile(&initial) == '\0', "CLI I/O profile starts unset");
+    char profile[] = "network-low-io";
+    check(keel_host_set_io_profile(profile) == 0, "known CLI I/O profile is accepted");
+    profile[0] = '\0';
+    check(strcmp(keel_host_cli_io_profile(&selected), "network-low-io") == 0 && selected != initial,
+          "CLI I/O profile has stable storage and updates the generation");
+    check(keel_host_set_io_profile("invalid") == 1, "unknown CLI I/O profile is rejected");
+    check(strcmp(keel_host_cli_io_profile(&current), "network-low-io") == 0 && current == selected,
+          "invalid CLI I/O profile leaves the selection intact");
+}
+
 static int64_t write_all(int64_t handle, const char* text) {
     size_t length = strlen(text);
     while (length) {
@@ -515,6 +528,7 @@ int main(int argc, char** argv) {
     }
 
     test_overlay();
+    test_cli_io_profile();
     check(keel_host_os()[0] != '\0', "host OS is available");
     check(keel_host_arch()[0] != '\0', "host architecture is available");
 #if defined(_WIN32)

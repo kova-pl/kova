@@ -100,6 +100,11 @@ const char* keel_host_arch(void);
 int64_t keel_host_pointer_width(void);
 int64_t keel_host_set_pointer_width(int64_t width);
 
+/* Returns the thread's selected CLI I/O profile (empty if unset). The name
+ * has static storage. If supplied, generation tracks successful selections. */
+const char* keel_host_cli_io_profile(uint64_t* generation);
+int64_t keel_host_set_io_profile(const char* profile);
+
 /* A caller-owned lookup view borrowed for the duration of Stage-1 analysis.
  * The callback returns NULL for a missing source or a borrowed UTF-8 string
  * for a present source, including an empty file. */

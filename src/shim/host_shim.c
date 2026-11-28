@@ -83,6 +83,29 @@ int64_t keel_host_set_pointer_width(int64_t width) {
     return previous;
 }
 
+static KEEL_HOST_TLS const char* cli_io_profile;
+static KEEL_HOST_TLS uint64_t cli_io_profile_generation;
+
+const char* keel_host_cli_io_profile(uint64_t* generation) {
+    if (generation) *generation = cli_io_profile_generation;
+    return cli_io_profile ? cli_io_profile : "";
+}
+
+int64_t keel_host_set_io_profile(const char* profile) {
+    static const char* const valid[] = {
+        "auto", "local-nvme", "network-low-io", "overlay-sandbox", "hdd",
+    };
+    if (!profile) return 1;
+    for (size_t i = 0; i < sizeof(valid) / sizeof(*valid); ++i) {
+        if (strcmp(profile, valid[i]) == 0) {
+            cli_io_profile = valid[i];
+            ++cli_io_profile_generation;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static const char* overlay_find(int64_t handle, const char* path) {
     if (!handle || !path || !*path) return NULL;
     const keel_host_overlay_t* overlay = (const keel_host_overlay_t*)(uintptr_t)handle;

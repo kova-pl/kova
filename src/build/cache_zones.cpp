@@ -1,5 +1,6 @@
 #include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
+#include "keel/shim/host_shim.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -23,9 +24,9 @@ namespace keel::build {
 namespace fs = std::filesystem;
 namespace {
 
-thread_local std::optional<IoProfile> cli_profile;
 thread_local std::optional<fs::path> cli_hot_cache;
 thread_local std::optional<CacheZones> active_zones;
+thread_local uint64_t active_profile_generation;
 thread_local CacheIoStats io_stats;
 
 std::string environment(const char* key) {
@@ -169,7 +170,7 @@ CacheZones resolve_cache_zones(const fs::path& workspace, std::optional<IoProfil
         return fallback;
     };
     const auto requested = setting("KEEL_IO_PROFILE", "io_profile");
-    if (!profile) profile = cli_profile;
+    if (!profile) profile = parse_io_profile(keel_host_cli_io_profile(nullptr));
     if (!profile && !requested.empty()) {
         profile = parse_io_profile(requested);
         if (!profile) throw std::runtime_error("invalid cache I/O profile: " + requested);
@@ -211,8 +212,7 @@ CacheZones resolve_cache_zones(const fs::path& workspace, std::optional<IoProfil
 }
 
 void set_cli_io_profile(IoProfile profile) {
-    cli_profile = profile;
-    active_zones.reset();
+    keel_host_set_io_profile(io_profile_name(profile).data());
 }
 
 void set_cli_hot_cache(const fs::path& path) {
@@ -222,10 +222,14 @@ void set_cli_hot_cache(const fs::path& path) {
 
 void set_cache_workspace(const fs::path& workspace) {
     active_zones = resolve_cache_zones(workspace);
+    keel_host_cli_io_profile(&active_profile_generation);
 }
 
 CacheZones current_cache_zones() {
-    return active_zones ? *active_zones : resolve_cache_zones(fs::current_path());
+    uint64_t generation = 0;
+    keel_host_cli_io_profile(&generation);
+    return active_zones && active_profile_generation == generation
+        ? *active_zones : resolve_cache_zones(fs::current_path());
 }
 
 CacheIoStats& cache_io_stats() {
