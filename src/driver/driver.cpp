@@ -5792,6 +5792,21 @@ volatile std::sig_atomic_t dev_stop_requested = 0;
 
 void request_dev_stop(int) { dev_stop_requested = 1; }
 
+HostProject dev_project_snapshot(const HostProject& project) {
+    HostProject snapshot;
+    snapshot.inputs = project.inputs;
+    snapshot.root = project.root;
+    snapshot.cwd = project.cwd;
+    snapshot.output = project.output;
+    snapshot.overlay = project.overlay;
+    snapshot.loaded_paths = project.loaded_paths;
+    snapshot.native_link_args = project.native_link_args;
+    snapshot.library_output = project.library_output;
+    snapshot.wasm_split = project.wasm_split;
+    snapshot.x_dependency = project.x_dependency;
+    return snapshot;
+}
+
 std::vector<dev::DevViewInput> lower_dev_views(HostProject& project, const dev::DevCompileTarget& target,
                                              const fs::path& output) {
     std::map<uint64_t, dev::DevViewInput> views;
@@ -5856,7 +5871,7 @@ int run_dev_preview(const fs::path& root, uint16_t port, bool agent_stream, bool
     dev::DevPatchOptions options;
     if (agent_stream) options.isolation = &isolation;
     options.lower_views = [&](const dev::WorkspaceEdit& edit) {
-        auto snapshot = project;
+        auto snapshot = dev_project_snapshot(project);
         if (edit.contents) snapshot.overlay.insert_or_assign(fs::weakly_canonical(workspace / edit.path).string(),
                                                              *edit.contents);
         return lower_dev_views(snapshot, edit.target, view_hir);
