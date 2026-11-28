@@ -2,12 +2,14 @@ package keelc_stage1
 
 import driver_gov
 import build_step_dag
+import compiler_cli
 import std.mem.{ArenaMgr}
 import std.json.{JsonCursor}
 
 extern "c" fn keel_host_copy_build_inputs(from: String, to: String, scratch: String) -> i64
 extern "c" fn kovar_argc() -> i64
 extern "c" fn kovar_argv(index: i64) -> String
+extern "c" fn kovar_rt_set_args(argc: i32, argv: *mut u8)
 
 const KOVAR_VERSION: String = "0.3.0"
 
@@ -519,11 +521,14 @@ fn cli_migrate_analysis(path: String) -> bool {
 
 fn cli_phase(trace: DriverTrace, command: String, program: String, args: i64, cwd: String) -> i64 {
     let self = cli_self()
-    let child = canonical_file(program)
-    if !str_eq(self, "") && str_eq(self, child) {
+    if !str_eq(program, "") && !str_eq(self, "") && str_eq(self, canonical_file(program)) {
         return driver_cli_error("the build driver must be a separate executable", 2)
     }
-    let result = driver_trace_process(trace, "compiler." ++ command, program, cli_prepend(command, args), cwd)
+    let arguments = cli_prepend(command, args)
+    let result = if str_eq(program, "") {
+        if str_eq(self, "") { return driver_cli_error("cannot resolve the Kovar executable", 1) }
+        driver_trace_process(trace, "compiler." ++ command, self, cli_prepend(KOVAR_COMPILER_WORKER, arguments), cwd)
+    } else { driver_trace_process(trace, "compiler." ++ command, program, arguments, cwd) }
     if result == 0 {
         let output = cli_value(args, "--emit-analysis")
         let relative = !str_starts_with(output, "/") && !has_drive_root(output) && !str_starts_with(output, "\\\\")
@@ -695,7 +700,9 @@ fn cli_tidy(args: i64, root: String, scratch: String, manifest: String, document
         if !str_eq(arg, "--check") { let _arg = svec_push(forwarded, arg) }
     }
     let started = driver_trace_clock()
-    let result = driver_capture(program, forwarded, "", "")
+    let result = if str_eq(program, "") {
+        driver_capture(cli_self(), cli_prepend(KOVAR_COMPILER_WORKER, forwarded), "", "")
+    } else { driver_capture(program, forwarded, "", "") }
     let _trace = driver_trace_event(trace, "compiler.tidy", "span", started, driver_trace_clock(), result.status)
     if !json_valid(result.out) {
         if !str_eq(result.err, "") { unsafe { keel_eprintln(driver_trim(result.err)) } }
@@ -1068,7 +1075,7 @@ fn cli_dispatch_workspace(command: String, args: i64, path: String, root: String
     return status
 }
 
-fn cli_stage1_build(root: String, compiler: String, args: i64, position: i64) -> i64 {
+fn cli_stage1_build(root: String, compiler: String, worker: bool, args: i64, position: i64) -> i64 {
     let flags = svec_new()
     let _linkage = svec_push(flags, "--linkage=static")
     let mut i = 0
@@ -1092,7 +1099,7 @@ fn cli_stage1_build(root: String, compiler: String, args: i64, position: i64) ->
     let temporary = unsafe { keel_make_temp_dir("kovar-build-") }
     if str_eq(temporary, "") { return driver_cli_error("cannot create build scratch directory", 1) }
     defer cli_remove_tree(temporary)
-    let result = build_bridge_project(root, compiler, options, host, os, temporary)
+    let result = build_bridge_project(root, compiler, worker, options, host, os, temporary)
     if !str_eq(result.error, "") { return driver_cli_error(result.error, 1) }
     println("Stage-1 build cache " ++ i64_text(result.hits) ++ " hit(s), " ++ i64_text(result.misses) ++ " miss(es)")
     return 0
@@ -1105,9 +1112,9 @@ fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
         return cli_phase(trace, command, build_driver, args, "")
     }
     cli_bridge_environment()
-    let bridge = driver_legacy_compiler()
-    let resolved = canonical_file(bridge)
-    let program = if str_eq(resolved, "") { bridge } else { resolved }
+    let bridge = driver_env("KOVAR_BRIDGE_COMPILER")
+    let resolved = if str_eq(bridge, "") { cli_self() } else { canonical_file(bridge) }
+    let program = if str_eq(bridge, "") || str_eq(resolved, "") { bridge } else { resolved }
     if cli_has(args, "--help") || cli_has(args, "-h") {
         if str_eq(command, "fetch") { println("Usage: kovar fetch [project_dir] [--update] [--offline]") }
         else if str_eq(command, "tidy") { println("Usage: kovar tidy [project_dir] [--check] [--json]") }
@@ -1124,7 +1131,7 @@ fn cli_compiler(command: String, args: i64, trace: DriverTrace) -> i64 {
         if driver_file_kind(path) != 2 || str_eq(resolved, "") {
             return driver_cli_error("Stage-1 build requires a project directory and a Bridge compiler", 2)
         }
-        return cli_stage1_build(path, program, args, position)
+        return cli_stage1_build(path, resolved, str_eq(bridge, ""), args, position)
     }
     if !str_eq(path, "") {
         let root = cli_manifest_directory(path)
@@ -1180,7 +1187,21 @@ fn kovar_driver_main() -> i64 {
     return driver_trace_end(trace, cli_dispatch(command, args, trace))
 }
 
+fn cli_compiler_worker() -> i64 {
+    // Give the compiler entry its usual argv for host tools and for passing
+    // arguments to a built program. This worker exits after the invocation.
+    let arguments = cli_prepend(unsafe { kovar_argv(0) }, cli_arguments(2))
+    let argv = build_argv(arguments)
+    if argv.pointers == 0 { return driver_cli_error("cannot allocate compiler arguments", 1) }
+    let count = svec_len(arguments)
+    defer build_close_argv(argv)
+    defer unsafe { kovar_rt_set_args(0, ptr_load[*mut u8](build_bytes_address(argv.pointers), count)) }
+    unsafe { kovar_rt_set_args(count as i32, keel_bytes_data(argv.pointers)) }
+    return compiler_main()
+}
+
 fn main() -> i64 {
+    if str_eq(unsafe { kovar_argv(1) }, KOVAR_COMPILER_WORKER) { return cli_compiler_worker() }
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     return with (mem: arena) { kovar_driver_main() }

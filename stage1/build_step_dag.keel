@@ -14,6 +14,8 @@ extern "c" fn keel_host_pipe(input: *mut i64, output: *mut i64) -> i64
 extern "c" fn keel_host_spawn(options: i64) -> i64
 extern "c" fn keel_host_wait(process: i64, status: i64) -> i64
 
+const KOVAR_COMPILER_WORKER: String = "--internal-compiler"
+
 struct BuildArgv {
     pointers: i64,
     owners: i64,
@@ -304,8 +306,10 @@ fn build_add_package_inputs(inputs: i64, directories: i64, path: String) -> bool
 fn build_compile_check_args(step: BuildStep) -> i64 {
     let args = svec_new()
     let _program = svec_push(args, svec_get(step.args, 0))
+    let worker = str_eq(svec_get(step.args, 1), KOVAR_COMPILER_WORKER)
+    if worker { let _worker = svec_push(args, KOVAR_COMPILER_WORKER) }
     let _check = svec_push(args, "check")
-    let mut i = 2
+    let mut i = if worker { 3 } else { 2 }
     while i < svec_len(step.args) {
         let arg = svec_get(step.args, i)
         if str_eq(arg, "-o") { i += 2; continue }
@@ -974,8 +978,8 @@ pub fn build_execute_project(plan: BuildProjectPlan, zones: BuildCacheZones, too
 
 // The Bridge compiler can consume standalone source files directly. Package
 // dependencies still need the driver's legacy manifest projection.
-fn build_bridge_project(root: String, compiler: String, options: BuildOptions, host: String, os: String,
-    temporary: String) -> BuildRun {
+fn build_bridge_project(root: String, compiler: String, worker: bool, options: BuildOptions,
+    host: String, os: String, temporary: String) -> BuildRun {
     let manifest = build_read_manifest(root, "mod")
     if !str_eq(manifest.error, "") { return BuildRun { hits: 0, misses: 0, error: manifest.error } }
     let d = manifest.data
@@ -1008,6 +1012,15 @@ fn build_bridge_project(root: String, compiler: String, options: BuildOptions, h
         let _linkage = svec_push(step.args, "--linkage=static")
         let _linker = svec_push(step.args, "--linker=stage1")
         if options.release { let _release = svec_push(step.args, "--release") }
+        if worker {
+            let mut arg = svec_push(step.args, "")
+            if arg < 0 { return BuildRun { hits: 0, misses: 0, error: "cannot allocate compiler arguments" } }
+            while arg > 1 {
+                svec_set(step.args, arg, svec_get(step.args, arg - 1))
+                arg -= 1
+            }
+            svec_set(step.args, 1, KOVAR_COMPILER_WORKER)
+        }
     }
     // Keep the persistent workspace index outside the per-build scratch tree.
     let cache = build_path(root, ".kovar-cache")
