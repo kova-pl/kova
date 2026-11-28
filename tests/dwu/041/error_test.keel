@@ -3,8 +3,10 @@
 package dwu.w3_041_error
 
 import std.fmt.{fmt_i64}
-import std.net.unix.{UnixAddr, UnixError, UnixListener, UnixStream}
-import std.os.{env_get, pid}
+import std.net.unix.{UnixAddr, UnixError, UnixListener, UnixStream, unix_path_max,
+    unix_supports_abstract,
+}
+import std.os.{cwd, env_get, pid}
 
 extern "c" fn mkdir(path: String, mode: i32) -> i32
 extern "c" fn chmod(path: String, mode: i32) -> i32
@@ -207,6 +209,35 @@ fn test_parent_rename() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_bind_without_procfs() -> Result[void, UnixError] {
+    // The requested address fits exactly, but the staging suffix does not.
+    let mut directory = test_root() ++ "/"
+    while directory.len < unix_path_max() - 2 {
+        directory = directory ++ "d"
+    }
+    let parent = directory
+    require("create long parent directory", unsafe { mkdir(parent, 448) } == 0)
+    defer { require(
+        "long parent directory has no staging artifacts",
+        unsafe { rmdir(parent) } == 0,
+    ) }
+    let addr = try UnixAddr.from_path(parent ++ "/s")
+    require("simulate missing procfs", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
+    defer { let _cleared = unsafe { unsetenv("DWU041_NO_PROC") } }
+
+    let original_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
+    let listener = try UnixListener.bind_cleanup(addr)
+    defer listener.close()
+    let current_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
+    require(
+        "relative staged bind preserves the caller working directory",
+        current_cwd == original_cwd,
+    )
+    let client = try UnixStream.connect(addr)
+    client.close()
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -253,6 +284,12 @@ fn main() {
         test_parent_rename() catch |error| {
             reject("bind during parent rename", error)
             assert(false)
+        }
+        if unix_supports_abstract() {
+            test_bind_without_procfs() catch |error| {
+                reject("bind without procfs", error)
+                assert(false)
+            }
         }
     }
     println("DWU 041 Unix errors PASS")

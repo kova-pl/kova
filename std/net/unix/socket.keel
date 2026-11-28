@@ -38,6 +38,12 @@ const DIRECTORY_OPEN_FLAGS: i32 = 2097152 | 65536 | 524288 // O_PATH | O_DIRECTO
 const O_NOFOLLOW_FLAG: i32 = 256
 @cfg(target_os: "linux")
 const O_NOFOLLOW_FLAG: i32 = 131072
+@cfg(target_os: "linux")
+const O_PATH_FLAG: i32 = 2097152
+@cfg(target_os: "linux")
+const SYS_FCHMODAT2: i64 = 452
+@cfg(target_os: "linux")
+const AT_EMPTY_PATH: i64 = 4096
 const STAGING_MODE: u32 = 448 // 0700
 const STAGED_SOCKET: String = "s"
 const FD_CLOEXEC: i32 = 1
@@ -84,6 +90,18 @@ extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
 extern "c" fn __error() -> i64
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> i64
+@cfg(target_os: "linux")
+extern "c" fn syscall(number: i64, directory: i64, path: String, mode: i64, flags: i64) -> i64
+@cfg(target_os: "linux")
+extern "c" fn fchmod(fd: i32, mode: u32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn fork() -> i32
+@cfg(target_os: "linux")
+extern "c" fn fchdir(directory: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn _exit(status: i32) -> void
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -740,13 +758,58 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 
 @cfg(target_os: "linux")
 fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
-    if path.len > unix_path_max() {
-        // Resolve a short name through the pinned directory when the staging
-        // suffix would otherwise push the address past sun_path's limit.
-        let short_path = "/proc/thread-self/fd/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
-        return unix_bind_address(fd, try unix_sockaddr_text(short_path, 2))
+    if path.len <= unix_path_max() {
+        return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
     }
-    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
+    let short_path = "/proc/thread-self/fd/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
+    unix_bind_address(fd, try unix_sockaddr_text(short_path, 2)) catch |error| {
+        if error != UnixError.NotFound && error != UnixError.PermissionDenied {
+            return Err(error)
+        }
+        return unix_bind_staged_relative(fd, directory)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError] {
+    let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
+    defer { unsafe { free(address.address) } }
+    let status = unsafe { malloc(4) }
+    if status == 0 {
+        return Err(UnixError.OutOfMemory)
+    }
+    defer { unsafe { free(status) } }
+
+    // The child shares the socket with the parent and changes only its own cwd.
+    // Use async-signal-safe calls until _exit. A bind errno fits in the exit byte.
+    let child = unsafe { fork() }
+    if child < 0 {
+        return Err(unix_last_error())
+    }
+    if child == 0 {
+        unsafe {
+            if fchdir(directory) != 0 || bind(fd, address.address, address.length as u32) != 0 {
+                _exit(ptr_load[i32](__errno_location(), 0))
+            }
+            _exit(0)
+        }
+    }
+    while unsafe { waitpid(child, status, 0) } < 0 {
+        let error = unix_last_error()
+        if error != UnixError.Interrupted {
+            return Err(error)
+        }
+    }
+    let result = unsafe { ptr_load[i32](status, 0) }
+    if result & 127 != 0 {
+        return Err(UnixError.IoFailed)
+    }
+    let errno = (result >> 8) & 255
+    if errno != 0 {
+        return Err(unix_os_error(errno as i64))
+    }
+    return Ok(void)
 }
 
 @cfg(target_os: "macos")
@@ -798,8 +861,69 @@ struct UnixDirectoryFlags {
     cwd: i32,
     open: i32,
     nofollow: i32,
-    nofollow_stat: i32,
     remove: i32,
+}
+
+@cfg(target_os: "macos")
+fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixError] {
+    if unsafe { fchmodat(parent, name, STAGING_MODE, AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(unix_last_error())
+    }
+    let staging = unsafe { openat(parent, name, flags) }
+    if staging < 0 {
+        return Err(unix_last_error())
+    }
+    return Ok(staging)
+}
+
+@cfg(target_os: "linux")
+fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixError] {
+    let readable = unsafe { openat(parent, name, flags & ~O_PATH_FLAG) }
+    if readable >= 0 {
+        if unsafe { fchmod(readable, STAGING_MODE) } == 0 {
+            return Ok(readable)
+        }
+        let error = unix_last_error()
+        unix_close_fd(readable)
+        return Err(error)
+    }
+    let staging = unsafe { openat(parent, name, flags) }
+    if staging < 0 {
+        return Err(unix_last_error())
+    }
+    // fchmodat2 can chmod an O_PATH descriptor even if umask removed read access.
+    // On older kernels, try libc's no-follow fchmodat by name.
+    let chmod_result = unsafe { syscall(
+        SYS_FCHMODAT2,
+        staging as i64,
+        "",
+        STAGING_MODE as i64,
+        AT_EMPTY_PATH,
+    ) }
+    if chmod_result == 0 || unsafe { fchmodat(
+        parent,
+        name,
+        STAGING_MODE,
+        AT_SYMLINK_NOFOLLOW,
+    ) } == 0 {
+        return Ok(staging)
+    }
+    let error = unix_last_error()
+    unix_close_fd(staging)
+    return Err(error)
+}
+
+@cfg(target_os: "windows")
+fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "wasip2")
+fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixError] {
+    return Err(UnixError.Unsupported)
+}
+@cfg(target_os: "unknown")
+fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixError] {
+    return Err(UnixError.Unsupported)
 }
 
 fn unix_bind_path_native(
@@ -826,18 +950,11 @@ fn unix_bind_path_native(
 
     let staging_name = try unix_create_staging(parent)
     defer { let _removed = unsafe { unlinkat(parent, staging_name, flags.remove) } }
-    // Restore directory access under restrictive umasks before binding.
-    if unsafe { fchmodat(parent, staging_name, STAGING_MODE, flags.nofollow_stat) } != 0 {
-        return Err(unix_last_error())
-    }
-    let staging = unsafe { openat(parent, staging_name, flags.open | flags.nofollow) }
-    if staging < 0 {
-        return Err(unix_last_error())
-    }
+    let staging = try unix_open_staging(parent, staging_name, flags.open | flags.nofollow)
     defer { unix_close_fd(staging) }
 
-    try unix_bind_staged(fd, staging, prefix ++ staging_name ++ "/" ++ STAGED_SOCKET)
     defer { let _removed = unsafe { unlinkat(staging, STAGED_SOCKET, 0) } }
+    try unix_bind_staged(fd, staging, prefix ++ staging_name ++ "/" ++ STAGED_SOCKET)
     let identity = match try unix_path_state_at(staging, STAGED_SOCKET) {
         UnixPathState.SocketEntry(entry) => entry,
         _ => { return Err(UnixError.IoFailed) },
@@ -860,7 +977,6 @@ fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
         cwd: AT_FDCWD,
         open: DIRECTORY_OPEN_FLAGS,
         nofollow: O_NOFOLLOW_FLAG,
-        nofollow_stat: AT_SYMLINK_NOFOLLOW,
         remove: AT_REMOVEDIR,
     },
     )
@@ -871,7 +987,6 @@ fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
         cwd: AT_FDCWD,
         open: DIRECTORY_OPEN_FLAGS,
         nofollow: O_NOFOLLOW_FLAG,
-        nofollow_stat: AT_SYMLINK_NOFOLLOW,
         remove: AT_REMOVEDIR,
     },
     )

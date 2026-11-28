@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <stdio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -32,6 +35,17 @@ INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
 
 INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
 {
+#ifdef __linux__
+    static const char proc_prefix[] = "/proc/thread-self/fd/";
+    if (address->sa_family == AF_UNIX &&
+        length >= offsetof(struct sockaddr_un, sun_path) + sizeof(proc_prefix) &&
+        strncmp(((const struct sockaddr_un *)address)->sun_path,
+                proc_prefix, sizeof(proc_prefix) - 1) == 0 &&
+        getenv("DWU041_NO_PROC")) {
+        errno = ENOENT;
+        return -1;
+    }
+#endif
     int result = CALL_REAL(bind, fd, address, length);
     if (result == 0 && address->sa_family == AF_UNIX) {
         const char *from = getenv("DWU041_RENAME_FROM");

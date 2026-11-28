@@ -10,7 +10,9 @@ This gate covers the Unix-domain socket capability under `std/net/unix/`:
   half-close/full-close `shutdown`, and linear `close`;
 - capability reporting for non-Unix targets and Linux-only abstract sockets;
 - clean mapping for missing paths, stale endpoints, connection refusal,
-  occupied paths, unnamed addresses, and permission denial.
+  occupied paths, unnamed addresses, and permission denial;
+- staging with restrictive umasks, a parent rename during bind, inode
+  exhaustion with an occupied pathname, and a long Linux address without procfs.
 
 Path limits are 103 bytes on macOS and 107 bytes on Linux because the trailing
 NUL must fit in the native address structure. Linux abstract names allow up to
@@ -35,8 +37,10 @@ tests/dwu/041/run_tests.sh
 ```
 
 The runner uses `KEELC` when set, then `build/keelc`, then the local development
-checkout, then `PATH`. It formats and type-checks the new sources, builds each
-test in a fresh temporary directory, and removes temporary artifacts on exit.
+checkout, then `PATH`. It checks formatting and types, builds each test in a
+fresh temporary directory, and removes temporary artifacts on exit. On macOS
+and Linux it uses `CC` (default `cc`) to build a fault-injection library for
+the staging regressions.
 
 Expected final line:
 
