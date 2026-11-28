@@ -16,6 +16,7 @@ enum {
     KEEL_SQLITE_NOMEM = 7,
     KEEL_SQLITE_READONLY = 8,
     KEEL_SQLITE_INTERRUPT = 9,
+    KEEL_SQLITE_IOERR = 10,
     KEEL_SQLITE_CORRUPT = 11,
     KEEL_SQLITE_CANTOPEN = 14,
     KEEL_SQLITE_CONSTRAINT = 19,
@@ -78,8 +79,9 @@ typedef struct {
     int32_t checkpointed_frames;
 } keel_sqlite_checkpoint_frames_t;
 int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames);
-/* Copy main to an on-disk destination. A failed backup removes a destination
- * created by this call. BUSY or LOCKED can be retried by the caller. */
+/* Copy main into a private file and atomically replace the destination on
+ * success. Close any destination connections first. BUSY or LOCKED can be
+ * retried by the caller. */
 int32_t keel_sqlite_backup_to(int64_t db, const char* dest_path);
 int64_t keel_sqlite_changes(int64_t db);
 int64_t keel_sqlite_total_changes(int64_t db);

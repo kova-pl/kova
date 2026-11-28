@@ -525,7 +525,7 @@ void test_checkpoint_and_backup(const fs::path& directory) {
     keel_rt_audit_oom_disarm();
     CHECK(!fs::exists(new_dest));
 
-    keel_rt_audit_oom_arm(2); // Open and copy one chunk, then abort.
+    keel_rt_audit_oom_arm(2); // Abort during the backup copy.
     CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_NOMEM);
     CHECK(keel_rt_audit_oom_hits() == 1);
     keel_rt_audit_oom_disarm();
@@ -543,6 +543,52 @@ void test_checkpoint_and_backup(const fs::path& directory) {
     CHECK(keel_sqlite_wal_checkpoint(source, KEEL_SQLITE_CHECKPOINT_PASSIVE, &frames) == KEEL_SQLITE_CLOSED);
     CHECK(frames.log_frames == -1 && frames.checkpointed_frames == -1);
     CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_CLOSED);
+    initial.unchanged();
+}
+
+void test_failed_backup_preserves_destination(const fs::path& directory) {
+    const Audit initial;
+    const auto dest_path = (directory / "preserved-backup.db").string();
+    const auto source = open();
+    exec(source, "CREATE TABLE data (x)");
+    exec(source, "INSERT INTO data VALUES (2)");
+
+    const auto previous = open(dest_path.c_str());
+    exec(previous, "CREATE TABLE data (x)");
+    exec(previous, "INSERT INTO data VALUES (1)");
+    CHECK(keel_sqlite_close(previous) == KEEL_SQLITE_OK);
+#if !defined(_WIN32)
+    const auto alias = directory / "previous-backup.db";
+    fs::create_hard_link(dest_path, alias);
+#endif
+
+    exec(source, "BEGIN IMMEDIATE");
+    exec(source, "INSERT INTO data VALUES (3)");
+    const int busy = keel_sqlite_backup_to(source, dest_path.c_str()) & 255;
+    CHECK(busy == KEEL_SQLITE_BUSY || busy == KEEL_SQLITE_LOCKED);
+    CHECK(fs::is_regular_file(dest_path));
+#if !defined(_WIN32)
+    CHECK(fs::equivalent(dest_path, alias));
+#endif
+    const auto preserved = open(dest_path.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_int(preserved, "SELECT x FROM data") == 1);
+    CHECK(keel_sqlite_close(preserved) == KEEL_SQLITE_OK);
+
+    exec(source, "ROLLBACK");
+    CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_OK);
+    CHECK(keel_sqlite_close(source) == KEEL_SQLITE_OK);
+    const auto replacement = open(dest_path.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_int(replacement, "SELECT x FROM data") == 2);
+    CHECK(keel_sqlite_close(replacement) == KEEL_SQLITE_OK);
+#if !defined(_WIN32)
+    CHECK(!fs::equivalent(dest_path, alias));
+    const auto original = open(alias.c_str(), KEEL_SQLITE_OPEN_READONLY);
+    CHECK(scalar_int(original, "SELECT x FROM data") == 1);
+    CHECK(keel_sqlite_close(original) == KEEL_SQLITE_OK);
+#endif
+    for (const auto& file : fs::directory_iterator(directory)) {
+        CHECK(file.path().filename().string().find(".keel-tmp-") == std::string::npos);
+    }
     initial.unchanged();
 }
 
@@ -687,6 +733,7 @@ int main() {
     test_named_parameters_and_interrupt();
     const TempDir temp;
     test_checkpoint_and_backup(temp.path);
+    test_failed_backup_preserves_destination(temp.path);
     test_incremental_blob(temp.path);
     test_blob_close_contention(temp.path);
     test_close_reports_finalize_error();

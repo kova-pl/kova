@@ -111,8 +111,6 @@ typedef HMODULE sqlite_module_t;
 typedef FARPROC sqlite_symbol_t;
 #else
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 typedef void* sqlite_module_t;
@@ -176,6 +174,7 @@ typedef void (*sqlite_destructor_t)(void*);
 
 #define SQLITE_OPTIONAL_SYMBOLS(X) \
     X(const char*, sqlite3_db_filename, (sqlite3*, const char*)) \
+    X(void, sqlite3_randomness, (int, void*)) \
     X(int, sqlite3_wal_checkpoint_v2, (sqlite3*, const char*, int, int*, int*)) \
     X(sqlite3_backup*, sqlite3_backup_init, (sqlite3*, const char*, sqlite3*, const char*)) \
     X(int, sqlite3_backup_step, (sqlite3_backup*, int)) \
@@ -668,84 +667,85 @@ const char* keel_sqlite_error_message(int64_t handle) {
 
 DB_CALL(int32_t, get_autocommit, (int64_t handle), 0, sqlite.sqlite3_get_autocommit(db->native))
 
-typedef struct {
 #if defined(_WIN32)
-    wchar_t* path;
-    size_t path_size;
-    BY_HANDLE_FILE_INFORMATION identity;
+#define BACKUP_TEMP_SUFFIX ".keel-tmp-XXXXXXXXXXXXXXXX"
 #else
-    struct stat identity;
+#define BACKUP_TEMP_SUFFIX ".keel-tmp-XXXXXX"
 #endif
+
+typedef struct {
+    char* path;
+    size_t path_size;
     bool created;
-} backup_destination_t;
+#if defined(_WIN32)
+    wchar_t* wide_path;
+    wchar_t* wide_dest;
+    size_t wide_size;
+#endif
+} backup_temp_t;
 
 #if defined(_WIN32)
-static int reserve_backup_destination(const char* path, backup_destination_t* dest) {
-    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (!length) return KEEL_SQLITE_CANTOPEN;
-    dest->path_size = (size_t)length * sizeof(*dest->path);
-    dest->path = keel_rt_audit_malloc(dest->path_size);
-    if (!dest->path) return KEEL_SQLITE_NOMEM;
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, dest->path, length)) {
+static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
+    int dest_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dest_path, -1, NULL, 0);
+    int temp_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, NULL, 0);
+    if (!dest_len || !temp_len) return KEEL_SQLITE_CANTOPEN;
+    temp->wide_size = ((size_t)temp_len + (size_t)dest_len) * sizeof(wchar_t);
+    temp->wide_path = keel_rt_audit_malloc(temp->wide_size);
+    if (!temp->wide_path) return KEEL_SQLITE_NOMEM;
+    temp->wide_dest = temp->wide_path + temp_len;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dest_path, -1, temp->wide_dest, dest_len)) {
         return KEEL_SQLITE_CANTOPEN;
     }
-    HANDLE file = CreateFileW(dest->path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
+
+    static const char hex[] = "0123456789abcdef";
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        unsigned char random[8];
+        sqlite.sqlite3_randomness(sizeof(random), random);
+        char* suffix = temp->path + temp->path_size - 1 - 2 * sizeof(random);
+        for (size_t i = 0; i < sizeof(random); ++i) {
+            suffix[2 * i] = hex[random[i] >> 4];
+            suffix[2 * i + 1] = hex[random[i] & 15];
+        }
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, temp->wide_path, temp_len)) {
+            return KEEL_SQLITE_CANTOPEN;
+        }
+        HANDLE file = CreateFileW(temp->wide_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            temp->created = true;
+            return CloseHandle(file) ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+        }
         DWORD error = GetLastError();
-        return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) break;
     }
-    dest->created = GetFileInformationByHandle(file, &dest->identity) != 0;
-    CloseHandle(file);
-    return dest->created ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+    return KEEL_SQLITE_CANTOPEN;
 }
 
-static void release_backup_destination(const char* path, backup_destination_t* dest, bool failed) {
-    (void)path;
-    if (failed && dest->created) {
-        HANDLE file = CreateFileW(dest->path, DELETE | FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (file != INVALID_HANDLE_VALUE) {
-            BY_HANDLE_FILE_INFORMATION actual;
-            if (GetFileInformationByHandle(file, &actual) &&
-                actual.dwVolumeSerialNumber == dest->identity.dwVolumeSerialNumber &&
-                actual.nFileIndexHigh == dest->identity.nFileIndexHigh &&
-                actual.nFileIndexLow == dest->identity.nFileIndexLow) {
-                FILE_DISPOSITION_INFO disposition = {TRUE};
-                SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
-            }
-            CloseHandle(file);
-        }
-    }
-    if (dest->path) keel_rt_audit_free(dest->path, dest->path_size);
+static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
+    (void)dest_path;
+    return MoveFileExW(temp->wide_path, temp->wide_dest, MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+static void cleanup_backup_temp(const backup_temp_t* temp) {
+    if (temp->created) DeleteFileW(temp->wide_path);
+    keel_rt_audit_free(temp->wide_path, temp->wide_size);
+    keel_rt_audit_free(temp->path, temp->path_size);
 }
 #else
-static bool same_file(const struct stat* left, const struct stat* right) {
-    return left->st_dev == right->st_dev && left->st_ino == right->st_ino;
+static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
+    (void)dest_path;
+    int file = mkstemp(temp->path);
+    if (file < 0) return KEEL_SQLITE_CANTOPEN;
+    temp->created = true;
+    return close(file) == 0 ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
 }
 
-static int reserve_backup_destination(const char* path, backup_destination_t* dest) {
-    if (!keel_rt_audit_allow_alloc()) return KEEL_SQLITE_NOMEM;
-    int file;
-    do {
-        file = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
-    } while (file < 0 && errno == EINTR);
-    if (file < 0) return errno == EEXIST ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
-    int status;
-    do {
-        status = fstat(file, &dest->identity);
-    } while (status < 0 && errno == EINTR);
-    dest->created = status == 0;
-    close(file);
-    return dest->created ? KEEL_SQLITE_OK : KEEL_SQLITE_CANTOPEN;
+static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
+    return rename(temp->path, dest_path) == 0;
 }
 
-static void release_backup_destination(const char* path, backup_destination_t* dest, bool failed) {
-    struct stat actual;
-    if (failed && dest->created && lstat(path, &actual) == 0 && same_file(&dest->identity, &actual)) {
-        unlink(path);
-    }
+static void cleanup_backup_temp(const backup_temp_t* temp) {
+    if (temp->created) unlink(temp->path);
+    keel_rt_audit_free(temp->path, temp->path_size);
 }
 #endif
 
@@ -755,7 +755,7 @@ static bool backup_files_match(const char* source, const char* dest) {
 #if !defined(_WIN32)
     struct stat source_stat, dest_stat;
     return stat(source, &source_stat) == 0 && stat(dest, &dest_stat) == 0 &&
-           same_file(&source_stat, &dest_stat);
+           source_stat.st_dev == dest_stat.st_dev && source_stat.st_ino == dest_stat.st_ino;
 #else
     return false;
 #endif
@@ -775,18 +775,19 @@ static int match_backup_main(void* context, int count, char** values, char** col
     return 0;
 }
 
-static int copy_backup(sqlite_db_t* db, sqlite3* dest, const char* path) {
+static int check_backup_destination(sqlite_db_t* db, const char* path) {
     backup_match_t match = {.dest = path};
     if (sqlite.sqlite3_db_filename) {
-        const char* dest_name = sqlite.sqlite3_db_filename(dest, "main");
-        if (dest_name) match.dest = dest_name;
         match.match = backup_files_match(sqlite.sqlite3_db_filename(db->native, "main"), match.dest);
     } else {
         int status = sqlite.sqlite3_exec(db->native, "PRAGMA database_list", match_backup_main, &match, NULL);
         if (status != KEEL_SQLITE_OK) return native_status(db, status);
     }
     if (match.match) return record(db, KEEL_SQLITE_MISUSE, "SQLite backup destination is the source file");
+    return KEEL_SQLITE_OK;
+}
 
+static int copy_backup(sqlite_db_t* db, sqlite3* dest) {
     sqlite3_backup* backup = sqlite.sqlite3_backup_init(dest, "main", db->native, "main");
     if (!backup) {
         return record(db, sqlite.sqlite3_extended_errcode(dest), "could not initialize SQLite backup");
@@ -801,6 +802,23 @@ static int copy_backup(sqlite_db_t* db, sqlite3* dest, const char* path) {
     return record(db, status, status == KEEL_SQLITE_OK ? NULL : "could not complete SQLite backup");
 }
 
+static int backup_journal_mode(void* context, int count, char** values, char** columns) {
+    (void)columns;
+    bool* standalone = context;
+    *standalone = count == 1 && values[0] && strcmp(values[0], "delete") == 0;
+    return 0;
+}
+
+static int finish_backup_file(sqlite_db_t* db, sqlite3* dest) {
+    // The copied database header can specify WAL. Publish a standalone file.
+    bool standalone = false;
+    int status = sqlite.sqlite3_exec(dest, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE",
+                                    backup_journal_mode, &standalone, NULL);
+    if (status == KEEL_SQLITE_OK && !standalone) status = KEEL_SQLITE_IOERR;
+    if (status != KEEL_SQLITE_OK) return record(db, status, "could not finalize SQLite backup journal mode");
+    return status;
+}
+
 static int backup_to(sqlite_db_t* db, const char* path) {
     if (!sqlite.sqlite3_backup_init || !sqlite.sqlite3_backup_step || !sqlite.sqlite3_backup_finish) {
         return record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite online backup is unavailable");
@@ -808,20 +826,52 @@ static int backup_to(sqlite_db_t* db, const char* path) {
     if (!path || !*path || strcmp(path, ":memory:") == 0) {
         return record(db, KEEL_SQLITE_MISUSE, "SQLite backup requires a destination file");
     }
-    /* Claim new paths explicitly so failure cleanup cannot remove an existing database. */
-    backup_destination_t destination = {0};
+#if defined(_WIN32)
+    if (!sqlite.sqlite3_randomness) {
+        return record(db, KEEL_SQLITE_UNAVAILABLE, "SQLite backup temp file generation is unavailable");
+    }
+#endif
+    int status = check_backup_destination(db, path);
+    if (status != KEEL_SQLITE_OK) return status;
+
+    /* Each backup owns a separate file on the destination filesystem. */
+    /* Keep literal paths beginning with "file:" out of SQLite URI parsing. */
+    const char* prefix = strncmp(path, "file:", 5) == 0 ? "./" : "";
+    size_t prefix_len = strlen(prefix);
+    size_t path_len = strlen(path);
+    if (path_len > SIZE_MAX - prefix_len - sizeof(BACKUP_TEMP_SUFFIX)) return record(db, KEEL_SQLITE_NOMEM, NULL);
+    backup_temp_t temp = {.path_size = prefix_len + path_len + sizeof(BACKUP_TEMP_SUFFIX)};
+    temp.path = keel_rt_audit_malloc(temp.path_size);
+    if (!temp.path) return record(db, KEEL_SQLITE_NOMEM, NULL);
+    memcpy(temp.path, prefix, prefix_len);
+    memcpy(temp.path + prefix_len, path, path_len);
+    memcpy(temp.path + prefix_len + path_len, BACKUP_TEMP_SUFFIX, sizeof(BACKUP_TEMP_SUFFIX));
+
     sqlite3* dest = NULL;
-    int status = reserve_backup_destination(path, &destination);
+    status = create_backup_temp(&temp, path);
     if (status == KEEL_SQLITE_OK) {
-        status = sqlite.sqlite3_open_v2(path, &dest, KEEL_SQLITE_OPEN_READWRITE, NULL);
+        status = sqlite.sqlite3_open_v2(temp.path, &dest, KEEL_SQLITE_OPEN_READWRITE, NULL);
     }
     if (status == KEEL_SQLITE_OK) {
-        status = copy_backup(db, dest, path);
+        status = copy_backup(db, dest);
+        if (status == KEEL_SQLITE_OK) status = finish_backup_file(db, dest);
     } else {
-        record(db, status, "could not open SQLite backup destination");
+        record(db, status, "could not open temporary SQLite backup file");
     }
-    if (dest) sqlite.sqlite3_close_v2(dest);
-    release_backup_destination(path, &destination, status != KEEL_SQLITE_OK);
+    if (dest) {
+        int close_status = sqlite.sqlite3_close_v2(dest);
+        if (status == KEEL_SQLITE_OK && close_status != KEEL_SQLITE_OK) {
+            status = record(db, close_status, "could not close temporary SQLite backup database");
+        }
+    }
+    if (status == KEEL_SQLITE_OK) {
+        if (publish_backup(&temp, path)) {
+            temp.created = false;
+        } else {
+            status = record(db, KEEL_SQLITE_IOERR, "could not publish SQLite backup");
+        }
+    }
+    cleanup_backup_temp(&temp);
     return status;
 }
 
